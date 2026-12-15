@@ -804,7 +804,7 @@ async fn tls_connect(
     root_pem: Option<&str>,
     insecure: bool,
 ) -> Result<tokio_rustls::client::TlsStream<TcpStream>, Box<dyn std::error::Error + Send + Sync>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?;
     let mut config = if insecure {

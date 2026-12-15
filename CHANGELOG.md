@@ -33,6 +33,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **rustls 0.23.48 no longer changes the TLS key-exchange order (#8063).**
+  rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider` and
+  reorders both providers' default groups: `ring` now lists `secp384r1`
+  before `X25519`, and AWS-LC lists `X25519MLKEM768` first. Ferrum stays on
+  `ring` for the ordinary build (the CPU-selected record-layer backend swaps
+  only that provider's cipher suites) and on the AWS-LC FIPS module for the
+  `fips` build, and now pins each base provider's group order to the one it
+  shipped with: `X25519, secp256r1, secp384r1` on the ordinary build and
+  `secp256r1, secp384r1, X25519MLKEM768` on the `fips` build. TLS policy
+  defaults and `FERRUM_TLS_KEY_EXCHANGE_GROUPS` are unchanged. The one
+  deprecated call lives in `fips::ring_provider()`; rustls is bumped to
+  0.23.48.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

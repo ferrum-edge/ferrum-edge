@@ -743,7 +743,7 @@ pub fn verify_resolved_request(resolved: AeadBackendRequest) -> Result<(), Strin
 /// Everything else in the provider is `ring`'s.
 #[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
 pub(super) fn ordinary_profile_provider(backend: AeadBackend) -> CryptoProvider {
-    let mut provider = rustls::crypto::ring::default_provider();
+    let mut provider = super::ring_provider();
     if backend == AeadBackend::AwsLc {
         for suite in provider.cipher_suites.iter_mut() {
             *suite = aws_lc_record_layer_suite(*suite);
@@ -838,7 +838,7 @@ pub fn crypto_provider_with_backend(backend: AeadBackend) -> Option<CryptoProvid
 #[cfg(feature = "fips")]
 pub fn crypto_provider_with_backend(backend: AeadBackend) -> Option<CryptoProvider> {
     match backend {
-        AeadBackend::AwsLcFips => Some(rustls::crypto::aws_lc_rs::default_provider()),
+        AeadBackend::AwsLcFips => Some(super::fips_profile_provider()),
         AeadBackend::Ring | AeadBackend::AwsLc => None,
     }
 }

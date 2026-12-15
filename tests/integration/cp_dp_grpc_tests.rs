@@ -2781,8 +2781,7 @@ async fn test_dp_preserves_config_after_cp_shutdown() {
 /// Generate a self-signed CA + leaf certificate for testing.
 /// Returns (ca_cert_pem, server_cert_pem, server_key_pem).
 fn generate_test_ca_and_server_cert() -> (Vec<u8>, Vec<u8>, Vec<u8>) {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     // Generate CA key pair and self-signed CA cert
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -2915,8 +2914,7 @@ async fn test_dp_connects_to_cp_with_tls() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn test_dp_connects_to_cp_with_mtls() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     // Generate CA for both server and client certs
     let ca_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();

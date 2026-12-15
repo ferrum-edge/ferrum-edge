@@ -75,7 +75,7 @@ struct StagedProbeFixture {
 
 impl StagedProbeFixture {
     async fn start(name: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let ca = TestCa::new(name).expect("backend CA");
         let (cert, key) = ca.valid().expect("backend leaf");
         let (tcp, udp) = reserve_colocated_tcp_udp()

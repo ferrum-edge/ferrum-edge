@@ -26,7 +26,7 @@ static INIT_CRYPTO: Once = Once::new();
 
 fn ensure_crypto_provider() {
     INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 

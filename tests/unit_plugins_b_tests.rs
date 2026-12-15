@@ -10,6 +10,12 @@
 //!
 //! Run with: cargo test --test unit_plugins_b_tests [filter]
 
+// `ring`'s rustls provider for fixtures; the one deprecated rustls call in the
+// test tree (see tests/support/ring_provider.rs).
+#[allow(dead_code)]
+#[path = "support/ring_provider.rs"]
+pub(crate) mod ring_provider;
+
 #[allow(dead_code)]
 #[path = "scaffolding/port_registry.rs"]
 pub(crate) mod port_registry;

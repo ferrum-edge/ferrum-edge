@@ -507,7 +507,7 @@ struct Fixture {
 
 impl Fixture {
     async fn new(options: Options) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let ca = Ca::new("cluster.local");
         let gateway_id = ca.id("ns/edge/sa/gateway");
         let peer_id = ca.id("ns/default/sa/orders");

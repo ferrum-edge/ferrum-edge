@@ -1698,8 +1698,7 @@ async fn connect_dtls_client_with_retry(
 /// Accepts DTLS connections and echoes back received datagrams.
 async fn start_dtls_echo_server(socket: UdpSocket) -> tokio::task::JoinHandle<()> {
     // Ensure rustls crypto provider is installed (needed for cert generation)
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let handle = tokio::spawn(async move {
         let cert = dimpl::certificate::generate_self_signed_certificate()
@@ -1920,8 +1919,7 @@ fn generate_test_dtls_cert(temp_dir: &TempDir) -> (String, String) {
     use rcgen::{CertificateParams, KeyPair};
 
     // Ensure rustls crypto provider is installed (needed by rcgen)
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
         .expect("Failed to generate ECDSA P-256 key pair");

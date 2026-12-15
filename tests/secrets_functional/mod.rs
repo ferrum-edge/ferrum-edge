@@ -24,6 +24,12 @@
 //!   cargo test --features secrets-gcp   --test secrets_functional gcp_backend
 //!   cargo test --features secrets-azure --test secrets_functional azure_backend
 
+// `ring`'s rustls provider for fixtures; the one deprecated rustls call in the
+// test tree (see tests/support/ring_provider.rs).
+#[allow(dead_code)]
+#[path = "../support/ring_provider.rs"]
+pub(crate) mod ring_provider;
+
 mod common;
 // The registry-backed port allocator and the shared gateway harness, included
 // the same way `service_integration` does, so the startup smoke spawns the

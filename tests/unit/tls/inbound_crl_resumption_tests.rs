@@ -134,7 +134,7 @@ impl Pki {
     fn policy(version: &'static rustls::SupportedProtocolVersion) -> TlsPolicy {
         TlsPolicy {
             protocol_versions: vec![version],
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(crate::ring_provider::provider()),
             prefer_server_cipher_order: false,
             session_cache_size: 64,
             early_data_max_size: 0,
@@ -149,17 +149,16 @@ impl Pki {
     ) -> Arc<rustls::ClientConfig> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.ca_der.clone()).expect("client root");
-        let config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("client protocol version")
-        .with_root_certificates(roots)
-        .with_client_auth_cert(
-            self.client_chain.clone(),
-            PrivatePkcs8KeyDer::from(self.client_key.clone()).into(),
-        )
-        .expect("client auth cert");
+        let config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+                .with_protocol_versions(&[version])
+                .expect("client protocol version")
+                .with_root_certificates(roots)
+                .with_client_auth_cert(
+                    self.client_chain.clone(),
+                    PrivatePkcs8KeyDer::from(self.client_key.clone()).into(),
+                )
+                .expect("client auth cert");
         Arc::new(config)
     }
 
@@ -389,7 +388,7 @@ fn mesh_spiffe_verifier_listener_disables_every_resumption_mechanism() {
     let verifier: Arc<dyn rustls::server::danger::ClientCertVerifier> =
         rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(crate::ring_provider::provider()),
         )
         .build()
         .expect("stand-in live verifier");
@@ -426,7 +425,7 @@ fn mesh_required_client_auth_refuses_a_verifier_that_admits_cert_less_clients() 
         roots.add(pki.ca_der.clone()).expect("root");
         let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
-            Arc::new(rustls::crypto::ring::default_provider()),
+            Arc::new(crate::ring_provider::provider()),
         );
         let builder = if mandatory {
             builder

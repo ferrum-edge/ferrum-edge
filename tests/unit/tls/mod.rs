@@ -17,6 +17,7 @@ mod inbound_crl_resumption_tests;
 mod inventory_public_metadata_tests;
 mod inventory_source_references_tests;
 mod k8s_secret_source_rbac_docs_tests;
+mod kx_group_order_tests;
 mod managed_store_ha_tests;
 mod material_size_cap_tests;
 mod material_size_config_tests;

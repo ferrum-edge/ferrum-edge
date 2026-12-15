@@ -1434,7 +1434,7 @@ fn build_server_config_with_alpn(
     }
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())
         .map_err(|e| io::Error::other(format!("parse key: {e}")))?;
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| io::Error::other(format!("rustls versions: {e}")))?

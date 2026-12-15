@@ -12,7 +12,7 @@ fn resolver() -> Arc<AcmeTlsAlpnResolver> {
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(include_bytes!("../../certs/server.key")).unwrap();
-    let key = rustls::crypto::ring::default_provider()
+    let key = crate::ring_provider::provider()
         .key_provider
         .load_private_key(key)
         .unwrap();
@@ -24,13 +24,12 @@ fn resolver() -> Arc<AcmeTlsAlpnResolver> {
 }
 
 fn has_staple(resolver: &AcmeTlsAlpnResolver) -> bool {
-    let client_config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .unwrap()
-    .with_root_certificates(rustls::RootCertStore::empty())
-    .with_no_client_auth();
+    let client_config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(rustls::RootCertStore::empty())
+            .with_no_client_auth();
     let mut client =
         rustls::ClientConnection::new(Arc::new(client_config), "localhost".try_into().unwrap())
             .unwrap();

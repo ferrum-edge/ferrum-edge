@@ -604,7 +604,7 @@ impl rustls::client::danger::ServerCertVerifier for AcceptAnyServerCert {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -641,7 +641,7 @@ async fn functional_client_write_timeout_releases_backend_of_non_reading_tls_h1_
         }
     };
     let _ = socket2::SockRef::from(&tcp).set_recv_buffer_size(8 * 1024);
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("TLS versions")

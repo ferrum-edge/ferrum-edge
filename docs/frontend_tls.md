@@ -1431,6 +1431,8 @@ Curve names are case-insensitive.
 
 Only the three groups above are accepted; hybrid post-quantum groups are not currently configurable. `FERRUM_TLS_KEY_EXCHANGE_GROUPS` is where such names would be added.
 
+Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. Offering a post-quantum hybrid on the ordinary build is a separate decision.
+
 With `FERRUM_FIPS_MODE=enforce`, the default cipher suites and groups narrow to the FIPS-approved set (no ChaCha20-Poly1305, no X25519); see [fips.md](fips.md).
 
 **Example — X25519 only:**

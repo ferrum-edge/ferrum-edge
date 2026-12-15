@@ -3778,8 +3778,7 @@ async fn test_request_mirror_unknown_key_reload_keeps_last_known_good() {
 
 #[tokio::test]
 async fn test_ws_logging_malformed_ca_reload_keeps_last_known_good() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("'ReloadCaPath5594`.pem");
     let valid_ca = std::fs::read_to_string("tests/certs/server.crt").expect("read valid cert");
