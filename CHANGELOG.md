@@ -445,6 +445,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
   unchanged.
 
+- **Undirected mesh stream connections name the real source (#7830).** A
+  stream accepted with no mesh direction (EgressGateway stream egress,
+  east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
+  app and service as the source beside an mTLS client's principal, and the
+  gateway's own SPIFFE ID as `source_principal` for a client with no identity.
+  A verified peer now supplies every source label on any topology; on a
+  gateway or waypoint topology, and on a listener bound to a named gateway
+  (`FERRUM_STREAM_GATEWAY_REF=namespace/name`), a client without an identity
+  is `unknown`, with no source principal. Sidecar and Ambient keep attributing
+  a peerless undirected stream on the implicit `mesh` binding to their own
+  workload.
+
 - **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
   policies of their destination.** With
   `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges
@@ -477,17 +489,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
     authorization to the mesh-injected `__mesh_authz`.
 
-- **Undirected mesh stream connections name the real source (#7830).** A
-  stream accepted with no mesh direction (EgressGateway stream egress,
-  east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
-  app and service as the source beside an mTLS client's principal, and the
-  gateway's own SPIFFE ID as `source_principal` for a client with no identity.
-  A verified peer now supplies every source label on any topology; on a
-  gateway or waypoint topology, and on a listener bound to a named gateway
-  (`FERRUM_STREAM_GATEWAY_REF=namespace/name`), a client without an identity
-  is `unknown`, with no source principal. Sidecar and Ambient keep attributing
-  a peerless undirected stream on the implicit `mesh` binding to their own
-  workload.
+- **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
