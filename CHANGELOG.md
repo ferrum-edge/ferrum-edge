@@ -107,6 +107,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
   values keep their character limits. No limit changed.
 
+- **Gateway API: a route whose generated listen path the data plane refuses no
+  longer stops configuration for the whole Gateway.** An HTTPRoute or GRPCRoute
+  that translates to a listen path longer than 500 bytes, a non-canonical path,
+  or a regex that does not compile was published by the control plane and then
+  refused by every data plane together with the rest of the snapshot. The
+  translator now applies the data plane's own listen-path rules and refuses
+  only that route (`Accepted=False`, reason `UnsupportedValue`); every other
+  route keeps applying.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
