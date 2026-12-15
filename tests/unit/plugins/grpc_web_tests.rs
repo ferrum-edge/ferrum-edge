@@ -5993,3 +5993,96 @@ fn text_mode_frame_check_matches_the_whole_body_reference() {
         "the case set must exercise accepting bodies too"
     );
 }
+
+/// #7811: a text-mode request decode is charged to the request-decode budget
+/// before it allocates. A refused charge is the gateway's `503` /
+/// `RESOURCE_EXHAUSTED` capacity terminal, never a client `400` and never
+/// untranslated base64 at the backend. An admitted decode hands its charge to
+/// the transform chain, which holds it until the replacement is covered.
+#[tokio::test]
+async fn text_mode_request_decode_is_charged_and_refused_at_capacity() {
+    use ferrum_edge::_test_support::{
+        ResponseBufferBudgetProbe, bind_grpc_web_request_decode_budget_for_test,
+        with_replacement_decode_charge_for_test,
+    };
+
+    // The smallest isolated budget: one reservation block.
+    let probe: &'static ResponseBufferBudgetProbe =
+        Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+    let idle = probe.available_bytes();
+    assert!(idle > 0);
+    let mut plugin = GrpcWebPlugin::new(&json!({})).unwrap();
+    bind_grpc_web_request_decode_budget_for_test(&mut plugin, probe);
+    let raw = request_frame(0x00, b"hello");
+    let wire = grpc_web_text_body(&raw);
+
+    async fn start(
+        plugin: &GrpcWebPlugin,
+    ) -> (
+        ferrum_edge::plugins::RequestContext,
+        std::collections::HashMap<String, String>,
+    ) {
+        let mut ctx = create_grpc_web_context("application/grpc-web-text+proto");
+        assert!(matches!(
+            plugin.on_request_received(&mut ctx).await,
+            PluginResult::Continue
+        ));
+        let mut headers = ctx.headers.clone();
+        assert!(matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        (ctx, headers)
+    }
+
+    // Admitted: the charge outlives the transform inside the chain's scope.
+    let (mut ctx, headers) = start(&plugin).await;
+    let (transformed, charge) = with_replacement_decode_charge_for_test(
+        plugin.transform_request_body_with_context(&mut ctx, &wire, None, &headers),
+    )
+    .await;
+    assert_eq!(transformed.as_deref(), Some(raw.as_slice()));
+    assert!(charge.is_some(), "the decode charge must be handed off");
+    assert!(
+        probe.available_bytes() < idle,
+        "the decode stays charged until the chain releases it"
+    );
+    drop(charge);
+    assert_eq!(probe.available_bytes(), idle);
+    assert!(matches!(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, &raw)
+            .await,
+        PluginResult::Continue
+    ));
+
+    // Refused: the only block is held elsewhere.
+    let held = probe
+        .try_reserve(1)
+        .expect("the idle budget admits one block");
+    let (mut ctx, headers) = start(&plugin).await;
+    let transformed = plugin
+        .transform_request_body_with_context(&mut ctx, &wire, None, &headers)
+        .await;
+    assert!(
+        transformed.is_none(),
+        "nothing may be decoded past the budget"
+    );
+    let outcome = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, &wire)
+        .await;
+    match outcome {
+        PluginResult::Reject {
+            status_code,
+            body,
+            headers,
+        } => {
+            assert_eq!(status_code, 503);
+            assert!(body.contains("capacity"), "{body}");
+            assert_eq!(headers.get("grpc-status").map(String::as_str), Some("8"));
+        }
+        other => panic!("expected the capacity terminal, got {other:?}"),
+    }
+    drop(held);
+    assert_eq!(probe.available_bytes(), idle);
+}

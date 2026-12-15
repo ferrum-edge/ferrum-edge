@@ -61,6 +61,7 @@ use super::{
     WebSocketFrameDirection,
 };
 use crate::config::types::BackendScheme;
+use crate::proxy::response_buffer_budget::BudgetRef;
 use crate::util::unknown_keys::reject_unknown_keys;
 
 /// Exhaustive top-level WAF config keys. Unknown properties are rejected before
@@ -281,9 +282,49 @@ pub struct Waf {
     /// `global_exemptions.header_present` names. Their values are shared
     /// secrets, so diagnostics and policy calls must never see them.
     request_headers_to_redact: Vec<String>,
+    /// Budget a gRPC-Web text body's decode is charged to. `None` in
+    /// production: request bodies charge the request-decode budget and
+    /// response bodies the retained-response budget. Tests bind an isolated
+    /// budget.
+    grpc_decode_budget: Option<BudgetRef<'static>>,
 }
 
 static NEXT_WAF_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
+
+/// The gateway capacity terminal for a gRPC-Web text body whose decode the
+/// budget could not admit under an enforcing body policy: `503` /
+/// `RESOURCE_EXHAUSTED`, as `body_validator` answers the same condition.
+fn grpc_decode_capacity_refusal(
+    ctx: &mut RequestContext,
+    direction: BodyDirection,
+) -> PluginResult {
+    use crate::proxy::response_buffer_budget as budget;
+    let (status_code, body, grpc_status, grpc_message) = match direction {
+        BodyDirection::Request => (
+            budget::REQUEST_DECODE_OVERLOAD_STATUS,
+            budget::REQUEST_DECODE_OVERLOAD_BODY,
+            budget::REQUEST_DECODE_OVERLOAD_GRPC_STATUS,
+            budget::REQUEST_DECODE_OVERLOAD_GRPC_MESSAGE,
+        ),
+        BodyDirection::Response => (
+            budget::RESPONSE_BUFFER_OVERLOAD_STATUS,
+            budget::RESPONSE_BUFFER_OVERLOAD_BODY,
+            budget::RESPONSE_BUFFER_OVERLOAD_GRPC_STATUS,
+            budget::RESPONSE_BUFFER_OVERLOAD_GRPC_MESSAGE,
+        ),
+    };
+    // Typed provenance so the response finalizer publishes this fixed gateway
+    // terminal as written instead of re-deciding it.
+    ctx.mark_gateway_capacity_response_selected();
+    PluginResult::Reject {
+        status_code,
+        body: body.to_string(),
+        headers: HashMap::from([
+            ("grpc-status".to_string(), grpc_status.to_string()),
+            ("grpc-message".to_string(), grpc_message.to_string()),
+        ]),
+    }
+}
 
 impl Waf {
     fn body_encoding_specials_active(&self) -> bool {
@@ -661,6 +702,21 @@ impl Waf {
             identity,
             score_metadata_key,
             request_headers_to_redact,
+            grpc_decode_budget: None,
+        })
+    }
+
+    /// Charge this instance's gRPC-Web text decodes, in both directions, to
+    /// `budget`. Test-only binding.
+    #[doc(hidden)]
+    pub(crate) fn bind_grpc_decode_budget_for_test(&mut self, budget: BudgetRef<'static>) {
+        self.grpc_decode_budget = Some(budget);
+    }
+
+    fn grpc_decode_budget(&self, direction: BodyDirection) -> BudgetRef<'static> {
+        self.grpc_decode_budget.unwrap_or(match direction {
+            BodyDirection::Request => BudgetRef::request_decode(),
+            BodyDirection::Response => BudgetRef::global(),
         })
     }
 
@@ -972,19 +1028,30 @@ impl Waf {
         reason: grpc::GrpcUninspectable,
     ) -> Result<(), PluginResult> {
         let refuses = self.has_enforcing_body_policy(direction, ctx);
+        let capacity = reason == grpc::GrpcUninspectable::DecodeCapacity;
         if self.config.log_to_metadata {
             ctx.set_waf_metadata("waf.body_uninspected", reason.as_metadata_value());
             ctx.set_waf_metadata(
                 "waf.body_uninspected_target",
                 direction.as_metadata_target(),
             );
-            if refuses {
+            if refuses && !capacity {
                 ctx.set_waf_metadata("waf.action", "blocked");
                 ctx.set_waf_metadata_if_absent("waf.block_reason", "grpc_message_uninspectable");
             }
         }
         if !refuses {
             return Ok(());
+        }
+        if capacity {
+            // The bytes may be fine; the gateway had no room to decode them.
+            // Refuse with the gateway's capacity terminal, not a WAF block.
+            warn_sampled!(
+                target: "waf",
+                body_target = %direction.as_metadata_target(),
+                "WAF refused a gRPC-Web text body: decode budget exhausted"
+            );
+            return Err(grpc_decode_capacity_refusal(ctx, direction));
         }
         if self.config.log_to_stdout {
             warn_sampled!(
@@ -2257,7 +2324,12 @@ impl Plugin for Waf {
         // A framed gRPC / gRPC-Web body is inspected message by message (see
         // `waf::grpc`); a part the WAF cannot read is decided after the scan
         // (`finish_grpc_body`).
-        let grpc_messages = grpc::split_messages(body, content_type, truncated);
+        let grpc_messages = grpc::split_messages(
+            body,
+            content_type,
+            truncated,
+            self.grpc_decode_budget(BodyDirection::Request),
+        );
         let mut outcome = self
             .run_body_scan_with_budget_for_len(body.len(), || {
                 self.run_request_body_scan(
@@ -2603,7 +2675,12 @@ impl Plugin for Waf {
         // The origin media type also decides framing and charset for a
         // relabeled body: a header-only relabel leaves the origin bytes as
         // they were.
-        let grpc_messages = grpc::split_messages(body, scope_content_type, truncated);
+        let grpc_messages = grpc::split_messages(
+            body,
+            scope_content_type,
+            truncated,
+            self.grpc_decode_budget(BodyDirection::Response),
+        );
         let mut outcome = self
             .run_body_scan_with_budget_for_len(body.len(), || {
                 self.run_response_body_scan(ctx, body, scope_content_type, grpc_messages.as_ref())

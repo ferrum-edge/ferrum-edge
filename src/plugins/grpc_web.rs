@@ -112,6 +112,10 @@ use crate::proxy::headers::{
     is_backend_response_strip_header, is_forbidden_backend_request_trailer_name,
     parse_connection_listed_from_str_map,
 };
+use crate::proxy::response_buffer_budget::{
+    self as response_budget, BudgetRef, DecodeChargeHold, ResponseBufferReservation,
+    hand_off_replacement_decode_charge,
+};
 use crate::util::unknown_keys::reject_unknown_keys;
 
 use super::{
@@ -497,6 +501,30 @@ fn grpc_encoding_allows_compressed_frames(headers: &HashMap<String, String>) -> 
         })
 }
 
+/// The gateway-local request-inspection capacity terminal for a text body whose
+/// decode the aggregate request-decode budget could not admit: `503` /
+/// `RESOURCE_EXHAUSTED`, the same answer `compression` and `body_validator`
+/// give. Nothing is wrong with the client's bytes, so it is never a `400`.
+fn request_decode_capacity_refusal(ctx: &mut RequestContext) -> PluginResult {
+    // Typed provenance so the response finalizer publishes this fixed gateway
+    // terminal as written instead of re-deciding it.
+    ctx.mark_gateway_capacity_response_selected();
+    let mut headers = grpc_content_type_header();
+    headers.insert(
+        "grpc-status".to_string(),
+        response_budget::REQUEST_DECODE_OVERLOAD_GRPC_STATUS.to_string(),
+    );
+    headers.insert(
+        "grpc-message".to_string(),
+        response_budget::REQUEST_DECODE_OVERLOAD_GRPC_MESSAGE.to_string(),
+    );
+    PluginResult::Reject {
+        status_code: response_budget::REQUEST_DECODE_OVERLOAD_STATUS,
+        body: response_budget::REQUEST_DECODE_OVERLOAD_BODY.to_string(),
+        headers,
+    }
+}
+
 fn invalid_grpc_web_request(error: &str) -> PluginResult {
     // The diagnostics are gateway-authored constants, but the trailer-frame
     // failure travels through plugin-writable `ctx.metadata` before it lands
@@ -563,6 +591,10 @@ const ERR_TRAILER_TOO_MANY_ENTRIES: &str = "too many gRPC-Web request trailer en
 const ERR_TRAILER_STAGING_FAILED: &str = "failed to stage validated gRPC-Web request trailers";
 const ERR_TEXT_BODY_NOT_BASE64: &str = "gRPC-Web text request body is not valid base64";
 const ERR_TRANSLATION_STATE_INVALID: &str = "gRPC-Web translation state is missing or malformed";
+/// Latched (never sent to the client) when the request-decode budget cannot
+/// admit a text body's decoded size; the final hook answers it with the
+/// gateway's request-inspection capacity terminal, not a client `400`.
+const ERR_TEXT_DECODE_CAPACITY: &str = "gRPC-Web text request decode refused by the decode budget";
 
 /// A validated terminal trailer frame split off a gRPC-Web request body.
 pub(crate) struct RequestTrailerFrame {
@@ -1154,6 +1186,10 @@ pub struct GrpcWebPlugin {
     instance_native_ct_key: String,
     expose_headers: Vec<String>,
     expose_headers_value: String,
+    /// Budget the text-mode request decode is charged to before it allocates.
+    /// Production binds the process-global request-decode budget; tests bind
+    /// an isolated one.
+    request_decode_budget: BudgetRef<'static>,
 }
 
 impl GrpcWebPlugin {
@@ -1188,7 +1224,15 @@ impl GrpcWebPlugin {
             instance_native_ct_key,
             expose_headers,
             expose_headers_value,
+            request_decode_budget: BudgetRef::request_decode(),
         })
+    }
+
+    /// Charge this instance's text-mode request decode to `budget` instead of
+    /// the process-global request-decode budget. Test-only binding.
+    #[doc(hidden)]
+    pub(crate) fn bind_request_decode_budget_for_test(&mut self, budget: BudgetRef<'static>) {
+        self.request_decode_budget = budget;
     }
 
     fn is_translation_owner(&self, ctx: &RequestContext) -> bool {
@@ -5055,8 +5099,25 @@ impl Plugin for GrpcWebPlugin {
 
         // Decode from owner-scoped metadata so sibling instances never collide.
         let decoded = if is_text {
+            // Charge the decoded size (at most three quarters of the base64
+            // input) to the request-decode budget BEFORE the decoder allocates
+            // it, as `body_validator` does. The charge is handed to the
+            // transform chain, which keeps it until the buffered-request
+            // charge covers the replacement (`with_replacement_decode_charge`).
+            let mut decode_charge = ResponseBufferReservation::new();
+            if !decode_charge.reserve_in(self.request_decode_budget, body.len() / 4 * 3) {
+                crate::warn_sampled!(
+                    plugin = "grpc_web",
+                    "Request-decode budget refused a gRPC-Web text request decode"
+                );
+                // Latched like a decode failure so the final hook refuses the
+                // request instead of forwarding untranslated base64.
+                self.latch_request_translation_error(ctx, ERR_TEXT_DECODE_CAPACITY);
+                return None;
+            }
             match decode_grpc_web_text_body(body) {
                 Some(decoded) => {
+                    hand_off_replacement_decode_charge(DecodeChargeHold::new(decode_charge));
                     debug!(
                         plugin = "grpc_web",
                         instance = %self.instance_id_str,
@@ -5194,7 +5255,12 @@ impl Plugin for GrpcWebPlugin {
         // trailer frame that failed validation, an undecodable text body, or
         // missing staging) is a terminal client error: reject with its
         // field-specific diagnostic before the request can reach the backend.
+        // A text decode the request-decode budget refused is the gateway's
+        // capacity terminal instead.
         if let Some(error) = ctx.metadata.get(META_GRPC_WEB_REQUEST_TRAILER_ERROR) {
+            if error == ERR_TEXT_DECODE_CAPACITY {
+                return request_decode_capacity_refusal(ctx);
+            }
             return invalid_grpc_web_request(error);
         }
         validate_grpc_web_request_frames(body, headers)

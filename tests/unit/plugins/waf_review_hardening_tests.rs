@@ -1097,3 +1097,90 @@ fn non_canonical_exemption_paths_are_rejected_at_admission() {
     }))
     .unwrap();
 }
+
+// ── #7811: gRPC-Web text decode is charged to the decode budget ────────────
+
+#[tokio::test]
+async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
+    use ferrum_edge::_test_support::bind_waf_grpc_decode_budget_for_test;
+
+    let probe: &'static ResponseBufferBudgetProbe =
+        Box::leak(Box::new(ResponseBufferBudgetProbe::new(0, 0)));
+    let idle = probe.available_bytes();
+    let body = base64::engine::general_purpose::STANDARD
+        .encode(grpc_frame(0, br#"{"user":{"bio":"needle"}}"#));
+    let headers = [("content-type", "application/grpc-web-text+json")];
+
+    // Admitted: decoded and scanned as before, and the charge is released
+    // once the scan is done.
+    let mut plugin = waf(enforcing_body_text_rule("enforce")).unwrap();
+    bind_waf_grpc_decode_budget_for_test(&mut plugin, probe);
+    let (result, request) = final_request_body(&plugin, "POST", &headers, body.as_bytes()).await;
+    assert!(is_reject(&result));
+    assert_eq!(meta(&request, "waf.rule_hits"), Some("BODY-NEEDLE"));
+    assert_eq!(probe.available_bytes(), idle);
+
+    let held = probe
+        .try_reserve(1)
+        .expect("the idle budget admits one block");
+
+    // Enforcing: the gateway's capacity terminal, not a WAF block.
+    let (result, request) = final_request_body(&plugin, "POST", &headers, body.as_bytes()).await;
+    match &result {
+        PluginResult::Reject {
+            status_code,
+            headers,
+            ..
+        } => {
+            assert_eq!(*status_code, 503);
+            assert_eq!(headers.get("grpc-status").map(String::as_str), Some("8"));
+        }
+        other => panic!("expected the capacity terminal, got {other:?}"),
+    }
+    assert_eq!(
+        meta(&request, "waf.body_uninspected"),
+        Some("grpc_decode_capacity")
+    );
+    assert_ne!(meta(&request, "waf.action"), Some("blocked"));
+
+    // Monitoring: recorded, not refused.
+    let mut monitor = waf(enforcing_body_text_rule("monitor")).unwrap();
+    bind_waf_grpc_decode_budget_for_test(&mut monitor, probe);
+    let (result, request) = final_request_body(&monitor, "POST", &headers, body.as_bytes()).await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert_eq!(
+        meta(&request, "waf.body_uninspected"),
+        Some("grpc_decode_capacity")
+    );
+
+    // Response bodies are charged the same way.
+    let mut response_plugin = waf(enforcing_response_rule()).unwrap();
+    bind_waf_grpc_decode_budget_for_test(&mut response_plugin, probe);
+    let response_body =
+        base64::engine::general_purpose::STANDARD.encode(grpc_frame(0, br#"{"ok":true}"#));
+    let mut response_ctx = ctx("POST", "/rpc");
+    let result = response_plugin
+        .finalize_client_visible_response_body(
+            &mut response_ctx,
+            200,
+            &HashMap::from([(
+                "content-type".to_string(),
+                "application/grpc-web-text+json".to_string(),
+            )]),
+            response_body.as_bytes(),
+        )
+        .await;
+    assert!(
+        matches!(
+            &result,
+            PluginResult::Reject {
+                status_code: 503,
+                ..
+            }
+        ),
+        "{result:?}"
+    );
+
+    drop(held);
+    assert_eq!(probe.available_bytes(), idle);
+}
