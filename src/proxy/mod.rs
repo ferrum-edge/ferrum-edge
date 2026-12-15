@@ -40463,6 +40463,26 @@ async fn handle_proxy_request_inner(
     let plugins = plugin_cache_view.plugins();
     // From here a client abort is logged through this chain (issue #6768).
     client_abort_record.observe_plugins(&plugins);
+    // A peerless HBONE CONNECT (no verified SPIFFE identity) is refused with
+    // the unauthenticated-peer terminal before ANY plugin runs (issue #7756).
+    // The relay handlers refuse it anyway, but only after the chain, so an
+    // authorization policy (`mesh_authz` implicit deny) answered first with
+    // its own body and `deny_policy`, which told an unauthenticated peer that
+    // the destination carries policy. The handlers keep their own gate.
+    if is_hbone_connect_any
+        && !crate::plugins::mesh::spiffe_identity::has_verified_peer_spiffe_identity(&ctx)
+    {
+        return Ok(Box::pin(hbone_proxy::reject_unauthenticated_peer_connect(
+            &state,
+            &proxy.id,
+            &mut ctx,
+            &plugins,
+            is_udp_hbone_connect,
+            start_time,
+            0,
+        ))
+        .await);
+    }
     if !plugin_cache_view
         .request_headers_to_redact_slice()
         .is_empty()

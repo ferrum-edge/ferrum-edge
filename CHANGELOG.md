@@ -701,6 +701,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a reload, connections of this pool are no longer reused, so each
   request dials until the CRL is refreshed.
 
+- **A peerless HBONE CONNECT always gets the unauthenticated-peer refusal,
+  whatever authorization policy applies (#7756).** The relay handlers refused a
+  CONNECT with no verified SPIFFE identity only after the plugin chain, so once
+  an ALLOW policy selected the destination, `mesh_authz` answered first with
+  `{"error":"Mesh authorization denied"}` and `deny_policy=implicit-deny`. The
+  check now runs before the plugin chain: every peerless CONNECT gets
+  `403 {"error":"HBONE tunnel requires an authenticated mesh peer"}` with
+  `mesh_authz.deny_policy=hbone_unauthenticated_peer`, and the answer no longer
+  tells an unauthenticated peer whether the destination carries policy.
+
 - **Security: a response-header timeout on a request whose upload the client
   has not finished is no longer charged to the backend.** When
   `backend_read_timeout_ms` expires before response headers while the backend
