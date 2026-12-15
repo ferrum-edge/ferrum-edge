@@ -142,6 +142,16 @@ pub struct InjectorConfig {
     pub sidecar_image: String,
     pub sidecar_env: Vec<(String, String)>,
     pub jwt_secret_ref: Option<SecretKeyRef>,
+    /// Where the injected sidecar's `FERRUM_CP_DP_GRPC_JWT_KEY_ID` comes from
+    /// (issue #7860). A trust-bundle (multi-namespace) control plane refuses a
+    /// `kid`-less bearer, so without it an injected sidecar never subscribes.
+    pub jwt_key_id: Option<JwtKeyIdSource>,
+    /// SPIRE Agent Workload API socket mounted into the injected sidecar
+    /// (issue #7860). When set, the sidecar runs `FERRUM_MESH_CA_BACKEND=spire_agent`
+    /// and fetches its X.509-SVID for the injected `FERRUM_MESH_WORKLOAD_SPIFFE_ID`.
+    /// When unset, the sidecar has no identity source unless one is supplied
+    /// some other way, and mesh startup refuses to run identity-less.
+    pub spire_agent_socket: Option<SpireAgentSocketConfig>,
     pub sidecar_resources: ContainerResourceConfig,
     pub init_resources: ContainerResourceConfig,
     pub require_annotation: bool,
@@ -197,6 +207,8 @@ impl InjectorConfig {
         let sidecar_image = resolve_sidecar_image()?;
         let sidecar_env = sidecar_env_from_runtime();
         let jwt_secret_ref = jwt_secret_ref_from_runtime()?;
+        let jwt_key_id = jwt_key_id_from_runtime(jwt_secret_ref.as_ref())?;
+        let spire_agent_socket = spire_agent_socket_from_runtime()?;
         let sidecar_resources = container_resources_from_runtime(
             "FERRUM_INJECTOR_SIDECAR",
             default_sidecar_resources(),
@@ -264,6 +276,8 @@ impl InjectorConfig {
             sidecar_image,
             sidecar_env,
             jwt_secret_ref,
+            jwt_key_id,
+            spire_agent_socket,
             sidecar_resources,
             init_resources,
             require_annotation,
@@ -521,6 +535,246 @@ fn jwt_secret_ref_from_runtime() -> Result<Option<SecretKeyRef>, String> {
             "FERRUM_INJECTOR_JWT_SECRET_REF_KEY requires FERRUM_INJECTOR_JWT_SECRET_REF_NAME"
                 .to_string(),
         ),
+    }
+}
+
+/// Source of the injected sidecar's `FERRUM_CP_DP_GRPC_JWT_KEY_ID`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JwtKeyIdSource {
+    /// One fleet-wide key id (`FERRUM_INJECTOR_JWT_KEY_ID`), injected as a plain value.
+    Static(String),
+    /// A key in a Kubernetes Secret (`FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY`, in the
+    /// Secret named by `FERRUM_INJECTOR_JWT_SECRET_REF_NAME`), injected through
+    /// `valueFrom.secretKeyRef`. The Secret is resolved in the pod's own
+    /// namespace, so each tenant namespace can carry its own key id next to
+    /// its own signing secret.
+    SecretKey(SecretKeyRef),
+}
+
+/// Pod volume that carries the SPIRE Agent Workload API socket.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpireAgentSocketSource {
+    /// A `hostPath` directory on the node (`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH`).
+    HostPath(String),
+    /// A CSI driver such as the SPIFFE CSI driver `csi.spiffe.io`
+    /// (`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER`). Usable in namespaces
+    /// whose Pod Security level forbids `hostPath` volumes.
+    CsiDriver(String),
+}
+
+/// SPIRE Agent socket wiring for injected sidecars.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SpireAgentSocketConfig {
+    pub source: SpireAgentSocketSource,
+    /// Directory the volume is mounted at inside the sidecar.
+    pub mount_path: String,
+    /// Socket file name inside `mount_path`.
+    pub file_name: String,
+}
+
+impl SpireAgentSocketConfig {
+    /// The `FERRUM_MESH_SPIRE_AGENT_SOCKET` value the sidecar receives.
+    pub fn socket_path(&self) -> String {
+        let dir = self.mount_path.trim_end_matches('/');
+        if dir.is_empty() {
+            format!("/{}", self.file_name)
+        } else {
+            format!("{dir}/{}", self.file_name)
+        }
+    }
+}
+
+/// Reserved pod volume name for the SPIRE Agent socket the injector mounts.
+pub const SPIRE_AGENT_SOCKET_VOLUME_NAME: &str = "ferrum-spire-agent-socket";
+const DEFAULT_SPIRE_AGENT_SOCKET_MOUNT_PATH: &str = "/run/spire/sockets";
+const DEFAULT_SPIRE_AGENT_SOCKET_FILE_NAME: &str = "agent.sock";
+/// Same bound the CP trust bundle applies to a `kid`.
+const MAX_INJECTOR_JWT_KEY_ID_LEN: usize = 128;
+
+fn non_blank_injector_var(key: &str) -> Option<String> {
+    resolve_ferrum_var(key)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn jwt_key_id_from_runtime(
+    jwt_secret_ref: Option<&SecretKeyRef>,
+) -> Result<Option<JwtKeyIdSource>, String> {
+    let static_kid = non_blank_injector_var("FERRUM_INJECTOR_JWT_KEY_ID");
+    let ref_key = non_blank_injector_var("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY");
+    match (static_kid, ref_key) {
+        (Some(_), Some(_)) => Err(
+            "`FERRUM_INJECTOR_JWT_KEY_ID` and `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` are mutually \
+             exclusive; set one key id source"
+                .to_string(),
+        ),
+        (Some(kid), None) => {
+            validate_injector_jwt_key_id(&kid)?;
+            Ok(Some(JwtKeyIdSource::Static(kid)))
+        }
+        (None, Some(key)) => {
+            let Some(secret_ref) = jwt_secret_ref else {
+                return Err("`FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` requires \
+                     `FERRUM_INJECTOR_JWT_SECRET_REF_NAME` and \
+                     `FERRUM_INJECTOR_JWT_SECRET_REF_KEY`: the key id is read from the same Secret \
+                     as the signing secret"
+                    .to_string());
+            };
+            validate_kubernetes_secret_data_key("FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY", &key)?;
+            if key == secret_ref.key {
+                return Err(
+                    "`FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` names the same Secret key as \
+                     `FERRUM_INJECTOR_JWT_SECRET_REF_KEY`; the key id must not be the signing secret"
+                        .to_string(),
+                );
+            }
+            Ok(Some(JwtKeyIdSource::SecretKey(SecretKeyRef {
+                name: secret_ref.name.clone(),
+                key,
+            })))
+        }
+        (None, None) => Ok(None),
+    }
+}
+
+/// A Kubernetes Secret data key: `[-._a-zA-Z0-9]+`, at most 253 characters.
+/// The apiserver rejects a Pod whose `secretKeyRef.key` violates this, so a bad
+/// value must fail injector startup rather than every admitted Pod.
+fn validate_kubernetes_secret_data_key(env_key: &str, key: &str) -> Result<(), String> {
+    // apimachinery `IsConfigMapKey`: also never `.`, and never `..` or a
+    // `..` prefix (reserved for the projected-volume atomic writer).
+    let valid = !key.is_empty()
+        && key.len() <= 253
+        && key != "."
+        && !key.starts_with("..")
+        && key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_'));
+    if valid {
+        Ok(())
+    } else {
+        Err(format!(
+            "`{env_key}` must be a Kubernetes Secret key (letters, digits, `-`, `.`, `_`; at \
+             most 253 characters; not `.` and not starting with `..`)"
+        ))
+    }
+}
+
+/// Linux `sockaddr_un.sun_path` holds 108 bytes including the terminating NUL.
+const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+fn validate_injector_jwt_key_id(kid: &str) -> Result<(), String> {
+    if kid.len() > MAX_INJECTOR_JWT_KEY_ID_LEN {
+        return Err(format!(
+            "`FERRUM_INJECTOR_JWT_KEY_ID` exceeds {MAX_INJECTOR_JWT_KEY_ID_LEN} bytes"
+        ));
+    }
+    if kid.chars().any(char::is_control) {
+        return Err("`FERRUM_INJECTOR_JWT_KEY_ID` must not contain control characters".to_string());
+    }
+    Ok(())
+}
+
+fn spire_agent_socket_from_runtime() -> Result<Option<SpireAgentSocketConfig>, String> {
+    let host_path = non_blank_injector_var("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH");
+    let csi_driver = non_blank_injector_var("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER");
+    let mount_path = non_blank_injector_var("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH");
+    let file_name = non_blank_injector_var("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME");
+
+    let source = match (host_path, csi_driver) {
+        (Some(_), Some(_)) => {
+            return Err("`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` and \
+                 `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` are mutually exclusive; set one \
+                 SPIRE Agent socket volume source"
+                .to_string());
+        }
+        (Some(path), None) => {
+            validate_injector_absolute_path("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH", &path)?;
+            SpireAgentSocketSource::HostPath(path)
+        }
+        (None, Some(driver)) => {
+            validate_injector_csi_driver_name(&driver)?;
+            SpireAgentSocketSource::CsiDriver(driver)
+        }
+        (None, None) => {
+            if mount_path.is_some() || file_name.is_some() {
+                return Err("`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH` / \
+                     `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME` require \
+                     `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` or \
+                     `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER`"
+                    .to_string());
+            }
+            return Ok(None);
+        }
+    };
+
+    let mount_path =
+        mount_path.unwrap_or_else(|| DEFAULT_SPIRE_AGENT_SOCKET_MOUNT_PATH.to_string());
+    validate_injector_absolute_path("FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH", &mount_path)?;
+    let file_name = file_name.unwrap_or_else(|| DEFAULT_SPIRE_AGENT_SOCKET_FILE_NAME.to_string());
+    if file_name.contains('/')
+        || file_name == "."
+        || file_name == ".."
+        || file_name
+            .chars()
+            .any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err(
+            "`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME` must be a single file name \
+             (no `/`, `.`/`..`, whitespace or control characters)"
+                .to_string(),
+        );
+    }
+    let config = SpireAgentSocketConfig {
+        source,
+        mount_path,
+        file_name,
+    };
+    if config.socket_path().len() > MAX_UNIX_SOCKET_PATH_BYTES {
+        return Err(format!(
+            "`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_MOUNT_PATH` plus \
+             `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_FILE_NAME` exceed the {MAX_UNIX_SOCKET_PATH_BYTES}-byte \
+             Unix socket path limit"
+        ));
+    }
+    Ok(Some(config))
+}
+
+fn validate_injector_absolute_path(key: &str, path: &str) -> Result<(), String> {
+    if !path.starts_with('/') {
+        return Err(format!("`{key}` must be an absolute path"));
+    }
+    if path.split('/').any(|segment| segment == "..") {
+        return Err(format!("`{key}` must not contain `..` segments"));
+    }
+    if path.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(format!(
+            "`{key}` must not contain whitespace or control characters"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_injector_csi_driver_name(driver: &str) -> Result<(), String> {
+    // Kubernetes CSI driver names are DNS-1123 subdomains (at most 63
+    // characters for a CSIDriver object name).
+    let valid = driver.len() <= 63
+        && driver.split('.').all(|label| {
+            !label.is_empty()
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+        });
+    if valid {
+        Ok(())
+    } else {
+        Err(
+            "`FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` must be a CSI driver name \
+             (lowercase DNS subdomain, at most 63 characters)"
+                .to_string(),
+        )
     }
 }
 
@@ -1151,6 +1405,9 @@ fn build_sidecar_patch_for_namespace(
             &app_probe_rewrite.probes,
         )),
     });
+    if let Some(spire) = &config.spire_agent_socket {
+        add_spire_agent_socket_volume(pod, spire, &mut patch)?;
+    }
 
     if config.capture_mode == CaptureMode::Ebpf {
         patch.push(JsonPatchOperation {
@@ -1187,6 +1444,25 @@ fn injected_shape_matches(
     let app_probes = app_probe_rewrite_for_pod(pod)?.probes;
     if sidecar != &sidecar_container(config, pod, namespace.as_str(), &app_probes) {
         return Ok(false);
+    }
+    // The SPIRE Agent socket volume is part of the injected shape (issue #7860):
+    // a reinvocation after another mutation replaced or removed it must not be
+    // admitted as already injected, or the sidecar would start with a mount that
+    // carries no Workload API socket.
+    if let Some(spire) = &config.spire_agent_socket {
+        let expected = spire_agent_socket_volume(spire);
+        let present = pod
+            .pointer("/spec/volumes")
+            .and_then(Value::as_array)
+            .and_then(|volumes| {
+                volumes.iter().find(|volume| {
+                    volume.get("name").and_then(Value::as_str)
+                        == Some(SPIRE_AGENT_SOCKET_VOLUME_NAME)
+                })
+            });
+        if present != Some(&expected) {
+            return Ok(false);
+        }
     }
 
     if config.capture_mode != CaptureMode::Iptables {
@@ -1381,6 +1657,24 @@ can inject the new shape"
     if named_container(pod, "/spec/initContainers", SIDECAR_CONTAINER_NAME).is_some() {
         return Err(
             "pod spec already defines reserved init container name ferrum-edge; refusing injection"
+                .to_string(),
+        );
+    }
+
+    if config.spire_agent_socket.is_some()
+        && pod
+            .pointer("/spec/volumes")
+            .and_then(Value::as_array)
+            .is_some_and(|volumes| {
+                volumes.iter().any(|volume| {
+                    volume.get("name").and_then(Value::as_str)
+                        == Some(SPIRE_AGENT_SOCKET_VOLUME_NAME)
+                })
+            })
+    {
+        return Err(
+            "pod spec already defines reserved volume name ferrum-spire-agent-socket; \
+refusing injection"
                 .to_string(),
         );
     }
@@ -1604,6 +1898,17 @@ fn sidecar_env(
         json!({"name": "FERRUM_MESH_CAPTURE_MODE", "value": format!("{:?}", config.capture_mode).to_ascii_lowercase()}),
         json!({"name": "FERRUM_MESH_WORKLOAD_SPIFFE_ID", "value": workload_spiffe_id(config, pod, namespace)}),
     ];
+    // Identity source (issue #7860). The SPIFFE ID above is only the identity
+    // the sidecar must hold; without an identity source mesh startup refuses to
+    // run. With a configured SPIRE Agent socket the sidecar fetches its SVID
+    // over the Workload API from the volume `sidecar_container` mounts.
+    if let Some(spire) = &config.spire_agent_socket {
+        env.push(json!({"name": "FERRUM_MESH_CA_BACKEND", "value": "spire_agent"}));
+        env.push(json!({
+            "name": "FERRUM_MESH_SPIRE_AGENT_SOCKET",
+            "value": escape_kubernetes_env_value(&spire.socket_path())
+        }));
+    }
     // Sidecar UDP capture is ENABLED (#1808): the init container installs the UDP
     // TPROXY rules (see `capture_config`) and the mesh runtime binds the UDP
     // listener for Sidecar, so push the runtime-enable env (and the TPROXY mark,
@@ -1665,6 +1970,28 @@ fn sidecar_env(
             }
         }));
     }
+    // Key id for a trust-bundle control plane (issue #7860): the CP selects the
+    // verifying credential by `kid` and refuses a token without one.
+    match &config.jwt_key_id {
+        Some(JwtKeyIdSource::Static(kid)) => {
+            env.push(json!({
+                "name": "FERRUM_CP_DP_GRPC_JWT_KEY_ID",
+                "value": escape_kubernetes_env_value(kid)
+            }));
+        }
+        Some(JwtKeyIdSource::SecretKey(secret_ref)) => {
+            env.push(json!({
+                "name": "FERRUM_CP_DP_GRPC_JWT_KEY_ID",
+                "valueFrom": {
+                    "secretKeyRef": {
+                        "name": secret_ref.name,
+                        "key": secret_ref.key
+                    }
+                }
+            }));
+        }
+        None => {}
+    }
     env
 }
 
@@ -1688,7 +2015,7 @@ fn sidecar_container(
     } else {
         json!({"drop": ["ALL"]})
     };
-    json!({
+    let mut container = json!({
         "name": "ferrum-edge",
         "image": config.sidecar_image,
         "imagePullPolicy": "IfNotPresent",
@@ -1725,7 +2052,72 @@ fn sidecar_container(
             SIDECAR_READINESS_PROBE_FAILURE_THRESHOLD,
         ),
         "env": sidecar_env(config, pod, namespace, app_probes)
-    })
+    });
+    if let Some(spire) = &config.spire_agent_socket
+        && let Some(object) = container.as_object_mut()
+    {
+        object.insert(
+            "volumeMounts".to_string(),
+            json!([{
+                "name": SPIRE_AGENT_SOCKET_VOLUME_NAME,
+                "mountPath": spire.mount_path,
+                "readOnly": true
+            }]),
+        );
+    }
+    container
+}
+
+/// Escape a literal for a container `env[].value`. Kubernetes expands
+/// `$(VAR)` references in that field and reduces `$$` to `$`, so a literal `$`
+/// is written as `$$` to reach the process unchanged.
+fn escape_kubernetes_env_value(value: &str) -> String {
+    value.replace('$', "$$")
+}
+
+/// The pod volume that carries the SPIRE Agent socket (issue #7860).
+fn spire_agent_socket_volume(spire: &SpireAgentSocketConfig) -> Value {
+    match &spire.source {
+        SpireAgentSocketSource::HostPath(path) => json!({
+            "name": SPIRE_AGENT_SOCKET_VOLUME_NAME,
+            "hostPath": {"path": path, "type": "Directory"}
+        }),
+        SpireAgentSocketSource::CsiDriver(driver) => json!({
+            "name": SPIRE_AGENT_SOCKET_VOLUME_NAME,
+            "csi": {"driver": driver, "readOnly": true}
+        }),
+    }
+}
+
+fn add_spire_agent_socket_volume(
+    pod: &Value,
+    spire: &SpireAgentSocketConfig,
+    patch: &mut Vec<JsonPatchOperation>,
+) -> Result<(), String> {
+    let volume = spire_agent_socket_volume(spire);
+    match pod.pointer("/spec/volumes") {
+        None => {
+            patch.push(JsonPatchOperation {
+                op: "add",
+                path: "/spec/volumes".to_string(),
+                value: Some(json!([volume])),
+            });
+            Ok(())
+        }
+        Some(Value::Array(_)) => {
+            patch.push(JsonPatchOperation {
+                op: "add",
+                path: "/spec/volumes/-".to_string(),
+                value: Some(volume),
+            });
+            Ok(())
+        }
+        Some(_) => Err(
+            "pod spec.volumes is not an array; refusing injection rather than emitting a \
+patch Kubernetes would reject"
+                .to_string(),
+        ),
+    }
 }
 
 /// Exec probe against loopback admin `/health` (not `/live`). Mesh sets
@@ -2395,6 +2787,8 @@ mod tests {
                 name: "ferrum-edge-secrets".to_string(),
                 key: "cp-dp-grpc-jwt-secret".to_string(),
             }),
+            jwt_key_id: None,
+            spire_agent_socket: None,
             sidecar_resources: default_sidecar_resources(),
             init_resources: default_init_resources(),
             require_annotation,

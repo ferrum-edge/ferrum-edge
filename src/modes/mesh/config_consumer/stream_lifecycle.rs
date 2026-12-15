@@ -297,6 +297,17 @@ pub enum MeshStreamAttempt {
     /// exact budget an operator must raise. The rotate-and-retry disposition is
     /// the same, because another configured CP replica may still have capacity.
     AdmissionRefused,
+    /// The control plane answered the subscribe RPC with `UNAUTHENTICATED` or
+    /// `PERMISSION_DENIED`: it refused this data plane's credential (a CP/DP
+    /// JWT signed with the wrong secret, an expired token, or a namespace the
+    /// token is not bound to) (issue #7760).
+    ///
+    /// Distinct from [`Self::TransportFailure`] for the same reason as
+    /// [`Self::AdmissionRefused`]: the control plane is alive and answering, and
+    /// calling the refusal a transport failure points the operator at the
+    /// network instead of the credential. Same rotate-and-retry disposition:
+    /// another configured CP may hold a different secret during a rotation.
+    AuthRejected,
 }
 
 impl MeshStreamAttempt {
@@ -318,6 +329,7 @@ impl MeshStreamAttempt {
             Self::HeartbeatSilenceTimeout => "heartbeat_silence_timeout",
             Self::PolicyRejected => "policy_rejected",
             Self::AdmissionRefused => "admission_refused",
+            Self::AuthRejected => "auth_rejected",
         }
     }
 
@@ -381,6 +393,13 @@ impl MeshStreamAttempt {
             // grow the bounded backoff, so a saturated control plane is not
             // hammered by the whole refused fleet at the initial delay.
             Self::AdmissionRefused => MeshStreamDisposition {
+                advance_endpoint: true,
+                increase_backoff: true,
+            },
+            // Same as an admission refusal: rotate (another CP may accept the
+            // credential mid-rotation) and grow the bounded backoff, so a fleet
+            // with a wrong secret does not hammer the control plane.
+            Self::AuthRejected => MeshStreamDisposition {
                 advance_endpoint: true,
                 increase_backoff: true,
             },
