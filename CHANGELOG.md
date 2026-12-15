@@ -321,6 +321,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Documented that a client `grpc-timeout` replaces `backend_read_timeout_ms`
+  on streamed native gRPC (#7810).** The client deadline alone bounds a
+  streamed upload's header wait, and a streamed response has no per-frame idle
+  bound under it, so a very long client deadline keeps a stalled backend
+  stream open.
+  `docs/configuration.md` and the `grpc_deadline` section of `docs/plugins.md`
+  now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
+  unchanged.
+
 - **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
   policies of their destination.** With
   `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges
