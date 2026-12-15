@@ -2329,9 +2329,9 @@ pub(crate) struct StreamingH2BodyRegime {
 
 /// Decide the streaming regime for a `StreamingH2` response body.
 ///
-/// HTTP/2 and native-gRPC bodies keep `grpc_streaming_response_deadline`: under
-/// a client deadline the absolute deadline replaces the per-frame bound, and no
-/// coalesce window applies. An HTTP/1.x backend body on this arm — the direct
+/// HTTP/2 and native-gRPC bodies keep `grpc_streaming_response_deadline`: the
+/// per-frame bound stays armed and a client deadline adds an absolute ceiling
+/// (issue #7810), and no coalesce window applies. An HTTP/1.x backend body on this arm — the direct
 /// HTTP/1.1 pool, Unix-socket and HBONE inner dispatch — keeps what the reqwest
 /// HTTP/1.1 arm does (#5588) while `FERRUM_POOL_HTTP1_DIRECT` is on: the
 /// per-frame bound stays armed beside the absolute deadline, and the operator's
@@ -46639,10 +46639,10 @@ async fn handle_proxy_request_inner(
                 // gRPC streaming body deadline (issue #1649): a client
                 // `grpc-timeout` is an end-to-end RPC deadline, honored as an
                 // ABSOLUTE deadline (`grpc_total_deadline`) anchored at request
-                // receipt (`start_time`); without one, `response_read_timeout_ms`
-                // applies per frame. See `grpc_streaming_response_deadline` —
-                // shared with the mesh-mTLS `StreamingH2` relay so the two
-                // regimes cannot drift.
+                // receipt (`start_time`); `response_read_timeout_ms` applies per
+                // frame with or without one (issue #7810). See
+                // `grpc_streaming_response_deadline` — shared with the mesh-mTLS
+                // `StreamingH2` relay so the two regimes cannot drift.
                 //
                 // Seal the native-gRPC trailer boundary captured before
                 // `after_proxy` ran. `response_headers` above is exactly the map
@@ -51566,12 +51566,11 @@ async fn handle_proxy_request_inner(
             // idle (`backend_read_timeout_ms`) regime — no client end-to-end
             // gRPC deadline applies (issue #1649). A NATIVE-gRPC response
             // (the mesh-mTLS relay — the only native-gRPC route into this
-            // arm) instead honors the request's typed ABSOLUTE deadline,
-            // anchored at receipt before plugin work, with per-frame idle
-            // disabled — `grpc_streaming_response_deadline` is the same
-            // helper the direct gRPC pool's streaming arm uses, falling back
-            // to the effective per-target `backend_read_timeout_ms` when the
-            // client set no deadline.
+            // arm) also honors the request's typed ABSOLUTE deadline,
+            // anchored at receipt before plugin work, beside the per-frame idle
+            // bound (issue #7810) — `grpc_streaming_response_deadline` is the
+            // same helper the direct gRPC pool's streaming arm uses, with the
+            // effective per-target `backend_read_timeout_ms` as the idle bound.
             let effective_h2_read_timeout_ms =
                 streaming_h2_read_timeout_ms.unwrap_or(proxy.backend_read_timeout_ms);
             // See `streaming_h2_body_regime`: an HTTP/1.x backend body keeps the
@@ -68080,12 +68079,12 @@ async fn proxy_to_backend_mesh_mtls(
     // `grpc_deadline` plugin is installed). Do NOT re-parse the relative
     // header here — that would re-arm a fresh full budget after gateway
     // elapsed time and on every retry. Timeout regimes mirror the direct pool:
-    //  * NATIVE gRPC (streams) — `streaming_effective_timeout_ms` semantics
-    //    for `send_request` (upload + response-header wait): the client
-    //    deadline UNCAPPED (it is the end-to-end budget, explicitly covering
-    //    large uploads), falling back to `backend_read_timeout_ms` when the
-    //    client set none. The response-BODY absolute deadline is applied by
-    //    the caller's `StreamingH2` arm via `grpc_streaming_response_deadline`.
+    //  * NATIVE gRPC (streams) — for `send_request` (upload + response-header
+    //    wait): the client deadline UNCAPPED (it is the end-to-end budget,
+    //    explicitly covering large uploads), falling back to
+    //    `backend_read_timeout_ms` when the client set none. The response-BODY
+    //    absolute deadline and per-frame idle bound are applied by the
+    //    caller's `StreamingH2` arm via `grpc_streaming_response_deadline`.
     //  * TRANSLATED gRPC-Web selected for buffering by another response policy
     //    — the buffered-path regime (F11): the client deadline is CAPPED by
     //    `backend_read_timeout_ms`, as ONE absolute deadline shared by

@@ -7405,16 +7405,17 @@ where
     B::Error: std::error::Error + Send + Sync + 'static,
 {
     // Bound the backend read so a backend that sends headers then stalls cannot
-    // pin the streaming relay indefinitely. Two mutually-exclusive regimes
-    // (issue #1649): `total_deadline` (a client `grpc-timeout`) is an ABSOLUTE
-    // end-to-end deadline via `TotalDeadlineBody`; otherwise `read_timeout_ms`
-    // (`backend_read_timeout_ms`) is a PER-FRAME idle timeout via
-    // `IdleReadTimeoutBody`. Either deadline wraps the coalescer (not the raw
-    // body inside it): the coalescer only reports `Pending` once it has no
-    // buffered frame left to flush AND the backend is pending, so a per-frame
-    // idle deadline measures genuine backend-read waits and never fires while a
+    // pin the streaming relay indefinitely. Two bounds, either or both armed:
+    // `read_timeout_ms` (`backend_read_timeout_ms`) is a PER-FRAME idle timeout
+    // via `IdleReadTimeoutBody`, and `total_deadline` (a client `grpc-timeout`,
+    // issue #1649) is an ABSOLUTE end-to-end deadline via `TotalDeadlineBody`
+    // around it. A client deadline never disarms the operator's idle bound
+    // (issue #7810). The idle deadline wraps the coalescer (not the raw body
+    // inside it): the coalescer only reports `Pending` once it has no buffered
+    // frame left to flush AND the backend is pending, so a per-frame idle
+    // deadline measures genuine backend-read waits and never fires while a
     // sub-target frame is buffered waiting on a slow downstream client. Only
-    // the terminal-error flush hold sits outside the deadline.
+    // the terminal-error flush hold sits outside the deadlines.
     coalescing_h2_body_strip_hop_by_hop_trailers_with_flush(
         body,
         content_length,
@@ -7449,9 +7450,14 @@ where
     wrap_h2_deadline_and_error_hold(coalescing, read_timeout_ms, total_deadline)
 }
 
+/// The boxed streaming body [`ProxyBody::streaming`] takes.
+type StreamingBoxBody =
+    Pin<Box<dyn http_body::Body<Data = Bytes, Error = ProxyBodyError> + Send + 'static>>;
+
 /// Outer wrappers for a committed coalescing direct-H2/gRPC streaming body:
-/// one of the two mutually-exclusive backend deadlines (issue #1649), then
-/// [`FlushBeforeTerminalError`] around it.
+/// the per-frame idle `backend_read_timeout_ms` bound (`0` skips it), the
+/// client's absolute RPC deadline around it when there is one (issues #1649,
+/// #7810), then [`FlushBeforeTerminalError`] around both.
 fn wrap_h2_deadline_and_error_hold<B>(
     body: B,
     read_timeout_ms: u64,
@@ -7462,9 +7468,17 @@ where
 {
     if let Some(deadline) = total_deadline {
         let state = ClientGrpcDeadlineState::new();
-        let (timed, pump) = client_grpc_deadline_body(body, deadline, None, &state);
-        let held = FlushBeforeTerminalError::new(timed);
-        ProxyBody::streaming(Box::pin(held)).with_client_grpc_deadline_state(state, pump)
+        let (held, pump) = if read_timeout_ms > 0 {
+            let idle = IdleReadTimeoutBody::new(body, read_timeout_ms);
+            let (timed, pump) = client_grpc_deadline_body(idle, deadline, None, &state);
+            let held: StreamingBoxBody = Box::pin(FlushBeforeTerminalError::new(timed));
+            (held, pump)
+        } else {
+            let (timed, pump) = client_grpc_deadline_body(body, deadline, None, &state);
+            let held: StreamingBoxBody = Box::pin(FlushBeforeTerminalError::new(timed));
+            (held, pump)
+        };
+        ProxyBody::streaming(held).with_client_grpc_deadline_state(state, pump)
     } else {
         wrap_idle_read_timeout_and_error_hold(body, read_timeout_ms)
     }
@@ -7570,15 +7584,25 @@ where
     // direct body directly — `Strip` forwards frames without buffering. Both
     // `TotalDeadlineBody` (absolute client `grpc-timeout`, issue #1649) and
     // `IdleReadTimeoutBody` (per-frame `backend_read_timeout_ms`) already yield
-    // `BoxError`, so no `map_err` is needed in those branches. The
+    // `BoxError`, so no `map_err` is needed in those branches. Under a client
+    // deadline the idle bound stays armed inside it (issue #7810). The
     // terminal-error flush hold wraps each branch outermost, outside the
     // deadline.
     if let Some(deadline) = total_deadline {
         let state = ClientGrpcDeadlineState::new();
-        let (timed, pump) = client_grpc_deadline_body(direct, deadline, None, &state);
-        let stripped = StripHopByHopTrailers::with_trailer_governor(timed, trailer_governor);
-        let held = FlushBeforeTerminalError::new(stripped);
-        ProxyBody::streaming(Box::pin(held)).with_client_grpc_deadline_state(state, pump)
+        let (held, pump) = if read_timeout_ms > 0 {
+            let idle = IdleReadTimeoutBody::new(direct, read_timeout_ms);
+            let (timed, pump) = client_grpc_deadline_body(idle, deadline, None, &state);
+            let stripped = StripHopByHopTrailers::with_trailer_governor(timed, trailer_governor);
+            let held: StreamingBoxBody = Box::pin(FlushBeforeTerminalError::new(stripped));
+            (held, pump)
+        } else {
+            let (timed, pump) = client_grpc_deadline_body(direct, deadline, None, &state);
+            let stripped = StripHopByHopTrailers::with_trailer_governor(timed, trailer_governor);
+            let held: StreamingBoxBody = Box::pin(FlushBeforeTerminalError::new(stripped));
+            (held, pump)
+        };
+        ProxyBody::streaming(held).with_client_grpc_deadline_state(state, pump)
     } else if read_timeout_ms > 0 {
         let timed = IdleReadTimeoutBody::new(direct, read_timeout_ms);
         let stripped = StripHopByHopTrailers::with_trailer_governor(timed, trailer_governor);
@@ -9469,6 +9493,87 @@ mod tests {
             trailer_map.get("connection").is_none(),
             "hop-by-hop name stripped before reaching Coalescing",
         );
+    }
+
+    /// Issue #7810: a client RPC deadline is an absolute ceiling beside the
+    /// operator's per-frame idle bound, never a replacement for it. A backend
+    /// that sent headers and then stalls is cut at `backend_read_timeout_ms`
+    /// even when the client deadline is an hour away, on both the coalescing
+    /// and the direct streaming gRPC constructors.
+    #[tokio::test(start_paused = true)]
+    async fn grpc_streamed_response_keeps_idle_bound_under_a_long_client_deadline() {
+        use http_body_util::BodyExt;
+        fn stalled_backend() -> http_body_util::StreamBody<
+            futures_util::stream::Pending<Result<Frame<Bytes>, std::io::Error>>,
+        > {
+            http_body_util::StreamBody::new(futures_util::stream::pending())
+        }
+        for direct in [false, true] {
+            let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
+            let deadline = Some(ClientGrpcResponseDeadline::new(far, None));
+            let mut body = if direct {
+                direct_streaming_h2_body_strip_hop_by_hop_trailers(
+                    stalled_backend(),
+                    None,
+                    100,
+                    deadline,
+                    None,
+                )
+            } else {
+                coalescing_h2_body_strip_hop_by_hop_trailers(
+                    stalled_backend(),
+                    None,
+                    1024,
+                    100,
+                    deadline,
+                    None,
+                )
+            };
+            let started = tokio::time::Instant::now();
+            let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+                .await
+                .unwrap_or_else(|_| {
+                    panic!("direct={direct}: the idle bound must fire before the client deadline")
+                })
+                .expect("a terminal frame");
+            let error = frame.expect_err("a stalled backend read is an error");
+            let io = error
+                .downcast_ref::<std::io::Error>()
+                .unwrap_or_else(|| panic!("direct={direct}: unexpected error {error}"));
+            assert_eq!(io.kind(), std::io::ErrorKind::TimedOut, "direct={direct}");
+            assert_eq!(
+                started.elapsed(),
+                Duration::from_millis(100),
+                "direct={direct}: cut at backend_read_timeout_ms"
+            );
+        }
+    }
+
+    /// `0` stays the operator's opt-out under a client deadline: only the
+    /// absolute deadline bounds the stalled stream.
+    #[tokio::test(start_paused = true)]
+    async fn grpc_streamed_response_zero_read_timeout_leaves_only_the_client_deadline() {
+        use http_body_util::BodyExt;
+        let at = tokio::time::Instant::now() + Duration::from_secs(5);
+        let mut body = coalescing_h2_body_strip_hop_by_hop_trailers(
+            http_body_util::StreamBody::new(futures_util::stream::pending::<
+                Result<Frame<Bytes>, std::io::Error>,
+            >()),
+            None,
+            1024,
+            0,
+            Some(ClientGrpcResponseDeadline::new(at, None)),
+            None,
+        );
+        let started = tokio::time::Instant::now();
+        let frame = tokio::time::timeout(Duration::from_secs(10), body.frame())
+            .await
+            .expect("the client deadline bounds the stream")
+            .expect("a terminal frame")
+            .expect("before any DATA the deadline is DEADLINE_EXCEEDED trailers");
+        let trailers = frame.into_trailers().expect("deadline trailers");
+        assert_eq!(trailers.get("grpc-status").unwrap(), "4");
+        assert_eq!(started.elapsed(), Duration::from_secs(5));
     }
 
     #[tokio::test]

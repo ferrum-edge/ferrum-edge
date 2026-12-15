@@ -576,14 +576,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
-- **Documented that a client `grpc-timeout` replaces `backend_read_timeout_ms`
-  on streamed native gRPC (#7810).** The client deadline alone bounds a
-  streamed upload's header wait, and a streamed response has no per-frame idle
-  bound under it, so a very long client deadline keeps a stalled backend
-  stream open.
-  `docs/configuration.md` and the `grpc_deadline` section of `docs/plugins.md`
-  now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
-  unchanged.
+- **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on
+  streamed native gRPC (#7810).** On the fully streamed path (no retry, no
+  body plugins) a client RPC deadline disarmed the operator's read bound, so
+  an unauthenticated client sending `grpc-timeout: 99999999H` could hold a
+  stalled backend stream open indefinitely. The deadline is now an absolute
+  ceiling beside the bound, as on the buffered path:
+  - the response-header wait is still bounded by the client deadline alone
+    while the request upload is open (a budgeted large upload is not cut), and
+    by `backend_read_timeout_ms` as well from the moment the upload ends;
+  - every streamed native gRPC response (direct HTTP/2 pool, sidecar
+    mesh-mTLS, the HTTP/3-frontend bridge and native HTTP/3 backends) keeps
+    the per-frame idle bound under a client deadline;
+  - the operator fallback no longer reads a raw `grpc-timeout` the gateway did
+    not accept as the deadline (a repeated header folds to an unparseable
+    value, but its first line used to become the bound).
+
+  **Behaviour change:** a streamed gRPC response whose frames are more than
+  `backend_read_timeout_ms` apart (default 30 s) is now cut even when the
+  client set a longer deadline, as it already was without one. Raise
+  `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
+  server or bidirectional streams. The sidecar mesh-mTLS and native HTTP/3
+  response-header waits still use the client deadline alone; cap it with
+  `grpc_deadline.max_deadline_ms` there.
 
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,

@@ -12960,8 +12960,10 @@ where
     // opt-out long-lived SSE routes rely on, so an unconditional `Sleep` cost
     // every such relay timer state and a clock read for a timer it can never
     // poll. The enabled path is unchanged. `.max(1)` is gone — the active flag
-    // already proves the value is nonzero.
-    let read_timeout_active = response_read_timeout_ms > 0 && grpc_deadline_at.is_none();
+    // already proves the value is nonzero. A client RPC deadline does not
+    // disarm it (issue #7810): the deadline arm below is an additional absolute
+    // ceiling, and it wins a tie because it is polled first.
+    let read_timeout_active = response_read_timeout_ms > 0;
     let read_deadline = read_timeout_active
         .then(|| tokio::time::sleep(std::time::Duration::from_millis(response_read_timeout_ms)));
     tokio::pin!(read_deadline);

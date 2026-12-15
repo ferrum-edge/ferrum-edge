@@ -17519,12 +17519,12 @@ async fn dispatch_grpc_native_h3(
     let flush_timer = tokio::time::sleep(flush_interval);
     tokio::pin!(flush_timer);
     let backend_read_timeout_ms = proxy.backend_read_timeout_ms;
-    // Per-frame idle guard, DISABLED when the client set a `grpc-timeout`: in that
-    // regime the absolute `grpc_deadline_sleep` is the only response-phase bound,
-    // so a server-streaming RPC may idle up to the client deadline rather than
-    // being aborted after the shorter `backend_read_timeout_ms` (matching the H2
-    // path's switch to `TotalDeadlineBody`).
-    let read_timeout_active = backend_read_timeout_ms > 0 && !client_deadline_present;
+    // Per-frame idle guard. A client `grpc-timeout` does not disarm it (issue
+    // #7810): the absolute `grpc_deadline_sleep` is an additional ceiling, polled
+    // first so it owns a tie, never a replacement for the operator's stall guard
+    // (matching the H2 path, which stacks `TotalDeadlineBody` over the idle
+    // bound).
+    let read_timeout_active = backend_read_timeout_ms > 0;
     let read_deadline = tokio::time::sleep(std::time::Duration::from_millis(
         backend_read_timeout_ms.max(1),
     ));
@@ -18120,13 +18120,12 @@ async fn dispatch_grpc_native_h3(
             // forward the sanitized trailers (or FIN if none survive). The wait is
             // bounded by whichever is sooner: the per-frame `backend_read_timeout_ms`
             // (like the plain trailer-finish helper) or the absolute gRPC deadline.
-            // Per-frame backend read timeout for the trailer wait — DISABLED under
-            // a client `grpc-timeout` so only the absolute deadline bounds it (same
-            // regime switch as the body loop's `read_timeout_active`).
-            let trailer_read_at =
-                (backend_read_timeout_ms > 0 && !client_deadline_present).then(|| {
-                    tokio::time::Instant::now() + Duration::from_millis(backend_read_timeout_ms)
-                });
+            // Per-frame backend read timeout for the trailer wait, armed under a
+            // client `grpc-timeout` too (issue #7810; same rule as the body
+            // loop's `read_timeout_active`). The earlier bound owns the expiry.
+            let trailer_read_at = (backend_read_timeout_ms > 0).then(|| {
+                tokio::time::Instant::now() + Duration::from_millis(backend_read_timeout_ms)
+            });
             let protocol_trailer_at: Option<tokio::time::Instant> =
                 match (grpc_deadline_at, trailer_read_at) {
                     (Some(deadline), Some(read)) => Some(deadline.min(read)),
