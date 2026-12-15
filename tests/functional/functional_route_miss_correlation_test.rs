@@ -172,10 +172,13 @@ async fn functional_route_miss_correlation_echoes_and_logs_on_h1_h2_h3() {
             );
             if content_type == Some("application/grpc") {
                 let grpc_status = headers.get("grpc-status").unwrap().to_str().unwrap();
-                assert_ne!(grpc_status, "0", "unmatched RPC must fail");
-                if protocol == "h3" {
-                    assert_eq!(grpc_status, "5", "preserve native H3 NOT_FOUND signalling");
-                }
+                // A route miss is UNIMPLEMENTED (12) on every frontend: the
+                // shared HTTP 404 -> gRPC mapping, which HTTP/3 now uses too
+                // (issue #7825).
+                assert_eq!(
+                    grpc_status, "12",
+                    "{protocol} native gRPC route miss must answer UNIMPLEMENTED"
+                );
             }
             let id = headers
                 .get("x-request-id")
