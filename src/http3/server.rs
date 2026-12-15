@@ -24740,16 +24740,18 @@ mod h3_grpc_post_upload_read_bound_tests {
         assert_eq!(started.elapsed(), Duration::from_millis(100));
 
         // No operator bound, or one at/after the client deadline: never fires.
-        for (read, deadline) in [
-            (None, Some(far)),
-            (
-                Some(100),
-                Some(tokio::time::Instant::now() + Duration::from_millis(50)),
-            ),
+        for (read, deadline_after) in [
+            (None, Duration::from_secs(3_600)),
+            (Some(100), Duration::from_millis(100)),
+            (Some(100), Duration::from_millis(50)),
         ] {
+            let ended = H3GrpcUploadState::new();
+            ended.mark_complete();
+            let deadline = Some(tokio::time::Instant::now() + deadline_after);
+            assert_eq!(ended.post_upload_read_at(read, deadline), None);
             let waited = tokio::time::timeout(
                 Duration::from_secs(60),
-                h3_grpc_post_upload_read_bound(&upload, read, deadline),
+                h3_grpc_post_upload_read_bound(&ended, read, deadline),
             )
             .await;
             assert!(waited.is_err());
