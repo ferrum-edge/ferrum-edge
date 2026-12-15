@@ -41,13 +41,14 @@ use super::configsync_lifecycle::{
     AppliedSnapshotAuthority, CONFIGSYNC_HTTP2_KEEPALIVE_INTERVAL_SECS,
     CONFIGSYNC_HTTP2_KEEPALIVE_TIMEOUT_SECS, CONFIGSYNC_TCP_KEEPALIVE_SECS,
     ConfigSyncAttemptOutcome, ConfigSyncDivergenceMetrics, ConfigSyncStreamTimings,
-    DeltaRejectionKind, DeltaRejectionStreamDisposition, FullSnapshotStreamDisposition,
-    GatewayTrustEquivalenceState, MultiCpBackoffState, SnapshotFailureStreamDisposition,
-    SubscriptionApplyState, advance_authority_from_committed, advance_multi_cp_backoff,
-    authoritative_snapshot_payload_matches, check_config_sync_build_identity,
-    check_peer_version_compatibility, config_sync_build_identity, connection_error_outcome,
-    delta_rejection_stream_disposition, evaluate_delta_against_subscription_base,
-    evaluate_delta_authority, evaluate_snapshot_clock_skew, full_snapshot_stream_disposition,
+    CpSourceFailoverState, DeltaRejectionKind, DeltaRejectionStreamDisposition,
+    FullSnapshotStreamDisposition, GatewayTrustEquivalenceState, MultiCpBackoffState,
+    SnapshotFailureStreamDisposition, SubscriptionApplyState, advance_authority_from_committed,
+    advance_multi_cp_backoff, authoritative_snapshot_payload_matches,
+    check_config_sync_build_identity, check_peer_version_compatibility, config_sync_build_identity,
+    connection_error_outcome, delta_rejection_stream_disposition,
+    evaluate_delta_against_subscription_base, evaluate_delta_authority,
+    evaluate_snapshot_clock_skew, full_snapshot_stream_disposition,
     gateway_trust_equivalence_state, grow_backoff_after_failure_sleep, heartbeat_frame_admissible,
     reconcile_snapshot_version, record_applied_gateway_trust,
     resolve_authority_trust_after_snapshot, resource_delta_advances_authority,
@@ -1048,6 +1049,7 @@ pub async fn start_dp_client_with_stream_timings(
     );
 
     let mut backoff = MultiCpBackoffState::new();
+    let mut source_failover = CpSourceFailoverState::new();
     let mut last_tls_revision = tls_reload
         .as_ref()
         .map(|reload| *reload.revision_rx.borrow())
@@ -1115,6 +1117,7 @@ pub async fn start_dp_client_with_stream_timings(
 
         let cp_url = &cp_urls[backoff.current_cp_index];
         let is_primary = backoff.current_cp_index == 0;
+        source_failover.note_attempt(backoff.current_cp_index);
         let is_fallback = !is_primary && cp_count > 1;
 
         if is_fallback {
@@ -1154,6 +1157,8 @@ pub async fn start_dp_client_with_stream_timings(
             divergence_metrics.as_ref(),
             readiness_signal.clone(),
             timings,
+            cp_count,
+            &mut source_failover,
         )
         .await;
 
@@ -1276,6 +1281,49 @@ pub async fn start_dp_client_with_stream_timings(
                 // forever and prevent the configured age bound from latching.
                 update_state_disconnected(&connection_state, cp_url, is_primary, false);
                 ConfigSyncAttemptOutcome::ResyncAfterAcceptedConfig
+            }
+            Ok(DpStreamEnd::CpSourceUnavailable { reprobe }) => {
+                // The CP is alive but serving cached configuration because it
+                // cannot reach its own source (issue #7639). Look for a CP that
+                // can. Authority is retained (`reconnecting`): the stale bound
+                // keeps measuring from that CP's last source sync, so leaving
+                // neither extends nor shortens it.
+                if reprobe {
+                    info!(
+                        "Every CP reported an unavailable configuration source; re-probing \
+                         the other CPs after {}s on CP [{}/{}] ({})",
+                        timings.source_reprobe.as_secs(),
+                        backoff.current_cp_index + 1,
+                        cp_count,
+                        sanitize_startup_cause(format!("{cp_url:?}"), &[])
+                    );
+                    source_failover.reset();
+                } else {
+                    warn!(
+                        "CP [{}/{}] ({}) reports its configuration source is unavailable and \
+                         is serving cached configuration; failing over to a CP that can reach \
+                         its source",
+                        backoff.current_cp_index + 1,
+                        cp_count,
+                        sanitize_startup_cause(format!("{cp_url:?}"), &[])
+                    );
+                }
+                update_state_disconnected(&connection_state, cp_url, is_primary, true);
+                ConfigSyncAttemptOutcome::CpSourceUnavailable
+            }
+            Ok(DpStreamEnd::CpSourceRecovered) => {
+                // The attached CP can reach its source again, but this DP went
+                // stale while it could not. Only an applied snapshot clears
+                // that, so resubscribe to the same CP for a fresh FULL_SNAPSHOT.
+                info!(
+                    "CP [{}/{}] ({}) reports its configuration source recovered; \
+                     resubscribing for a fresh FULL_SNAPSHOT",
+                    backoff.current_cp_index + 1,
+                    cp_count,
+                    sanitize_startup_cause(format!("{cp_url:?}"), &[])
+                );
+                update_state_disconnected(&connection_state, cp_url, is_primary, true);
+                ConfigSyncAttemptOutcome::IntentionalDisconnect
             }
             Ok(DpStreamEnd::BuildMismatch) => {
                 // The CP runs a different build. It is not an authoritative
@@ -1498,6 +1546,95 @@ enum DpStreamEnd {
     /// A CP frame carried a ConfigSync build identity other than this DP's.
     /// Nothing from the frame is applied; the outer loop backs off.
     BuildMismatch,
+    /// The CP reported that its configuration source is unavailable and
+    /// another CP may still reach its own (issue #7639), or (`reprobe`) every
+    /// CP reported the same and the re-probe interval elapsed. The outer loop
+    /// moves to the next CP without backoff.
+    CpSourceUnavailable { reprobe: bool },
+    /// The CP's source recovered after this DP latched stale while attached to
+    /// it. Resubscribe to the same CP for the FULL_SNAPSHOT that clears it.
+    CpSourceRecovered,
+}
+
+/// Per-stream view of the CP's configuration-source state (issue #7639).
+#[derive(Debug, Default)]
+struct StreamSourceState {
+    /// This stream has carried a frame reporting an unavailable source.
+    stale_seen: bool,
+    /// When to re-probe the other CPs while staying on this source-stale CP.
+    reprobe_at: Option<tokio::time::Instant>,
+    /// This CP reported a reachable source before its FULL_SNAPSHOT applied.
+    /// The previous CP's source staleness is cleared and the failover round
+    /// restarts only once that snapshot is accepted: a CP with a reachable
+    /// source but unusable configuration must neither erase the age of the
+    /// configuration the DP is still serving nor keep the DP cycling away
+    /// from a usable source-stale CP.
+    fresh_source_pending: bool,
+}
+
+/// Apply the configuration-source freshness a CP stamped on an admitted frame
+/// (issue #7639) and decide whether the stream should end.
+///
+/// A CP that reports an unavailable source before this stream applied its
+/// FULL_SNAPSHOT is left for the next CP while [`CpSourceFailoverState`] says
+/// untried CPs remain, without recording its staleness: the DP's
+/// configuration still comes from an earlier stream, so this CP's source says
+/// nothing about it (a failed primary retry must not latch a DP that is
+/// serving a healthy fallback's configuration). Otherwise the staleness is
+/// recorded on the DP freshness tracker before anything from the frame is
+/// applied, so the bound measures from the CP's last successful source sync;
+/// a stream whose own configuration came from this CP still leaves when
+/// untried CPs remain, and when none do the DP stays and re-probes after
+/// `reprobe_after`. A source that recovers after this DP latched stale
+/// triggers a resubscribe.
+fn observe_cp_source_frame(
+    config_source_stale_ms: u64,
+    base_applied: bool,
+    cp_count: usize,
+    source_failover: &mut CpSourceFailoverState,
+    stream: &mut StreamSourceState,
+    reprobe_after: Duration,
+) -> Option<DpStreamEnd> {
+    if config_source_stale_ms == 0 {
+        if base_applied {
+            crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
+            source_failover.reset();
+        } else {
+            stream.fresh_source_pending = true;
+        }
+        stream.reprobe_at = None;
+        if stream.stale_seen && crate::dp_config_freshness::is_stale() {
+            return Some(DpStreamEnd::CpSourceRecovered);
+        }
+        stream.stale_seen = false;
+        return None;
+    }
+    stream.fresh_source_pending = false;
+    if !base_applied && source_failover.should_leave(cp_count) {
+        return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
+    }
+    crate::dp_config_freshness::record_cp_source_status(Duration::from_millis(
+        config_source_stale_ms,
+    ));
+    stream.stale_seen = true;
+    if source_failover.should_leave(cp_count) {
+        return Some(DpStreamEnd::CpSourceUnavailable { reprobe: false });
+    }
+    if cp_count > 1 && stream.reprobe_at.is_none() {
+        stream.reprobe_at = Some(tokio::time::Instant::from_std(
+            source_failover.reprobe_deadline(std::time::Instant::now(), reprobe_after),
+        ));
+    }
+    None
+}
+
+/// Sleep until `deadline`; pend forever without one. The caller's select arm
+/// is also guarded on the deadline being set.
+async fn sleep_until_optional(deadline: Option<tokio::time::Instant>) {
+    match deadline {
+        Some(deadline) => tokio::time::sleep_until(deadline).await,
+        None => std::future::pending::<()>().await,
+    }
 }
 
 async fn wait_for_readiness_then_primary_retry(
@@ -2655,6 +2792,8 @@ pub async fn connect_and_subscribe(
         &ConfigSyncDivergenceMetrics::default(),
         Arc::new(Notify::new()),
         ConfigSyncStreamTimings::production(),
+        1,
+        &mut CpSourceFailoverState::new(),
     )
     .await?
     {
@@ -2665,6 +2804,8 @@ pub async fn connect_and_subscribe(
         | DpStreamEnd::InvalidSubscriptionBase
         | DpStreamEnd::ResyncAfterAcceptedConfig
         | DpStreamEnd::BuildMismatch
+        | DpStreamEnd::CpSourceUnavailable { .. }
+        | DpStreamEnd::CpSourceRecovered
         | DpStreamEnd::TransportFailure { .. } => Ok(()),
     }
 }
@@ -2737,6 +2878,8 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     divergence_metrics: &ConfigSyncDivergenceMetrics,
     readiness_signal: Arc<Notify>,
     timings: ConfigSyncStreamTimings,
+    cp_count: usize,
+    source_failover: &mut CpSourceFailoverState,
 ) -> Result<DpStreamEnd, anyhow::Error> {
     let mut endpoint = configure_configsync_endpoint(Channel::from_shared(cp_url.to_string())?);
 
@@ -2826,6 +2969,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     // accepted snapshot replaces it, and it ends with this stream (the next
     // stream's FULL_SNAPSHOT stages every listener again).
     let mut frontend_tls_retry: Option<FrontendTlsRetry> = None;
+    let mut source_state = StreamSourceState::default();
 
     // Mark connected while preserving last applied-config age and sticky
     // divergence across reconnects (see `DpCpConnectionState::reconnected`).
@@ -2865,6 +3009,9 @@ async fn connect_and_subscribe_with_startup_ready_inner(
             }
             _ = &mut primary_retry_fut, if enable_primary_retry => {
                 return Ok(DpStreamEnd::PrimaryRetry);
+            }
+            _ = sleep_until_optional(source_state.reprobe_at), if source_state.reprobe_at.is_some() => {
+                return Ok(DpStreamEnd::CpSourceUnavailable { reprobe: true });
             }
             msg = stream.message() => {
                 match msg {
@@ -2952,7 +3099,31 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                 version = %sanitize_startup_cause(format!("{:?}", update.version), &[]),
                 "Received ConfigSync heartbeat"
             );
+            if let Some(end) = observe_cp_source_frame(
+                update.config_source_stale_ms,
+                subscription.base_applied,
+                cp_count,
+                source_failover,
+                &mut source_state,
+                timings.source_reprobe,
+            ) {
+                return Ok(end);
+            }
             continue;
+        }
+
+        // Record the CP's source freshness before anything from this frame
+        // applies, so a snapshot from a CP serving cached configuration is
+        // dated at that CP's last source sync (issue #7639).
+        if let Some(end) = observe_cp_source_frame(
+            update.config_source_stale_ms,
+            subscription.base_applied,
+            cp_count,
+            source_failover,
+            &mut source_state,
+            timings.source_reprobe,
+        ) {
+            return Ok(end);
         }
 
         info!(
@@ -3268,6 +3439,14 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                         // its own withdrawals, if any were retryable.
                         frontend_tls_retry = frontend_tls_retry_basis
                             .map(|(config, withdrawn)| FrontendTlsRetry::start(config, withdrawn));
+                        // A CP that reported a reachable source has now also
+                        // delivered usable configuration: clear the previous
+                        // CP's source staleness before this apply is dated,
+                        // and restart the source-failover round (issue #7639).
+                        if std::mem::take(&mut source_state.fresh_source_pending) {
+                            crate::dp_config_freshness::record_cp_source_status(Duration::ZERO);
+                            source_failover.reset();
+                        }
                         update_state_config_received(connection_state);
                         received_config = true;
                         // Watermark is the monotonic value from fencing policy

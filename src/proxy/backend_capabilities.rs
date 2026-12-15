@@ -75,6 +75,16 @@ pub struct PlainHttpCapabilities {
     pub h3: ProtocolSupport,
 }
 
+impl PlainHttpCapabilities {
+    /// Whether plain HTTPS to this target has been seen to work over TCP
+    /// (HTTP/2 or HTTP/1.1), so the reqwest bridge is a usable fallback when
+    /// native HTTP/3 fails.
+    #[inline]
+    pub fn has_proven_tcp_fallback(&self) -> bool {
+        self.h2_tls.is_supported() || self.h1.is_supported()
+    }
+}
+
 impl Default for PlainHttpCapabilities {
     fn default() -> Self {
         Self {
@@ -593,10 +603,18 @@ impl BackendCapabilityRegistry {
     /// the H3 pool and route via the cross-protocol bridge instead of
     /// repeatedly failing against a backend whose QUIC listener rolled back
     /// between refresh cycles.
+    ///
+    /// Also a no-op unless the record proves a TCP fallback (`h2_tls` or `h1`
+    /// `Supported`). The bridge is reqwest over TCP, so for an HTTP/3-only
+    /// target the downgrade cannot help: it would turn one failed request (a
+    /// stream reset, or a peer `H3_MESSAGE_ERROR`) into
+    /// a `502` on every request until the next refresh. Such a target stays on
+    /// HTTP/3 and the next request dials it again.
     pub fn mark_h3_unsupported(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
         let key = capability_key_for_proxy_target(proxy, target);
         if let Some(mut entry) = self.entries.get_mut(&key)
             && !matches!(entry.plain_http.h3, ProtocolSupport::Unsupported)
+            && entry.plain_http.has_proven_tcp_fallback()
         {
             let mut new_record = (**entry).clone();
             new_record.plain_http.h3 = ProtocolSupport::Unsupported;

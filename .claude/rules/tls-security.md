@@ -46,7 +46,7 @@ paths:
 ## TLS Rotation Model
 
 - Most file-based TLS materials are static operational inputs. Cert/key file changes require gateway restart or rolling redeploy unless explicitly listed below.
-- Mesh peer-auth reload is limited to resolved inbound mTLS mode and frontend client CA verifier when `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED=true`. Terminating UDP+DTLS is owner-scoped (issue #3858): a mesh generation reaches only Ferrum-generated `MeshNodeWaypoint` listeners and must never live-swap or seed an ordinary `FERRUM_DTLS_*` listener's identity or client-CA policy, active or created later. There is no process-wide DTLS fanout.
+- Mesh peer-auth reload is limited to resolved inbound mTLS mode and frontend client CA verifier when `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED=true`. With the flag off, the only rebuild is a Sidecar's one-time, tighten-only adoption of its own workload's posture when its startup slice lacked that workload (`mesh.md` → PeerAuthentication And TLS Reload); it never relaxes the posture in force. Terminating UDP+DTLS is owner-scoped (issue #3858): a mesh generation reaches only Ferrum-generated `MeshNodeWaypoint` listeners and must never live-swap or seed an ordinary `FERRUM_DTLS_*` listener's identity or client-CA policy, active or created later. There is no process-wide DTLS fanout.
 - Frontend cert/key live reload is enabled only when `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true`.
 - Frontend watcher covers proxy HTTPS/H2/H3 and admin HTTPS cert/key paths at `FERRUM_FRONTEND_TLS_WATCH_INTERVAL_SECONDS`, default 30s.
 - On validated frontend change, rebuild rustls `ServerConfig`, rerun early-data and kTLS-secret-extraction settings, swap `SharedFrontendTls`, and notify H3 to call `Endpoint::set_server_config`.

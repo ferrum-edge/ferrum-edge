@@ -76,6 +76,14 @@ impl PodKey {
 #[derive(Debug)]
 struct CoreService {
     ports: Vec<ServicePort>,
+    /// Whether each entry of `ports` (same index) is an L4 `protocol: TCP`
+    /// port. `ServicePort.protocol` folds SCTP into `Unknown`, which cannot
+    /// tell a TCP port from an SCTP one sharing its number.
+    port_is_tcp: Vec<bool>,
+    /// `spec.internalTrafficPolicy: Local`: kube-proxy sends in-cluster
+    /// traffic only to Pods on the client's own Node, which Ferrum cannot
+    /// reproduce by dialing Pods directly.
+    node_local_internal_traffic: bool,
     has_selector: bool,
     /// Explicit headless declaration (`spec.clusterIP: "None"` or
     /// `spec.clusterIPs` containing `"None"`). Empty VIP lists alone are not
@@ -252,6 +260,8 @@ enum EndpointSliceBackendKind {
 struct CoreEndpointSlicePort {
     name: Option<String>,
     port: Option<u16>,
+    /// `protocol` is TCP (the Kubernetes default when omitted).
+    tcp: bool,
 }
 
 #[derive(Debug)]
@@ -823,6 +833,7 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
         .map(|ports| ports.as_slice())
         .unwrap_or(&[]);
     let mut service_ports = Vec::new();
+    let mut port_is_tcp = Vec::new();
     for port_entry in ports {
         let Some(raw_port) = port_entry.get("port").and_then(Value::as_u64) else {
             continue;
@@ -845,6 +856,7 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
             name,
             target_port,
         });
+        port_is_tcp.push(l4_protocol_is_tcp(port_entry));
     }
     // Ports that share one number and L4 transport (e.g. `3868/TCP` plus
     // `3868/SCTP`, which has no mesh transport model) would share one
@@ -878,6 +890,9 @@ fn collect_service(acc: &mut K8sAccumulator, object: &K8sObject) -> Result<(), K
         key,
         CoreService {
             ports: service_ports,
+            port_is_tcp,
+            node_local_internal_traffic: string_field(&object.spec, "internalTrafficPolicy")
+                .is_some_and(|policy| policy.eq_ignore_ascii_case("Local")),
             has_selector: super::backend_ref::service_object_has_selector(object),
             is_headless: service_spec_is_headless(&object.spec),
             cluster_ips,
@@ -1004,6 +1019,7 @@ fn collect_endpoint_slice(acc: &mut K8sAccumulator, object: &K8sObject) {
         .into_iter()
         .flatten()
         .filter_map(|port| {
+            let tcp = l4_protocol_is_tcp(port);
             let name = string_field(port, "name")
                 .filter(|name| !name.is_empty())
                 .map(ToOwned::to_owned);
@@ -1015,7 +1031,7 @@ fn collect_endpoint_slice(acc: &mut K8sAccumulator, object: &K8sObject) {
             if name.is_none() && port.is_none() {
                 None
             } else {
-                Some(CoreEndpointSlicePort { name, port })
+                Some(CoreEndpointSlicePort { name, port, tcp })
             }
         })
         .collect();
@@ -1256,38 +1272,152 @@ fn secret_data_decodes_to_bytes<T>(
     predicate(&bytes)
 }
 
+/// Why a Service backendRef produced no EndpointSlice backends, so the caller
+/// dials the Service DNS name instead. Used for the session-persistence
+/// warning, which names the cause (issues #7835, #7846).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ServiceEndpointFallback {
+    PodDiscoveryDisabled,
+    UnknownService,
+    NodeLocalTraffic,
+    NamespaceOutsidePodWatch,
+    UnattributedEndpoints,
+    NoTcpServicePort,
+    NoReadyEndpoint,
+    TooManyEndpoints,
+}
+
+impl ServiceEndpointFallback {
+    /// A fixed, value-free description of the cause.
+    pub(crate) fn reason(self) -> &'static str {
+        match self {
+            Self::PodDiscoveryDisabled => "pod discovery is disabled",
+            Self::UnknownService => "the Service is not known",
+            Self::NodeLocalTraffic => "the Service sets `internalTrafficPolicy: Local`",
+            Self::NamespaceOutsidePodWatch => {
+                "the Service namespace is outside the Pod watch scope"
+            }
+            Self::UnattributedEndpoints => {
+                "an EndpointSlice endpoint of the Service is not attributed to a Pod of its \
+                 namespace"
+            }
+            Self::NoTcpServicePort => "the Service has no TCP port with the backendRef port",
+            Self::NoReadyEndpoint => "no ready EndpointSlice endpoint is known",
+            Self::TooManyEndpoints => {
+                "the Service has more ready endpoints than the per-upstream target limit \
+                 (`MAX_TARGETS_PER_UPSTREAM`, 1000)"
+            }
+        }
+    }
+}
+
+/// Ready EndpointSlice backends for a Gateway API Service backendRef.
+///
+/// Selector-less and headless Services always expand. A selector-backed
+/// ClusterIP Service is normally dialed through its Service DNS name so
+/// kube-proxy picks the Pod; it expands onto its Pods only when
+/// `pin_cluster_ip_endpoints` is set, which the caller does for a rule that
+/// carries session persistence (issues #7835, #7846): a binding to the Service
+/// VIP pins nothing, because kube-proxy chooses a Pod per connection. That
+/// expansion additionally requires the Service's namespace to be inside the
+/// Pod watch scope and the EndpointSlice guard to hold no finding for the
+/// Service, so every dialed address is an attributed Pod of its namespace.
 pub(super) fn endpoint_route_backends_for_service(
     acc: &K8sAccumulator,
     namespace: &str,
     service_name: &str,
     service_port: u16,
     weight: u32,
+    pin_cluster_ip_endpoints: bool,
 ) -> Vec<RouteBackend> {
+    service_endpoint_expansion(
+        acc,
+        namespace,
+        service_name,
+        service_port,
+        weight,
+        pin_cluster_ip_endpoints,
+    )
+    .unwrap_or_default()
+}
+
+/// [`endpoint_route_backends_for_service`] with the reason an empty
+/// expansion fell back to the Service DNS name.
+pub(super) fn service_endpoint_expansion(
+    acc: &K8sAccumulator,
+    namespace: &str,
+    service_name: &str,
+    service_port: u16,
+    weight: u32,
+    pin_cluster_ip_endpoints: bool,
+) -> Result<Vec<RouteBackend>, ServiceEndpointFallback> {
     if !acc.options.pod_discovery_enabled {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::PodDiscoveryDisabled);
     }
     let Some(service_key) = K8sServiceKey::new(namespace.to_string(), service_name.to_string())
     else {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::UnknownService);
     };
     let Some(service) = acc.core.services.get(&service_key) else {
-        return Vec::new();
+        return Err(ServiceEndpointFallback::UnknownService);
     };
-    if service.has_selector && !service.cluster_ips.is_empty() {
-        return Vec::new();
+    let pinned_cluster_ip = service.has_selector && !service.cluster_ips.is_empty();
+    if pinned_cluster_ip {
+        if !pin_cluster_ip_endpoints {
+            // Not a session rule: kube-proxy picks the Pod. No warning names
+            // this case, so the cause is immaterial.
+            return Err(ServiceEndpointFallback::NoReadyEndpoint);
+        }
+        // Dialing Pods directly would bypass the node-local restriction.
+        if service.node_local_internal_traffic {
+            return Err(ServiceEndpointFallback::NodeLocalTraffic);
+        }
+        if !acc.options.includes_pod_namespace(namespace) {
+            return Err(ServiceEndpointFallback::NamespaceOutsidePodWatch);
+        }
+        if !acc
+            .endpoint_slice_guard()
+            .admits_every_route(namespace, service_name)
+        {
+            return Err(ServiceEndpointFallback::UnattributedEndpoints);
+        }
     }
 
-    let service_port_spec = service
+    // An HTTP-family backendRef is TCP: prefer the TCP Service port of that
+    // number over a UDP or SCTP port sharing it (`443/UDP` beside `443/TCP`).
+    let tcp_port_spec = service
         .ports
         .iter()
-        .find(|candidate| candidate.port == service_port);
+        .zip(&service.port_is_tcp)
+        .find(|(candidate, is_tcp)| candidate.port == service_port && **is_tcp)
+        .map(|(candidate, _)| candidate);
+    let service_port_spec = if pinned_cluster_ip {
+        // kube-proxy forwards a ClusterIP Service port only to the slice port
+        // of the same name, so the pinned expansion takes exactly that and
+        // none of the manual-slice fallbacks below.
+        let Some(spec) = tcp_port_spec else {
+            return Err(ServiceEndpointFallback::NoTcpServicePort);
+        };
+        Some(spec)
+    } else {
+        tcp_port_spec.or_else(|| {
+            service
+                .ports
+                .iter()
+                .find(|candidate| candidate.port == service_port)
+        })
+    };
     let mut seen = BTreeSet::new();
     let mut backends = Vec::new();
     for slice in acc.core.endpoint_slices.iter().filter(|slice| {
         slice.service_key == service_key && slice.backend_kind == EndpointSliceBackendKind::Service
     }) {
-        let Some(target_port) = endpoint_backend_port(service_port_spec, service_port, slice)
-        else {
+        let target_port = if pinned_cluster_ip {
+            controller_slice_endpoint_port(service_port_spec, slice, true)
+        } else {
+            endpoint_backend_port(service_port_spec, service_port, slice)
+        };
+        let Some(target_port) = target_port else {
             continue;
         };
         for endpoint in slice.endpoints.iter().filter(|endpoint| endpoint.ready) {
@@ -1296,6 +1426,16 @@ pub(super) fn endpoint_route_backends_for_service(
                     continue;
                 }
                 if seen.insert((address.clone(), target_port)) {
+                    // A single-backend session rule becomes one Upstream
+                    // holding exactly these targets, and every data plane
+                    // refuses a snapshot whose Upstream exceeds the target
+                    // limit. Keep the Service DNS target instead of breaking
+                    // the whole namespace's configuration.
+                    if pinned_cluster_ip
+                        && backends.len() >= crate::config::types::MAX_TARGETS_PER_UPSTREAM
+                    {
+                        return Err(ServiceEndpointFallback::TooManyEndpoints);
+                    }
                     backends.push(RouteBackend {
                         host: address.clone(),
                         port: target_port,
@@ -1308,7 +1448,10 @@ pub(super) fn endpoint_route_backends_for_service(
             }
         }
     }
-    backends
+    if backends.is_empty() {
+        return Err(ServiceEndpointFallback::NoReadyEndpoint);
+    }
+    Ok(backends)
 }
 
 /// Attribute every Service's EndpointSlice endpoints to observed Pods for the
@@ -2039,27 +2182,52 @@ fn service_import_endpoint_port(
     }
 }
 
-fn endpoint_backend_port(
+/// The slice port that carries one Service port: the slice port of the same
+/// name, or a single unnamed slice port for an unnamed Service port. This is
+/// exactly what the EndpointSlice controller writes and what kube-proxy reads.
+///
+/// With `tcp_only`, a slice port of another transport never matches: a stale
+/// UDP slice left over from a Service that changed the port's protocol but
+/// kept its name must not supply the TCP dial port.
+fn controller_slice_endpoint_port(
     service_port_spec: Option<&ServicePort>,
-    service_port: u16,
     slice: &CoreEndpointSlice,
+    tcp_only: bool,
 ) -> Option<u16> {
+    let transport_matches = |port: &CoreEndpointSlicePort| !tcp_only || port.tcp;
     // EndpointSlice port names correspond to Service port names, not named
     // targetPorts (which name container ports). The slice already resolved
     // the container number and is authoritative for direct endpoint dials.
-    let endpoint_port = if let Some(name) = service_port_spec.and_then(|port| port.name.as_deref())
+    if let Some(name) = service_port_spec
+        .and_then(|port| port.name.as_deref())
+        .filter(|name| !name.is_empty())
     {
         slice
             .ports
             .iter()
             .find(|port| port.name.as_deref() == Some(name))
+            .filter(|port| transport_matches(port))
             .and_then(|port| port.port)
     } else {
         match slice.ports.as_slice() {
-            [only] if only.name.is_none() => only.port,
+            [only] if only.name.is_none() && transport_matches(only) => only.port,
             _ => None,
         }
-    };
+    }
+}
+
+/// Whether a Service or EndpointSlice port entry's L4 `protocol` is TCP
+/// (Kubernetes defaults an omitted protocol to TCP).
+fn l4_protocol_is_tcp(port_entry: &Value) -> bool {
+    string_field(port_entry, "protocol").is_none_or(|protocol| protocol.eq_ignore_ascii_case("TCP"))
+}
+
+fn endpoint_backend_port(
+    service_port_spec: Option<&ServicePort>,
+    service_port: u16,
+    slice: &CoreEndpointSlice,
+) -> Option<u16> {
+    let endpoint_port = controller_slice_endpoint_port(service_port_spec, slice, false);
     match service_port_spec.and_then(|port| port.target_port.as_ref()) {
         // Kubernetes also defaults targetPort to the Service port; neither
         // that default nor an explicit number overrides a matching slice.
