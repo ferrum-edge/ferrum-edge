@@ -224,7 +224,7 @@ async fn all_failed_rejection_marks_the_failed_namespace_stale_for_its_dps() {
 /// record the reload's namespace load failures, so a new arm cannot drop them.
 #[test]
 fn every_full_reload_rejection_arm_records_namespace_load_failures() {
-    let source = include_str!("../../src/modes/control_plane.rs");
+    let source = include_str!("../../../src/modes/control_plane.rs");
     let production = source
         .split("\n#[cfg(test)]\nmod tests")
         .next()
