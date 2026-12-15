@@ -33378,8 +33378,10 @@ components:
         A dot-notation body path usable as a `rename` source or destination.
         Array indices are rejected at plugin load time: rename over an array is
         ambiguous (move? swap? overwrite?) and `Vec::remove`'s leftward shift
-        would silently drop a trailing element. Use `remove` + `add` to relocate
-        an array element. An ESCAPED numeric segment (`counts\.0` — a literal
+        would silently drop a trailing element. Body rules cannot reorder an
+        array: `add` never inserts into an array (it skips an occupied index and
+        cannot append), so `remove` + `add` drops the removed element. Replace a
+        known array whole with `update` instead. An ESCAPED numeric segment (`counts\.0` — a literal
         key named `counts.0`) remains valid, so the exclusion applies only to an
         unescaped path whose dot-delimited segments contain a plain integer.
       anyOf:

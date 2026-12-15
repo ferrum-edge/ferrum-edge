@@ -97,6 +97,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     configuration from a control plane to data planes that run an earlier
     release.
 
+- **Transformer docs and the body `rename` diagnostic no longer recommend
+  `remove` + `add` to move an array element (#7734).** Body `add` never
+  inserts into an array: it skips an occupied index and cannot append past the
+  last one, so that composition silently dropped the removed element on both
+  `request_transformer` and `response_transformer`. The guide, the
+  `TransformerBodyRenamePath` schema description and the load-time error now
+  say so and point to replacing a known array whole with `update`. Rule
+  semantics are unchanged.
+
 - **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
   With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
   `GET /mesh/egress-scope` listed, and `POST /mesh/egress-scope/test` admitted,
