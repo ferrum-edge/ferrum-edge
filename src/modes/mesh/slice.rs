@@ -2801,14 +2801,13 @@ impl MeshSlice {
             .iter()
             .filter(|policy| {
                 let waypoint = request.waypoint_name.as_deref();
-                let waypoint_class = waypoint.and_then(|name| {
-                    mesh.waypoint_bindings
-                        .iter()
-                        .find(|binding| {
-                            binding.name == name && binding.namespace == effective_namespace
-                        })
-                        .and_then(|binding| binding.gateway_class_name.as_deref())
+                let waypoint_binding = waypoint.and_then(|name| {
+                    mesh.waypoint_bindings.iter().find(|binding| {
+                        binding.name == name && binding.namespace == effective_namespace
+                    })
                 });
+                let waypoint_class =
+                    waypoint_binding.and_then(|binding| binding.gateway_class_name.as_deref());
                 let waypoint_match = policy_scope_applies_with_waypoint(
                     policy,
                     effective_namespace,
@@ -2822,6 +2821,15 @@ impl MeshSlice {
                         waypoint,
                         effective_namespace,
                     ));
+                // A binding that records no class cannot judge the policy's
+                // GatewayClass arm: carry an enforcing one, so `MeshAuthz::new`
+                // refuses the generation until the class is recorded. With no
+                // binding at all the waypoint admits no destination (see
+                // `narrow_for_service_waypoint`), so the class arm carries
+                // nothing there.
+                let unresolved_class_match = waypoint_binding
+                    .is_some_and(|binding| binding.gateway_class_name.is_none())
+                    && enforces_on_a_waypoint_gateway_class(policy);
                 let candidate_match = (!ambient_udp_policy_candidates.is_empty()
                     && ambient_udp_policy_candidates.iter().any(
                         |(candidate_namespace, labels)| {
@@ -2831,7 +2839,7 @@ impl MeshSlice {
                     || policy_candidate_labels.iter().any(|labels| {
                         policy_scope_applies_to_workload(policy, effective_namespace, *labels)
                     });
-                waypoint_match || candidate_match
+                waypoint_match || unresolved_class_match || candidate_match
             })
             .cloned()
             .collect();
@@ -3917,6 +3925,27 @@ fn target_refs_attach_to_waypoint_services(
     })
 }
 
+/// Whether `policy` targets a `GatewayClass` with an ENFORCING
+/// (`ALLOW`/`DENY`/`CUSTOM`) rule, so it may govern a waypoint whose binding
+/// does not record its class. Every admitted class attachment names a waypoint
+/// class (a supported one, or one another binding records), and an unclassed
+/// waypoint may be of any of them. Such a policy is carried into the slice of
+/// a waypoint whose binding records no class, and `MeshAuthz::new` refuses
+/// that generation for the missing class evidence (the same predicate it and
+/// the xDS carrier check apply). Audit-only policies never change the outcome
+/// and are not carried.
+fn enforces_on_a_waypoint_gateway_class(policy: &MeshPolicy) -> bool {
+    let PolicyScope::TargetRefs { attachments } = &policy.scope else {
+        return false;
+    };
+    attachments.iter().any(|attachment| {
+        matches!(
+            attachment,
+            crate::modes::mesh::config::PolicyTargetAttachment::GatewayClass { .. }
+        )
+    }) && policy.rules.iter().any(|rule| rule.action.is_enforcing())
+}
+
 /// Narrow slice resources to those bound to the named GAMMA Waypoint.
 ///
 /// Returns the input vectors unchanged when no binding for `waypoint_name`
@@ -3932,6 +3961,14 @@ fn target_refs_attach_to_waypoint_services(
 /// [`MeshSlice::service_waypoint_bound_services`], which stays empty unless
 /// this exact waypoint identity has a matching binding that claims service
 /// traffic (`waypoint_for=service` or `all`; issue #4251).
+///
+/// A matching binding that records no `gateway_class_name` keeps an enforcing
+/// `GatewayClass`-targeted policy, so `MeshAuthz::new` refuses the generation
+/// until the class is recorded. With no binding the slice builder never
+/// carries such a policy for its `GatewayClass` arm: that waypoint admits no
+/// destination (above), so the arm has nothing to govern there, and a
+/// waypoint started before its binding is published starts normally and
+/// receives the policy with the binding.
 #[allow(clippy::too_many_arguments)]
 fn narrow_for_service_waypoint(
     waypoint_name: &str,
@@ -4069,12 +4106,19 @@ fn narrow_for_service_waypoint(
                             name: Some(waypoint_name),
                             gateway_class: binding.gateway_class_name.as_deref(),
                         };
-                        attachments.iter().any(|attachment| {
-                            waypoint.matches(attachment)
-                                || bound.iter().any(|(ns, svc)| {
-                                    policy_target_attachment_applies_to_service(attachment, ns, svc)
-                                })
-                        })
+                        // A binding without a class cannot judge a
+                        // GatewayClass arm: keep an enforcing one, which
+                        // `MeshAuthz::new` refuses until the class is recorded.
+                        (binding.gateway_class_name.is_none()
+                            && enforces_on_a_waypoint_gateway_class(policy))
+                            || attachments.iter().any(|attachment| {
+                                waypoint.matches(attachment)
+                                    || bound.iter().any(|(ns, svc)| {
+                                        policy_target_attachment_applies_to_service(
+                                            attachment, ns, svc,
+                                        )
+                                    })
+                            })
                     }
                     // Selector / namespace / mesh-wide policies stay; Istio
                     // ambient ignores selector policies at waypoints, but
@@ -9690,7 +9734,11 @@ fn peer_auth_effective_mode(pa: &PeerAuthentication, port: u16) -> MtlsMode {
 /// (`Strict` > `Permissive` > `Disable`); the DestinationRule client-side modes
 /// are invalid here and are ranked least-preferred so a stray one can never
 /// outrank — and thereby downgrade — a trusted `Strict`.
-fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
+///
+/// Also the order a Sidecar's one-time inbound posture adoption compares
+/// against (`modes::mesh::inbound_mtls_mode_is_weaker`), so the tie-break and
+/// the tighten-only adoption can never disagree about which mode is stricter.
+pub(crate) fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
     match mode {
         // `Unset` is folded into the inherited concrete mode before any
         // comparison; rank a stray one as `Strict` so it can only tighten.

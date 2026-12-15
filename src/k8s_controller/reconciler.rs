@@ -1893,7 +1893,9 @@ pub fn merge_k8s_translation(
 /// `outbound_traffic_policy`, `extension_configs`) ride the base untouched:
 /// the Kubernetes translator does not produce them, so it does not own them.
 /// `istio_root_namespace` is adopted from the translation only when the
-/// translation actually carries a mesh block.
+/// translation actually carries a mesh block. The root-namespace ext-authz
+/// providers the translator binds to admitted CUSTOM policies ARE layered,
+/// keyed by provider name (see [`MeshConfig::overlay_objects_from`]).
 fn merge_k8s_mesh_overlay(merged: &mut GatewayConfig, k8s_config: &GatewayConfig) {
     if !k8s_config.k8s_mesh_overlay.is_authoritative() {
         // No Kubernetes mesh authority: this source may not withdraw anything.
