@@ -29,6 +29,8 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::proxy::response_buffer_budget::{BudgetRef, ResponseBufferReservation};
+
 /// Most non-empty messages one framed body is inspected as. Each message costs
 /// one full body-rule pass, so the count is bounded independently of
 /// `max_scan_bytes` (a 1 MiB body could otherwise hold ~200k tiny messages). A
@@ -55,6 +57,10 @@ pub(super) enum GrpcUninspectable {
     MalformedFraming,
     /// More than [`MAX_INSPECTED_GRPC_MESSAGES`] non-empty messages.
     TooManyMessages,
+    /// The decode budget could not admit a gRPC-Web text body's decoded
+    /// transport, so nothing was decoded. A gateway capacity condition, not a
+    /// client defect.
+    DecodeCapacity,
 }
 
 impl GrpcUninspectable {
@@ -65,6 +71,7 @@ impl GrpcUninspectable {
             GrpcUninspectable::CompressedMessage => "grpc_compressed",
             GrpcUninspectable::MalformedFraming => "grpc_malformed_framing",
             GrpcUninspectable::TooManyMessages => "grpc_message_count",
+            GrpcUninspectable::DecodeCapacity => "grpc_decode_capacity",
         }
     }
 }
@@ -94,6 +101,9 @@ pub(super) struct GrpcMessages<'a> {
     /// The bytes the frames were parsed from: the body itself, or the decoded
     /// transport of a gRPC-Web text body.
     source: Cow<'a, [u8]>,
+    /// The decode budget's charge for an owned `source`, released when these
+    /// messages (and the decoded bytes) are dropped. Empty for a borrowed body.
+    _decode_charge: ResponseBufferReservation,
     /// The inspectable (uncompressed, non-empty) messages, in wire order.
     messages: Vec<MessageRange>,
     uninspectable: Option<GrpcUninspectable>,
@@ -135,10 +145,16 @@ impl GrpcMessages<'_> {
 /// inspected like a message. `truncated` says the WAF itself cut `body` to
 /// `max_scan_bytes`, so a frame (or base64 group) running into the end of it
 /// is a scan-window boundary rather than a client defect.
+///
+/// A gRPC-Web text body's decoded transport is charged to `budget` before it is
+/// allocated and stays charged for as long as the returned messages live (the
+/// scan can yield in between). A refused charge decodes nothing and reports
+/// [`GrpcUninspectable::DecodeCapacity`].
 pub(super) fn split_messages<'a>(
     body: &'a [u8],
     content_type: Option<&str>,
     truncated: bool,
+    budget: BudgetRef<'_>,
 ) -> Option<GrpcMessages<'a>> {
     let content_type = content_type?;
     if !crate::plugins::utils::body_transform::is_framed_grpc_content_type(content_type) {
@@ -146,6 +162,7 @@ pub(super) fn split_messages<'a>(
     }
     let grpc_web = crate::plugins::grpc_web::is_grpc_web_content_type(content_type);
     let text = crate::plugins::grpc_web::is_grpc_web_text(content_type);
+    let mut decode_charge = ResponseBufferReservation::new();
     let source: Cow<'a, [u8]> = if text {
         // A retained prefix may end inside a 4-character base64 group; only
         // whole groups are decodable, and the cut group is past the window.
@@ -155,12 +172,23 @@ pub(super) fn split_messages<'a>(
         } else {
             body
         };
+        // Base64 decodes to at most three quarters of its input.
+        if !decode_charge.reserve_in(budget, encoded.len() / 4 * 3) {
+            return Some(GrpcMessages {
+                source: Cow::Borrowed(&[]),
+                _decode_charge: decode_charge,
+                messages: Vec::new(),
+                uninspectable: Some(GrpcUninspectable::DecodeCapacity),
+                text,
+            });
+        }
         match crate::plugins::grpc_web::decode_grpc_web_text_body(encoded) {
             Some(decoded) => Cow::Owned(decoded),
             None if encoded.is_empty() => Cow::Borrowed(&[]),
             None => {
                 return Some(GrpcMessages {
                     source: Cow::Borrowed(&[]),
+                    _decode_charge: decode_charge,
                     messages: Vec::new(),
                     uninspectable: Some(GrpcUninspectable::MalformedFraming),
                     text,
@@ -173,6 +201,7 @@ pub(super) fn split_messages<'a>(
     let (messages, uninspectable) = frame_ranges(&source, grpc_web, truncated);
     Some(GrpcMessages {
         source,
+        _decode_charge: decode_charge,
         messages,
         uninspectable,
         text,

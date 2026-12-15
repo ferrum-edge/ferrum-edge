@@ -379,9 +379,37 @@ to render `FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` on the ambient and
 east-west workloads and on the injector (which forwards it to injected
 sidecars); mesh preparation then installs one exporter. It is off by default
 and independent of `observability.enabled`. Injected sidecars record the
-families too, but the chart renders no scrape target for application pods and
-a sidecar's admin listener stays on loopback, so the bundled dashboards see the
-ambient and east-west data planes the chart's monitors scrape.
+families too, but by default a sidecar's admin listener stays on loopback and
+the chart renders no scrape target for application pods.
+
+To scrape Sidecar pods, set `observability.metrics.podMonitor.sidecars.enabled=true`
+and `observability.metrics.podMonitor.sidecars.allowedCidrs` to the Prometheus
+source ranges. The chart sets `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS`
+on the injector, so sidecars injected from then on bind admin on the pod
+address, admit only those sources plus loopback, serve them `/metrics` without
+a token, declare a `ferrum-admin` port, leave it out of iptables inbound
+capture, and carry a `ferrum.io/sidecar-metrics` label naming this release.
+With `observability.enabled` the chart also renders the
+`ferrum-mesh-sidecar-metrics` PodMonitor, which scrapes `ferrum-admin` on pods
+carrying this release's label value in every namespace
+(`namespaceSelector.any: true`), so two releases sharing one Prometheus never
+scrape the same sidecar. These sidecar targets need neither
+`observability.metrics.allowedCidrs` nor a bearer token. It is plaintext and never carries
+the metrics bearer token: the source allowlist is the access control, so keep
+it to the Prometheus ranges and pair it with a NetworkPolicy where other
+workloads share them. Render fails without `allowedCidrs`, with a `/0` entry,
+without `injector.enabled`, or without `meshExporter.enabled`. Re-create
+already-injected pods to pick it up.
+
+Every mesh request series and the four TCP lifecycle and byte counters carry
+`reporter="source"` or `reporter="destination"` (the side of the hop that
+recorded it); `ferrum_mesh_tcp_egress_connections_total` does not. A Sidecar
+mesh records each call on both sides, so the bundled dashboards never sum the
+two: mesh-overview has a `Reporter` variable (default `source`), and the
+policy-deny panels and alert take the larger side per SPIFFE principal pair
+(the workload labels differ between the two sides of a Sidecar hop). Queries written
+against these families before the label existed double-count Sidecar traffic
+once sidecars are scraped; add a `reporter` matcher to them.
 
 A **bearer credential is only ever attached to a verified HTTPS scrape.**
 `FERRUM_METRICS_BEARER_TOKEN` is not scrape-only: a match also unlocks full

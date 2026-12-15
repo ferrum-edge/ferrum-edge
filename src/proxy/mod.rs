@@ -1061,6 +1061,10 @@ struct H2TlsProbeTarget<'a> {
     previous_h2_tls: Option<ProtocolSupport>,
     previous_grpc_h2_tls: Option<ProtocolSupport>,
     previous_h1: Option<ProtocolSupport>,
+    /// The previous record's `plain_http.tcp_verdict_unconfirmed`, carried
+    /// over a probe refused by the gateway's own `maxConnections` ceiling,
+    /// which says nothing about the target either way.
+    previous_tcp_verdict_unconfirmed: Option<bool>,
 }
 
 struct HboneProbeTarget<'a> {
@@ -12972,6 +12976,8 @@ impl ProxyState {
         let previous_h2_tls = previous.map(|record| record.plain_http.h2_tls);
         let previous_grpc_h2_tls = previous.map(|record| record.grpc_transport.h2_tls);
         let previous_h1 = previous.map(|record| record.plain_http.h1);
+        let previous_tcp_verdict_unconfirmed =
+            previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
         let previous_h3 = previous.map(|record| record.plain_http.h3);
 
         match scheme {
@@ -13029,6 +13035,7 @@ impl ProxyState {
                             previous_h2_tls,
                             previous_grpc_h2_tls,
                             previous_h1,
+                            previous_tcp_verdict_unconfirmed,
                         },
                         &mut record,
                     );
@@ -13193,6 +13200,7 @@ impl ProxyState {
             previous_h2_tls,
             previous_grpc_h2_tls,
             previous_h1,
+            previous_tcp_verdict_unconfirmed,
         } = target;
         match tokio::time::timeout(
             probe_timeout,
@@ -13203,11 +13211,13 @@ impl ProxyState {
             Ok(Ok(_)) => {
                 record.plain_http.h2_tls = ProtocolSupport::Supported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Supported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(http2_pool::Http2PoolError::BackendSelectedHttp1 { .. })) => {
                 record.plain_http.h1 = ProtocolSupport::Supported;
                 record.plain_http.h2_tls = ProtocolSupport::Unsupported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Unsupported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(err)) => {
                 // We need to collect this error for `last_probe_error`, but
@@ -13242,6 +13252,16 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     preserve,
                 );
+                // The probe got no verdict from the target, so a carried
+                // TCP verdict no longer proves a fallback for a request-path
+                // HTTP/3 downgrade (`has_proven_tcp_fallback`). The gateway's
+                // own `maxConnections` refusal says nothing about the target:
+                // it keeps the previous freshness.
+                record.plain_http.tcp_verdict_unconfirmed = if refused_by_cap {
+                    previous_tcp_verdict_unconfirmed.unwrap_or(false)
+                } else {
+                    true
+                };
                 append_probe_error(
                     record,
                     format!("HTTP/2 probe failed for {host}:{port}: {err}"),
@@ -13268,6 +13288,8 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     true,
                 );
+                // No answer from the target: see the arm above.
+                record.plain_http.tcp_verdict_unconfirmed = true;
                 append_probe_error(
                     record,
                     format!(
@@ -28614,6 +28636,15 @@ fn replace_rejection_with_gateway_deadline(
         &[],
     );
     ctx.sync_deadline_response_terminal_headers(response_headers);
+    // The replaced response may already have recorded the backend's own
+    // status (a buffered gRPC-Web reframe records the trailer frame's status,
+    // #8060). Logs and metrics follow the terminal the client receives, as the
+    // authorization terminal above records its own.
+    insert_grpc_error_metadata(
+        &mut ctx.metadata,
+        grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+        GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
+    );
 }
 
 pub(crate) const DETACHED_REJECTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29394,6 +29425,58 @@ fn rebuild_plugin_rejection_response_headers(
     reject.body
 }
 
+/// A response-phase plugin rejection replaces a response whose gRPC status
+/// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
+/// trailer frame's status, #8060). That status describes a response the client
+/// no longer receives, so it is dropped as soon as the rejection is selected.
+fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+) {
+    metadata.remove("grpc_status");
+    metadata.remove("grpc_message");
+    metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
+}
+
+/// Record the gRPC status the FINAL rejection carries, after every reject-path
+/// hook has run, so logs and metrics follow what the client receives. A
+/// gRPC-Web body's final trailer frame is authoritative over a `grpc-status`
+/// header (the gRPC-Web writer strips that header); otherwise a trailers-only
+/// `grpc-status` header names it. A rejection that names neither keeps
+/// whatever the reject-path hooks recorded (none, unless a gateway terminal
+/// replaced it).
+fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    let already_recorded = |metadata: &HashMap<String, String, MS>, grpc_status: u32| {
+        metadata
+            .get("grpc_status")
+            .is_some_and(|recorded| recorded.parse::<u32>().ok() == Some(grpc_status))
+    };
+    if let Some(grpc_status) =
+        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
+            .and_then(crate::plugins::grpc_web::PassthroughGrpcStatus::status)
+    {
+        // A terminal that already recorded this status (with its message)
+        // keeps its record.
+        if !already_recorded(metadata, grpc_status) {
+            insert_grpc_error_metadata(metadata, grpc_status, "");
+        }
+    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers)
+        && !already_recorded(metadata, grpc_status)
+    {
+        insert_grpc_error_metadata(
+            metadata,
+            grpc_status,
+            response_headers
+                .get("grpc-message")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+    }
+}
+
 pub(crate) async fn apply_plugin_rejection_response(
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
@@ -29403,6 +29486,7 @@ pub(crate) async fn apply_plugin_rejection_response(
 ) -> Bytes {
     let mut body =
         rebuild_plugin_rejection_response_headers(ctx, response_status, response_headers, reject);
+    clear_replaced_response_grpc_status(&mut ctx.metadata);
     // Seed, then re-assert over the final map, the `WWW-Authenticate`
     // guarantee for a gateway `401` (issue #6774); see
     // `apply_reject_after_proxy_and_synthetic_body_hooks`.
@@ -29416,6 +29500,7 @@ pub(crate) async fn apply_plugin_rejection_response(
     )
     .await;
     ensure_unauthorized_response_challenge(plugins, ctx, *response_status, response_headers);
+    record_final_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
     body
 }
 
@@ -50363,57 +50448,15 @@ async fn handle_proxy_request_inner(
         response_body_rejected |= response_replaced;
         // Mesh translated gRPC-Web: reconcile bridged trailers with policy state
         // and rewrite the body trailer frame so it matches native H2/H3 semantics.
-        if let Some(crate::plugins::grpc_web::BridgedTrailerSplit {
-            mut trailers,
-            initial_headers,
-            shadowed_keys,
-        }) = mesh_grpc_web_trailer_reconcile.take()
-        {
-            ctx.record_buffered_initial_response_header_later_mutations(&mut response_headers);
-            let policy_state = ctx.take_buffered_initial_response_header_policy();
-            grpc_proxy::reconcile_grpc_trailers_from_view(
-                &mut trailers,
-                &response_headers,
-                &initial_headers,
-                &shadowed_keys,
-                policy_state.as_deref(),
-            );
-            let http_status = ctx
-                .metadata
-                .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
-                .and_then(|value| value.parse::<u16>().ok());
-            // Owned: the reframe runs inside a call that also takes
-            // `&mut response_headers`, so the content type cannot stay borrowed
-            // from that map.
-            let content_type = response_headers.get("content-type").cloned();
-            // Keep the charged original body alive while the covering window
-            // builds any replacement through a bounded sink; a refusal fails
-            // closed with the neutral gRPC capacity terminal
-            // (GHSA-pwcm-6rh8-f2gh).
-            let retained_ceiling = ctx.retained_response_body_ceiling();
-            let stored = store_charged_grpc_web_reframed_body(
+        if let Some(split) = mesh_grpc_web_trailer_reconcile.take() {
+            if reconcile_mesh_translated_grpc_web_body(
                 &mut ctx,
                 &mut response_status,
                 data,
                 &mut response_headers,
-                retained_ceiling,
-                content_type.as_deref(),
-                &trailers,
-                http_status,
+                split,
                 initial_response_header_policy_plugins,
-            );
-            if let Some((synced_len, true)) = stored {
-                response_headers.insert("content-length".to_string(), synced_len.to_string());
-                // Mirror H1/H2/H3: after body-framing trailers, retire
-                // trailer-only application metadata from initial headers while
-                // preserving shadowed collisions and reserved terminal keys.
-                grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
-                    &mut response_headers,
-                    &mut trailers,
-                    &shadowed_keys,
-                );
-            }
-            if stored.is_none() {
+            ) {
                 // The shared gRPC-Web body-framed capacity terminal replaced
                 // the body, so no later final-body validator may overwrite it.
                 response_body_rejected = true;
@@ -62385,6 +62428,81 @@ pub(crate) fn store_charged_grpc_web_reframed_body(
     }
 }
 
+/// Mesh-mTLS translated gRPC-Web (`transform_response_body` phase): reconcile
+/// the bridged backend trailers with response-header policy state, rewrite the
+/// body trailer frame so it matches native H2/H3 semantics, and record the
+/// frame's `grpc-status` for logs and metrics (issue #8060).
+///
+/// Returns `true` when the reframe was refused and the shared gRPC-Web
+/// body-framed capacity terminal replaced the body (it records its own status).
+pub(crate) fn reconcile_mesh_translated_grpc_web_body(
+    ctx: &mut RequestContext,
+    response_status: &mut u16,
+    data: &mut Bytes,
+    response_headers: &mut HashMap<String, String>,
+    split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> bool {
+    let crate::plugins::grpc_web::BridgedTrailerSplit {
+        mut trailers,
+        initial_headers,
+        shadowed_keys,
+    } = split;
+    ctx.record_buffered_initial_response_header_later_mutations(response_headers);
+    let policy_state = ctx.take_buffered_initial_response_header_policy();
+    grpc_proxy::reconcile_grpc_trailers_from_view(
+        &mut trailers,
+        response_headers,
+        &initial_headers,
+        &shadowed_keys,
+        policy_state.as_deref(),
+    );
+    let http_status = ctx
+        .metadata
+        .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
+        .and_then(|value| value.parse::<u16>().ok());
+    // Owned: the reframe runs inside a call that also takes
+    // `&mut response_headers`, so the content type cannot stay borrowed
+    // from that map.
+    let content_type = response_headers.get("content-type").cloned();
+    // Keep the charged original body alive while the covering window
+    // builds any replacement through a bounded sink; a refusal fails
+    // closed with the neutral gRPC capacity terminal
+    // (GHSA-pwcm-6rh8-f2gh).
+    let retained_ceiling = ctx.retained_response_body_ceiling();
+    let stored = store_charged_grpc_web_reframed_body(
+        ctx,
+        response_status,
+        data,
+        response_headers,
+        retained_ceiling,
+        content_type.as_deref(),
+        &trailers,
+        http_status,
+        initial_response_header_policy_plugins,
+    );
+    if let Some((synced_len, true)) = stored {
+        // The body's trailer frame now is exactly the one built from these
+        // trailers: record its status for logs and metrics, as the direct
+        // gRPC and H3 bridge buffered reframes do (#7811, #8060).
+        ctx.metadata.insert(
+            "grpc_status".to_string(),
+            crate::plugins::grpc_web::translated_trailer_frame_grpc_status(&trailers, http_status)
+                .to_string(),
+        );
+        response_headers.insert("content-length".to_string(), synced_len.to_string());
+        // Mirror H1/H2/H3: after body-framing trailers, retire
+        // trailer-only application metadata from initial headers while
+        // preserving shadowed collisions and reserved terminal keys.
+        grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
+            response_headers,
+            &mut trailers,
+            &shadowed_keys,
+        );
+    }
+    stored.is_none()
+}
+
 /// Install the shared, protocol-aware capacity terminal for a refused reframe.
 ///
 /// The warning and client body are fixed and redaction-safe. The shared builder
@@ -64665,6 +64783,17 @@ pub(crate) fn apply_precommit_authorization_terminal(
     *response_status = terminal_status;
     *response_headers = terminal_headers;
     *response_body = terminal_body;
+    // Every gRPC-family terminal rides HTTP 200 with UNAUTHENTICATED; the
+    // plain-HTTP terminal is the `401`. The replaced response may already have
+    // recorded its own gRPC status (a buffered gRPC-Web reframe does, #8060),
+    // so logs and metrics take the terminal's, as the buffered builder does.
+    if terminal_status != StatusCode::UNAUTHORIZED.as_u16() {
+        insert_grpc_error_metadata(
+            &mut ctx.metadata,
+            grpc_proxy::grpc_status::UNAUTHENTICATED,
+            termination.grpc_message(),
+        );
+    }
     // Bounded class into the transaction summary through the ordinary latch.
     // First writer wins, so a relay that already classified this request keeps
     // its classification.
