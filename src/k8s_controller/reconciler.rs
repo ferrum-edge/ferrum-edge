@@ -242,6 +242,10 @@ pub struct ReconcilerConfig {
     /// (issue #2452). See
     /// [`crate::config_sources::k8s::K8sTranslationOptions::mesh_overlay_authority`].
     pub mesh_overlay_authority: bool,
+    /// Whether the root `istio` ConfigMap's `outboundTrafficPolicy` is
+    /// consumed (issue #7808). See
+    /// [`crate::config_sources::k8s::K8sTranslationOptions::mesh_config_outbound_policy_enabled`].
+    pub mesh_config_outbound_policy_enabled: bool,
 }
 
 pub struct ReconcileBroadcasters {
@@ -376,6 +380,8 @@ async fn run_reconcile_loop(
             gateway_api_status_address: reconciler_config.gateway_api_status_address.clone(),
             mesh_sidecar_ingress_enforced: reconciler_config.mesh_sidecar_ingress_enforced,
             mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
             gateway_status_writer: gateway_status_writer.clone(),
             istio_status_writer: istio_status_writer.clone(),
             metrics: Arc::clone(&metrics),
@@ -430,6 +436,8 @@ async fn run_reconcile_loop(
                         mesh_sidecar_ingress_enforced: reconciler_config
                             .mesh_sidecar_ingress_enforced,
                         mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
                         gateway_status_writer: gateway_status_writer.clone(),
                         istio_status_writer: istio_status_writer.clone(),
                         metrics: Arc::clone(&metrics),
@@ -478,6 +486,8 @@ async fn run_reconcile_loop(
                         mesh_sidecar_ingress_enforced: reconciler_config
                             .mesh_sidecar_ingress_enforced,
                         mesh_overlay_authority: reconciler_config.mesh_overlay_authority,
+            mesh_config_outbound_policy_enabled: reconciler_config
+                .mesh_config_outbound_policy_enabled,
                         gateway_status_writer: gateway_status_writer.clone(),
                         istio_status_writer: istio_status_writer.clone(),
                         metrics: Arc::clone(&metrics),
@@ -669,6 +679,8 @@ struct ReconcileContext {
     mesh_sidecar_ingress_enforced: bool,
     /// Kubernetes mesh-overlay ownership gate (issue #2452).
     mesh_overlay_authority: bool,
+    /// meshConfig outbound-policy source gate (issue #7808).
+    mesh_config_outbound_policy_enabled: bool,
     gateway_status_writer: Option<GatewayApiStatusWriter>,
     /// T2-B: Istio CRD status sub-resource patcher. `None` when the
     /// controller couldn't be built (no Istio CRD watching, or the
@@ -1176,6 +1188,7 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         .with_selectorless_external_endpoints_allowed(ctx.allow_selectorless_external_endpoints)
         .with_mesh_sidecar_ingress_enforced(ctx.mesh_sidecar_ingress_enforced)
         .with_mesh_overlay_authority(ctx.mesh_overlay_authority)
+        .with_mesh_config_outbound_policy_enabled(ctx.mesh_config_outbound_policy_enabled)
         .with_node_waypoint_inventory(ctx.node_waypoint_inventory.clone())
         .with_pod_claim_inventory(ctx.pod_claim_inventory.clone());
     let Some((translation, translation_errors)) =
@@ -1889,13 +1902,18 @@ pub fn merge_k8s_translation(
 /// waypoint binding or policy whose own namespace differs from the namespace
 /// of the services it governs.
 ///
-/// Mesh-global blocks (`trust_bundles`, `multi_cluster`,
-/// `outbound_traffic_policy`, `extension_configs`) ride the base untouched:
-/// the Kubernetes translator does not produce them, so it does not own them.
-/// `istio_root_namespace` is adopted from the translation only when the
-/// translation actually carries a mesh block. The root-namespace ext-authz
-/// providers the translator binds to admitted CUSTOM policies ARE layered,
-/// keyed by provider name (see [`MeshConfig::overlay_objects_from`]).
+/// Mesh-global blocks (`trust_bundles`, `multi_cluster`, `extension_configs`)
+/// ride the base untouched: the Kubernetes translator does not produce them,
+/// so it does not own them. The one exception is `outbound_traffic_policy`,
+/// which the translator reads from the root-namespace `istio` ConfigMap
+/// (`meshConfig.outboundTrafficPolicy.mode`, issue #7808): while the
+/// translation declares a mode it overrides the base value, and once the
+/// ConfigMap stops declaring one the recomposition from the retained base
+/// restores the base value. `istio_root_namespace` is adopted from the
+/// translation only when the translation actually carries a mesh block. The
+/// root-namespace ext-authz providers the translator binds to admitted CUSTOM
+/// policies ARE layered, keyed by provider name (see
+/// [`MeshConfig::overlay_objects_from`]).
 fn merge_k8s_mesh_overlay(merged: &mut GatewayConfig, k8s_config: &GatewayConfig) {
     if !k8s_config.k8s_mesh_overlay.is_authoritative() {
         // No Kubernetes mesh authority: this source may not withdraw anything.
@@ -1918,6 +1936,9 @@ fn merge_k8s_mesh_overlay(merged: &mut GatewayConfig, k8s_config: &GatewayConfig
     if let Some(k8s_mesh) = k8s_config.mesh.as_deref() {
         composed.istio_root_namespace = k8s_mesh.istio_root_namespace.clone();
         composed.overlay_objects_from(k8s_mesh);
+        if let Some(policy) = k8s_mesh.outbound_traffic_policy {
+            composed.outbound_traffic_policy = Some(policy);
+        }
     }
 
     merged.mesh = if composed.is_empty_overlay() {
