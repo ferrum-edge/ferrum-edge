@@ -3087,7 +3087,7 @@ async fn the_authenticated_stream_max_lifetime_bounds_an_svid_authorized_tunnel(
 /// A tunnel that reaches registration already past its maximum — the maximum
 /// is anchored at CONNECT receipt, and a slow backend dial sits between the two
 /// — is revoked synchronously by `admit()` itself, so the relay starts with a
-/// cancelled token and moves no byte (issue #7764).
+/// cancelled token (issue #7764).
 #[tokio::test(flavor = "multi_thread")]
 async fn a_tunnel_admitted_past_its_maximum_is_revoked_at_admission() {
     let peer = mint_peer_chain(CLIENT_SPIFFE);
@@ -3117,6 +3117,40 @@ async fn a_tunnel_admitted_past_its_maximum_is_revoked_at_admission() {
     );
     assert!(!tunnel.fence_in_force());
     assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]);
+}
+
+/// When BOTH the maximum and the leaf have lapsed by registration, `admit()`
+/// still revokes synchronously — never leaving the tunnel to the watcher — and
+/// attributes `peer_expired`, the reason the peer's next CONNECT would be
+/// refused with (issue #7764).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_tunnel_admitted_past_both_deadlines_is_revoked_peer_expired_at_admission() {
+    let peer = mint_peer_chain(CLIENT_SPIFFE);
+    let state = build_state_with_max_lifetime(relay_destination_config(Vec::new(), false, 9614), 1);
+    let fence = &state.hbone_admission_fence;
+
+    // The leaf outlives the maximum (so the maximum is the tunnel's deadline)
+    // but lapses during the "backend dial" too.
+    let mut snapshot = credential_snapshot(
+        fence.sweep_epoch(),
+        peer_credential(
+            &peer,
+            AdmittedLeafExpiry::At(tokio::time::Instant::now() + Duration::from_millis(1500)),
+            false,
+            0,
+        ),
+    );
+    snapshot.ctx.authenticated_identity = Some("client".to_string());
+    tokio::time::sleep(Duration::from_millis(1700)).await;
+    let tunnel = fence.admit(snapshot);
+
+    // No await between `admit()` and these reads: the watcher had no chance.
+    assert!(tunnel.revocation_token().is_cancelled());
+    assert_eq!(
+        tunnel.revoked_reason(),
+        Some(HboneRevocationReason::PeerExpired)
+    );
+    assert_eq!(revocation_counts(&state), [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// A credential that expires BEFORE the maximum keeps its own attribution: the
