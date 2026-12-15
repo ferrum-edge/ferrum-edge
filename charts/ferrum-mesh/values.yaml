@@ -684,6 +684,16 @@ observability:
       labels: {}
       annotations: {}
       tlsConfig: {}
+    meshExporter:
+      # Mesh data planes record the mesh request/latency/mTLS families that
+      # the bundled mesh dashboards and the policy-deny alert read ONLY when
+      # this is `true` (issue #7635). It sets
+      # FERRUM_MESH_PROMETHEUS_METRICS_ENABLED on the ambient and east-west
+      # workloads and on the injector (which forwards it to injected sidecars),
+      # so mesh preparation installs one global `prometheus_metrics` exporter.
+      # Default `false`: mesh mode injects no exporter and those panels stay
+      # empty. Independent of `observability.enabled`.
+      enabled: false
   dashboards:
     # When `observability.enabled` is `true`, render a `ConfigMap` that
     # contains the five bundled Grafana dashboards

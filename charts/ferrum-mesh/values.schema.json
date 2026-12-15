@@ -703,6 +703,16 @@
             },
             "podMonitor": {
               "$ref": "#/definitions/prometheusMonitor"
+            },
+            "meshExporter": {
+              "type": "object",
+              "additionalProperties": false,
+              "description": "Opt-in mesh prometheus_metrics exporter (FERRUM_MESH_PROMETHEUS_METRICS_ENABLED, issue #7635).",
+              "properties": {
+                "enabled": {
+                  "type": "boolean"
+                }
+              }
             }
           }
         },

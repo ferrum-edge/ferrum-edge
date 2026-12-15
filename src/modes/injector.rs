@@ -81,6 +81,9 @@ const SIDECAR_ENV_KEYS: &[&str] = &[
     "FERRUM_DP_GRPC_TLS_CLIENT_CERT_PATH",
     "FERRUM_DP_GRPC_TLS_CLIENT_KEY_PATH",
     "FERRUM_MESH_CONFIG_PROTOCOL",
+    // Issue #7635: the opt-in mesh exporter follows the chart setting into
+    // injected sidecars.
+    "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED",
 ];
 const SIDECAR_CONTAINER_NAME: &str = "ferrum-edge";
 const INIT_CONTAINER_NAME: &str = "ferrum-edge-init";

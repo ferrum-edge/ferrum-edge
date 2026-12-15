@@ -900,6 +900,25 @@ logged; inline value is for lab installs only.
 {{- end -}}
 
 {{/*
+Opt-in mesh Prometheus exporter (issue #7635). Mesh mode records the mesh RED
+and lifecycle families behind the bundled dashboards and alerts only when one
+process-global `prometheus_metrics` exporter is installed, and no mesh config
+source can carry one. `observability.metrics.meshExporter.enabled=true` sets
+FERRUM_MESH_PROMETHEUS_METRICS_ENABLED on every mesh-mode workload (ambient,
+east-west) and on the injector, which forwards it to injected sidecars.
+Default off: mesh mode injects no exporter.
+*/}}
+{{- define "ferrum-mesh.meshExporterEnv" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $metrics := $obs.metrics | default dict -}}
+{{- $exporter := $metrics.meshExporter | default dict -}}
+{{- if $exporter.enabled }}
+- name: FERRUM_MESH_PROMETHEUS_METRICS_ENABLED
+  value: "true"
+{{- end }}
+{{- end -}}
+
+{{/*
 SleepAction preStop support gate. lifecycle.preStop.sleep is Kubernetes 1.29+
 (GA in 1.30) and is silently pruned by older API servers, so every workload
 that renders it shares this one guard rather than copying the version parse.
