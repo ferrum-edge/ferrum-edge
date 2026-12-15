@@ -44,8 +44,8 @@ impl StartupSecurityScope {
     /// Mode-specific surfaces that `run` hard-fails on before accepting
     /// traffic. Injector/migrate keep their own specialized loaders and are
     /// out of scope here. Admin JWT is intentionally excluded: file/mesh/
-    /// node_agent mint a random secret on unset (a serve-time side effect),
-    /// while database/cp/dp require a secret — validate covers the TLS/CIDR/
+    /// node_agent/dp mint a random secret on unset (a serve-time side effect),
+    /// while database/cp require a secret — validate covers the TLS/CIDR/
     /// metrics loaders listed in issue #2976 without changing JWT semantics.
     pub fn for_mode(mode: &OperatingMode) -> Self {
         match mode {

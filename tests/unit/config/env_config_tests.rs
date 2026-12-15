@@ -1059,6 +1059,15 @@ fn test_env_config_dp_mode_refuses_cp_token_file() {
                 error.contains("FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode"),
                 "unexpected error (with_secret={with_secret}): {error}"
             );
+            // Issue #7720: no apostrophe opens a quoted span that the
+            // startup sanitizer would withhold to the end of the message.
+            let rendered =
+                ferrum_edge::util::deserialization::sanitize_custom_message(&error.to_string());
+            assert!(!rendered.contains("<redacted"), "{rendered}");
+            assert!(
+                rendered.contains("Use FERRUM_CP_DP_GRPC_JWT_SECRET"),
+                "{rendered}"
+            );
         });
     }
 }
@@ -9105,4 +9114,24 @@ fn tls_key_exchange_groups_read_only_the_canonical_env_name() {
             assert_eq!(config.tls_curves.as_deref(), Some("X25519,secp384r1"));
         },
     );
+}
+
+/// Issue #7720: the allowed values are fixed text and must survive the startup
+/// sanitizer; only the offending value stays quoted.
+#[test]
+fn stale_action_error_keeps_the_allowed_values_readable() {
+    let error = StaleAction::parse("bogus-7720").expect_err("unknown stale action");
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error.to_string());
+    assert!(
+        rendered.contains("must be `fail_closed` or `readiness_only`"),
+        "{rendered}"
+    );
+    assert!(!rendered.contains("bogus-7720"), "{rendered}");
+
+    // The value is Debug-quoted, so an apostrophe inside it cannot close the
+    // withheld span early and expose the rest of the value.
+    let error = StaleAction::parse("can't_7720_apply").expect_err("unknown stale action");
+    let rendered = ferrum_edge::util::deserialization::sanitize_custom_message(&error);
+    assert!(!rendered.contains("7720"), "{rendered}");
+    assert!(!rendered.contains("apply"), "{rendered}");
 }
