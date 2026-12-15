@@ -414,6 +414,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `streaming_response_tool_calls` on that route to keep forwarding them
   ungoverned.
 
+- **The `POST /mesh/egress-scope/test` docs name its `operator` role
+  (#7773).** `docs/admin_api.md`, `docs/mesh.md` and `openapi.yaml` described
+  the egress-scope dry-run as available with "standard admin JWT
+  authentication", but the route has always required an `operator` or `admin`
+  token (a `viewer` gets `403`), as the role table already said. The docs now
+  state the role; behaviour is unchanged.
+
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
