@@ -262,6 +262,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{}` admits no egress destination, now declare `config` required, so the
   document refuses the omission the gateway refuses.
 
+- **Node-agent logs name the pod and node again.** Pod UIDs, names, namespaces and IPs, the node name, and the NodeWaypoint ingress-redirect interface were all logged as `<redacted scalar>`, so audit events such as "Pod enrolled for eBPF capture" identified nothing. They are now logged as is when they have Kubernetes identifier shape (DNS-1123 subdomain, IP address, or a Linux interface name). Any other value, and every configuration value, path, port and provider error, stays withheld. (#7819)
+
 - **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
   validation are refused instead of served without it.** Ferrum does not
   implement Gateway-level frontend client certificate validation. A Gateway
