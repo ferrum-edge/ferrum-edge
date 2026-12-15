@@ -2860,39 +2860,65 @@ async fn bare_grpc_content_type_skipped() {
     assert_continue(result);
 }
 
+/// Without a `grpc_web` translation, a gRPC-Web-labelled body is buffered and
+/// judged by its bytes like any other non-JSON label: a bare JSON request is
+/// evaluated, while genuine frames (binary, or base64 in text mode) never open
+/// a JSON object and pass untouched.
 #[tokio::test]
-async fn grpc_web_text_framed_body_skipped() {
-    // `application/grpc-web-text+json` matches `is_json_content_type` via its
-    // `+json` suffix, but a real gRPC-Web-text body is base64-encoded,
-    // length-prefixed gRPC framing — not a bare JSON document. Parsing it as JSON
-    // would 400 valid gRPC-Web traffic on a proxy that has `ai_request_guard` but
-    // no `grpc_web` plugin (normally `grpc_web` rewrites the content-type to
-    // native gRPC first). The guard must skip it, not reject it.
+async fn untranslated_grpc_web_label_body_is_judged_by_its_bytes() {
     let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
-    let mut ctx = create_test_context();
-    ctx.method = "POST".to_string();
-    ctx.headers.insert(
-        "content-type".to_string(),
-        "application/grpc-web-text+json".to_string(),
-    );
-    // Even bare JSON content here must be skipped: the guard cannot tell framed
-    // gRPC-Web from JSON by parsing, so it skips on content-type alone.
-    ctx.metadata.insert(
-        "request_body".to_string(),
-        json!({"model": "evil"}).to_string(),
-    );
-    let mut headers = HashMap::new();
-    headers.insert(
-        "content-type".to_string(),
-        "application/grpc-web-text+json".to_string(),
-    );
-    let result = plugin.before_proxy(&mut ctx, &mut headers).await;
-    assert_continue(result);
-    assert!(
-        !ctx.metadata
-            .contains_key("ai_request_guard.uninspectable_body"),
-        "framed gRPC-Web bodies are skipped before the uninspectable-body path"
-    );
+    for content_type in [
+        "application/grpc-web",
+        "application/grpc-web+json",
+        "application/grpc-web+proto",
+        "application/grpc-web-text",
+        "application/grpc-web-text+json",
+        "Application/GRPC-Web+json; charset=utf-8",
+    ] {
+        // A bare JSON request under the label is evaluated and refused.
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(
+            plugin.should_buffer_request_body(&ctx),
+            "{content_type}: an untranslated gRPC-Web body must be buffered"
+        );
+        ctx.metadata.insert(
+            "request_body".to_string(),
+            json!({"model": "evil"}).to_string(),
+        );
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+
+        // Genuine framing passes: one complete binary frame (flag 0x00,
+        // length 6, protobuf field 1 = "evil"; valid UTF-8 here, opening with
+        // the frame flag byte) and the same frame base64-encoded for text mode.
+        for framed in ["\u{0}\u{0}\u{0}\u{0}\u{6}\n\u{4}evil", "AAAAAAYKBGV2aWw="] {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.headers
+                .insert("content-type".to_string(), content_type.to_string());
+            ctx.metadata
+                .insert("request_body".to_string(), framed.to_string());
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert!(
+                !ctx.metadata
+                    .contains_key("ai_request_guard.uninspectable_body"),
+                "{content_type}: genuine gRPC-Web framing must not be uninspectable"
+            );
+        }
+
+        // A non-UTF-8 framed body publishes no text view: it passes too.
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata
+            .insert("request_body_size_bytes".to_string(), "9".to_string());
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    }
 }
 
 #[tokio::test]
@@ -3347,15 +3373,21 @@ async fn compressed_body_buffered_for_final_inspection() {
 }
 
 #[tokio::test]
-async fn grpc_web_content_type_not_buffered() {
-    // gRPC-Web framed bodies (length-prefixed / base64) are never bare JSON, so
-    // they are skipped from buffering exactly like native gRPC.
+async fn untranslated_grpc_web_content_type_is_buffered() {
+    // An untranslated gRPC-Web label is buffered and judged by its bytes (see
+    // `untranslated_grpc_web_label_body_is_judged_by_its_bytes`). Native gRPC,
+    // which a `grpc_web` translation stamps, stays unbuffered.
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4"]})).unwrap();
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
     ctx.headers.insert(
         "content-type".to_string(),
         "application/grpc-web-text+json".to_string(),
+    );
+    assert!(plugin.should_buffer_request_body(&ctx));
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
     );
     assert!(!plugin.should_buffer_request_body(&ctx));
 }
