@@ -6388,7 +6388,11 @@ A `grpc-web-text` body must be a total base64 parse (one run, or concatenated
 independently padded flush segments); a body that is not is refused with that
 same 400 before dispatch, even when its raw bytes happen to form valid native
 gRPC frames, so binary framing cannot reach the backend undecoded under a text
-media type.
+media type. The decoded size is reserved against the request-decode budget
+(`FERRUM_REQUEST_DECODE_MAX_TOTAL_BYTES`) before the decode allocates it and
+stays reserved until the buffered-request charge covers the translated body. A
+budget refusal is the gateway-local capacity terminal (`503` /
+`RESOURCE_EXHAUSTED`), never a client `400`, and nothing is dispatched.
 **Request trailer frames.** A gRPC-Web client cannot emit HTTP/2 trailers, so it
 encodes end-of-stream metadata as a final `0x80` frame in the request body.
 Ferrum splits that frame off the message frames, validates it, and re-emits it

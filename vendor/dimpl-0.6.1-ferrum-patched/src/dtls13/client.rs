@@ -25,6 +25,7 @@ use std::time::Instant;
 use arrayvec::ArrayVec;
 use subtle::ConstantTimeEq;
 
+use crate::auto::HybridClientHello;
 use crate::buffer::Buf;
 use crate::buffer::ToBuf;
 use crate::crypto::{ActiveKeyExchange, SrtpProfile};
@@ -73,6 +74,9 @@ pub struct Client {
 
     /// Legacy session ID echoed from ServerHello.
     session_id: Option<SessionId>,
+
+    /// Original auto-sense offer, retained for cookie retries.
+    hybrid: Option<Box<HybridClientHello>>,
 
     /// Storage for extension data
     extension_data: Buf,
@@ -143,6 +147,7 @@ impl Client {
             engine,
             random: None,
             session_id: None,
+            hybrid: None,
             extension_data: Buf::new(),
             negotiated_srtp_profile: None,
             server_certificates: Vec::with_capacity(3),
@@ -171,7 +176,7 @@ impl Client {
     /// already sent on the wire by `ClientPending`, so no record is
     /// enqueued for output.
     pub(crate) fn new_from_hybrid(
-        hybrid: crate::auto::HybridClientHello,
+        mut hybrid: HybridClientHello,
         config: std::sync::Arc<crate::Config>,
         certificate: crate::DtlsCertificateChain,
         now: Instant,
@@ -183,11 +188,14 @@ impl Client {
         // already sent on the wire by ClientPending.
         engine.inject_hybrid_client_hello(&hybrid.transcript_bytes);
 
+        let active_key_exchange = hybrid.active_key_exchange.take();
+
         let mut client = Client {
             state: State::AwaitServerHello,
             engine,
             random: Some(hybrid.random),
             session_id: None,
+            hybrid: Some(Box::new(hybrid)),
             extension_data: Buf::new(),
             negotiated_srtp_profile: None,
             server_certificates: Vec::with_capacity(3),
@@ -199,7 +207,7 @@ impl Client {
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
             pending_key_update_response: false,
-            active_key_exchange: Some(hybrid.active_key_exchange),
+            active_key_exchange,
             hello_retry: false,
             hrr_selected_group: None,
             handshake_secret: None,
@@ -388,10 +396,14 @@ impl State {
             Error::CryptoError(format!("Key exchange group not found: {:?}", group))
         })?;
 
-        let kx_buf = client.engine.pop_buffer();
-        let key_exchange = kx_group
-            .start_exchange(kx_buf)
-            .map_err(|e| Error::CryptoError(format!("Failed to start key exchange: {}", e)))?;
+        let key_exchange = if let Some(key_exchange) = client.active_key_exchange.take() {
+            key_exchange
+        } else {
+            let kx_buf = client.engine.pop_buffer();
+            kx_group
+                .start_exchange(kx_buf)
+                .map_err(|e| Error::CryptoError(format!("Failed to start key exchange: {}", e)))?
+        };
 
         // Build the key_share extension data into extension_data buffer
         client.extension_data.clear();
@@ -417,6 +429,19 @@ impl State {
         client
             .engine
             .create_handshake(MessageType::ClientHello, |body, engine| {
+                if let Some(hybrid) = &mut client.hybrid {
+                    if let Some(cookie) = &client.saved_cookie {
+                        hybrid.set_retry_cookie(cookie);
+                    }
+                    if client.hrr_selected_group.is_some() {
+                        hybrid.set_key_share(
+                            group,
+                            &client.extension_data[pub_key_start..pub_key_end],
+                        );
+                    }
+                    hybrid.serialize(body);
+                    return Ok(());
+                }
                 handshake_create_client_hello(
                     body,
                     engine,
@@ -527,8 +552,13 @@ impl State {
             client.engine.reset_for_hello_retry();
             client.hello_retry = true;
 
-            // Drop the old key exchange
-            client.active_key_exchange = None;
+            // Per RFC 8446 Section 4.1.2: a retry may replace key_share only when HRR
+            // contains key_share. Keep the original exchange for cookie-only
+            // retries so ClientHello2 and the eventual shared secret use the
+            // same key pair as ClientHello1.
+            if client.hrr_selected_group.is_some() {
+                client.active_key_exchange = None;
+            }
 
             return Ok(Self::SendClientHello);
         }
@@ -661,6 +691,8 @@ impl State {
         // Enable peer encryption for server's epoch 2 messages
         client.engine.enable_peer_encryption()?;
 
+        client.hybrid = None;
+
         client.engine.advance_peer_handshake_seq();
         Ok(Self::AwaitEncryptedExtensions)
     }
@@ -682,6 +714,11 @@ impl State {
         // Process extensions
         for ext in &ee.extensions {
             if ext.extension_type == ExtensionType::UseSrtp {
+                if !client.engine.config().offer_srtp() {
+                    return Err(Error::SecurityError(
+                        "Server selected use_srtp that was not offered".to_string(),
+                    ));
+                }
                 let ext_data = ext.extension_data(&client.defragment_buffer);
                 if let Ok((_, use_srtp)) = UseSrtpExtension::parse(ext_data) {
                     if !use_srtp.profiles.is_empty() {
@@ -1225,14 +1262,16 @@ fn handshake_create_client_hello(
     });
 
     // 5. use_srtp extension
-    let srtp_start = ext_buf.len();
-    let use_srtp = UseSrtpExtension::default();
-    use_srtp.serialize(&mut ext_buf);
-    let srtp_end = ext_buf.len();
-    extensions.push(Extension {
-        extension_type: ExtensionType::UseSrtp,
-        extension_data_range: srtp_start..srtp_end,
-    });
+    if engine.config().offer_srtp() {
+        let srtp_start = ext_buf.len();
+        let use_srtp = UseSrtpExtension::default();
+        use_srtp.serialize(&mut ext_buf);
+        let srtp_end = ext_buf.len();
+        extensions.push(Extension {
+            extension_type: ExtensionType::UseSrtp,
+            extension_data_range: srtp_start..srtp_end,
+        });
+    }
 
     // 6. cookie extension (echo from HRR if present)
     if let Some(cookie_range) = cookie_range {
