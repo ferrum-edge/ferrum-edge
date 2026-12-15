@@ -2472,6 +2472,101 @@ async fn h1_unpumped_stalled_upload_closes_the_client_connection_after_the_respo
     }
 }
 
+/// Read one HTTP/1.1 response with a `Content-Length` body. Returns the
+/// lower-cased head and body, or `None` if the connection closed or `wait`
+/// passed first.
+async fn read_one_content_length_response(
+    stream: &mut tokio::net::TcpStream,
+    wait: Duration,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let body_len = text[..head_end]
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if seen.len() >= head_end + 4 + body_len {
+                return Some(text);
+            }
+        }
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Ok(Ok(n)) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+// #8062 counterpart: an upload the client finished is not released. The
+// backend timing out afterwards is the backend's fault, the gateway read the
+// whole request, and the keep-alive connection must carry the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_unpumped_complete_upload_keeps_the_connection_after_a_backend_timeout() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let (closed_tx, _closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _backend = tokio::spawn(serve_upload_holding_origin(
+        reservation.into_listener(),
+        closed_tx,
+    ));
+
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": 1_000,
+            "backend_write_timeout_ms": 0,
+        }),
+    );
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(false)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let proxy_addr = harness
+        .proxy_base_url()
+        .trim_start_matches("http://")
+        .to_owned();
+
+    let mut stream = tokio::net::TcpStream::connect(&proxy_addr)
+        .await
+        .expect("connect to the gateway");
+    for attempt in 1..=2 {
+        stream
+            .write_all(
+                b"POST /api/upload HTTP/1.1\r\nHost: upload.test\r\n\
+                  Content-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\n\
+                  0123456789",
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("request {attempt}: the connection must still accept a request: {err}")
+            });
+        let text = read_one_content_length_response(&mut stream, Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|| {
+                panic!("request {attempt}: expected a complete response on the same connection")
+            });
+        assert!(
+            text.starts_with("http/1.1 504 "),
+            "request {attempt}: a backend that never answers a finished upload is the backend's \
+             timeout: {text}"
+        );
+        let head = text.split("\r\n\r\n").next().unwrap_or_default();
+        assert!(
+            !head.lines().any(|line| line == "connection: close"),
+            "request {attempt}: a fully read request keeps its connection: {head}"
+        );
+    }
+}
+
 // #4057: SSE headers + one event + stall. Headers are already committed, so
 // the client sees 200 then an abort near the idle read watermark. Access log
 // must be `body_error_class=read_write_timeout`, not `request_error`.

@@ -3861,6 +3861,11 @@ impl http_body::Body for DirectH2RequestBody {
                             &mut frame,
                             trailer_credential_names(trailer_credential_header_names),
                         );
+                        // The clean end the release guard reads (issue #8062):
+                        // the pipe may stop polling before `Ready(None)`.
+                        if frame.is_trailers() || http_body::Body::is_end_stream(&*inner) {
+                            latch.upload_wait().record_end();
+                        }
                         Poll::Ready(Some(Ok(frame)))
                     }
                     Poll::Ready(Some(Err(e))) => {
@@ -3872,6 +3877,7 @@ impl http_body::Body for DirectH2RequestBody {
                         if *require_end_stream && !http_body::Body::is_end_stream(&*inner) {
                             return Poll::Ready(Some(Err(h2_upload_reset_error())));
                         }
+                        latch.upload_wait().record_end();
                         Poll::Ready(None)
                     }
                     Poll::Pending => Poll::Pending,
@@ -3979,6 +3985,21 @@ impl Drop for SizeLimitedIncoming {
     }
 }
 
+/// Register the polling transport task with an unpumped upload's wait, then
+/// report whether the dispatcher released the upload (issue #8062). The order
+/// is the `AtomicWaker` contract: a release that lands after this read wakes
+/// the task just registered.
+#[inline]
+fn unpumped_upload_released(
+    wait: Option<&crate::proxy::upload_pump::UnpumpedUploadWait>,
+    cx: &Context<'_>,
+) -> bool {
+    wait.is_some_and(|wait| {
+        wait.register_transport(cx);
+        wait.client_body_released()
+    })
+}
+
 impl http_body::Body for SizeLimitedIncoming {
     type Data = Bytes;
     type Error = Box<dyn std::error::Error + Send + Sync>;
@@ -4012,11 +4033,9 @@ impl http_body::Body for SizeLimitedIncoming {
         // backend answered (issue #8062): drop the client body here, so the
         // client's HTTP/1.1 connection stops waiting on it, and fail the
         // transport body so the backend never sees the upload as complete.
-        if this
-            .unpumped_wait
-            .as_deref()
-            .is_some_and(crate::proxy::upload_pump::UnpumpedUploadWait::client_body_released)
-        {
+        // The polling task registers BEFORE the release is read, so a release
+        // that lands after the read still finds a waker to wake.
+        if unpumped_upload_released(this.unpumped_wait.as_deref(), cx) {
             this.inner = UploadSource::Exhausted;
             this.signal_completion(RequestBodyOutcome::Abandoned);
             return Poll::Ready(Some(Err(
@@ -4038,7 +4057,6 @@ impl http_body::Body for SizeLimitedIncoming {
         // has taken everything the client sent and is waiting for more.
         if let Some(wait) = this.unpumped_wait.as_ref() {
             wait.record_poll(polled.is_pending());
-            wait.register_transport(cx);
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
@@ -4062,6 +4080,14 @@ impl http_body::Body for SizeLimitedIncoming {
                         (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
                     {
                         scanner.push(data, messages);
+                    }
+                }
+                if let Some(wait) = this.unpumped_wait.as_ref() {
+                    // hyper's clients stop polling once `is_end_stream()`
+                    // holds after a DATA frame, or after trailers, so
+                    // `Ready(None)` may never come: record the clean end here.
+                    if frame.is_trailers() || this.inner.is_end_stream() {
+                        wait.record_end();
                     }
                 }
                 Poll::Ready(Some(Ok(frame)))
@@ -4298,11 +4324,7 @@ impl http_body::Body for CountingIncoming {
             return Poll::Ready(Some(Err(deadline.message().into())));
         }
         // See `SizeLimitedIncoming::poll_frame` (issue #8062).
-        if this
-            .unpumped_wait
-            .as_deref()
-            .is_some_and(crate::proxy::upload_pump::UnpumpedUploadWait::client_body_released)
-        {
+        if unpumped_upload_released(this.unpumped_wait.as_deref(), cx) {
             this.inner = UploadSource::Exhausted;
             return Poll::Ready(Some(Err(
                 crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into(),
@@ -4323,7 +4345,6 @@ impl http_body::Body for CountingIncoming {
         // has taken everything the client sent and is waiting for more.
         if let Some(wait) = this.unpumped_wait.as_ref() {
             wait.record_poll(polled.is_pending());
-            wait.register_transport(cx);
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
@@ -4338,6 +4359,14 @@ impl http_body::Body for CountingIncoming {
                         (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
                     {
                         scanner.push(data, messages);
+                    }
+                }
+                if let Some(wait) = this.unpumped_wait.as_ref() {
+                    // hyper's clients stop polling once `is_end_stream()`
+                    // holds after a DATA frame, or after trailers, so
+                    // `Ready(None)` may never come: record the clean end here.
+                    if frame.is_trailers() || this.inner.is_end_stream() {
+                        wait.record_end();
                     }
                 }
                 Poll::Ready(Some(Ok(frame)))

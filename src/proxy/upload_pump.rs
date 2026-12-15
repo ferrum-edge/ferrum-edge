@@ -515,10 +515,29 @@ pub(crate) const UNPUMPED_UPLOAD_RELEASED: &str =
 /// has no wait and arms nothing.
 #[must_use]
 pub(crate) struct UnpumpedUploadRelease<'a> {
-    wait: Option<Arc<UnpumpedUploadWait>>,
+    wait: Option<ReleasedUpload>,
     /// The request whose HTTP/1.1 response must then close the connection
     /// ([`crate::plugins::RequestContext::note_client_upload_released`]).
     ctx: Option<&'a crate::plugins::RequestContext>,
+}
+
+/// Where an unpumped upload's stall, end, and release evidence lives.
+enum ReleasedUpload {
+    /// A `SizeLimitedIncoming` / `CountingIncoming` adapter's wait.
+    Adapter(Arc<UnpumpedUploadWait>),
+    /// The direct-HTTP/2 passthrough arm's per-request latch. That arm resets
+    /// the upload through its own cancel channel; the guard only records the
+    /// release so the HTTP/1.1 frontend closes the connection.
+    DirectH2Passthrough(Arc<crate::proxy::body::DirectH2BytesLatch>),
+}
+
+impl ReleasedUpload {
+    fn wait(&self) -> &UnpumpedUploadWait {
+        match self {
+            Self::Adapter(wait) => wait,
+            Self::DirectH2Passthrough(latch) => latch.upload_wait(),
+        }
+    }
 }
 
 impl<'a> UnpumpedUploadRelease<'a> {
@@ -527,9 +546,24 @@ impl<'a> UnpumpedUploadRelease<'a> {
         ctx: Option<&'a crate::plugins::RequestContext>,
     ) -> Self {
         Self {
-            wait: wait.map(Arc::clone),
+            wait: wait.map(|wait| ReleasedUpload::Adapter(Arc::clone(wait))),
             ctx,
         }
+    }
+
+    /// [`Self::arm`] for direct HTTP/2, whose unpumped upload is either a
+    /// limited adapter (`wait`) or the passthrough arm (`passthrough`).
+    pub(crate) fn arm_direct_h2(
+        wait: Option<&Arc<UnpumpedUploadWait>>,
+        passthrough: Option<&Arc<crate::proxy::body::DirectH2BytesLatch>>,
+        ctx: Option<&'a crate::plugins::RequestContext>,
+    ) -> Self {
+        let wait = match (wait, passthrough) {
+            (Some(wait), _) => Some(ReleasedUpload::Adapter(Arc::clone(wait))),
+            (None, Some(latch)) => Some(ReleasedUpload::DirectH2Passthrough(Arc::clone(latch))),
+            (None, None) => None,
+        };
+        Self { wait, ctx }
     }
 
     /// The backend answered with response headers: leave the upload to the
@@ -542,9 +576,10 @@ impl<'a> UnpumpedUploadRelease<'a> {
 
 impl Drop for UnpumpedUploadRelease<'_> {
     fn drop(&mut self) {
-        let Some(wait) = self.wait.take() else {
+        let Some(released) = self.wait.take() else {
             return;
         };
+        let wait = released.wait();
         // A client body that already ended cleanly was read to its end: there
         // is nothing to release, and its connection stays reusable.
         if wait.client_body_ended() {

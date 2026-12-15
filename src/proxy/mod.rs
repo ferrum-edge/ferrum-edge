@@ -69959,6 +69959,11 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
+            if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -70187,6 +70192,14 @@ async fn proxy_to_backend_http2(
             None,
         );
     }
+    // Every exit below that is not the backend's own response records the
+    // released upload (issue #8062). The cancel channel already resets it;
+    // the guard makes the HTTP/1.1 frontend close the connection.
+    let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
+        unpumped_upload_wait.as_ref(),
+        passthrough_upload_latch.as_ref(),
+        ctx,
+    );
     // Send to backend with read timeout (0 = no timeout)
     let h2_send_fut = sender.send_request(backend_req);
     let request_body_too_large = || {
@@ -70438,7 +70451,10 @@ async fn proxy_to_backend_http2(
     // downstream, and the authoritative 413 still wins over a transport
     // classification.
     let response = match response {
-        Some(response) => response,
+        Some(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         None => {
             debug_assert!(header_write_watermark_expired);
             if let Some(cancel_tx) = body_cancel_tx.take() {

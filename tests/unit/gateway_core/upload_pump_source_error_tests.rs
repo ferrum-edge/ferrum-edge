@@ -1232,3 +1232,80 @@ fn releasing_twice_is_harmless() {
     // `AtomicWaker::wake` takes the waker: the second release has none left.
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
 }
+
+#[test]
+fn direct_h2_passthrough_records_an_unfinished_upload_as_released() {
+    // The passthrough arm resets its upload through its own cancel channel;
+    // the guard only has to tell the HTTP/1.1 frontend to close.
+    let latch = Arc::new(crate::proxy::body::DirectH2BytesLatch::new());
+    let ctx = upload_request_context();
+
+    drop(super::UnpumpedUploadRelease::arm_direct_h2(
+        None,
+        Some(&latch),
+        Some(&ctx),
+    ));
+
+    assert!(ctx.client_upload_released());
+    assert!(latch.upload_wait().client_body_released());
+}
+
+#[test]
+fn direct_h2_passthrough_leaves_an_ended_or_answered_upload_alone() {
+    let ended = Arc::new(crate::proxy::body::DirectH2BytesLatch::new());
+    ended.upload_wait().record_end();
+    let ctx = upload_request_context();
+    drop(super::UnpumpedUploadRelease::arm_direct_h2(
+        None,
+        Some(&ended),
+        Some(&ctx),
+    ));
+    assert!(
+        !ctx.client_upload_released(),
+        "a bodiless or fully forwarded request keeps its connection"
+    );
+
+    let answered = Arc::new(crate::proxy::body::DirectH2BytesLatch::new());
+    let mut release =
+        super::UnpumpedUploadRelease::arm_direct_h2(None, Some(&answered), Some(&ctx));
+    release.defuse();
+    drop(release);
+    assert!(!ctx.client_upload_released());
+    assert!(!answered.upload_wait().client_body_released());
+}
+
+#[test]
+fn direct_h2_limited_arm_releases_through_its_adapter_wait() {
+    let wakes = Arc::new(WakeCount::default());
+    let wait = polled_unpumped_wait(&wakes);
+    let latch = Arc::new(crate::proxy::body::DirectH2BytesLatch::new());
+    let ctx = upload_request_context();
+
+    drop(super::UnpumpedUploadRelease::arm_direct_h2(
+        Some(&wait),
+        Some(&latch),
+        Some(&ctx),
+    ));
+
+    assert!(wait.client_body_released());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+    assert!(
+        !latch.upload_wait().client_body_released(),
+        "the adapter's wait is the one the limited arm polls"
+    );
+    assert!(ctx.client_upload_released());
+}
+
+#[test]
+fn a_release_after_the_first_registration_still_wakes_the_transport() {
+    // The adapter registers before it reads the release, so a release that
+    // lands between the read and the inner poll returning `Pending` is never
+    // lost, even on the adapter's first poll.
+    let wakes = Arc::new(WakeCount::default());
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let waker = std::task::Waker::from(Arc::clone(&wakes));
+    wait.register_transport(&Context::from_waker(&waker));
+    assert!(!wait.client_body_released());
+    wait.release_client_body();
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+}
