@@ -10738,7 +10738,7 @@ impl Serialize for TransactionSummary {
     where
         S: serde::Serializer,
     {
-        use crate::plugins::utils::metadata_redaction::RedactedMetadata;
+        use crate::plugins::utils::metadata_redaction::RedactedSummaryMetadata;
 
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("namespace", &self.namespace)?;
@@ -10815,7 +10815,13 @@ impl Serialize for TransactionSummary {
         if self.mirror {
             map.serialize_entry("mirror", &true)?;
         }
-        map.serialize_entry("metadata", &RedactedMetadata(&self.metadata))?;
+        map.serialize_entry(
+            "metadata",
+            &RedactedSummaryMetadata {
+                metadata: &self.metadata,
+                mirror: self.mirror,
+            },
+        )?;
         map.end()
     }
 }
