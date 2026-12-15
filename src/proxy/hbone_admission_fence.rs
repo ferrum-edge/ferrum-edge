@@ -1852,8 +1852,10 @@ impl HboneAdmissionFence {
         // spends a full backend dial before reaching here: with a short
         // maximum and a slow backend, a tunnel can arrive already past it.
         // Revoke it NOW rather than through the watcher, so the token is
-        // cancelled before the relay starts and the relay — which polls the
-        // revocation ahead of either direction — moves no byte (issue #7764).
+        // cancelled before the relay starts: the byte-stream and
+        // ServiceWaypoint L7 relays poll the revocation ahead of any I/O and
+        // move no byte, and the datagram relay ends on its first poll (issue
+        // #7764).
         // Every refusal gate was just applied by the CONNECT path, so the
         // lifetime is the attribution; a leaf that has ALSO lapsed is left to
         // the watcher's `peer_expired` path, as before.
