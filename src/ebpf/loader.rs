@@ -198,6 +198,14 @@ impl AyaEbpfBackend {
 
 impl EbpfBackend for AyaEbpfBackend {
     fn load_programs(&mut self) -> Result<(), String> {
+        // GHSA-7q68-vc4h-r27x: adopt the per-pod enforcement links an earlier
+        // generation pinned. Nothing is detached here; each is released only
+        // once its pod is re-enrolled by this generation or proven removed.
+        // Scanned first and fatal: a generation that cannot see them would
+        // stack its own hooks on links nothing releases. Failing the load
+        // leaves them enforcing while the node-agent restarts.
+        let adopted_pod_links = scan_pinned_pod_links(Path::new(BPF_POD_LINK_PIN_DIR))
+            .inspect_err(|error| warn!(%error, "Refusing to load BPF programs"))?;
         let bpf_elf_path =
             crate::config::conf_file::resolve_ferrum_var("FERRUM_NODE_AGENT_BPF_ELF_PATH")
                 .unwrap_or_else(|| DEFAULT_BPF_ELF_PATH.to_string());
@@ -325,10 +333,7 @@ impl EbpfBackend for AyaEbpfBackend {
 
         self.bpf = Some(bpf);
 
-        // GHSA-7q68-vc4h-r27x: adopt the per-pod enforcement links an earlier
-        // generation pinned. Nothing is detached here; each is released only
-        // once its pod is re-enrolled by this generation or proven removed.
-        self.adopted_pod_links = scan_pinned_pod_links(Path::new(BPF_POD_LINK_PIN_DIR));
+        self.adopted_pod_links = adopted_pod_links;
         if !self.adopted_pod_links.is_empty() {
             info!(
                 pods = self.adopted_pod_links.len(),
@@ -1444,23 +1449,27 @@ fn remove_pod_link_dir_if_empty(pod_uid: &str) {
 }
 
 /// Every per-pod link pin under `root`, keyed by pod UID. Missing `root` (first
-/// start, or no pod was ever enrolled) yields nothing.
-fn scan_pinned_pod_links(root: &Path) -> HashMap<String, Vec<PathBuf>> {
+/// start, or no pod was ever enrolled) yields nothing; any other failure to
+/// list `root` is an error.
+fn scan_pinned_pod_links(root: &Path) -> Result<HashMap<String, Vec<PathBuf>>, String> {
     let mut adopted = HashMap::new();
     let entries = match fs::read_dir(root) {
         Ok(entries) => entries,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return adopted,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(adopted),
         Err(e) => {
-            warn!(
-                pin_dir = %root.display(),
-                error = %e,
-                "Cannot list the per-pod link pins of a previous node-agent generation; any it \
-                 left stay attached until removed by hand"
-            );
-            return adopted;
+            return Err(format!(
+                "Cannot list the per-pod link pins of a previous node-agent generation in {}: {e}",
+                root.display()
+            ));
         }
     };
-    for entry in entries.flatten() {
+    for entry in entries {
+        let entry = entry.map_err(|e| {
+            format!(
+                "Cannot list the per-pod link pins of a previous node-agent generation in {}: {e}",
+                root.display()
+            )
+        })?;
         let Some(pod_uid) = entry.file_name().to_str().map(str::to_string) else {
             continue;
         };
@@ -1493,7 +1502,7 @@ fn scan_pinned_pod_links(root: &Path) -> HashMap<String, Vec<PathBuf>> {
         }
         adopted.insert(pod_uid, pins);
     }
-    adopted
+    Ok(adopted)
 }
 
 /// The link pins in one pod's pin directory, sorted. A missing directory has
@@ -1516,6 +1525,52 @@ fn list_pod_link_pins(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
 /// aya identifies interfaces by C string; reject names with an interior NUL.
 fn interface_cstring(iface: &str) -> Result<CString, String> {
     CString::new(iface).map_err(|_| format!("Interface name '{iface}' contains a NUL byte"))
+}
+
+#[cfg(test)]
+mod pin_scan_tests {
+    use super::scan_pinned_pod_links;
+    use std::fs;
+
+    #[test]
+    fn missing_pin_root_adopts_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let adopted = scan_pinned_pod_links(&root.path().join("absent")).unwrap();
+        assert!(adopted.is_empty());
+    }
+
+    #[test]
+    fn unlistable_pin_root_fails_the_load() {
+        // GHSA-7q68-vc4h-r27x: a generation that cannot see the earlier pins
+        // must not start and stack its own hooks on them.
+        let root = tempfile::tempdir().unwrap();
+        let not_a_dir = root.path().join("pods");
+        fs::write(&not_a_dir, b"").unwrap();
+        assert!(scan_pinned_pod_links(&not_a_dir).is_err());
+    }
+
+    #[test]
+    fn scan_adopts_each_pods_pins_and_drops_empty_pod_dirs() {
+        let root = tempfile::tempdir().unwrap();
+        let pod = root.path().join("pod-a");
+        fs::create_dir(&pod).unwrap();
+        fs::write(pod.join("tc-egress-7"), b"").unwrap();
+        fs::write(pod.join("cgroup-ferrum_connect4-5"), b"").unwrap();
+        let empty = root.path().join("pod-empty");
+        fs::create_dir(&empty).unwrap();
+
+        let adopted = scan_pinned_pod_links(root.path()).unwrap();
+
+        assert_eq!(adopted.len(), 1);
+        assert_eq!(
+            adopted["pod-a"],
+            vec![
+                pod.join("cgroup-ferrum_connect4-5"),
+                pod.join("tc-egress-7")
+            ]
+        );
+        assert!(!empty.exists());
+    }
 }
 
 /// Live-kernel verification (GAP-2M / connect-side datapath).

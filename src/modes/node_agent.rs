@@ -117,6 +117,12 @@ const VERIFIED_UDP_HANDSHAKE_RETENTION_MULTIPLIER: u32 = 20;
 
 static FAILED_POD_ENROLLMENT_ATTEMPTS: LazyLock<DashMap<String, FailedPodEnrollmentAttempt>> =
     LazyLock::new(DashMap::new);
+/// Pod UIDs whose adopted (earlier-generation) link release was decided —
+/// re-enrollment, removal, or absence from the relist — but failed, so the
+/// retry tick retries it even when no pod state is left to say so
+/// (GHSA-7q68-vc4h-r27x).
+static ADOPTED_POD_LINK_RELEASES_PENDING: LazyLock<DashMap<String, ()>> =
+    LazyLock::new(DashMap::new);
 /// Pods (keyed by `pod_state_key`) whose hostNetwork enrollment skip was
 /// already logged at `WARN` (issue #7818). Every watcher `Apply` event and
 /// every relist re-evaluates enrollment, so without this the WARN repeated for
@@ -9611,15 +9617,21 @@ fn verify_failed_enrollment_cleanup_on_removal(
 /// Release the per-pod links an earlier node-agent generation pinned for
 /// `pod_uid` (GHSA-7q68-vc4h-r27x). A failure keeps them attached — the pod
 /// stays captured and guarded by the previous generation's programs — and is
-/// counted; the backend keeps the adoption so the next removal, relist, or
-/// re-enrollment of the pod retries it.
+/// counted; the backend keeps the adoption and the retry tick retries it
+/// (`retry_adopted_pod_link_releases`).
 fn release_adopted_pod_links(
     backend: &mut dyn EbpfBackend,
     metrics: &NodeAgentMetrics,
     pod_uid: &str,
     context: &'static str,
 ) {
-    if let Err(e) = backend.release_adopted_pod_links(pod_uid) {
+    let result = backend.release_adopted_pod_links(pod_uid);
+    if result.is_ok() {
+        ADOPTED_POD_LINK_RELEASES_PENDING.remove(pod_uid);
+    } else {
+        ADOPTED_POD_LINK_RELEASES_PENDING.insert(pod_uid.to_string(), ());
+    }
+    if let Err(e) = result {
         warn!(
             pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
             error = %crate::startup::sanitize_startup_scalar(&e),
@@ -9648,19 +9660,22 @@ fn release_adopted_pod_links_absent_from_relist(
 }
 
 /// Retry releasing the earlier generation's pinned links of every pod this
-/// generation has already re-enrolled (its own guard is attached). Without
-/// this, a release that failed once after re-enrollment would never be
-/// retried for a running pod: later updates of an unchanged pod are no-ops and
-/// the relist sweep only releases pods that are gone, so both generations'
-/// capture hooks would stay stacked and break the pod's outbound connects.
-/// Pods not (yet) re-enrolled keep their adopted enforcement.
+/// generation has already re-enrolled (its own guard is attached), and of
+/// every pod whose release was decided but failed (removed, or absent from the
+/// relist). Without this, a failed release would never be retried: later
+/// updates of an unchanged pod are no-ops, a removed pod has no state left,
+/// and the relist sweep runs once per relist. Both generations' capture hooks
+/// would stay stacked and break the pod's outbound connects. Pods neither
+/// re-enrolled nor removed keep their adopted enforcement.
 fn retry_adopted_pod_link_releases(
     backend: &mut dyn EbpfBackend,
     pod_states: &DashMap<String, PodAttachmentState>,
     metrics: &NodeAgentMetrics,
 ) {
     for pod_uid in backend.adopted_pod_uids() {
-        if pod_states.get(&pod_uid).is_some_and(|state| state.attached) {
+        if ADOPTED_POD_LINK_RELEASES_PENDING.contains_key(&pod_uid)
+            || pod_states.get(&pod_uid).is_some_and(|state| state.attached)
+        {
             release_adopted_pod_links(backend, metrics, &pod_uid, "retry after failed release");
         }
     }
@@ -13084,6 +13099,44 @@ mod tests {
         // Without this generation's own guard attached, the adopted links stay.
         assert!(backend.adopted_pods.contains("pod-not-yet-enrolled"));
         assert!(backend.adopted_pods.contains("pod-unknown"));
+    }
+
+    #[test]
+    fn retry_tick_retries_a_failed_release_of_a_removed_pod() {
+        let mut backend = MockEbpfBackend {
+            fail_release_adopted_pod_links: true,
+            ..MockEbpfBackend::default()
+        };
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-removed-retry".to_string());
+        backend
+            .adopted_pods
+            .insert("pod-present-not-enrolled".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+
+        handle_pod_removed(
+            &mut backend,
+            &pod_states,
+            &config,
+            &metrics,
+            "pod-removed-retry",
+        );
+        assert!(backend.adopted_pods.contains("pod-removed-retry"));
+
+        backend.fail_release_adopted_pod_links = false;
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+
+        // No pod state is left for the removed pod; the failed release itself
+        // schedules the retry.
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-removed-retry".to_string()]
+        );
+        assert!(!ADOPTED_POD_LINK_RELEASES_PENDING.contains_key("pod-removed-retry"));
+        assert!(backend.adopted_pods.contains("pod-present-not-enrolled"));
     }
 
     #[test]

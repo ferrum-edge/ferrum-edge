@@ -381,17 +381,19 @@ Before removing Ferrum from a node (`helm uninstall`, `nodeAgent.enabled=false`,
 or leaving eBPF capture), un-mesh the pods while the node-agent still runs
 (drop the pod-level `ferrum.io/mesh` label and `ferrum.io/inject` annotation
 from the pod template or the running pods; a namespace label does not
-un-enroll running pods), or restart those workloads afterwards: a stopped agent
-no longer releases them, so they would keep refusing outbound connects and
-dropping direct inbound ones. Deleting `/sys/fs/bpf/ferrum/pods` on the node
-also releases them. Alert on node-agent readiness: while it is not ready, new
+un-enroll running pods), or delete `/sys/fs/bpf/ferrum/pods` on the node
+afterwards: a stopped agent no longer releases them, so they would keep
+refusing outbound connects and dropping direct inbound ones. Restarting the
+workloads also restores their connectivity, but leaves the old pods' pins (and
+their inert links) in bpffs until that directory is deleted, the node reboots,
+or a later node-agent releases them. Alert on node-agent readiness: while it is not ready, new
 pods are not enrolled and enrollment changes are not applied.
 
 **Downgrading below this release.** An older node-agent does not know the
 pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
-rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (or restart the
-enrolled workloads).
+rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
+enrolled workloads also restores outbound, but leaves the stale pins behind).
 
 ## Upgrading to 1.1.1
 
