@@ -35,6 +35,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   empty `FERRUM_CONF_PATH` already did.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
+- **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
+  `docs/mesh.md` described a pre-first-slice admin surface (`/mesh/config-drift`
+  answering 200 with no `last_received_at`, a scrapeable
+  `ferrum_xds_first_slice_nacks_total`, a `convergence` block on a starting
+  DP). A mesh DP binds its admin listeners only after it accepts its first
+  slice, so none of that is observable. The docs now say so and give a
+  log-based way to diagnose a DP that has not converged.
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the
