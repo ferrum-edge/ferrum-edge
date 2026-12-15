@@ -322,6 +322,12 @@ injector:
   # The chart then promotes the injected sidecar/init image to -ebpf-tools.
   # An explicit FERRUM_INJECTOR_SIDECAR_IMAGE must already have a tools tag
   # (optionally tag@digest); it is preserved once, never silently rewritten.
+  # Injected sidecars need an identity source to start: set
+  # FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH (or
+  # FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER, e.g. csi.spiffe.io) here.
+  # A multi-namespace (trust-bundle) CP also needs FERRUM_INJECTOR_JWT_KEY_ID
+  # or FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY. See docs/mesh.md
+  # "Workload Identity And Key Id".
   env:
     FERRUM_MODE: injector
   # Injector mode has no admin /live|/health surface. Defaults use a TCP probe

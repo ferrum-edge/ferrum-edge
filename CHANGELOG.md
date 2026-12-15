@@ -647,6 +647,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backend attempt span records it as `client_disconnect` instead of
     `read_write_timeout`.
 
+- **The published images now ship the default admin audit spool directory
+  (#7677).** `/var/lib/ferrum/audit-spool` (the `FERRUM_ADMIN_AUDIT_SPOOL_DIR`
+  default) did not exist in `Dockerfile` / `Dockerfile.release` images and the
+  non-root user could not create it, so `FERRUM_ADMIN_AUDIT_ENABLED=true` fell
+  back to memory-only delivery, and a named volume mounted at that path was
+  created root-owned. Both images now pre-create it owned by `65532:65532`
+  with mode `0700`, like `/data`. A volume an older image already created
+  there keeps its root ownership; see `docs/docker.md`.
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
@@ -654,12 +663,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   plugin's own schema audit; other `body_validator` fields keep the 10-level
   limit.
 
+- **Ambient UDP host-netns `stable` phase: the node preflight now finds enrolled pods' processes.** The unprivileged `ambient-udp-preflight` init container runs in a private cgroup namespace, where procfs reports other tasks' cgroups as `0::/../../../…pod<uid>.slice/…`. The matcher never accepted that form, so every target stayed unresolvable, the preflight exited after its 300 s ceiling, and the Ambient proxy never started. Leading `..` components are now dropped before the component-aligned match; a `..` after an ordinary component is still refused. (#7854)
+
 - **`GET /api-specs` rejects malformed percent-encoding in its filters
   (#7657).** A recognized filter value (`proxy_id`, `spec_version`,
   `title_contains`, `has_tag`, `limit`, ...) with a `%` that is not followed by
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **Injected sidecars can hold a workload identity and present a JWT key id
+  (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
+  the sidecar no identity source, so every injected sidecar exited with "mesh
+  mode has no workload identity", and it had no way to pass
+  `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, which a trust-bundle (multi-namespace) control
+  plane requires. New injector settings
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` /
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (with `_MOUNT_PATH` and
+  `_FILE_NAME`) mount the SPIRE Agent socket read-only into the sidecar and set
+  `FERRUM_MESH_CA_BACKEND=spire_agent`; `FERRUM_INJECTOR_JWT_KEY_ID` or
+  `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` injects the key id, as a value or from the
+  signing-secret Secret. All are opt-in; existing injector configurations
+  produce the same patch as before.
 
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
@@ -678,7 +703,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
 
-- **Ambient UDP host-netns `stable` phase: the node preflight now finds enrolled pods' processes.** The unprivileged `ambient-udp-preflight` init container runs in a private cgroup namespace, where procfs reports other tasks' cgroups as `0::/../../../…pod<uid>.slice/…`. The matcher never accepted that form, so every target stayed unresolvable, the preflight exited after its 300 s ceiling, and the Ambient proxy never started. Leading `..` components are now dropped before the component-aligned match; a `..` after an ordinary component is still refused. (#7854)
+- **Container images no longer preset the listener port variables (#7676).**
+  The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
+  images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in their environment.
+  As process environment they outranked `ferrum.conf`, conflicted with a
+  `FERRUM_<PORT>_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) source, and
+  made the node-agent admin opt-in without TLS fail on the inherited
+  `FERRUM_ADMIN_HTTPS_PORT`. The presets are removed; the binary defaults are
+  the same ports (`8000`, `8443`, `9000`, `9443`), so a container that sets its
+  ports with `-e`, chart values or not at all listens exactly as before.
+  **Upgrade note:** a port key in a mounted settings file was ignored up to
+  1.1.1 and now takes effect, so published ports, Service `targetPort`s and
+  probes must match it. The built-in `HEALTHCHECK` does not see a file passed
+  to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
+  uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
