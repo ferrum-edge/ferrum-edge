@@ -4503,3 +4503,119 @@ async fn test_mongodb_audit_retention_sweep_ages_out_idle_namespaces() {
         .await
         .unwrap();
 }
+
+/// Issue #7727: one `config_changes` row whose `sequence` is not a number
+/// sorts above every numeric row in BSON. The post-commit live-apply
+/// watermark must skip it and report the newest sequence Ferrum wrote,
+/// instead of failing every later Admin write with `sequence_unavailable`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_change_watermark_ignores_non_numeric_sequence_rows() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::Proxy;
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+
+    let proxy: Proxy =
+        serde_json::from_value(expected_ids_proxy("watermark-1", &[])).expect("proxy fixture");
+    store.create_proxy(&proxy).await.expect("create proxy");
+    let written = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("watermark after a normal write");
+    assert!(written > 0, "a write records a change: {written}");
+
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": "corrupt",
+            "resource_type": "proxy",
+            "resource_id": "x",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a non-numeric change row");
+    // `$type: "number"` alone matches an array holding a number, and a
+    // descending sort keys this one by its string element.
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": [1_i64, "corrupt"],
+            "resource_type": "proxy",
+            "resource_id": "x-array",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a mixed-array change row");
+
+    assert_eq!(
+        store
+            .latest_change_sequence("ferrum")
+            .await
+            .expect("a non-numeric row must not fail the watermark"),
+        written
+    );
+    // The other newest-row readers skip it too: the admin list revision and
+    // the CP's All-scope watermark (whose `$first` grouping picks the
+    // non-numeric row and must fall back to the numeric read).
+    assert_eq!(
+        store
+            .config_collection_revision("ferrum", &["proxy"])
+            .await
+            .expect("a non-numeric row must not fail the list revision"),
+        written
+    );
+    assert_eq!(
+        store
+            .latest_global_change_sequence()
+            .await
+            .expect("a non-numeric row must not fail the All-scope watermark"),
+        written
+    );
+
+    // A later write still advances the watermark past the corrupt row.
+    let proxy: Proxy =
+        serde_json::from_value(expected_ids_proxy("watermark-2", &[])).expect("proxy fixture");
+    store
+        .create_proxy(&proxy)
+        .await
+        .expect("create second proxy");
+    let advanced = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("watermark after a later write");
+    assert!(advanced > written, "{advanced} > {written}");
+
+    // An out-of-contract *numeric* sequence still fails closed.
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": f64::MAX,
+            "resource_type": "proxy",
+            "resource_id": "z",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a beyond-2^53 double change row");
+    store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect_err("a numeric sequence beyond 2^53 must still fail the watermark closed");
+    store.latest_global_change_sequence().await.expect_err(
+        "the All-scope watermark must not fall back past a numeric out-of-contract row",
+    );
+
+    observer.drop().await.expect("drop per-run database");
+}

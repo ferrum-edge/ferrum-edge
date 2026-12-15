@@ -2096,19 +2096,26 @@ async fn h3_native_pool_synthesizes_host_from_upstream_target_not_proxy_backend_
         );
     }
 
-    // The H3 backend recorded the request — assert the Host the gateway
-    // forwarded equals the SELECTED upstream-target host.
+    // The H3 backend recorded the request — assert the authority the gateway
+    // forwarded equals the SELECTED upstream-target host. Issue #7827: the
+    // outbound Host travels as the `:authority` pseudo-header, never as a
+    // second `host` field.
     let received = h3_backend.received_requests().await;
     let req = received
         .iter()
         .find(|r| r.method == "GET")
         .expect("backend must have received a GET");
+    assert!(
+        !req.headers
+            .iter()
+            .any(|(k, _)| k.eq_ignore_ascii_case("host")),
+        "the outbound Host must be sent as :authority, not as a host field: {:?}",
+        req.headers
+    );
     let host = req
-        .headers
-        .iter()
-        .find(|(k, _)| k.eq_ignore_ascii_case("host"))
-        .map(|(_, v)| v.as_str())
-        .expect("backend must have received a Host header");
+        .authority
+        .as_deref()
+        .expect("backend must have received an :authority");
     // Issue #4539: the synthesized Host carries the selected target's FULL
     // authority; the scripted backend listens on a non-default port, so the
     // port is appended (a 443 backend would render the bare host).

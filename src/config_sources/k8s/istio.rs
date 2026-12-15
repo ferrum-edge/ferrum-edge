@@ -414,6 +414,16 @@ fn resolve_custom_action_provider(
     }
     let display = sanitize_mesh_ext_authz_diagnostic(name);
     let root_namespace = &acc.options.istio_root_namespace;
+    if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "AuthorizationPolicy provider.name {display:?} is declared in \
+                 meshConfig.extensionProviders in the Istio root namespace {root_namespace:?}, \
+                 but that entry was refused: {reason}"
+            ),
+        ));
+    }
     if acc
         .mesh_config_registry
         .is_unsupported_ext_authz_provider(name)
@@ -3353,6 +3363,19 @@ fn translate_load_balancer(
                 object,
                 "loadBalancer.consistentHash requires one of httpHeaderName, httpCookie, or useSourceIp",
             ));
+        }
+        // Ring/table tuning is accepted but not applied: Ferrum hashes onto its
+        // own consistent-hash ring (issue #7815). Keep the key list in sync
+        // with `DEFERRED_CONSISTENT_HASH_FIELDS` in `istio_status.rs`, which
+        // reports the same gap in `deferred_fields`.
+        for key in ["maglev", "ringHash", "minimumRingSize"] {
+            if ch.get(key).is_some_and(|v| !v.is_null()) {
+                acc.warnings.push(format!(
+                    "DestinationRule {:?}/{:?}: loadBalancer.consistentHash.{key} is accepted \
+                     but not applied; Ferrum uses its own consistent-hash ring",
+                    object.metadata.namespace, object.metadata.name
+                ));
+            }
         }
         return Ok(MeshLoadBalancer::ConsistentHash(MeshConsistentHash {
             http_header_name,
@@ -8813,7 +8836,13 @@ fn default_telemetry_tracing_providers(
 }
 
 fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObject, name: &str) {
-    let warning = if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
+    let warning = if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
+        format!(
+            "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} whose entry was \
+             refused ({reason}); provider skipped",
+            object.metadata.namespace, object.metadata.name, name
+        )
+    } else if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} which is \
              declared but \

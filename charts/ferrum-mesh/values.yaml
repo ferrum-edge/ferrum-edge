@@ -322,6 +322,12 @@ injector:
   # The chart then promotes the injected sidecar/init image to -ebpf-tools.
   # An explicit FERRUM_INJECTOR_SIDECAR_IMAGE must already have a tools tag
   # (optionally tag@digest); it is preserved once, never silently rewritten.
+  # Injected sidecars need an identity source to start: set
+  # FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH (or
+  # FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER, e.g. csi.spiffe.io) here.
+  # A multi-namespace (trust-bundle) CP also needs FERRUM_INJECTOR_JWT_KEY_ID
+  # or FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY. See docs/mesh.md
+  # "Workload Identity And Key Id".
   env:
     FERRUM_MODE: injector
   # Injector mode has no admin /live|/health surface. Defaults use a TCP probe
@@ -881,9 +887,10 @@ nodeAgent:
       initialDelaySeconds: 2
       periodSeconds: 5
       override: {}
-  # Default to fail because the published Ferrum image is distroless and does
-  # not include /bin/sh, iptables, or ip6tables. Set to `iptables` only when
-  # running a custom node-agent image that provides those binaries.
+  # A node that fails the eBPF kernel probe refuses node-agent startup. `iptables`
+  # is deprecated and no longer keeps a degraded node serving: it only removes
+  # stale Ferrum host capture rules an earlier release left behind (needs
+  # /bin/sh and iptables, e.g. the -ebpf-tools image), then refuses like `fail`.
   fallbackMode: fail
   capture:
     includeCidrs: "0.0.0.0/0"
