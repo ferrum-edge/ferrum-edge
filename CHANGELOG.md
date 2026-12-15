@@ -191,6 +191,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
+  policies of their destination.** With
+  `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges
+  each NodeWaypoint UDP/DTLS listener session against the namespace- and
+  selector-scoped `AuthorizationPolicy` set of the Service workloads the
+  listener relays to on that node, the same rule the TCP capture relay and the
+  HTTP path apply. The attributed source pod supplies only the source
+  principal. When several same-node workloads back the Service, a refusal by
+  any one of them refuses the session, so a source must be allowed by every
+  backend's `ALLOW`-list. Ordinary NodeWaypoint TCP stream sessions are
+  unchanged. Operator-visible changes:
+  - A policy whose `selector` matches only the SOURCE pod no longer applies to
+    that pod's outbound NodeWaypoint UDP/DTLS sessions; it governs traffic to
+    that pod. Likewise a namespace-wide policy in the source's namespace no
+    longer applies to sessions whose destination is in another namespace. To
+    restrict what a pod may send over UDP/DTLS, write the policy on the
+    destination workload (a `selector` matching it), as a namespace-wide policy
+    in the destination's namespace, or as a mesh-wide rule.
+  - A listener whose destination workloads cannot be resolved refuses every
+    session (403, `mesh_authz.deny_policy=destination_scope_missing`) while any
+    enforcing namespace- or selector-scoped policy is loaded, and an unattributed source
+    is refused (`scope_missing`) while any such policy, including one carried
+    by the NodeWaypoint capture inventory, is loaded.
+  - An operator-configured `mesh_authz` with `per_pod_policy_scoping: true` and
+    a flat `mesh_policies` list (no `mesh_slice`) has no Service or workload
+    inventory, so it cannot resolve any destination: with an enforcing
+    namespace- or selector-scoped policy in that list it now refuses every NodeWaypoint
+    UDP/DTLS listener session (`destination_scope_missing`). Such an instance
+    must carry the destination inventory in a `mesh_slice` (its `services` and
+    `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
+    authorization to the mesh-injected `__mesh_authz`.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
