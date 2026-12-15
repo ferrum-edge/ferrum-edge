@@ -8827,23 +8827,76 @@ fn empty_mesh_inbound_tls_policy_slot() -> SharedMeshInboundTlsPolicy {
     Arc::new(ArcSwap::new(Arc::new(MeshInboundTlsPolicy::default())))
 }
 
-fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
-    let configured = (
+/// What `ferrum-edge validate`'s gateway SVID check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySvidValidation {
+    /// No `FERRUM_GATEWAY_SVID_*` source is set.
+    NotConfigured,
+    /// The bundle loaded exactly as `ProxyState` construction loads it.
+    Loaded,
+    /// A source is a URI (for example a `managed://` store reference). Loading
+    /// it can create store directories or reach a remote source, which
+    /// `validate` must not do, so it is left to `run`.
+    SkippedUriSource,
+}
+
+/// `ferrum-edge validate`'s gateway SVID check (issue #7766): load the
+/// configured `FERRUM_GATEWAY_SVID_*` bundle exactly as `ProxyState`
+/// construction does, so a bundle `run` would refuse (expired or CA leaf, key
+/// that does not match the leaf, incomplete tuple) fails validation too. The
+/// loaded bundle is discarded. Only local file paths and inline PEM are read;
+/// a URI source is skipped because loading it is not side-effect free.
+pub fn validate_gateway_svid_bundle(
+    env_config: &EnvConfig,
+) -> Result<GatewaySvidValidation, anyhow::Error> {
+    // The all-or-nothing rule is checked first, so a URI source never hides an
+    // incomplete tuple `run` refuses.
+    let Some((cert, key, trust_bundle)) = configured_gateway_svid_sources(env_config)? else {
+        return Ok(GatewaySvidValidation::NotConfigured);
+    };
+    let has_uri_source = [
+        (cert, MaterialKind::Cert),
+        (key, MaterialKind::Key),
+        (trust_bundle, MaterialKind::CaBundle),
+    ]
+    .into_iter()
+    .any(|(value, kind)| matches!(CertSource::parse(value, kind), CertSource::Uri(_)));
+    if has_uri_source {
+        return Ok(GatewaySvidValidation::SkippedUriSource);
+    }
+    Ok(if load_gateway_svid_bundle(env_config)?.load().is_some() {
+        GatewaySvidValidation::Loaded
+    } else {
+        GatewaySvidValidation::NotConfigured
+    })
+}
+
+/// The configured gateway SVID `(cert, key, trust bundle)` sources: `None`
+/// when none is set, an error when only some are (they are all-or-nothing).
+fn configured_gateway_svid_sources(
+    env_config: &EnvConfig,
+) -> Result<Option<(&str, &str, &str)>, anyhow::Error> {
+    match (
         env_config.gateway_svid_cert_path.as_deref(),
         env_config.gateway_svid_key_path.as_deref(),
         env_config.gateway_svid_trust_bundle_path.as_deref(),
-    );
-    let (cert_path, key_path, trust_bundle_path) = match configured {
-        (None, None, None) => return Ok(empty_svid_bundle_slot()),
+    ) {
+        (None, None, None) => Ok(None),
         (Some(cert_path), Some(key_path), Some(trust_bundle_path)) => {
-            (cert_path, key_path, trust_bundle_path)
+            Ok(Some((cert_path, key_path, trust_bundle_path)))
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
+        _ => Err(anyhow::anyhow!(
+            "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
              FERRUM_GATEWAY_SVID_KEY_PATH, and FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH together"
-            ));
-        }
+        )),
+    }
+}
+
+fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
+    let Some((cert_path, key_path, trust_bundle_path)) =
+        configured_gateway_svid_sources(env_config)?
+    else {
+        return Ok(empty_svid_bundle_slot());
     };
 
     let bundle = crate::identity::file_loader::load_svid_bundle_from_sources(

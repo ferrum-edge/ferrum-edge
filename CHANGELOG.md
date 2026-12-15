@@ -299,6 +299,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   onto the TCP Service port when a UDP or SCTP port shares its number, and a
   Service port with an empty name matches the slice's single unnamed port.
 
+- **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
+  before serving (#7766).** `validate` printed `Validation passed.` for a
+  gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
+  not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
+  without UDP capture, and for a localized mesh document whose runtime
+  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
+  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  proxy-serving mode), UDP capture parser and slice preparation as `run`,
+  without binding anything. **Upgrade note:** `validate` now exits `1` where
+  it used to pass for these configurations, including a pipeline that runs
+  `validate` without the gateway SVID files mounted; mount them, or leave the
+  SVID variables unset in that step, as for frontend TLS paths.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - Kubernetes mesh: one invalid `meshConfig.extensionProviders` entry now
