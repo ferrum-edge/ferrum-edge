@@ -45,6 +45,7 @@ mod consumer_delta_quarantine_tests;
 mod consumer_identity_enforcement_tests;
 mod cp_consumer_quarantine_forget_tests;
 mod cp_dp_grpc_tests;
+mod cp_full_reload_namespace_failure_tests;
 mod cp_grpc_handshake_admission_tests;
 mod cp_multi_namespace_tests;
 mod cp_namespace_load_concurrency_tests;

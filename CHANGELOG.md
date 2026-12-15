@@ -33,6 +33,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **CP: a multi-namespace full reload that refreshes no namespace now marks the
+  namespaces that failed to load as stale (#8059).** When one namespace was
+  rejected by validation and the others failed to load (or their change
+  boundary could not be read), the reload returned a validation rejection and
+  dropped the failed list, so their DPs kept reporting a fresh control-plane
+  source while serving cached configuration. Every full-reload rejection path
+  (scheduled, fallback, failover, rejected-delta escalation) now records those
+  namespaces in `config_source_stale_ms`, as a partially successful reload
+  already did (#7639).
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

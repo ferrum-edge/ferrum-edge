@@ -935,6 +935,80 @@ async fn load_full_config_multi<B: CpFullLoadSource + ?Sized>(
     acc.finish(previous, last_hard_error)
 }
 
+/// Namespaces whose load FAILED (connectivity, decode, unreadable change
+/// boundary) during a CP full reload that ended in a validation rejection
+/// because no namespace refreshed (issue #8059).
+///
+/// The rejection is returned as an error, so the reload's per-namespace outcome
+/// never reaches [`settle_full_reload_rejection_state`]. This context rides on
+/// that error so the caller can still mark the failed namespaces stale in
+/// source-freshness tracking, exactly as a partially successful reload does.
+/// It wraps the rejection, so `is_poll_validation_rejection` still classifies
+/// the error. Carries no document values in its message.
+#[derive(Debug)]
+struct CpFullReloadNamespaceLoadFailures {
+    namespaces: Vec<String>,
+}
+
+impl std::fmt::Display for CpFullReloadNamespaceLoadFailures {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "CP full reload also failed to load {} namespace(s)",
+            self.namespaces.len()
+        )
+    }
+}
+
+/// Attach `failed` to a validation-rejection error from a CP full reload,
+/// merging with any list already attached. A connectivity error is returned
+/// unchanged: it marks the whole config source unavailable, which already
+/// covers every namespace.
+fn attach_namespace_load_failures(mut error: anyhow::Error, failed: &[String]) -> anyhow::Error {
+    if failed.is_empty() || !crate::modes::is_poll_validation_rejection(&error) {
+        return error;
+    }
+    if let Some(existing) = error.downcast_mut::<CpFullReloadNamespaceLoadFailures>() {
+        for namespace in failed {
+            if !existing.namespaces.contains(namespace) {
+                existing.namespaces.push(namespace.clone());
+            }
+        }
+        return error;
+    }
+    error.context(CpFullReloadNamespaceLoadFailures {
+        namespaces: failed.to_vec(),
+    })
+}
+
+/// The namespaces a CP full reload failed to load when the reload as a whole
+/// ended in a validation rejection (issue #8059). Empty when none failed.
+#[doc(hidden)]
+pub fn cp_full_reload_error_failed_namespaces(error: &anyhow::Error) -> &[String] {
+    error
+        .downcast_ref::<CpFullReloadNamespaceLoadFailures>()
+        .map(|failures| failures.namespaces.as_slice())
+        .unwrap_or_default()
+}
+
+/// Source-freshness half of settling a CP full reload that returned a
+/// validation rejection: every namespace whose load failed in that reload is
+/// marked stale, and every other namespace was read (refreshed or rejected) and
+/// is cleared, matching [`settle_full_reload_rejection_state`] for a reload
+/// that returned an outcome (issues #7639, #8059). Call it before
+/// `record_config_validation_rejection` on every full-reload rejection arm.
+#[doc(hidden)]
+pub fn record_full_reload_rejection_namespace_failures(
+    source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
+    error: &anyhow::Error,
+) {
+    source_freshness.record_namespace_load_failures(
+        cp_full_reload_error_failed_namespaces(error)
+            .iter()
+            .map(String::as_str),
+    );
+}
+
 /// A loaded snapshot that will not publish must not leave its namespace marked
 /// free of consumer quarantine (issue #6060).
 fn forget_consumer_quarantine_states<B: CpFullLoadSource + ?Sized>(db: &B, namespaces: &[String]) {
@@ -1033,11 +1107,17 @@ impl MultiNsFullLoadAcc {
                     .iter()
                     .map(|(ns, msg)| format!("namespace {ns:?}: {msg}"))
                     .collect();
-                return Err(ConfigValidationRejection {
-                    backend: "CP",
-                    errors,
-                }
-                .into_anyhow());
+                // Namespaces whose load FAILED in this same reload still need
+                // to reach source-freshness tracking, so carry them on the
+                // rejection instead of dropping them (issue #8059).
+                return Err(attach_namespace_load_failures(
+                    ConfigValidationRejection {
+                        backend: "CP",
+                        errors,
+                    }
+                    .into_anyhow(),
+                    &self.failed_namespaces,
+                ));
             }
             return Err(last_hard_error.unwrap_or_else(|| {
                 anyhow::anyhow!("CP full multi-namespace load failed for every namespace")
@@ -1265,7 +1345,10 @@ async fn load_full_config_multi_with_sequence(
     } else {
         load_full_config_multi(db, &load_namespaces, previous, concurrency)
             .await
-            .inspect_err(|_| forget_consumer_quarantine_states(db, &load_namespaces))?
+            .inspect_err(|_| forget_consumer_quarantine_states(db, &load_namespaces))
+            // A namespace whose pre-load boundary read failed was never loaded;
+            // a rejection of the rest must still report it (issue #8059).
+            .map_err(|error| attach_namespace_load_failures(error, &boundary_failed_namespaces))?
     };
 
     // The same whole-store rule applies after resource loading when the
@@ -1861,6 +1944,7 @@ async fn attempt_cp_failover_full_reload(
                 }
                 Err(e3) => {
                     if crate::modes::is_poll_validation_rejection(&e3) {
+                        record_full_reload_rejection_namespace_failures(source_freshness, &e3);
                         if !reconcile_plugin_migrations_after_cp_reconnect(
                             db_poll,
                             db_available_poll,
@@ -3865,6 +3949,7 @@ pub async fn run(
                             }
                             Err(e) => {
                                 if crate::modes::is_poll_validation_rejection(&e) {
+                                    record_full_reload_rejection_namespace_failures(&config_source_freshness, &e);
                                     if !reconcile_plugin_migrations_after_cp_reconnect(
                                         &db_poll,
                                         &db_available_poll,
@@ -4215,6 +4300,10 @@ pub async fn run(
                                                 if crate::modes::is_poll_validation_rejection(
                                                     &error,
                                                 ) {
+                                                    record_full_reload_rejection_namespace_failures(
+                                                        &config_source_freshness,
+                                                        &error,
+                                                    );
                                                     crate::modes::record_config_validation_rejection(
                                                         &db_poll,
                                                         &db_available_poll,
@@ -4412,6 +4501,7 @@ pub async fn run(
                                         // config + admin writable and skip failover
                                         // (issue #2158).
                                         if crate::modes::is_poll_validation_rejection(&e2) {
+                                            record_full_reload_rejection_namespace_failures(&config_source_freshness, &e2);
                                             if !reconcile_plugin_migrations_after_cp_reconnect(
                                                 &db_poll,
                                                 &db_available_poll,
