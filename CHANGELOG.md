@@ -503,6 +503,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **A SIGHUP to a `file` or `stock_xds` mesh data plane no longer logs that the
+  signal is ignored (#7759).** The process-wide SIGHUP task logged
+  `WARN ... This process is ignoring the signal` for every mesh data plane, even
+  one whose localized mesh document (`FERRUM_MESH_CONFIG_PROTOCOL=file`) or
+  stock xDS policy document (`stock_xds`) reloads on that very signal, so every
+  successful reload was preceded by a warning saying it would not happen. Those
+  protocols are now treated like file mode (silent; the reload logs its own
+  outcome). `native` and Ferrum-private `xds` data planes, which take config
+  from the control plane stream, keep a notice that says so.
+
 - **Security, behaviour change: a ServiceWaypoint whose binding records no
   class refuses its configuration while an enforcing `GatewayClass`-targeted
   AuthorizationPolicy is visible to it.** An `ALLOW`, `DENY` or `CUSTOM`
