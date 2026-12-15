@@ -175,7 +175,7 @@ and operator-controlled `up` / `config` workflows.
 - **Graceful shutdown** wires `terminationGracePeriodSeconds` to the WHOLE
   termination sequence (enforced at render): `preStop + preDrain + shutdown
   budget`, where the shutdown budget sums in-flight drain, transport pool tail
-  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (database/cp),
+  (6s), background join (5s), audit flush `clamp(drain, 5, 60)` (every mode),
   observability delivery (2s default), and 5s finalizer slack. With default
   `shutdownDrainSeconds: 30` that budget is `30 + 6 + 5 + 30 + 2 + 5 = 78s`,
   and the default 30s `preStop` window brings the minimum grace to `108s`; the
@@ -232,7 +232,8 @@ terminationGracePeriodSeconds >= shutdownPreStopSeconds
 
 The post-SIGTERM budget is more than `shutdownDrainSeconds`: after the in-flight
 drain the binary still releases transport pools, joins background tasks, flushes
-the admin audit spool (`database`/`cp`), drains observability delivery, and
+admin audit delivery (to the database in `database`/`cp`, from local retention
+in `file`/`dp`), drains observability delivery, and
 finalizes plugin generations — roughly **78s** at the defaults. See
 [docs/graceful_shutdown.md](../../docs/graceful_shutdown.md). The chart default
 of `110` covers the full sequence plus the 30s `preStop` window.
@@ -318,8 +319,19 @@ helm install ferrum-dp ./charts/ferrum-gateway -n ferrum \
 The CP example release renders the gRPC Service
 `ferrum-cp-ferrum-gateway-grpc:50051`; the paired DP example targets that exact
 DNS name. In general the name is `<chart-fullname>-grpc`, truncated as one DNS
-label. The quickstart pair explicitly opts into plaintext ClusterIP gRPC for
-development. Production control planes should remove that opt-in, serve gRPC
+label. The DP example's `dp.cpGrpcUrls`
+(`http://ferrum-cp-ferrum-gateway-grpc.ferrum.svc:50051`) embeds both the CP
+release name and its namespace: if you install the CP under another release
+name or in another namespace, set `dp.cpGrpcUrls` to
+`http://<cp-fullname>-grpc.<cp-namespace>.svc:50051`, or the DP never receives
+config and stays NotReady. The CP fullname is `<cp-release>-<chart name>`,
+where the chart name is `ferrum-gateway` or the CP's `nameOverride`; it is
+just `<cp-release>` when the release name already contains that chart name, and
+the CP's `fullnameOverride` replaces it outright. Long names are truncated to 63
+characters with the `-grpc` suffix kept. The CP release's install NOTES print
+the Service host and port, not the scheme: use `http://` for plaintext CP gRPC
+and `https://` when it serves TLS. The quickstart pair explicitly opts into
+plaintext ClusterIP gRPC for development. Production control planes should remove that opt-in, serve gRPC
 over TLS (`tls.cpGrpc` or a complete CP cert/key SOURCE pair), and have DPs pin
 CP trust (`tls.dpGrpc`).
 
@@ -384,6 +396,19 @@ Secret or a complete admin cert/key SOURCE pair is configured. If no proxy port
 would be published (all proxy ports `0`, no frontend TLS, no `service: true`
 stream port), the proxy Service is skipped entirely rather than rendering an
 API-server-rejected empty `ports:` block.
+The pod's container ports follow the same rules: `proxy-https` (and
+`proxy-h3-udp`) only when the HTTPS proxy listener runs, `admin-https` only with
+admin TLS, and no `proxy-http`/`proxy-https` or `streamPorts` in `cp` mode, which
+runs no proxy (the NetworkPolicy does not open `streamPorts` there either).
+When the pod may hand the binary a `ferrum.conf`, `proxy-https`, `proxy-h3-udp`
+and `admin-https` stay declared whenever their port is nonzero, because that
+file can supply TLS the chart cannot read. The chart counts `FERRUM_CONF_PATH`
+in `env` or `extraEnv` (or one of its `_VAULT`/`_AWS`/`_AZURE`/`_GCP`/`_FILE`
+resolver suffixes), a `secretFileMounts` entry for it, and an
+`extraVolumeMounts` (or `secretFileMounts`) mount covering a path the binary
+discovers by itself: `/app/ferrum.conf`, `/app/config/ferrum.conf` or
+`/etc/ferrum/ferrum.conf`. A `ferrum.conf` baked into a custom image is
+invisible to Helm; declare its ports through a TLS value or `FERRUM_CONF_PATH`.
 
 Enabling HTTP/3 through the supported env passthrough (`env.FERRUM_ENABLE_HTTP3:
 "true"`) starts a QUIC listener on the same `ports.proxyHttps` port over UDP. The

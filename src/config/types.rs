@@ -4343,6 +4343,73 @@ pub(crate) fn listen_path_requires_path_parameters(path: &str) -> bool {
 
 const LISTEN_PATH_PARAMETER_ERROR: &str = "listen_path with `;` requires `allow_path_parameters`";
 
+/// Every rule a data plane enforces on one HTTP-family proxy's `listen_path`
+/// in [`Proxy::validate_fields`]: length, control characters, prefix shape,
+/// canonical policy-path encoding, and `;` path parameters.
+///
+/// A data plane refuses a whole configuration snapshot when ANY proxy fails
+/// one of these rules, so a translator that copies a user-controlled path into
+/// `listen_path` must run the same check per source object and refuse only
+/// that object (the report). Keep this the single definition so the
+/// two can never drift. Messages never echo the path itself.
+pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if path.len() > MAX_LISTEN_PATH_LENGTH {
+        errors.push(format!(
+            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
+            MAX_LISTEN_PATH_LENGTH,
+            path.len()
+        ));
+    }
+    if contains_control_chars(path) {
+        errors.push("listen_path must not contain control characters".to_string());
+    }
+    if path.is_empty() {
+        errors.push(
+                "listen_path must not be an empty string — omit the field entirely for host-only routing"
+                    .to_string(),
+            );
+    } else if let Some(pattern) = path.strip_prefix('~') {
+        if pattern.is_empty() {
+            errors.push("regex listen_path `~` has empty pattern".to_string());
+        }
+    } else if let Some(exact) = path.strip_prefix('=') {
+        if !exact.starts_with('/') {
+            errors
+                .push("exact listen_path must start with `=/` (for example, `=/api`)".to_string());
+        }
+    } else if !path.starts_with('/') {
+        errors.push("listen_path must start with `/`, `~` (regex), or `=/` (exact)".to_string());
+    }
+    if let Some(reason) = non_canonical_listen_path_reason(path) {
+        errors.push(format!(
+            "listen_path must already be a canonical policy path ({reason}); \
+                 request paths are canonicalized before route lookup, so a \
+                 non-canonical listen_path is unreachable and creates a routing/auth bypass"
+        ));
+    }
+    if listen_path_requires_path_parameters(path) && !allow_path_parameters {
+        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
+    }
+    errors
+}
+
+/// Why a `~regex` `listen_path` would be refused by
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// (or is not a regex path). Shared with translators for the same reason as
+/// [`listen_path_field_errors`].
+pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
+    let pattern = path.strip_prefix('~')?;
+    if pattern.is_empty() {
+        return Some("regex listen_path `~` has empty pattern");
+    }
+    let anchored = anchor_regex_pattern(pattern);
+    if Regex::new(&anchored).is_err() {
+        return Some("invalid regex listen_path or complexity limit exceeded");
+    }
+    None
+}
+
 /// Return the stable logical identity used by H1 pending-admission scopes.
 ///
 /// Ordinary upstreams retain their resource id: display names are not unique
@@ -4872,21 +4939,8 @@ impl GatewayConfig {
             let Some(path) = proxy.listen_path.as_deref() else {
                 continue;
             };
-            if let Some(pattern) = path.strip_prefix('~') {
-                if pattern.is_empty() {
-                    errors.push(format!(
-                        "Proxy {:?}: regex listen_path `~` has empty pattern",
-                        proxy.id
-                    ));
-                    continue;
-                }
-                let anchored = anchor_regex_pattern(pattern);
-                if Regex::new(&anchored).is_err() {
-                    errors.push(format!(
-                        "Proxy {:?}: invalid regex listen_path or complexity limit exceeded",
-                        proxy.id
-                    ));
-                }
+            if let Some(reason) = regex_listen_path_error(path) {
+                errors.push(format!("Proxy {:?}: {reason}", proxy.id));
             }
         }
         if errors.is_empty() {
@@ -9319,48 +9373,7 @@ impl Proxy {
                     }
                 }
                 Some(path) => {
-                    if path.len() > MAX_LISTEN_PATH_LENGTH {
-                        errors.push(format!(
-                            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
-                            MAX_LISTEN_PATH_LENGTH,
-                            path.len()
-                        ));
-                    }
-                    if contains_control_chars(path) {
-                        errors.push("listen_path must not contain control characters".to_string());
-                    }
-                    if path.is_empty() {
-                        errors.push(
-                            "listen_path must not be an empty string — omit the field entirely for host-only routing"
-                                .to_string(),
-                        );
-                    } else if let Some(pattern) = path.strip_prefix('~') {
-                        if pattern.is_empty() {
-                            errors.push("regex listen_path `~` has empty pattern".to_string());
-                        }
-                    } else if let Some(exact) = path.strip_prefix('=') {
-                        if !exact.starts_with('/') {
-                            errors.push(
-                                "exact listen_path must start with `=/` (for example, `=/api`)"
-                                    .to_string(),
-                            );
-                        }
-                    } else if !path.starts_with('/') {
-                        errors.push(
-                            "listen_path must start with `/`, `~` (regex), or `=/` (exact)"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(reason) = non_canonical_listen_path_reason(path) {
-                        errors.push(format!(
-                            "listen_path must already be a canonical policy path ({reason}); \
-                             request paths are canonicalized before route lookup, so a \
-                             non-canonical listen_path is unreachable and creates a routing/auth bypass"
-                        ));
-                    }
-                    if listen_path_requires_path_parameters(path) && !self.allow_path_parameters {
-                        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
-                    }
+                    errors.extend(listen_path_field_errors(path, self.allow_path_parameters));
                 }
             }
         }
