@@ -2048,7 +2048,7 @@ The Helm chart sets `owner` to `<release namespace>/<release name>` — stable a
 |---|---|---|---|
 | Ferrum-owned, owner matches | removed | removed after its digest matches the manifest | 0 |
 | Already cleaned | absent | absent | 0 |
-| Owned by a different release / generation | retained | retained | 0 |
+| Owned by a different release / generation (when `EXPECTED_OWNER` / `EXPECTED_GENERATION` is set) | retained | retained | 0 |
 | Present but carries no Ferrum marker | retained | retained (still referenced) | **1** |
 | Symlink, hard link, non-regular file, or oversized | retained | retained | **1** for the conflist |
 | Manifest lost or corrupt | removed (the in-file marker is sufficient) | retained (provenance unproven) | 0 |
@@ -2155,12 +2155,25 @@ Symptom: pods on a node stick in `ContainerCreating` with a CNI error mentioning
    cat /etc/cni/net.d/00-ferrum.conflist
    cat /etc/cni/net.d/.ferrum-cni-owned.marker
    ```
-2. Remove the chain. Preferred, because it validates ownership before touching anything:
+   Note the `owner` value: the conflist's `ferrum-cni` plugin entry and the
+   marker both carry it, as `<release namespace>/<release name>` for a Helm
+   install (the `OWNER_ID` you chose for a manual install). Check that it is the
+   release you are recovering. If it names another release, stop: that chain
+   is not yours to remove.
+2. Remove the chain. Preferred, because it checks the Ferrum marker and, with
+   `EXPECTED_OWNER` set, the owner before touching anything:
    ```bash
+   EXPECTED_OWNER=<owner from step 1> \
    HOST_CONF_DIR=/etc/cni/net.d HOST_BIN_DIR=/opt/cni/bin \
    CONF_FILE_NAME=00-ferrum.conflist \
    ferrum-cni uninstall
    ```
+   Always set `EXPECTED_OWNER`. Without it `ferrum-cni uninstall` removes any
+   Ferrum-marked chain and its binary whichever release installed them, so on a
+   node shared by two Ferrum releases (for example during a blue/green mesh
+   migration) it can break the other release's pod networking. With it, a chain
+   owned by another release is retained and reported, and the command still
+   exits 0.
    If the binary is not usable, delete **only** the generated conflist by hand:
    ```bash
    rm /etc/cni/net.d/00-ferrum.conflist

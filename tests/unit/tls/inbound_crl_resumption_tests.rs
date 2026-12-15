@@ -410,3 +410,53 @@ fn mesh_spiffe_verifier_listener_disables_every_resumption_mechanism() {
         "stateful session cache"
     );
 }
+
+/// A `Required` mesh listener must never be built around a client verifier
+/// that admits clients without a certificate: rustls enforces the verifier,
+/// not the caller's `MeshClientAuth` decision, so the mismatch would let a
+/// cert-less client complete the handshake.
+#[test]
+fn mesh_required_client_auth_refuses_a_verifier_that_admits_cert_less_clients() {
+    let pki = Pki::new();
+    let identity =
+        load_mesh_server_identity(Pki::path(&pki.server_cert), Pki::path(&pki.server_key), 30)
+            .expect("mesh server identity");
+    let verifier = |mandatory: bool| -> Arc<dyn rustls::server::danger::ClientCertVerifier> {
+        let mut roots = rustls::RootCertStore::empty();
+        roots.add(pki.ca_der.clone()).expect("root");
+        let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(roots),
+            Arc::new(rustls::crypto::ring::default_provider()),
+        );
+        let builder = if mandatory {
+            builder
+        } else {
+            builder.allow_unauthenticated()
+        };
+        builder.build().expect("stand-in live verifier")
+    };
+    let build = |client_auth: MeshClientAuth, mandatory: bool| {
+        load_mesh_tls_config_with_identity(
+            &identity,
+            None,
+            client_auth,
+            &Pki::policy(&rustls::version::TLS13),
+            30,
+            &[],
+            Some(verifier(mandatory)),
+        )
+    };
+
+    assert!(
+        build(MeshClientAuth::Required, false).is_err(),
+        "Required with a verifier that admits cert-less clients must be refused"
+    );
+    assert!(
+        build(MeshClientAuth::Required, true).is_ok(),
+        "Required with a mandatory verifier must build"
+    );
+    assert!(
+        build(MeshClientAuth::Optional, false).is_ok(),
+        "Optional with a verify-if-offered verifier must build"
+    );
+}
