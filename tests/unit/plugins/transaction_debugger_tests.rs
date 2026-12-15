@@ -3398,3 +3398,39 @@ async fn test_selected_request_is_captured_when_core_moves_headers_for_before_pr
     assert!(logs.contains("reason=not_selected"), "got: {logs}");
     assert!(!logs.contains("alice"), "got: {logs}");
 }
+
+/// Issue #7654: the request_mirror summary names are logged on the mirror's
+/// own summary in debugger projections too, and stay redacted elsewhere.
+#[test]
+fn test_debugger_projection_admits_mirror_summary_names_only_on_mirror_summaries() {
+    use ferrum_edge::plugins::utils::metadata_redaction::MIRROR_SUMMARY_SAFE_METADATA_KEYS;
+    let mut primary = create_test_transaction_summary();
+    for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+        primary
+            .metadata
+            .insert(key.to_string(), "value-7654".to_string());
+    }
+    let mut mirror = primary.clone();
+    mirror.mirror = true;
+    for metadata in [
+        json!({ "mode": "nested" }),
+        json!({ "mode": "flatten", "prefix": "meta_" }),
+    ] {
+        let config = json!({ "schema": { "summary_type": "http", "metadata": metadata } });
+        let primary_view = projected_http(config.clone(), &primary);
+        let mirror_view = projected_http(config, &mirror);
+        for key in MIRROR_SUMMARY_SAFE_METADATA_KEYS {
+            let (p, m) = if mirror_view.get("metadata").is_some() {
+                (
+                    &primary_view["metadata"][key],
+                    &mirror_view["metadata"][key],
+                )
+            } else {
+                let flat = format!("meta_{key}");
+                (&primary_view[&flat], &mirror_view[&flat])
+            };
+            assert_eq!(p, &json!("[REDACTED]"), "{key} on a primary summary");
+            assert_eq!(m, &json!("value-7654"), "{key} on a mirror summary");
+        }
+    }
+}

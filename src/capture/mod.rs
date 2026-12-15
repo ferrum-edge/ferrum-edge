@@ -97,8 +97,8 @@ pub(crate) const TPROXY_ROUTE_TABLE: u16 = 33133;
 /// Two things this controls, kept deliberately SEPARATE from the routing TABLE
 /// number ([`TPROXY_ROUTE_TABLE`]):
 /// 1. **Idempotency / exact teardown.** An explicit priority makes setup
-///    delete-by-priority before add (so a node-agent fallback crash/retry never
-///    appends a duplicate rule) and lets cleanup delete the EXACT Ferrum-owned
+///    delete-by-priority before add (so a re-run of the setup script, such as an
+///    Ambient per-pod producer retry, never appends a duplicate rule) and lets cleanup delete the EXACT Ferrum-owned
 ///    rule (`ip rule del priority <P>`) instead of `ip rule del lookup <table>`
 ///    (which would also drop an unrelated rule pointing at the same table).
 /// 2. **RPDB ordering — MUST sit BELOW the kernel's built-in `main` table rule.**
@@ -2627,8 +2627,8 @@ fn udp_guard_switch_commands(
 /// route` failed AFTER the jumps were appended the pod would come up with TPROXY
 /// chains live but no policy routing — exactly the black-hole this stage avoids.
 /// Emitting the routing FIRST means a routing failure aborts the `set -e` script
-/// BEFORE any capture is wired (and benefits the node-agent's sequential runner
-/// identically). The chains/rules themselves are inert until the jumps are
+/// BEFORE any capture is wired (and benefits the Ambient per-pod producer, which
+/// runs the same script, identically). The chains/rules themselves are inert until the jumps are
 /// appended last.
 ///
 /// **Host-netns direction split (codex r5).** The inbound vs outbound split
@@ -2656,8 +2656,10 @@ fn udp_tproxy_commands_for_family(
     // netns it mis-captures inbound-to-pod UDP as outbound. Rather than wire a
     // wrong direction split, the host-netns iptables fallback emits no UDP TPROXY
     // rules at all — host UDP capture is the separate interface-scoped
-    // generator. The node-agent logs the limitation once when it would
-    // otherwise emit these.
+    // generator. The node-agent never relies on these rules: UDP capture is
+    // owned by the mesh proxy's producers (see `NodeAgentConfig::from_env_config`),
+    // and an Ambient node-agent refuses the iptables fallback outright
+    // (`ambient_udp_registry_requires_ebpf`).
     if config.host_netns {
         return Vec::new();
     }
