@@ -9,6 +9,10 @@
 //! `ferrum_edge::fips` pins the order instead. These tests spell the expected
 //! order out literally, so the next rustls bump (or an edit to the pinned
 //! constants) has to be made on purpose.
+//!
+//! The module name starts with `fips_` on purpose: the FIPS Build & Test lane
+//! runs the unit binary with the `tls::fips_` filter, so the FIPS-profile case
+//! below runs there, on the build it describes.
 
 use ferrum_edge::fips;
 use rustls::NamedGroup;

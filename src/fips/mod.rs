@@ -361,9 +361,13 @@ pub const ORDINARY_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
 ///
 /// rustls 0.23.48 made `X25519MLKEM768` the first group of AWS-LC's defaults
 /// whatever the crate features say, and moved `secp384r1` ahead of
-/// `secp256r1`. Leading every ClientHello with a post-quantum key share is a
-/// product decision of its own, not a side effect of a dependency patch, so the
-/// FIPS base provider keeps its previous order until that decision is made.
+/// `secp256r1`. Before it, the order depended on feature unification: the
+/// optional `secrets-aws` backend turns on rustls's `prefer-post-quantum`
+/// through the AWS SDK, which put the hybrid first in that combination only.
+/// Leading every ClientHello with a post-quantum key share is a product
+/// decision of its own, not a side effect of a dependency patch or of an
+/// unrelated optional feature, so the FIPS base provider pins the order the
+/// plain `fips` build shipped with until that decision is made.
 pub const FIPS_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
     rustls::NamedGroup::secp256r1,
     rustls::NamedGroup::secp384r1,
