@@ -4486,7 +4486,7 @@ fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
             + lb.consistent_hash_target_points_for_tests(1),
         len
     );
-    for (idx, _) in ["heavy", "light1", "light2"].iter().enumerate() {
+    for idx in 0..3 {
         assert!(
             three.consistent_hash_target_points_for_tests(idx) >= 1,
             "every positive-weight target keeps a ring point"
