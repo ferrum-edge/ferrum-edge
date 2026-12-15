@@ -1095,10 +1095,20 @@ Validation: fail render on missing/unsafe configuration.
 {{- $allowedCidrs := trim $adminAllowedCidrs -}}
 {{- $permitsAll := include "ferrum-gateway.adminAllowlistPermitsAll" $allowedCidrs -}}
 {{- $hasEffectiveAllowlist := and $allowedCidrs (not $permitsAll) -}}
-{{- $hasProtection := or $hasEffectiveAllowlist $admin.allowInsecureHttp -}}
+{{/* admin.allowInsecureHttp is protection only together with a NetworkPolicy
+     (issue #7801): the chart's own (networkPolicy.enabled=true) or one the
+     operator manages outside the chart and acknowledges with
+     admin.externalNetworkPolicy=true. On its own it would publish the writable
+     admin API in plaintext to every pod in the cluster. */}}
+{{- $networkPolicy := .Values.networkPolicy | default dict -}}
+{{- $insecureIsolated := or $networkPolicy.enabled $admin.externalNetworkPolicy -}}
+{{- $hasProtection := or $hasEffectiveAllowlist (and $admin.allowInsecureHttp $insecureIsolated) -}}
 {{- if not $hasProtection -}}
+{{- if $admin.allowInsecureHttp -}}
+{{- fail (printf "mode=%s: admin.allowInsecureHttp=true needs a NetworkPolicy isolating the non-loopback plaintext admin listener. Set networkPolicy.enabled=true (with networkPolicy.allowedNamespaceSelectors/allowedPodSelectors for the peers that may reach admin), or set admin.externalNetworkPolicy=true if a NetworkPolicy you manage outside this chart already restricts admin ingress. Alternatively use admin.allowedCidrs or TLS-only admin with ports.adminHttp=0." $mode) -}}
+{{- end -}}
 {{- if $permitsAll -}}
-{{- fail "admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict a non-loopback plaintext admin listener. Use a narrower allowlist, TLS-only admin with ports.adminHttp=0, or admin.allowInsecureHttp=true for local development." -}}
+{{- fail "admin.allowedCidrs permits every address in an IP family (for example via /0, an IPv4-mapped /96, or a full-coverage CIDR union), which does not restrict a non-loopback plaintext admin listener. Use a narrower allowlist, TLS-only admin with ports.adminHttp=0, or admin.allowInsecureHttp=true with networkPolicy.enabled=true for local development." -}}
 {{- end -}}
 {{- fail (printf "mode=%s hard-fails on a non-loopback plaintext admin bind. Set one of: admin.allowedCidrs, admin TLS (tls.admin Secret or complete FERRUM_ADMIN_TLS_{CERT,KEY}_SOURCE pair + ports.adminHttp=0), or admin.allowInsecureHttp=true with networkPolicy.enabled=true" $mode) -}}
 {{- end -}}

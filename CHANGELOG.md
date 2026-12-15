@@ -785,6 +785,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
 
+- **`ferrum-gateway` chart: `admin.allowInsecureHttp=true` needs a NetworkPolicy
+  (#7801).** In `database`/`cp` mode a non-loopback plaintext admin bind with
+  `admin.allowInsecureHttp=true` and no NetworkPolicy used to render, publishing
+  the writable admin API in plaintext to every pod in the cluster, although the
+  README, values and render error present the opt-in as paired with
+  `networkPolicy.enabled=true`. The chart now fails render with a dedicated
+  message unless `networkPolicy.enabled=true` is set or the new
+  `admin.externalNetworkPolicy=true` acknowledges a NetworkPolicy managed outside
+  the chart. **Upgrade note:** releases that relied on `allowInsecureHttp` alone
+  must add one of the two before upgrading.
+
 - **Security: one failed request can no longer take an HTTP/3-only backend offline
   until the next capability refresh.** A transport-class failure on the
   native HTTP/3 path (a single backend stream reset, a backend restart, or a
