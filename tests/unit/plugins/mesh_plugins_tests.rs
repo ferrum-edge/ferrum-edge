@@ -4249,9 +4249,12 @@ async fn workload_metrics_on_stream_connect_adds_source_identity_metadata() {
             .map(String::as_str),
         Some("client")
     );
+    // The authenticated peer, not this sidecar's own workload, is the source
+    // of an undirected stream (issue #7830): its workload labels come from the
+    // peer identity, never from the local `client-svc` canonical name.
     assert_eq!(
         metadata.get("mesh.source.workload").map(String::as_str),
-        Some("client-svc")
+        Some("client")
     );
     assert_eq!(
         metadata

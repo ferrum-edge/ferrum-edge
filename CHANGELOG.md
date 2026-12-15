@@ -575,6 +575,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now say so and name `max_deadline_ms` as the operator ceiling. Behaviour is
   unchanged.
 
+- **Undirected mesh stream connections name the real source (#7830).** A
+  stream accepted with no mesh direction (EgressGateway stream egress,
+  east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
+  app and service as the source beside an mTLS client's principal, and the
+  gateway's own SPIFFE ID as `source_principal` for a client with no identity.
+  A verified peer now supplies every source label on any topology; on a
+  gateway or waypoint topology, and on a listener bound to a named gateway
+  (`FERRUM_STREAM_GATEWAY_REF=namespace/name`), a client without an identity
+  is `unknown`, with no source principal. Sidecar and Ambient keep attributing
+  a peerless undirected stream on the implicit `mesh` binding to their own
+  workload.
+
 - **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
   policies of their destination.** With
   `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges

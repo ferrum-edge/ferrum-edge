@@ -1228,6 +1228,16 @@ impl WorkloadMetrics {
         )
     }
 
+    /// Whether this instance's mesh topology is a gateway or waypoint whose
+    /// own workload is the proxy deployment, never an application that
+    /// originates the streams its listeners accept (issue #7830).
+    fn topology_serves_only_remote_stream_clients(&self) -> bool {
+        matches!(
+            self.topology.as_deref(),
+            Some("egress_gateway" | "east_west_gateway" | "node_waypoint" | "service_waypoint")
+        )
+    }
+
     fn insert_local_source_workload_labels<MS: std::hash::BuildHasher>(
         &self,
         metadata: &mut HashMap<String, String, MS>,
@@ -1663,6 +1673,13 @@ impl Plugin for WorkloadMetrics {
 
     async fn on_stream_connect(&self, ctx: &mut StreamConnectionContext) -> PluginResult {
         let stamped_direction = ctx.mesh_direction;
+        // A listener bound to a named gateway (`FERRUM_STREAM_GATEWAY_REF` =
+        // `namespace/name`) serves remote clients whatever the topology; only
+        // the implicit `mesh` binding carries this workload's own streams.
+        let serves_named_gateway = ctx
+            .trusted_gateway_ref
+            .as_deref()
+            .is_some_and(|gateway| gateway != crate::proxy::stream_match::MESH_GATEWAY_TOKEN);
         let peer_identity = ctx
             .authenticated_identity
             .as_deref()
@@ -1770,11 +1787,42 @@ impl Plugin for WorkloadMetrics {
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
             None => {
-                let source_identity = peer_identity.as_ref().or(self.workload_spiffe_id.as_ref());
-                if let Some(identity) = source_identity {
-                    insert_source_spiffe_labels(metadata, identity);
+                // An undirected stream listener accepts clients that dialed
+                // it. A verified peer other than this workload is the source
+                // on every topology: its SPIFFE and workload labels both come
+                // from the peer, as on the directed arms (issue #7830).
+                match peer_identity.as_ref() {
+                    Some(identity) if Some(identity) != self.workload_spiffe_id.as_ref() => {
+                        insert_source_spiffe_labels(metadata, identity);
+                        self.insert_remote_source_workload_labels(metadata, Some(identity));
+                    }
+                    // A gateway, a waypoint, or a named-gateway listener never
+                    // originates the streams it accepts, so a client without an
+                    // identity is `unknown`, never this gateway's own workload
+                    // or principal. An earlier instance's source principal is
+                    // cleared with it.
+                    None if serves_named_gateway
+                        || self.topology_serves_only_remote_stream_clients() =>
+                    {
+                        clear_source_spiffe_labels(metadata);
+                        self.insert_remote_source_workload_labels(metadata, None);
+                    }
+                    // An instance with no topology cannot tell its own
+                    // streams from a gateway's clients, so it keeps the source
+                    // an earlier instance already attributed (for example a
+                    // gateway instance's `unknown`).
+                    _ if self.topology.is_none()
+                        && metadata.contains_key("mesh.source.workload") => {}
+                    // Sidecar / Ambient (or an unset topology): an undirected
+                    // stream without a peer is this workload's own traffic,
+                    // e.g. a client-side VirtualService L4 route.
+                    _ => {
+                        if let Some(identity) = self.workload_spiffe_id.as_ref() {
+                            insert_source_spiffe_labels(metadata, identity);
+                        }
+                        self.insert_local_source_workload_labels(metadata);
+                    }
                 }
-                self.insert_local_source_workload_labels(metadata);
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
         }
