@@ -50363,57 +50363,15 @@ async fn handle_proxy_request_inner(
         response_body_rejected |= response_replaced;
         // Mesh translated gRPC-Web: reconcile bridged trailers with policy state
         // and rewrite the body trailer frame so it matches native H2/H3 semantics.
-        if let Some(crate::plugins::grpc_web::BridgedTrailerSplit {
-            mut trailers,
-            initial_headers,
-            shadowed_keys,
-        }) = mesh_grpc_web_trailer_reconcile.take()
-        {
-            ctx.record_buffered_initial_response_header_later_mutations(&mut response_headers);
-            let policy_state = ctx.take_buffered_initial_response_header_policy();
-            grpc_proxy::reconcile_grpc_trailers_from_view(
-                &mut trailers,
-                &response_headers,
-                &initial_headers,
-                &shadowed_keys,
-                policy_state.as_deref(),
-            );
-            let http_status = ctx
-                .metadata
-                .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
-                .and_then(|value| value.parse::<u16>().ok());
-            // Owned: the reframe runs inside a call that also takes
-            // `&mut response_headers`, so the content type cannot stay borrowed
-            // from that map.
-            let content_type = response_headers.get("content-type").cloned();
-            // Keep the charged original body alive while the covering window
-            // builds any replacement through a bounded sink; a refusal fails
-            // closed with the neutral gRPC capacity terminal
-            // (GHSA-pwcm-6rh8-f2gh).
-            let retained_ceiling = ctx.retained_response_body_ceiling();
-            let stored = store_charged_grpc_web_reframed_body(
+        if let Some(split) = mesh_grpc_web_trailer_reconcile.take() {
+            if reconcile_mesh_translated_grpc_web_body(
                 &mut ctx,
                 &mut response_status,
                 data,
                 &mut response_headers,
-                retained_ceiling,
-                content_type.as_deref(),
-                &trailers,
-                http_status,
+                split,
                 initial_response_header_policy_plugins,
-            );
-            if let Some((synced_len, true)) = stored {
-                response_headers.insert("content-length".to_string(), synced_len.to_string());
-                // Mirror H1/H2/H3: after body-framing trailers, retire
-                // trailer-only application metadata from initial headers while
-                // preserving shadowed collisions and reserved terminal keys.
-                grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
-                    &mut response_headers,
-                    &mut trailers,
-                    &shadowed_keys,
-                );
-            }
-            if stored.is_none() {
+            ) {
                 // The shared gRPC-Web body-framed capacity terminal replaced
                 // the body, so no later final-body validator may overwrite it.
                 response_body_rejected = true;
@@ -62383,6 +62341,81 @@ pub(crate) fn store_charged_grpc_web_reframed_body(
             }
         }
     }
+}
+
+/// Mesh-mTLS translated gRPC-Web (`transform_response_body` phase): reconcile
+/// the bridged backend trailers with response-header policy state, rewrite the
+/// body trailer frame so it matches native H2/H3 semantics, and record the
+/// frame's `grpc-status` for logs and metrics (issue #8060).
+///
+/// Returns `true` when the reframe was refused and the shared gRPC-Web
+/// body-framed capacity terminal replaced the body (it records its own status).
+pub(crate) fn reconcile_mesh_translated_grpc_web_body(
+    ctx: &mut RequestContext,
+    response_status: &mut u16,
+    data: &mut Bytes,
+    response_headers: &mut HashMap<String, String>,
+    split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> bool {
+    let crate::plugins::grpc_web::BridgedTrailerSplit {
+        mut trailers,
+        initial_headers,
+        shadowed_keys,
+    } = split;
+    ctx.record_buffered_initial_response_header_later_mutations(response_headers);
+    let policy_state = ctx.take_buffered_initial_response_header_policy();
+    grpc_proxy::reconcile_grpc_trailers_from_view(
+        &mut trailers,
+        response_headers,
+        &initial_headers,
+        &shadowed_keys,
+        policy_state.as_deref(),
+    );
+    let http_status = ctx
+        .metadata
+        .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
+        .and_then(|value| value.parse::<u16>().ok());
+    // Owned: the reframe runs inside a call that also takes
+    // `&mut response_headers`, so the content type cannot stay borrowed
+    // from that map.
+    let content_type = response_headers.get("content-type").cloned();
+    // Keep the charged original body alive while the covering window
+    // builds any replacement through a bounded sink; a refusal fails
+    // closed with the neutral gRPC capacity terminal
+    // (GHSA-pwcm-6rh8-f2gh).
+    let retained_ceiling = ctx.retained_response_body_ceiling();
+    let stored = store_charged_grpc_web_reframed_body(
+        ctx,
+        response_status,
+        data,
+        response_headers,
+        retained_ceiling,
+        content_type.as_deref(),
+        &trailers,
+        http_status,
+        initial_response_header_policy_plugins,
+    );
+    if let Some((synced_len, true)) = stored {
+        // The body's trailer frame now is exactly the one built from these
+        // trailers: record its status for logs and metrics, as the direct
+        // gRPC and H3 bridge buffered reframes do (#7811, #8060).
+        ctx.metadata.insert(
+            "grpc_status".to_string(),
+            crate::plugins::grpc_web::translated_trailer_frame_grpc_status(&trailers, http_status)
+                .to_string(),
+        );
+        response_headers.insert("content-length".to_string(), synced_len.to_string());
+        // Mirror H1/H2/H3: after body-framing trailers, retire
+        // trailer-only application metadata from initial headers while
+        // preserving shadowed collisions and reserved terminal keys.
+        grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
+            response_headers,
+            &mut trailers,
+            &shadowed_keys,
+        );
+    }
+    stored.is_none()
 }
 
 /// Install the shared, protocol-aware capacity terminal for a refused reframe.

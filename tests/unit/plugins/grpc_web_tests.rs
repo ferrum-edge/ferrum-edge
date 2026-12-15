@@ -2935,6 +2935,75 @@ fn final_trailer_reconciliation_is_bounded_for_binary_and_text() {
     assert!(live_payload.contains("request-id: mutated\r\n"));
 }
 
+/// #8060: the mesh-mTLS translated gRPC-Web reframe records the status its
+/// rebuilt trailer frame carries, as the direct gRPC and H3 bridge buffered
+/// reframes do (#7811). Before the fix the mesh path built the frame but
+/// recorded nothing, so logs and gRPC status metrics had no `grpc_status`.
+#[test]
+fn mesh_translated_reframe_records_the_trailer_frame_grpc_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, reconcile_mesh_translated_grpc_web_body_for_test,
+    };
+    use ferrum_edge::plugins::grpc_web::{
+        bridge_backend_trailer_provenance_for_frame, capture_bridged_trailer_split_for_policy,
+        promote_bridged_trailer_provenance,
+    };
+
+    let backend_trailers = HashMap::from([
+        ("grpc-status".to_string(), "5".to_string()),
+        ("grpc-message".to_string(), "missing".to_string()),
+    ]);
+    // What the sidecar mesh-mTLS dispatch hands back: trailer provenance on the
+    // internal bridge headers and the trailers folded into the header map.
+    let mut response_headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web".to_string(),
+    )]);
+    bridge_backend_trailer_provenance_for_frame(&mut response_headers, &backend_trailers);
+    response_headers.extend(backend_trailers.clone());
+    let split =
+        capture_bridged_trailer_split_for_policy(&response_headers).expect("bridged trailer split");
+
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    promote_bridged_trailer_provenance(&mut ctx.metadata, &mut response_headers);
+    assert!(!ctx.metadata.contains_key("grpc_status"));
+
+    // A body whose trailer frame does not match the reconciled trailers yet.
+    let mut body = vec![0x00, 0x00, 0x00, 0x00, 0x04];
+    body.extend_from_slice(b"pong");
+    body.extend(build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "0".to_string(),
+    )])));
+    let mut body = bytes::Bytes::from(body);
+    let mut response_status = 200u16;
+
+    let refused = reconcile_mesh_translated_grpc_web_body_for_test(
+        &mut ctx,
+        &mut response_status,
+        &mut body,
+        &mut response_headers,
+        split,
+    );
+    assert!(!refused, "an in-ceiling reframe is not a capacity terminal");
+    let payload = trailing_grpc_web_trailer_payload(&body);
+    assert!(
+        payload.contains("grpc-status: 5\r\n"),
+        "the client receives the backend status: {payload:?}"
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("5"),
+        "the recorded status must be the one in the client-visible trailer frame"
+    );
+    assert_eq!(
+        response_headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(body.len())
+    );
+}
+
 /// Mesh-mTLS translated path must discard trailer-only names from initial
 /// headers after syncing the body trailer frame (H1/H2/H3 parity).
 #[test]

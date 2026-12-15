@@ -9427,6 +9427,27 @@ pub mod _test_support {
         )
     }
 
+    /// The mesh-mTLS translated gRPC-Web buffered reconcile: syncs the body
+    /// trailer frame from the bridged backend trailers and records its
+    /// `grpc-status` (#8060). Returns `true` when a capacity terminal replaced
+    /// the body.
+    pub fn reconcile_mesh_translated_grpc_web_body_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        response_status: &mut u16,
+        response_body: &mut bytes::Bytes,
+        response_headers: &mut HashMap<String, String>,
+        split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    ) -> bool {
+        crate::proxy::reconcile_mesh_translated_grpc_web_body(
+            ctx,
+            response_status,
+            response_body,
+            response_headers,
+            split,
+            &[],
+        )
+    }
+
     /// Ceiling-bounded final trailer reconciliation (GHSA-pwcm-6rh8-f2gh).
     ///
     /// `Ok(None)` means the existing body already matched. `Ok(Some(bytes))` is a
