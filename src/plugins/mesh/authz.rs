@@ -175,6 +175,10 @@ pub struct MeshAuthz {
     /// (NodeWaypoint per-pod scoping only); see
     /// [`NodeWaypointCaptureDestinationScopes`].
     node_waypoint_capture_destination_scopes: NodeWaypointCaptureDestinationScopes,
+    /// Destination scopes of each NodeWaypoint UDP/DTLS listener proxy; see
+    /// [`DestinationPolicyScopeIndex::by_node_waypoint_udp_proxy`].
+    node_waypoint_udp_destination_scopes:
+        HashMap<String, Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
     destination_namespaced_service_backend_hosts: HashSet<NamespacedDestinationBackendHostKey>,
     destination_route_upstreams_requiring_scope: NamespacedUpstreamMap<()>,
     /// See [`DestinationPolicyScopeIndex::upstream_policy_ports`].
@@ -1500,6 +1504,13 @@ pub struct DestinationPolicyScopeIndex {
     /// of a route upstream shares. `None` when a route upstream's targets
     /// span several ports (no single policy port exists).
     upstream_policy_ports: NamespacedUpstreamMap<Option<u16>>,
+    /// Destination workload scopes of each NodeWaypoint UDP/DTLS listener
+    /// proxy, keyed by its generated id
+    /// ([`crate::modes::mesh::node_waypoint_udp_proxy_id`], which encodes the
+    /// Service namespace, name, and port). A datagram session's stamped scope
+    /// is its SOURCE pod's, so the stream path judges the Service the listener
+    /// fronts from these.
+    by_node_waypoint_udp_proxy: HashMap<String, Vec<crate::modes::mesh::runtime::PolicyScopeCache>>,
 }
 
 impl DestinationPolicyScopeIndex {
@@ -1926,6 +1937,47 @@ fn destination_policy_scopes_for_service_port(
     }
 }
 
+/// Destination scopes of the NodeWaypoint UDP/DTLS listener for one Service
+/// port: the workloads its materializer targets
+/// (`build_node_waypoint_udp_service_targets`), i.e. the Service's local
+/// workloads with an address and a resolvable backend port that are enrolled on
+/// `local_node`. Without a node name every such workload is kept, which can only
+/// refuse more (no listener materializes without one).
+fn node_waypoint_udp_destination_scopes(
+    service: &crate::modes::mesh::config::MeshService,
+    service_port: &crate::modes::mesh::config::ServicePort,
+    workloads: &[crate::modes::mesh::config::Workload],
+    multi_cluster: Option<&crate::modes::mesh::config::MultiClusterConfig>,
+    local_node: Option<&str>,
+) -> Vec<crate::modes::mesh::runtime::PolicyScopeCache> {
+    let mut scopes = DestinationScopeSet::default();
+    for workload in
+        crate::modes::mesh::matched_local_service_workloads(service, workloads, multi_cluster)
+    {
+        if workload.addresses.is_empty() || service_port.backend_port_for(&workload.ports).is_none()
+        {
+            continue;
+        }
+        if let Some(local_node) = local_node
+            && workload
+                .node_waypoint
+                .as_ref()
+                .and_then(|endpoint| endpoint.node_name.as_deref())
+                != Some(local_node)
+        {
+            continue;
+        }
+        scopes.insert(
+            &crate::modes::mesh::runtime::PolicyScopeCache::for_destination_service(
+                workload,
+                &service.namespace,
+                &service.name,
+            ),
+        );
+    }
+    scopes.into_vec()
+}
+
 fn parse_node_waypoint_route_upstreams(
     config: &Value,
 ) -> Result<(bool, Vec<NodeWaypointRouteUpstreamConfig>), String> {
@@ -2075,6 +2127,10 @@ fn destination_policy_scope_index(
     destination_workloads: &[crate::modes::mesh::config::Workload],
 ) -> DestinationPolicyScopeIndex {
     let mut index = DestinationPolicyScopeIndex::default();
+    // The node a NodeWaypoint UDP/DTLS listener serves, read from the same
+    // variable its materializer (`materialize_node_waypoint_udp_listeners`)
+    // uses to pick the listener's same-node targets.
+    let node_waypoint_udp_local_node = crate::modes::mesh::k8s_node_name_from_env();
     let mut service_port_scopes = HashMap::new();
     let mut service_port_endpoints = HashMap::new();
     let mut qualified_service_ports = HashMap::new();
@@ -2099,6 +2155,9 @@ fn destination_policy_scope_index(
         {
             index.namespaced_service_backend_hosts.insert(host_key);
         }
+        // Only the UDP/DTLS ports get a NodeWaypoint UDP/DTLS listener; a TCP
+        // port with the same number must not stand in for its destinations.
+        let udp_stream_ports = crate::modes::mesh::service_udp_stream_ports(service);
         for service_port in &service.ports {
             let service_key = ServicePortKey::new(service, service_port.port);
             let qualified_backend_aliases = destination_backend_aliases_for_service_port(
@@ -2165,6 +2224,47 @@ fn destination_policy_scope_index(
             }
             service_port_scopes.insert(service_key.clone(), scopes.scopes.clone());
             service_port_endpoints.insert(service_key.clone(), scopes.endpoint_backends.clone());
+            // The NodeWaypoint UDP/DTLS listener of this Service port relays to
+            // its same-node backing workloads, so they are the destinations
+            // whose AuthorizationPolicies govern its sessions.
+            let is_udp_stream_port = udp_stream_ports
+                .iter()
+                .any(|udp_port| std::ptr::eq(*udp_port, service_port));
+            if let Some(proxy_id) = crate::modes::mesh::node_waypoint_udp_proxy_id(
+                &service.namespace,
+                &service.name,
+                service_port.port,
+            )
+            .filter(|_| is_udp_stream_port)
+            {
+                let udp_scopes = node_waypoint_udp_destination_scopes(
+                    service,
+                    service_port,
+                    &slice.workloads,
+                    slice.multi_cluster.as_ref(),
+                    node_waypoint_udp_local_node.as_deref(),
+                );
+                // Two port entries of one Service can yield the same listener
+                // id (a duplicate port number that `protocol_overrides` turns
+                // into UDP for both). The materializer refuses such a listener
+                // (both entries claim the same `(ClusterIP, port)`), so this is
+                // defence in depth: the scopes are united, never replaced, so
+                // the index stays independent of declaration order and never
+                // narrower than either entry.
+                if !udp_scopes.is_empty() {
+                    match index.by_node_waypoint_udp_proxy.entry(proxy_id) {
+                        std::collections::hash_map::Entry::Vacant(entry) => {
+                            entry.insert(udp_scopes);
+                        }
+                        std::collections::hash_map::Entry::Occupied(mut entry) => {
+                            let mut merged = DestinationScopeSet::default();
+                            merged.extend(entry.get());
+                            merged.extend(&udp_scopes);
+                            *entry.get_mut() = merged.into_vec();
+                        }
+                    }
+                }
+            }
             index.by_upstream.insert(
                 &service.namespace,
                 crate::modes::mesh::mesh_outbound_upstream_id(
@@ -2481,6 +2581,24 @@ fn evaluate_destination_policy_scopes(
         custom,
         custom_provider_conflict,
         decision,
+    }
+}
+
+/// Collapse a destination-scope evaluation into the stream (L4) decision with
+/// the same DENYING wrapper as [`evaluate_mesh_authorization_policies`]: a
+/// session carries no HTTP request, so a matched CUSTOM delegation cannot be
+/// checked and closes it, and two different applicable providers refuse it.
+fn stream_decision_from_evaluation(evaluation: MeshAuthzEvaluation) -> MeshAuthzDecision {
+    if evaluation.custom_provider_conflict {
+        return MeshAuthzDecision::Deny {
+            policy: crate::modes::mesh::policy::MESH_AUTHZ_CUSTOM_PROVIDER_CONFLICT.to_string(),
+        };
+    }
+    match evaluation.custom {
+        Some(delegation) => MeshAuthzDecision::Deny {
+            policy: format!("custom:{}", delegation.policy),
+        },
+        None => evaluation.decision,
     }
 }
 
@@ -3652,6 +3770,8 @@ impl MeshAuthz {
                 .route_upstreams_requiring_scope,
             destination_upstream_policy_ports: destination_policy_scope_index.upstream_policy_ports,
             node_waypoint_capture_destination_scopes,
+            node_waypoint_udp_destination_scopes: destination_policy_scope_index
+                .by_node_waypoint_udp_proxy,
             has_route_upstream_metadata,
             node_waypoint_route_branches: NamespacedUpstreamMap::default(),
             route_branches_evaluate_always: false,
@@ -6561,10 +6681,18 @@ impl Plugin for MeshAuthz {
                 //
                 // A stream without a scope is a SOURCE-attributed one (the
                 // transparent capture relay always stamps its destination
-                // scope), so only the ordinary census applies: capture-inventory
+                // scope), so the ordinary census applies: capture-inventory
                 // policies select capture destinations and are evaluated against
-                // the destination scope the capture relay stamps.
-                if self.has_scoped_policies {
+                // the destination scope the capture relay stamps. The exception
+                // is a NodeWaypoint UDP/DTLS listener session: it is judged by
+                // its destination workloads, whose policies the capture
+                // inventory carries, and an unattributed sender has no proven
+                // principal for those policies to judge, so the capture
+                // inventory counts too.
+                let unattributed_source_refused = self.has_scoped_policies
+                    || (self.has_scoped_capture_destination_policies
+                        && crate::modes::mesh::is_node_waypoint_udp_listener_id(&ctx.proxy_id));
+                if unattributed_source_refused {
                     metadata.insert(
                         "mesh_authz.deny_policy".to_string(),
                         "scope_missing".to_string(),
@@ -6581,16 +6709,71 @@ impl Plugin for MeshAuthz {
                     };
                 }
             }
-            let policies = self
-                .slice
-                .mesh_policies
-                .iter()
-                .filter(|policy| Self::policy_applies_to_pod(policy, scope));
-            // The stream (L4) path deliberately keeps the DENYING wrapper: a
-            // TCP/TLS/UDP session carries no HTTP request, so a matched CUSTOM
-            // delegation cannot be checked and must close the connection rather
-            // than fall through to the ALLOW/DENY tiers.
-            evaluate_mesh_authorization_policies(policies, &request)
+            if crate::modes::mesh::is_node_waypoint_udp_listener_id(&ctx.proxy_id) {
+                // NodeWaypoint UDP/DTLS: the stamped scope is the SOURCE pod's
+                // (it attributes the session and supplies its principal), but
+                // Istio namespace and `selector` scoping name the workloads a
+                // policy PROTECTS. Judge the session against the policies of
+                // the Service workloads this listener relays to, exactly as the
+                // TCP capture relay and the HTTP path judge their destination.
+                // A destination that cannot be resolved while any scoped policy
+                // is loaded is refused rather than judged mesh-wide only.
+                match self
+                    .node_waypoint_udp_destination_scopes
+                    .get(ctx.proxy_id.as_str())
+                    .filter(|scopes| !scopes.is_empty())
+                {
+                    Some(scopes) => {
+                        stream_decision_from_evaluation(evaluate_destination_policy_scopes(
+                            &self.slice.mesh_policies,
+                            scopes,
+                            self.waypoint_attachment(),
+                            &request,
+                        ))
+                    }
+                    None if self.has_scoped_policies
+                        || self.has_scoped_capture_destination_policies =>
+                    {
+                        metadata.insert(
+                            "mesh_authz.destination_scope_missing".to_string(),
+                            "true".to_string(),
+                        );
+                        metadata.insert(
+                            "mesh_authz.deny_policy".to_string(),
+                            "destination_scope_missing".to_string(),
+                        );
+                        crate::modes::mesh::node_waypoint_observability::record_destination_policy_rejection(
+                            crate::modes::mesh::node_waypoint_observability::NodeWaypointDestinationPolicyRejectReason::DestinationScopeMissing,
+                        );
+                        self.record_policy_deny(&metadata, source_for_log.as_deref());
+                        ctx.metadata = (!metadata.is_empty()).then_some(metadata);
+                        return PluginResult::Reject {
+                            status_code: 403,
+                            body: r#"{"error":"stream denied: missing destination policy scope"}"#
+                                .into(),
+                            headers: HashMap::new(),
+                        };
+                    }
+                    None => evaluate_mesh_authorization_policies(
+                        self.slice
+                            .mesh_policies
+                            .iter()
+                            .filter(|policy| Self::policy_applies_to_pod(policy, None)),
+                        &request,
+                    ),
+                }
+            } else {
+                let policies = self
+                    .slice
+                    .mesh_policies
+                    .iter()
+                    .filter(|policy| Self::policy_applies_to_pod(policy, scope));
+                // The stream (L4) path deliberately keeps the DENYING wrapper: a
+                // TCP/TLS/UDP session carries no HTTP request, so a matched CUSTOM
+                // delegation cannot be checked and must close the connection rather
+                // than fall through to the ALLOW/DENY tiers.
+                evaluate_mesh_authorization_policies(policies, &request)
+            }
         } else {
             evaluate_mesh_authorization_policies(self.slice.mesh_policies.iter(), &request)
         };
