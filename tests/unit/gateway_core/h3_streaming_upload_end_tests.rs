@@ -87,6 +87,13 @@ fn every_peer_reset_and_peer_close_is_a_client_abort() {
         "a close the peer sent, with any code, is a client abort"
     );
     assert!(
+        incoming.contains(
+            "ConnectionErrorIncoming::ConnectionClosed { .. } => H3RequestReadFailure::ClientAbort,"
+        ),
+        "a QUIC transport CONNECTION_CLOSE the peer sent (h3-quinn 0.0.12 types it) is a \
+         client abort"
+    );
+    assert!(
         helper.contains(
             "ConnectionError::Timeout { .. } => H3RequestReadFailure::GatewayTerminated,"
         ) && incoming.contains(

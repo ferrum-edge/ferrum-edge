@@ -638,7 +638,7 @@ impl Http3Client {
         let mut req = req_builder
             .body(())
             .map_err(|e| format!("build request: {e}"))?;
-        req.extensions_mut().insert(h3::ext::Protocol::WEB_SOCKET);
+        req.extensions_mut().insert(h3::ext::Protocol::WEBSOCKET);
 
         let mut stream =
             tokio::time::timeout(Duration::from_secs(15), send_request.send_request(req))
@@ -1094,7 +1094,7 @@ impl Http3Connection {
         let mut req = req_builder
             .body(())
             .map_err(|e| format!("build request: {e}"))?;
-        req.extensions_mut().insert(h3::ext::Protocol::WEB_SOCKET);
+        req.extensions_mut().insert(h3::ext::Protocol::WEBSOCKET);
 
         let mut stream =
             tokio::time::timeout(Duration::from_secs(15), self.send_request.send_request(req))

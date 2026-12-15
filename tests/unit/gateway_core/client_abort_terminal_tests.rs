@@ -215,6 +215,19 @@ fn a_remote_application_close_is_a_client_abort_whatever_its_code() {
             "remote ApplicationClose {error_code:#x} is the client's close"
         );
     }
+    // h3-quinn 0.0.12 reports a peer's QUIC transport-level CONNECTION_CLOSE
+    // as a typed `ConnectionClosed` (earlier releases folded it into
+    // `Undefined(quinn::ConnectionError::ConnectionClosed)`), with any
+    // transport code: still the client's close.
+    for error_code in [0x0_u64, 0x1, 0xa] {
+        assert_eq!(
+            h3_connection_error_incoming_failure_for_test(
+                &ConnectionErrorIncoming::ConnectionClosed { error_code }
+            ),
+            H3RequestReadFailureKind::ClientAbort,
+            "remote QUIC ConnectionClosed {error_code:#x} is the client's close"
+        );
+    }
     // A stateless reset only the peer can send.
     assert_eq!(
         h3_connection_error_incoming_failure_for_test(&ConnectionErrorIncoming::Undefined(

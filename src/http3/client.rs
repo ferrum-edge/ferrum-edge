@@ -195,7 +195,7 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
         || msg.contains("stream_id")
         || msg.contains("stream_closed")
         || msg.contains("stream closed")
-        // h3 0.0.8 emits typed `LocalError::Application { code: H3_*, ... }`
+        // h3 (0.0.8, 0.0.9) emits typed `LocalError::Application { code: H3_*, ... }`
         // variants on protocol violations (e.g. stream finished without
         // response headers after a GOAWAY) that render with an `H3_` prefix
         // in the message. Treat any `h3_` token as a protocol error so the
@@ -213,7 +213,7 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
         ErrorClass::ConnectionReset
     } else if msg.contains("broken pipe")
         || msg.contains("closed")
-        // h3 0.0.8 renders `ConnectionErrorIncoming::ApplicationClose` as
+        // h3 (0.0.8, 0.0.9) renders `ConnectionErrorIncoming::ApplicationClose` as
         // `"ApplicationClose"` (no trailing 'd') — doesn't match the
         // `"closed"` substring above, leaving these as RequestError and
         // bypassing the H3 capability-registry downgrade. The typed chain
@@ -840,7 +840,7 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 /// The `RemoteClosing` (GOAWAY) variant is `#[non_exhaustive]` and h3 marks
 /// the unit variant itself unconstructible from outside the crate, so it
 /// cannot be matched by name. We fall back to its `Display` string (stable
-/// in h3 0.0.8); any future wording change is caught by
+/// in h3 0.0.8 and 0.0.9); any future wording change is caught by
 /// `h3_goaway_after_complete_body_is_treated_as_graceful`.
 ///
 /// Two distinct call sites use this predicate:
@@ -6330,7 +6330,7 @@ mod h3_pool_error_tests {
 
     #[test]
     fn classify_http3_error_picks_protocol_for_application_close() {
-        // Regression: h3 0.0.8 renders ConnectionError::ApplicationClose
+        // Regression: h3 (0.0.8, 0.0.9) renders ConnectionError::ApplicationClose
         // as the bare token "ApplicationClose" (no trailing 'd'), so the
         // generic "closed" substring used to miss it. The shared
         // classifier explicitly handles `applicationclose`.
