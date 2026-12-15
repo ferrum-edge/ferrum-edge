@@ -515,6 +515,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the sent status and `metadata.rejection_phase: grpc_backend_error`, as
   HTTP/1.1 and HTTP/2 do.
 
+- **Docs: a Gateway listener class flip closes the old listener's connections
+  (#7804).** `docs/gateway_api_conformance.md` said every request on a
+  connection the old listener accepted is answered `421 Misdirected Request`.
+  Retiring the listener also shuts those connections down gracefully: an idle
+  HTTP/1 keep-alive connection is closed with no response, HTTP/2 and HTTP/3
+  get `GOAWAY` (HTTP/3 only with a non-zero shutdown drain budget), and an
+  in-flight request finishes under its admitted class (HTTP/3 only within that
+  budget). Only a request racing that close gets the `421`. No request is
+  admitted under the old class after the retirement; only the documented
+  client outcome changed.
+
 - **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
   stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
   `application/vnd.amazon.eventstream` response (Bedrock `ConverseStream` /
