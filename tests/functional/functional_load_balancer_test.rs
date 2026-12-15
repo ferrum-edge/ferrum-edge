@@ -1390,6 +1390,137 @@ plugin_configs: []
     s2.abort();
 }
 
+/// Always answer 503 and count every request that reached this backend.
+async fn start_counting_status_server(
+    listener: TcpListener,
+    status_code: u16,
+    hits: std::sync::Arc<std::sync::atomic::AtomicU32>,
+) {
+    loop {
+        if let Ok((mut stream, _)) = listener.accept().await {
+            let hits = std::sync::Arc::clone(&hits);
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 4096];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    return;
+                }
+                hits.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let body = r#"{"server":"failing-target"}"#;
+                let response = format!(
+                    "HTTP/1.1 {} Error\r\nContent-Length: {}\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n{}",
+                    status_code,
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+            });
+        }
+    }
+}
+
+/// Issue #7742: a failed attempt that the retry loop absorbs on another target
+/// still reaches passive health, so the failing target is ejected after
+/// `unhealthy_threshold` failures even though every client response is a 200.
+/// Before the fix only the final (successful) attempt was reported, the
+/// failing target was never ejected, and it took about half of all attempts.
+#[ignore]
+#[tokio::test]
+async fn test_retried_failures_reach_passive_health() {
+    let temp_dir = TempDir::new().expect("Failed to create temp directory");
+    let config_path = temp_dir.path().join("config.yaml");
+
+    let (good_port, good_listener) = reserve_backend().await;
+    let (bad_port, bad_listener) = reserve_backend().await;
+
+    let config = format!(
+        r#"
+version: "1"
+proxies:
+  - id: "retried-health-proxy"
+    listen_path: "/retried-health"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {good_port}
+    strip_listen_path: true
+    upstream_id: "retried-health-upstream"
+    retry:
+      max_retries: 2
+      retryable_status_codes: [503]
+      retryable_methods: ["GET"]
+      backoff: !fixed
+        delay_ms: 1
+
+upstreams:
+  - id: "retried-health-upstream"
+    name: "Retried Health Upstream"
+    algorithm: round_robin
+    targets:
+      - host: "127.0.0.1"
+        port: {good_port}
+        weight: 1
+      - host: "127.0.0.1"
+        port: {bad_port}
+        weight: 1
+    health_checks:
+      passive:
+        unhealthy_status_codes: [503]
+        unhealthy_threshold: 2
+        unhealthy_window_seconds: 60
+        healthy_after_seconds: 300
+
+consumers: []
+plugin_configs: []
+"#
+    );
+
+    std::fs::File::create(&config_path)
+        .unwrap()
+        .write_all(config.as_bytes())
+        .unwrap();
+
+    let bad_hits = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(0));
+    let s1 = tokio::spawn(start_identifying_server(good_listener, "good-target"));
+    let s2 = tokio::spawn(start_counting_status_server(
+        bad_listener,
+        503,
+        std::sync::Arc::clone(&bad_hits),
+    ));
+
+    let (mut gateway, proxy_port, _admin_port) =
+        start_gateway_with_retry(config_path.to_str().unwrap()).await;
+
+    let client = reqwest::Client::new();
+    for request in 0..20 {
+        let response = client
+            .get(format!("http://127.0.0.1:{proxy_port}/retried-health/x"))
+            .send()
+            .await
+            .expect("request should complete");
+        assert_eq!(
+            response.status().as_u16(),
+            200,
+            "request {request}: the retry must absorb the failing target"
+        );
+        let body = response.text().await.unwrap_or_default();
+        assert_eq!(parse_server_name(&body), "good-target");
+    }
+
+    // `unhealthy_threshold: 2`: the failing target takes exactly the two
+    // attempts that eject it. One extra is tolerated for scheduling slack;
+    // before the fix it took about ten of the twenty requests' first attempts.
+    let hits = bad_hits.load(std::sync::atomic::Ordering::SeqCst);
+    assert!(
+        (2..=3).contains(&hits),
+        "the failing target must be passively ejected after its retried failures; it took {hits} attempts"
+    );
+
+    gateway.shutdown();
+    s1.abort();
+    s2.abort();
+}
+
 // ============================================================================
 // Test: All Unhealthy Fallback — when all targets are unhealthy, still serves
 // ============================================================================

@@ -7214,11 +7214,20 @@ async fn handle_h3_request(
     // failure history refuse a tunnel to a destination the client named and the
     // route already admits, while a claimed HALF_OPEN probe slot would have to
     // be released again untested a few lines into the handler.
+    //
+    // A proxy bound to an upstream whose upstream has nothing to select is
+    // refused on the same path, before the breaker is consulted: its own
+    // `backend_host`/`backend_port` are ignored, so there is nothing to dial
+    // (#7778). CONNECT-UDP selects nothing by design and is not affected.
+    let no_upstream_target =
+        !is_connect_udp_request && proxy.upstream_id.is_some() && upstream_target.is_none();
     let circuit_breaker_admission: Result<
         crate::proxy::backend_dispatch::CircuitBreakerAdmission,
         (),
     > = if is_connect_udp_request {
         Ok((None, None, crate::circuit_breaker::ProbeTicket::NonProbe, 0))
+    } else if no_upstream_target {
+        Err(())
     } else {
         crate::proxy::backend_dispatch::check_circuit_breaker(
             &proxy,
@@ -7232,10 +7241,19 @@ async fn handle_h3_request(
             Err(()) => {
                 let phase_start = std::time::Instant::now();
                 let mut reject_status = 503;
-                let mut reject_body = Bytes::from_static(
-                    br#"{"error":"Service temporarily unavailable (circuit breaker open)"}"#,
-                );
-                let mut rej_headers = crate::proxy::circuit_breaker_open_reject_headers();
+                let (mut reject_body, mut rej_headers) = if no_upstream_target {
+                    (
+                        Bytes::from_static(crate::proxy::NO_UPSTREAM_TARGET_REJECT_BODY),
+                        HashMap::new(),
+                    )
+                } else {
+                    (
+                        Bytes::from_static(
+                            br#"{"error":"Service temporarily unavailable (circuit breaker open)"}"#,
+                        ),
+                        crate::proxy::circuit_breaker_open_reject_headers(),
+                    )
+                };
                 crate::proxy::apply_replaceable_after_proxy_hooks_to_rejection(
                     &plugins,
                     &mut ctx,
@@ -7265,7 +7283,7 @@ async fn handle_h3_request(
                         &mut reject_body,
                         initial_response_header_policy_plugins.as_ref(),
                     );
-                } else {
+                } else if !no_upstream_target {
                     crate::proxy::restore_authoritative_gateway_error_header(
                         &mut rej_headers,
                         crate::proxy::X_GATEWAY_ERROR_CIRCUIT_BREAKER_OPEN,
@@ -7289,7 +7307,11 @@ async fn handle_h3_request(
                     &ctx,
                     log_status_code,
                     start_time,
-                    "circuit_breaker_open",
+                    if no_upstream_target {
+                        crate::proxy::NO_UPSTREAM_TARGET_PHASE
+                    } else {
+                        "circuit_breaker_open"
+                    },
                     plugin_execution_ns,
                     Some(&original_request_path),
                 )
@@ -11162,6 +11184,24 @@ async fn handle_h3_request(
                         );
                     }
                 }
+                // Report the failed attempt to passive health and least-latency
+                // for the target that produced it (#7742); the breaker was
+                // settled just above. The post-loop record skips health for an
+                // attempt reported here (`last_attempt_recorded`).
+                crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    result.status,
+                    h3_connection_error(result.handoff.request_on_wire(), result.error_class),
+                    result.error_class,
+                    crate::proxy::BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
 
                 // Diagnostic reference detail (issue #5846): this attempt is
                 // settled and a retry replaces it.
@@ -11560,12 +11600,22 @@ async fn handle_h3_request(
         // accounting treats a graceful close (or any other post-`send_request`
         // fault) as a successful (post-wire) request for latency purposes —
         // the request did reach the backend.
+        //
+        // A retry loop that ended without dispatching again serves an attempt
+        // it already reported to passive health and least-latency (#7742), or
+        // a gateway-synthesized terminal that reached no backend: no target,
+        // so only the breaker settles here.
+        let final_health_target = if last_attempt_recorded {
+            None
+        } else {
+            final_target.as_deref()
+        };
         crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
             &state,
             &proxy,
             &epoch.load_balancer,
             upstream_balancer.as_ref(),
-            final_target.as_deref(),
+            final_health_target,
             final_cb_target_key.as_deref(),
             response_status,
             h3_connection_failure,

@@ -435,7 +435,16 @@ TLS with a Secret or complete cert/key SOURCE pair, or `dp` mode, and a nonzero
 `valueFrom`-sourced `FERRUM_ENABLE_HTTP3` can't be read at render, so those
 installs must hand-add the UDP port.
 Raw TCP/UDP stream proxy listeners are declared under `streamPorts` and, when
-`service: true`, are published on the proxy Service:
+`service: true`, are published on the proxy Service. A `containerPort` must not
+reuse one of the chart's own ports (`ports.proxyHttp`, `ports.proxyHttps`,
+`ports.adminHttp`, `ports.adminHttps`, and `ports.cpGrpc` in `cp` mode) for
+either protocol, because the gateway reserves those numbers for its own
+listeners. The exception is a hand-added UDP entry on `ports.proxyHttps` for
+QUIC when `FERRUM_ENABLE_HTTP3` comes from a `valueFrom` `extraEnv` (the chart
+cannot see it and so renders no `proxy-h3-udp`). Each `(containerPort,
+protocol)` pair and each `name` may appear once, and a `name` must not repeat a
+built-in container port the chart renders. The chart fails render on a
+collision and names the entry:
 
 ```yaml
 streamPorts:

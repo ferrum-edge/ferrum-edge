@@ -1314,6 +1314,18 @@ pub(crate) fn annotate_gateway_mesh_metadata(
                 ctx.metadata.insert(metadata_key.to_string(), value.clone());
             }
         }
+        // The selected target pins the destination workload: report it, not
+        // the generated route the request matched (issue #7768).
+        if let Some((workload, app)) =
+            crate::plugins::mesh::telemetry_facts::pinned_destination_workload_labels(&target.tags)
+        {
+            ctx.metadata.insert(
+                "mesh.destination.workload".to_string(),
+                workload.into_owned(),
+            );
+            ctx.metadata
+                .insert("mesh.destination.app".to_string(), app.into_owned());
+        }
     }
     // Keep the typed label projection in step with the keys an eager request
     // carries, so mesh metrics built from it report the dispatched peer
@@ -1665,8 +1677,10 @@ fn collect_reqwest_warmup_candidates_for_proxy(
     // is nothing to warm — do NOT synthesize a `:0` candidate from the empty
     // backend. A direct-backend proxy has no LB-selected target, so dispatch
     // resolves nothing either (`resolve_effective_proxy_for_target(_, None)`
-    // borrows the base proxy) — mirror that exactly.
-    if targets.is_empty() && !proxy.backend_host.is_empty() {
+    // borrows the base proxy) — mirror that exactly. A proxy bound to an
+    // upstream never dials its own `backend_host`, even while that upstream
+    // has no targets (#7778), so it warms nothing here either.
+    if targets.is_empty() && proxy.upstream_id.is_none() && !proxy.backend_host.is_empty() {
         targets.push((
             proxy.backend_host.clone(),
             proxy.backend_port,
@@ -3631,13 +3645,15 @@ pub(crate) fn can_use_direct_http2_pool(
 /// `can_dispatch` is the body-compat/`enable_http2` gate
 /// ([`can_use_direct_http2_pool`]). `supports` is the registry's
 /// `h2_tls == Supported`; `known_unsupported` is `h2_tls == Unsupported`
-/// (absence / `Unknown` is neither). `requires_sni` forces direct-H2 because
-/// reqwest cannot apply a per-request backend SNI.
+/// (absence / `Unknown` is neither). `requires_sni` (a backend TLS SNI
+/// override) prefers direct-H2; when direct-H2 is not taken the caller honors
+/// the override on the reqwest/H1 SNI dial (issue #3276), or refuses `502`
+/// `backend_tls_sni_requires_direct_h2` when that dial cannot be built.
 ///
 /// Policy interaction (scope is strictly plain-HTTPS h1-vs-h2; gRPC and
 /// HBONE/mesh-mTLS never reach this):
-/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), UNLESS a
-///   backend-TLS SNI override mandates it (`requires_sni` wins).
+/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), an SNI override
+///   included: the override rides the reqwest/H1 SNI dial (issue #7762).
 /// * `Upgrade` → also take direct-H2 when the registry verdict is `Unknown`
 ///   (no record yet / `h2_tls == Unknown`), as a hint to try H2 instead of
 ///   defaulting to reqwest — but stays fail-safe: a target proven
@@ -3655,8 +3671,9 @@ pub(crate) fn should_dispatch_direct_h2(
     if !can_dispatch {
         return false;
     }
-    // DO_NOT_UPGRADE forces reqwest/H1 unless a per-request SNI mandates H2.
-    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) && !requires_sni {
+    // DO_NOT_UPGRADE forces reqwest/H1. A backend TLS SNI override does not
+    // win over it: the reqwest/H1 SNI dial carries the override (issue #7762).
+    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) {
         return false;
     }
     // UPGRADE treats an unclassified target as a hint to try H2, but never
@@ -8810,23 +8827,76 @@ fn empty_mesh_inbound_tls_policy_slot() -> SharedMeshInboundTlsPolicy {
     Arc::new(ArcSwap::new(Arc::new(MeshInboundTlsPolicy::default())))
 }
 
-fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
-    let configured = (
+/// What `ferrum-edge validate`'s gateway SVID check did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GatewaySvidValidation {
+    /// No `FERRUM_GATEWAY_SVID_*` source is set.
+    NotConfigured,
+    /// The bundle loaded exactly as `ProxyState` construction loads it.
+    Loaded,
+    /// A source is a URI (for example a `managed://` store reference). Loading
+    /// it can create store directories or reach a remote source, which
+    /// `validate` must not do, so it is left to `run`.
+    SkippedUriSource,
+}
+
+/// `ferrum-edge validate`'s gateway SVID check (issue #7766): load the
+/// configured `FERRUM_GATEWAY_SVID_*` bundle exactly as `ProxyState`
+/// construction does, so a bundle `run` would refuse (expired or CA leaf, key
+/// that does not match the leaf, incomplete tuple) fails validation too. The
+/// loaded bundle is discarded. Only local file paths and inline PEM are read;
+/// a URI source is skipped because loading it is not side-effect free.
+pub fn validate_gateway_svid_bundle(
+    env_config: &EnvConfig,
+) -> Result<GatewaySvidValidation, anyhow::Error> {
+    // The all-or-nothing rule is checked first, so a URI source never hides an
+    // incomplete tuple `run` refuses.
+    let Some((cert, key, trust_bundle)) = configured_gateway_svid_sources(env_config)? else {
+        return Ok(GatewaySvidValidation::NotConfigured);
+    };
+    let has_uri_source = [
+        (cert, MaterialKind::Cert),
+        (key, MaterialKind::Key),
+        (trust_bundle, MaterialKind::CaBundle),
+    ]
+    .into_iter()
+    .any(|(value, kind)| matches!(CertSource::parse(value, kind), CertSource::Uri(_)));
+    if has_uri_source {
+        return Ok(GatewaySvidValidation::SkippedUriSource);
+    }
+    Ok(if load_gateway_svid_bundle(env_config)?.load().is_some() {
+        GatewaySvidValidation::Loaded
+    } else {
+        GatewaySvidValidation::NotConfigured
+    })
+}
+
+/// The configured gateway SVID `(cert, key, trust bundle)` sources: `None`
+/// when none is set, an error when only some are (they are all-or-nothing).
+fn configured_gateway_svid_sources(
+    env_config: &EnvConfig,
+) -> Result<Option<(&str, &str, &str)>, anyhow::Error> {
+    match (
         env_config.gateway_svid_cert_path.as_deref(),
         env_config.gateway_svid_key_path.as_deref(),
         env_config.gateway_svid_trust_bundle_path.as_deref(),
-    );
-    let (cert_path, key_path, trust_bundle_path) = match configured {
-        (None, None, None) => return Ok(empty_svid_bundle_slot()),
+    ) {
+        (None, None, None) => Ok(None),
         (Some(cert_path), Some(key_path), Some(trust_bundle_path)) => {
-            (cert_path, key_path, trust_bundle_path)
+            Ok(Some((cert_path, key_path, trust_bundle_path)))
         }
-        _ => {
-            return Err(anyhow::anyhow!(
-                "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
+        _ => Err(anyhow::anyhow!(
+            "gateway SVID configuration requires FERRUM_GATEWAY_SVID_CERT_PATH, \
              FERRUM_GATEWAY_SVID_KEY_PATH, and FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH together"
-            ));
-        }
+        )),
+    }
+}
+
+fn load_gateway_svid_bundle(env_config: &EnvConfig) -> Result<SharedSvidBundle, anyhow::Error> {
+    let Some((cert_path, key_path, trust_bundle_path)) =
+        configured_gateway_svid_sources(env_config)?
+    else {
+        return Ok(empty_svid_bundle_slot());
     };
 
     let bundle = crate::identity::file_loader::load_svid_bundle_from_sources(
@@ -12718,6 +12788,27 @@ impl ProxyState {
         }
         if let Some(tls) = destination.backend_tls.as_ref() {
             effective_proxy.resolved_tls = tls.clone();
+        }
+
+        // A rule that keeps the base proxy's upstream (for example a
+        // redirect-only rule) dispatches to that upstream's targets, never to
+        // the proxy's own `backend_host` (#7778): probe those targets, and
+        // nothing while the upstream has none.
+        if let Some(upstream_id) = effective_proxy.upstream_id.as_deref() {
+            if let Some(upstream) = upstream_map.get(&(base_proxy.namespace.as_str(), upstream_id))
+            {
+                for target in &upstream.targets {
+                    if crate::proxy::hbone_pool::target_hbone_cross_cluster(target) {
+                        continue;
+                    }
+                    let probe_target =
+                        BackendCapabilityProbeTarget::from_proxy(&effective_proxy, Some(target));
+                    if seen.insert(probe_target.key.clone()) {
+                        targets.push(probe_target);
+                    }
+                }
+            }
+            return;
         }
 
         let probe_target = BackendCapabilityProbeTarget::from_proxy(&effective_proxy, None);
@@ -18224,6 +18315,28 @@ async fn handle_websocket_request_authenticated(
                             .map(|refusal| refusal.status.as_u16()),
                     );
                 }
+                // Passive health and least-latency see every dispatched
+                // handshake attempt, retried or final, as the HTTP and gRPC
+                // paths report theirs (#7823). The breaker is settled by the
+                // retry and terminal arms below, so it is skipped here. A dial
+                // refused before it began, or an egress-policy refusal, reached
+                // no backend and is not reported.
+                if ws_attempt_dispatched && !ws_egress_denied {
+                    backend_dispatch::record_backend_outcome_no_conn_end(
+                        &state,
+                        &proxy,
+                        &epoch.load_balancer,
+                        upstream_balancer.as_ref(),
+                        current_target.as_deref(),
+                        current_cb_target_key.as_deref(),
+                        ws_failure_status.as_u16(),
+                        ws_is_pre_wire,
+                        ws_outcome_error_class,
+                        BreakerSettlement::none(),
+                        true,
+                        backend_admission_start.elapsed(),
+                    );
+                }
 
                 // Retry only on PRE-WIRE failures (DNS / TCP refused / TLS
                 // handshake / port exhaustion). A backend that got the
@@ -18743,6 +18856,22 @@ async fn handle_websocket_request_authenticated(
                         backend_elapsed: backend_admission_start.elapsed(),
                     });
                 }
+                // The same fault reaches passive health and least-latency as a
+                // failed handshake (#7823); the breaker already saw a success.
+                backend_dispatch::record_backend_outcome_no_conn_end(
+                    &state,
+                    &proxy,
+                    &epoch.load_balancer,
+                    upstream_balancer.as_ref(),
+                    current_target.as_deref(),
+                    current_cb_target_key.as_deref(),
+                    502,
+                    false,
+                    Some(retry::ErrorClass::ProtocolError),
+                    BreakerSettlement::none(),
+                    true,
+                    backend_admission_start.elapsed(),
+                );
                 log_rejected_request_with_path(
                     &plugins,
                     &ctx,
@@ -18763,6 +18892,29 @@ async fn handle_websocket_request_authenticated(
             }
         },
     };
+    // A completed handshake whose extension answer was accepted is a
+    // passive-health success and a least-latency sample for the target that
+    // answered it (#7823). The breaker was settled when the handshake
+    // returned; a session deadline that expired meanwhile is gateway-side and
+    // reports nothing here. The status is the backend's own answer (`101`, or
+    // a `2xx` from an h2c backend); a mesh tunnel does not retain its
+    // handshake status and reports `101`.
+    backend_dispatch::record_backend_outcome_no_conn_end(
+        &state,
+        &proxy,
+        &epoch.load_balancer,
+        upstream_balancer.as_ref(),
+        current_target.as_deref(),
+        current_cb_target_key.as_deref(),
+        backend_handshake
+            .backend_upgrade_status()
+            .unwrap_or(StatusCode::SWITCHING_PROTOCOLS.as_u16()),
+        false,
+        None,
+        BreakerSettlement::none(),
+        true,
+        backend_admission_start.elapsed(),
+    );
 
     let ws_lb_guard =
         LoadBalancerConnectionGuard::new(current_target.as_deref(), upstream_balancer.as_deref());
@@ -31275,6 +31427,14 @@ pub(crate) fn apply_authoritative_gateway_error_header_for_response(
     }
 }
 
+/// Body of the `503` a proxy bound to an upstream answers when that upstream
+/// has no target to select (#7778). Shared with the HTTP/3 frontend.
+pub(crate) const NO_UPSTREAM_TARGET_REJECT_BODY: &[u8] =
+    br#"{"error":"Service unavailable (no upstream target available)"}"#;
+
+/// Log phase of that refusal.
+pub(crate) const NO_UPSTREAM_TARGET_PHASE: &str = "no_upstream_target";
+
 /// Snapshot of the open-breaker 503 header map. Callers clone it into the
 /// reject builder so the token is not assembled per request.
 pub(crate) fn circuit_breaker_open_reject_headers() -> HashMap<String, String> {
@@ -39638,6 +39798,25 @@ async fn handle_proxy_request_inner(
                     ctx.mesh_inbound_listener_authz_port = ingress_authz_port;
                     Some(rm)
                 }
+                Err(reason) if is_hbone_connect_any => {
+                    // An HBONE CONNECT's authority is a relay target, not an
+                    // HTTP host (issue #7755). One whose host names the local
+                    // service but whose port no inbound route serves is a
+                    // route miss: relay synthesis decides it below, so it gets
+                    // the documented relay terminal (`unresolvable_authority`
+                    // for an undeclared name, the unauthenticated-peer `403`
+                    // for a peerless CONNECT) and a transaction record, never
+                    // a pre-plugin `502`. Synthesis is the same open-relay
+                    // guard every other unmatched CONNECT authority faces.
+                    debug!(
+                        proxy_id = %representative_id.id,
+                        authority_port = ?authority_port,
+                        reason = ?reason,
+                        "Mesh inbound port selection matched no route for an HBONE CONNECT; \
+                         deciding it as a relay"
+                    );
+                    None
+                }
                 Err(reason) => {
                     debug!(
                         proxy_id = %representative_id.id,
@@ -40463,6 +40642,26 @@ async fn handle_proxy_request_inner(
     let plugins = plugin_cache_view.plugins();
     // From here a client abort is logged through this chain (issue #6768).
     client_abort_record.observe_plugins(&plugins);
+    // A peerless HBONE CONNECT (no verified SPIFFE identity) is refused with
+    // the unauthenticated-peer terminal before ANY plugin runs (issue #7756).
+    // The relay handlers refuse it anyway, but only after the chain, so an
+    // authorization policy (`mesh_authz` implicit deny) answered first with
+    // its own body and `deny_policy`, which told an unauthenticated peer that
+    // the destination carries policy. The handlers keep their own gate.
+    if is_hbone_connect_any
+        && !crate::plugins::mesh::spiffe_identity::has_verified_peer_spiffe_identity(&ctx)
+    {
+        return Ok(Box::pin(hbone_proxy::reject_unauthenticated_peer_connect(
+            &state,
+            &proxy.id,
+            &mut ctx,
+            &plugins,
+            is_udp_hbone_connect,
+            start_time,
+            0,
+        ))
+        .await);
+    }
     if !plugin_cache_view
         .request_headers_to_redact_slice()
         .is_empty()
@@ -42865,6 +43064,50 @@ async fn handle_proxy_request_inner(
     let backend_admission_plugins = plugin_cache_view.backend_admission_plugins_slice();
     let mut backend_admission_permits: Option<BackendAdmissionPermitSet> = None;
     let mut preacquired_backend_admission = PreacquiredBackendAdmission::default();
+
+    // A proxy bound to an upstream dials only that upstream's targets; its own
+    // `backend_host`/`backend_port` are ignored (`openapi.yaml`). When the
+    // upstream has nothing to select (an empty or withdrawn service-discovery
+    // set, or a discovery that never succeeded), refuse here, before the
+    // breaker, admission and any dial, exactly as the stream proxies do with
+    // `NoHealthyTargets` (#7778). Nothing reached a backend, so passive health
+    // and the breaker are not charged.
+    if proxy.upstream_id.is_some() && upstream_target.is_none() {
+        let reject = finalize_reject_response_with_after_proxy_hooks_and_commit_policy(
+            &plugins,
+            &mut ctx,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Bytes::from_static(NO_UPSTREAM_TARGET_REJECT_BODY),
+            HashMap::new(),
+            is_grpc_request,
+            grpc_web_response_content_type.is_none(),
+        )
+        .await;
+        apply_grpc_reject_metadata(&mut ctx, &reject);
+        let grpc_web_response = boxed_build_grpc_web_reject_response(
+            &plugins,
+            &mut ctx,
+            grpc_web_response_content_type,
+            &reject,
+        )
+        .await;
+        boxed_log_rejected_request_with_path(
+            &plugins,
+            &ctx,
+            reject.http_status.as_u16(),
+            start_time,
+            NO_UPSTREAM_TARGET_PHASE,
+            plugin_execution_ns,
+            Some(&original_request_path),
+        )
+        .await;
+        ctx.terminal_record.mark_counted();
+        record_request(&state, reject.http_status.as_u16());
+        if let Some(response) = grpc_web_response {
+            return Ok(response);
+        }
+        return Ok(build_response_from_normalized_reject(reject));
+    }
 
     // Circuit breaker check — per-target when upstream is configured, per-proxy otherwise
     // `cb_admission_open_epoch` is re-captured on retry-target rotation (the gRPC
@@ -48198,6 +48441,26 @@ async fn handle_proxy_request_inner(
                     );
                 }
             }
+            // Report the failed attempt to passive health and least-latency
+            // for the target that produced it, as the gRPC loop does (#7742).
+            // Without this a target whose failures a retry absorbs elsewhere
+            // is never ejected. The breaker was settled just above, so it is
+            // skipped here; the post-loop record skips health for an attempt
+            // reported here (`last_attempt_recorded`).
+            backend_dispatch::record_backend_outcome_no_conn_end(
+                &state,
+                &proxy,
+                &epoch.load_balancer,
+                upstream_balancer.as_ref(),
+                current_target.as_deref(),
+                current_cb_target_key.as_deref(),
+                result.status_code,
+                result.connection_error,
+                result.error_class,
+                BreakerSettlement::none(),
+                true,
+                backend_admission_started_at.elapsed(),
+            );
 
             // Diagnostic reference detail (issue #5846): this attempt is settled
             // and a retry replaces it.
@@ -49141,7 +49404,11 @@ async fn handle_proxy_request_inner(
                 .cloned()
                 .collect::<HashSet<String>>()
         });
+    // `last_attempt_recorded`: the response is an attempt the retry loop
+    // already reported to passive health and least-latency (#7742), so its
+    // body completion must not report it again.
     let defer_streaming_h2_dispatch = matches!(&response_body, ResponseBody::StreamingH2(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49157,6 +49424,7 @@ async fn handle_proxy_request_inner(
             ),
         );
     let defer_streaming_h3_dispatch = matches!(&response_body, ResponseBody::StreamingH3(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49448,12 +49716,22 @@ async fn handle_proxy_request_inner(
         } else {
             cb_probe.settle()
         };
+        // A loop that ended without dispatching again serves either the
+        // attempt the retry loop already reported to passive health and
+        // least-latency (#7742) or a gateway-synthesized terminal that reached
+        // no backend. Neither is reported again: no target, so only the
+        // breaker settles here.
+        let final_health_target = if last_attempt_recorded {
+            None
+        } else {
+            final_upstream_target.as_deref()
+        };
         backend_dispatch::record_backend_outcome_no_conn_end(
             &state,
             &proxy,
             &epoch.load_balancer,
             upstream_balancer.as_ref(),
-            final_upstream_target.as_deref(),
+            final_health_target,
             final_cb_target_key.as_deref(),
             recorded_backend_status,
             backend_resp.connection_error,
@@ -56006,10 +56284,11 @@ async fn proxy_to_backend(
             // after its own request-body collection / final-body hooks.
         }
         if requires_direct_h2_for_sni && sni_dial.is_none() {
-            // Retry body replay, a request-body-buffering plugin, or
-            // `pool_enable_http2: false` makes this request incompatible with the
-            // direct-H2 sender. The reqwest/H1 path supports all three, so honor
-            // the overridden TLS server name there rather than failing closed.
+            // Retry body replay, a request-body-buffering plugin,
+            // `pool_enable_http2: false`, or a DestinationRule `DO_NOT_UPGRADE`
+            // (issue #7762) keeps this request off the direct-H2 sender. The
+            // reqwest/H1 path supports all of them, so honor the overridden TLS
+            // server name there rather than failing closed.
             let sni_ip_fallback;
             let sni_resolved_ip = match resolved_ip.as_deref() {
                 Some(ip) => Some(ip),
@@ -84641,17 +84920,26 @@ mod tests {
             ),
             "DO_NOT_UPGRADE must force reqwest/H1 even when h2_tls is Supported"
         );
-        // ...unless a backend-TLS SNI override mandates direct-H2 (reqwest can't
-        // do per-request SNI). SNI wins; documented.
+        // A backend-TLS SNI override does not win over DO_NOT_UPGRADE (issue
+        // #7762): the reqwest/H1 SNI dial carries the override, so the request
+        // stays on HTTP/1.1, whether or not the target is H2-capable.
+        for supports in [false, true] {
+            assert!(
+                !should_dispatch_direct_h2(
+                    true,
+                    supports,
+                    false,
+                    true, // requires_sni
+                    Some(H2UpgradePolicy::DoNotUpgrade),
+                ),
+                "DO_NOT_UPGRADE must force reqwest/H1 even with a backend-TLS SNI override \
+                 (supports={supports})"
+            );
+        }
+        // Without DO_NOT_UPGRADE an SNI override still prefers direct-H2.
         assert!(
-            should_dispatch_direct_h2(
-                true,
-                false,
-                false,
-                true, // requires_sni
-                Some(H2UpgradePolicy::DoNotUpgrade),
-            ),
-            "a backend-TLS SNI override still requires direct-H2 under DO_NOT_UPGRADE"
+            should_dispatch_direct_h2(true, false, false, true, None),
+            "a backend-TLS SNI override keeps preferring direct-H2 under the default policy"
         );
     }
 

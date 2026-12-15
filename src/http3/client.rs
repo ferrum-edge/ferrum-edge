@@ -578,6 +578,52 @@ async fn read_h3_trailers_with_timeout(
     }
 }
 
+/// Most interim (1xx) response heads accepted before the final one (issue
+/// #7828). No real origin sends more than a few; a backend that streams them
+/// fails the request instead of keeping it in the header wait.
+const H3_MAX_INTERIM_RESPONSES: usize = 32;
+
+/// Read the backend's FINAL response head, discarding interim ones (issue
+/// #7828).
+///
+/// RFC 9114 §4.1: a response is zero or more interim (1xx) HEADERS frames
+/// followed by exactly one final HEADERS frame, and RFC 9110 §15.2 requires a
+/// client to parse 1xx responses it did not ask for. `h3`'s `recv_response`
+/// returns the next HEADERS frame whatever its status, so a `103 Early Hints`,
+/// `100 Continue` or `102 Processing` would otherwise be taken as the response
+/// and the real one met where DATA was expected. Interim responses are not
+/// forwarded to the client, exactly as on the HTTP/1.1 and HTTP/2 backend
+/// paths. The caller's header-wait bound covers the whole loop: the task
+/// yields after each interim head, so already-buffered frames cannot keep the
+/// loop inside one poll past that bound, and more than
+/// [`H3_MAX_INTERIM_RESPONSES`] fail the request.
+async fn recv_h3_final_response<S>(
+    stream: &mut h3::client::RequestStream<S, bytes::Bytes>,
+) -> H3PoolResult<http::Response<()>>
+where
+    S: h3::quic::RecvStream,
+{
+    let mut interim_responses = 0usize;
+    loop {
+        let response = stream.recv_response().await.map_err(recv_response_err)?;
+        if !response.status().is_informational() {
+            return Ok(response);
+        }
+        interim_responses += 1;
+        if interim_responses > H3_MAX_INTERIM_RESPONSES {
+            return Err(H3PoolError::post_wire(anyhow::anyhow!(
+                "HTTP/3 backend sent more than {H3_MAX_INTERIM_RESPONSES} interim (1xx) responses \
+                 before a final response"
+            )));
+        }
+        debug!(
+            status = response.status().as_u16(),
+            "HTTP/3 backend sent an interim response; waiting for the final response"
+        );
+        tokio::task::yield_now().await;
+    }
+}
+
 /// Generic over the receive half so it serves both the whole bidirectional
 /// request stream (the drain-then-read streaming paths) and the `split()` recv
 /// half used by the full-duplex native-H3 gRPC bridge.
@@ -588,21 +634,18 @@ async fn recv_h3_response_with_timeout<S>(
 where
     S: h3::quic::RecvStream,
 {
-    let recv = stream.recv_response();
-    let result = if backend_read_timeout_ms > 0 {
+    let recv = recv_h3_final_response(stream);
+    if backend_read_timeout_ms > 0 {
         match tokio::time::timeout(Duration::from_millis(backend_read_timeout_ms), recv).await {
             Ok(result) => result,
-            Err(_) => {
-                return Err(H3PoolError::read_timeout(anyhow::anyhow!(
-                    "recv_response read timeout after {}ms",
-                    backend_read_timeout_ms
-                )));
-            }
+            Err(_) => Err(H3PoolError::read_timeout(anyhow::anyhow!(
+                "recv_response read timeout after {}ms",
+                backend_read_timeout_ms
+            ))),
         }
     } else {
         recv.await
-    };
-    result.map_err(recv_response_err)
+    }
 }
 
 /// Bound one native-H3 request-body write (`send_data` / `send_trailers` /
@@ -816,8 +859,9 @@ pub(crate) fn is_h3_graceful_close(e: &h3::error::StreamError) -> bool {
 /// Map an h3 [`StreamError`](h3::error::StreamError) returned by
 /// `recv_response()` into the corresponding [`H3PoolError`] variant.
 ///
-/// Centralises the mapping for the pool's response-head readers
-/// (`recv_h3_response_with_timeout` and `recv_h3_backend_response_head`) so
+/// Centralises the mapping for the pool's response-head readers (all through
+/// `recv_h3_final_response`: `recv_h3_response_with_timeout` and
+/// `recv_h3_backend_response_head`) so
 /// the graceful-close detection cannot drift between sites on future
 /// edits.
 ///
@@ -2195,7 +2239,8 @@ fn build_h3_backend_request_preserving_te(
 pub async fn recv_h3_backend_response_head(
     recv: &mut H3BackendRecvStream,
 ) -> H3PoolResult<H3BackendResponseHead> {
-    let response = recv.recv_response().await.map_err(recv_response_err)?;
+    // Interim (1xx) heads are discarded here too (issue #7828).
+    let response = recv_h3_final_response(recv).await?;
     Ok(H3BackendResponseHead {
         status: response.status().as_u16(),
         headers: collect_h3_response_headers(response.headers()),
@@ -5680,8 +5725,8 @@ impl Http3Client {
         .await
         .map_err(anyhow::Error::new)?;
 
-        // Receive response
-        let response = stream.recv_response().await?;
+        // Receive the final response, skipping interim 1xx heads (issue #7828).
+        let response = recv_h3_final_response(&mut stream).await?;
         let status = response.status().as_u16();
 
         // Collect response headers
