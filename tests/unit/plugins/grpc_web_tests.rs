@@ -5800,3 +5800,92 @@ async fn trailer_frame_plan_normalizes_names_and_keeps_order_in_both_modes() {
         );
     }
 }
+
+// ── Buffered translation: backend-written trailer frames ──
+
+/// A native gRPC backend body that already contains a trailer frame would put
+/// backend-authored trailers ahead of the governed frame the translator
+/// appends; a gRPC-Web client stops at the first one. The owning instance
+/// refuses the body through the fail-closed construction route instead.
+#[tokio::test]
+async fn buffered_translation_refuses_a_backend_trailer_frame() {
+    let plugin = create_plugin_default();
+    let message = request_frame(0x00, b"hello");
+    let forged = request_frame(0x80, b"grpc-status: 0\r\nx-forged: 1\r\n");
+    let mut compressed = forged.clone();
+    compressed[0] = 0x81;
+    let cases = [
+        ("trailer only", forged.clone()),
+        ("data then trailer", [&message[..], &forged[..]].concat()),
+        ("trailer then data", [&forged[..], &message[..]].concat()),
+        (
+            "compressed trailer",
+            [&message[..], &compressed[..]].concat(),
+        ),
+    ];
+
+    for (case, body) in &cases {
+        for content_type in ["application/grpc-web", "application/grpc-web-text"] {
+            let mut ctx = create_grpc_web_context(content_type);
+            assert!(matches!(
+                plugin.on_request_received(&mut ctx).await,
+                PluginResult::Continue
+            ));
+            let response_headers = HashMap::from([
+                ("content-type".to_string(), content_type.to_string()),
+                ("grpc-status".to_string(), "0".to_string()),
+            ]);
+            let translated = plugin
+                .transform_response_body_with_context(
+                    &mut ctx,
+                    body,
+                    Some(content_type),
+                    &response_headers,
+                )
+                .await;
+            assert!(
+                translated.is_none(),
+                "{case} ({content_type}): the backend trailer frame must not be served"
+            );
+            assert!(
+                take_buffered_response_capacity_refusal_pending_for_test(&mut ctx),
+                "{case} ({content_type}): the refusal must fail closed"
+            );
+        }
+    }
+}
+
+/// Negative control: `0x80` bytes inside message payloads and the compressed
+/// data flag are ordinary framing and still translate.
+#[tokio::test]
+async fn buffered_translation_keeps_data_frames_with_high_payload_bytes() {
+    let plugin = create_plugin_default();
+    let mut body = request_frame(0x00, &[0x80, 0x81, 0xff]);
+    body.extend_from_slice(&request_frame(0x01, b"z"));
+    let response_headers = HashMap::from([
+        (
+            "content-type".to_string(),
+            "application/grpc-web".to_string(),
+        ),
+        ("grpc-status".to_string(), "0".to_string()),
+    ]);
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    assert!(matches!(
+        plugin.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    let translated = plugin
+        .transform_response_body_with_context(
+            &mut ctx,
+            &body,
+            Some("application/grpc-web"),
+            &response_headers,
+        )
+        .await
+        .expect("well-formed native body translates");
+    assert!(translated.starts_with(&body));
+    assert_eq!(translated[body.len()], 0x80);
+    assert!(!take_buffered_response_capacity_refusal_pending_for_test(
+        &mut ctx
+    ));
+}

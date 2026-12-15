@@ -16,7 +16,10 @@ use std::sync::{Arc, OnceLock};
 
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::tls::TlsPolicy;
-use ferrum_edge::tls::multi_cert::{GatewayCertificateInput, load_gateway_multi_cert_tls_config};
+use ferrum_edge::tls::multi_cert::{
+    AcceptedGatewayCertificates, GatewayCertificateBuild, GatewayCertificateInput,
+    load_gateway_multi_cert_tls_config, load_gateway_multi_cert_tls_config_with_handshake_scope,
+};
 use ferrum_edge::tls::ocsp::{
     MAX_OCSP_RESPONSE_BYTES, OCSP_CLOCK_SKEW_SECONDS, OcspCryptoPolicy,
     validate_stapled_response_at, validate_stapled_response_at_with_policy, validate_structure,
@@ -2236,14 +2239,50 @@ fn the_multi_certificate_loader_binds_the_staple_to_its_single_certificate() {
     load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
         .expect("valid staple is admitted");
 
+    // A response for another certificate is never stapled. The set is
+    // delivered by the control plane, so the certificate is served unstapled
+    // rather than the whole snapshot being refused over operator staple
+    // configuration.
     let mut builder = ResponseBuilder::new(&pki, now());
     builder.serial = OTHER_SERIAL;
     std::fs::write(&ocsp_path, builder.build()).expect("rewrite ocsp");
-    let error =
+    let config =
         load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
-            .expect_err("wrong-certificate staple is refused");
-    let rendered = format!("{error:#}");
-    assert!(rendered.contains("rejected"), "{rendered}");
+            .expect("a wrong-certificate staple never refuses a one-certificate set");
+    assert!(
+        served_staple(config, "localhost", b"h2").is_empty(),
+        "a staple must never be served on a certificate it was not issued for"
+    );
+}
+
+/// A one-certificate Gateway set whose configured response is authenticated
+/// for that certificate and reports it revoked does not serve it: its
+/// listener is withdrawn, and the snapshot still applies.
+#[test]
+fn a_one_certificate_set_whose_staple_reports_revoked_is_withdrawn() {
+    let pki = build_pki();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = ResponseBuilder::new(&pki, now());
+    builder.status = Status::Revoked;
+    let revoked = builder.build();
+    let (cert_path, key_path, ocsp_path) = write_material(dir.path(), &pki, &revoked);
+    let policy = tls_policy();
+
+    let inputs = vec![GatewayCertificateInput {
+        cert_source: cert_path,
+        key_source: key_path,
+        hostname: Some("localhost".to_string()),
+        identity: "ns/gw/listener".to_string(),
+        is_default: true,
+    }];
+
+    let config =
+        load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
+            .expect("a revoked certificate withdraws its listener, never refuses the set");
+    assert!(
+        !handshake_completes(config, "localhost"),
+        "a certificate its own OCSP responder reports revoked must not be served"
+    );
 }
 
 // ── Serving-path proof (issue #4300) ───────────────────────────────────────
@@ -2473,6 +2512,227 @@ fn the_single_entry_sni_frontend_serves_the_validated_staple() {
         served_staple(multi_config, "localhost", b"h2").is_empty(),
         "a multi-certificate data plane must staple the response to no certificate"
     );
+}
+
+/// The staple decision follows the certificates that actually loaded: when
+/// other listeners are withdrawn and the one certificate left serving is the
+/// one the staple belongs to, it is bound, served, and enrolled exactly as on a
+/// single-certificate set.
+#[test]
+fn a_sole_survivor_after_withdrawals_serves_its_validated_staple() {
+    let pki = build_pki();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid = ResponseBuilder::new(&pki, now()).build();
+    let (cert_path, key_path, ocsp_path) = write_material(dir.path(), &pki, &valid);
+    let policy = tls_policy();
+
+    let mut withdrawn = pki_second_certificate(dir.path(), "other.localhost");
+    withdrawn.cert_source = dir
+        .path()
+        .join("missing.crt")
+        .to_string_lossy()
+        .into_owned();
+    let inputs = vec![
+        GatewayCertificateInput {
+            cert_source: cert_path,
+            key_source: key_path,
+            hostname: Some("localhost".to_string()),
+            identity: "ns/gw/listener".to_string(),
+            is_default: true,
+        },
+        withdrawn,
+    ];
+
+    let config =
+        load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
+            .expect("a withdrawal never refuses the set");
+    assert_eq!(
+        served_staple(config, "localhost", b"h2"),
+        valid,
+        "the one certificate left serving must carry its validated staple"
+    );
+}
+
+/// A retry build may be discarded, and enrolling a staple marks the serving
+/// resolver's staple superseded, so a retry hands its validated staple over
+/// to be enrolled when its resolver is committed; a snapshot build enrolls it
+/// itself. Either way the resolver staples it.
+#[test]
+fn a_retry_defers_its_staple_enrollment_to_the_commit() {
+    let pki = build_pki();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid = ResponseBuilder::new(&pki, now()).build();
+    let (cert_path, key_path, ocsp_path) = write_material(dir.path(), &pki, &valid);
+    let policy = tls_policy();
+    let inputs = vec![GatewayCertificateInput {
+        cert_source: cert_path,
+        key_source: key_path,
+        hostname: Some("localhost".to_string()),
+        identity: "ns/gw/listener".to_string(),
+        is_default: true,
+    }];
+    let build = |build| {
+        load_gateway_multi_cert_tls_config_with_handshake_scope(
+            &inputs,
+            None,
+            Some(&ocsp_path),
+            &policy,
+            30,
+            0,
+            &[],
+            None,
+            &AcceptedGatewayCertificates::default(),
+            build,
+        )
+        .expect("the set loads")
+    };
+
+    let staged = build(GatewayCertificateBuild::Snapshot);
+    assert!(staged.pending_staple.is_none());
+    assert_eq!(served_staple(staged.config, "localhost", b"h2"), valid);
+
+    let retried = build(GatewayCertificateBuild::Retry { round: 0 });
+    assert!(
+        retried.pending_staple.is_some(),
+        "a retry's staple waits for the commit"
+    );
+    assert_eq!(served_staple(retried.config, "localhost", b"h2"), valid);
+}
+
+/// When the one certificate left serving is NOT the one the staple belongs
+/// to, the staple is rejected for it and the survivor is served unstapled —
+/// never refused, or one listener's unloadable certificate would refuse the
+/// whole snapshot.
+#[test]
+fn a_sole_survivor_the_staple_does_not_belong_to_is_served_unstapled() {
+    let pki = build_pki();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let valid = ResponseBuilder::new(&pki, now()).build();
+    let (_cert_path, key_path, ocsp_path) = write_material(dir.path(), &pki, &valid);
+    let policy = tls_policy();
+
+    let survivor = pki_second_certificate(dir.path(), "other.localhost");
+    let inputs = vec![
+        GatewayCertificateInput {
+            // The staple's own certificate cannot be loaded.
+            cert_source: dir
+                .path()
+                .join("missing.crt")
+                .to_string_lossy()
+                .into_owned(),
+            key_source: key_path,
+            hostname: Some("localhost".to_string()),
+            identity: "ns/gw/listener".to_string(),
+            is_default: true,
+        },
+        survivor,
+    ];
+
+    let config =
+        load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
+            .expect("a staple that does not fit the survivor never refuses the set");
+    assert!(
+        served_staple(config, "other.localhost", b"h2").is_empty(),
+        "a staple must never be served on a certificate it was not issued for"
+    );
+}
+
+/// An authenticated response that reports the one certificate left serving
+/// as revoked is evidence that certificate must not be served at all: its
+/// listener is withdrawn and its hostname refuses handshakes, while the
+/// snapshot itself still applies.
+#[test]
+fn a_sole_survivor_its_staple_reports_revoked_is_withdrawn() {
+    let pki = build_pki();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let mut builder = ResponseBuilder::new(&pki, now());
+    builder.status = Status::Revoked;
+    let revoked = builder.build();
+    let (cert_path, key_path, ocsp_path) = write_material(dir.path(), &pki, &revoked);
+    let policy = tls_policy();
+
+    let mut withdrawn = pki_second_certificate(dir.path(), "other.localhost");
+    withdrawn.cert_source = dir
+        .path()
+        .join("missing.crt")
+        .to_string_lossy()
+        .into_owned();
+    let inputs = vec![
+        GatewayCertificateInput {
+            cert_source: cert_path,
+            key_source: key_path,
+            hostname: Some("localhost".to_string()),
+            identity: "ns/gw/listener".to_string(),
+            is_default: true,
+        },
+        withdrawn,
+    ];
+
+    let config =
+        load_gateway_multi_cert_tls_config(&inputs, None, Some(&ocsp_path), &policy, 30, 0, &[])
+            .expect("a revoked survivor withdraws its listener, never refuses the set");
+    assert!(
+        !handshake_completes(config, "localhost"),
+        "a certificate its own OCSP responder reports revoked must not be served"
+    );
+}
+
+/// Whether an in-memory TLS handshake for `server_name` completes. The client
+/// accepts any certificate, so only the server's refusal can fail it.
+fn handshake_completes(server_config: Arc<rustls::ServerConfig>, server_name: &str) -> bool {
+    ensure_crypto_provider();
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+        .with_safe_default_protocol_versions()
+        .expect("client protocol versions")
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(StapleRecordingVerifier {
+            observed: Arc::new(std::sync::Mutex::new(None)),
+            provider,
+        }))
+        .with_no_client_auth();
+    let name =
+        rustls::pki_types::ServerName::try_from(server_name.to_string()).expect("test server name");
+    let mut client =
+        rustls::ClientConnection::new(Arc::new(client_config), name).expect("client connection");
+    let mut server = rustls::ServerConnection::new(server_config).expect("server connection");
+
+    for _ in 0..32 {
+        let mut to_server = Vec::new();
+        while client.wants_write() {
+            client.write_tls(&mut to_server).expect("client write");
+        }
+        let mut records = to_server.as_slice();
+        while !records.is_empty() {
+            match server.read_tls(&mut records) {
+                Ok(read) if read > 0 => {}
+                _ => return false,
+            }
+            if server.process_new_packets().is_err() {
+                return false;
+            }
+        }
+
+        let mut to_client = Vec::new();
+        while server.wants_write() {
+            server.write_tls(&mut to_client).expect("server write");
+        }
+        let mut records = to_client.as_slice();
+        while !records.is_empty() {
+            match client.read_tls(&mut records) {
+                Ok(read) if read > 0 => {}
+                _ => return false,
+            }
+            if client.process_new_packets().is_err() {
+                return false;
+            }
+        }
+
+        if !client.is_handshaking() && !server.is_handshaking() {
+            return true;
+        }
+    }
+    false
 }
 
 /// A second, unrelated self-signed certificate/key pair on disk, as a Gateway
