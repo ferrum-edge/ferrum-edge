@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Opt-in mesh Prometheus exporter (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`, #7635).** Mesh data planes recorded no `ferrum_mesh_requests_total` / `ferrum_mesh_request_duration_ms` samples because those families are written only by a process-global `prometheus_metrics` exporter, and no mesh config source (file, native, xDS) can carry one. The new setting (default `false`) makes mesh preparation install one exporter under the reserved id `__mesh_prometheus_metrics` via the same global-plugin upsert path as the other mesh plugins; an enabled operator-managed exporter keeps precedence and turning it off removes the reserved instance. The `ferrum-mesh` chart exposes it as `observability.metrics.meshExporter.enabled` (ambient, east-west, and injected sidecars via the injector), and its install notes warn when dashboards are installed without it. In Ambient the destination also records one sample per inbound HBONE CONNECT tunnel (`request_protocol="hbone"`, duration = tunnel lifetime), so the bundled mesh-overview RED queries now exclude `request_protocol="hbone"`; the policy-deny 403 panels keep those samples, since Ambient denials are recorded on the destination's CONNECT, and the policy-deny ratio denominator drops only accepted (status `200`) tunnels.
+- **Mesh `reporter` label and opt-in Sidecar scrape (#8057).** The mesh request families (`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`, the body-size and gRPC message families) and the four TCP lifecycle and byte counters (`ferrum_mesh_tcp_connections_opened_total`, `ferrum_mesh_tcp_connections_closed_total`, `ferrum_mesh_tcp_sent_bytes_total`, `ferrum_mesh_tcp_received_bytes_total`) now carry `reporter="source"` or `reporter="destination"` (`ferrum_mesh_tcp_egress_connections_total` is unchanged), following Istio: `destination` for a server-side hop (Sidecar inbound, ServiceWaypoint, an Ambient destination's HBONE relay), `source` for everything else, gateways included. The value comes from the hop's mesh direction and cannot be removed or rewritten by Telemetry `tagOverrides`. The bundled mesh-overview dashboard gains a `Reporter` variable (default `source`) applied to every request and latency query, and the policy-deny panels and `FerrumMeshPolicyDenySpike` alert take the larger side per SPIFFE principal pair (the "Denies by destination service" panel becomes "Denies by destination principal"), so a Sidecar hop recorded on both sides is no longer counted twice while Ambient (destination-only) and NodeWaypoint (source-only) denies stay counted. New injector setting `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` (chart: `observability.metrics.podMonitor.sidecars.enabled` + `allowedCidrs`) opens each injected sidecar's admin listener to the listed Prometheus sources only (plus loopback for the health probe), grants them `/metrics`, declares a `ferrum-admin` port, leaves it out of iptables inbound capture, and labels the pod `ferrum.io/sidecar-metrics` with `FERRUM_INJECTOR_SIDECAR_METRICS_OWNER` (chart: one value per release); the chart renders a matching cross-namespace PodMonitor that selects its own release's label, scrapes over plaintext, and never sends the metrics bearer token. A list admitting a whole address family, or one the sidecar's admin allowlist parser would reject, is refused. EgressGateway samples report `source`. Adding the label changes every mesh series' identity; see the upgrade guide.
 - **WebSocket upgrades to `http2`/`grpc` (h2c) Unix-socket backends via RFC 8441 Extended CONNECT**: Sidecar ingress targets tagged `mesh.unix_socket` + `mesh.unix_socket_h2c: "true"` now establish WebSocket sessions over a dedicated, pool-tracked 1:1 h2c `h2` carrier using RFC 8441 Extended CONNECT (`:protocol=websocket`, `:scheme=http`, `sec-websocket-version: 13`) inside a single `backend_connect_timeout_ms` establishment deadline, failing closed with `502` if the peer does not advertise `SETTINGS_ENABLE_CONNECT_PROTOCOL` and relaying backend `3xx`–`5xx` refusals.
 - **Istio `ServiceEntry.workloadSelector` endpoint selection.** Implemented `spec.workloadSelector` IP-literal endpoint selection for `resolution: STATIC` with non-empty `labels` across Kubernetes translation (`core::resolve_service_entry_workload_selectors`, running for matching same-namespace `WorkloadEntry` resources even when pod discovery is disabled and adding matching ready non-terminal Pods — including Service-unbacked Pods and KEP-753 restartable sidecar `initContainers` with strict TCP/UDP transport matching that excludes unsupported transports such as SCTP — when pod discovery is enabled), CP `MeshSubscribe` / xDS cross-namespace distribution (`CpGrpcServer`), and native/file/database `MeshSlice::from_gateway_config`. Preserves 1.1.1 / Istio compatibility by keeping non-`STATIC` resolutions, empty `workloadSelector.labels`, and legacy combined `workloadSelector` + explicit `endpoints[]` declarations accepted with a warning and `status.ferrum.translation.deferred_fields` notice (when both are specified, explicit `endpoints[]` remain authoritative during the deprecation window; remove one before the next major release). Preserves legacy numeric `targetPort` precedence for existing explicit `endpoints[]` ServiceEntries while resolving workload port overrides ahead of `targetPort` for `workloadSelector`-selected endpoints across HTTP, TCP stream, and UDP egress. Respects Pod IP ownership/backend checks and Ferrum's `weight: 0` drain convention across HTTP, TCP stream, UDP egress, source-side UDP capture, and Mesh DNS; validates native `Workload.weight` and `MeshEndpoint.weight` against `MAX_TARGET_WEIGHT`; propagates `labels`, `network`, `weight` (selecting `WeightedRoundRobin` when non-uniform), and `locality` onto deterministically serialized `MeshEndpoint`s for HTTP/TCP stream `MESH_EXTERNAL` EgressGateway materialization and DestinationRule subset matching (UDP egress uses its existing unweighted round-robin dial cursor over non-drained endpoints; `MESH_INTERNAL` feeds Mesh DNS and `REGISTRY_ONLY` admission); and reports the resolved endpoint count in ServiceEntry status. Removes the `ServiceEntry.workloadSelector` entry from `docs/known_limitations.md`.
 - **Native PagerDuty Events API v2 and Opsgenie Alert API v2 notification channels.** Added `"type": "pagerduty"` (`PagerDutyChannel`) and `"type": "opsgenie"` (`OpsgenieChannel`) to the shared notification layer (`src/notifications/`) and the `proxy_alerts` plugin, with US/EU region selection (`region: "us" | "eu"`), optional custom `api_url` / `api_url_env` overrides, `FERRUM_PLUGIN_SECRET_*` secret-env resolution (`routing_key_env`, `api_key_env`), automatic Trigger/Resolve correlation via `Notification::dedup_key` (populated from `proxy_alerts` `incident_key`), Admin API config-projection redaction (`routing_key`, `api_key`, `api_url`), OpenAPI schema variants (`ProxyAlertsPagerDutyChannel`, `ProxyAlertsOpsgenieChannel`), and bounded-cardinality delivery metrics under `channel_type="pagerduty"` and `channel_type="opsgenie"`. Removes the native PagerDuty/Opsgenie entry from `docs/known_limitations.md`.
@@ -26,6 +27,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gRPC-Web text decodes are charged to the gateway's memory budgets
+  (#7811).** The text-mode representation check that response body rules run
+  decoded the whole base64 body into a new buffer to answer yes or no; it now
+  decodes and parses the frames in fixed-size chunks with no body-sized
+  allocation. The request translation and the WAF's message inspection now
+  charge the decoded size to the request-decode budget (the WAF's response
+  inspection to the retained-response budget) before they allocate it. The
+  request translation no longer copies the decoded frames a second time when
+  it strips a trailer frame. When the budget cannot admit a decode, the
+  request translation, and the WAF under an enforcing body policy, answer
+  with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
+  a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -33,17 +46,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
-- **Header values with non-ASCII bytes keep working on http 1.6 (#8064).**
-  http 1.6 limits `HeaderValue::from_str` and every other string conversion
-  to visible ASCII, while RFC 9110 field values may also carry obs-text bytes
-  (`0x80`-`0xFF`, which is how UTF-8 such as `café` reaches the wire). Every
-  place Ferrum builds a header value from text (forwarded client and backend
-  headers, `Host` / `X-Forwarded-*` / `Via` / `Forwarded`, plugin-configured
-  headers, and the values plugins send to their own endpoints) now goes
-  through one helper over `HeaderValue::from_bytes`, or passes bytes to the
-  request builder. A value the gateway accepted before the upgrade is still
-  accepted and forwarded byte for byte, and control characters (NUL, CR, LF,
-  DEL) are still refused. Ferrum now builds against http 1.6.0.
+- **Mesh: buffered gRPC-Web responses translated over a Sidecar mTLS hop now
+  record their `grpc_status` (#8060).** When another response policy buffered
+  a translated gRPC-Web response on the mesh-mTLS path, the gateway rebuilt the
+  body trailer frame from the backend trailers but never recorded the status,
+  so transaction logs and the gRPC status metrics carried none. The mesh
+  reframe now records the status that trailer frame carries, as the direct
+  gRPC and HTTP/3 bridge buffered reframes already did (#7811). When a later
+  gateway terminal replaces that response (the gateway deadline, the final
+  authorization gate, or a response-phase plugin rejection), logs and metrics
+  now record the replacement's status instead of the replaced response's.
 - **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
   the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
   for `multi_cluster.remote_clusters[].federation_endpoint` and
@@ -56,6 +68,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The comments and docs now describe how hostnames are screened: federation
   polls apply the backend egress policy to resolved addresses; the
   remote-discovery dial does not.
+- **Header values with non-ASCII bytes keep working on http 1.6 (#8064).**
+  http 1.6 limits `HeaderValue::from_str` and every other string conversion
+  to visible ASCII, while RFC 9110 field values may also carry obs-text bytes
+  (`0x80`-`0xFF`, which is how UTF-8 such as `café` reaches the wire). Every
+  place Ferrum builds a header value from text (forwarded client and backend
+  headers, `Host` / `X-Forwarded-*` / `Via` / `Forwarded`, plugin-configured
+  headers, and the values plugins send to their own endpoints) now goes
+  through one helper over `HeaderValue::from_bytes`, or passes bytes to the
+  request builder. A value the gateway accepted before the upgrade is still
+  accepted and forwarded byte for byte, and control characters (NUL, CR, LF,
+  DEL) are still refused. Ferrum now builds against http 1.6.0.
+- **A request-path HTTP/3 failure no longer moves a target onto a TCP path
+  that has stopped answering.** The capability refresh carries a target's
+  HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and
+  that carried verdict used to count as a proven TCP fallback. A target that
+  had served HTTP/2 earlier and later served only HTTP/3 could then be moved
+  onto the TCP bridge by one HTTP/3 stream or protocol error, and every
+  request to it failed until the next refresh. A carried verdict is now
+  marked `tcp_verdict_unconfirmed` and no longer authorizes that downgrade;
+  an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
+  the mark. Dual-stack targets whose TCP side answers still move to TCP as
+  before.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
