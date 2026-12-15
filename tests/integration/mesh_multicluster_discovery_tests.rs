@@ -924,3 +924,165 @@ mod remove_fences_first_sight_install {
         manager.shutdown();
     }
 }
+
+/// Issue #7769: reconciles run on every discovery poll, federation poll and
+/// slice change, so a declared cluster that stays ineligible must be warned
+/// about once, not on every reconcile. A changed judged value, or a cluster
+/// that leaves the config and comes back, is warned about again.
+mod refused_cluster_warnings {
+    use std::collections::HashSet;
+    use std::io::{self, Write};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use ferrum_edge::identity::spiffe::TrustDomain;
+    use ferrum_edge::modes::mesh::config::{MultiClusterConfig, RemoteCluster};
+    use ferrum_edge::modes::mesh::multicluster::{
+        RemoteClusterPollContext, RemoteDiscoveryCandidate, RemoteDiscoveryConfig,
+        RemoteDiscoveryFailure, RemoteDiscoveryManager, RemoteDiscoveryTlsConfig,
+        RemoteEndpointStore, RemoteServiceSource,
+    };
+    use ferrum_edge::modes::mesh::revision::DEFAULT_FOREIGN_AUTHORITY_ADOPT_SECS;
+
+    const NO_TRUST_WARNING: &str = "Skipping remote-cluster discovery: no federated trust bundle";
+    const BAD_URL_WARNING: &str =
+        "Dropping remote-cluster control_plane_url that failed validation";
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+    impl CapturedLogs {
+        fn warn_count(&self, message: &str) -> usize {
+            String::from_utf8(self.0.lock().unwrap().clone())
+                .unwrap_or_default()
+                .lines()
+                .filter(|line| line.contains("WARN") && line.contains(message))
+                .count()
+        }
+    }
+
+    impl Write for CapturedLogs {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> MakeWriter<'a> for CapturedLogs {
+        type Writer = Self;
+
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    /// Never polled: both declared clusters are refused before a poller starts.
+    struct Unused;
+
+    #[async_trait::async_trait]
+    impl RemoteServiceSource for Unused {
+        async fn fetch(&self) -> Result<RemoteDiscoveryCandidate, RemoteDiscoveryFailure> {
+            std::future::pending().await
+        }
+    }
+
+    fn cluster(name: &str, trust_domain: &str, url: &str) -> RemoteCluster {
+        RemoteCluster {
+            name: name.to_string(),
+            trust_domain: TrustDomain::new(trust_domain).expect("trust domain"),
+            network: Some("net2".to_string()),
+            control_plane_url: Some(url.to_string()),
+            federation_endpoint: None,
+            discovery_credential_ref: None,
+        }
+    }
+
+    fn declared(clusters: Vec<RemoteCluster>) -> MultiClusterConfig {
+        MultiClusterConfig {
+            remote_clusters: clusters,
+            ..MultiClusterConfig::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn a_persistent_refusal_is_warned_once() {
+        let logs = CapturedLogs::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_target(false)
+            .without_time()
+            .with_writer(logs.clone())
+            .finish();
+        crate::diagnostic_test_interest::ensure_interest_floor();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let config = RemoteDiscoveryConfig {
+            poll_interval: Duration::from_secs(60),
+            request_timeout: Duration::from_secs(5),
+            max_stale_age: None,
+            revision_adopt_secs: DEFAULT_FOREIGN_AUTHORITY_ADOPT_SECS,
+            // Production refuses a plaintext control_plane_url.
+            production_mode: true,
+            jwt_secret: None,
+            node_id: "dp-poller".to_string(),
+            namespace: "default".to_string(),
+            tls_config: RemoteDiscoveryTlsConfig::default(),
+        };
+        let mut manager = RemoteDiscoveryManager::new(
+            Some(config),
+            RemoteEndpointStore::new(),
+            |_ctx: &RemoteClusterPollContext| -> Arc<dyn RemoteServiceSource> { Arc::new(Unused) },
+        );
+        let trusted: HashSet<TrustDomain> =
+            HashSet::from([TrustDomain::new("west.local").expect("trust domain")]);
+        // `east` has no federated trust bundle; `west` is trusted but its
+        // control_plane_url is plaintext.
+        let refused = declared(vec![
+            cluster("east", "east.local", "https://cp.east.example:15010"),
+            cluster("west", "west.local", "http://cp.west.example:15010"),
+        ]);
+
+        for _ in 0..3 {
+            manager.reconcile(Some(&refused), trusted.clone());
+        }
+        assert_eq!(logs.warn_count(NO_TRUST_WARNING), 1, "trust refusal");
+        assert_eq!(logs.warn_count(BAD_URL_WARNING), 1, "URL refusal");
+
+        // A changed judged value is a new refusal.
+        let changed = declared(vec![
+            cluster("east", "other.local", "https://cp.east.example:15010"),
+            cluster("west", "west.local", "http://cp2.west.example:15010"),
+        ]);
+        manager.reconcile(Some(&changed), trusted.clone());
+        manager.reconcile(Some(&changed), trusted.clone());
+        assert_eq!(logs.warn_count(NO_TRUST_WARNING), 2, "changed trust domain");
+        assert_eq!(logs.warn_count(BAD_URL_WARNING), 2, "changed URL");
+
+        // A cluster that leaves the config and comes back is warned again.
+        manager.reconcile(Some(&MultiClusterConfig::default()), trusted.clone());
+        manager.reconcile(Some(&changed), trusted.clone());
+        assert_eq!(logs.warn_count(NO_TRUST_WARNING), 3, "re-declared cluster");
+        assert_eq!(logs.warn_count(BAD_URL_WARNING), 3, "re-declared cluster");
+
+        // So is one whose trust arrives and is then withdrawn again.
+        let both: HashSet<TrustDomain> = HashSet::from([
+            TrustDomain::new("west.local").expect("trust domain"),
+            TrustDomain::new("other.local").expect("trust domain"),
+        ]);
+        manager.reconcile(Some(&changed), both);
+        manager.reconcile(Some(&changed), trusted);
+        assert_eq!(
+            logs.warn_count(NO_TRUST_WARNING),
+            4,
+            "trust withdrawn again"
+        );
+
+        manager.shutdown();
+    }
+}

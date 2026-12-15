@@ -37,7 +37,10 @@ fn root_proxy_uid_is_rejected_before_loading_or_writing_bpf_state() {
 }
 
 #[tokio::test]
-async fn root_proxy_uid_is_rejected_before_any_iptables_fallback_command() {
+async fn iptables_fallback_never_renders_a_capture_plan_even_for_a_root_proxy_uid() {
+    // Issue #7851: the fallback no longer builds an install plan from the
+    // capture config, so a config the plan would reject (root proxy UID) only
+    // reaches the refusal.
     let mut config = config();
     config.capture_config.proxy_uid = Some(0);
     let probe = KernelProbeResult {
@@ -47,27 +50,201 @@ async fn root_proxy_uid_is_rejected_before_any_iptables_fallback_command() {
         bpf_fs_available: false,
     };
     let metrics = NodeAgentMetrics::default();
-    let (shutdown_tx, _shutdown_rx) =
-        crate::overload::ShutdownSender::channel(std::time::Duration::ZERO);
-    shutdown_tx.shutdown();
-    let executed = AtomicBool::new(false);
-    let ready = Arc::new(AtomicBool::new(false));
-    let error = handle_fallback_with(
-        &config,
-        &probe,
-        &metrics,
-        &shutdown_tx,
-        |_, _| {
-            executed.store(true, Ordering::SeqCst);
-            async { Ok(()) }
-        },
-        Arc::clone(&ready),
-    )
-    .await
-    .unwrap_err();
-    assert!(error.to_string().contains("proxy UID must be non-zero"));
-    assert!(!executed.load(Ordering::SeqCst));
-    assert!(!ready.load(Ordering::SeqCst));
+    let error = handle_fallback(&config, &probe, &metrics)
+        .await
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("refuses startup like fallback_mode=fail"),
+        "{error}"
+    );
+    assert_eq!(
+        metrics.snapshot().capture_state,
+        NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
+    );
+}
+
+/// The stale host jumps cut a node off whatever happens next, so `run` must
+/// remove them before any step that can end startup early: the admin
+/// listeners (an occupied port or bad TLS returns `?`), the kernel probe, the
+/// Ambient refusal and the fallback refusal.
+#[test]
+fn run_removes_stale_fallback_rules_before_any_startup_step_can_fail() {
+    let source = include_str!("../../../src/modes/node_agent.rs");
+    let run_start = source
+        .find("pub async fn run(")
+        .expect("node-agent run entry point");
+    let run_body = &source[run_start..];
+    let run_body = &run_body[..run_body
+        .find("\n}\n")
+        .expect("end of the node-agent run entry point")];
+    let removal = run_body
+        .find("remove_stale_fallback_host_rules(")
+        .expect("run removes stale fallback host rules");
+    assert_eq!(
+        run_body
+            .matches("remove_stale_fallback_host_rules(")
+            .count(),
+        1,
+        "one removal, before every exit"
+    );
+    for later_step in [
+        "node_agent_mesh_topology(",
+        "start_node_agent_admin_listeners(",
+        "kernel_probe::probe_kernel(",
+        "ambient_udp_registry_requires_ebpf(",
+        "handle_fallback(",
+        "create_backend(",
+    ] {
+        let step = run_body
+            .find(later_step)
+            .unwrap_or_else(|| panic!("run calls {later_step}"));
+        assert!(
+            removal < step,
+            "stale-rule removal must precede {later_step}"
+        );
+    }
+    let before_removal = &run_body[..removal];
+    assert_eq!(
+        before_removal.matches(")?").count(),
+        1,
+        "only the config parse that yields the fallback mode may fail before the removal"
+    );
+}
+
+/// Runs the all-backend jump removal against fake iptables tools on an
+/// otherwise empty PATH, so its exit-status handling is exercised, not only
+/// its text.
+#[cfg(unix)]
+#[test]
+fn stale_fallback_jump_removal_script_handles_backends_and_exit_statuses() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // `check` makes `-C` exit with a fixed status and message; otherwise
+    // `-C` reports whether a state file for that hook exists and `-D`
+    // removes it (unless `delete_fails`).
+    fn fake_tool(
+        dir: &std::path::Path,
+        name: &str,
+        check: Option<(i32, &str)>,
+        delete_fails: bool,
+        present: bool,
+    ) {
+        let path = dir.join(name);
+        let check_line = match check {
+            Some((code, message)) => format!("echo \"{message}\" >&2; exit {code}"),
+            None => "[ -f \"$0.$6\" ] && exit 0; exit 1".to_string(),
+        };
+        let delete_line = if delete_fails {
+            "exit 1".to_string()
+        } else {
+            "/bin/rm -f \"$0.$6\"; exit 0".to_string()
+        };
+        std::fs::write(
+            &path,
+            format!(
+                "#!/bin/sh\ncase \"$5\" in\n  -C) {check_line} ;;\n  -D) {delete_line} ;;\nesac\nexit 0\n"
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        if present {
+            for hook in ["OUTPUT", "PREROUTING"] {
+                std::fs::write(dir.join(format!("{name}.{hook}")), b"").unwrap();
+            }
+        }
+    }
+
+    fn run_script(dir: &std::path::Path) -> std::process::Output {
+        std::process::Command::new("/bin/sh")
+            .arg("-c")
+            .arg(stale_fallback_jumps_removal_script())
+            .env_clear()
+            .env("PATH", dir)
+            .output()
+            .unwrap()
+    }
+
+    // Jumps installed under the legacy backend are found and removed even
+    // though the default `iptables` reports none, and a backend whose
+    // kernel table is absent counts as clean.
+    let dir = tempfile::tempdir().unwrap();
+    fake_tool(dir.path(), "iptables", None, false, false);
+    fake_tool(dir.path(), "iptables-legacy", None, false, true);
+    fake_tool(dir.path(), "ip6tables", None, false, false);
+    fake_tool(
+        dir.path(),
+        "ip6tables-legacy",
+        Some((
+            3,
+            "can't initialize ip6tables table nat: Table does not exist",
+        )),
+        false,
+        false,
+    );
+    fake_tool(
+        dir.path(),
+        "iptables-nft",
+        Some((2, "Couldn't load target ${10}")),
+        false,
+        false,
+    );
+    let output = run_script(dir.path());
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    for hook in ["OUTPUT", "PREROUTING"] {
+        assert!(
+            !dir.path().join(format!("iptables-legacy.{hook}")).exists(),
+            "the legacy {hook} jump must be deleted"
+        );
+    }
+
+    // An answer that does not prove absence fails: a held xtables lock,
+    // a permission error, or a jump that cannot be deleted.
+    for (check, delete_fails, present) in [
+        (
+            Some((4, "Another app is currently holding the xtables lock")),
+            false,
+            false,
+        ),
+        (
+            Some((3, "can't initialize iptables table nat: Permission denied")),
+            false,
+            false,
+        ),
+        (Some((2, "Bad argument")), false, false),
+        (None, true, true),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        fake_tool(dir.path(), "iptables", None, false, false);
+        fake_tool(dir.path(), "ip6tables", None, false, false);
+        fake_tool(dir.path(), "iptables-nft", check, delete_fails, present);
+        let output = run_script(dir.path());
+        assert!(
+            !output.status.success(),
+            "{check:?}/{delete_fails}: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    // No iptables at all cannot prove anything, and neither can an image
+    // with IPv4 tools only: IPv6 jumps an earlier image installed would go
+    // unchecked.
+    let dir = tempfile::tempdir().unwrap();
+    assert!(!run_script(dir.path()).status.success());
+    let dir = tempfile::tempdir().unwrap();
+    fake_tool(dir.path(), "iptables", None, false, false);
+    let output = run_script(dir.path());
+    assert!(!output.status.success());
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("ip6tables not found"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
 
 #[cfg(unix)]
