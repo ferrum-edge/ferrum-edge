@@ -4347,8 +4347,8 @@ fn test_consistent_hash_weights_need_not_divide_evenly() {
     // anchors on the smallest weight, so this is the same 1350/150 ring.
     let rescaled = ch_lb(&[ch_target("stable", 65_535), ch_target("canary", 7_281)]);
     let reduced = ch_lb(&[ch_target("stable", 9), ch_target("canary", 1)]);
-    assert_eq!(rescaled.consistent_hash_ring_len(), 1_500);
-    assert_eq!(reduced.consistent_hash_ring_len(), 1_500);
+    assert_eq!(rescaled.consistent_hash_ring_len_for_tests(), 1_500);
+    assert_eq!(reduced.consistent_hash_ring_len_for_tests(), 1_500);
     for n in 0..5_000 {
         let key = ch_client_key(n);
         assert_eq!(
@@ -4365,8 +4365,8 @@ fn test_consistent_hash_equal_weights_keep_150_points_per_target() {
     // upgrading does not remap keys on equal-weight upstreams.
     let ones = ch_lb(&[ch_target("a", 1), ch_target("b", 1), ch_target("c", 1)]);
     let sevens = ch_lb(&[ch_target("a", 7), ch_target("b", 7), ch_target("c", 7)]);
-    assert_eq!(ones.consistent_hash_ring_len(), 450);
-    assert_eq!(sevens.consistent_hash_ring_len(), 450);
+    assert_eq!(ones.consistent_hash_ring_len_for_tests(), 450);
+    assert_eq!(sevens.consistent_hash_ring_len_for_tests(), 450);
     for n in 0..5_000 {
         let key = ch_client_key(n);
         assert_eq!(
@@ -4380,7 +4380,7 @@ fn test_consistent_hash_equal_weights_keep_150_points_per_target() {
 fn test_consistent_hash_zero_weight_gets_no_new_keys_while_positive_eligible() {
     let targets = [ch_target("a", 1), ch_target("b", 1), ch_target("drain", 0)];
     let lb = ch_lb(&targets);
-    assert_eq!(lb.consistent_hash_ring_len(), 300);
+    assert_eq!(lb.consistent_hash_ring_len_for_tests(), 300);
     let counts = ch_counts(&lb, 5_000, None);
     assert_eq!(
         counts.get("drain").copied().unwrap_or(0),
@@ -4420,7 +4420,7 @@ fn test_consistent_hash_zero_weight_gets_no_new_keys_while_positive_eligible() {
 #[test]
 fn test_consistent_hash_all_zero_weights_use_equal_shares() {
     let lb = ch_lb(&[ch_target("a", 0), ch_target("b", 0)]);
-    assert_eq!(lb.consistent_hash_ring_len(), 300);
+    assert_eq!(lb.consistent_hash_ring_len_for_tests(), 300);
     let counts = ch_counts(&lb, 2_000, None);
     assert!(
         counts.get("a").copied().unwrap_or(0) > 0 && counts.get("b").copied().unwrap_or(0) > 0,
@@ -4463,7 +4463,7 @@ fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
     // to the 16,384-point cap (one reserved point per positive target, so the
     // floors never push it past the cap) and the light target stays reachable.
     let lb = ch_lb(&[ch_target("heavy", 65_535), ch_target("light", 1)]);
-    let len = lb.consistent_hash_ring_len();
+    let len = lb.consistent_hash_ring_len_for_tests();
     assert!(
         (16_000..=16_384).contains(&len),
         "extreme weights must be apportioned within the ring cap, got {len}"
@@ -4474,10 +4474,28 @@ fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
         ch_target("light2", 1),
     ]);
     assert!(
-        three.consistent_hash_ring_len() <= 16_384,
+        three.consistent_hash_ring_len_for_tests() <= 16_384,
         "per-target floors must not exceed the cap, got {}",
-        three.consistent_hash_ring_len()
+        three.consistent_hash_ring_len_for_tests()
     );
+    // Reserved floor: the light target owns a ring point of its own, so it
+    // is reachable through the ring (not only through the no-point fallback).
+    assert!(lb.consistent_hash_target_points_for_tests(1) >= 1);
+    assert_eq!(
+        lb.consistent_hash_target_points_for_tests(0)
+            + lb.consistent_hash_target_points_for_tests(1),
+        len
+    );
+    for (idx, _) in ["heavy", "light1", "light2"].iter().enumerate() {
+        assert!(
+            three.consistent_hash_target_points_for_tests(idx) >= 1,
+            "every positive-weight target keeps a ring point"
+        );
+    }
+
+    // With the heavy target unhealthy, keys walk past its long runs of
+    // points (skip table) to the light targets' points, and both light
+    // targets of the three-target ring receive keys.
     let unhealthy = ActiveUnhealthyTargets::new();
     unhealthy.insert(format!("{TEST_UPSTREAM}::heavy:8080"), 0);
     let health = active_health_ctx(&unhealthy);
@@ -4485,10 +4503,17 @@ fn test_consistent_hash_ring_size_is_capped_for_extreme_weights() {
         lb.select("any-key", Some(&health)).unwrap().target.host,
         "light"
     );
+    let counts = ch_counts(&three, 2_000, Some(&health));
+    assert_eq!(counts.get("heavy"), None, "{counts:?}");
+    assert!(
+        counts.get("light1").copied().unwrap_or(0) > 0
+            && counts.get("light2").copied().unwrap_or(0) > 0,
+        "both light targets must receive keys: {counts:?}"
+    );
 
     // Many equal-weight targets are never shrunk below 150 points each.
     let many: Vec<UpstreamTarget> = (0..200).map(|i| ch_target(&format!("h{i}"), 1)).collect();
-    assert_eq!(ch_lb(&many).consistent_hash_ring_len(), 30_000);
+    assert_eq!(ch_lb(&many).consistent_hash_ring_len_for_tests(), 30_000);
 }
 
 #[test]
@@ -4551,7 +4576,7 @@ fn test_consistent_hash_duplicate_endpoints_get_distinct_ring_points() {
     let mut second = ch_target("10.1.0.10", 10);
     second.service_port_policy_key = Some(81);
     let lb = ch_lb(&[first, second]);
-    assert_eq!(lb.consistent_hash_ring_len(), 1_500);
+    assert_eq!(lb.consistent_hash_ring_len_for_tests(), 1_500);
     let mut second_hits = 0u32;
     for n in 0..20_000 {
         let sel = lb.select(&ch_client_key(n), None).unwrap();
