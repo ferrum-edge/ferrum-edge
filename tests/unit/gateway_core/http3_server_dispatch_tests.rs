@@ -2141,8 +2141,13 @@ fn streaming_h3_grpc_web_dispatch_is_bounded_before_response_headers() {
         .split('}')
         .next()
         .expect("bounded attempt record gate");
+    // The record also carries the client-upload stall judged at the header
+    // bound, so that expiry is recorded with the class its `408` reports.
     assert!(
-        record_gate.contains("attempt_end.record(ctx);"),
+        record_gate.contains("attempt_end.record_after_header_bound(")
+            && record_gate.contains(
+                "client_upload_stalled_at_header_expiry && !backend_write_watermark_expired,"
+            ),
         "a refused upload must record no attempt"
     );
     let deadline = bridge
