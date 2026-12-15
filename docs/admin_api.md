@@ -1205,6 +1205,8 @@ Writing a proxy (or other resource) with a new `X-Ferrum-Namespace` still isolat
 
 `GET /namespaces` stays a paginated list of **name strings** (`data: string[]`) so existing clients, including Ferrum Foundry, do not break. The list is the union of registry names and derived resource names, so nothing disappears during rollout and empty tenants appear. Viewer and operator may list and get; create, rename, and delete require `admin`. File mode and other read-only topologies return `403` on writes.
 
+Without a database, the list (and `GET /namespaces/{name}`) comes from the loaded configuration: `file` mode lists the document's namespaces, a `dp` lists the namespace its control plane serves it, and a `mesh` data plane lists the namespace of its mesh slice (the one `/health` reports as `namespace.active`).
+
 ```bash
 # List (string[] envelope — unchanged for existing clients)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/namespaces
@@ -2035,7 +2037,7 @@ through `PUT /proxies/{id}` and stay valid for any proxy in the namespace. File
 mode is unchanged: the configuration file's association arrays are the only
 attachment surface there.
 
-Disabled plugin configs are stored without plugin-specific construction, so operators can stage configuration before runtime-only prerequisites are present. For example, `basic_auth` may be created or imported with `enabled: false` before `FERRUM_BASIC_AUTH_HMAC_SECRET` is provisioned. Enabling the config performs normal construction and fails closed unless the secret is present and at least 32 bytes. The shared OpenAPI wrapper matches that admission: plugin-specific `config` schemas apply only while `enabled` is true (or omitted on `POST`, which defaults to true), and plugins whose constructors accept JSON `null` (`stdout_logging`, `prometheus_metrics`, `mtls_auth`, `compression`) document `config` as `[object, null]`.
+Disabled plugin configs are stored without plugin-specific construction, so operators can stage configuration before runtime-only prerequisites are present. For example, `basic_auth` may be created or imported with `enabled: false` before `FERRUM_BASIC_AUTH_HMAC_SECRET` is provisioned. Enabling the config performs normal construction and fails closed unless the secret is present and at least 32 bytes. The shared OpenAPI wrapper matches that admission: plugin-specific `config` schemas apply only while `enabled` is true (or omitted on `POST`, which defaults to true), and plugins whose constructors accept JSON `null` (`stdout_logging`, `prometheus_metrics`, `mtls_auth`, `compression`) document `config` as `[object, null]`. An omitted `config` is stored and validated as the empty object `{}` (the documented default), not as `null`; an explicit `null` is kept as sent. Plugins whose schema declares `config` required while enabled — those for which `{}` is not a valid config (for example `cors`, `graphql`, `request_transformer`) and those where `{}` has a consequential meaning (an empty `request_termination` config answers every request with `503`; an empty `mesh_outbound_registry` admits no egress destination) — keep refusing an omitted `config` instead of defaulting it.
 
 Global-scope requirements for `transaction_log_schema` and `prometheus_metrics` still apply while disabled.
 
@@ -3777,8 +3779,12 @@ Returns `503 Service Unavailable` when proxy state is not yet available, `404 No
 
 Dry-runs a candidate destination against the current scope. Accepts a JSON object with `host` (required) and `port` (optional). Returns whether the destination is admitted by the resolved scope. Never mutates slice state. `host` may embed a port (`reviews.alpha.svc.cluster.local:8080`, `[2001:db8::1]:443`) using the data-plane grammar (decimal 1–65535, leading zeros allowed); an explicit `port` overrides it. Any other suffix (`:0`, `:+8080`, `:http`) stays part of the host and the candidate is reported as a `deny`, matching how the `mesh_outbound_registry` plugin judges that `Host`.
 
-Because this is a non-mutating diagnostic, it remains available in read-only
-mesh and DP admin states with the standard admin JWT authentication.
+Requires an `operator` or `admin` JWT (see the role table under
+[Authentication](#authentication)); a `viewer` token gets `403`, although it
+can read `GET /mesh/egress-scope`. The route reads a request body, and every
+body-consuming admin route is role-gated before the body is buffered. Because
+it never mutates slice state, it remains available in read-only mesh and DP
+admin states.
 
 ```bash
 curl -X POST -H "Authorization: Bearer $TOKEN" \

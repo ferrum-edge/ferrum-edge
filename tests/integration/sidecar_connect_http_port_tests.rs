@@ -310,6 +310,76 @@ async fn a_sidecar_connect_matching_the_service_http_route_is_refused() {
     drop((http_backend, tcp_backend));
 }
 
+/// A bare CONNECT whose authority is the service host plus a port no inbound
+/// HTTP route serves (here the stream-family port) used to match the local
+/// service's inbound route by host and fail port selection with a pre-plugin
+/// `502` and no transaction record (issue #7755). A CONNECT authority is a
+/// relay target, so it now misses the route and relay synthesis decides it:
+/// the service name is not a declared non-IP address, so it is the documented
+/// `403` relay-destination denial (`unresolvable_authority`).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_sidecar_connect_naming_the_service_host_on_an_unrouted_port_is_a_relay_refusal() {
+    let http_backend = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind HTTP application port");
+    let tcp_backend = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind TCP application port");
+    let http_port = http_backend.local_addr().expect("HTTP port").port();
+    let tcp_port = tcp_backend.local_addr().expect("TCP port").port();
+
+    let prepared = prepared_config(MeshTopology::Sidecar, true, http_port, tcp_port);
+    let authority = format!("{SERVICE}.{NAMESPACE}.svc.cluster.local:{tcp_port}");
+    // The premise: synthesis refuses this authority as an undeclared name.
+    assert_eq!(
+        synthesis_refusal(
+            &authority,
+            prepared.mesh.as_deref().expect("prepared mesh block"),
+            false,
+            Some(pod_ip()),
+        ),
+        Some(InboundRelayDenial::UnresolvableHost.as_str()),
+        "{authority}: the service name is not a declared relay name"
+    );
+
+    let certs = generate_hbone_mtls_certs("spiffe://cluster.local/ns/default/sa/client");
+    let state = build_state(prepared);
+    let (gateway_addr, shutdown_tx) =
+        start_inbound_gateway(state, hbone_server_config(&certs)).await;
+    let (mut sender, conn_task) =
+        connect_hbone_h2_mtls(gateway_addr, hbone_client_config(&certs)).await;
+
+    let request = Request::builder()
+        .method(Method::CONNECT)
+        .uri(authority.as_str())
+        .body(())
+        .expect("CONNECT request");
+    let (response, _request_body) = sender.send_request(request, false).expect("send CONNECT");
+    let response = tokio::time::timeout(Duration::from_secs(5), response)
+        .await
+        .expect("CONNECT response within deadline")
+        .expect("CONNECT response");
+    assert_eq!(
+        response.status(),
+        StatusCode::FORBIDDEN,
+        "{authority}: a CONNECT naming the service host on an unrouted port is a relay \
+         refusal, not a pre-plugin 502"
+    );
+    let mut body_stream = response.into_body();
+    let body = tokio::time::timeout(Duration::from_secs(5), read_body(&mut body_stream))
+        .await
+        .expect("refusal body within deadline");
+    assert_eq!(
+        body,
+        br#"{"error":"HBONE relay destination not allowed"}"#.to_vec(),
+        "the refusal is the documented relay-destination denial"
+    );
+
+    let _ = shutdown_tx.send(true);
+    conn_task.abort();
+    drop((http_backend, tcp_backend));
+}
+
 #[test]
 fn sidecar_connect_to_an_http_application_port_is_refused_at_synthesis() {
     let mesh = prepared_mesh(MeshTopology::Sidecar);

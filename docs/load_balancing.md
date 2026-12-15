@@ -92,7 +92,7 @@ upstreams:
         port: 8080
 ```
 
-When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API.
+When `upstream_id` is set on a proxy, the gateway selects a target from the upstream instead of using `backend_host`/`backend_port` directly. A proxy whose `upstream_id` names no upstream in its namespace is rejected at config load and by the Admin API. The proxy's own `backend_host`/`backend_port` are never dialed: when the upstream has no target to select (for example a service-discovery upstream whose registry returned an empty set, whose discovered targets were withdrawn by `stale_policy: withdraw`, or whose discovery has not succeeded yet), HTTP, HTTP/2, gRPC, WebSocket and HTTP/3 requests are refused with `503` (`{"error":"Service unavailable (no upstream target available)"}`, log phase `no_upstream_target`), as TCP and UDP stream proxies already refuse the connection. The refusal reaches no backend, so it charges neither passive health nor the circuit breaker.
 
 ## Upstreams
 
@@ -590,6 +590,8 @@ the configured recovery policy.
 
 Passive health checks monitor the HTTP response status codes from actual proxied requests. No additional probe traffic is generated.
 
+Every backend attempt counts, including a failed attempt that the proxy's `retry` policy absorbs by retrying on another target: the client sees the retried response, but the target that failed is still charged (and, with `least_latency` and no active checks, takes the failure penalty). A failed attempt is reported once, whether or not a retry follows it.
+
 ```yaml
 upstreams:
   - id: "my-upstream"
@@ -646,7 +648,7 @@ isolates connection errors into `consecutive_local_origin_failures`.
    Active-health failures are never re-admitted by this passive cap.
 5. Recovery happens via two mechanisms:
    - **Automatic recovery timer**: After `healthy_after_seconds`, the target is automatically restored to the rotation with a clean slate — similar to a circuit breaker's half-open state. If it immediately fails again, passive checks will re-mark it unhealthy. The recovery deadline is captured on the **ejection entry itself** from the **effective** passive policy that caused the ejection (per-port override, then subset overlay, then upstream). That deadline is honored across config reloads, applies only to the owning proxy's map (two proxies sharing one `host:port` keep independent cooldowns), and covers targets introduced only through service discovery — not merely the static `upstream.targets` list at timer spawn.
-   - **On-success recovery**: When the owning proxy reports a passive-health success for the target and the passive checker accepts it, that proxy's passive mark is removed immediately (for example after a request through the all-unhealthy fallback path). An active-health mark is separate: it keeps the target out of the healthy rotation until active probes recover it. HTTP-family responses are reported; UDP session setup and relayed replies are not, so an existing passive mark stays in place when UDP traffic to the target succeeds. A mark recorded before a reload that switched the passive mode (windowed to consecutive) may not be cleared by a success under the new mode.
+   - **On-success recovery**: When the owning proxy reports a passive-health success for the target and the passive checker accepts it, that proxy's passive mark is removed immediately (for example after a request through the all-unhealthy fallback path). An active-health mark is separate: it keeps the target out of the healthy rotation until active probes recover it. HTTP-family responses are reported, including WebSocket upgrades on the HTTP/1.1, HTTP/2 and HTTP/3 frontends (a failed or refused upgrade is a failure, a completed one a success and a `least_latency` sample); UDP session setup and relayed replies are not, so an existing passive mark stays in place when UDP traffic to the target succeeds. A mark recorded before a reload that switched the passive mode (windowed to consecutive) may not be cleared by a success under the new mode.
 
 > **Connection errors vs. status codes:** Connection-level failures (TCP refused, timeout, DNS failure) are **always** counted as passive health check failures, even if you customize `unhealthy_status_codes`. You don't need to add 502 to your list to catch connection failures — they are handled separately.
 
@@ -694,7 +696,7 @@ Each layer is marked and recovered independently — a probe result never clears
 
 ### Fallback When All Unhealthy
 
-If a pick has eligible targets but none of them is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. A pick with no eligible targets at all selects nothing. Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A fallback request that the owning proxy reports as a passive-health success (HTTP-family responses are reported; successful UDP traffic leaves the mark in place) can clear only that proxy's passive ejection of the target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
+If a pick has eligible targets but none of them is left after health filtering, the load balancer **falls back to routing to those targets** rather than returning errors. A pick with no eligible targets at all selects nothing, and the request is refused (see above). Health filtering already includes the passive ejection cap: targets that `max_ejection_percent` re-admits stay in normal rotation, so every target can carry a passive unhealthy mark without fallback starting. Fallback keeps the gateway serving traffic in degraded conditions, because some targets may still be partially functional. A fallback request that the owning proxy reports as a passive-health success (HTTP-family responses are reported; successful UDP traffic leaves the mark in place) can clear only that proxy's passive ejection of the target; a target that active health checks marked unhealthy stays out of the healthy rotation until an active probe recovers it (the two layers are independent, see above).
 
 The eligible targets depend on the pick:
 
