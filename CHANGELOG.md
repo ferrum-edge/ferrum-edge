@@ -972,6 +972,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   capability probe stays on HTTP/3 after a request-path failure, also when its
   QUIC listener is what failed, until a refresh proves the TCP side.
 
+- **Failed attempts that a retry absorbs now reach passive health (#7742).**
+  The HTTP/1.1 and HTTP/2 retry loop, the native HTTP/3 retry loop and the
+  HTTP/3 cross-protocol bridge charged a retried failed attempt only to backend
+  admission and the circuit breaker; passive health and the `least_latency`
+  failure penalty saw only the final attempt. With `retry` configured, a
+  target whose failures were retried elsewhere was never passively ejected
+  (nor ejected by the outlier-detection detectors that map onto passive
+  health), kept taking first attempts, and cost each of those requests a
+  wasted attempt plus the backoff. Every failed attempt is now reported once,
+  as `docs/retry.md` already stated; the gRPC loop already did this.
+
 - **PKCS#11 token keys no longer crash the gateway during concurrent TLS
   builds (#7647).** Every token signer loaded and initialized its own PKCS#11
   context and unloaded the module when dropped. With a backend mTLS token key

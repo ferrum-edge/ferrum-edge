@@ -590,6 +590,8 @@ the configured recovery policy.
 
 Passive health checks monitor the HTTP response status codes from actual proxied requests. No additional probe traffic is generated.
 
+Every backend attempt counts, including a failed attempt that the proxy's `retry` policy absorbs by retrying on another target: the client sees the retried response, but the target that failed is still charged (and, with `least_latency` and no active checks, takes the failure penalty). A failed attempt is reported once, whether or not a retry follows it.
+
 ```yaml
 upstreams:
   - id: "my-upstream"

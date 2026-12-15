@@ -48221,6 +48221,26 @@ async fn handle_proxy_request_inner(
                     );
                 }
             }
+            // Report the failed attempt to passive health and least-latency
+            // for the target that produced it, as the gRPC loop does (#7742).
+            // Without this a target whose failures a retry absorbs elsewhere
+            // is never ejected. The breaker was settled just above, so it is
+            // skipped here; the post-loop record skips health for an attempt
+            // reported here (`last_attempt_recorded`).
+            backend_dispatch::record_backend_outcome_no_conn_end(
+                &state,
+                &proxy,
+                &epoch.load_balancer,
+                upstream_balancer.as_ref(),
+                current_target.as_deref(),
+                current_cb_target_key.as_deref(),
+                result.status_code,
+                result.connection_error,
+                result.error_class,
+                BreakerSettlement::none(),
+                true,
+                backend_admission_started_at.elapsed(),
+            );
 
             // Diagnostic reference detail (issue #5846): this attempt is settled
             // and a retry replaces it.
@@ -49164,7 +49184,11 @@ async fn handle_proxy_request_inner(
                 .cloned()
                 .collect::<HashSet<String>>()
         });
+    // `last_attempt_recorded`: the response is an attempt the retry loop
+    // already reported to passive health and least-latency (#7742), so its
+    // body completion must not report it again.
     let defer_streaming_h2_dispatch = matches!(&response_body, ResponseBody::StreamingH2(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49180,6 +49204,7 @@ async fn handle_proxy_request_inner(
             ),
         );
     let defer_streaming_h3_dispatch = matches!(&response_body, ResponseBody::StreamingH3(_))
+        && !last_attempt_recorded
         && streaming_dispatch_should_defer(
             &proxy,
             response_status,
@@ -49471,12 +49496,22 @@ async fn handle_proxy_request_inner(
         } else {
             cb_probe.settle()
         };
+        // A loop that ended without dispatching again serves either the
+        // attempt the retry loop already reported to passive health and
+        // least-latency (#7742) or a gateway-synthesized terminal that reached
+        // no backend. Neither is reported again: no target, so only the
+        // breaker settles here.
+        let final_health_target = if last_attempt_recorded {
+            None
+        } else {
+            final_upstream_target.as_deref()
+        };
         backend_dispatch::record_backend_outcome_no_conn_end(
             &state,
             &proxy,
             &epoch.load_balancer,
             upstream_balancer.as_ref(),
-            final_upstream_target.as_deref(),
+            final_health_target,
             final_cb_target_key.as_deref(),
             recorded_backend_status,
             backend_resp.connection_error,
