@@ -4008,6 +4008,21 @@ impl http_body::Body for SizeLimitedIncoming {
                 "request body forwarding cancelled after upload timeout".into(),
             )));
         }
+        // The dispatcher left this unpumped upload's backend attempt before the
+        // backend answered (issue #8062): drop the client body here, so the
+        // client's HTTP/1.1 connection stops waiting on it, and fail the
+        // transport body so the backend never sees the upload as complete.
+        if this
+            .unpumped_wait
+            .as_deref()
+            .is_some_and(crate::proxy::upload_pump::UnpumpedUploadWait::client_body_released)
+        {
+            this.inner = UploadSource::Exhausted;
+            this.signal_completion(RequestBodyOutcome::Abandoned);
+            return Poll::Ready(Some(Err(
+                crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into(),
+            )));
+        }
         let polled = loop {
             match this.inner.poll_frame_with_trailer_credentials(
                 cx,
@@ -4023,6 +4038,7 @@ impl http_body::Body for SizeLimitedIncoming {
         // has taken everything the client sent and is waiting for more.
         if let Some(wait) = this.unpumped_wait.as_ref() {
             wait.record_poll(polled.is_pending());
+            wait.register_transport(cx);
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
@@ -4072,6 +4088,9 @@ impl http_body::Body for SizeLimitedIncoming {
                 Poll::Ready(Some(Err(h2_upload_reset_error())))
             }
             Poll::Ready(None) => {
+                if let Some(wait) = this.unpumped_wait.as_ref() {
+                    wait.record_end();
+                }
                 this.signal_completion(RequestBodyOutcome::Completed);
                 Poll::Ready(None)
             }
@@ -4278,6 +4297,17 @@ impl http_body::Body for CountingIncoming {
         {
             return Poll::Ready(Some(Err(deadline.message().into())));
         }
+        // See `SizeLimitedIncoming::poll_frame` (issue #8062).
+        if this
+            .unpumped_wait
+            .as_deref()
+            .is_some_and(crate::proxy::upload_pump::UnpumpedUploadWait::client_body_released)
+        {
+            this.inner = UploadSource::Exhausted;
+            return Poll::Ready(Some(Err(
+                crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into(),
+            )));
+        }
         let polled = loop {
             match this.inner.poll_frame_with_trailer_credentials(
                 cx,
@@ -4293,6 +4323,7 @@ impl http_body::Body for CountingIncoming {
         // has taken everything the client sent and is waiting for more.
         if let Some(wait) = this.unpumped_wait.as_ref() {
             wait.record_poll(polled.is_pending());
+            wait.register_transport(cx);
         }
         match polled {
             Poll::Ready(Some(Ok(frame))) => {
@@ -4319,7 +4350,12 @@ impl http_body::Body for CountingIncoming {
             Poll::Ready(None) if this.require_end_stream && !this.inner.is_end_stream() => {
                 Poll::Ready(Some(Err(h2_upload_reset_error())))
             }
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) => {
+                if let Some(wait) = this.unpumped_wait.as_ref() {
+                    wait.record_end();
+                }
+                Poll::Ready(None)
+            }
             Poll::Pending => Poll::Pending,
         }
     }

@@ -33,6 +33,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **HTTP/1.1: a stalled upload no longer holds the client connection open
+  after the gateway's response (#8062).** With `backend_write_timeout_ms: 0`
+  and no authorization lifetime, a streaming upload is forwarded without the
+  gateway-owned upload pump, so the backend transport's connection task owns
+  the client body. When the client stopped sending mid-body, the gateway
+  answered at `backend_read_timeout_ms`, but that task stayed parked on the
+  client body: the client connection (and the backend connection) stayed open
+  until the client hung up, even with `Connection: close`. A dispatcher that
+  leaves the attempt before the backend answered now releases the upload: the
+  transport drops the client body and ends the backend request, the response
+  carries `Connection: close`, and the connection closes after it
+  (RFC 9112 §9.6). An upload the client finished, and a backend that answered
+  first, are unchanged.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

@@ -417,8 +417,27 @@ const CLIENT_FAULT_MALFORMED: u8 = 2;
 /// dispatcher when a pre-response-header bound fires. A store happens only
 /// when the value changes, so an upload whose frames are always ready pays a
 /// relaxed load per poll and nothing else.
+///
+/// It is also the unpumped upload's release lever (issue #8062). Without a
+/// pump nothing the gateway schedules owns the client body: the transport's
+/// connection task does, and hyper's HTTP/1.1 client task can stay parked on
+/// the client body (or on backend writability) after the dispatcher dropped
+/// the response future, because it is not polled again to notice the drop.
+/// The client's connection then stays open after the gateway already wrote its
+/// terminal response, since hyper's server keeps reading a request body that a
+/// live receiver still holds. [`Self::release_client_body`] marks the upload
+/// released and wakes the transport task; the adapter's next poll drops the
+/// client body and fails the transport body, which ends the backend request.
+/// Once the body is gone, hyper's server stops reading it and closes the
+/// HTTP/1.1 connection after the response (RFC 9112 §9.6).
 #[derive(Debug, Default)]
-pub(crate) struct UnpumpedUploadWait(AtomicBool);
+pub(crate) struct UnpumpedUploadWait {
+    stalled: AtomicBool,
+    ended: AtomicBool,
+    released: AtomicBool,
+    /// The task that last polled the adapter: the transport's connection task.
+    transport: futures_util::task::AtomicWaker,
+}
 
 impl UnpumpedUploadWait {
     /// Record the outcome of one transport poll of the client body.
@@ -426,8 +445,8 @@ impl UnpumpedUploadWait {
     pub(crate) fn record_poll(&self, pending: bool) {
         // Single writer (the polling transport task), so a relaxed load reads
         // that task's own last store.
-        if self.0.load(Ordering::Relaxed) != pending {
-            self.0.store(pending, Ordering::Release);
+        if self.stalled.load(Ordering::Relaxed) != pending {
+            self.stalled.store(pending, Ordering::Release);
         }
     }
 
@@ -435,7 +454,106 @@ impl UnpumpedUploadWait {
     /// a pre-response-header bound fires.
     #[inline]
     pub(crate) fn client_upload_stalled(&self) -> bool {
-        self.0.load(Ordering::Acquire)
+        self.stalled.load(Ordering::Acquire)
+    }
+
+    /// The adapter delivered the client body's clean end of stream.
+    #[inline]
+    pub(crate) fn record_end(&self) {
+        self.ended.store(true, Ordering::Release);
+    }
+
+    /// Whether the client body was read to its clean end.
+    #[inline]
+    pub(crate) fn client_body_ended(&self) -> bool {
+        self.ended.load(Ordering::Acquire)
+    }
+
+    /// Remember the task polling the adapter so [`Self::release_client_body`]
+    /// can wake it. Called on every poll, ready or not: a transport parked on
+    /// backend writability last saw a ready frame, and a body moved to a new
+    /// connection (an idle-race replay) is polled by a different task. The
+    /// steady state is the same waker, which `AtomicWaker` keeps without a
+    /// clone.
+    #[inline]
+    pub(crate) fn register_transport(&self, cx: &Context<'_>) {
+        self.transport.register(cx.waker());
+    }
+
+    /// The dispatcher gave up on this backend attempt before response headers
+    /// (issue #8062): stop forwarding the client body and wake the transport
+    /// so it drops it now rather than when the client or the backend next
+    /// moves. Idempotent.
+    pub(crate) fn release_client_body(&self) {
+        self.released.store(true, Ordering::Release);
+        self.transport.wake();
+    }
+
+    /// Whether [`Self::release_client_body`] ran. Checked by the adapter
+    /// before every poll of the client body.
+    #[inline]
+    pub(crate) fn client_body_released(&self) -> bool {
+        self.released.load(Ordering::Acquire)
+    }
+}
+
+/// The transport body error an unpumped adapter yields once the dispatcher
+/// released its upload ([`UnpumpedUploadWait::release_client_body`]).
+pub(crate) const UNPUMPED_UPLOAD_RELEASED: &str =
+    "request body forwarding stopped: the gateway already answered the request";
+
+/// Releases an UNPUMPED streaming upload when its dispatcher leaves the
+/// backend attempt before the backend answered (issue #8062).
+///
+/// Armed once the upload is installed and defused only where the send
+/// resolved with backend response headers. Every other exit — a
+/// response-header bound, a client RPC deadline, a send error, a size-limit
+/// terminal — drops it armed, which calls
+/// [`UnpumpedUploadWait::release_client_body`]. Defusing on the response keeps
+/// a full-duplex exchange intact: the backend answered, so the transport goes
+/// on forwarding whatever upload it still wants. A pumped or buffered upload
+/// has no wait and arms nothing.
+#[must_use]
+pub(crate) struct UnpumpedUploadRelease<'a> {
+    wait: Option<Arc<UnpumpedUploadWait>>,
+    /// The request whose HTTP/1.1 response must then close the connection
+    /// ([`crate::plugins::RequestContext::note_client_upload_released`]).
+    ctx: Option<&'a crate::plugins::RequestContext>,
+}
+
+impl<'a> UnpumpedUploadRelease<'a> {
+    pub(crate) fn arm(
+        wait: Option<&Arc<UnpumpedUploadWait>>,
+        ctx: Option<&'a crate::plugins::RequestContext>,
+    ) -> Self {
+        Self {
+            wait: wait.map(Arc::clone),
+            ctx,
+        }
+    }
+
+    /// The backend answered with response headers: leave the upload to the
+    /// transport.
+    #[inline]
+    pub(crate) fn defuse(&mut self) {
+        self.wait = None;
+    }
+}
+
+impl Drop for UnpumpedUploadRelease<'_> {
+    fn drop(&mut self) {
+        let Some(wait) = self.wait.take() else {
+            return;
+        };
+        // A client body that already ended cleanly was read to its end: there
+        // is nothing to release, and its connection stays reusable.
+        if wait.client_body_ended() {
+            return;
+        }
+        wait.release_client_body();
+        if let Some(ctx) = self.ctx {
+            ctx.note_client_upload_released();
+        }
     }
 }
 

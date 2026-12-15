@@ -1121,3 +1121,114 @@ async fn client_upload_stall_survives_release_after_every_declared_byte() {
     );
     drop(client_tx);
 }
+
+// ---------------------------------------------------------------------------
+// Issue #8062: with no pump, nothing the gateway schedules owns the client
+// body, and hyper's HTTP/1.1 client task can stay parked on it after the
+// dispatcher dropped the response future. The dispatcher's release guard is
+// the lever: it marks the upload released, wakes the transport task that last
+// polled the adapter, and notes the request so its HTTP/1.1 response closes
+// the connection.
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct WakeCount(AtomicUsize);
+
+impl std::task::Wake for WakeCount {
+    fn wake(self: Arc<Self>) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn upload_request_context() -> crate::plugins::RequestContext {
+    crate::plugins::RequestContext::new(
+        "203.0.113.10".to_string(),
+        "POST".to_string(),
+        "/upload".into(),
+    )
+}
+
+/// An unpumped wait whose transport task last polled it with `waker`.
+fn polled_unpumped_wait(wakes: &Arc<WakeCount>) -> Arc<super::UnpumpedUploadWait> {
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let waker = std::task::Waker::from(Arc::clone(wakes));
+    wait.record_poll(true);
+    wait.register_transport(&Context::from_waker(&waker));
+    wait
+}
+
+#[test]
+fn leaving_the_attempt_releases_the_unpumped_upload_and_wakes_its_transport() {
+    let wakes = Arc::new(WakeCount::default());
+    let wait = polled_unpumped_wait(&wakes);
+    let ctx = upload_request_context();
+
+    // Any exit before the backend answered drops the guard armed.
+    drop(super::UnpumpedUploadRelease::arm(Some(&wait), Some(&ctx)));
+
+    assert!(
+        wait.client_body_released(),
+        "the adapter's next poll must drop the client body"
+    );
+    assert_eq!(
+        wakes.0.load(Ordering::SeqCst),
+        1,
+        "the transport task parked on the client body must be woken to drop it"
+    );
+    assert!(
+        ctx.client_upload_released(),
+        "the request must be noted so its HTTP/1.1 response carries Connection: close"
+    );
+    // The stall evidence the dispatcher read first is untouched.
+    assert!(wait.client_upload_stalled());
+}
+
+#[test]
+fn a_backend_response_leaves_the_upload_to_the_transport() {
+    let wakes = Arc::new(WakeCount::default());
+    let wait = polled_unpumped_wait(&wakes);
+    let ctx = upload_request_context();
+
+    // Full duplex: the backend answered while the upload is still running.
+    let mut release = super::UnpumpedUploadRelease::arm(Some(&wait), Some(&ctx));
+    release.defuse();
+    drop(release);
+
+    assert!(!wait.client_body_released());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert!(!ctx.client_upload_released());
+}
+
+#[test]
+fn an_upload_read_to_its_end_is_not_released() {
+    let wakes = Arc::new(WakeCount::default());
+    let wait = polled_unpumped_wait(&wakes);
+    wait.record_end();
+    let ctx = upload_request_context();
+
+    // The backend timed out after the client finished: nothing is left to
+    // release and the connection stays reusable.
+    drop(super::UnpumpedUploadRelease::arm(Some(&wait), Some(&ctx)));
+
+    assert!(!wait.client_body_released());
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 0);
+    assert!(!ctx.client_upload_released());
+}
+
+#[test]
+fn a_pumped_or_buffered_upload_arms_nothing() {
+    let ctx = upload_request_context();
+    drop(super::UnpumpedUploadRelease::arm(None, Some(&ctx)));
+    assert!(!ctx.client_upload_released());
+}
+
+#[test]
+fn releasing_twice_is_harmless() {
+    let wakes = Arc::new(WakeCount::default());
+    let wait = polled_unpumped_wait(&wakes);
+    wait.release_client_body();
+    wait.release_client_body();
+    assert!(wait.client_body_released());
+    // `AtomicWaker::wake` takes the waker: the second release has none left.
+    assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+}

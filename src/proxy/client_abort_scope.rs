@@ -259,6 +259,11 @@ impl ClientAbortScope {
         self.record.state = None;
     }
 
+    /// The installed context, while the scope still owns it.
+    pub fn context(&self) -> Option<&RequestContext> {
+        self.ctx.as_ref()
+    }
+
     /// Whether the scope still owns an installed context.
     pub fn is_installed(&self) -> bool {
         self.ctx.is_some()
