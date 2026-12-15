@@ -240,3 +240,114 @@ fn foreign_listenerset_status_does_not_claim_ferrum_ownership() {
         "Ferrum's explicit marker must retain eligibility to clean up its own stale status"
     );
 }
+
+/// The parent Gateway's `spec.tls.frontend` client certificate validation is
+/// not implemented, and it applies to the ListenerSet TLS listeners the Gateway
+/// serves too. Such a listener must be refused (no certificate, no route,
+/// listener `Accepted=False` naming the field) rather than served without
+/// asking for a client certificate.
+#[test]
+fn listenerset_tls_listener_is_refused_under_parent_frontend_client_validation() {
+    use base64::Engine as _;
+
+    let mut parent = gateway(true);
+    parent.spec["tls"] = json!({"frontend": {"default": {"validation": {
+        "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "client-ca"}]
+    }}}});
+    let mut set = listenerset();
+    // A valid sibling keeps the ListenerSet itself accepted, so the refused
+    // listener reports its own cause.
+    set.spec["listeners"] = json!([
+        {
+            "name": "secure",
+            "port": 8443,
+            "protocol": "HTTPS",
+            "hostname": "set.example.com",
+            "tls": {"mode": "Terminate", "certificateRefs": [{"name": "set-cert"}]},
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        },
+        {
+            "name": "plain",
+            "port": 80,
+            "protocol": "HTTP",
+            "hostname": "plain.example.com",
+            "allowedRoutes": { "namespaces": { "from": "Same" } }
+        }
+    ]);
+    let mut secret = object(
+        "Secret",
+        "set-cert",
+        json!({
+            "type": "kubernetes.io/tls",
+            "data": {
+                "tls.crt": base64::engine::general_purpose::STANDARD
+                    .encode(include_str!("../certs/server.crt")),
+                "tls.key": base64::engine::general_purpose::STANDARD
+                    .encode(include_str!("../certs/server.key")),
+            }
+        }),
+    );
+    secret.api_version = "v1".to_string();
+    let objects = vec![gateway_class(), parent, set, service(), route(), secret];
+
+    let (translation, _skipped) =
+        translate_k8s_objects_collecting_skips(&objects, options()).expect("translate");
+    assert!(
+        translation
+            .config
+            .frontend_tls_certificate_sources
+            .is_empty(),
+        "the refused ListenerSet listener must not serve its certificate: {:?}",
+        translation.config.frontend_tls_certificate_sources
+    );
+    assert!(
+        !translation
+            .config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.hosts.iter().any(|host| host == "set.example.com")),
+        "the refused ListenerSet listener must not materialize its route"
+    );
+    assert!(
+        translation
+            .warnings
+            .iter()
+            .any(|warning| { warning.contains("spec.tls.frontend") && warning.contains("secure") }),
+        "the refusal must be reported: {:?}",
+        translation.warnings
+    );
+
+    let updates = plan_gateway_api_status_updates(&objects, options(), &[]);
+    let set_update = updates
+        .iter()
+        .find(|update| update.kind == "ListenerSet" && update.name == "extra")
+        .expect("ListenerSet status");
+    let listener = set_update.status["listeners"]
+        .as_array()
+        .expect("listener statuses")
+        .iter()
+        .find(|listener| listener["name"].as_str() == Some("secure"))
+        .expect("the listener must be reported");
+    let accepted = listener["conditions"]
+        .as_array()
+        .expect("listener conditions")
+        .iter()
+        .find(|condition| condition["type"].as_str() == Some("Accepted"))
+        .expect("an Accepted condition");
+    assert_eq!(accepted["status"].as_str(), Some("False"), "{accepted:?}");
+    assert!(
+        accepted["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("spec.tls.frontend")),
+        "{accepted:?}"
+    );
+    assert!(
+        set_update.status["conditions"]
+            .as_array()
+            .expect("ListenerSet conditions")
+            .iter()
+            .any(|condition| condition["type"] == "Accepted" && condition["status"] == "True"),
+        "the valid sibling keeps the ListenerSet accepted: {:?}",
+        set_update.status
+    );
+}

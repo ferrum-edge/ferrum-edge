@@ -14408,3 +14408,547 @@ mod launch_review {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Binary event streams on the buffered path: Bedrock
+// `application/vnd.amazon.eventstream` and opaque bytes on a stream-marked
+// request stay buffered (the live inspector never attaches), so the buffered
+// hook must apply the inspector's opaque posture instead of forwarding them.
+// ---------------------------------------------------------------------------
+
+/// One AWS event-stream message (prelude, string headers, JSON payload, CRCs),
+/// as Bedrock `ConverseStream` / `InvokeModelWithResponseStream` frames it.
+fn bedrock_event(event_type: &str, payload: &Value) -> Vec<u8> {
+    let mut headers = Vec::new();
+    for (name, value) in [
+        (":event-type", event_type),
+        (":content-type", "application/json"),
+        (":message-type", "event"),
+    ] {
+        headers.push(name.len() as u8);
+        headers.extend_from_slice(name.as_bytes());
+        headers.push(7u8);
+        headers.extend_from_slice(&(value.len() as u16).to_be_bytes());
+        headers.extend_from_slice(value.as_bytes());
+    }
+    let payload = payload.to_string().into_bytes();
+    let total = (12 + headers.len() + payload.len() + 4) as u32;
+    let mut message = Vec::with_capacity(total as usize);
+    message.extend_from_slice(&total.to_be_bytes());
+    message.extend_from_slice(&(headers.len() as u32).to_be_bytes());
+    let prelude_crc = crc32fast::hash(&message);
+    message.extend_from_slice(&prelude_crc.to_be_bytes());
+    message.extend_from_slice(&headers);
+    message.extend_from_slice(&payload);
+    let message_crc = crc32fast::hash(&message);
+    message.extend_from_slice(&message_crc.to_be_bytes());
+    message
+}
+
+/// A Bedrock `ConverseStream` body whose model turn calls `shell_exec`.
+fn bedrock_denied_tool_use_stream() -> Vec<u8> {
+    let mut body = bedrock_event("messageStart", &json!({ "role": "assistant" }));
+    body.extend(bedrock_event(
+        "contentBlockStart",
+        &json!({
+            "contentBlockIndex": 0,
+            "start": { "toolUse": { "toolUseId": "t1", "name": "shell_exec" } }
+        }),
+    ));
+    body.extend(bedrock_event(
+        "contentBlockDelta",
+        &json!({
+            "contentBlockIndex": 0,
+            "delta": { "toolUse": { "input": "{\"cmd\":\"rm -rf /\"}" } }
+        }),
+    ));
+    body.extend(bedrock_event(
+        "contentBlockStop",
+        &json!({ "contentBlockIndex": 0 }),
+    ));
+    body.extend(bedrock_event(
+        "messageStop",
+        &json!({ "stopReason": "tool_use" }),
+    ));
+    body
+}
+
+fn bedrock_event_stream_headers() -> HashMap<String, String> {
+    let mut headers = HashMap::new();
+    headers.insert(
+        "content-type".to_string(),
+        "application/vnd.amazon.eventstream".to_string(),
+    );
+    headers
+}
+
+fn stream_marked_ctx() -> RequestContext {
+    let mut ctx = create_test_context();
+    ctx.metadata
+        .insert("ai_request_streaming".to_string(), "true".to_string());
+    ctx
+}
+
+fn assert_uninspectable_without_leak(result: PluginResult, leaked: &str) {
+    match result {
+        PluginResult::Reject {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 502, "uninspectable body must fail closed");
+            assert!(
+                body.contains("cannot be inspected"),
+                "unexpected rejection body: {body}"
+            );
+            assert!(
+                !body.contains(leaked),
+                "rejection leaked body bytes: {body}"
+            );
+        }
+        other => panic!("Expected Reject, got {other:?}"),
+    }
+}
+
+/// A Bedrock event stream carrying a `toolUse` that `default_action: deny`
+/// blocks is cut in enforce mode, with or without a streaming marker (an AWS
+/// SDK `ConverseStream` call carries none), and under the streaming-only
+/// config too.
+#[tokio::test]
+async fn bedrock_event_stream_fails_closed_in_enforce() {
+    let body = bedrock_denied_tool_use_stream();
+    assert!(
+        std::str::from_utf8(&body).is_err() || body.iter().any(|b| *b < 0x20),
+        "fixture must be binary"
+    );
+    for inspect in [
+        json!({ "streaming_response_tool_calls": true }),
+        json!({ "streaming_response_tool_calls": true, "response_tool_calls": false }),
+    ] {
+        let plugin = make(json!({
+            "default_action": "deny",
+            "tools": { "get_weather": { "action": "allow" } },
+            "inspect": inspect
+        }));
+        // Unmarked request (AWS SDK `ConverseStream`).
+        let mut ctx = create_test_context();
+        let mut headers = bedrock_event_stream_headers();
+        assert_uninspectable_without_leak(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut headers, &body)
+                .await,
+            "shell_exec",
+        );
+        // Stream-marked request; a media-type parameter does not change the label.
+        let mut ctx = stream_marked_ctx();
+        let mut headers = HashMap::from([(
+            "content-type".to_string(),
+            "Application/Vnd.Amazon.EventStream; charset=binary".to_string(),
+        )]);
+        assert_uninspectable_without_leak(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut headers, &body)
+                .await,
+            "shell_exec",
+        );
+    }
+}
+
+/// Dry-run observes only: the same event stream is released unchanged.
+#[tokio::test]
+async fn bedrock_event_stream_dry_run_forwards() {
+    let plugin = make(json!({
+        "mode": "dry_run",
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let body = bedrock_denied_tool_use_stream();
+    let mut ctx = stream_marked_ctx();
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut bedrock_event_stream_headers(), &body)
+            .await,
+    );
+}
+
+/// Binary bytes that are NOT event-stream framing (no valid prelude), so only
+/// the streaming marker can classify them.
+const OPAQUE_NON_EVENT_STREAM_BODY: &[u8] = b"\xff\xfe\x00\x01opaque shell_exec frame\x02";
+
+/// Opaque bytes on a stream-marked request are cut in enforce mode whatever
+/// the label claims (missing, `text/plain`, `application/octet-stream`,
+/// `text/event-stream`): the live inspector would have cut them, and the
+/// buffered path must agree. The body is not event-stream framing, so the
+/// marker alone decides.
+#[tokio::test]
+async fn opaque_body_on_streaming_request_fails_closed_under_any_label() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let body = OPAQUE_NON_EVENT_STREAM_BODY.to_vec();
+    // Valid UTF-8 with a control byte is opaque too.
+    let utf8_control = b"opaque\x01shell_exec".to_vec();
+    for (label, body) in [
+        (None, &body),
+        (Some("text/plain"), &body),
+        (Some("application/octet-stream"), &body),
+        (Some("text/event-stream"), &body),
+        (Some("text/event-stream"), &utf8_control),
+    ] {
+        let mut headers = HashMap::new();
+        if let Some(label) = label {
+            headers.insert("content-type".to_string(), label.to_string());
+        }
+        let mut ctx = stream_marked_ctx();
+        assert_uninspectable_without_leak(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut headers, body)
+                .await,
+            "shell_exec",
+        );
+    }
+
+    // The same bytes on an unmarked request keep the existing scope.
+    let mut ctx = create_test_context();
+    let mut headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/octet-stream".to_string(),
+    )]);
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut headers, &body)
+            .await,
+    );
+
+    // An `Accept: text/event-stream` request is stream-marked too.
+    let mut ctx = create_test_context();
+    ctx.headers
+        .insert("accept".to_string(), "text/event-stream".to_string());
+    let mut headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    assert_reject(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut headers, &body)
+            .await,
+        Some(502),
+    );
+}
+
+/// The fail-closed posture is scoped to streaming governance. Binary bodies
+/// under another label on an ordinary (unmarked) request, text bodies on a
+/// streaming request, non-2xx responses, and every body when streaming
+/// inspection is disabled keep forwarding as before.
+#[tokio::test]
+async fn opaque_body_posture_is_scoped_to_streaming_governance() {
+    let streaming = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let binary = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+
+    // An image download on an ordinary request is not a stream.
+    let mut ctx = create_test_context();
+    let mut headers = HashMap::from([("content-type".to_string(), "image/png".to_string())]);
+    assert_continue(
+        streaming
+            .on_response_body(&mut ctx, 200, &mut headers, &binary)
+            .await,
+    );
+
+    // Printable text on a streaming request is not opaque.
+    let mut ctx = stream_marked_ctx();
+    let mut headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    assert_continue(
+        streaming
+            .on_response_body(&mut ctx, 200, &mut headers, b"plain text\twith tabs\r\n")
+            .await,
+    );
+
+    // A non-2xx event stream is out of scope, like every non-2xx body.
+    let mut ctx = stream_marked_ctx();
+    assert_continue(
+        streaming
+            .on_response_body(
+                &mut ctx,
+                500,
+                &mut bedrock_event_stream_headers(),
+                &bedrock_denied_tool_use_stream(),
+            )
+            .await,
+    );
+
+    // Buffered-only governance does not claim streamed responses.
+    let buffered_only = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "response_tool_calls": true, "streaming_response_tool_calls": false }
+    }));
+    let mut ctx = stream_marked_ctx();
+    assert_continue(
+        buffered_only
+            .on_response_body(
+                &mut ctx,
+                200,
+                &mut bedrock_event_stream_headers(),
+                &bedrock_denied_tool_use_stream(),
+            )
+            .await,
+    );
+}
+
+/// An encoded body on a streaming request is judged by what it decodes to:
+/// decoded text is left to the final re-check, decoded binary and an
+/// undecodable encoding fail closed.
+#[tokio::test]
+async fn encoded_opaque_body_on_streaming_request_is_judged_after_decoding() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let mut text_gzip = HashMap::from([
+        ("content-type".to_string(), "text/plain".to_string()),
+        ("content-encoding".to_string(), "gzip".to_string()),
+    ]);
+
+    let mut ctx = stream_marked_ctx();
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut text_gzip, &gzip(b"plain text reply"))
+            .await,
+    );
+
+    // Encoded bodies are judged where they are decoded: the final re-check
+    // decodes every encoded body under this config, so decoded binary (here
+    // event-stream framing, and opaque non-framing bytes) is refused there.
+    for decoded in [
+        bedrock_denied_tool_use_stream(),
+        OPAQUE_NON_EVENT_STREAM_BODY.to_vec(),
+    ] {
+        let encoded = gzip(&decoded);
+        let mut ctx = stream_marked_ctx();
+        assert_uninspectable_without_leak(
+            plugin
+                .on_final_response_body(&mut ctx, 200, &text_gzip, &encoded)
+                .await,
+            "shell_exec",
+        );
+    }
+
+    let deflate = HashMap::from([
+        ("content-type".to_string(), "text/plain".to_string()),
+        ("content-encoding".to_string(), "deflate".to_string()),
+    ]);
+    let mut ctx = stream_marked_ctx();
+    assert_reject(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &deflate, b"\x78\x9c\x00\x01\xff")
+            .await,
+        Some(502),
+    );
+}
+
+/// DEL (0x7F) is legal unescaped inside a JSON string, so a JSON reply that
+/// carries one is not opaque: it is governed normally on a streaming request.
+#[tokio::test]
+async fn json_reply_with_raw_del_is_not_opaque() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let body = "{\"id\":\"c1\",\"object\":\"chat.completion\",\"model\":\"gpt-4o\",\"choices\":[{\"index\":0,\
+                \"message\":{\"role\":\"assistant\",\"content\":\"a\u{7f}b\"},\
+                \"finish_reason\":\"stop\"}]}";
+    assert!(body.as_bytes().contains(&0x7f));
+    let mut ctx = stream_marked_ctx();
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut json_headers(), body.as_bytes())
+            .await,
+    );
+}
+
+/// Bedrock event-stream framing is recognised from its bytes (a valid
+/// prelude CRC), so the label cannot carry it past streaming governance: not a
+/// JSON label (which would otherwise reach the unparseable-JSON forward), not
+/// a generic or absent label, and not on the final re-check of a body the
+/// buffered hook never judged (a synthetic or relabeled response).
+#[tokio::test]
+async fn bedrock_event_stream_is_recognised_by_its_framing_under_any_label() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let body = bedrock_denied_tool_use_stream();
+    for label in [
+        Some("application/json"),
+        Some("application/octet-stream"),
+        Some("text/plain"),
+        None,
+    ] {
+        let headers = || {
+            label
+                .map(|ct| HashMap::from([("content-type".to_string(), ct.to_string())]))
+                .unwrap_or_default()
+        };
+        // Unmarked (AWS SDK `ConverseStream`) and stream-marked requests.
+        for mut ctx in [create_test_context(), stream_marked_ctx()] {
+            assert_uninspectable_without_leak(
+                plugin
+                    .on_response_body(&mut ctx, 200, &mut headers(), &body)
+                    .await,
+                "shell_exec",
+            );
+        }
+        // Final re-check of a body `on_response_body` never governed.
+        let mut ctx = create_test_context();
+        assert_uninspectable_without_leak(
+            plugin
+                .on_final_response_body(&mut ctx, 200, &headers(), &body)
+                .await,
+            "shell_exec",
+        );
+    }
+
+    // Binary bytes that are not event-stream framing keep the existing
+    // scope on an unmarked request, under a JSON label too.
+    let png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+    let mut ctx = create_test_context();
+    let mut json_label =
+        HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut json_label, &png)
+            .await,
+    );
+    // On a stream-marked request the same bytes under a JSON label are the
+    // inspector's opaque case.
+    let mut ctx = stream_marked_ctx();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut json_label, &png)
+            .await,
+        "IHDR",
+    );
+}
+
+/// The event-stream label decides on its own: a body under it whose prelude
+/// CRC does not verify (so byte recognition cannot match) is still refused
+/// on an unmarked request.
+#[tokio::test]
+async fn event_stream_label_alone_fails_closed() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let mut body = bedrock_denied_tool_use_stream();
+    body[8] ^= 0xff; // corrupt the first prelude CRC
+    let mut ctx = create_test_context();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut bedrock_event_stream_headers(), &body)
+            .await,
+        "shell_exec",
+    );
+    // Without the label and without the marker, the corrupted bytes are
+    // ordinary binary and keep the existing scope.
+    let mut ctx = create_test_context();
+    let mut octet = HashMap::from([(
+        "content-type".to_string(),
+        "application/octet-stream".to_string(),
+    )]);
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut octet, &body)
+            .await,
+    );
+}
+
+/// Event-stream framing is recognised after decoding a `Content-Encoding`,
+/// and ahead of the SSE route: a gzip-encoded stream relabeled
+/// `application/octet-stream`, and an unencoded one relabeled
+/// `text/event-stream`, are refused on an unmarked request on both hooks.
+#[tokio::test]
+async fn encoded_or_sse_relabeled_event_stream_fails_closed() {
+    let plugin = make(json!({
+        "default_action": "deny",
+        "tools": { "get_weather": { "action": "allow" } },
+        "inspect": { "streaming_response_tool_calls": true }
+    }));
+    let stream = bedrock_denied_tool_use_stream();
+    let encoded = gzip(&stream);
+    let gzip_octet = || {
+        HashMap::from([
+            (
+                "content-type".to_string(),
+                "application/octet-stream".to_string(),
+            ),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ])
+    };
+    let sse = || HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+
+    // Unencoded under the SSE label: refused on both hooks.
+    let mut ctx = create_test_context();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut sse(), &stream)
+            .await,
+        "shell_exec",
+    );
+    let mut ctx = create_test_context();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &sse(), &stream)
+            .await,
+        "shell_exec",
+    );
+
+    // Encoded: the buffered hook does not decode a non-JSON, non-SSE label,
+    // and the final re-check on the same request refuses the decoded framing.
+    let mut ctx = create_test_context();
+    let _ = plugin
+        .on_response_body(&mut ctx, 200, &mut gzip_octet(), &encoded)
+        .await;
+    assert_uninspectable_without_leak(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &gzip_octet(), &encoded)
+            .await,
+        "shell_exec",
+    );
+    // Encoded under the SSE label: refused by the buffered hook's SSE decode,
+    // and by the final re-check even if a decoded hash had been recorded.
+    let gzip_sse = || {
+        HashMap::from([
+            ("content-type".to_string(), "text/event-stream".to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ])
+    };
+    let mut ctx = create_test_context();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut gzip_sse(), &encoded)
+            .await,
+        "shell_exec",
+    );
+    let mut ctx = create_test_context();
+    assert_uninspectable_without_leak(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &gzip_sse(), &encoded)
+            .await,
+        "shell_exec",
+    );
+
+    // Gzip-encoded text on an unmarked request is unaffected.
+    let mut ctx = create_test_context();
+    let mut headers = gzip_octet();
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut headers, &gzip(b"plain text reply"))
+            .await,
+    );
+}
