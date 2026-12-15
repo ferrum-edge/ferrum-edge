@@ -677,11 +677,13 @@ native `TrustBundle` JSON shape. Common deployment patterns:
   the trust bundle via `spire-server bundle list -format spiffe -output json`.
 
 Both must be reachable from the *consuming* clusters' Ferrum pods over HTTPS.
-At slice apply the poller drops an endpoint whose host is a link-local
-(including the cloud metadata address), unspecified, broadcast, or multicast IP
-literal, for SSRF safety. Loopback IP literals are deliberately accepted (local
-development and integration setups), and hostnames are not screened at apply
-time; see [mesh.md → Trust Federation](mesh.md#trust-federation).
+At slice apply the poller drops an endpoint whose host is an IP literal in the
+gateway's dangerous-range baseline (cloud metadata hosts such as
+`169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`, link-local,
+unspecified, broadcast, or multicast), for SSRF safety. Loopback IP literals are
+deliberately accepted (local development and integration setups). Hostnames are
+not screened at apply time; their resolved addresses face the backend egress
+policy on every poll. See [mesh.md → Trust Federation](mesh.md#trust-federation).
 
 ### 3. Configure each Ferrum mesh deployment
 
