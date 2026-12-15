@@ -1502,6 +1502,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   later read that a halted upload never runs, so the client would see
   `STOP_SENDING(0)` instead of `H3_NO_ERROR`.
 
+  Pooled HTTP/3 backend connections no longer send GREASE frames. Every
+  backend request reused the connection's "GREASE once" state and opened
+  with a reserved frame. An h3 0.0.9 backend counts those against a limit of
+  4096 per connection per second, so a busy connection would have been
+  closed. A backend `RESET_STREAM(H3_NO_ERROR)` stays a failed response even
+  after the full declared body arrived: h3 0.0.9 started reporting that reset
+  as "no error", and Ferrum now excludes it explicitly.
+
   **Upgrade notes:**
   - An HTTP/3 backend that closes its QUIC connection at the transport layer
     with `NO_ERROR` before sending response headers is now a graceful remote

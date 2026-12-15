@@ -208,7 +208,7 @@ fdf5a6b68fdf64edbbfe522759c1c9f345e72e5eaaf2abd860e357f66399d8ce  vendor/h2-0.4.
 a4e9ea66af66d31ae128b1a62ed38650e736bb3a4cff4ba1d117286d80ee7c66  vendor/h2-0.4.20-ferrum-patched/src/share.rs
 b72cd4692ba5a196a7a668e1be0dcaec1292a032e60e3ac8bf72c1297f699c57  vendor/h3-0.0.9-ferrum-patched/Cargo.toml
 a0d039cdafe68f363893abddb5e4d50dbe6f8b56611e2650aaab4237103285f1  vendor/h3-0.0.9-ferrum-patched/LICENSE
-aac9c202fd002283c3728cae5d2877dd057818e8f4f1c0d7930be78a1b01081a  vendor/h3-0.0.9-ferrum-patched/README.md
+5ce2d90ddcac128fb6f36764224efeb5e922497005b526542b9fa772bf4e24ca  vendor/h3-0.0.9-ferrum-patched/README.md
 5a4d2195006ad13e40cce20fb572616593ab426a8bdcec60be4da5d4e68d8371  vendor/h3-0.0.9-ferrum-patched/src/buf.rs
 a199c23ea125d6b8b8e3c35813318e9c5e58da3c48f4ba9c9d781debd9f6dcc5  vendor/h3-0.0.9-ferrum-patched/src/client/builder.rs
 52613651d533e11953548f7580de9b0bb988d566b97491fe836bed3fa2bf45f5  vendor/h3-0.0.9-ferrum-patched/src/client/connection.rs

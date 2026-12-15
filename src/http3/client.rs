@@ -843,6 +843,11 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 /// in h3 0.0.8 and 0.0.9); any future wording change is caught by
 /// `h3_goaway_after_complete_body_is_treated_as_graceful`.
 ///
+/// h3 0.0.9's `StreamError::is_h3_no_error()` also matches
+/// `RemoteTerminate { code: H3_NO_ERROR }` (0.0.8 did not), so the stream
+/// reset is excluded explicitly before that predicate runs. Pinned by
+/// `h3_stream_reset_after_complete_body_is_not_treated_as_graceful`.
+///
 /// Two distinct call sites use this predicate:
 /// - [`drain_h3_response_body`] / streaming-response paths: a graceful close
 ///   AFTER a complete body is silently recovered into a successful response.
@@ -853,6 +858,9 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 ///   sites suppress `mark_h3_unsupported` — `H3_NO_ERROR` is not a
 ///   transport-level capability failure even when the response is lost.
 pub(crate) fn is_h3_graceful_close(e: &h3::error::StreamError) -> bool {
+    if matches!(e, h3::error::StreamError::RemoteTerminate { .. }) {
+        return false;
+    }
     e.is_h3_no_error() || e.to_string() == "Remote is closing the connection"
 }
 
@@ -3741,9 +3749,16 @@ impl Http3ConnectionPool {
                     // this pool and suppress failover to a later DNS address.
                     let quic_conn = connection.clone();
                     let mut builder = h3::client::builder();
+                    // GREASE off: every request clones the pooled
+                    // `SendRequest`, whose "GREASE once" flag never clears, so
+                    // each request stream would open with a reserved frame. An
+                    // h3 >= 0.0.9 backend charges those against a per-connection
+                    // budget of 4096 ignored frames per second and closes a busy
+                    // pooled connection with H3_EXCESSIVE_LOAD.
                     builder
                         .max_field_section_size(h3_backend_response_max_field_section_size)
-                        .max_buffered_frame_len(h3_max_buffered_frame_len);
+                        .max_buffered_frame_len(h3_max_buffered_frame_len)
+                        .send_grease(false);
                     let (mut driver, send_request) =
                         boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await
@@ -3898,9 +3913,16 @@ impl Http3ConnectionPool {
                     // this pool and suppress failover to a later DNS address.
                     let quic_conn = connection.clone();
                     let mut builder = h3::client::builder();
+                    // GREASE off: every request clones the pooled
+                    // `SendRequest`, whose "GREASE once" flag never clears, so
+                    // each request stream would open with a reserved frame. An
+                    // h3 >= 0.0.9 backend charges those against a per-connection
+                    // budget of 4096 ignored frames per second and closes a busy
+                    // pooled connection with H3_EXCESSIVE_LOAD.
                     builder
                         .max_field_section_size(h3_backend_response_max_field_section_size)
-                        .max_buffered_frame_len(h3_max_buffered_frame_len);
+                        .max_buffered_frame_len(h3_max_buffered_frame_len)
+                        .send_grease(false);
                     let (mut driver, send_request) =
                         boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await

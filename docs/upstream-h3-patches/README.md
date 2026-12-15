@@ -18,8 +18,9 @@ Tracks fixes we've drafted for [hyperium/h3](https://github.com/hyperium/h3) tha
 Each `.patch` is a diff against stock `h3` 0.0.9 stacked on the lower-numbered
 active patches: apply 002, 003, 004, 005 in order to reproduce the vendored
 source (the vendored copy additionally drops upstream's `src/tests/` harness and
-its `server::connection::cancellation_tests`, and adds a crate-level lint
-allow in `src/lib.rs`).
+its `server::connection::cancellation_tests`, adds a crate-level lint
+allow in `src/lib.rs`, and strips one trailing-whitespace hard break from the
+crate `README.md` so the repository diff check passes).
 
 ## Retired patches
 

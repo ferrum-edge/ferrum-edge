@@ -3778,7 +3778,9 @@ fn h3_quinn_vendored_recv_stream_can_stop_sending_during_an_in_flight_read() {
          a pending read empties: {fields}"
     );
     assert!(
-        !recv_stream.contains("ReusableBoxFuture") && !recv_stream.contains("read_chunk_fut"),
+        // The per-poll stack-pinned local is also named `read_chunk_fut`, so
+        // only a FIELD of that name is the parked-stream shape.
+        !recv_stream.contains("ReusableBoxFuture") && !fields.contains("read_chunk_fut"),
         "regression: parking the stream inside a reusable boxed future is what \
          makes stop_sending unreachable mid-read"
     );
@@ -5631,6 +5633,12 @@ fn h3_backend_client_builder_binds_frame_ceiling_without_response_policy_drift()
         assert!(
             collapsed.contains("crate::http3::config::h3_backend_response_max_field_section_size("),
             "{fn_name} must use the distinct bounded response field-section policy: {body}"
+        );
+        assert!(
+            collapsed.contains(".send_grease(false)"),
+            "{fn_name} must disable per-request GREASE: every request clones the \
+             pooled SendRequest, and an h3 >= 0.0.9 backend closes a connection \
+             that sends more than 4096 ignored frames per second: {body}"
         );
         assert!(
             !collapsed.contains("h3::client::new("),
