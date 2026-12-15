@@ -8840,7 +8840,7 @@ fn telemetry_tracing_provider(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(name).cloned() {
             return Ok(Some(provider));
         }
-        warn_missing_mesh_config_provider(acc, object, name);
+        warn_missing_mesh_config_provider(acc, object, name, "spec.tracing[].providers[].name");
         return Ok(None);
     }
     let provider = match name {
@@ -8892,6 +8892,16 @@ fn telemetry_tracing_provider(
                 "{}",
                 sanitize_startup_cause(&warning, &[])
             );
+            record_skipped_tracing_provider(
+                acc,
+                object,
+                format!("spec.tracing[].providers[].name\0{other}"),
+                format!(
+                    "spec.tracing[].providers[].name: {} is not a recognised inline provider \
+                     type (supported: zipkin/datadog/lightstep/opentelemetry); provider skipped",
+                    status_provider_name(other)
+                ),
+            );
             acc.warnings.push(warning);
             return Ok(None);
         }
@@ -8912,20 +8922,68 @@ fn default_telemetry_tracing_providers(
         if let Some(provider) = acc.mesh_config_registry.tracing_provider(&name).cloned() {
             providers.push(provider);
         } else {
-            warn_missing_mesh_config_provider(acc, object, &name);
+            warn_missing_mesh_config_provider(
+                acc,
+                object,
+                &name,
+                "meshConfig.defaultProviders.tracing",
+            );
         }
     }
     providers
 }
 
-fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObject, name: &str) {
+/// Longest provider name echoed into a Telemetry status entry; longer names
+/// are truncated so one object cannot bloat its own status.
+const STATUS_PROVIDER_NAME_MAX_CHARS: usize = 253;
+
+/// Render an operator-supplied provider name for a status entry: Debug-quoted
+/// (control characters escaped) and bounded.
+fn status_provider_name(name: &str) -> String {
+    let mut bounded: String = name.chars().take(STATUS_PROVIDER_NAME_MAX_CHARS).collect();
+    if bounded.len() < name.len() {
+        bounded.push('…');
+    }
+    format!("{bounded:?}")
+}
+
+/// Record one skipped tracing provider for the Telemetry's status
+/// `deferred_fields` (issue #7814). `key` identifies the reference in full
+/// (field and untruncated provider name) so two names that render alike are
+/// still counted separately.
+fn record_skipped_tracing_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    key: String,
+    entry: String,
+) {
+    acc.telemetry_skipped_tracing_providers
+        .entry((
+            object.metadata.namespace.clone(),
+            object.metadata.name.clone(),
+        ))
+        .or_default()
+        .record(key, entry);
+}
+
+fn warn_missing_mesh_config_provider(
+    acc: &mut K8sAccumulator,
+    object: &K8sObject,
+    name: &str,
+    field: &str,
+) {
+    let refused = acc
+        .mesh_config_registry
+        .refused_provider_reason(name)
+        .is_some();
+    let known_non_tracing = acc.mesh_config_registry.is_known_non_tracing_provider(name);
     let warning = if let Some(reason) = acc.mesh_config_registry.refused_provider_reason(name) {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} whose entry was \
              refused ({reason}); provider skipped",
             object.metadata.namespace, object.metadata.name, name
         )
-    } else if acc.mesh_config_registry.is_known_non_tracing_provider(name) {
+    } else if known_non_tracing {
         format!(
             "Telemetry {:?}/{:?} references meshConfig extensionProvider {:?} which is \
              declared but \
@@ -8949,6 +9007,26 @@ fn warn_missing_mesh_config_provider(acc: &mut K8sAccumulator, object: &K8sObjec
         provider_name = %sanitize_startup_cause(format!("{:?}", name.to_string()), &[]),
         "{}",
         sanitize_startup_cause(&warning, &[])
+    );
+    // The refusal reason itself is in the warning above; the status entry
+    // stays bounded (issue #7864 poisons a refused name rather than treating
+    // it as undeclared).
+    let reason = if refused {
+        "is declared in meshConfig.extensionProviders but its entry was refused"
+    } else if known_non_tracing {
+        "is declared in meshConfig.extensionProviders but is not a tracing provider type \
+         Ferrum supports (zipkin/datadog/lightstep/opentelemetry)"
+    } else {
+        "is not declared in meshConfig.extensionProviders"
+    };
+    record_skipped_tracing_provider(
+        acc,
+        object,
+        format!("{field}\0{name}"),
+        format!(
+            "{field}: {} {reason}; provider skipped",
+            status_provider_name(name)
+        ),
     );
     acc.warnings.push(warning);
 }

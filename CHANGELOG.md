@@ -1307,6 +1307,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishes the QUIC port, so the default install advertises UDP 443 instead of
   the unreachable container port 8443; an `env`/`extraEnv` value overrides it.
 
+- **Mesh: a Telemetry naming an undeclared tracing provider reports it in
+  status (#7814).** A tracing provider reference that
+  `meshConfig.extensionProviders` does not declare (or an inline provider of
+  an unrecognised type) was skipped, so no spans were exported, while the
+  Telemetry reported `Accepted` with `deferred_fields: []`. Each skipped
+  provider is now listed in `status.ferrum.translation.deferred_fields` and
+  summarized in the condition message (at most 8 per Telemetry, then a count
+  of the rest), so the affected Telemetry identifies itself even though the
+  control-plane log keeps withholding resource and provider names.
+
 - **`ferrum-gateway` chart: `admin.allowInsecureHttp=true` needs a NetworkPolicy
   (#7801).** In `database`/`cp` mode a non-loopback plaintext admin bind with
   `admin.allowInsecureHttp=true` and no NetworkPolicy used to render, publishing

@@ -2292,6 +2292,121 @@ fn virtual_service_status_reports_service_waypoint_route_exclusions() {
     }
 }
 
+/// Issue #7814: a Telemetry whose tracing provider name is not declared in
+/// `meshConfig.extensionProviders` exports no spans. It stays `Accepted`, but
+/// the skipped provider must appear in `deferred_fields` and the condition
+/// message instead of a silent `deferred_fields: []`.
+#[test]
+fn telemetry_unknown_tracing_provider_is_reported_as_deferred() {
+    let mut mesh_config = object(
+        "v1",
+        "ConfigMap",
+        "istio",
+        json!({
+            "data": {
+                "mesh": "extensionProviders:\n- name: zipkin-prod\n  zipkin:\n    service: zipkin.istio-system.svc.cluster.local\n    port: 9411\n"
+            }
+        }),
+    );
+    mesh_config.metadata.namespace = "istio-system".to_string();
+    let unknown = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-unknown",
+        json!({
+            "tracing": [{"providers": [{"name": "nosuchprovider"}], "randomSamplingPercentage": 100}]
+        }),
+    );
+    let declared = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-declared",
+        json!({
+            "tracing": [{"providers": [{"name": "zipkin-prod"}]}]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[mesh_config, unknown, declared], options());
+
+    let unknown_update = update_for(&updates, "Telemetry", "tel-unknown");
+    let condition = find_condition(
+        unknown_update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    assert_eq!(condition["status"].as_str(), Some("True"));
+    let message = condition["message"].as_str().unwrap();
+    assert!(
+        message.contains("deferred fields") && message.contains("nosuchprovider"),
+        "the condition message must name the skipped provider: {message}"
+    );
+    let deferred: Vec<&str> =
+        unknown_update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert_eq!(
+        deferred,
+        vec![
+            "spec.tracing[].providers[].name: \"nosuchprovider\" is not declared in \
+             meshConfig.extensionProviders; provider skipped"
+        ]
+    );
+
+    let declared_update = update_for(&updates, "Telemetry", "tel-declared");
+    assert_eq!(
+        declared_update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"],
+        json!([]),
+        "a provider declared in meshConfig.extensionProviders is not deferred"
+    );
+}
+
+/// Issue #7814: the skipped-provider report is bounded per Telemetry so one
+/// object cannot grow its own status without limit, and distinct providers
+/// are told apart by their full name, not by the truncated rendering.
+#[test]
+fn telemetry_skipped_tracing_providers_are_bounded_in_status() {
+    let shared_prefix = "p".repeat(300);
+    let mut providers: Vec<Value> = (0..7)
+        .map(|index| json!({"name": format!("missing-{index}")}))
+        .collect();
+    // Two names that render identically once truncated, then a repeat of
+    // the second: 9 distinct references, so 8 are listed and 1 is counted.
+    providers.push(json!({"name": format!("{shared_prefix}-a")}));
+    providers.push(json!({"name": format!("{shared_prefix}-b")}));
+    providers.push(json!({"name": format!("{shared_prefix}-b")}));
+    let telemetry = object(
+        "telemetry.istio.io/v1",
+        "Telemetry",
+        "tel-many-unknown",
+        json!({"tracing": [{"providers": providers}]}),
+    );
+    let updates = plan_istio_status_updates(&[telemetry], options());
+    let update = update_for(&updates, "Telemetry", "tel-many-unknown");
+    let deferred: Vec<&str> =
+        update.ferrum_detail.as_ref().unwrap()["translation"]["deferred_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+    assert_eq!(deferred.len(), 9, "{deferred:?}");
+    assert!(deferred[..7].iter().all(|f| f.contains("missing-")));
+    assert!(
+        deferred[7].contains(&shared_prefix[..200]),
+        "{}",
+        deferred[7]
+    );
+    assert!(
+        deferred[7].len() < 400,
+        "the provider name must be truncated"
+    );
+    assert_eq!(
+        deferred[8],
+        "1 more skipped tracing provider reference(s) not listed"
+    );
+}
+
 fn service_entry_deferred_fields(update: &IstioStatusUpdate) -> Vec<String> {
     update.ferrum_detail.as_ref().expect("translator detail")["translation"]["deferred_fields"]
         .as_array()

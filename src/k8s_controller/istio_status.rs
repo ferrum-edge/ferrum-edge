@@ -2661,8 +2661,25 @@ fn telemetry_status(
     }
 
     match result {
-        Ok(_translation) => {
-            let deferred = crate::config_sources::k8s::telemetry_deferred_fields(&object.spec);
+        Ok(translation) => {
+            let mut deferred: Vec<String> =
+                crate::config_sources::k8s::telemetry_deferred_fields(&object.spec)
+                    .into_iter()
+                    .map(str::to_string)
+                    .collect();
+            // Tracing providers the translator skipped (issue #7814).
+            if let Some(skipped) = translation.telemetry_skipped_tracing_providers.get(&(
+                object.metadata.namespace.clone(),
+                object.metadata.name.clone(),
+            )) {
+                deferred.extend(skipped.entries.iter().cloned());
+                if skipped.omitted > 0 {
+                    deferred.push(format!(
+                        "{} more skipped tracing provider reference(s) not listed",
+                        skipped.omitted
+                    ));
+                }
+            }
             let mut message = if sections.is_empty() {
                 "Ferrum accepted this Telemetry (no tracing/metrics/accessLogging sections)"
                     .to_string()

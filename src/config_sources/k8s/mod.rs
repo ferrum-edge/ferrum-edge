@@ -604,6 +604,40 @@ pub struct K8sTranslation {
     /// exposes `Conflicted=True` while preserving `Programmed=True` where the
     /// route still serves.
     pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// Telemetry tracing providers this translation skipped, keyed by the
+    /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
+    /// that `meshConfig.extensionProviders` does not declare as a supported
+    /// tracing provider, or an inline provider of an unrecognised type. The
+    /// Istio status writer lists them in the Telemetry's `deferred_fields`.
+    pub telemetry_skipped_tracing_providers: HashMap<(String, String), SkippedTracingProviders>,
+}
+
+/// Skipped Telemetry tracing providers of one Telemetry, bounded for status
+/// (issue #7814): at most [`SkippedTracingProviders::MAX_ENTRIES`] entries are
+/// kept, and the rest are only counted, so one object's status stays small.
+#[derive(Debug, Clone, Default)]
+pub struct SkippedTracingProviders {
+    /// Status entries, in translation order.
+    pub entries: Vec<String>,
+    /// Distinct skipped references beyond [`Self::MAX_ENTRIES`].
+    pub omitted: usize,
+    keys: HashSet<String>,
+}
+
+impl SkippedTracingProviders {
+    /// Most entries listed for one Telemetry.
+    pub const MAX_ENTRIES: usize = 8;
+
+    pub(crate) fn record(&mut self, key: String, entry: String) {
+        if !self.keys.insert(key) {
+            return;
+        }
+        if self.entries.len() < Self::MAX_ENTRIES {
+            self.entries.push(entry);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
 }
 
 /// One `Service` parentRef of an `HTTPRoute` / `GRPCRoute` (GAMMA, issue
@@ -1170,6 +1204,9 @@ pub(crate) struct K8sAccumulator {
     /// Scoped VirtualService conflicts for programmed producer GAMMA routes
     /// (issue #7538).
     pub(crate) gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// See [`K8sTranslation::telemetry_skipped_tracing_providers`].
+    pub(crate) telemetry_skipped_tracing_providers:
+        HashMap<(String, String), SkippedTracingProviders>,
     /// Gateway API backendRef EndpointSlice attribution verdicts, built from
     /// the collected Pod/Node/EndpointSlice inventory before routes translate.
     endpoint_slice_guard: backend_ref::EndpointSliceGuard,
@@ -1327,6 +1364,7 @@ impl K8sAccumulator {
             gamma_staged_routes: Vec::new(),
             gamma_route_parents: HashMap::new(),
             gamma_route_scoped_conflicts: HashMap::new(),
+            telemetry_skipped_tracing_providers: HashMap::new(),
             endpoint_slice_guard: backend_ref::EndpointSliceGuard::default(),
             queued_warnings: HashSet::new(),
             mesh_config_registry: mesh_config::MeshConfigProviderRegistry::default(),
@@ -2079,6 +2117,7 @@ impl K8sAccumulator {
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
+            telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
         }
     }
 }
