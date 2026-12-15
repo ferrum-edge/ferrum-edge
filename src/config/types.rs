@@ -7287,12 +7287,26 @@ pub(crate) fn validate_tls_material_source_field(
     value: &str,
     kind: crate::tls::source::MaterialKind,
 ) -> Result<(), String> {
+    validate_tls_material_source_field_with_node_policy(field_name, value, kind, true)
+}
+
+/// [`validate_tls_material_source_field`] with a switch for the checks that
+/// consult this node: a `pkcs11://` source's module resolution reads this
+/// node's PKCS#11 module environment and file system. `node_policy = false`
+/// skips that resolution (issue #7858); every syntax and length check runs.
+fn validate_tls_material_source_field_with_node_policy(
+    field_name: &str,
+    value: &str,
+    kind: crate::tls::source::MaterialKind,
+    node_policy: bool,
+) -> Result<(), String> {
     let source = crate::tls::source::CertSource::parse(value, kind);
     if source.is_system_trust_roots() {
         return validate_system_trust_roots_source_field(field_name, value, kind);
     }
     if let crate::tls::source::CertSource::Uri(uri) = &source
         && uri.scheme == crate::tls::source::SourceScheme::Pkcs11
+        && (node_policy || cfg!(not(feature = "pkcs11")))
     {
         #[cfg(feature = "pkcs11")]
         crate::tls::pkcs11::validate_module_source_uri(uri)
@@ -7524,6 +7538,131 @@ pub fn validate_pem_key_file(field_name: &str, path: &str) -> Result<(), String>
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Parse an inline PEM TLS source (no I/O, no clock, no node policy) for
+/// node-independent validation (issue #7858). Any other source is node-local
+/// and passes here: whether a file, provider or managed entry resolves depends
+/// on the node.
+///
+/// The PEM is parsed in place rather than through the material loader and the
+/// shared certificate-bundle parser, which apply this node's
+/// `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES` and FIPS key policy; the
+/// node-independent bound is the `MAX_TLS_INLINE_PEM_LENGTH` field length,
+/// which `validate_tls_material_source_field` already enforces. Every
+/// certificate record must decode as X.509 and a CA bundle must be admissible
+/// as trust roots. Validity dates are not checked: they change with time alone.
+fn validate_inline_tls_material(
+    field_name: &str,
+    value: &str,
+    kind: crate::tls::source::MaterialKind,
+) -> Result<(), String> {
+    if !matches!(
+        crate::tls::source::CertSource::parse(value, kind),
+        crate::tls::source::CertSource::InlinePem(_)
+    ) || !tls_source_selectors_match(value, kind)
+    {
+        return Ok(());
+    }
+    const INLINE_SOURCE_ID: &str = "inline-pem:<redacted>";
+    match kind {
+        crate::tls::source::MaterialKind::Cert => {
+            inline_certificate_records(field_name, value).map(|_| ())
+        }
+        crate::tls::source::MaterialKind::Key => {
+            crate::tls::parse_pem_private_key(value.as_bytes(), field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        crate::tls::source::MaterialKind::CaBundle => {
+            let records = inline_certificate_records(field_name, value)?;
+            crate::tls::root_cert_store_from_certificates(records, field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Decode every PEM certificate record of an inline source and check that it
+/// is X.509, without consulting validity dates or this node's FIPS policy.
+fn inline_certificate_records(
+    field_name: &str,
+    value: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    let mut records = Vec::new();
+    for (index, record) in
+        rustls::pki_types::CertificateDer::pem_slice_iter(value.as_bytes()).enumerate()
+    {
+        let der = record.map_err(|_| {
+            format!(
+                "`{field_name}`: inline certificate record #{} is malformed",
+                index + 1
+            )
+        })?;
+        if x509_parser::parse_x509_certificate(der.as_ref()).is_err() {
+            return Err(format!(
+                "`{field_name}`: inline certificate record #{} is not a valid X.509 certificate",
+                index + 1
+            ));
+        }
+        records.push(der);
+    }
+    if records.is_empty() {
+        return Err(format!(
+            "`{field_name}`: no PEM certificates (no CERTIFICATE records) found in the inline \
+             source"
+        ));
+    }
+    Ok(records)
+}
+
+/// Inline backend TLS material checks shared by the proxy and upstream
+/// node-independent field validators.
+fn validate_inline_backend_tls_material(
+    client_cert: Option<&str>,
+    client_key: Option<&str>,
+    server_ca: Option<&str>,
+    errors: &mut Vec<String>,
+) {
+    for (field_name, value, kind) in [
+        (
+            "backend_tls_client_cert_path",
+            client_cert,
+            crate::tls::source::MaterialKind::Cert,
+        ),
+        (
+            "backend_tls_client_key_path",
+            client_key,
+            crate::tls::source::MaterialKind::Key,
+        ),
+        (
+            "backend_tls_server_ca_cert_path",
+            server_ca,
+            crate::tls::source::MaterialKind::CaBundle,
+        ),
+    ] {
+        if let Some(value) = value
+            && let Err(error) = validate_inline_tls_material(field_name, value, kind)
+        {
+            errors.push(error);
+        }
+    }
+}
+
+/// Which whole-config field checks run and which load warnings they emit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FieldCheckScope {
+    /// Database, CP and DP loads and the pre-swap guard: every check,
+    /// including node-local TLS material and egress policy, plus the #5454
+    /// `allowed_ws_origins` grandfathering warning.
+    Load,
+    /// Operator admission (Admin API restore): every check, without the
+    /// grandfathering warning, because admission refuses those values.
+    Admission,
+    /// Only checks whose result is the same on every node (issue #7858).
+    NodeIndependent,
 }
 
 fn tls_validation_cache_key(kind: crate::tls::source::MaterialKind, path: &str) -> String {
@@ -9231,11 +9370,14 @@ impl Proxy {
     /// This validates field values only — uniqueness checks (listen_path conflicts,
     /// name uniqueness, upstream_id existence) are done separately in the admin handlers.
     pub fn validate_fields(&self) -> Result<(), Vec<String>> {
-        let mut errors =
-            match self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS) {
-                Ok(()) => Vec::new(),
-                Err(errors) => errors,
-            };
+        let mut errors = match self.validate_fields_inner(
+            None,
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            true,
+        ) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
         errors.extend(self.allowed_ws_origins_admission_errors());
         if errors.is_empty() {
             Ok(())
@@ -9252,13 +9394,26 @@ impl Proxy {
         validated_tls_paths: &mut std::collections::HashSet<String>,
         cert_expiry_warning_days: u64,
     ) -> Result<(), Vec<String>> {
-        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days)
+        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days, true)
+    }
+
+    /// The same field checks as [`Self::validate_fields_with_cache`] except
+    /// that the per-proxy backend TLS sources (`backend_tls_client_cert_path`,
+    /// `backend_tls_client_key_path`, `backend_tls_server_ca_cert_path`) are
+    /// not loaded or checked for validity dates, and a `pkcs11://` client
+    /// key's module is not resolved. Those results depend on this node's file
+    /// system, environment and clock, not on the configuration itself (issue
+    /// #7858). Inline PEM is still parsed; path syntax and cert/key pairing
+    /// are still checked.
+    pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
+        self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS, false)
     }
 
     fn validate_fields_inner(
         &self,
         mut validated_tls_paths: Option<&mut std::collections::HashSet<String>>,
         cert_expiry_warning_days: u64,
+        read_tls_material: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if let Err(error) = validate_resource_labels(&self.labels) {
@@ -9639,28 +9794,31 @@ impl Proxy {
 
         // TLS material source lengths
         if let Some(ref path) = self.backend_tls_client_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_cert_path",
                 path,
                 crate::tls::source::MaterialKind::Cert,
+                read_tls_material,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_client_key_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_key_path",
                 path,
                 crate::tls::source::MaterialKind::Key,
+                read_tls_material,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_server_ca_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_server_ca_cert_path",
                 path,
                 crate::tls::source::MaterialKind::CaBundle,
+                read_tls_material,
             )
         {
             errors.push(e);
@@ -9697,8 +9855,17 @@ impl Proxy {
         // that were already validated by a prior proxy are skipped to avoid
         // redundant file I/O when many proxies share the same cert files.
         // Also checks certificate expiration: expired certs are rejected,
-        // near-expiry certs emit a warning log.
-        if let Some(ref path) = self.backend_tls_client_cert_path {
+        // near-expiry certs emit a warning log. When `read_tls_material` is
+        // false (node-independent checks only) just inline PEM is parsed.
+        if !read_tls_material {
+            validate_inline_backend_tls_material(
+                self.backend_tls_client_cert_path.as_deref(),
+                self.backend_tls_client_key_path.as_deref(),
+                self.backend_tls_server_ca_cert_path.as_deref(),
+                &mut errors,
+            );
+        }
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_cert_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Cert, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9720,7 +9887,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_client_key_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_key_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Key, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9735,7 +9902,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_server_ca_cert_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_server_ca_cert_path {
             let cache_key =
                 tls_validation_cache_key(crate::tls::source::MaterialKind::CaBundle, path);
             let already_validated = validated_tls_paths
@@ -10652,6 +10819,32 @@ impl Upstream {
 
     /// Validate all fields of an upstream for correctness and safe lengths.
     pub fn validate_fields(&self) -> Result<(), Vec<String>> {
+        self.validate_fields_inner(true)
+    }
+
+    /// [`Self::validate_fields`] without the checks that depend on this node
+    /// (issue #7858): a `pkcs11://` client key's module is not resolved, and
+    /// of the backend TLS sources only inline PEM is parsed (no file,
+    /// provider or managed source is loaded, no validity date is checked).
+    pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
+        let mut errors = match self.validate_fields_inner(false) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
+        validate_inline_backend_tls_material(
+            self.backend_tls_client_cert_path.as_deref(),
+            self.backend_tls_client_key_path.as_deref(),
+            self.backend_tls_server_ca_cert_path.as_deref(),
+            &mut errors,
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn validate_fields_inner(&self, node_policy: bool) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if let Err(error) = validate_resource_labels(&self.labels) {
             errors.push(error);
@@ -10904,28 +11097,31 @@ impl Upstream {
 
         // Backend TLS material source lengths
         if let Some(ref path) = self.backend_tls_client_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_cert_path",
                 path,
                 crate::tls::source::MaterialKind::Cert,
+                node_policy,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_client_key_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_key_path",
                 path,
                 crate::tls::source::MaterialKind::Key,
+                node_policy,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_server_ca_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_server_ca_cert_path",
                 path,
                 crate::tls::source::MaterialKind::CaBundle,
+                node_policy,
             )
         {
             errors.push(e);
@@ -11998,7 +12194,7 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            true,
+            FieldCheckScope::Load,
         )
     }
 
@@ -12022,7 +12218,32 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            false,
+            FieldCheckScope::Admission,
+        )
+    }
+
+    /// The field checks of [`Self::validate_all_fields_with_ip_policy`] whose
+    /// result depends only on the configuration, not on the node running them.
+    ///
+    /// Left out: loading and date-checking the backend TLS sources that
+    /// proxies and upstreams name (a file can be missing on one node, and a
+    /// certificate expires with no config change), resolving a backend
+    /// `pkcs11://` key's module against this node's PKCS#11 policy, and
+    /// screening literal backend IPs against this node's
+    /// `FERRUM_BACKEND_ALLOW_IPS`. Inline PEM material is still parsed; path
+    /// syntax, cert/key pairing and every other per-resource check still run.
+    /// No load warning is emitted.
+    ///
+    /// A data plane screens a CP FULL_SNAPSHOT with this before refusing it
+    /// (issue #7858). The node-local checks still run warn-only in the swap
+    /// path (`ProxyState::validate_full_config`), exactly as for a DELTA, so a
+    /// per-proxy TLS file problem fails that proxy's requests instead of
+    /// freezing the data plane on its last snapshot.
+    pub fn validate_all_fields_without_node_local_checks(&self) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            &crate::config::BackendEgressPolicy::unrestricted(),
+            FieldCheckScope::NodeIndependent,
         )
     }
 
@@ -12030,8 +12251,9 @@ impl GatewayConfig {
         &self,
         cert_expiry_warning_days: u64,
         backend_allow_ips: &crate::config::BackendEgressPolicy,
-        warn_legacy_allowed_ws_origins: bool,
+        scope: FieldCheckScope,
     ) -> Result<(), Vec<String>> {
+        let node_local = scope != FieldCheckScope::NodeIndependent;
         let mut errors = Vec::new();
 
         // Distributed frontend keys must pass this node's module policy even
@@ -12085,9 +12307,12 @@ impl GatewayConfig {
         // each file is opened and parsed only once during batch validation.
         let mut validated_tls_paths = std::collections::HashSet::new();
         for proxy in &self.proxies {
-            if let Err(errs) =
+            let result = if node_local {
                 proxy.validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            } else {
+                proxy.validate_fields_without_node_local_material()
+            };
+            if let Err(errs) = result {
                 for e in errs {
                     errors.push(format!("Proxy {:?}: {}", proxy.id, e));
                 }
@@ -12098,10 +12323,15 @@ impl GatewayConfig {
             // them in `file_loader` before this runs (issue #7218), and
             // restore validates through the admission variant, which skips
             // the warning because it refuses the same values.
-            if warn_legacy_allowed_ws_origins {
-                proxy.warn_legacy_allowed_ws_origins();
+            match scope {
+                FieldCheckScope::Load => {
+                    proxy.warn_legacy_allowed_ws_origins();
+                    proxy.warn_unreachable_regex_path_parameters();
+                }
+                FieldCheckScope::Admission => proxy.warn_unreachable_regex_path_parameters(),
+                // The swap path re-runs the `Load` scope and warns there.
+                FieldCheckScope::NodeIndependent => {}
             }
-            proxy.warn_unreachable_regex_path_parameters();
         }
         for consumer in &self.consumers {
             if let Err(errs) = consumer.validate_fields() {
@@ -12113,12 +12343,15 @@ impl GatewayConfig {
         for upstream in &self.upstreams {
             // Admission (restore) uses the write-path rules; see
             // `validate_all_fields_for_admission_with_ip_policy` (#7714). Loads
-            // still open the files, warning where the material is missing.
-            let result = if warn_legacy_allowed_ws_origins {
-                upstream
-                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            } else {
-                upstream.validate_fields()
+            // still open the files, warning where the material is missing. A
+            // node-independent check loads no node-local material (#7858).
+            let result = match scope {
+                FieldCheckScope::Load => upstream
+                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days),
+                FieldCheckScope::Admission => upstream.validate_fields(),
+                FieldCheckScope::NodeIndependent => {
+                    upstream.validate_fields_without_node_local_material()
+                }
             };
             if let Err(errs) = result {
                 for e in errs {
@@ -12135,8 +12368,9 @@ impl GatewayConfig {
         }
 
         // SSRF: validate literal IP backend_host / upstream target host values.
-        // Skipped only when the policy can never deny anything (fully open).
-        if !backend_allow_ips.is_fully_open() {
+        // Skipped when the policy can never deny anything (fully open), and
+        // for node-independent checks: the policy is this node's.
+        if node_local && !backend_allow_ips.is_fully_open() {
             for proxy in &self.proxies {
                 if let Err(errs) = proxy.validate_backend_egress_ips(backend_allow_ips) {
                     for e in errs {

@@ -132,6 +132,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   hard-coded `NOT_FOUND` (5) after the shared gateway-authored `404` mapping
   moved to `UNIMPLEMENTED`; they now use the same status.
 
+- **A data plane no longer refuses every FULL_SNAPSHOT because one proxy's
+  backend TLS file is unreadable or expired on that node (#7858).** The DP
+  applied such a proxy by DELTA with a warning but refused any snapshot that
+  carried it, so after the next routine stream rotation it froze on its last
+  config, a restarted DP never became ready, and once
+  `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` passed every route answered `503`.
+  The snapshot pre-filter now refuses only on field errors that are the same
+  on every node (inline PEM is still parsed); backend TLS file and provider
+  loads, certificate validity dates, PKCS#11 module resolution and this
+  node's `FERRUM_BACKEND_ALLOW_IPS` screening are warn-only, as on the DELTA
+  path and in database mode, so only the affected proxy is affected.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
