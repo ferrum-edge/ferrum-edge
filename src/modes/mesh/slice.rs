@@ -2597,11 +2597,20 @@ impl MeshSlice {
         // which can resolve no egress scope and leave `applicable_sidecar` `None`,
         // yet its ingress listeners were still resolved and need a local-service
         // anchor). The closure borrows the workload sets immutably and is pure.
+        let labels_are_configured = !request.labels.is_empty();
         let resolve_local_inbound = |spiffe: &str| -> (Vec<Workload>, Vec<MeshService>) {
             let local_cluster = mesh
                 .multi_cluster
                 .as_ref()
                 .and_then(|mc| mc.local_cluster.as_deref());
+            if labels_are_configured {
+                warn_on_unmatched_local_workload_labels(
+                    &[&workloads],
+                    spiffe,
+                    &effective_labels,
+                    local_cluster,
+                );
+            }
             let local_workloads: Vec<Workload> =
                 resolve_local_workloads(&workloads, spiffe, &effective_labels, local_cluster)
                     .into_iter()
@@ -2708,14 +2717,13 @@ impl MeshSlice {
             .iter()
             .filter(|policy| {
                 let waypoint = request.waypoint_name.as_deref();
-                let waypoint_class = waypoint.and_then(|name| {
-                    mesh.waypoint_bindings
-                        .iter()
-                        .find(|binding| {
-                            binding.name == name && binding.namespace == effective_namespace
-                        })
-                        .and_then(|binding| binding.gateway_class_name.as_deref())
+                let waypoint_binding = waypoint.and_then(|name| {
+                    mesh.waypoint_bindings.iter().find(|binding| {
+                        binding.name == name && binding.namespace == effective_namespace
+                    })
                 });
+                let waypoint_class =
+                    waypoint_binding.and_then(|binding| binding.gateway_class_name.as_deref());
                 let waypoint_match = policy_scope_applies_with_waypoint(
                     policy,
                     effective_namespace,
@@ -2729,6 +2737,15 @@ impl MeshSlice {
                         waypoint,
                         effective_namespace,
                     ));
+                // A binding that records no class cannot judge the policy's
+                // GatewayClass arm: carry an enforcing one, so `MeshAuthz::new`
+                // refuses the generation until the class is recorded. With no
+                // binding at all the waypoint admits no destination (see
+                // `narrow_for_service_waypoint`), so the class arm carries
+                // nothing there.
+                let unresolved_class_match = waypoint_binding
+                    .is_some_and(|binding| binding.gateway_class_name.is_none())
+                    && enforces_on_a_waypoint_gateway_class(policy);
                 let candidate_match = (!ambient_udp_policy_candidates.is_empty()
                     && ambient_udp_policy_candidates.iter().any(
                         |(candidate_namespace, labels)| {
@@ -2738,7 +2755,7 @@ impl MeshSlice {
                     || policy_candidate_labels.iter().any(|labels| {
                         policy_scope_applies_to_workload(policy, effective_namespace, *labels)
                     });
-                waypoint_match || candidate_match
+                waypoint_match || unresolved_class_match || candidate_match
             })
             .cloned()
             .collect();
@@ -2920,6 +2937,7 @@ impl MeshSlice {
                 service_entry_hosts: &service_entry_hosts,
                 sidecar_enforced,
                 dry_run: sidecar_dry_run,
+                identity_narrowing: request.enforce_sidecar_identity_narrowing,
             })
         });
 
@@ -3823,6 +3841,27 @@ fn target_refs_attach_to_waypoint_services(
     })
 }
 
+/// Whether `policy` targets a `GatewayClass` with an ENFORCING
+/// (`ALLOW`/`DENY`/`CUSTOM`) rule, so it may govern a waypoint whose binding
+/// does not record its class. Every admitted class attachment names a waypoint
+/// class (a supported one, or one another binding records), and an unclassed
+/// waypoint may be of any of them. Such a policy is carried into the slice of
+/// a waypoint whose binding records no class, and `MeshAuthz::new` refuses
+/// that generation for the missing class evidence (the same predicate it and
+/// the xDS carrier check apply). Audit-only policies never change the outcome
+/// and are not carried.
+fn enforces_on_a_waypoint_gateway_class(policy: &MeshPolicy) -> bool {
+    let PolicyScope::TargetRefs { attachments } = &policy.scope else {
+        return false;
+    };
+    attachments.iter().any(|attachment| {
+        matches!(
+            attachment,
+            crate::modes::mesh::config::PolicyTargetAttachment::GatewayClass { .. }
+        )
+    }) && policy.rules.iter().any(|rule| rule.action.is_enforcing())
+}
+
 /// Narrow slice resources to those bound to the named GAMMA Waypoint.
 ///
 /// Returns the input vectors unchanged when no binding for `waypoint_name`
@@ -3838,6 +3877,14 @@ fn target_refs_attach_to_waypoint_services(
 /// [`MeshSlice::service_waypoint_bound_services`], which stays empty unless
 /// this exact waypoint identity has a matching binding that claims service
 /// traffic (`waypoint_for=service` or `all`; issue #4251).
+///
+/// A matching binding that records no `gateway_class_name` keeps an enforcing
+/// `GatewayClass`-targeted policy, so `MeshAuthz::new` refuses the generation
+/// until the class is recorded. With no binding the slice builder never
+/// carries such a policy for its `GatewayClass` arm: that waypoint admits no
+/// destination (above), so the arm has nothing to govern there, and a
+/// waypoint started before its binding is published starts normally and
+/// receives the policy with the binding.
 #[allow(clippy::too_many_arguments)]
 fn narrow_for_service_waypoint(
     waypoint_name: &str,
@@ -3975,12 +4022,19 @@ fn narrow_for_service_waypoint(
                             name: Some(waypoint_name),
                             gateway_class: binding.gateway_class_name.as_deref(),
                         };
-                        attachments.iter().any(|attachment| {
-                            waypoint.matches(attachment)
-                                || bound.iter().any(|(ns, svc)| {
-                                    policy_target_attachment_applies_to_service(attachment, ns, svc)
-                                })
-                        })
+                        // A binding without a class cannot judge a
+                        // GatewayClass arm: keep an enforcing one, which
+                        // `MeshAuthz::new` refuses until the class is recorded.
+                        (binding.gateway_class_name.is_none()
+                            && enforces_on_a_waypoint_gateway_class(policy))
+                            || attachments.iter().any(|attachment| {
+                                waypoint.matches(attachment)
+                                    || bound.iter().any(|(ns, svc)| {
+                                        policy_target_attachment_applies_to_service(
+                                            attachment, ns, svc,
+                                        )
+                                    })
+                            })
                     }
                     // Selector / namespace / mesh-wide policies stay; Istio
                     // ambient ignores selector policies at waypoints, but
@@ -4088,23 +4142,10 @@ fn narrow_workload_identities(
     admitted_services: &[MeshService],
     request: &MeshSliceRequest,
 ) -> Vec<Workload> {
-    let admitted_service_keys: HashSet<_> = admitted_services
+    let any_reachable = admitted_services
         .iter()
-        .map(|service| (service.namespace.as_str(), service.name.as_str()))
-        .collect();
-    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
-        .iter()
-        .flat_map(|service| {
-            service.workloads.iter().map(move |workload| {
-                (
-                    service.namespace.as_str(),
-                    service.name.as_str(),
-                    &workload.spiffe_id,
-                )
-            })
-        })
-        .collect();
-    if !admitted_services.is_empty() && reachable_workloads.is_empty() {
+        .any(|service| !service.workloads.is_empty());
+    if !admitted_services.is_empty() && !any_reachable {
         warn!(
             node_id = %sanitize_startup_cause(
                 format!("{:?}", (request.node_id.as_str()).to_string()),
@@ -4132,6 +4173,34 @@ fn narrow_workload_identities(
             "Sidecar workload identity narrowing found no admitted services; slice workloads will be empty"
         );
     }
+    retain_admitted_service_workloads(workloads, admitted_services)
+}
+
+/// The workloads Sidecar identity narrowing keeps: those an admitted service
+/// lists in its `workloads[]`. Shared by the live slice
+/// ([`narrow_workload_identities`]) and the egress-scope diagnostics, so the
+/// two cannot disagree about which workload addresses are reachable
+/// (issue #7841).
+fn retain_admitted_service_workloads(
+    workloads: Vec<Workload>,
+    admitted_services: &[MeshService],
+) -> Vec<Workload> {
+    let admitted_service_keys: HashSet<_> = admitted_services
+        .iter()
+        .map(|service| (service.namespace.as_str(), service.name.as_str()))
+        .collect();
+    let reachable_workloads: HashSet<(&str, &str, &SpiffeId)> = admitted_services
+        .iter()
+        .flat_map(|service| {
+            service.workloads.iter().map(move |workload| {
+                (
+                    service.namespace.as_str(),
+                    service.name.as_str(),
+                    &workload.spiffe_id,
+                )
+            })
+        })
+        .collect();
     workloads
         .into_iter()
         .filter(|workload| {
@@ -4343,6 +4412,10 @@ struct EgressScopeBuildContext<'a> {
     service_entry_hosts: &'a BTreeMap<String, ServiceEntryHostOwner>,
     sidecar_enforced: bool,
     dry_run: bool,
+    /// Whether the slice narrows workload identities to the admitted
+    /// services (`FERRUM_MESH_SIDECAR_IDENTITY_NARROWING`). Under dry-run it
+    /// previews the narrowing enforcement would apply.
+    identity_narrowing: bool,
 }
 
 fn build_sidecar_egress_scope_snapshot(
@@ -4358,6 +4431,7 @@ fn build_sidecar_egress_scope_snapshot(
         service_entry_hosts,
         sidecar_enforced,
         dry_run,
+        identity_narrowing,
     } = ctx;
     let (scoped_services, scoped_service_entries, scoped_destination_rules) = match admitted {
         Some(admitted) => (
@@ -4416,6 +4490,14 @@ fn build_sidecar_egress_scope_snapshot(
         .filter(|workload| workload.namespace == workload_namespace)
         .cloned()
         .collect();
+    // The live registry is built after identity narrowing removed the
+    // workloads of services the Sidecar does not admit; report the same
+    // reachable addresses (issue #7841).
+    let scoped_workloads = if identity_narrowing {
+        retain_admitted_service_workloads(scoped_workloads, &scoped_services)
+    } else {
+        scoped_workloads
+    };
 
     let baseline_local_services = mesh
         .services
@@ -8925,8 +9007,8 @@ fn workload_has_local_identity(
 /// a rollout the new Pod's sidecar legitimately names a `pod-template-hash`
 /// that discovery has not observed yet. Empty when labels are unset or nothing
 /// is same-identity. Only keys are returned, never values.
-pub(crate) fn local_workload_label_gaps(
-    workloads: &[Workload],
+pub(crate) fn local_workload_label_gaps<'a>(
+    workloads: impl IntoIterator<Item = &'a Workload>,
     local_spiffe: &str,
     sidecar_labels: &BTreeMap<String, String>,
     local_cluster: Option<&str>,
@@ -8935,13 +9017,51 @@ pub(crate) fn local_workload_label_gaps(
         return BTreeSet::new();
     }
     workloads
-        .iter()
+        .into_iter()
         .filter(|w| workload_has_local_identity(w, local_spiffe, local_cluster))
         .flat_map(|w| w.selector.labels.iter())
         .map(|(key, _)| key)
         .filter(|key| !sidecar_labels.contains_key(*key))
         .cloned()
         .collect()
+}
+
+/// Warn when operator-supplied workload labels match none of this sidecar's own
+/// workload records because they omit label keys those records carry (issue
+/// #7636). Call only with labels the operator configured
+/// (`FERRUM_MESH_WORKLOAD_LABELS`, echoed as explicit request labels), never
+/// with an inferred intersection: with the variable unset, the intersection of
+/// a rolling Deployment's old and new replicas legitimately lacks
+/// `pod-template-hash`, and that is the shared-SPIFFE ambiguity guard working,
+/// not a misconfiguration. `sources` may overlap; a record matched in any of
+/// them silences the warning. The event goes through `warn_sampled!`, which
+/// also emits it at DEBUG unsampled.
+pub(crate) fn warn_on_unmatched_local_workload_labels(
+    sources: &[&[Workload]],
+    local_spiffe: &str,
+    configured_labels: &BTreeMap<String, String>,
+    local_cluster: Option<&str>,
+) {
+    if configured_labels.is_empty() {
+        return;
+    }
+    let all = || sources.iter().flat_map(|source| source.iter());
+    if all().any(|w| workload_is_local(w, local_spiffe, configured_labels, local_cluster)) {
+        return;
+    }
+    let gaps = local_workload_label_gaps(all(), local_spiffe, configured_labels, local_cluster);
+    if gaps.is_empty() {
+        return;
+    }
+    crate::warn_sampled!(
+        local_spiffe = ?local_spiffe,
+        unmatched_label_keys = ?gaps,
+        "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this sidecar's \
+         identity carry label keys the configured set omits, so no inbound route is \
+         materialized for the local Service (requests return 404). FERRUM_MESH_WORKLOAD_LABELS \
+         must list the Pod's complete label set, including controller-generated labels such as \
+         pod-template-hash, or be left unset."
+    );
 }
 
 /// The local workload(s) backing this sidecar, identified precisely — or an
@@ -8969,21 +9089,6 @@ pub(crate) fn resolve_local_workloads<'a>(
         .iter()
         .filter(|w| workload_is_local(w, local_spiffe, sidecar_labels, local_cluster))
         .collect();
-    if matched.is_empty() {
-        let gaps =
-            local_workload_label_gaps(workloads, local_spiffe, sidecar_labels, local_cluster);
-        if !gaps.is_empty() {
-            crate::warn_sampled!(
-                local_spiffe = ?local_spiffe,
-                unmatched_label_keys = ?gaps,
-                "No local workload matches FERRUM_MESH_WORKLOAD_LABELS: workloads with this \
-                 sidecar's identity carry label keys the configured set omits, so \
-                 no inbound route is materialized for the local Service (requests return 404). \
-                 FERRUM_MESH_WORKLOAD_LABELS must list the Pod's complete label set, including \
-                 controller-generated labels such as pod-template-hash, or be left unset."
-            );
-        }
-    }
     let distinct_services: BTreeSet<(&str, &str)> = matched
         .iter()
         .map(|w| (w.service_name.as_str(), w.attached_service_namespace()))
@@ -9430,7 +9535,11 @@ fn peer_auth_effective_mode(pa: &PeerAuthentication, port: u16) -> MtlsMode {
 /// (`Strict` > `Permissive` > `Disable`); the DestinationRule client-side modes
 /// are invalid here and are ranked least-preferred so a stray one can never
 /// outrank — and thereby downgrade — a trusted `Strict`.
-fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
+///
+/// Also the order a Sidecar's one-time inbound posture adoption compares
+/// against (`modes::mesh::inbound_mtls_mode_is_weaker`), so the tie-break and
+/// the tighten-only adoption can never disagree about which mode is stricter.
+pub(crate) fn peer_auth_mtls_restrictiveness(mode: MtlsMode) -> u8 {
     match mode {
         // `Unset` is folded into the inherited concrete mode before any
         // comparison; rank a stray one as `Strict` so it can only tighten.

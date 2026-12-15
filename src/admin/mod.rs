@@ -52,7 +52,7 @@ use crate::admin::backup::{
     BACKUP_UNSUPPORTED_RESOURCE_FILTER_ERROR, BackupCounts, BackupPayload, BatchCreateRequest,
     NamespaceRegistryBackupSection, RestorePayload, borrow_backup_resources,
     clear_api_spec_ownership_tags, filter_config_by_namespace, parse_backup_resources,
-    parse_confirm_api_spec_deletion, parse_restore_confirm,
+    parse_confirm_api_spec_deletion, parse_confirm_non_atomic, parse_restore_confirm,
     validate_backup_api_specs_resource_filter, validate_backup_resources_allowlist,
 };
 use crate::admin::jwt_auth::{AdminRole, JwtError, JwtManager};
@@ -188,39 +188,91 @@ const DB_HEALTH_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(
 /// `SELECT 1` on a healthy path is sub-second.
 const DB_HEALTH_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Return the cached DB connectivity signal, refreshing it when the entry is
-/// missing or older than `cache_ttl`. Fresh-cache hits are lock-free; on an
-/// empty or expired entry at most one caller invokes `probe_factory`
-/// (single-flight) while concurrent callers wait for and then share that
-/// result. Keeping the probe lazy avoids constructing an async-trait boxed
-/// future on either fresh-cache path. Probe failures and timeouts cache
-/// `false`, preserving the previous per-request error semantics.
+/// Return the cached DB connectivity signal without letting a slow database
+/// hold the readiness answer hostage (issue #7698).
+///
+/// * Fresh entry: returned lock-free, no probe.
+/// * Expired entry (stale-while-revalidate): the stale value is returned at
+///   once. If no refresh is in flight, this caller becomes the refresh owner
+///   and starts one detached, bounded probe; concurrent callers keep getting
+///   the stale value until the refresh stores its result.
+/// * No entry yet (cold start): the caller waits for one detached probe. The
+///   refresh runs in its own task, so a caller that is dropped mid-probe (a
+///   probe client hitting its own deadline) cannot cancel it: the result is
+///   still stored for the next caller.
+///
+/// Refreshes are single-flight across all three paths (`refresh_lock` is held
+/// by the refresh task until its result is stored), and `probe_factory` is
+/// invoked only by the refresh owner, so neither fresh- nor stale-cache hits
+/// construct a boxed async-trait probe future. Probe failures and timeouts
+/// cache `false`, preserving the previous per-request error semantics.
 pub async fn cached_db_health_connected<P, F, E>(
-    cache: &ArcSwap<Option<CachedDbHealthResult>>,
-    refresh_lock: &tokio::sync::Mutex<()>,
+    cache: &Arc<ArcSwap<Option<CachedDbHealthResult>>>,
+    refresh_lock: &Arc<tokio::sync::Mutex<()>>,
     cache_ttl: std::time::Duration,
     probe_timeout: std::time::Duration,
     probe_factory: P,
 ) -> bool
 where
     P: FnOnce() -> F,
+    F: std::future::Future<Output = Result<(), E>> + Send + 'static,
+    E: Send + 'static,
+{
+    if let Some(entry) = &**cache.load() {
+        if entry.checked_at.elapsed() < cache_ttl {
+            return entry.connected;
+        }
+        // Stale: answer with the last known value and refresh in the
+        // background. `try_lock_owned` fails only while another refresh is
+        // in flight, which will store a newer value shortly.
+        let stale = entry.connected;
+        if let Ok(guard) = Arc::clone(refresh_lock).try_lock_owned() {
+            // A refresh may have completed between the load above and taking
+            // the lock; do not start a second probe for the same window.
+            if let Some(entry) = &**cache.load()
+                && entry.checked_at.elapsed() < cache_ttl
+            {
+                return entry.connected;
+            }
+            drop(tokio::spawn(refresh_db_health_cache(
+                Arc::clone(cache),
+                guard,
+                probe_timeout,
+                probe_factory(),
+            )));
+        }
+        return stale;
+    }
+
+    // Cold cache: there is no previous answer to serve, so wait for one
+    // probe. Concurrent cold callers queue on the lock and share its result.
+    let guard = Arc::clone(refresh_lock).lock_owned().await;
+    if let Some(entry) = &**cache.load() {
+        // Another caller's refresh stored a result while we waited.
+        return entry.connected;
+    }
+    let refresh = tokio::spawn(refresh_db_health_cache(
+        Arc::clone(cache),
+        guard,
+        probe_timeout,
+        probe_factory(),
+    ));
+    // A join error means the probe task panicked; report not-connected.
+    refresh.await.unwrap_or(false)
+}
+
+/// Run one bounded database probe and store its result. Holds the
+/// single-flight `guard` until the result is stored, then releases it.
+async fn refresh_db_health_cache<F, E>(
+    cache: Arc<ArcSwap<Option<CachedDbHealthResult>>>,
+    guard: tokio::sync::OwnedMutexGuard<()>,
+    probe_timeout: std::time::Duration,
+    probe: F,
+) -> bool
+where
     F: std::future::Future<Output = Result<(), E>>,
 {
-    if let Some(entry) = &**cache.load()
-        && entry.checked_at.elapsed() < cache_ttl
-    {
-        return entry.connected;
-    }
-    let _guard = refresh_lock.lock().await;
-    // Re-check after acquiring: a concurrent caller may have completed the
-    // refresh while we waited, in which case its result is shared without a
-    // second probe.
-    if let Some(entry) = &**cache.load()
-        && entry.checked_at.elapsed() < cache_ttl
-    {
-        return entry.connected;
-    }
-    let connected = match tokio::time::timeout(probe_timeout, probe_factory()).await {
+    let connected = match tokio::time::timeout(probe_timeout, probe).await {
         Ok(Ok(())) => true,
         Ok(Err(_error)) => {
             warn_persistence_failure_redacted("admin_health_database_query");
@@ -235,6 +287,7 @@ where
         connected,
         checked_at: Instant::now(),
     })));
+    drop(guard);
     connected
 }
 
@@ -822,8 +875,8 @@ impl AdminState {
     /// after a fixed-cardinality warning and counter, and the pipeline stops
     /// claiming durable audit coverage on `/health` and `/metrics`.
     async fn prepare_audit_intent(&self) -> Option<Response<Full<Bytes>>> {
+        // `prepare_request_intent` counts the refusal itself.
         let reason = audit::prepare_request_intent(self.admin_audit_enabled).await?;
-        audit::note_fail_closed_rejection();
         Some(json_response(
             StatusCode::SERVICE_UNAVAILABLE,
             &json!({
@@ -918,9 +971,15 @@ impl AdminState {
         if let Some(ref flag) = self.db_available
             && !flag.load(Ordering::Relaxed)
         {
+            // `failure_class` matches the restore abort contract, so recovery
+            // tooling sees the same retryable class for the whole outage, not
+            // only until the first failed poll engages this gate (#7719).
             return Some(json_response(
                 StatusCode::SERVICE_UNAVAILABLE,
-                &json!({"error": "Database is currently unavailable — admin API is temporarily read-only"}),
+                &json!({
+                    "error": "Database is currently unavailable — admin API is temporarily read-only",
+                    "failure_class": "connectivity",
+                }),
             ));
         }
         None
@@ -3525,6 +3584,16 @@ fn active_data_plane_namespace(state: &AdminState) -> Option<&str> {
         .map(|proxy| proxy.env_config.namespace.as_str())
 }
 
+/// Whether stream listeners in `namespace` would be bound by this process.
+///
+/// `true` when there is no local data plane to compare against (the caller's
+/// own mode checks decide those cases) or `namespace` is the one it serves;
+/// `false` for a namespace this process stores but never routes (issue
+/// #7716), whose listeners another fleet binds on other hosts.
+pub(crate) fn namespace_served_by_local_data_plane(state: &AdminState, namespace: &str) -> bool {
+    active_data_plane_namespace(state).is_none_or(|active| active == namespace)
+}
+
 /// The `namespace` block of `/health` and `/status`: `active` is the namespace
 /// the local data plane routes (`null` when this process has none),
 /// `serving_scope` the closed-set [`NamespaceServingScope`] label, and
@@ -4336,14 +4405,19 @@ async fn handle_admin_request_inner(
 
         // Check database connectivity if available (cached for 15s; refreshes
         // are single-flight so concurrent unauthenticated requests on an empty
-        // or expired cache cannot stampede the database pool)
+        // or expired cache cannot stampede the database pool). An expired
+        // entry is served stale while one detached probe refreshes it, so a
+        // hung database never stalls a readiness probe (issue #7698).
         if let Some(db) = &state.db {
             let db_connected = cached_db_health_connected(
                 &state.cached_db_health,
                 &state.db_health_refresh,
                 DB_HEALTH_CACHE_TTL,
                 DB_HEALTH_PROBE_TIMEOUT,
-                || db.health_check(),
+                || {
+                    let db = Arc::clone(db);
+                    async move { db.health_check().await }
+                },
             )
             .await;
 
@@ -8691,7 +8765,81 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors) && !payload.proxies.is_empty() {
+    // A proxy must never become visible to a polling gateway or control plane
+    // without the plugins that guard it. Committed one family at a time, a
+    // proxy row (and therefore its route) exists before its auth and
+    // access-control plugin configs, its proxy↔plugin associations, and any
+    // global plugin do, and a reload in that window serves the route without
+    // them. Proxies, plugin configs and associations therefore commit in one
+    // transaction wherever the store supports it. Consumers and upstreams
+    // above still commit first in bounded chunks: without proxies they route
+    // nothing.
+    let proxy_graph_atomic = db.ensure_atomic_batch_supported().is_ok();
+    if proxy_graph_atomic
+        && should_continue(&errors)
+        && (!payload.proxies.is_empty() || !payload.plugin_configs.is_empty())
+    {
+        // The caller holds the namespace config admission lease and the
+        // restore guard named by `mode` for the whole import, the
+        // exclusive guard `AtomicBatchGraph::admission_lease` may stand
+        // in for.
+        let graph = AtomicBatchGraph {
+            namespace,
+            consumers: &[],
+            upstreams: &[],
+            proxies: &payload.proxies,
+            plugin_configs: &payload.plugin_configs,
+            admission_lease: None,
+        };
+        match db.batch_create_config_graph_atomically(&graph, mode).await {
+            Ok(created) => {
+                counts.proxies = created.proxies;
+                counts.plugin_configs = created.plugin_configs;
+            }
+            Err(e) => {
+                admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
+                let message = payload_persist_error_message(&e);
+                errors.push(format!("proxies and plugin_configs: {message}"));
+            }
+        }
+    }
+    // Without atomic batches (standalone MongoDB, admitted only through
+    // `confirm_non_atomic=true`), write the plugin configs that guard routes
+    // without naming one (global and proxy-group scope) before any proxy.
+    // This narrows the window in which a reload sees a route without them; it
+    // cannot close it (a full reload reads proxies and plugin configs
+    // separately). Named-schema graph participants stay with the proxy-scoped
+    // configs so definitions and referrers are validated together. If the
+    // early write fails, no proxy is written at all.
+    let (early_plugin_configs, late_plugin_configs): (Vec<PluginConfig>, Vec<PluginConfig>) =
+        if proxy_graph_atomic {
+            (Vec::new(), Vec::new())
+        } else {
+            payload.plugin_configs.iter().cloned().partition(|plugin| {
+                plugin.proxy_id.is_none()
+                    && !crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+            })
+        };
+    let mut shared_plugin_configs_persisted = true;
+    if !proxy_graph_atomic && should_continue(&errors) && !early_plugin_configs.is_empty() {
+        match db
+            .batch_create_plugin_configs(&early_plugin_configs, mode)
+            .await
+        {
+            Ok(n) => counts.plugin_configs += n,
+            Err(e) => {
+                shared_plugin_configs_persisted = false;
+                admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
+                let message = payload_persist_error_message(&e);
+                errors.push(format!("plugin_configs: {message}"));
+            }
+        }
+    }
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
+        && !payload.proxies.is_empty()
+    {
         match db
             .batch_create_proxies_without_plugins(&payload.proxies, mode)
             .await
@@ -8704,12 +8852,16 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors) && !payload.plugin_configs.is_empty() {
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
+        && !late_plugin_configs.is_empty()
+    {
         match db
-            .batch_create_plugin_configs(&payload.plugin_configs, mode)
+            .batch_create_plugin_configs(&late_plugin_configs, mode)
             .await
         {
-            Ok(n) => counts.plugin_configs = n,
+            Ok(n) => counts.plugin_configs += n,
             Err(e) => {
                 admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
                 let message = payload_persist_error_message(&e);
@@ -8717,7 +8869,9 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors)
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
         && !payload.proxies.is_empty()
         && let Err(e) = db.batch_attach_proxy_plugins(&payload.proxies, mode).await
     {
@@ -11232,6 +11386,7 @@ async fn handle_batch_create(
     // cannot bind are refused here rather than at listener reconcile. A CP
     // cannot know its DPs' ports and skips these, as single writes do.
     if state.mode != "cp" {
+        let served_here = namespace_served_by_local_data_plane(state, namespace);
         let mut probed_stream_ports: HashSet<(u16, bool)> = HashSet::new();
         for proxy in &batch.proxies {
             if let Some(error) = crud::process_global_frontend_conflict(state, proxy) {
@@ -11252,7 +11407,12 @@ async fn handle_batch_create(
                 continue;
             }
             let udp = proxy.dispatch_kind.is_udp();
-            if persisted_stream_ports.contains(&port) || !probed_stream_ports.insert((port, udp)) {
+            // Another fleet binds an unserved namespace's listeners on other
+            // hosts, so this host's sockets say nothing about them (#7716).
+            if !served_here
+                || persisted_stream_ports.contains(&port)
+                || !probed_stream_ports.insert((port, udp))
+            {
                 continue;
             }
             if let Err(error) =
@@ -12632,6 +12792,41 @@ fn restore_recovery_errors(
     errors
 }
 
+/// Why an unconditional restore is refused on a store that cannot commit it
+/// atomically, unless the caller opts in with `confirm_non_atomic=true`.
+pub(crate) const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str = "Restore refused: this database cannot commit an unconditional restore atomically \
+     (MongoDB without a replica set has no multi-document transactions). \
+     Proxies, plugin configs and their associations would be written in separate steps, so \
+     a gateway or data plane that reloads during the restore may briefly serve routes \
+     without their plugins, including authentication and access control. Existing config \
+     was NOT deleted. Restore only while no live gateway polls this database and pass \
+     confirm_non_atomic=true, or set FERRUM_MONGO_REPLICA_SET (or a ?replicaSet= URL option).";
+
+/// The `409` body for an unconditional restore on a store without atomic
+/// batches (standalone MongoDB), or `None` when the restore may proceed: the
+/// store commits the proxy/plugin graph atomically, or the caller passed
+/// `confirm_non_atomic=true`.
+fn non_atomic_restore_refusal_body(
+    atomic_supported: bool,
+    query: Option<&str>,
+) -> Option<serde_json::Value> {
+    if atomic_supported || parse_confirm_non_atomic(query) {
+        return None;
+    }
+    Some(json!({
+        "error": NON_ATOMIC_RESTORE_REFUSAL_MESSAGE,
+        "confirmation_required": "confirm_non_atomic=true",
+    }))
+}
+
+/// Test seam for [`non_atomic_restore_refusal_body`].
+pub(crate) fn non_atomic_restore_refusal_body_for_test(
+    atomic_supported: bool,
+    query: Option<&str>,
+) -> Option<serde_json::Value> {
+    non_atomic_restore_refusal_body(atomic_supported, query)
+}
+
 async fn handle_restore(
     state: &AdminState,
     actor: &AuditActor,
@@ -12681,6 +12876,13 @@ async fn handle_restore(
         if let Err(unsupported) = db.ensure_atomic_batch_supported() {
             return Ok(atomic_batch_unsupported_response(&unsupported));
         }
+    } else if let Some(body) =
+        non_atomic_restore_refusal_body(db.ensure_atomic_batch_supported().is_ok(), query)
+    {
+        // Without multi-document transactions the import below writes
+        // proxies and their plugins in separate steps; refuse before
+        // anything is deleted unless the operator accepted that window.
+        return Ok(json_response(StatusCode::CONFLICT, &body));
     }
     // Phase 1: Parse the body straight into typed structs before deleting
     // anything. `from_json_object_slice` forces the JSON-object branch, and

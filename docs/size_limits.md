@@ -345,15 +345,15 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 
 | Field | Limit | Description |
 |-------|-------|-------------|
-| `name` | 255 chars | Optional proxy name |
-| `listen_path` | 500 chars | Path prefix, `=/` exact path, or `~` regex (e.g., `~^/api/v\d+`) |
-| `backend_host` | 255 chars | Backend hostname (matches DNS spec max of 253) |
-| `backend_path` | 2048 chars | Backend path prefix |
-| `hosts` | 100 entries, 253 chars each | Hostname list with format validation |
+| `name` | 255 UTF-8 bytes | Optional proxy name |
+| `listen_path` | 500 UTF-8 bytes | Path prefix, `=/` exact path, or `~` regex (e.g., `~^/api/v\d+`) |
+| `backend_host` | 255 UTF-8 bytes | Backend hostname (matches DNS spec max of 253) |
+| `backend_path` | 2048 UTF-8 bytes | Backend path prefix |
+| `hosts` | 100 entries, 253 UTF-8 bytes each | Hostname list with format validation |
 | `backend_connect_timeout_ms` | 1–86,400,000 | Connect timeout (max 24 hours) |
 | `backend_read_timeout_ms` | 0–86,400,000 | Read timeout (0 = disabled, max 24 hours) |
 | `backend_write_timeout_ms` | 0–86,400,000 | Write timeout (0 = disabled, max 24 hours) |
-| `dns_override` | 255 chars | DNS resolution override |
+| `dns_override` | 255 UTF-8 bytes | DNS resolution override |
 | `dns_cache_ttl_seconds` | 1–86,400 | DNS cache TTL (max 24 hours) |
 | `pool_idle_timeout_seconds` | 1–3,600 | Connection pool idle timeout (max 1 hour) |
 | `pool_tcp_keepalive_seconds` | 1–86,400 | TCP keepalive interval |
@@ -364,9 +364,9 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `pool_http2_max_frame_size` | 16,384–1,048,576 | HTTP/2 frame size (16 KiB – 1 MiB) |
 | `pool_http2_max_concurrent_streams` | 1–2,147,483,647 | HTTP/2 max concurrent streams |
 | `pool_http3_connections_per_backend` | 1–256 | QUIC connections per backend |
-| `backend_tls_client_cert_path` | 4096 chars | mTLS client certificate path |
-| `backend_tls_client_key_path` | 4096 chars | mTLS client key path |
-| `backend_tls_server_ca_cert_path` | 4096 chars | Custom CA bundle path |
+| `backend_tls_client_cert_path` | 4096 UTF-8 bytes | mTLS client certificate path |
+| `backend_tls_client_key_path` | 4096 UTF-8 bytes | mTLS client key path |
+| `backend_tls_server_ca_cert_path` | 4096 UTF-8 bytes | Custom CA bundle path |
 | `allowed_methods` | Valid HTTP methods | Must be GET, POST, PUT, PATCH, DELETE, HEAD, OPTIONS, TRACE, or CONNECT |
 | `udp_idle_timeout_seconds` | 1–3,600 | UDP session idle timeout (max 1 hour) |
 
@@ -374,8 +374,8 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 
 | Field | Limit | Description |
 |-------|-------|-------------|
-| `username` | 255 chars | Consumer username |
-| `custom_id` | 255 chars | Optional custom identifier |
+| `username` | 255 UTF-8 bytes | Consumer username |
+| `custom_id` | 255 UTF-8 bytes | Optional custom identifier |
 | `credentials` (total JSON) | 64 KiB | Total serialized size of credentials object |
 | `credentials` (per value) | 4096 chars | Individual credential string values |
 | `credentials.jwt.secret` | min 32 non-whitespace chars | JWT secrets must contain at least 32 non-whitespace characters |
@@ -385,30 +385,30 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 
 | Field | Limit | Description |
 |-------|-------|-------------|
-| `name` | 255 chars | Optional upstream name |
-| `hash_on` | 255 chars | Consistent hashing key source (`ip`, `header:<name>`, `cookie:<name>`) |
-| `hash_on_cookie_config.path` | 2048 chars | Cookie `Path` attribute |
-| `hash_on_cookie_config.domain` | 253 chars | Cookie `Domain` attribute |
+| `name` | 255 UTF-8 bytes | Optional upstream name |
+| `hash_on` | 255 UTF-8 bytes | Consistent hashing key source (`ip`, `header:<name>`, `cookie:<name>`) |
+| `hash_on_cookie_config.path` | 2048 UTF-8 bytes | Cookie `Path` attribute |
+| `hash_on_cookie_config.domain` | 253 UTF-8 bytes | Cookie `Domain` attribute |
 | `hash_on_cookie_config.ttl_seconds` | ≤ 86,400 | Cookie `Max-Age` in seconds |
 | `hash_on_cookie_config.same_site` | `Strict` / `Lax` / `None` | Cookie `SameSite` attribute |
 | `targets` | 1000 entries | Maximum targets per upstream |
-| `targets[].host` | 255 chars | Target hostname |
+| `targets[].host` | 255 UTF-8 bytes | Target hostname |
 | `targets[].port` | ≥ 1 | Target port (non-zero) |
 | `targets[].weight` | 1–65,535 | Target weight |
-| `targets[].path` | 2048 chars | Optional per-target backend path override |
-| `targets[].tags` | 50 entries, 255 chars key/value | Target metadata tags; operator-provided keys beginning with reserved `mesh.` are rejected |
+| `targets[].path` | 2048 UTF-8 bytes | Optional per-target backend path override |
+| `targets[].tags` | 50 entries, 255 UTF-8 bytes key/value | Target metadata tags; operator-provided keys beginning with reserved `mesh.` are rejected |
 
 ### Upstream Health Check Fields
 
 | Field | Limit | Description |
 |-------|-------|-------------|
-| `active.http_path` | 2048 chars | Health check probe path |
+| `active.http_path` | 2048 UTF-8 bytes | Health check probe path |
 | `active.interval_seconds` | 1–3,600 | Probe interval (max 1 hour) |
 | `active.timeout_ms` | 1–86,400,000 | Probe timeout |
 | `active.healthy_threshold` | 1–10,000 | Healthy transition threshold |
 | `active.unhealthy_threshold` | 1–10,000 | Unhealthy transition threshold |
 | `active.healthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
-| `active.udp_probe_payload` | 2048 chars | UDP probe hex payload |
+| `active.udp_probe_payload` | 2048 UTF-8 bytes | UDP probe hex payload |
 | `passive.unhealthy_status_codes` | 500 entries, 100–599 | Valid HTTP status code range |
 | `passive.unhealthy_threshold` | 1–10,000 | Failure threshold |
 | `passive.unhealthy_window_seconds` | 1–86,400 | Sliding window duration |
@@ -437,21 +437,23 @@ Beyond request/response size limits, the Admin API enforces validation on all co
 | `mesh.port` | 1–65,535 | Optional mesh service port |
 | `mesh.poll_interval_seconds` | 1–3,600 | Mesh snapshot poll interval |
 
-These string ceilings are measured in **UTF-8 bytes** (Rust `str::len()`, which the
-config validator compares against the limit), not characters: 128 `é` characters
-occupy 256 bytes and exceed a 255-byte ceiling despite containing 128
-characters; ASCII values have equal byte and character counts. The validator's
-diagnostic message labels the bound as "characters" while enforcing the byte
-count. Other field or provider grammar (for example DNS/Kubernetes/Consul name
-syntax) can independently restrict valid values.
+These string ceilings, like every "UTF-8 bytes" limit in the tables above, are
+measured in **UTF-8 bytes** (Rust `str::len()`, which the config validator
+compares against the limit), not characters: 128 `é` characters occupy 256
+bytes and exceed a 255-byte ceiling despite containing 128 characters; ASCII
+values have equal byte and character counts. The validator's diagnostic names
+the same unit, for example `username must not exceed 255 bytes (UTF-8) (got 400
+bytes)`. Limits still given in "chars" (credential values and credential type
+keys) count Unicode characters. Other field or provider grammar (for example
+DNS/Kubernetes/Consul name syntax) can independently restrict valid values.
 
 ### Plugin Config Fields
 
 | Field | Limit | Description |
 |-------|-------|-------------|
-| `plugin_name` | 255 chars | Plugin name |
+| `plugin_name` | 255 UTF-8 bytes | Plugin name |
 | `config` (JSON size) | 1 MiB | Maximum serialized config size (14 MiB for `openapi_validator` and for an `mcp_gateway` that declares an OpenAPI bridge server — an object-valued `servers.*.openapi` block; upstream-only `mcp_gateway` configs and `mcp_gateway` configs without such a block keep the ordinary budget) |
-| `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape) |
+| `config` (nesting depth) | 10 levels | Maximum JSON nesting (64 for `openapi_validator` and for an `mcp_gateway` with the same OpenAPI bridge-server shape). `body_validator`'s `json_schema` and `response_json_schema` are bounded by the plugin's own 32-level schema audit instead (34 levels counted from `config`); its other fields keep 10 |
 
 ### Circuit Breaker Fields
 
