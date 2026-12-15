@@ -307,8 +307,13 @@ namespace share one legacy secret. Use a different value for each namespace: a
 DP holding a legacy HS256 secret is a signing authority, so distributing one
 value across regional namespaces defeats their credential isolation.
 Multi-namespace CPs require a trust bundle instead. The admin secret below is
-shown shared only because this example intentionally permits cross-region admin
-management:
+shared among the **control planes** only because this example intentionally
+permits cross-region admin management. Data planes do not receive it: the admin
+secret is a signing authority that mints fleet-global admin tokens every CP
+accepts, so a DP holding it would let one compromised edge node take over every
+region. DPs leave `FERRUM_ADMIN_JWT_SECRET` unset (their read-only admin API
+then generates a random key); to query a DP, give the DP tier a
+`FERRUM_ADMIN_JWT_VIEWER_SECRET` that no CP uses:
 
 ```bash
 # Generate one DP signing secret per namespace; distribute each only to that
@@ -347,7 +352,6 @@ FERRUM_NAMESPACE=us-east
 FERRUM_DP_CP_GRPC_URLS=https://cp-east:50051,https://cp-east-standby:50051
 FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS=300
 FERRUM_CP_DP_GRPC_JWT_SECRET=$GRPC_JWT_SECRET_US_EAST
-FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT_SECRET
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem
 ```
 
@@ -375,7 +379,6 @@ FERRUM_NAMESPACE=us-west
 FERRUM_DP_CP_GRPC_URLS=https://cp-west:50051,https://cp-west-standby:50051
 FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS=300
 FERRUM_CP_DP_GRPC_JWT_SECRET=$GRPC_JWT_SECRET_US_WEST
-FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT_SECRET
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem
 ```
 
@@ -428,7 +431,6 @@ FERRUM_MODE=dp
 FERRUM_NAMESPACE=us-east
 FERRUM_DP_CP_GRPC_URLS=https://cp-east:50051,https://cp-east-standby:50051
 FERRUM_CP_DP_GRPC_JWT_SECRET=$GRPC_JWT_SECRET_US_EAST
-FERRUM_ADMIN_JWT_SECRET=$ADMIN_JWT_SECRET
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem
 ```
 
