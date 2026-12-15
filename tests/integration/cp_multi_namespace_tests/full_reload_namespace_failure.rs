@@ -9,22 +9,31 @@ use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use ferrum_edge::_test_support::{
+    is_config_validation_rejection, is_poll_validation_rejection, is_row_decode_rejection,
+    row_decode_rejection_error,
+};
 use ferrum_edge::config::db_backend::FullConfigLoadPurpose;
 use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::grpc::configsync_lifecycle::CpConfigSourceFreshness;
 use ferrum_edge::grpc::cp_server::CpScope;
 use ferrum_edge::modes::control_plane::{
-    CpFullLoadSource, cp_full_reload_error_failed_namespaces, cp_full_reload_error_read_namespaces,
-    load_full_config_multi_with_sequence_for_test, record_full_reload_rejection_namespace_failures,
+    CpFullLoadSource, CpFullReloadError, cp_full_reload_error_failed_namespaces,
+    cp_full_reload_error_read_namespaces, load_full_config_multi_with_sequence_for_test,
+    record_full_reload_rejection_namespace_failures,
 };
+use ferrum_edge::startup::sanitize_startup_cause;
 
 const REJECTED: &str = "rejected";
+const ROW_DECODE_REJECTED: &str = "row-decode-rejected";
 const LOAD_FAILS: &str = "load-fails";
 const BOUNDARY_FAILS: &str = "boundary-fails";
 
 /// `REJECTED` serves a snapshot that references a missing upstream (CP
-/// validation rejects it), any namespace starting with `LOAD_FAILS` cannot be read, `BOUNDARY_FAILS`
-/// cannot report its change-sequence boundary, and any other namespace loads.
+/// validation rejects it), `ROW_DECODE_REJECTED` fails SQL row decoding with a
+/// typed `RowDecodeRejection`, any namespace starting with `LOAD_FAILS` cannot
+/// be read, `BOUNDARY_FAILS` cannot report its change-sequence boundary, and
+/// any other namespace loads.
 struct ScriptedSource;
 
 fn snapshot(namespace: &str, valid: bool) -> GatewayConfig {
@@ -52,6 +61,13 @@ impl CpFullLoadSource for ScriptedSource {
         namespace: &str,
         _purpose: FullConfigLoadPurpose,
     ) -> Result<GatewayConfig, anyhow::Error> {
+        if namespace == ROW_DECODE_REJECTED {
+            return Err(row_decode_rejection_error(
+                "proxy",
+                Some("p-bad"),
+                "invalid JSON in hosts column: unexpected token \"secret-scalar\"",
+            ));
+        }
         if namespace.starts_with(LOAD_FAILS) {
             anyhow::bail!("connection reset while reading the namespace");
         }
@@ -72,7 +88,7 @@ impl CpFullLoadSource for ScriptedSource {
     fn forget_consumer_quarantine_state(&self, _namespace: &str) {}
 }
 
-async fn reload(namespaces: &[&str]) -> Result<Vec<String>, anyhow::Error> {
+async fn reload(namespaces: &[&str]) -> Result<Vec<String>, CpFullReloadError> {
     let namespaces: Vec<String> = namespaces.iter().map(|ns| ns.to_string()).collect();
     let scope = CpScope::Set(namespaces.iter().cloned().collect());
     load_full_config_multi_with_sequence_for_test(
@@ -87,12 +103,13 @@ async fn reload(namespaces: &[&str]) -> Result<Vec<String>, anyhow::Error> {
     .map(|outcome| outcome.refreshed_namespaces)
 }
 
-fn is_validation_rejection(error: &anyhow::Error) -> bool {
-    error.chain().any(|cause| {
-        cause
+fn is_validation_rejection(error: &CpFullReloadError) -> bool {
+    is_config_validation_rejection(&error.error)
+        && is_poll_validation_rejection(&error.error)
+        && error
+            .error
             .to_string()
             .contains("configuration validation failed")
-    })
 }
 
 #[tokio::test]
@@ -172,8 +189,84 @@ async fn pure_rejection_and_pure_connectivity_failures_carry_no_namespace_list()
     let error = reload(&[LOAD_FAILS, "load-fails-too"])
         .await
         .expect_err("a load failure is an error");
+    assert!(!is_poll_validation_rejection(&error.error));
     assert!(!is_validation_rejection(&error));
     assert!(cp_full_reload_error_failed_namespaces(&error).is_empty());
+    assert!(cp_full_reload_error_read_namespaces(&error).is_empty());
+}
+
+#[tokio::test]
+async fn single_namespace_row_decode_rejection_preserves_display_cause_and_downcast() {
+    let error = reload(&[ROW_DECODE_REJECTED])
+        .await
+        .expect_err("single-namespace row decode failure must return a rejection");
+    assert!(
+        is_row_decode_rejection(&error.error),
+        "RowDecodeRejection downcast must survive full-reload error reporting"
+    );
+    assert!(is_poll_validation_rejection(&error.error));
+    assert!(cp_full_reload_error_failed_namespaces(&error).is_empty());
+    assert_eq!(
+        cp_full_reload_error_read_namespaces(&error),
+        [ROW_DECODE_REJECTED]
+    );
+
+    // Top-level Display (used by `to_string()` / `sanitize_startup_cause` in
+    // `apply_config_validation_rejection`) must keep the #2997 row id and
+    // decode reason instead of being replaced by a namespace-count wrapper.
+    let display = error.error.to_string();
+    assert!(
+        display.contains("SQL row decode rejected"),
+        "expected row decode prefix in Display: {display}"
+    );
+    assert!(
+        display.contains("p-bad"),
+        "expected row id in Display: {display}"
+    );
+    assert!(
+        display.contains("invalid JSON in hosts column"),
+        "expected decode reason in Display: {display}"
+    );
+    assert_eq!(error.to_string(), display);
+
+    let logged = sanitize_startup_cause(&error.error, &[]);
+    assert!(
+        logged.contains("SQL row decode rejected")
+            && logged.contains("invalid JSON in hosts column"),
+        "sanitized poll rejection log must retain the decode reason: {logged}"
+    );
+    assert!(
+        !logged.contains("secret-scalar"),
+        "sanitize_startup_cause must still redact quoted scalar values: {logged}"
+    );
+}
+
+#[tokio::test]
+async fn boundary_failed_and_single_row_decode_rejection_preserves_cause_and_freshness() {
+    let error = reload(&[ROW_DECODE_REJECTED, BOUNDARY_FAILS])
+        .await
+        .expect_err("single surviving namespace hitting row decode must reject");
+    assert!(is_row_decode_rejection(&error.error));
+    assert!(is_poll_validation_rejection(&error.error));
+    assert_eq!(
+        cp_full_reload_error_failed_namespaces(&error),
+        [BOUNDARY_FAILS]
+    );
+    assert_eq!(
+        cp_full_reload_error_read_namespaces(&error),
+        [ROW_DECODE_REJECTED]
+    );
+
+    let display = error.error.to_string();
+    assert!(
+        display.contains("p-bad") && display.contains("invalid JSON in hosts column"),
+        "expected row id and decode reason in Display: {display}"
+    );
+    let logged = sanitize_startup_cause(&error.error, &[]);
+    assert!(
+        logged.contains("invalid JSON in hosts column") && !logged.contains("secret-scalar"),
+        "sanitized log must retain decode reason while redacting quoted values: {logged}"
+    );
 }
 
 #[tokio::test]
