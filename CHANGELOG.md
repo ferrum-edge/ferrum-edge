@@ -338,6 +338,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
+
 - **BREAKING: `FERRUM_ACME_AUTO_RENEW_ENABLED=true` is refused on a build
   without the `acme` Cargo feature (issue #7705).** Such a binary has no ACME
   renewal scheduler. In `database`, `file` and `dp` modes the flag used to
