@@ -33,6 +33,57 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some refuse a
+configuration that 1.1.1 accepted; check each section before upgrading.
+
+### ACME auto-renew is refused on a build without the `acme` feature (#7705)
+
+**Who is affected:** every `database`, `file` or `dp` deployment that sets
+`FERRUM_ACME_AUTO_RENEW_ENABLED=true` (in the environment, a chart value or
+`ferrum.conf`) and runs a binary built without the optional `acme` Cargo
+feature. Every published release image and binary, including the `-ebpf` and
+`-ebpf-tools` variants, is built without it. Such a binary has no ACME renewal
+scheduler: up to 1.1.1 it logged one WARN at startup and renewed nothing. It
+now **refuses to start**. `ferrum-edge validate` exits non-zero with:
+
+```text
+Validation error: Settings validation failed: FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; this binary was built without it, so it has no renewal scheduler and certificates would silently stop renewing
+```
+
+and `ferrum-edge run` logs the same message after `Configuration error:` and
+exits with status `1` before binding any listener. Other modes already refused
+the flag (#7251);
+on a build without `acme` they now report this message instead.
+
+**How to check before upgrading:** look for the flag wherever the gateway's
+settings come from, for example:
+
+```bash
+env | grep FERRUM_ACME_AUTO_RENEW_ENABLED
+grep -n FERRUM_ACME_AUTO_RENEW_ENABLED /path/to/ferrum.conf
+kubectl get deploy,sts,ds,configmap -A -o yaml | grep -n -A1 FERRUM_ACME_AUTO_RENEW_ENABLED
+```
+
+or run the new binary's `ferrum-edge validate` with the production settings
+(same environment and `-s`/`FERRUM_CONF_PATH` file) and look for the message
+above.
+
+**How to fix:** on a published image, remove `FERRUM_ACME_AUTO_RENEW_ENABLED`
+or set it to `false`. Nothing changes at runtime, because those images never
+renewed anything with it; keep renewing `acme://` certificates out of band and
+re-import them. A build with the feature
+(`docker build --build-arg FEATURES=acme,cloud-secrets .` or
+`cargo build --release --features acme,cloud-secrets`; see
+[configuration.md](configuration.md#tls-material-sources)) accepts the flag and
+runs the scheduler, but the scheduler renews only certificates that carry an
+ACME account whose credentials Ferrum has stored (in `acme-accounts.json` or on
+a previous order for that certificate) and skips the rest, for example
+certificates imported without their account. Keep the external renewal in
+place until the acme build has renewed each certificate (see
+[admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
@@ -284,6 +335,10 @@ with no plan record is read as plan version 0. Rebuild-and-restore is still the
 only supported upgrade path for MongoDB, because 1.0.0 rejects stored documents
 that carry removed or unknown keys (see the sections below) and no in-place
 conversion exists. Do not rely on an un-rebuilt 0.9.x MongoDB database.
+A standalone MongoDB target (no `FERRUM_MONGO_REPLICA_SET`) refuses the
+unconditional restore with `409` unless it also carries
+`&confirm_non_atomic=true`; under the freeze no live node polls it, which is
+what that flag asserts.
 
 From 1.0.0 onward, later releases ship schema changes as forward migrations
 (`V002`+) and MongoDB index changes as new index-plan versions, and each
@@ -1487,11 +1542,17 @@ FERRUM_MODE=dp \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
   FERRUM_PROXY_HTTP_PORT=8100 \
   FERRUM_ADMIN_HTTP_PORT=9200 \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
 Verify the test DP receives the full config snapshot and proxies traffic correctly.
+
+The DP examples here set no `FERRUM_ADMIN_JWT_SECRET`: a data plane's admin
+API is read-only and generates a random primary key when the secret is unset.
+Never give a DP the control plane's admin secret, which signs admin tokens the
+CP accepts. A build that still requires the variable in `dp` mode needs a
+DP-only random value instead (see
+[cp_dp_mode.md](cp_dp_mode.md#dp-admin-credentials)).
 
 #### 3. Upgrade the production CP
 
@@ -1530,7 +1591,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp-host:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
@@ -1555,7 +1615,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp1:50051,https://cp2:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 

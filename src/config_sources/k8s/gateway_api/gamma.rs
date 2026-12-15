@@ -1346,10 +1346,14 @@ fn finalize_group(
             && !is_coexisting_private_vs
             && existing.listen_path.as_deref() == Some("/")
             && existing.listen_port.is_none()
-            && existing
-                .hosts
-                .iter()
-                .any(|host| canonical_hosts.contains(&canonical_host(host)))
+            // A catch-all (hostless) proxy on `/` overlaps every host: the
+            // data plane refuses it beside this route's proxy as a whole
+            // snapshot.
+            && (existing.hosts.is_empty()
+                || existing
+                    .hosts
+                    .iter()
+                    .any(|host| canonical_hosts.contains(&canonical_host(host))))
     });
     if occupied {
         record_serving_parents(

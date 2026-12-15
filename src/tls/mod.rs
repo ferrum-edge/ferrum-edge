@@ -2082,6 +2082,24 @@ pub(crate) fn load_mesh_tls_config_with_identity_and_client_ca_bytes(
             // operator-CA path below; the `crls` arg here applies only to that
             // operator-CA fallback for deployments without gateway SVID material.
             if let Some(verifier) = spiffe_client_verifier {
+                // The caller's `Required` decision must be the one rustls
+                // enforces. A verifier that does not request and mandate client
+                // auth would let a cert-less client complete the handshake, so
+                // refuse the mismatch instead of serving it (the EgressGateway
+                // PERMISSIVE escalation was once lost exactly this way).
+                if client_auth == MeshClientAuth::Required
+                    && !(rustls::server::danger::ClientCertVerifier::offer_client_auth(
+                        verifier.as_ref(),
+                    ) && rustls::server::danger::ClientCertVerifier::client_auth_mandatory(
+                        verifier.as_ref(),
+                    ))
+                {
+                    return Err(anyhow::anyhow!(
+                        "Mesh mTLS Required client auth was paired with a client certificate \
+                         verifier that admits clients without a certificate; refusing to build \
+                         a listener that would not require the client certificate"
+                    ));
+                }
                 spiffe_verifier_installed = true;
                 info!(
                     mesh_client_auth = ?client_auth,
