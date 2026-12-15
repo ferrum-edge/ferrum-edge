@@ -887,9 +887,10 @@ nodeAgent:
       initialDelaySeconds: 2
       periodSeconds: 5
       override: {}
-  # Default to fail because the published Ferrum image is distroless and does
-  # not include /bin/sh, iptables, or ip6tables. Set to `iptables` only when
-  # running a custom node-agent image that provides those binaries.
+  # A node that fails the eBPF kernel probe refuses node-agent startup. `iptables`
+  # is deprecated and no longer keeps a degraded node serving: it only removes
+  # stale Ferrum host capture rules an earlier release left behind (needs
+  # /bin/sh and iptables, e.g. the -ebpf-tools image), then refuses like `fail`.
   fallbackMode: fail
   capture:
     includeCidrs: "0.0.0.0/0"
