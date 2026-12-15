@@ -592,6 +592,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provider replaces a same-named provider from another source) and withdraws
   them with the policy.
 
+- **A mesh data plane lists the namespace it serves (#7822).** On
+  `FERRUM_MODE=mesh`, `GET /namespaces` returned an empty list and
+  `GET /namespaces/{name}` returned `404` for the namespace the process serves,
+  although `/health` reported it and `/proxies` returned its resources. The
+  config built from a mesh slice now records the slice's namespace (falling
+  back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
+  mode already did for theirs.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

@@ -4749,10 +4749,26 @@ fn unprepared_gateway_config_from_mesh_slice(
     let (route_proxies, route_upstreams, plugin_configs) = decode_http_route_set(slice, runtime)?;
     proxies.extend(route_proxies);
     upstreams.extend(route_upstreams);
+    // A mesh data plane serves exactly one namespace: the slice's, or the
+    // process `FERRUM_NAMESPACE` when a slice arrives without one. Publish it
+    // so the admin namespace registry (`GET /namespaces`,
+    // `GET /namespaces/{name}`) agrees with `/health` and the materialized
+    // resources, as the file loader and the CP's per-namespace DP config do
+    // (issue #7822).
+    let served_namespace = match slice.namespace.trim() {
+        "" => runtime.namespace.trim(),
+        namespace => namespace,
+    };
+    let known_namespaces = if served_namespace.is_empty() {
+        Vec::new()
+    } else {
+        vec![served_namespace.to_string()]
+    };
     let config = GatewayConfig {
         proxies,
         upstreams,
         plugin_configs,
+        known_namespaces,
         mesh: Some(Box::new(MeshConfig {
             workloads,
             services,

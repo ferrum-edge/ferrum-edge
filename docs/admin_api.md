@@ -1205,6 +1205,8 @@ Writing a proxy (or other resource) with a new `X-Ferrum-Namespace` still isolat
 
 `GET /namespaces` stays a paginated list of **name strings** (`data: string[]`) so existing clients, including Ferrum Foundry, do not break. The list is the union of registry names and derived resource names, so nothing disappears during rollout and empty tenants appear. Viewer and operator may list and get; create, rename, and delete require `admin`. File mode and other read-only topologies return `403` on writes.
 
+Without a database, the list (and `GET /namespaces/{name}`) comes from the loaded configuration: `file` mode lists the document's namespaces, a `dp` lists the namespace its control plane serves it, and a `mesh` data plane lists the namespace of its mesh slice (the one `/health` reports as `namespace.active`).
+
 ```bash
 # List (string[] envelope — unchanged for existing clients)
 curl -H "Authorization: Bearer $TOKEN" http://localhost:9000/namespaces
