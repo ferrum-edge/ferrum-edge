@@ -885,8 +885,11 @@ async fn build_sender_for_addr(
             "udp_logging: DTLS enabled but admission-cached material is missing".to_string()
         })?;
         let connect_timeout_ms = cfg.dtls_connect_timeout_ms.load(Ordering::Relaxed);
+        let config = crate::dtls::dtls_client_config_builder(dimpl::Config::builder())
+            .build()
+            .map_err(|error| format!("udp_logging: failed to build DTLS config: {error}"))?;
         let params = crate::dtls::BackendDtlsParams {
-            config: Arc::new(dimpl::Config::default()),
+            config: Arc::new(config),
             certificate: material.certificate.clone(),
             server_name: material.server_name.clone(),
             server_cert_verifier: material.server_cert_verifier.clone(),

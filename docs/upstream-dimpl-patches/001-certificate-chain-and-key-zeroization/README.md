@@ -38,6 +38,21 @@ Upstream fixed this in
 released in 0.7.0; this copy backports it because the chain and zeroization
 changes keep Ferrum on 0.6.1.
 
+Published 0.6.1's auto-sense client (`Dtls::new_auto`, which Ferrum's backend
+DTLS client uses) also changes its offer when a server asks for a cookie
+(issue #7646). After a HelloVerifyRequest the retried ClientHello carries only
+the DTLS 1.2 cipher suites instead of the hybrid hello's DTLS 1.3 + 1.2 list,
+which RFC 6347 §4.2.1 forbids. After a HelloRetryRequest it drops the DTLS 1.2
+suites and extensions and shrinks `supported_versions`, which RFC 8446 §4.1.2
+forbids, and a cookie-only HelloRetryRequest also makes it send a new key
+share. pion/dtls v3.1.16 and v4.0.3 reject the changed retry with
+`illegal_parameter` ("client hello changed after hello verify request"), so
+current pion backends were unreachable even with SRTP configured. Upstream fixed
+this in [algesten/dimpl#184](https://github.com/algesten/dimpl/pull/184)
+(released in 0.8.0), which relies on
+[algesten/dimpl#163](https://github.com/algesten/dimpl/pull/163) (released in
+0.7.4) to keep the key share on a cookie-only retry; this copy backports both.
+
 No compatible upstream release provides both full-chain transport and
 drop-time key clearing, so a gateway-only wrapper cannot establish either
 security boundary: `dimpl` itself owns the fallback credential and wire
@@ -71,6 +86,18 @@ The patch:
   `require_client_certificate` and Ferrum's certificate verification
   unchanged (dimpl has no configured CA names to advertise, so omission is
   the only valid encoding);
+- backports upstream algesten/dimpl#184 (except its `CHANGELOG.md` line,
+  adapted to 0.6.1's constructor signatures): `HybridClientHello` keeps its
+  cipher suites, extensions and MTU, `Client12::new_from_hybrid` and
+  `Client13::new_from_hybrid` retain it until the ServerHello, and a cookie
+  retry re-serializes that offer with only the cookie (plus, after a
+  HelloRetryRequest that selects a group, the key share) changed. A
+  HelloVerifyRequest retry drops `supported_versions` and `key_share`, as
+  upstream does. Its `tests/auto_client_retry.rs` is carried as the
+  `tests/auto/client_retry.rs` module of the existing `auto` test target;
+- backports upstream algesten/dimpl#163's source change (its wolfSSL test is not
+  carried): a DTLS 1.3 client keeps its key exchange on a cookie-only
+  HelloRetryRequest and generates a new one only when the retry selects a group;
 - passes a `DtlsCertificateChain` to `Engine::new` in the inline
   `dtls13::engine` test helper, so the crate's `--lib` test target compiles
   against the constructor signature this patch changed; and
@@ -147,8 +174,9 @@ serializers.
 including source, tests, README, changelog, both licenses, and
 `.cargo_vcs_info.json`. `dimpl-0.6.1-ferrum.patch` is the unified diff against
 the unmodified registry package and also creates Cargo's non-source
-`.cargo-ok` cache marker, so applying it reproduces the complete governed
-vendor directory. The committed crate-local `Cargo.lock` pins the dependency
+`.cargo-ok` cache marker. Applying it and then patch 002's
+`dimpl-0.6.1-offer-srtp.patch` reproduces the complete governed vendor
+directory. The committed crate-local `Cargo.lock` pins the dependency
 graph for the hosted standalone credential-security regression (`cargo test
 --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml ...`).
 `VENDOR_INTEGRITY.sha256` records the LF-normalized digest of every governed
@@ -169,6 +197,8 @@ printf '%s  %s\n' \
 tar -xzf "$audit_dir/dimpl-0.6.1.crate" -C "$audit_dir"
 patch -d "$audit_dir/dimpl-0.6.1" -p1 \
   < docs/upstream-dimpl-patches/001-certificate-chain-and-key-zeroization/dimpl-0.6.1-ferrum.patch
+patch -d "$audit_dir/dimpl-0.6.1" -p1 \
+  < docs/upstream-dimpl-patches/002-optional-use-srtp-offer/dimpl-0.6.1-offer-srtp.patch
 diff -rq "$audit_dir/dimpl-0.6.1" vendor/dimpl-0.6.1-ferrum-patched
 ```
 
@@ -209,6 +239,19 @@ MIT/Apache-2.0 license is already allowed.
   client's `Connected` proves, and still never be delivered through
   `accept()` or relayed. The vendored client tolerates the empty list, so the
   vendored-client tests cannot catch this regression on their own.
+- `vendor/dimpl-0.6.1-ferrum-patched/tests/auto/client_retry.rs` (upstream's
+  #184 regression, run by the `Vendored Patch Regressions` CI job with
+  `cargo test --manifest-path vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml --test auto client_retry`)
+  feeds a crafted HelloVerifyRequest and HelloRetryRequest (cookie-only and
+  group-selecting) to `new_auto`, `new_12` and `new_13` clients and requires
+  the retry to keep the first hello's version, random, session ID, cipher
+  suites and compression, and (after a HelloRetryRequest) every extension
+  except cookie, padding and a requested key share. Before the backport the
+  `new_auto` cases fail on the changed cipher-suite list.
+- `tests/integration/dtls_integration_tests.rs`
+  `test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request`
+  checks the same HelloVerifyRequest property through Ferrum's real backend
+  client (and patch 002's `use_srtp` omission).
 - `tests/integration/dtls_integration_tests.rs` configures
   root → intermediate → leaf, trusts only the root, and completes a real
   Ferrum handshake because the intermediate is transmitted.
@@ -230,14 +273,18 @@ Retire the vendor copy only after a compatible upstream release:
 4. preserves Ferrum's supported ECDSA P-256/P-384 and constructor APIs.
 
 Any such release already contains the #153 `CertificateRequest` fix (0.7.0
-and later), so the backport adds no retirement condition of its own.
+and later), the #163 key-share fix (0.7.4 and later) and the #184 retry fix
+(0.8.0 and later), so the backports add no retirement condition of their own.
+Patch 002 (`use_srtp` offer) shares this vendor directory and has its own
+retirement condition; see
+[its README](../002-optional-use-srtp-offer/README.md).
 
 Then remove the `[patch.crates-io]` rows (root `Cargo.toml`, `fuzz/Cargo.toml`
 and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles while
 the vendor copy still exists, then remove the vendor directory, its
 `vendor/VENDOR_INTEGRITY.sha256` entries and `GOVERNED_VENDOR_LOCKFILES`
-allowlist entry, the `Vendored Patch Regressions` CI step, the inventory row in
-`docs/dependency-policy.md`, and the entry in
+allowlist entry, the dimpl `Vendored Patch Regressions` CI steps, the inventory rows in
+`docs/dependency-policy.md`, and the entries in
 `docs/vendored-patch-lifecycle.json`. Keep the Ferrum interoperability tests
 against the upstream release.
 
