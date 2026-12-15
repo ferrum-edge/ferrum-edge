@@ -672,6 +672,39 @@
       ]
     },
     {
+      "id": "tungstenite-006-client-subprotocol-verification",
+      "label": "tungstenite client subprotocol verification per RFC 6455",
+      "crate": "tungstenite",
+      "vendored_version": "0.29.0",
+      "vendor_path": "vendor/tungstenite-0.29.0-ferrum-patched",
+      "docs_path": "docs/upstream-tungstenite-patches/",
+      "owner": "@jeremyjpj0916",
+      "owner_github": "jeremyjpj0916",
+      "reason": "Upstream fails a 101 that selects none of the offered subprotocols and reads the offer from the first field line only, so a client-chosen Sec-WebSocket-Protocol turned a valid backend 101 into a gateway 502 charged to the circuit breaker.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "snapview/tungstenite-rs",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Upstream accepts a 101 without a selected subprotocol and reads the offer from every Sec-WebSocket-Protocol field line.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "vendor/tungstenite-0.29.0-ferrum-patched (subprotocol)",
+        "tests/unit/gateway_core/websocket_backend_tests.rs::connect_websocket_backend_accepts_offer_the_backend_does_not_select",
+        "tests/unit/gateway_core/websocket_backend_tests.rs::connect_websocket_backend_reads_the_offer_from_every_field_line",
+        "tests/functional/functional_websocket_test.rs::test_websocket_unselected_subprotocol_offer_is_not_a_backend_failure"
+      ]
+    },
+    {
       "id": "tokio-tungstenite-001-lossless-takeover",
       "label": "tokio-tungstenite lossless raw takeover",
       "crate": "tokio-tungstenite",
