@@ -1,5 +1,6 @@
 //! Tests for ai_prompt_shield plugin
 
+use base64::Engine;
 use ferrum_edge::plugins::{
     HTTP_ONLY_PROTOCOLS, Plugin, PluginResult, ProxyProtocol, ai_prompt_shield::AiPromptShield,
     priority,
@@ -109,11 +110,18 @@ fn test_request_buffering_covers_every_post_except_framed_grpc() {
         );
     }
 
-    // Framed gRPC-Web keeps its documented skip.
+    // An untranslated gRPC-Web label is buffered and sniffed.
     let mut framed_ctx = make_post_ctx(&ai_request("My SSN is 123-45-6789"));
     framed_ctx.headers.insert(
         "content-type".to_string(),
         "application/grpc-web".to_string(),
+    );
+    assert!(plugin.should_buffer_request_body(&framed_ctx));
+
+    // A native gRPC label (what a `grpc_web` translation stamps) keeps its skip.
+    framed_ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
     );
     assert!(!plugin.should_buffer_request_body(&framed_ctx));
 }
@@ -1541,40 +1549,680 @@ fn test_native_grpc_is_explicitly_unsupported() {
     assert!(!plugin.supported_protocols().contains(&ProxyProtocol::Grpc));
 }
 
-#[tokio::test]
-async fn test_framed_grpc_json_media_types_are_explicitly_skipped() {
-    let plugin = AiPromptShield::new(&json!({"patterns": ["email"]})).unwrap();
+/// One gRPC-Web DATA frame: flag byte, big-endian length, message.
+fn grpc_web_frame(message: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0u8];
+    frame.extend_from_slice(&(message.len() as u32).to_be_bytes());
+    frame.extend_from_slice(message);
+    frame
+}
 
-    for content_type in [
-        "application/grpc+json",
-        "application/grpc-web+json",
-        "application/grpc-web-text+json; charset=utf-8",
+#[tokio::test]
+async fn test_native_grpc_json_media_type_is_explicitly_skipped() {
+    let plugin = AiPromptShield::new(&json!({"patterns": ["email"]})).unwrap();
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
+    );
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        "\0\0\0\0\u{0012}{\"prompt\":\"a@b.com\"}".to_string(),
+    );
+    assert!(!plugin.should_buffer_request_body(&ctx));
+
+    let mut headers = ctx.headers.clone();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    // Prove the framing skip, not the method gate: the compatibility
+    // transform is given the POST marker it needs to be in scope at all.
+    headers.insert(":method".to_string(), "POST".to_string());
+    assert!(
+        plugin
+            .transform_request_body(
+                b"\0\0\0\0\x12{\"prompt\":\"a@b.com\"}",
+                Some("application/grpc+json"),
+                &headers,
+            )
+            .await
+            .is_none()
+    );
+}
+
+/// Without a `grpc_web` translation, a gRPC-Web-labelled body is buffered and
+/// judged by its bytes like any other non-JSON label: a bare JSON prompt is
+/// inspected on both hooks, while genuine frames (binary, or base64 in text
+/// mode) pass, including a frame whose length bytes read as NULs ahead of a
+/// `{` that the message's own `{` follows.
+#[tokio::test]
+async fn test_untranslated_grpc_web_label_body_is_judged_by_its_bytes() {
+    let plugin = AiPromptShield::new(&json!({"patterns": ["email"]})).unwrap();
+    let prompt = serde_json::to_vec(&ai_request("Contact alice@example.com")).unwrap();
+    // A 123-byte JSON message: its length byte is 0x7B, `{`, so the frame
+    // reads as NULs ahead of `{{`. The byte-level sniff takes that for a
+    // possible wide-encoded document; no decoder reads it as JSON.
+    let message = format!("{{\"p\":\"{}\"}}", "a".repeat(115)).into_bytes();
+    assert_eq!(message.len(), 123);
+    let binary_frame = grpc_web_frame(&message);
+    let text_frame = base64::engine::general_purpose::STANDARD
+        .encode(&binary_frame)
+        .into_bytes();
+
+    for (content_type, framed) in [
+        ("application/grpc-web", &binary_frame),
+        ("application/grpc-web+json", &binary_frame),
+        ("application/grpc-web+json; charset=utf-8", &binary_frame),
+        ("application/grpc-web-text", &text_frame),
+        ("application/grpc-web-text+json", &text_frame),
     ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+
+        // A bare JSON prompt under the label is inspected and refused.
         let mut ctx = create_test_context();
         ctx.method = "POST".to_string();
-        ctx.headers
-            .insert("content-type".to_string(), content_type.to_string());
+        ctx.headers = headers.clone();
+        assert!(
+            plugin.should_buffer_request_body(&ctx),
+            "{content_type}: an untranslated gRPC-Web body must be buffered"
+        );
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &headers, &prompt));
         ctx.metadata.insert(
             "request_body".to_string(),
-            "\0\0\0\0\u{0012}{\"prompt\":\"a@b.com\"}".to_string(),
+            String::from_utf8(prompt.clone()).unwrap(),
         );
-        assert!(!plugin.should_buffer_request_body(&ctx));
+        let mut early = headers.clone();
+        assert_reject(plugin.before_proxy(&mut ctx, &mut early).await, Some(400));
 
-        let mut headers = ctx.headers.clone();
-        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
-        // Prove the framing skip, not the method gate: the compatibility
-        // transform is given the POST marker it needs to be in scope at all.
-        headers.insert(":method".to_string(), "POST".to_string());
-        assert!(
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        assert_reject(
             plugin
-                .transform_request_body(
-                    b"\0\0\0\0\x12{\"prompt\":\"a@b.com\"}",
-                    Some(content_type),
-                    &headers,
-                )
-                .await
-                .is_none()
+                .on_final_request_body_with_context(&mut ctx, &headers, &prompt)
+                .await,
+            Some(400),
         );
+
+        // Genuine framing passes both hooks.
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body".to_string(),
+            String::from_utf8(framed.clone()).unwrap(),
+        );
+        let mut early = headers.clone();
+        assert_continue(plugin.before_proxy(&mut ctx, &mut early).await);
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        assert_continue(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, framed)
+                .await,
+        );
+    }
+
+    // The frame check is bound to the gRPC-Web label: the same NUL-led bytes
+    // under a non-gRPC label are still read as a possible wide-encoded JSON
+    // document, as before.
+    let text_headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    assert_reject(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &text_headers, &binary_frame)
+            .await,
+        None,
+    );
+}
+
+/// Whether `body` is exactly a non-empty sequence of complete uncompressed or
+/// compressed gRPC DATA frames (the shape the gRPC-Web request grammar admits).
+fn is_complete_grpc_data_frame_sequence(mut body: &[u8]) -> bool {
+    let mut frames = 0usize;
+    while !body.is_empty() {
+        let Some((header, rest)) = body.split_at_checked(5) else {
+            return false;
+        };
+        if !matches!(header[0], 0x00 | 0x01) {
+            return false;
+        }
+        let length = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
+        let Some((_, rest)) = rest.split_at_checked(length) else {
+            return false;
+        };
+        body = rest;
+        frames += 1;
+    }
+    frames > 0
+}
+
+fn reject_status(result: PluginResult) -> Option<u16> {
+    match result {
+        PluginResult::Reject { status_code, .. } => Some(status_code),
+        _ => None,
+    }
+}
+
+/// The early and final verdicts (status, rejection reason) for `body` under
+/// `content_type`. Like the proxy, the early hook gets a UTF-8 view of the
+/// body only when the body is valid UTF-8, and always its size.
+async fn shield_verdicts(
+    plugin: &AiPromptShield,
+    content_type: &str,
+    body: &[u8],
+) -> [(Option<u16>, Option<String>); 2] {
+    let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+    let mut early_ctx = create_test_context();
+    early_ctx.method = "POST".to_string();
+    early_ctx.headers = headers.clone();
+    early_ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        body.len().to_string(),
+    );
+    if let Ok(text) = std::str::from_utf8(body) {
+        early_ctx
+            .metadata
+            .insert("request_body".to_string(), text.to_string());
+    }
+    let mut early_headers = headers.clone();
+    let early = reject_status(
+        plugin
+            .before_proxy(&mut early_ctx, &mut early_headers)
+            .await,
+    );
+    let mut final_ctx = create_test_context();
+    final_ctx.method = "POST".to_string();
+    let last = reject_status(
+        plugin
+            .on_final_request_body_with_context(&mut final_ctx, &headers, body)
+            .await,
+    );
+    [
+        (
+            early,
+            shield_metadata(&early_ctx, "ai_shield_rejected").map(str::to_string),
+        ),
+        (
+            last,
+            shield_metadata(&final_ctx, "ai_shield_rejected").map(str::to_string),
+        ),
+    ]
+}
+
+const GRPC_WEB_REQUEST_LABELS: [&str; 4] = [
+    "application/grpc-web",
+    "application/grpc-web+proto",
+    "application/grpc-web-text",
+    "application/grpc-web-text+proto",
+];
+
+/// A BOM-less UTF-32BE JSON prompt whose bytes also parse as two complete
+/// gRPC-Web frames, followed by `trailing` spaces that the last frame covers.
+fn utf32be_prompt_that_also_frames(trailing: u8) -> Vec<u8> {
+    let mut head = String::from(" {\"prompt\":\"SSN 123-45-6789");
+    head.push_str(&" ".repeat(2049 - head.len()));
+    let utf32be = |ascii: &str| {
+        bomless_wide_encodings(ascii)
+            .into_iter()
+            .find(|(label, _)| *label == "utf-32be")
+            .map(|(_, wide)| wide.into_bytes())
+            .unwrap()
+    };
+    let mut document = utf32be(head.as_str());
+    document.extend_from_slice(&[0x00, 0x01, 0x00, 0x00]);
+    document.extend_from_slice(&[0x00, 0x0A + trailing, 0x00, 0x00]);
+    document.extend(utf32be("\"}"));
+    document.extend(std::iter::repeat_n(b' ', usize::from(trailing)));
+    assert_eq!(document.len(), 2053 * 4 + usize::from(trailing));
+    assert!(is_complete_grpc_data_frame_sequence(&document));
+    document
+}
+
+/// `document` read as UTF-32BE, with a surrogate code unit read as U+FFFD (a
+/// decoder that passes surrogates through keeps the JSON structure intact).
+fn decode_utf32be_passing_surrogates(document: &[u8]) -> String {
+    let (units, rest) = document.as_chunks::<4>();
+    assert!(rest.is_empty());
+    units
+        .iter()
+        .map(|unit| {
+            let unit = u32::from_be_bytes(*unit);
+            char::from_u32(unit).unwrap_or_else(|| {
+                assert!((0xD800..=0xDFFF).contains(&unit), "not a surrogate");
+                char::REPLACEMENT_CHARACTER
+            })
+        })
+        .collect()
+}
+
+/// A body that is a complete gRPC-Web frame sequence AND a BOM-less UTF-32
+/// JSON document is judged under a gRPC-Web label (binary and text mode, which
+/// also admits binary framing) exactly as the same bytes are under
+/// `text/plain`, including when a surrogate code unit sits inside the prompt
+/// string.
+#[tokio::test]
+async fn test_grpc_web_label_judges_a_wide_encoded_document_that_also_frames() {
+    let document = utf32be_prompt_that_also_frames(0);
+    // A strict UTF-32 decoder reads it as JSON carrying the prompt.
+    let (units, _) = document.as_chunks::<4>();
+    assert!(
+        units
+            .iter()
+            .all(|unit| char::from_u32(u32::from_be_bytes(*unit)).is_some())
+    );
+    // The same document with one space inside the prompt string replaced by
+    // the surrogate code unit U+D880 (`D8 80` keeps the bytes valid UTF-8).
+    let mut with_surrogate = document.clone();
+    assert_eq!(with_surrogate[400..404], [0x00, 0x00, 0x00, b' ']);
+    with_surrogate[400..404].copy_from_slice(&[0x00, 0x00, 0xD8, 0x80]);
+    assert!(is_complete_grpc_data_frame_sequence(&with_surrogate));
+
+    for body in [&document, &with_surrogate] {
+        let parsed: serde_json::Value =
+            serde_json::from_str(&decode_utf32be_passing_surrogates(body)).unwrap();
+        assert!(
+            parsed["prompt"]
+                .as_str()
+                .is_some_and(|prompt| prompt.starts_with("SSN 123-45-6789"))
+        );
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["ssn"]})).unwrap();
+            let control = shield_verdicts(&plugin, "text/plain", body).await;
+            for (status, reason) in &control {
+                assert!(
+                    status.is_some(),
+                    "{action}: text/plain must refuse the document"
+                );
+                assert!(
+                    reason.is_some(),
+                    "{action}: text/plain must record a reason"
+                );
+            }
+            for content_type in GRPC_WEB_REQUEST_LABELS {
+                assert_eq!(
+                    shield_verdicts(&plugin, content_type, body).await,
+                    control,
+                    "{action} {content_type}"
+                );
+            }
+        }
+    }
+}
+
+/// A gRPC-Web label that declares a non-UTF-8 `charset` gets the verdict
+/// `text/plain` with the same `charset` gets, even for a body that parses as
+/// complete frames. Genuine gRPC-Web clients send no `charset`.
+#[tokio::test]
+async fn test_grpc_web_label_with_a_non_utf8_charset_is_judged_like_text_plain() {
+    for trailing in 1..=3u8 {
+        let document = utf32be_prompt_that_also_frames(trailing);
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["ssn"]})).unwrap();
+            let control = shield_verdicts(&plugin, "text/plain; charset=utf-32be", &document).await;
+            for (status, reason) in &control {
+                assert!(status.is_some(), "{action} +{trailing}: control refuses");
+                assert_eq!(
+                    reason.as_deref(),
+                    Some("unsupported_charset"),
+                    "{action} +{trailing}"
+                );
+            }
+            for label in GRPC_WEB_REQUEST_LABELS {
+                let content_type = format!("{label}; charset=utf-32be");
+                assert_eq!(
+                    shield_verdicts(&plugin, &content_type, &document).await,
+                    control,
+                    "{action} +{trailing} {content_type}"
+                );
+            }
+        }
+    }
+}
+
+/// A body whose UTF-32BE reading opens a JSON object carrying a prompt, and
+/// whose bytes also parse as complete gRPC-Web frames, is judged under a
+/// gRPC-Web label with no `charset` exactly as under `text/plain`, whatever
+/// follows the document: a partial final code unit, or a final code unit
+/// outside Unicode.
+#[tokio::test]
+async fn test_grpc_web_label_judges_a_wide_encoded_object_whatever_follows() {
+    let mut bodies: Vec<(String, Vec<u8>)> = (1..=3u8)
+        .map(|trailing| {
+            (
+                format!("+{trailing}"),
+                utf32be_prompt_that_also_frames(trailing),
+            )
+        })
+        .collect();
+    let mut out_of_range = utf32be_prompt_that_also_frames(4);
+    let last_unit = out_of_range.len() - 4;
+    out_of_range[last_unit..].copy_from_slice(&[0xFF; 4]);
+    assert!(is_complete_grpc_data_frame_sequence(&out_of_range));
+    bodies.push(("out-of-range tail".to_string(), out_of_range));
+
+    for (name, body) in &bodies {
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["ssn"]})).unwrap();
+            let control = shield_verdicts(&plugin, "text/plain", body).await;
+            let (final_status, final_reason) = &control[1];
+            assert!(
+                final_status.is_some(),
+                "{action} {name}: text/plain must refuse the body"
+            );
+            assert!(
+                final_reason.is_some(),
+                "{action} {name}: text/plain must record a reason"
+            );
+            for content_type in GRPC_WEB_REQUEST_LABELS {
+                assert_eq!(
+                    shield_verdicts(&plugin, content_type, body).await,
+                    control,
+                    "{action} {name} {content_type}"
+                );
+            }
+        }
+    }
+}
+
+/// A body that a UTF-8 decoder skipping NUL characters between tokens reads
+/// as a JSON object or array, and whose bytes also parse as one complete
+/// gRPC-Web frame, is judged under a gRPC-Web label with no `charset` exactly
+/// as under `text/plain`: NUL and whitespace length bytes, a length byte that
+/// is the opener itself, unquoted and single-quoted member names, comments,
+/// NULs between tokens, and arrays, including arrays whose first element is
+/// undefined (a leading `,`), a closed nested container, or a constructor.
+#[tokio::test]
+async fn test_grpc_web_label_judges_a_nul_led_json_container() {
+    // One DATA frame of exactly `length` bytes: `message`, then spaces.
+    let padded_frame = |message: &[u8], length: usize| {
+        assert!(message.len() <= length);
+        let mut padded = message.to_vec();
+        padded.resize(length, b' ');
+        grpc_web_frame(&padded)
+    };
+    let prompt: &[u8] = br#"{"prompt":"SSN 123-45-6789"}"#;
+    // (name, body, whether the body with its NUL bytes dropped is strict JSON)
+    let bodies: Vec<(&str, Vec<u8>, bool)> = vec![
+        // `00 | 00 00 00 20`: NULs and a space ahead of the object (37 bytes).
+        ("nul header", padded_frame(prompt, 0x20), true),
+        // `00 | 00 00 0A 0D`: NULs, a line feed and a carriage return.
+        ("whitespace header", padded_frame(prompt, 0x0A0D), true),
+        // `00 | 00 00 00 7B`: the length byte is the object's opener.
+        (
+            "opener in the header",
+            padded_frame(br#""prompt":"SSN 123-45-6789"}"#, 0x7B),
+            true,
+        ),
+        (
+            "unquoted name",
+            padded_frame(br#"{prompt:"SSN 123-45-6789"}"#, 0x20),
+            false,
+        ),
+        (
+            "single-quoted name",
+            padded_frame(b"{'prompt':'SSN 123-45-6789'}", 0x20),
+            false,
+        ),
+        (
+            "comment before the name",
+            padded_frame(br#"{/**/"prompt":"SSN 123-45-6789"}"#, 0x20),
+            false,
+        ),
+        (
+            "comment before the object",
+            padded_frame(b"//\n{\"prompt\":\"SSN 123-45-6789\"}", 0x20),
+            false,
+        ),
+        (
+            "nuls between tokens",
+            padded_frame(b"{\0\"prompt\"\0:\0\"SSN 123-45-6789\"}", 0x20),
+            true,
+        ),
+        (
+            "array of objects",
+            padded_frame(br#"[{"prompt":"SSN 123-45-6789"}]"#, 0x20),
+            true,
+        ),
+        (
+            "array of strings",
+            padded_frame(br#"["SSN 123-45-6789"]"#, 0x20),
+            true,
+        ),
+        // `00 | 00 00 00 5B`: the length byte is the array's opener.
+        (
+            "array opener in the header",
+            padded_frame(br#""SSN 123-45-6789"]"#, 0x5B),
+            true,
+        ),
+        // A leading `,` is an undefined element; the next one is read.
+        (
+            "undefined element before an object",
+            padded_frame(br#"[,{"prompt":"SSN 123-45-6789"}]"#, 0x20),
+            false,
+        ),
+        (
+            "undefined element before a string",
+            padded_frame(br#"[,"SSN 123-45-6789"]"#, 0x20),
+            false,
+        ),
+        (
+            "undefined elements and nuls",
+            padded_frame(b"[\0,\0,{\"prompt\":\"SSN 123-45-6789\"}]", 0x0A0D),
+            false,
+        ),
+        (
+            "undefined element in a nested array",
+            padded_frame(br#"[[,{"prompt":"SSN 123-45-6789"}]]"#, 0x0A0D),
+            false,
+        ),
+        // A closed nested container whose own first entry carries nothing,
+        // then `,` and the next element.
+        (
+            "closed nested array first",
+            padded_frame(br#"[[{}],{"prompt":"SSN 123-45-6789"}]"#, 0x0A0D),
+            true,
+        ),
+        (
+            "closed doubly nested array first",
+            padded_frame(br#"[[[]],[{"content":"SSN 123-45-6789"}]]"#, 0x0A0D),
+            true,
+        ),
+        (
+            "closed nested array first, nuls between tokens",
+            padded_frame(
+                b"[\0[\0{\0}\0]\0,\0{\"prompt\":\"SSN 123-45-6789\"}]",
+                0x0A0D,
+            ),
+            true,
+        ),
+        (
+            "nested array of one undefined element first",
+            padded_frame(br#"[[,],{"prompt":"SSN 123-45-6789"}]"#, 0x0A0D),
+            false,
+        ),
+        // A constructor element.
+        (
+            "constructor first",
+            padded_frame(br#"[new Date(1),{"prompt":"SSN 123-45-6789"}]"#, 0x0A0D),
+            false,
+        ),
+        (
+            "constructor in a nested array",
+            padded_frame(br#"[[new D()],{"prompt":"SSN 123-45-6789"}]"#, 0x0A0D),
+            false,
+        ),
+        // The length bytes themselves spell `[,`: `00 | 00 00 5B 2C`.
+        (
+            "undefined element in the header",
+            padded_frame(br#"{"prompt":"SSN 123-45-6789"}]"#, 0x5B2C),
+            false,
+        ),
+    ];
+
+    for (name, body, strict_without_nuls) in &bodies {
+        assert!(is_complete_grpc_data_frame_sequence(body), "{name}");
+        if *strict_without_nuls {
+            let without_nuls: Vec<u8> = body.iter().copied().filter(|byte| *byte != 0).collect();
+            let parsed: serde_json::Value = serde_json::from_slice(&without_nuls).unwrap();
+            assert!(
+                parsed.to_string().contains("SSN 123-45-6789"),
+                "{name}: the prompt is in the document"
+            );
+        }
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["ssn"]})).unwrap();
+            let control = shield_verdicts(&plugin, "text/plain", body).await;
+            for (status, reason) in &control {
+                assert!(
+                    status.is_some(),
+                    "{action} {name}: text/plain must refuse the body"
+                );
+                assert!(
+                    reason.is_some(),
+                    "{action} {name}: text/plain must record a reason"
+                );
+            }
+            for content_type in GRPC_WEB_REQUEST_LABELS {
+                assert_eq!(
+                    shield_verdicts(&plugin, content_type, body).await,
+                    control,
+                    "{action} {name} {content_type}"
+                );
+            }
+        }
+    }
+}
+
+/// NUL bytes mixed with Unicode whitespace ahead of a JSON object are read
+/// past, in any order, by a decoder that skips NUL characters wherever it
+/// skips whitespace. Such a body is inspected under `text/plain`, and every
+/// gRPC-Web label (including the `+json` ones) gives the same verdict, framed
+/// or not.
+#[tokio::test]
+async fn test_nul_and_unicode_whitespace_ahead_of_a_json_object_are_judged() {
+    let prompt = r#"{"prompt":"SSN 123-45-6789"}"#;
+    let mut bodies: Vec<(String, Vec<u8>)> = Vec::new();
+    for (name, lead) in [
+        ("nul, no-break space", "\0\u{a0}"),
+        ("no-break space, nul", "\u{a0}\0"),
+        ("nul, next line", "\0\u{85}"),
+        ("nul, line separator", "\0\u{2028}"),
+        ("nul, ideographic space", "\0\u{3000}"),
+        ("ideographic space, nul, space", "\u{3000}\0 "),
+    ] {
+        bodies.push((
+            format!("{name}, unframed"),
+            format!("{lead}{prompt}").into_bytes(),
+        ));
+    }
+    // One DATA frame of 32 bytes: `00 | 00 00 00 20`, then the message and
+    // spaces.
+    for (name, lead) in [
+        ("no-break space", "\u{a0}"),
+        ("line separator", "\u{2028}"),
+        ("ideographic space", "\u{3000}"),
+    ] {
+        let mut message = format!("{lead}{prompt}").into_bytes();
+        assert!(message.len() <= 0x20, "{name}");
+        message.resize(0x20, b' ');
+        let frame = grpc_web_frame(&message);
+        assert!(is_complete_grpc_data_frame_sequence(&frame), "{name}");
+        bodies.push((format!("{name}, framed"), frame));
+    }
+
+    for (name, body) in &bodies {
+        for action in ["reject", "redact"] {
+            let plugin =
+                AiPromptShield::new(&json!({"action": action, "patterns": ["ssn"]})).unwrap();
+            let control = shield_verdicts(&plugin, "text/plain", body).await;
+            for (status, reason) in &control {
+                assert!(
+                    status.is_some(),
+                    "{action} {name}: text/plain must refuse the body"
+                );
+                assert!(
+                    reason.is_some(),
+                    "{action} {name}: text/plain must record a reason"
+                );
+            }
+            for content_type in GRPC_WEB_REQUEST_LABELS.into_iter().chain([
+                "application/grpc-web+json",
+                "application/grpc-web-text+json",
+            ]) {
+                assert_eq!(
+                    shield_verdicts(&plugin, content_type, body).await,
+                    control,
+                    "{action} {name} {content_type}"
+                );
+            }
+        }
+    }
+}
+
+/// Genuine protobuf frames whose header bytes make the byte-level sniff read
+/// them as a wide-encoded document are left alone under a gRPC-Web label
+/// (binary and text mode) and judged under `text/plain`, including a frame
+/// whose first four bytes equal a UTF-32BE `{`, a frame whose bytes, with
+/// the NULs dropped, read as a root number, a frame that would read as
+/// UTF-32BE text if its final partial code unit were ignored, and a frame
+/// whose length bytes read as NULs ahead of `{}`, an empty object.
+#[tokio::test]
+async fn test_grpc_web_label_leaves_genuine_protobuf_frames_alone() {
+    // A 123-byte message: length bytes `00 00 00 7B` read as NULs ahead of `{`.
+    let mut short_message = vec![0x0A, 0x79];
+    short_message.extend(std::iter::repeat_n(b'a', 121));
+    // A 0x7B00-byte message: bytes 0-3 are `00 00 00 7B`, UTF-32BE `{`.
+    let mut long_message = Vec::new();
+    for _ in 0..258 {
+        long_message.extend_from_slice(&[0x0A, 0x78]);
+        long_message.extend(std::iter::repeat_n(b'b', 120));
+    }
+    long_message.extend_from_slice(&[0x0A, 0x0A]);
+    long_message.extend(std::iter::repeat_n(b'c', 10));
+    assert_eq!(long_message.len(), 0x7B00);
+    // Field 1 holding the string `1234567890`: the frame is
+    // `00 00 00 00 0C 0A 0A` then the digits, whitespace and a number once the
+    // NUL bytes are dropped.
+    let mut digits_message = vec![0x0A, 0x0A];
+    digits_message.extend_from_slice(b"1234567890");
+    // A 0x7B00-byte repeated integer field of zeros: with the final odd byte
+    // dropped, the frame would read as UTF-32BE `{` followed only by valid
+    // characters.
+    let zeros_message = [0x08, 0x00].repeat(0x7B00 / 2);
+    // A 0x7B7D-byte message (field 1 holding `hello`, then a repeated integer
+    // field): the frame is `00 00 00 7B 7D`, NULs ahead of `{}`.
+    let mut empty_object_message = vec![0x0A, 0x05];
+    empty_object_message.extend_from_slice(b"hello");
+    empty_object_message.extend([0x08, 0x01].repeat(15803));
+    assert_eq!(empty_object_message.len(), 0x7B7D);
+
+    let plugin = AiPromptShield::new(&json!({"action": "reject", "patterns": ["ssn"]})).unwrap();
+    for message in [
+        short_message,
+        long_message,
+        digits_message,
+        zeros_message,
+        empty_object_message,
+    ] {
+        let frame = grpc_web_frame(&message);
+        assert!(is_complete_grpc_data_frame_sequence(&frame));
+        for (status, _) in shield_verdicts(&plugin, "text/plain", &frame).await {
+            assert!(
+                status.is_some(),
+                "the byte-level sniff reads this frame as a JSON document"
+            );
+        }
+        for label in GRPC_WEB_REQUEST_LABELS {
+            // A UTF-8 `charset` parameter does not change the outcome.
+            for content_type in [label.to_string(), format!("{label}; charset=utf-8")] {
+                for (status, reason) in shield_verdicts(&plugin, &content_type, &frame).await {
+                    assert_eq!((status, reason), (None, None), "{content_type}");
+                }
+            }
+        }
     }
 }
 
@@ -3702,12 +4350,13 @@ async fn test_final_request_body_ignores_requests_outside_scope() {
             .await,
     );
 
-    // The final media type is framed gRPC-Web, which is never inspected.
+    // The final media type is native gRPC (what a `grpc_web` translation
+    // stamps), which is never inspected.
     let mut ctx = make_post_ctx(&ai_request("Contact alice@example.com"));
     let mut headers = HashMap::new();
     headers.insert(
         "content-type".to_string(),
-        "application/grpc-web".to_string(),
+        "application/grpc+json".to_string(),
     );
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     assert_continue(
@@ -3752,8 +4401,8 @@ async fn test_final_request_body_inspects_requests_a_header_rewrite_brought_into
         }
     }
 
-    // The same holds when the early hook skipped the request as framed
-    // gRPC-Web and a header rewrite later declared bare JSON.
+    // The same holds when the early hook saw no body view under a gRPC-Web
+    // label and a header rewrite later declared bare JSON.
     let plugin = AiPromptShield::new(&json!({"patterns": ["email"]})).unwrap();
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
@@ -3891,10 +4540,17 @@ fn test_enforcing_instances_claim_the_finalized_request_representation() {
     text_headers.insert("content-type".to_string(), "text/plain".to_string());
     assert!(plugin.enforces_final_request_body_policy(&ctx, &text_headers, b"{}"));
 
+    // An untranslated gRPC-Web label is sniffed, so it is claimed too; only a
+    // native gRPC label (a `grpc_web` translation) is not.
     let mut framed_headers = HashMap::new();
     framed_headers.insert(
         "content-type".to_string(),
         "application/grpc-web+json".to_string(),
+    );
+    assert!(plugin.enforces_final_request_body_policy(&ctx, &framed_headers, b"{}"));
+    framed_headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
     );
     assert!(!plugin.enforces_final_request_body_policy(&ctx, &framed_headers, b"{}"));
 }
@@ -4947,13 +5603,19 @@ async fn mcp_arguments_mode_follows_the_mcp_gateway_media_types() {
             "{content_type}"
         );
     }
-    // The other modes sniff every unlabelled POST (and skip only framed gRPC).
+    // The other modes sniff every unlabelled POST, an untranslated gRPC-Web
+    // label included, and skip only native gRPC.
     ctx.headers.remove("content-type");
     let content = AiPromptShield::new(&json!({})).unwrap();
     assert!(content.should_buffer_request_body(&ctx));
     ctx.headers.insert(
         "content-type".to_string(),
         "application/grpc-web+json".to_string(),
+    );
+    assert!(content.should_buffer_request_body(&ctx));
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
     );
     assert!(!content.should_buffer_request_body(&ctx));
 
@@ -5934,20 +6596,24 @@ async fn deferred_requests_relabelled_to_a_sniffed_charset_are_refused() {
     }
 }
 
-/// Encode an ASCII document as BOM-less UTF-16LE / UTF-16BE / UTF-32LE.
+/// Encode an ASCII document as BOM-less UTF-16LE / UTF-16BE / UTF-32LE /
+/// UTF-32BE.
 fn bomless_wide_encodings(ascii: &str) -> Vec<(&'static str, String)> {
     let mut utf16le = Vec::new();
     let mut utf16be = Vec::new();
     let mut utf32le = Vec::new();
+    let mut utf32be = Vec::new();
     for byte in ascii.bytes() {
         utf16le.extend_from_slice(&[byte, 0]);
         utf16be.extend_from_slice(&[0, byte]);
         utf32le.extend_from_slice(&[byte, 0, 0, 0]);
+        utf32be.extend_from_slice(&[0, 0, 0, byte]);
     }
     vec![
         ("utf-16le", String::from_utf8(utf16le).unwrap()),
         ("utf-16be", String::from_utf8(utf16be).unwrap()),
         ("utf-32le", String::from_utf8(utf32le).unwrap()),
+        ("utf-32be", String::from_utf8(utf32be).unwrap()),
     ]
 }
 
