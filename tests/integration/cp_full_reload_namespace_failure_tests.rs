@@ -23,7 +23,7 @@ const LOAD_FAILS: &str = "load-fails";
 const BOUNDARY_FAILS: &str = "boundary-fails";
 
 /// `REJECTED` serves a snapshot that references a missing upstream (CP
-/// validation rejects it), `LOAD_FAILS` cannot be read, `BOUNDARY_FAILS`
+/// validation rejects it), any namespace starting with `LOAD_FAILS` cannot be read, `BOUNDARY_FAILS`
 /// cannot report its change-sequence boundary, and any other namespace loads.
 struct ScriptedSource;
 
@@ -52,7 +52,7 @@ impl CpFullLoadSource for ScriptedSource {
         namespace: &str,
         _purpose: FullConfigLoadPurpose,
     ) -> Result<GatewayConfig, anyhow::Error> {
-        if namespace == LOAD_FAILS {
+        if namespace.starts_with(LOAD_FAILS) {
             anyhow::bail!("connection reset while reading the namespace");
         }
         Ok(snapshot(namespace, namespace != REJECTED))
