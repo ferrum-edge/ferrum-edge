@@ -683,11 +683,14 @@ fn poll_targets_for_multi_cluster(
         if endpoint.is_empty() {
             continue;
         }
-        // SSRF + plaintext defense: reject endpoints pointing at link-
-        // local / loopback / cloud-metadata / non-https hosts at slice
-        // apply time so a misconfigured (or compromised) CP cannot
-        // weaponize the poller. Bad targets are dropped with a warn;
-        // the rest of the federation surface continues to function.
+        // SSRF + plaintext defense: reject non-https endpoints and IP
+        // literals in the dangerous-range baseline (cloud metadata,
+        // link-local, multicast, unspecified, broadcast) at slice apply
+        // time so a misconfigured (or compromised) CP cannot weaponize the
+        // poller. Loopback literals are deliberately accepted; hostnames
+        // are screened by the backend egress policy when the poll dials.
+        // Bad targets are dropped with a warn; the rest of the federation
+        // surface continues to function.
         if let Err(err) = validate_federation_endpoint(endpoint) {
             warn!(
                 cluster = %sanitize_startup_cause(format!("{:?}", remote.name.to_string()), &[]),
@@ -1120,11 +1123,19 @@ fn sanitize_endpoint_for_logging(endpoint: &str) -> String {
     }
 }
 
-/// SSRF defense for federation endpoints. Cloud metadata services
-/// (`169.254.169.254`, AWS IMDS) and link-local addresses are rejected to
-/// keep a compromised control plane from pivoting through the poller into
-/// node-local infrastructure. Loopback hosts are not blocked by the SSRF
-/// checks, but the endpoint must still use authenticated HTTPS.
+/// SSRF defense for federation endpoints. An IP-literal host in the
+/// gateway's dangerous-range baseline
+/// ([`crate::config::is_always_blocked_range`]: cloud metadata
+/// hosts such as `169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`,
+/// link-local, multicast, unspecified / "this host", and limited broadcast,
+/// including their IPv4-mapped, IPv4-compatible and NAT64 encodings) is
+/// rejected, so a compromised control plane cannot pivot the poller into
+/// node-local infrastructure. This screen is unconditional: it does not
+/// depend on `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` or
+/// `FERRUM_BACKEND_ALLOW_CIDRS`, because a trust-bundle endpoint is never a
+/// metadata service. Loopback hosts are deliberately accepted (local
+/// development and integration setups), but the endpoint must still use
+/// authenticated HTTPS.
 ///
 /// HTTPS is enforced for trust-bundle transport because polled bundles can
 /// become active for inbound SPIFFE verification. Accepting unauthenticated
@@ -1149,57 +1160,26 @@ pub(crate) fn validate_federation_endpoint(endpoint: &str) -> Result<(), String>
             sanitize_endpoint_for_logging(endpoint)
         ));
     };
-    match host {
-        url::Host::Ipv4(ip) => reject_unsafe_ipv4(&ip)?,
-        url::Host::Ipv6(ip) => reject_unsafe_ipv6(&ip)?,
+    let ip = match host {
+        url::Host::Ipv4(ip) => std::net::IpAddr::V4(ip),
+        url::Host::Ipv6(ip) => std::net::IpAddr::V6(ip),
         url::Host::Domain(_) => {
-            // Hostnames are resolved at request time. We accept any
-            // syntactically valid host; the DNS-resolver layer enforces
-            // `BackendAllowIps` if configured by the operator.
+            // A hostname cannot be screened here: it resolves at poll time.
+            // Every poll goes through the shared plugin HTTP client, whose DNS
+            // cache applies the backend egress policy
+            // (`FERRUM_BACKEND_ALLOW_IPS`, the allow/deny CIDR lists, and the
+            // dangerous-range baseline, on by default) to every resolved
+            // address, so a name that resolves into the baseline is refused
+            // when the poll dials.
+            return Ok(());
         }
-    }
-    Ok(())
-}
-
-fn reject_unsafe_ipv4(ip: &std::net::Ipv4Addr) -> Result<(), String> {
-    // Loopback is allowed for local development / integration test setups.
-    if ip.is_loopback() {
-        return Ok(());
-    }
-    // 169.254.0.0/16 covers the cloud metadata address 169.254.169.254.
-    if ip.is_link_local() {
+    };
+    // `is_always_blocked_range` never matches loopback (`127.0.0.0/8`, `::1`,
+    // and their IPv4-mapped forms), which this check deliberately accepts.
+    if crate::config::is_always_blocked_range(&ip) {
         return Err(format!(
-            "federation_endpoint refuses link-local host \"{ip}\" (defends against cloud \
-             metadata SSRF)"
-        ));
-    }
-    if ip.is_unspecified() || ip.is_broadcast() || ip.is_multicast() {
-        return Err(format!(
-            "federation_endpoint refuses non-unicast IPv4 host \"{ip}\""
-        ));
-    }
-    Ok(())
-}
-
-fn reject_unsafe_ipv6(ip: &std::net::Ipv6Addr) -> Result<(), String> {
-    // An IPv4-mapped literal (`[::ffff:169.254.169.254]`) is dialed over IPv4,
-    // so it must face the IPv4 screen rather than the IPv6 one.
-    if let Some(v4) = ip.to_ipv4_mapped() {
-        return reject_unsafe_ipv4(&v4);
-    }
-    if ip.is_loopback() {
-        return Ok(());
-    }
-    if ip.is_unspecified() || ip.is_multicast() {
-        return Err(format!(
-            "federation_endpoint refuses non-unicast IPv6 host \"{ip}\""
-        ));
-    }
-    // RFC 4291 link-local fe80::/10
-    let segs = ip.segments();
-    if segs[0] & 0xffc0 == 0xfe80 {
-        return Err(format!(
-            "federation_endpoint refuses link-local IPv6 host \"{ip}\""
+            "federation_endpoint refuses cloud-metadata / link-local / multicast / unspecified / \
+             broadcast host \"{ip}\" (SSRF defense)"
         ));
     }
     Ok(())
@@ -2145,14 +2125,98 @@ mod tests {
         assert!(err.contains("link-local"), "{err}");
         let err = validate_federation_endpoint("https://[::ffff:0.0.0.0]:15012/x")
             .expect_err("IPv4-mapped unspecified literal must be rejected");
-        assert!(err.contains("non-unicast"), "{err}");
+        assert!(err.contains("SSRF defense"), "{err}");
         let err = validate_federation_endpoint("https://[::ffff:255.255.255.255]/x")
             .expect_err("IPv4-mapped broadcast literal must be rejected");
-        assert!(err.contains("non-unicast"), "{err}");
+        assert!(err.contains("SSRF defense"), "{err}");
         validate_federation_endpoint("https://[::ffff:127.0.0.1]:9090/x")
             .expect("IPv4-mapped loopback is loopback, as in the IPv4 screen");
         validate_federation_endpoint("https://[::ffff:203.0.113.10]/x")
             .expect("IPv4-mapped public unicast literal must be accepted");
+    }
+
+    /// Issue #8055: the apply-time screen refuses every IP literal the
+    /// gateway's dangerous-range baseline (`is_always_blocked_range`) refuses,
+    /// including metadata hosts outside link-local and every encoding the
+    /// baseline canonicalizes, while loopback and ordinary unicast (RFC 1918,
+    /// ULA, CGNAT neighbours of the Alibaba metadata host) stay accepted.
+    #[test]
+    fn validate_federation_endpoint_refuses_the_dangerous_range_baseline() {
+        for endpoint in [
+            // AWS EC2 IPv6 instance metadata (ULA, not link-local).
+            "https://[fd00:ec2::254]/bundle",
+            // Alibaba Cloud / ENS instance metadata (CGNAT, not link-local).
+            "https://100.100.100.200/bundle",
+            "https://[::ffff:100.100.100.200]/bundle",
+            // IPv4-compatible and NAT64 encodings of metadata hosts.
+            "https://[::a9fe:a9fe]/bundle",
+            "https://[64:ff9b::a9fe:a9fe]/bundle",
+            "https://[64:ff9b::6464:64c8]/bundle",
+            // "This host on this network" (0.0.0.0/8), not only 0.0.0.0.
+            "https://0.1.2.3/bundle",
+            // Multicast / unspecified / broadcast stay refused.
+            "https://224.0.0.1/bundle",
+            "https://[ff02::1]/bundle",
+            "https://[::]/bundle",
+            "https://255.255.255.255/bundle",
+        ] {
+            let err = validate_federation_endpoint(endpoint)
+                .expect_err("dangerous-range literal must be refused at slice apply");
+            assert!(err.contains("SSRF defense"), "{endpoint}: {err}");
+            let ip: std::net::IpAddr = match reqwest::Url::parse(endpoint).unwrap().host() {
+                Some(url::Host::Ipv4(ip)) => ip.into(),
+                Some(url::Host::Ipv6(ip)) => ip.into(),
+                other => panic!("expected an IP literal, got {other:?}"),
+            };
+            assert!(
+                crate::config::is_always_blocked_range(&ip),
+                "{endpoint} must be a baseline address"
+            );
+        }
+        for endpoint in [
+            "https://127.0.0.1:9090/bundle",
+            "https://[::1]:9090/bundle",
+            "https://10.0.0.5/bundle",
+            "https://[fd00:ec2::253]/bundle",
+            "https://100.100.100.201/bundle",
+            "https://[2001:db8::10]/bundle",
+        ] {
+            validate_federation_endpoint(endpoint)
+                .unwrap_or_else(|err| panic!("{endpoint} must be accepted: {err}"));
+        }
+    }
+
+    /// Issue #8055: an endpoint the screen refuses is dropped from the poll
+    /// targets (with the existing warning) instead of starting a poller.
+    #[test]
+    fn poll_targets_drop_metadata_endpoints_outside_link_local() {
+        use crate::modes::mesh::config::RemoteCluster;
+        let remote = |name: &str, endpoint: &str| RemoteCluster {
+            name: name.to_string(),
+            trust_domain: td(&format!("{name}.test")),
+            network: None,
+            control_plane_url: None,
+            federation_endpoint: Some(endpoint.to_string()),
+            discovery_credential_ref: None,
+        };
+        let mc = MultiClusterConfig {
+            remote_clusters: vec![
+                remote("aws-imds-v6", "https://[fd00:ec2::254]/bundle"),
+                remote("alibaba-imds", "https://100.100.100.200/bundle"),
+                remote("loopback", "https://127.0.0.1:9443/bundle"),
+            ],
+            ..MultiClusterConfig::default()
+        };
+        let (targets, logs) =
+            crate::modes::tests::capture_logs(|| poll_targets_for_multi_cluster(&mc));
+        assert_eq!(targets.len(), 1, "{logs}");
+        assert_eq!(targets[0].cluster_name, "loopback");
+        assert_eq!(
+            logs.matches("Dropping federation_endpoint that failed SSRF/scheme validation")
+                .count(),
+            2,
+            "{logs}"
+        );
     }
 
     #[test]
