@@ -439,6 +439,36 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a duplicate `response_error`. The response side now records
   `skip_reason=no_match` when the request side already reported it.
 
+- **Security: a Gateway API listener whose certificate cannot be loaded no
+  longer freezes the data plane.** A data plane used to refuse a whole configuration
+  snapshot when any one HTTPS or TLS-terminate listener certificate could not
+  be read (for example a Secret its ServiceAccount may not read), parsed,
+  paired or was expired, and then applied no configuration change for any
+  listener, HTTP routes included. Behaviour change: such a certificate now
+  withdraws only its own listener and the rest of the snapshot applies. A
+  withdrawn listener's declared hostname refuses TLS handshakes and is never
+  answered with another listener's certificate. A failed Secret re-read for
+  an unchanged, digest-pinned reference keeps serving the certificate already
+  accepted for that listener when the material it was read from matched that
+  digest (an expired one is withdrawn), and failed reads in one snapshot share
+  a bounded time budget. A listener withdrawn because its certificate could
+  not be read is retried in the background (from 2 seconds, backing off to
+  once a minute) until it serves, so a pod that starts while the Kubernetes
+  API is briefly unreachable recovers on its own. The pod is Ready while a
+  listener is withdrawn. Material that was read but is invalid or expired is
+  not retried; only a new snapshot changes it. A configured stapled OCSP
+  response is attached when exactly one Gateway certificate actually loads; a
+  staple that cannot be read or does not belong to that certificate leaves it
+  served without a staple (it no longer refuses the snapshot), and a response
+  reporting that certificate revoked withdraws its listener. Removing a data
+  plane's access to a Secret does not stop a certificate it already accepted:
+  that certificate is served until it expires or the control plane changes
+  the reference. A snapshot whose every Gateway certificate is withdrawn
+  refuses those handshakes and does not fall back to `FERRUM_FRONTEND_TLS_*`
+  material. The data plane needs only `get` on the Secrets its listeners
+  reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
+  Listener).
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
