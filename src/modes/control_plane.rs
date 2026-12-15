@@ -993,16 +993,18 @@ pub fn cp_full_reload_error_failed_namespaces(error: &anyhow::Error) -> &[String
 
 /// Source-freshness half of settling a CP full reload that returned a
 /// validation rejection: every namespace whose load failed in that reload is
-/// marked stale, and every other namespace was read (refreshed or rejected) and
-/// is cleared, matching [`settle_full_reload_rejection_state`] for a reload
-/// that returned an outcome (issues #7639, #8059). Call it before
-/// `record_config_validation_rejection` on every full-reload rejection arm.
+/// marked stale (issues #7639, #8059). Unlike
+/// [`settle_full_reload_rejection_state`], nothing is cleared: no namespace
+/// refreshed, so none proved a fresh sync, and the namespace list a rejected
+/// reload covered is not recorded as polled, so it may omit a namespace that is
+/// still failing. Call it before `record_config_validation_rejection` on every
+/// full-reload rejection arm.
 #[doc(hidden)]
 pub fn record_full_reload_rejection_namespace_failures(
     source_freshness: &crate::grpc::configsync_lifecycle::CpConfigSourceFreshness,
     error: &anyhow::Error,
 ) {
-    source_freshness.record_namespace_load_failures(
+    source_freshness.add_namespace_load_failures(
         cp_full_reload_error_failed_namespaces(error)
             .iter()
             .map(String::as_str),

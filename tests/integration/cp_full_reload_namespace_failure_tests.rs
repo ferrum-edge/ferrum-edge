@@ -156,22 +156,40 @@ async fn all_failed_rejection_marks_the_failed_namespace_stale_for_its_dps() {
     let available = Arc::new(AtomicBool::new(true));
     let freshness = CpConfigSourceFreshness::new_at(epoch, available, Duration::from_secs(30));
     freshness.observe_at(epoch + Duration::from_secs(30));
-    // The rejected namespace had been failing before this reload; it was read
-    // this time, so its stale mark clears like on a partially successful reload.
-    freshness.record_namespace_load_failures([REJECTED]);
+    // A namespace outside this reload was already failing.
+    freshness.record_namespace_load_failures(["elsewhere"]);
+    freshness.observe_at(epoch + Duration::from_secs(35));
 
     let error = reload(&[REJECTED, LOAD_FAILS])
         .await
         .expect_err("no namespace refreshed, so the reload is a rejection");
     record_full_reload_rejection_namespace_failures(&freshness, &error);
 
-    let now = epoch + Duration::from_secs(40);
+    let now = epoch + Duration::from_secs(45);
     assert_eq!(
         freshness.stale_ms_for_at(LOAD_FAILS, now),
         10_000,
         "the namespace that failed to load serves cached config and must report it"
     );
-    assert_eq!(freshness.stale_ms_for_at(REJECTED, now), 0);
+    assert_eq!(
+        freshness.stale_ms_for_at(REJECTED, now),
+        0,
+        "a rejected namespace was read from a reachable source"
+    );
+    assert_eq!(
+        freshness.stale_ms_for_at("elsewhere", now),
+        15_000,
+        "a rejected reload proves nothing about namespaces it did not cover, so an \
+         existing failure is kept with the date it began"
+    );
+
+    // Still failing on the next rejected reload: the first failure date stands.
+    freshness.observe_at(epoch + Duration::from_secs(60));
+    record_full_reload_rejection_namespace_failures(&freshness, &error);
+    assert_eq!(
+        freshness.stale_ms_for_at(LOAD_FAILS, epoch + Duration::from_secs(70)),
+        35_000
+    );
 }
 
 /// Every CP full-reload arm that records a validation rejection must first

@@ -1365,6 +1365,23 @@ impl CpConfigSourceFreshness {
         *failures = next;
     }
 
+    /// Mark `failed` namespaces as failing without clearing any other
+    /// namespace. For a full reload that ended in a validation rejection: no
+    /// namespace refreshed, so none has proven a fresh sync, and the reload may
+    /// not have covered every namespace the CP serves, so a namespace absent
+    /// from `failed` keeps whatever state it had (issue #8059). A namespace
+    /// already failing keeps the date its failures began.
+    pub fn add_namespace_load_failures<'a>(&self, failed: impl IntoIterator<Item = &'a str>) {
+        let since = self.last_available_ms.load(Ordering::Relaxed);
+        let mut failures = self
+            .namespace_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for namespace in failed {
+            failures.entry(namespace.to_string()).or_insert(since);
+        }
+    }
+
     /// The `ConfigUpdate.config_source_stale_ms` value for a frame sent now to
     /// a DP of `namespace`: `0` while its configuration is current, otherwise
     /// the milliseconds since its last successful sync (at least `1`, so it
