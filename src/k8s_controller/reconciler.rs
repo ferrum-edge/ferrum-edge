@@ -40,7 +40,7 @@ use crate::k8s_controller::status_plan::{
     StatusWindowBatch, StatusWindowCursorDecision, status_window_cursor_after_batch,
 };
 use crate::k8s_controller::watcher::namespaces_with_istio_root;
-use crate::modes::mesh::config::MeshConfig;
+use crate::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
 use crate::modes::mesh::revision::{MeshConfigRevision, MeshRevisionOrder};
 
 const INITIAL_STORE_READINESS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -1227,19 +1227,33 @@ fn contain_k8s_virtual_service_bindings(
     previous: Option<&GatewayConfig>,
     contained_namespace: &dyn Fn(&str) -> bool,
 ) {
-    let Some(mesh) = contained.mesh.as_mut() else {
-        return;
-    };
-    mesh.virtual_service_http_routes
-        .retain(|binding| !contained_namespace(&binding.namespace));
-    if let Some(previous_mesh) = previous.and_then(|previous| previous.mesh.as_ref()) {
-        mesh.virtual_service_http_routes.extend(
-            previous_mesh
-                .virtual_service_http_routes
+    let restored: Vec<MeshVirtualServiceHttpRoutes> = previous
+        .and_then(|previous| previous.mesh.as_ref())
+        .map(|mesh| {
+            mesh.virtual_service_http_routes
                 .iter()
                 .filter(|binding| contained_namespace(&binding.namespace))
-                .cloned(),
-        );
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    match contained.mesh.as_mut() {
+        Some(mesh) => {
+            mesh.virtual_service_http_routes
+                .retain(|binding| !contained_namespace(&binding.namespace));
+            mesh.virtual_service_http_routes.extend(restored);
+        }
+        // An authoritative translation without a mesh withdraws every
+        // Kubernetes mesh object, so a restored binding needs a mesh block to
+        // ride on. A translation without mesh authority leaves the mesh as it
+        // is: a block supplied here would replace another source's mesh.
+        None if !restored.is_empty() && contained.k8s_mesh_overlay.is_authoritative() => {
+            contained.mesh = Some(Box::new(MeshConfig {
+                virtual_service_http_routes: restored,
+                ..MeshConfig::default()
+            }));
+        }
+        None => {}
     }
 }
 

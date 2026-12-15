@@ -16,10 +16,11 @@ use ferrum_edge::_test_support::{
     CpPublicationGate, K8sOverlaySlot, empty_k8s_overlay_slot, publish_k8s_reconcile,
     store_accepted_k8s_overlay,
 };
-use ferrum_edge::config::types::{GatewayConfig, Proxy};
+use ferrum_edge::config::types::{GatewayConfig, K8sMeshOverlay, Proxy};
 use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
 use ferrum_edge::grpc::mesh_server::MeshConfigBroadcast;
+use ferrum_edge::modes::mesh::config::{MeshConfig, MeshVirtualServiceHttpRoutes};
 use serde_json::json;
 use tokio::sync::broadcast;
 
@@ -243,4 +244,58 @@ fn the_gate_runs_the_data_plane_host_checks_first() {
     assert!(harness.publish(&bad).is_some(), "team-b still publishes");
     assert_eq!(harness.live_path(FERRUM_ROUTE), None);
     assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b1"));
+}
+
+fn ferrum_route_binding() -> MeshVirtualServiceHttpRoutes {
+    serde_json::from_value(json!({
+        "name": "api",
+        "namespace": "ferrum",
+        "export_to": ["*"],
+        "proxy_ids": [FERRUM_ROUTE],
+    }))
+    .expect("binding fixture")
+}
+
+fn live_binding_namespaces(harness: &Harness) -> Vec<String> {
+    harness
+        .config_arc
+        .load()
+        .mesh
+        .as_ref()
+        .map(|mesh| {
+            mesh.virtual_service_http_routes
+                .iter()
+                .map(|binding| binding.namespace.clone())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn a_contained_namespace_keeps_the_mesh_binding_of_its_restored_route() {
+    let harness = Harness::new(active_with_db_proxy());
+    let mut first = translation("/other", "/b1");
+    first.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+    first.mesh = Some(Box::new(MeshConfig {
+        virtual_service_http_routes: vec![ferrum_route_binding()],
+        ..MeshConfig::default()
+    }));
+    assert!(harness.publish(&first).is_some());
+    assert_eq!(
+        live_binding_namespaces(&harness),
+        vec!["ferrum".to_string()]
+    );
+
+    // The route turns gateway-only (no binding, no mesh at all) AND collides
+    // with the database proxy: the namespace is contained, and the restored
+    // route keeps the binding it was accepted with.
+    let mut second = translation("/api", "/b2");
+    second.k8s_mesh_overlay = K8sMeshOverlay::authoritative_translation();
+    assert!(harness.publish(&second).is_some());
+    assert_eq!(harness.live_path(FERRUM_ROUTE).as_deref(), Some("/other"));
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    assert_eq!(
+        live_binding_namespaces(&harness),
+        vec!["ferrum".to_string()]
+    );
 }

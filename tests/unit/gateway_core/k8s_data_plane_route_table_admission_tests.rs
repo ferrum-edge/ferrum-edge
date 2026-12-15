@@ -503,12 +503,13 @@ fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches
         "the newer VirtualService is refused: {skipped:?}"
     );
     assert!(!skipped.contains_key("VirtualService/team-a/db-a"));
+    // The refused object was the only one in `team-b`; the namespace stays
+    // known, so the older public route still reaches it.
+    let in_team_b = backends_on_port(&translation.config, "team-b", 3306);
+    assert!(!in_team_b.is_empty(), "the winner still serves team-b");
     assert!(
-        backends_on_port(&translation.config, "team-b", 3306)
-            .iter()
-            .all(|host| host.starts_with("mysql-a")),
-        "{:?}",
-        backends_on_port(&translation.config, "team-b", 3306)
+        in_team_b.iter().all(|host| host.starts_with("mysql-a")),
+        "{in_team_b:?}"
     );
     assert_data_plane_accepts(&translation.config);
 }

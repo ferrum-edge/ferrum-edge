@@ -37,6 +37,10 @@ use super::{
     namespaced_resource_key,
 };
 
+/// How many older owners a refusal message checks pairwise to name the one it
+/// conflicts with.
+const MAX_NAMED_CONFLICT_CHECKS: usize = 64;
+
 /// One route-owning object and the proxies it materialized in each namespace
 /// that fails the data plane's checks.
 struct OwnedRoutes<'a> {
@@ -155,39 +159,54 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
 
     let mut owners: Vec<OwnedRoutes<'_>> = owners.into_values().collect();
     owners.sort_by(OwnedRoutes::conflict_order);
-    let mut kept: BTreeMap<&str, Vec<&Proxy>> = failing
-        .iter()
-        .map(|(namespace, view)| (*namespace, view.unowned.clone()))
-        .collect();
-    let mut admitted: Vec<&OwnedRoutes<'_>> = Vec::new();
-    let mut refusal: Option<K8sTranslateError> = None;
-    'owners: for candidate in &owners {
-        let mut trials: Vec<(&str, Vec<&Proxy>)> = Vec::with_capacity(candidate.proxies.len());
-        for (namespace, proxies) in &candidate.proxies {
-            let Some(view) = failing.get(namespace) else {
-                continue;
-            };
-            let mut trial = kept.get(namespace).cloned().unwrap_or_default();
-            trial.extend(proxies.iter().copied());
-            if !namespace_view_errors(&trial, &view.mesh, &cluster_domain).is_empty() {
-                let reason = refusal_reason(candidate, namespace, &admitted, view, &cluster_domain);
-                refusal = Some(invalid_resource(
-                    candidate.object,
-                    format!(
-                        "{} routes are refused in namespace {:?}: {reason}. A data plane \
-                         refuses the whole snapshot of a namespace that fails its checks, so \
-                         an older resource keeps its routes",
-                        candidate.object.kind, namespace
-                    ),
-                ));
-                break 'owners;
+
+    // Find the first owner, in conflict order, whose routes make a namespace
+    // fail on top of every older owner's. Admitting them one at a time would
+    // revalidate a growing table once per owner, which is cubic for many
+    // routes sharing one path, so bisect the conflict order instead: the
+    // unowned proxies alone pass (checked above) and every owner together
+    // fails (that is why the namespace is here), so the search always ends on
+    // an owner whose routes break a table its older owners keep valid.
+    let failing_namespace_for = |prefix: usize| {
+        failing.iter().find_map(|(namespace, view)| {
+            let mut table = view.unowned.clone();
+            for owner in &owners[..prefix] {
+                if let Some(proxies) = owner.proxies.get(namespace) {
+                    table.extend(proxies.iter().copied());
+                }
             }
-            trials.push((*namespace, trial));
+            (!namespace_view_errors(&table, &view.mesh, &cluster_domain).is_empty())
+                .then_some(*namespace)
+        })
+    };
+    let mut refusal: Option<K8sTranslateError> = None;
+    if !owners.is_empty() {
+        let (mut passing, mut failing_prefix) = (0usize, owners.len());
+        while failing_prefix - passing > 1 {
+            let middle = passing + (failing_prefix - passing) / 2;
+            if failing_namespace_for(middle).is_some() {
+                failing_prefix = middle;
+            } else {
+                passing = middle;
+            }
         }
-        for (namespace, trial) in trials {
-            kept.insert(namespace, trial);
+        if let Some(namespace) = failing_namespace_for(failing_prefix) {
+            let candidate = &owners[failing_prefix - 1];
+            let older = &owners[..failing_prefix - 1];
+            let reason = failing.get(namespace).map_or_else(
+                || "its routes conflict with older routes in that namespace".to_string(),
+                |view| refusal_reason(candidate, namespace, older, view, &cluster_domain),
+            );
+            refusal = Some(invalid_resource(
+                candidate.object,
+                format!(
+                    "{} routes are refused in namespace {:?}: {reason}. A data plane refuses \
+                     the whole snapshot of a namespace that fails its checks, so an older \
+                     resource keeps its routes",
+                    candidate.object.kind, namespace
+                ),
+            ));
         }
-        admitted.push(candidate);
     }
 
     for namespace in unresolvable {
@@ -208,7 +227,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
 fn refusal_reason(
     candidate: &OwnedRoutes<'_>,
     namespace: &str,
-    admitted: &[&OwnedRoutes<'_>],
+    older_owners: &[OwnedRoutes<'_>],
     view: &FailingNamespace<'_>,
     cluster_domain: &str,
 ) -> String {
@@ -227,12 +246,17 @@ fn refusal_reason(
         return "its routes conflict with routes the controller generates for that namespace"
             .to_string();
     }
-    for older in admitted {
-        let Some(older_proxies) = older.proxies.get(namespace) else {
-            continue;
-        };
+    // Name one older owner when a pairwise check finds it; bounded, because
+    // this only improves the message.
+    for older in older_owners
+        .iter()
+        .filter(|older| older.proxies.contains_key(namespace))
+        .take(MAX_NAMED_CONFLICT_CHECKS)
+    {
         let mut pair = with_unowned.clone();
-        pair.extend(older_proxies.iter().copied());
+        if let Some(older_proxies) = older.proxies.get(namespace) {
+            pair.extend(older_proxies.iter().copied());
+        }
         if !errors(&pair).is_empty() {
             return format!("its routes conflict with the older {}", older.describe());
         }

@@ -371,7 +371,8 @@ routes a data plane would refuse, instead of publishing them:
   path in one namespace, the newer one is refused with
   `FerrumAccepted=False`. The same applies to a VirtualService
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
-  port, and to a VirtualService and a Gateway API route that collide.
+  port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
+  TLSRoute on one port (a refused route reports `Accepted=False`).
 - Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
   but opens nothing there: `Programmed=False` / `Conflicted`.
 - A TCPRoute with more than one rule on a Gateway listener is refused with

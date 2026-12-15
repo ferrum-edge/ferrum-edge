@@ -2317,6 +2317,20 @@ where
         objects.iter().filter(|object| include(object)).collect();
     let mut acc = K8sAccumulator::new(options);
 
+    // A namespace stays observed while any in-scope object lives there, even
+    // one this pass excludes (a refused object being retranslated without).
+    // Otherwise refusing the only object of a namespace would also withdraw
+    // every public VirtualService L4 route projected into it, including the
+    // older route that won the conflict (issue #8052).
+    for object in objects {
+        if object.kind != "Namespace"
+            && object.kind != "GatewayClass"
+            && includes_object_namespace(&acc.options, object)
+        {
+            observe_object_namespace(&mut acc, object);
+        }
+    }
+
     for object in &included_objects {
         if object.kind == "Namespace" {
             acc.record_namespace_labels(
