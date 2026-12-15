@@ -25,7 +25,12 @@ still fingerprints material bytes, so a Secret update with identical bytes does
 not churn TLS configs. Periodic polling remains active as a backstop and for
 providers that do not offer push notifications.
 
-Minimum RBAC for the gateway service account:
+Minimum RBAC for the gateway service account: a Role in the Secret's
+namespace that names each referenced Secret in `resourceNames`. Ferrum reads a
+`k8s://` source with a named `get` and watches it with a `metadata.name` field
+selector, and Kubernetes authorizes both against `resourceNames` (RBAC honours
+`resourceNames` for `list`/`watch` only with that selector), so the gateway
+needs no access to any other Secret in the namespace:
 
 ```yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -36,6 +41,8 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["secrets"]
+    # One entry per Secret named in a k8s://edge/<secret> source.
+    resourceNames: ["edge-tls"]
     verbs: ["get", "list", "watch"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -52,6 +59,13 @@ roleRef:
   kind: Role
   name: ferrum-tls-secret-reader
 ```
+
+Add every Secret a `k8s://` source names to `resourceNames`, and create the
+same Role and RoleBinding in each other namespace a source reads from. Drop
+`resourceNames` (granting `get`/`list`/`watch` on every Secret in the
+namespace) only when the referenced Secret names are not known in advance;
+that also lets the gateway read the database URLs, JWT secrets and keys of
+anything else in the namespace.
 
 Mounted Secret files still work as ordinary path sources, but Kubernetes does
 not update `subPath` mounts in running pods and mounted-file propagation can lag.
