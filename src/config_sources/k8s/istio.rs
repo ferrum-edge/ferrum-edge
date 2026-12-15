@@ -3364,6 +3364,19 @@ fn translate_load_balancer(
                 "loadBalancer.consistentHash requires one of httpHeaderName, httpCookie, or useSourceIp",
             ));
         }
+        // Ring/table tuning is accepted but not applied: Ferrum hashes onto its
+        // own consistent-hash ring (issue #7815). Keep the key list in sync
+        // with `DEFERRED_CONSISTENT_HASH_FIELDS` in `istio_status.rs`, which
+        // reports the same gap in `deferred_fields`.
+        for key in ["maglev", "ringHash", "minimumRingSize"] {
+            if ch.get(key).is_some_and(|v| !v.is_null()) {
+                acc.warnings.push(format!(
+                    "DestinationRule {:?}/{:?}: loadBalancer.consistentHash.{key} is accepted \
+                     but not applied; Ferrum uses its own consistent-hash ring",
+                    object.metadata.namespace, object.metadata.name
+                ));
+            }
+        }
         return Ok(MeshLoadBalancer::ConsistentHash(MeshConsistentHash {
             http_header_name,
             http_cookie_name,

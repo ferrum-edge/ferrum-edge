@@ -783,6 +783,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   summary. `ai_token_metrics` with a non-default `metadata_prefix` is
   documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
 
+- **Mesh: DestinationRule `consistentHash.maglev`, `ringHash` and
+  `minimumRingSize` are reported as deferred (#7815).** Ferrum hashes onto its
+  own consistent-hash ring, so these keys were dropped while the rule reported
+  `Accepted` with no deferred field. Each key present at top-level,
+  `portLevelSettings[]` or subset scope is now listed in
+  `status.ferrum.translation.deferred_fields` and logged as a translator
+  warning. The rule stays accepted, and the hash key is applied as before.
+
 - **Security: a client-offered WebSocket subprotocol the backend does not select no
   longer fails the backend handshake.** When a client offered a
   `Sec-WebSocket-Protocol` and a direct `ws://`/`wss://` (or Unix-socket)
