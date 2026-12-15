@@ -466,6 +466,44 @@ eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
 backend that drops a connection is still detected and the connection replaced.
 The frontend listener is unchanged.
 
+### Which request failures evict a pooled backend connection
+
+Many requests share each pooled backend QUIC connection, so a failed request
+drops the connection from the pool only when the failure is connection-level:
+
+- the QUIC connection has closed (the backend's `CONNECTION_CLOSE`, a QUIC
+  transport or HTTP/3 connection error, an idle timeout, or a local close);
+- the backend closed it gracefully (`GOAWAY` / `H3_NO_ERROR`), so it takes no
+  new streams;
+- a new request stream could not be opened on it, for a reason the connection
+  caused.
+
+A failure scoped to one request leaves the connection pooled, and the request
+is not retried on another connection, where it would end the same way:
+
+- a fault in the client's own upload (the client reset or closed its stream or
+  connection, a malformed body or trailers, a body over the request-body
+  limit);
+- the request's authorization lifetime or client deadline, or a route
+  deadline;
+- the wait for backend stream credit (`backend_read_timeout_ms`, issue #7866);
+- a request header section larger than the backend's advertised
+  `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), which the client refuses
+  before sending;
+- a stream error after the request reached the backend (the backend reset that
+  one stream, or a read or write timeout) while the connection itself stays
+  open.
+
+One predicate, `cached_h3_failure_evicts_connection` in
+[src/http3/client.rs](../src/http3/client.rs), makes this decision for every
+pool entry point: buffered, streaming-response, both streaming-upload variants
+(HTTP/3 and HTTP/1.1 or HTTP/2 clients), and the full-duplex gRPC opener.
+A request-scoped failure says nothing about the connection, so evicting on
+one would only force the next request to dial a new QUIC and TLS connection
+while the old one kept serving its other streams (and, under a DestinationRule
+`connectionPool.tcp.maxConnections` cap, kept its slot). A connection that
+later dies is still evicted by the next request that finds it closed.
+
 ## Cross-protocol bridge
 
 Module: [src/http3/cross_protocol.rs](../src/http3/cross_protocol.rs).

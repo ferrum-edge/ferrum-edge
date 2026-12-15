@@ -2413,6 +2413,74 @@ fn every_http3_checkout_samples_the_drain_epoch_before_its_generation_and_tls_re
     );
 }
 
+/// A request that fails on a cached HTTP/3 connection evicts that connection
+/// only for a connection-level failure, decided by ONE predicate
+/// (`cached_h3_failure_evicts_connection`). A request-scoped failure (a fault
+/// in the client's own upload, an authorization lifetime, a stream-credit
+/// wait, a header section over the backend's limit) must leave the shared
+/// connection pooled for the requests still using it.
+///
+/// Discovered like the drain-epoch table above: every pool method that takes
+/// the caller's TLS configuration closure is a checkout. Each must either
+/// route its cached failure through `evict_after_cached_failure` or keep each
+/// direct `self.pool.invalidate(` behind a guard arm that returns when the
+/// predicate says the connection stays.
+#[test]
+fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate() {
+    const TLS_PARAMETER: &str = "tls_config_fn: impl FnOnce() -> TlsFut,";
+    let client = source("src/http3/client.rs");
+    let checkouts: Vec<&str> = client
+        .match_indices(TLS_PARAMETER)
+        .map(|(at, _)| enclosing_method(&client, at))
+        .collect();
+    assert!(
+        checkouts.len() >= 10,
+        "expected the ten HTTP/3 pool checkouts, found {}",
+        checkouts.len()
+    );
+    for body in checkouts {
+        let name = body
+            .split("async fn ")
+            .nth(1)
+            .and_then(|rest| rest.split(['<', '(']).next())
+            .unwrap_or("an HTTP/3 checkout");
+        let compact = without_whitespace(body);
+        let invalidations = compact.matches("self.pool.invalidate(").count();
+        let guards = compact
+            .matches("if!cached_h3_failure_evicts_connection(")
+            .count();
+        let evictions = compact.matches("self.evict_after_cached_failure(").count();
+        assert!(
+            invalidations + evictions > 0,
+            "`{name}` must decide what a failed request on a cached connection evicts"
+        );
+        assert_eq!(
+            invalidations, guards,
+            "`{name}`: every direct pool invalidation after a cached failure must sit \
+             behind a `cached_h3_failure_evicts_connection` guard arm"
+        );
+    }
+
+    let helper = item_body(&client, "    fn evict_after_cached_failure(", "\n    }\n");
+    assert!(
+        helper.contains("if cached_h3_failure_evicts_connection(error, connection)"),
+        "`evict_after_cached_failure` must evict only on the connection-level predicate"
+    );
+    let predicate = item_body(&client, "fn cached_h3_failure_is_request_scoped(", "\n}\n");
+    for request_scoped in [
+        "error.client_request_fault().is_some()",
+        "error.lifetime_expired()",
+        "error.is_stream_credit_timeout()",
+        "error.route_deadline_expiry().is_some()",
+        "error.is_request_header_section_too_large()",
+    ] {
+        assert!(
+            predicate.contains(request_scoped),
+            "`{request_scoped}` must stay a request-scoped failure that keeps the connection"
+        );
+    }
+}
+
 /// The direct HTTP/1.1 lane map carries the same fence in its own terms: a
 /// drain bumps the lane epoch before it retires a lane, and a checkout whose
 /// sample predates a drain is not given a lane in the map.

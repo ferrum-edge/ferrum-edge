@@ -1672,6 +1672,91 @@ impl H3PoolError {
     pub fn is_stream_credit_timeout(&self) -> bool {
         self.read_timeout && self.inner.downcast_ref::<H3StreamCreditTimeout>().is_some()
     }
+
+    /// The request's own header section exceeds the backend's advertised
+    /// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), so h3 refused to
+    /// send it. The connection is unaffected and any other connection to the
+    /// same backend refuses the same request, so callers neither evict the
+    /// pooled connection nor reconnect for it.
+    pub fn is_request_header_section_too_large(&self) -> bool {
+        self.inner
+            .downcast_ref::<H3RequestHeaderSectionTooLarge>()
+            .is_some()
+    }
+}
+
+/// h3 refused to send a request whose header section exceeds the backend's
+/// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`. Request-scoped: see
+/// [`H3PoolError::is_request_header_section_too_large`].
+#[derive(Debug)]
+struct H3RequestHeaderSectionTooLarge {
+    message: String,
+}
+
+impl std::fmt::Display for H3RequestHeaderSectionTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for H3RequestHeaderSectionTooLarge {}
+
+/// The pre-wire error for a failed h3 `send_request`. The text is unchanged
+/// for every cause; a header section the backend's settings refuse is typed
+/// so the pool keeps the connection (see
+/// [`H3PoolError::is_request_header_section_too_large`]).
+fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
+    let message = format!("send_request failed: {error}");
+    if matches!(error, h3::error::StreamError::HeaderTooBig { .. }) {
+        H3PoolError::pre_wire(H3RequestHeaderSectionTooLarge { message })
+    } else {
+        H3PoolError::pre_wire(anyhow::anyhow!(message))
+    }
+}
+
+/// Whether a failed request on a cached pooled connection proves that the
+/// connection can no longer serve new requests, so it must leave the pool.
+///
+/// Only connection-level failures evict:
+/// - the QUIC connection has closed (peer `CONNECTION_CLOSE`, a transport or
+///   h3 connection error, idle timeout, or a local close). A connection that
+///   died while a request-scoped error was being reported is evicted too;
+/// - the backend closed the connection gracefully (`GOAWAY` / `H3_NO_ERROR`),
+///   so it accepts no new streams;
+/// - the request stream could not be opened (`send_request` failed before
+///   the request reached the backend) for a reason the connection caused.
+///
+/// A failure scoped to one request leaves the connection pooled: a fault in
+/// the client's own upload (abort, malformed body or trailers, a body over
+/// the limit, a gateway-closed client stream), the request's authorization
+/// lifetime or client deadline, a route deadline, a stream-credit wait, a
+/// header section over the backend's advertised limit, and any post-wire
+/// stream error (a backend reset of that one stream, a read or write
+/// timeout) on a connection that is still open. Such a failure says nothing
+/// about the connection the other requests share, so it stays warm for them.
+fn cached_h3_failure_evicts_connection(
+    error: &H3PoolError,
+    connection: &quinn::Connection,
+) -> bool {
+    if connection.close_reason().is_some() {
+        return true;
+    }
+    if cached_h3_failure_is_request_scoped(error) {
+        return false;
+    }
+    error.is_graceful_close() || !error.request_on_wire()
+}
+
+/// Whether a failed request ended for a reason scoped to that one request,
+/// not to the connection it ran on (see [`cached_h3_failure_evicts_connection`]).
+/// Such a failure is never retried on another connection either: the request
+/// would end the same way there.
+fn cached_h3_failure_is_request_scoped(error: &H3PoolError) -> bool {
+    error.client_request_fault().is_some()
+        || error.lifetime_expired()
+        || error.is_stream_credit_timeout()
+        || error.route_deadline_expiry().is_some()
+        || error.is_request_header_section_too_large()
 }
 
 /// A request waited longer than its bound for the backend to allow a new
@@ -2138,7 +2223,7 @@ async fn open_h3_backend_request_stream(
             .send_request(req)
             .await
             .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-            .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
+            .map_err(h3_send_request_error)
     });
     tokio::pin!(open);
     let credit_deadline = if stream_open_timeout_ms > 0 {
@@ -2327,8 +2412,12 @@ pub(crate) async fn buffer_h3_response_under_authorization(
 /// backend stream, so a pre-wire failure leaves that body untouched and safe to
 /// forward on a fresh connection. Once `request_on_wire` is true, replay would
 /// risk double-executing a non-idempotent gRPC call.
+///
+/// A request-scoped failure (`cached_h3_failure_is_request_scoped`) is never
+/// reopened either: it left the connection pooled and would end the same way
+/// on a fresh one.
 fn should_reconnect_streaming_body_after_cached_failure(error: &H3PoolError) -> bool {
-    !error.request_on_wire()
+    !error.request_on_wire() && !cached_h3_failure_is_request_scoped(error)
 }
 
 /// Reconnect gate for the hyper-`Incoming` streaming variants, where the body
@@ -3145,6 +3234,27 @@ impl Http3ConnectionPool {
             .await
     }
 
+    /// Evict the pooled connection at `key` after a request on it failed, only
+    /// when the failure is connection-level ([`cached_h3_failure_evicts_connection`]).
+    /// A request-scoped failure leaves the connection serving the requests
+    /// that share it.
+    fn evict_after_cached_failure(
+        &self,
+        key: &str,
+        error: &H3PoolError,
+        connection: &quinn::Connection,
+    ) {
+        if cached_h3_failure_evicts_connection(error, connection) {
+            debug!("HTTP/3 cached connection failed, evicting: {}", error);
+            self.pool.invalidate(key);
+        } else {
+            debug!(
+                "HTTP/3 request on a cached connection failed; keeping the connection pooled: {}",
+                error
+            );
+        }
+    }
+
     /// Recover from a create the destination's `maxConnections` ceiling refused
     /// by reusing an already-established connection on another shard index.
     ///
@@ -3347,6 +3457,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(_) => {
                     // Pre-wire cached failure — fall through to the full
                     // retry/reconnect path below which allocates pool keys.
@@ -3384,6 +3499,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     debug!("HTTP/3 cached connection failed, reconnecting: {}", e);
                     self.pool.invalidate(&key);
@@ -3413,6 +3533,16 @@ impl Http3ConnectionPool {
                     {
                         Ok(result) => return Ok(result),
                         Err(e) if e.request_on_wire() => return Err(e),
+                        // A request-scoped failure leaves the connection pooled and
+                        // would end the same way on any other connection.
+                        Err(e)
+                            if !cached_h3_failure_evicts_connection(
+                                &e,
+                                &fallback_pooled.connection,
+                            ) =>
+                        {
+                            return Err(e);
+                        }
                         Err(_) => {
                             self.pool.invalidate(&fallback_key);
                         }
@@ -3533,6 +3663,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     debug!(
                         "HTTP/3 cached connection to {}:{} failed, reconnecting: {}",
@@ -3565,6 +3700,16 @@ impl Http3ConnectionPool {
                             {
                                 Ok(result) => return Ok(result),
                                 Err(e) if e.request_on_wire() => return Err(e),
+                                // A request-scoped failure leaves the connection pooled and
+                                // would end the same way on any other connection.
+                                Err(e)
+                                    if !cached_h3_failure_evicts_connection(
+                                        &e,
+                                        &fallback_pooled.connection,
+                                    ) =>
+                                {
+                                    return Err(e);
+                                }
                                 Err(_) => {
                                     self.pool.invalidate(&fallback_key);
                                 }
@@ -4405,7 +4550,7 @@ impl Http3ConnectionPool {
                 .send_request(req)
                 .await
                 .map(|stream| H3BackendStream::new(stream, send_request.clone()))
-                .map_err(|e| H3PoolError::pre_wire(anyhow::anyhow!("send_request failed: {}", e)))
+                .map_err(h3_send_request_error)
         })
         .await?;
         let (send, recv) = stream.split();
@@ -4450,14 +4595,7 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    debug!(
-                        "HTTP/3 bidi open: cached connection failed, evicting: {}",
-                        e
-                    );
-                    if e.lifetime_expired() {
-                        return Err(e);
-                    }
-                    self.pool.invalidate(&key);
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     // Opening is pre-wire by construction, so the gate below can
                     // only reject a mislabeled error. Keep it anyway: a request
                     // that somehow reached the wire must never be reopened on a
@@ -4565,14 +4703,7 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    debug!(
-                        "HTTP/3 bidi open: cached connection to {}:{} failed, evicting: {}",
-                        target_host, target_port, e
-                    );
-                    if e.lifetime_expired() {
-                        return Err(e);
-                    }
-                    self.pool.invalidate(&key);
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     if !should_reconnect_streaming_body_after_cached_failure(&e) {
                         return Err(e);
                     }
@@ -4903,16 +5034,10 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    // A stream-credit timeout leaves a healthy connection
-                    // that other requests still use (issue #7866).
-                    if e.lifetime_expired() || e.is_stream_credit_timeout() {
-                        return Err(e);
-                    }
-                    debug!(
-                        "HTTP/3 streaming body: cached connection failed, evicting: {}",
-                        e
-                    );
-                    self.pool.invalidate(&key);
+                    // Only a connection-level failure evicts: a client upload
+                    // fault or a stream-credit timeout (issue #7866) leaves a
+                    // healthy connection that other requests still use.
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     if !should_reconnect_streaming_body_after_cached_failure(&e) {
                         return Err(e);
                     }
@@ -5029,17 +5154,11 @@ impl Http3ConnectionPool {
             .await
             {
                 Ok(result) => return Ok(result),
-                // A stream-credit timeout leaves a healthy connection that
-                // other requests still use (issue #7866).
-                Err((e, _)) if e.lifetime_expired() || e.is_stream_credit_timeout() => {
-                    return Err(e);
-                }
                 Err((e, recovered_body)) => {
-                    debug!(
-                        "HTTP/3 streaming body from Incoming: cached connection failed, evicting: {}",
-                        e
-                    );
-                    self.pool.invalidate(&key);
+                    // Only a connection-level failure evicts: a client upload
+                    // fault or a stream-credit timeout (issue #7866) leaves a
+                    // healthy connection that other requests still use.
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     // A pre-wire failure hands the un-polled `Incoming` body
                     // back; fall through to a fresh connection with it instead
                     // of surfacing a spurious error for a stale warmed pool
@@ -5194,16 +5313,10 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) => {
-                    // A stream-credit timeout leaves a healthy connection
-                    // that other requests still use (issue #7866).
-                    if e.lifetime_expired() || e.is_stream_credit_timeout() {
-                        return Err(e);
-                    }
-                    debug!(
-                        "HTTP/3 streaming body: cached connection to {}:{} failed, evicting: {}",
-                        target_host, target_port, e
-                    );
-                    self.pool.invalidate(&key);
+                    // Only a connection-level failure evicts: a client upload
+                    // fault or a stream-credit timeout (issue #7866) leaves a
+                    // healthy connection that other requests still use.
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     if !should_reconnect_streaming_body_after_cached_failure(&e) {
                         return Err(e);
                     }
@@ -5341,17 +5454,11 @@ impl Http3ConnectionPool {
             .await
             {
                 Ok(result) => return Ok(result),
-                // A stream-credit timeout leaves a healthy connection that
-                // other requests still use (issue #7866).
-                Err((e, _)) if e.lifetime_expired() || e.is_stream_credit_timeout() => {
-                    return Err(e);
-                }
                 Err((e, recovered_body)) => {
-                    debug!(
-                        "HTTP/3 streaming body from Incoming: cached connection to {}:{} failed, evicting: {}",
-                        target_host, target_port, e
-                    );
-                    self.pool.invalidate(&key);
+                    // Only a connection-level failure evicts: a client upload
+                    // fault or a stream-credit timeout (issue #7866) leaves a
+                    // healthy connection that other requests still use.
+                    self.evict_after_cached_failure(&key, &e, &pooled.connection);
                     // Pre-wire means the un-polled `Incoming` body was handed
                     // back — retry the same target on a fresh connection.
                     // Post-wire failures may have consumed body bytes and are
@@ -5491,6 +5598,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(_) => {
                     fast_path_failed_pre_wire = true;
                 }
@@ -5522,6 +5634,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     debug!("HTTP/3 cached connection failed, reconnecting: {}", e);
                     self.pool.invalidate(&key);
@@ -5550,6 +5667,16 @@ impl Http3ConnectionPool {
                     {
                         Ok(result) => return Ok(result),
                         Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
+                        // A request-scoped failure leaves the connection pooled and
+                        // would end the same way on any other connection.
+                        Err(e)
+                            if !cached_h3_failure_evicts_connection(
+                                &e,
+                                &fallback_pooled.connection,
+                            ) =>
+                        {
+                            return Err(e);
+                        }
                         Err(_) => {
                             self.pool.invalidate(&fallback_key);
                         }
@@ -5668,6 +5795,11 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
+                // A request-scoped failure leaves the connection pooled and
+                // would end the same way on any other connection.
+                Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
+                    return Err(e);
+                }
                 Err(e) => {
                     debug!(
                         "HTTP/3 cached connection to {}:{} failed, reconnecting: {}",
@@ -5699,6 +5831,16 @@ impl Http3ConnectionPool {
                             {
                                 Ok(result) => return Ok(result),
                                 Err(e) if e.request_on_wire() || e.lifetime_expired() => {
+                                    return Err(e);
+                                }
+                                // A request-scoped failure leaves the connection pooled and
+                                // would end the same way on any other connection.
+                                Err(e)
+                                    if !cached_h3_failure_evicts_connection(
+                                        &e,
+                                        &fallback_pooled.connection,
+                                    ) =>
+                                {
                                     return Err(e);
                                 }
                                 Err(_) => {
