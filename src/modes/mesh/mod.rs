@@ -24384,10 +24384,13 @@ fn slice_resolves_local_workload(slice: &MeshSlice, runtime: &MeshRuntimeConfig)
     let Some(local_spiffe) = runtime.workload_spiffe_id.as_deref() else {
         return false;
     };
-    let local_workload_src = slice
-        .local_inbound_workloads
-        .as_deref()
-        .unwrap_or(slice.workloads.as_slice());
+    let (services, local_workload_src): (
+        &[crate::modes::mesh::config::MeshService],
+        &[crate::modes::mesh::config::Workload],
+    ) = match slice.local_inbound_workloads.as_deref() {
+        Some(workloads) => (slice.local_inbound_services.as_slice(), workloads),
+        None => (slice.services.as_slice(), slice.workloads.as_slice()),
+    };
     let local_cluster = slice
         .multi_cluster
         .as_ref()
@@ -24396,6 +24399,8 @@ fn slice_resolves_local_workload(slice: &MeshSlice, runtime: &MeshRuntimeConfig)
         local_workload_src,
         local_spiffe,
         &slice.labels,
+        slice.labels_ambiguous,
+        services,
         local_cluster,
     )
     .is_empty()
