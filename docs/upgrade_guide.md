@@ -359,6 +359,38 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
+
+The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
+host-veth direct-pod guard under `/sys/fs/bpf/ferrum/pods/` on the host bpffs,
+and a shutdown no longer detaches them. Earlier releases removed them on every
+node-agent restart, SIGKILL, or crash, and while the agent was down any caller
+could reach enrolled pods in plaintext, past `PeerAuthentication STRICT` and
+`AuthorizationPolicy`. Now enrolled pods stay captured and guarded while no
+node-agent runs: direct inbound connections are dropped, and on a graceful
+restart a pod's outbound TCP connects are refused until the new node-agent
+re-enrolls it, where they previously left the pod uncaptured.
+
+**Who is affected.** Clusters running the node-agent with `captureMode: ebpf`.
+The guard part needs kernel 6.6 or newer (TCX links); on older kernels a
+graceful restart still removes the guard, as before.
+
+**Action.** The upgrade itself needs none: the first restart onto this release
+still detaches (the old binary does), and from then on restarts hand over.
+Before removing Ferrum from a node (`helm uninstall`, `nodeAgent.enabled=false`,
+or leaving eBPF capture), remove the mesh label from the workloads while the
+node-agent still runs, or restart those workloads afterwards: a stopped agent
+no longer releases them, so they would keep refusing outbound connects and
+dropping direct inbound ones. Deleting `/sys/fs/bpf/ferrum/pods` on the node
+also releases them. Alert on node-agent readiness: while it is not ready, new
+pods are not enrolled and enrollment changes are not applied.
+
+**Downgrading below this release.** An older node-agent does not know the
+pins: it attaches its own links next to them and never releases them, and the
+two stacked capture hooks break the enrolled pods' outbound connections. After
+rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (or restart the
+enrolled workloads).
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

@@ -11,6 +11,7 @@ use std::ffi::CString;
 use std::fs::{self, File};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::os::fd::AsFd;
+use std::path::{Path, PathBuf};
 
 use aya::maps::SockHash;
 use aya::programs::cgroup_sock_addr::CgroupSockAddrLink;
@@ -19,9 +20,11 @@ use aya::programs::tc::SchedClassifierLink;
 // `Link` is the trait that owns `SchedClassifierLink::detach` and
 // `CgroupSockAddrLink::detach`; the ingress-redirect and per-pod teardowns own
 // their links rather than tracking link ids, so they call that method directly.
+use aya::programs::links::{FdLink, LinkError};
 use aya::programs::{
     CgroupAttachMode, CgroupSockAddr, Link, SchedClassifier, SkSkb, SockOps, TcAttachType,
 };
+use aya::util::KernelVersion;
 use aya::{Ebpf, EbpfLoader};
 use tracing::{debug, info, warn};
 
@@ -30,9 +33,9 @@ use super::maps::BpfMaps;
 use super::{
     BPF_ACCEPT_FIRST_BYTE_SOCKETS_PIN_PATH, BPF_MAP_ACCEPT_FIRST_BYTE_SOCKETS, BPF_MAP_ORIG_DST4,
     BPF_MAP_ORIG_DST6, BPF_MAP_SOCK_OPS_EVENTS, BPF_MAP_SOCK_OPS_STATS, BPF_ORIG_DST4_PIN_PATH,
-    BPF_ORIG_DST6_PIN_PATH, BPF_PROGRAM_FIRST_BYTE_PARSER, BPF_PROGRAM_FIRST_BYTE_VERDICT,
-    BPF_PROGRAM_SOCK_OPS, BPF_SOCK_OPS_EVENTS_PIN_PATH, BPF_SOCK_OPS_STATS_PIN_PATH, EbpfBackend,
-    IncludePortsPolicy, PodInfo, TcAttachDirection,
+    BPF_ORIG_DST6_PIN_PATH, BPF_POD_LINK_PIN_DIR, BPF_PROGRAM_FIRST_BYTE_PARSER,
+    BPF_PROGRAM_FIRST_BYTE_VERDICT, BPF_PROGRAM_SOCK_OPS, BPF_SOCK_OPS_EVENTS_PIN_PATH,
+    BPF_SOCK_OPS_STATS_PIN_PATH, EbpfBackend, IncludePortsPolicy, PodInfo, TcAttachDirection,
 };
 use ferrum_ebpf_common::{BpfCaptureConfig, SOCK_OPS_RINGBUF_DEFAULT_BYTES};
 
@@ -80,6 +83,9 @@ struct PodLinks {
 struct PodCgroupLink {
     cgroup_path: String,
     link: CgroupSockAddrLink,
+    /// bpffs pin keeping the link attached after this process exits
+    /// (GHSA-7q68-vc4h-r27x); `None` when the link could not be pinned.
+    pin: Option<PathBuf>,
 }
 
 /// One per-pod tc classifier attachment, with the interface it is attached to
@@ -88,6 +94,9 @@ struct PodCgroupLink {
 struct PodTcLink {
     iface: String,
     link: SchedClassifierLink,
+    /// bpffs pin keeping the TCX link attached after this process exits
+    /// (GHSA-7q68-vc4h-r27x); `None` for a legacy netlink filter or a failed pin.
+    pin: Option<PathBuf>,
 }
 
 /// One node-level tc ingress-redirect classifier attachment.
@@ -144,6 +153,15 @@ pub struct AyaEbpfBackend {
     /// no configured node source IP). Set when `update_node_ip*` succeeds.
     node_source_ipv4_present: bool,
     node_source_ipv6_present: bool,
+    /// Per-pod link pins an EARLIER node-agent generation left under
+    /// [`BPF_POD_LINK_PIN_DIR`], keyed by pod UID (GHSA-7q68-vc4h-r27x).
+    ///
+    /// They are what kept the pod captured and guarded while no node-agent ran,
+    /// so they are released only once this generation has re-enrolled the pod
+    /// with its own links, or the pod is proven removed. Only the pin paths are
+    /// tracked: the pin itself holds the kernel link, and removing it is the
+    /// release. Never cleared by `cleanup_all`, which must leave them attached.
+    adopted_pod_links: HashMap<String, Vec<PathBuf>>,
 }
 
 impl AyaEbpfBackend {
@@ -152,6 +170,7 @@ impl AyaEbpfBackend {
             bpf: None,
             maps: None,
             pod_links: HashMap::new(),
+            adopted_pod_links: HashMap::new(),
             sock_ops_link_id: None,
             first_byte_hooks_attached: false,
             ingress_redirect_links: Vec::new(),
@@ -303,6 +322,21 @@ impl EbpfBackend for AyaEbpfBackend {
 
         self.bpf = Some(bpf);
 
+        // GHSA-7q68-vc4h-r27x: adopt the per-pod enforcement links an earlier
+        // generation pinned. Nothing is detached here; each is released only
+        // once its pod is re-enrolled by this generation or proven removed.
+        self.adopted_pod_links = scan_pinned_pod_links(Path::new(BPF_POD_LINK_PIN_DIR));
+        if !self.adopted_pod_links.is_empty() {
+            info!(
+                pods = self.adopted_pod_links.len(),
+                links = self.adopted_pod_links.values().map(Vec::len).sum::<usize>(),
+                pin_dir = BPF_POD_LINK_PIN_DIR,
+                "Adopted per-pod capture and direct-pod guard links pinned by a previous \
+                 node-agent generation; they stay attached until each pod is re-enrolled or \
+                 removed"
+            );
+        }
+
         info!("All BPF programs loaded successfully");
         Ok(())
     }
@@ -328,17 +362,62 @@ impl EbpfBackend for AyaEbpfBackend {
             .try_into()
             .map_err(|e| format!("'{program}' type mismatch: {e}"))?;
 
-        let link_id = prog
-            .attach(cgroup_fd.as_fd(), CgroupAttachMode::Single)
-            .map_err(|e| format!("Failed to attach '{program}' to '{cgroup_path}': {e}"))?;
-        // `take_link` can only fail for an id `attach` did not just return. The
-        // link then stays owned by the program and is detached with `Ebpf`.
-        let link = prog.take_link(link_id).map_err(|e| {
-            format!(
-                "Attached '{program}' to '{cgroup_path}' but could not take ownership of its \
-                 link: {e}"
-            )
-        })?;
+        let attach = |prog: &mut CgroupSockAddr| -> Result<CgroupSockAddrLink, String> {
+            let link_id = prog
+                .attach(cgroup_fd.as_fd(), CgroupAttachMode::Single)
+                .map_err(|e| format!("Failed to attach '{program}' to '{cgroup_path}': {e}"))?;
+            // `take_link` can only fail for an id `attach` did not just return.
+            // The link then stays owned by the program and is detached with
+            // `Ebpf`.
+            prog.take_link(link_id).map_err(|e| {
+                format!(
+                    "Attached '{program}' to '{cgroup_path}' but could not take ownership of \
+                     its link: {e}"
+                )
+            })
+        };
+        let link = attach(prog)?;
+
+        // GHSA-7q68-vc4h-r27x: pin the capture hook so it outlives this
+        // process. aya creates a kernel `bpf_link` (pinnable) for cgroup hooks
+        // on exactly the kernels this check admits; below it the attachment is
+        // a legacy `BPF_PROG_ATTACH` that cannot be pinned, and converting it
+        // would drop (detach) it.
+        let (link, pin) = if cgroup_links_are_fd_links() {
+            match pin_pod_link(pod_uid, &format!("cgroup-{program}"), link) {
+                Ok(pinned) => pinned,
+                Err(PinPodLinkError::Kept(link, reason)) => {
+                    warn!(
+                        program,
+                        cgroup_path,
+                        reason = %reason,
+                        "Could not pin the pod's cgroup capture hook; it stays attached but will \
+                         be removed if this node-agent exits"
+                    );
+                    (link, None)
+                }
+                Err(PinPodLinkError::Lost(reason)) => {
+                    // The failed pin consumed the only handle and detached it.
+                    // Attach once more, unpinned: the pod must be captured now.
+                    warn!(
+                        program,
+                        cgroup_path,
+                        reason = %reason,
+                        "Pinning the pod's cgroup capture hook failed; re-attached it unpinned, so \
+                         it will be removed if this node-agent exits"
+                    );
+                    let prog: &mut CgroupSockAddr = self
+                        .bpf_mut()?
+                        .program_mut(program)
+                        .ok_or_else(|| format!("BPF program '{program}' not found"))?
+                        .try_into()
+                        .map_err(|e| format!("'{program}' type mismatch: {e}"))?;
+                    (attach(prog)?, None)
+                }
+            }
+        } else {
+            (link, None)
+        };
 
         self.pod_links
             .entry(pod_uid.to_string())
@@ -347,6 +426,7 @@ impl EbpfBackend for AyaEbpfBackend {
             .push(PodCgroupLink {
                 cgroup_path: cgroup_path.to_string(),
                 link,
+                pin,
             });
 
         debug!(program, cgroup_path, "BPF cgroup program attached");
@@ -372,19 +452,62 @@ impl EbpfBackend for AyaEbpfBackend {
         };
 
         let iface_name = interface_cstring(iface)?;
-        let link_id = prog.attach(&iface_name, attach_type).map_err(|e| {
-            format!(
-                "Failed to attach '{program}' to '{iface}' {}: {e}",
-                direction.as_str()
-            )
-        })?;
-        let link = prog.take_link(link_id).map_err(|e| {
-            format!(
-                "Attached '{program}' to '{iface}' {} but could not take ownership of its link: \
-                 {e}",
-                direction.as_str()
-            )
-        })?;
+        let attach = |prog: &mut SchedClassifier| -> Result<SchedClassifierLink, String> {
+            let link_id = prog.attach(&iface_name, attach_type).map_err(|e| {
+                format!(
+                    "Failed to attach '{program}' to '{iface}' {}: {e}",
+                    direction.as_str()
+                )
+            })?;
+            prog.take_link(link_id).map_err(|e| {
+                format!(
+                    "Attached '{program}' to '{iface}' {} but could not take ownership of its \
+                     link: {e}",
+                    direction.as_str()
+                )
+            })
+        };
+        let link = attach(prog)?;
+
+        // GHSA-7q68-vc4h-r27x: pin the direct-pod guard so it outlives this
+        // process. Only a TCX link (kernel >= 6.6) is a pinnable `bpf_link`; a
+        // legacy netlink/`clsact` filter is left as it was.
+        let is_tcx = <&FdLink>::try_from(&link).is_ok();
+        let (link, pin) = if is_tcx {
+            match pin_pod_link(pod_uid, &format!("tc-{}", direction.as_str()), link) {
+                Ok(pinned) => pinned,
+                Err(PinPodLinkError::Kept(link, reason)) => {
+                    warn!(
+                        program,
+                        iface,
+                        direction = direction.as_str(),
+                        reason = %reason,
+                        "Could not pin the pod's direct-pod guard; it stays attached but will be \
+                         removed if this node-agent exits"
+                    );
+                    (link, None)
+                }
+                Err(PinPodLinkError::Lost(reason)) => {
+                    warn!(
+                        program,
+                        iface,
+                        direction = direction.as_str(),
+                        reason = %reason,
+                        "Pinning the pod's direct-pod guard failed; re-attached it unpinned, so it \
+                         will be removed if this node-agent exits"
+                    );
+                    let prog: &mut SchedClassifier = self
+                        .bpf_mut()?
+                        .program_mut(program)
+                        .ok_or_else(|| format!("BPF program '{program}' not found"))?
+                        .try_into()
+                        .map_err(|e| format!("'{program}' type mismatch: {e}"))?;
+                    (attach(prog)?, None)
+                }
+            }
+        } else {
+            (link, None)
+        };
 
         self.pod_links
             .entry(pod_uid.to_string())
@@ -393,6 +516,7 @@ impl EbpfBackend for AyaEbpfBackend {
             .push(PodTcLink {
                 iface: iface.to_string(),
                 link,
+                pin,
             });
 
         debug!(
@@ -418,7 +542,27 @@ impl EbpfBackend for AyaEbpfBackend {
         // the failure is reported again (and retained) on every retry.
         let mut unconfirmed_cgroup_detaches = links.unconfirmed_cgroup_detaches;
         errors.extend(unconfirmed_cgroup_detaches.recheck(cgroup_path_may_exist));
-        for PodCgroupLink { cgroup_path, link } in links.cgroup_links {
+        let mut retained_cgroup_links = Vec::new();
+        for PodCgroupLink {
+            cgroup_path,
+            link,
+            pin,
+        } in links.cgroup_links
+        {
+            // A pinned link stays attached for as long as its pin exists, so
+            // the pin goes first. If it cannot be removed the link is still
+            // live: keep the handle and report it, so the removal retries.
+            if let Some(pin_path) = &pin
+                && let Err(e) = remove_pod_link_pin(pin_path)
+            {
+                errors.push(format!("cgroup program on '{cgroup_path}': {e}"));
+                retained_cgroup_links.push(PodCgroupLink {
+                    cgroup_path,
+                    link,
+                    pin,
+                });
+                continue;
+            }
             // A failed cgroup detach consumes the link and leaves no handle to
             // retry with. It is reported and its cgroup path retained, so the
             // pending POD_DETACH retry cannot succeed vacuously.
@@ -428,7 +572,14 @@ impl EbpfBackend for AyaEbpfBackend {
             }
         }
         let mut retained = Vec::new();
-        for PodTcLink { iface, link } in links.tc_links {
+        for PodTcLink { iface, link, pin } in links.tc_links {
+            if let Some(pin_path) = &pin
+                && let Err(e) = remove_pod_link_pin(pin_path)
+            {
+                errors.push(format!("{iface}: {e}"));
+                retained.push(PodTcLink { iface, link, pin });
+                continue;
+            }
             // Capture the netlink filter identity before `detach` consumes the
             // link, so a failure can be retried.
             let rebuild = match (
@@ -455,18 +606,27 @@ impl EbpfBackend for AyaEbpfBackend {
             });
             if let Some(link) = rebuilt {
                 errors.push(format!("{iface}: {e}"));
-                retained.push(PodTcLink { iface, link });
+                retained.push(PodTcLink {
+                    iface,
+                    link,
+                    pin: None,
+                });
             }
         }
-        if !retained.is_empty() || !unconfirmed_cgroup_detaches.is_empty() {
+        if !retained_cgroup_links.is_empty()
+            || !retained.is_empty()
+            || !unconfirmed_cgroup_detaches.is_empty()
+        {
             self.pod_links.insert(
                 pod_uid.to_string(),
                 PodLinks {
-                    cgroup_links: Vec::new(),
+                    cgroup_links: retained_cgroup_links,
                     tc_links: retained,
                     unconfirmed_cgroup_detaches,
                 },
             );
+        } else if !self.adopted_pod_links.contains_key(pod_uid) {
+            remove_pod_link_dir_if_empty(pod_uid);
         }
 
         if errors.is_empty() {
@@ -475,6 +635,72 @@ impl EbpfBackend for AyaEbpfBackend {
         } else {
             Err(format!(
                 "Failed to detach BPF programs for pod: {}",
+                errors.join(", ")
+            ))
+        }
+    }
+
+    fn retain_pod_for_restart(&mut self, pod_uid: &str) -> Result<(), String> {
+        let Some(mut links) = self.pod_links.remove(pod_uid) else {
+            return Ok(());
+        };
+        let before = links.cgroup_links.len() + links.tc_links.len();
+        // Dropping a pinned link closes only this process's handle; the pin
+        // keeps the kernel link (and the maps its program reads) alive, so the
+        // pod stays captured and guarded until the next generation adopts it.
+        links.cgroup_links.retain(|link| link.pin.is_none());
+        links.tc_links.retain(|link| link.pin.is_none());
+        let unpinned = links.cgroup_links.len() + links.tc_links.len();
+        debug!(
+            pod_uid,
+            pinned = before - unpinned,
+            unpinned,
+            "Leaving the pod's pinned links attached for the next node-agent generation"
+        );
+        if unpinned == 0 && links.unconfirmed_cgroup_detaches.is_empty() {
+            return Ok(());
+        }
+        // An unpinned link dies with this process anyway and no later
+        // generation could adopt or release it: detach it explicitly, with the
+        // same failure reporting as any other removal.
+        self.pod_links.insert(pod_uid.to_string(), links);
+        self.detach_pod(pod_uid)
+    }
+
+    fn adopted_pod_uids(&self) -> Vec<String> {
+        let mut uids: Vec<String> = self.adopted_pod_links.keys().cloned().collect();
+        uids.sort();
+        uids
+    }
+
+    fn release_adopted_pod_links(&mut self, pod_uid: &str) -> Result<(), String> {
+        let Some(pins) = self.adopted_pod_links.remove(pod_uid) else {
+            return Ok(());
+        };
+        let mut errors = Vec::new();
+        let mut kept = Vec::new();
+        for pin in pins {
+            // Removing the pin drops the last reference to the earlier
+            // generation's link, which detaches it.
+            if let Err(e) = remove_pod_link_pin(&pin) {
+                errors.push(e);
+                kept.push(pin);
+            }
+        }
+        if !kept.is_empty() {
+            self.adopted_pod_links.insert(pod_uid.to_string(), kept);
+        } else if !self.pod_links.contains_key(pod_uid) {
+            remove_pod_link_dir_if_empty(pod_uid);
+        }
+        if errors.is_empty() {
+            debug!(
+                pod_uid,
+                "Released the previous generation's pinned links for pod"
+            );
+            Ok(())
+        } else {
+            Err(format!(
+                "Failed to release the previous generation's pinned links for pod: {}",
                 errors.join(", ")
             ))
         }
@@ -872,7 +1098,13 @@ impl EbpfBackend for AyaEbpfBackend {
                  recorded as attached so its local-delivery routing is retained"
             );
         }
+        // Pinned per-pod links (and adopted ones) stay attached: dropping a
+        // handle closes only this process's fd. That is the point of pinning
+        // them (GHSA-7q68-vc4h-r27x): a node-agent that stops, crashes, or
+        // fails startup must leave enrolled pods captured and guarded. Unpinned
+        // links are detached by their `Drop`.
         self.pod_links.clear();
+        self.adopted_pod_links.clear();
         self.sock_ops_link_id = None;
         self.first_byte_hooks_attached = false;
         self.orig_dst_maps_pinned = false;
@@ -1070,6 +1302,158 @@ fn remove_pin_if_present(pin_path: &str) -> Result<(), String> {
     }
 }
 
+/// Whether aya attaches cgroup programs as a kernel `bpf_link` (pinnable) on
+/// this kernel. Mirrors `CgroupSockAddr::attach`, which uses `bpf_link_create`
+/// from 5.7 and the unpinnable legacy `BPF_PROG_ATTACH` below it (or when the
+/// version cannot be read).
+fn cgroup_links_are_fd_links() -> bool {
+    KernelVersion::current().is_ok_and(|current| current >= KernelVersion::new(5, 7, 0))
+}
+
+/// Why a per-pod link was not pinned.
+enum PinPodLinkError<L> {
+    /// The link is still attached and owned by the caller, just not pinned.
+    Kept(L, String),
+    /// The failed pin consumed the only handle, which detached the link.
+    Lost(String),
+}
+
+/// Pin one freshly attached per-pod link under
+/// `BPF_POD_LINK_PIN_DIR/<pod uid>/<name>-<kernel link id>` (GHSA-7q68-vc4h-r27x).
+///
+/// The kernel link id keeps the name unique against the pins an earlier
+/// generation left in the same directory (a live link's id is never reused), so
+/// the new pin never displaces the one still enforcing until it is released.
+fn pin_pod_link<L>(
+    pod_uid: &str,
+    name: &str,
+    link: L,
+) -> Result<(L, Option<PathBuf>), PinPodLinkError<L>>
+where
+    L: TryInto<FdLink, Error = LinkError> + TryFrom<FdLink, Error = LinkError>,
+{
+    let Some(dir) = pod_link_pin_dir(pod_uid) else {
+        return Err(PinPodLinkError::Kept(
+            link,
+            "pod UID is not a safe bpffs path component".to_string(),
+        ));
+    };
+    if let Err(e) = fs::create_dir_all(&dir) {
+        return Err(PinPodLinkError::Kept(
+            link,
+            format!("cannot create '{}': {e}", dir.display()),
+        ));
+    }
+    // Callers convert only links they verified are `bpf_link`s, for which this
+    // cannot fail; a failure here dropped (detached) the link.
+    let fd_link: FdLink = link
+        .try_into()
+        .map_err(|e| PinPodLinkError::Lost(format!("not a pinnable bpf_link: {e}")))?;
+    let link_id = match fd_link.info() {
+        Ok(info) => info.id(),
+        Err(e) => {
+            let reason = format!("cannot read the link id: {e}");
+            return match L::try_from(fd_link) {
+                Ok(link) => Err(PinPodLinkError::Kept(link, reason)),
+                Err(_) => Err(PinPodLinkError::Lost(reason)),
+            };
+        }
+    };
+    let path = dir.join(format!("{name}-{link_id}"));
+    let pinned = fd_link
+        .pin(&path)
+        .map_err(|e| PinPodLinkError::Lost(format!("pin at '{}': {e}", path.display())))?;
+    match L::try_from(FdLink::from(pinned)) {
+        Ok(link) => Ok((link, Some(path))),
+        Err(e) => {
+            // Unreachable for the link types we pin. The handle is gone, so do
+            // not leave an attachment nothing tracks: drop the pin too.
+            let _ = fs::remove_file(&path);
+            Err(PinPodLinkError::Lost(format!(
+                "pinned link changed type: {e}"
+            )))
+        }
+    }
+}
+
+/// `BPF_POD_LINK_PIN_DIR/<pod uid>`, or `None` when the UID is not a plain path
+/// component (a Kubernetes UID never is anything else).
+fn pod_link_pin_dir(pod_uid: &str) -> Option<PathBuf> {
+    pod_link_pin_dir_under(Path::new(BPF_POD_LINK_PIN_DIR), pod_uid)
+}
+
+fn pod_link_pin_dir_under(root: &Path, pod_uid: &str) -> Option<PathBuf> {
+    let safe = !pod_uid.is_empty()
+        && pod_uid.len() <= 128
+        && pod_uid != "."
+        && pod_uid != ".."
+        && pod_uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
+    safe.then(|| root.join(pod_uid))
+}
+
+/// Remove one per-pod link pin. An absent pin is already released.
+fn remove_pod_link_pin(pin: &Path) -> Result<(), String> {
+    match fs::remove_file(pin) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("cannot remove pin '{}': {e}", pin.display())),
+    }
+}
+
+/// Best-effort removal of a pod's now-empty pin directory.
+fn remove_pod_link_dir_if_empty(pod_uid: &str) {
+    if let Some(dir) = pod_link_pin_dir(pod_uid) {
+        let _ = fs::remove_dir(dir);
+    }
+}
+
+/// Every per-pod link pin under `root`, keyed by pod UID. Missing `root` (first
+/// start, or no pod was ever enrolled) yields nothing.
+fn scan_pinned_pod_links(root: &Path) -> HashMap<String, Vec<PathBuf>> {
+    let mut adopted = HashMap::new();
+    let entries = match fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return adopted,
+        Err(e) => {
+            warn!(
+                pin_dir = %root.display(),
+                error = %e,
+                "Cannot list the per-pod link pins of a previous node-agent generation; any it \
+                 left stay attached until removed by hand"
+            );
+            return adopted;
+        }
+    };
+    for entry in entries.flatten() {
+        let Some(pod_uid) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        let Some(dir) = pod_link_pin_dir_under(root, &pod_uid) else {
+            continue;
+        };
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Ok(pins) = fs::read_dir(&dir) else {
+            continue;
+        };
+        let mut pins: Vec<PathBuf> = pins
+            .flatten()
+            .filter(|pin| pin.file_type().is_ok_and(|kind| kind.is_file()))
+            .map(|pin| pin.path())
+            .collect();
+        if pins.is_empty() {
+            let _ = fs::remove_dir(&dir);
+            continue;
+        }
+        pins.sort();
+        adopted.insert(pod_uid, pins);
+    }
+    adopted
+}
+
 /// aya identifies interfaces by C string; reject names with an interior NUL.
 fn interface_cstring(iface: &str) -> Result<CString, String> {
     CString::new(iface).map_err(|_| format!("Interface name '{iface}' contains a NUL byte"))
@@ -1084,7 +1468,7 @@ fn interface_cstring(iface: &str) -> Result<CString, String> {
 /// self-skip when the kernel lacks the prerequisites.
 #[cfg(test)]
 mod live_kernel_tests {
-    use super::AyaEbpfBackend;
+    use super::{AyaEbpfBackend, FdLink};
     use crate::ebpf::kernel_probe::probe_kernel;
     use crate::ebpf::{BPF_ORIG_DST4_PIN_PATH, EbpfBackend};
     use aya::maps::{HashMap as BpfHashMap, Map, MapData};
@@ -1212,6 +1596,12 @@ mod live_kernel_tests {
             .remove_workload_identity(cgroup_id)
             .expect("remove workload identity");
 
+        // The per-pod connect4 link is pinned (GHSA-7q68-vc4h-r27x), so
+        // `cleanup_all` alone would leave it attached: remove it the way a pod
+        // removal does.
+        backend
+            .detach_pod("live-test")
+            .expect("detach the scratch pod's links");
         backend.cleanup_all().expect("cleanup BPF state");
 
         // NodeWaypoint inbound tc ingress redirect (issue #3287), run as phases
@@ -1223,7 +1613,179 @@ mod live_kernel_tests {
         {
             run_tc_ingress_redirect_lifecycle_phase();
             run_tc_ingress_redirect_datapath_phase();
+            run_pod_links_survive_restart_phase();
         }
+    }
+
+    /// Kernel link ids currently loaded.
+    fn loaded_link_ids() -> Vec<u32> {
+        aya::programs::loaded_links()
+            .filter_map(Result::ok)
+            .map(|info| info.id())
+            .collect()
+    }
+
+    /// Kernel link id of a per-pod pin.
+    fn pinned_link_id(pin: &std::path::Path) -> u32 {
+        let link = aya::programs::links::PinnedLink::from_pin(pin).expect("open a per-pod pin");
+        aya::programs::links::FdLink::from(link)
+            .info()
+            .expect("read the pinned link's info")
+            .id()
+    }
+
+    /// Number of programs attached to `iface`'s TCX egress hook.
+    fn tcx_egress_program_count(iface: &str) -> usize {
+        let name = std::ffi::CString::new(iface).expect("interface name");
+        SchedClassifier::query_tcx(&name, TcAttachType::Egress)
+            .map(|(_revision, programs)| programs.len())
+            .unwrap_or(0)
+    }
+
+    /// GHSA-7q68-vc4h-r27x: a pod's capture hook and direct-pod guard must
+    /// survive the node-agent process, and be handed over cleanly to the next
+    /// generation.
+    ///
+    /// Not a `#[test]` of its own for the reason given on
+    /// [`run_tc_ingress_redirect_lifecycle_phase`]. Models one restart:
+    ///
+    /// 1. Generation 1 enrolls a scratch pod (connect4 on a scratch cgroup, the
+    ///    guard on both directions of a scratch veth), then shuts down exactly
+    ///    as the node-agent does (`retain_pod_for_restart`, `cleanup_all`) and
+    ///    is dropped — the same handles a SIGKILL would close.
+    /// 2. The links are still in the kernel and the guard is still on the
+    ///    interface: the pod stays captured and guarded with no node-agent.
+    /// 3. Generation 2 adopts the pins at load, attaches its own links next to
+    ///    them, then releases the adopted ones — the guard is never absent.
+    /// 4. A removal (`detach_pod`) really detaches the pinned links.
+    fn run_pod_links_survive_restart_phase() {
+        use crate::ebpf::{BPF_POD_LINK_PIN_DIR, BPF_PROGRAM_TC_INBOUND, TcAttachDirection};
+
+        let veth = match ScratchVeth::create() {
+            Ok(veth) => veth,
+            Err(e) => {
+                skip_or_fail(format!("could not create a scratch veth pair: {e}"));
+                return;
+            }
+        };
+        let cgroup_path =
+            PathBuf::from(CGROUP_ROOT).join(format!("ferrum-ebpf-restart-{}", std::process::id()));
+        fs::create_dir_all(&cgroup_path).expect("create the scratch restart cgroup");
+        let cgroup = ScratchCgroup { path: cgroup_path };
+        let pod_uid = format!("live-restart-{}", std::process::id());
+        let pod_dir = PathBuf::from(BPF_POD_LINK_PIN_DIR).join(&pod_uid);
+        let _ = fs::remove_dir_all(&pod_dir);
+        let pins = |dir: &std::path::Path| -> Vec<PathBuf> {
+            let mut pins: Vec<PathBuf> = fs::read_dir(dir)
+                .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+                .unwrap_or_default();
+            pins.sort();
+            pins
+        };
+        let enroll = |backend: &mut AyaEbpfBackend| {
+            backend
+                .attach_cgroup(&pod_uid, &cgroup.path_str(), "ferrum_connect4")
+                .expect("attach connect4 to the scratch pod cgroup");
+            for direction in [TcAttachDirection::Ingress, TcAttachDirection::Egress] {
+                backend
+                    .attach_tc(&pod_uid, &veth.name, BPF_PROGRAM_TC_INBOUND, direction)
+                    .expect("attach the direct-pod guard to the scratch veth");
+            }
+        };
+
+        // Generation 1.
+        let mut first = AyaEbpfBackend::new();
+        first
+            .load_programs()
+            .expect("load the first generation's BPF programs");
+        enroll(&mut first);
+        let first_pins = pins(&pod_dir);
+        let tcx = <&FdLink>::try_from(&first.pod_links[&pod_uid].tc_links[0].link).is_ok();
+        if !tcx {
+            // A legacy netlink/clsact guard cannot be pinned; it is detached on
+            // shutdown exactly as before, and the restart guarantee is
+            // documented as kernel >= 6.6 only.
+            first
+                .detach_pod(&pod_uid)
+                .expect("detach the unpinned links");
+            first.cleanup_all().expect("cleanup BPF state");
+            eprintln!("note: kernel attaches tc via netlink, not TCX; pin handover not exercised");
+            return;
+        }
+        assert_eq!(
+            first_pins.len(),
+            3,
+            "connect4 and both guard directions must be pinned: {first_pins:?}"
+        );
+        let first_ids: Vec<u32> = first_pins.iter().map(|pin| pinned_link_id(pin)).collect();
+        first
+            .retain_pod_for_restart(&pod_uid)
+            .expect("hand the pod over to the next generation");
+        first.cleanup_all().expect("cleanup BPF state");
+        drop(first);
+
+        // No node-agent: the enforcement is still in the kernel.
+        let live = loaded_link_ids();
+        for id in &first_ids {
+            assert!(
+                live.contains(id),
+                "link {id} must outlive the node-agent process (fail closed), live={live:?}"
+            );
+        }
+        assert_eq!(
+            tcx_egress_program_count(&veth.name),
+            1,
+            "the direct-pod guard must stay on the pod veth while no node-agent runs"
+        );
+        assert_eq!(pins(&pod_dir), first_pins, "shutdown must not unpin");
+
+        // Generation 2 adopts, re-enrolls, then releases the adopted links.
+        let mut second = AyaEbpfBackend::new();
+        second
+            .load_programs()
+            .expect("load the second generation's BPF programs");
+        assert!(
+            second.adopted_pod_uids().contains(&pod_uid),
+            "the restarted backend must adopt the pod's pins"
+        );
+        enroll(&mut second);
+        assert_eq!(
+            tcx_egress_program_count(&veth.name),
+            2,
+            "the new guard is attached next to the adopted one before it is released"
+        );
+        second
+            .release_adopted_pod_links(&pod_uid)
+            .expect("release the adopted links");
+        assert!(second.adopted_pod_uids().is_empty());
+        let live = loaded_link_ids();
+        for id in &first_ids {
+            assert!(
+                !live.contains(id),
+                "released link {id} must be gone, live={live:?}"
+            );
+        }
+        let second_pins = pins(&pod_dir);
+        assert_eq!(
+            second_pins.len(),
+            3,
+            "the new generation's links are pinned"
+        );
+        assert!(second_pins.iter().all(|pin| !first_pins.contains(pin)));
+        assert_eq!(tcx_egress_program_count(&veth.name), 1);
+
+        // A removal unpins and detaches for real.
+        let second_ids: Vec<u32> = second_pins.iter().map(|pin| pinned_link_id(pin)).collect();
+        second
+            .detach_pod(&pod_uid)
+            .expect("detach the pod on removal");
+        assert!(!pod_dir.exists(), "a removed pod leaves no pin directory");
+        let live = loaded_link_ids();
+        for id in &second_ids {
+            assert!(!live.contains(id), "detached link {id} must be gone");
+        }
+        assert_eq!(tcx_egress_program_count(&veth.name), 0);
+        second.cleanup_all().expect("cleanup BPF state");
     }
 
     /// A scratch veth pair, removed on drop. The tc ingress redirect attaches

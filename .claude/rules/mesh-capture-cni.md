@@ -30,6 +30,7 @@ Implementation invariants for this mesh subsystem. Shared mesh invariants: `mesh
 - Injector mode serves `POST /mutate` Kubernetes AdmissionReview and emits JSON patches only.
 - Sidecars run as `PROXY_UID`; optional iptables init container requires `NET_ADMIN`.
 - IPv4/IPv6 capture CIDRs must stay partitioned into `iptables` and `ip6tables` blocks. `FERRUM_MESH_IP6TABLES_ENABLED=auto|true|false` controls IPv6 fan-out.
+- **A node-agent shutdown is not a removal (GHSA-7q68-vc4h-r27x).** Per-pod cgroup capture hooks and the host-veth guard are pinned under `BPF_POD_LINK_PIN_DIR` (`/sys/fs/bpf/ferrum/pods/<uid>/`); shutdown calls `retain_pod_for_restart`, and `cleanup_all` drops handles without unpinning. Only removal paths unpin (`detach_pod`). The next generation adopts pins at `load_programs` and releases them via `release_adopted_pod_links` ONLY after its own links + maps for that pod are live (end of `handle_pod_added_inner`), on `handle_pod_removed`, or for UIDs absent from the `InitDone` relist. Never release adopted links in the partial-enrollment rollback (`cleanup_partial_pod_enrollment`), and never make shutdown detach pinned links. Narrative: `docs/node_agent.md` → "Enforcement while the node-agent is not running"; live pin: `run_pod_links_survive_restart_phase`.
 
 ### UDP TPROXY Capture Rules
 

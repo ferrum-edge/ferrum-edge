@@ -26,6 +26,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **eBPF node-agent: enrolled pods no longer fail open while the node-agent is
+  not running (GHSA-7q68-vc4h-r27x).** The per-pod cgroup capture hooks and the
+  host-veth direct-pod guard were process-owned links: a node-agent restart,
+  SIGKILL, OOM kill, crash, or crash-looping startup removed them, and until a
+  new node-agent re-enrolled the pod any caller could reach it in plaintext,
+  past `PeerAuthentication STRICT` and every `AuthorizationPolicy`. They are
+  now pinned under `/sys/fs/bpf/ferrum/pods/<pod uid>/`, a shutdown hands them
+  over instead of detaching them, and the next node-agent adopts them and
+  releases each only after attaching its own links for that pod, or once the
+  pod is removed. The guard is pinned on kernels with TCX (6.6 and newer).
+  Before removing Ferrum from a node, un-mesh its workloads while the
+  node-agent runs; see `docs/upgrade_guide.md`.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode

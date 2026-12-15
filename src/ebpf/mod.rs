@@ -159,6 +159,18 @@ pub const BPF_ORIG_DST4_PIN_PATH: &str = "/sys/fs/bpf/ferrum/orig_dst4";
 /// Pinned path for the IPv6 original-destination map.
 pub const BPF_ORIG_DST6_PIN_PATH: &str = "/sys/fs/bpf/ferrum/orig_dst6";
 
+/// Directory holding the per-pod enforcement link pins (GHSA-7q68-vc4h-r27x).
+///
+/// Every cgroup capture hook and host-veth direct-pod guard the node-agent
+/// attaches through a kernel `bpf_link` is pinned at
+/// `<this dir>/<pod uid>/<link name>`, so the enforcement outlives the process:
+/// a restart, SIGKILL, OOM kill, or crash-looping node-agent leaves enrolled
+/// pods captured and guarded (fail closed) instead of reverting them to plain
+/// pod networking. Only an explicit removal (pod deletion, leaving the mesh)
+/// unpins and detaches them; the next node-agent generation adopts the pins it
+/// finds here and releases each one once that pod is re-enrolled or proven gone.
+pub const BPF_POD_LINK_PIN_DIR: &str = "/sys/fs/bpf/ferrum/pods";
+
 /// Program name of the SOCK_OPS kernel program in the ELF.
 pub const BPF_PROGRAM_SOCK_OPS: &str = "ferrum_sock_ops";
 
@@ -818,7 +830,35 @@ pub trait EbpfBackend: Send + Sync {
         program: &str,
         direction: TcAttachDirection,
     ) -> Result<(), String>;
+    /// Detach the per-pod links THIS backend attached for `pod_uid`. Pinned
+    /// links are unpinned first, so the detach is real. Links adopted from an
+    /// earlier node-agent generation are not touched here — see
+    /// [`Self::release_adopted_pod_links`] — so the rollback of a failed
+    /// re-enrollment cannot strip the enforcement the previous generation left.
     fn detach_pod(&mut self, pod_uid: &str) -> Result<(), String>;
+
+    /// Hand a pod's per-pod links over to the next node-agent generation on
+    /// shutdown instead of detaching them (GHSA-7q68-vc4h-r27x).
+    ///
+    /// Links that are pinned under [`BPF_POD_LINK_PIN_DIR`] stay attached after
+    /// this process exits, so the pod stays captured and guarded until a new
+    /// generation re-enrolls it. Links that could not be pinned (legacy
+    /// netlink/`clsact` tc on kernels below 6.6, `BPF_PROG_ATTACH` cgroup hooks
+    /// below 5.7, or a pin failure) are detached exactly as [`Self::detach_pod`]
+    /// does, because nothing could ever adopt or release them again.
+    fn retain_pod_for_restart(&mut self, pod_uid: &str) -> Result<(), String>;
+
+    /// Pod UIDs that still hold per-pod links pinned by an EARLIER node-agent
+    /// generation and adopted by this one at load, not yet released.
+    fn adopted_pod_uids(&self) -> Vec<String>;
+
+    /// Unpin and detach the links an earlier node-agent generation pinned for
+    /// `pod_uid`. Called once this generation has fully re-enrolled the pod
+    /// (its own links are live), and on every removal path (pod deleted, left
+    /// the mesh, or absent from the authoritative relist). A link whose pin
+    /// could not be removed stays recorded, so a later call retries it.
+    fn release_adopted_pod_links(&mut self, pod_uid: &str) -> Result<(), String>;
+
     fn update_pod_ip(&mut self, ip: Ipv4Addr, info: &PodInfo) -> Result<(), String>;
     /// Remove an enrolled pod IPv4 entry. Real BPF maps tolerate ENOENT because
     /// rollback paths may run before the corresponding update was applied.
@@ -1072,6 +1112,16 @@ pub struct MockEbpfBackend {
     /// ordering across different BPF surfaces.
     pub operations: Vec<String>,
     pub detached_pods: Vec<String>,
+    /// Pods handed over to the next generation by `retain_pod_for_restart`
+    /// (GHSA-7q68-vc4h-r27x): their links stay attached across the restart.
+    pub retained_for_restart_pods: Vec<String>,
+    /// Pod UIDs whose links an earlier generation pinned and this backend
+    /// adopted at load. Tests seed it to model a restart.
+    pub adopted_pods: HashSet<String>,
+    /// Pod UIDs whose adopted links were released, in call order.
+    pub released_adopted_pods: Vec<String>,
+    /// When `true`, `release_adopted_pod_links` fails and keeps the adoption.
+    pub fail_release_adopted_pod_links: bool,
     pub cleaned_up: bool,
     /// Number of times `cleanup_all` was invoked. Tests for startup rollback
     /// and shutdown assert exactly-once ownership via this counter (idempotent
@@ -1232,6 +1282,38 @@ impl EbpfBackend for MockEbpfBackend {
             return Err(format!("injected pod BPF detach failure for {pod_uid}"));
         }
         self.detached_pods.push(pod_uid.to_string());
+        Ok(())
+    }
+
+    fn retain_pod_for_restart(&mut self, pod_uid: &str) -> Result<(), String> {
+        self.record_operation(format!("retain_pod_for_restart:{pod_uid}"));
+        self.retained_for_restart_pods.push(pod_uid.to_string());
+        Ok(())
+    }
+
+    fn adopted_pod_uids(&self) -> Vec<String> {
+        let mut uids: Vec<String> = self.adopted_pods.iter().cloned().collect();
+        uids.sort();
+        uids
+    }
+
+    fn release_adopted_pod_links(&mut self, pod_uid: &str) -> Result<(), String> {
+        if !self.adopted_pods.contains(pod_uid) {
+            return Ok(());
+        }
+        if self.fail_release_adopted_pod_links {
+            return Err(format!(
+                "injected adopted link release failure for {pod_uid}"
+            ));
+        }
+        // The tc count lets tests prove the release runs only after this
+        // generation's own guard is attached.
+        self.record_operation(format!(
+            "release_adopted_pod_links:{pod_uid}:tc={}",
+            self.tc_attachments.len()
+        ));
+        self.adopted_pods.remove(pod_uid);
+        self.released_adopted_pods.push(pod_uid.to_string());
         Ok(())
     }
 
