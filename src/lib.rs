@@ -16364,6 +16364,26 @@ pub mod _test_support {
         )
     }
 
+    /// Feed `chunks` of a native backend body through one
+    /// `grpc_web::BackendFrameBoundaryTracker`, as the streaming translator
+    /// does. Returns `(chunk index, offset in that chunk)` of the first frame
+    /// a gRPC-Web client would read as trailers.
+    pub fn grpc_web_backend_trailer_frame_position_for_test(
+        chunks: &[&[u8]],
+    ) -> Option<(usize, usize)> {
+        let mut tracker = crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
+        chunks.iter().enumerate().find_map(|(index, chunk)| {
+            tracker
+                .find_trailer_frame(chunk)
+                .map(|offset| (index, offset))
+        })
+    }
+
+    /// Fixed `grpc-message` of the terminal that replaces a translated response
+    /// whose backend wrote a trailer frame into its message stream.
+    pub const GRPC_WEB_BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+        crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE;
+
     /// Same as [`proxy_body_into_grpc_web_streaming_for_test`], with the
     /// request's effective response ceiling (`0` = unlimited) charged against
     /// the translated bytes the client receives, exactly as the H1/H2 response

@@ -12437,6 +12437,10 @@ where
     let mut client_deadline_expired = false;
     let mut grpc_response_scanner =
         crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner::default();
+    // Frame boundaries of the native backend DATA, followed only while this
+    // relay translates to gRPC-Web (see `BackendFrameBoundaryTracker`).
+    let mut grpc_web_backend_frames =
+        crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
     // Built ONLY when the bound is live (issue #4074): `0` is the documented
     // opt-out long-lived SSE routes rely on, so an unconditional `Sleep` cost
     // every such relay timer state and a clock read for a timer it can never
@@ -12701,12 +12705,39 @@ where
                             if grpc_web_suppress_backend_entity {
                                 continue;
                             }
+                            // A trailer frame the backend wrote into its native
+                            // message stream would be read by the gRPC-Web
+                            // client as the call's trailers, ahead of the
+                            // governed terminal frame. Keep only the whole
+                            // frames before it, end the relay here, and let the
+                            // caller emit a gateway `INTERNAL` terminal in its
+                            // place. The prefix goes through `coalesce_buf` so
+                            // the `stream_done` flush below sends it: a direct
+                            // send would `continue` into a `select!` whose
+                            // every branch is now disabled.
+                            let data = match grpc_web_translation_mode
+                                .and_then(|_| grpc_web_backend_frames.find_trailer_frame(&data))
+                            {
+                                None => data,
+                                Some(offset) => {
+                                    crate::warn_sampled!(
+                                        "cross-protocol H3 gRPC-Web translation ended the \
+                                         response: backend wrote a trailer frame into its \
+                                         message stream"
+                                    );
+                                    trailers = Some(grpc_web_backend_trailer_frame_rejection());
+                                    stream_done = true;
+                                    data.slice(..offset)
+                                }
+                            };
                             let data_len = data.len();
-                            if crate::http3::config::should_direct_send_response_chunk(
-                                coalesce_buf.len(),
-                                data_len,
-                                coalesce.min_bytes,
-                            ) {
+                            if !stream_done
+                                && crate::http3::config::should_direct_send_response_chunk(
+                                    coalesce_buf.len(),
+                                    data_len,
+                                    coalesce.min_bytes,
+                                )
+                            {
                                 let metric_data = data.clone();
                                 let out = if let Some(text_mode) = grpc_web_translation_mode {
                                     crate::plugins::grpc_web::encode_streaming_data(data, text_mode)
@@ -12874,6 +12905,19 @@ where
         client_deadline_expired,
         auth_termination,
     )
+}
+
+/// Terminal metadata that replaces a translated gRPC-Web response whose
+/// backend wrote a trailer frame into its message stream: a fixed `INTERNAL`
+/// status carrying none of that frame's metadata.
+fn grpc_web_backend_trailer_frame_rejection() -> HeaderMap {
+    let mut trailers = HeaderMap::with_capacity(2);
+    trailers.insert("grpc-status", HeaderValue::from_static("13"));
+    trailers.insert(
+        "grpc-message",
+        HeaderValue::from_static(crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE),
+    );
+    trailers
 }
 
 fn should_finish_h3_stream_without_trailers(trailers: Option<&HeaderMap>) -> bool {
