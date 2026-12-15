@@ -1286,6 +1286,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
 
+- **eBPF: `ferrum_mesh_bpf_srtt_microseconds` records correct samples on every supported kernel.** The SOCK_OPS program read the smoothed RTT from the `RTT_CB` callback's second argument. Kernels before 6.10 (for example 6.8), inside the documented >= 5.7 range, pass 0 there, so every sample was dropped and the histogram stayed empty. On 6.10+ that argument is in the kernel's `<< 3` scale and was recorded unshifted, 8x too large. The program now uses the argument when the kernel passes it and otherwise the `bpf_sock_ops.srtt_us` field, shifted to microseconds in both cases. (#7821)
+
 - **Injected sidecars can hold a workload identity and present a JWT key id
   (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
   the sidecar no identity source, so every injected sidecar exited with "mesh
