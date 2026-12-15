@@ -262,6 +262,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did before this release. Ferrum does not check client certificates per
   Gateway; `docs/frontend_tls.md` describes the gateway-wide options.
 
+- **Mesh federation polled without `trust_bundles` now warns (#7767).** A mesh
+  slice that declares `RemoteCluster.federation_endpoint` but no
+  `mesh.trust_bundles` ran the pollers and logged `Installed federated trust
+  bundle`, but the polled bundles had no `TrustBundleSet` to join, so every
+  remote stayed `trust_source: none` with no warning. The runtime now logs a
+  warning when an applied slice has that shape, and `docs/mesh.md` states that
+  polled federation needs `trust_bundles`.
+
 - **WebSocket upgrades now reach passive health and `least_latency` (#7823).**
   The HTTP/1.1, HTTP/2 and HTTP/3 WebSocket handlers settled only the circuit
   breaker for a backend handshake. A target that refused connections, closed
