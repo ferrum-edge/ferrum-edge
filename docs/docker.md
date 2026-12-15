@@ -99,7 +99,7 @@ The Dockerfile uses a **multi-stage build** for optimal size:
 |---|---|---|---|---|
 | `runtime` (default) | `:<tag>` | distroless | no (also no `ip`) | ordinary gateway |
 | `runtime-ebpf` | `:<tag>-ebpf` | distroless | no (`ip` only) | node-agent eBPF capture, TCP-only NodeWaypoint |
-| `runtime-ebpf-tools` | `:<tag>-ebpf-tools` | Debian 13 slim | **yes** | Ambient UDP capture lifecycle, NodeWaypoint UDP/DTLS Service-path steering, injector iptables capture, `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` |
+| `runtime-ebpf-tools` | `:<tag>-ebpf-tools` | Debian 13 slim | **yes** | Ambient UDP capture lifecycle, NodeWaypoint UDP/DTLS Service-path steering, injector iptables capture, stale-rule removal of the deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` |
 
 **Image Features**:
 - **Distroless**: The ordinary target omits `ip`; the source-build `runtime-ebpf` target adds only `ip` and non-base resolved shared objects. Both contain no shell, package manager, `iptables`, or `ip6tables`. PR CI builds both targets, runs their expected entrypoints, and inspects normalized exported filesystems for forbidden runtime tools
@@ -189,6 +189,33 @@ in Basic Usage. **Bind mounts** do not inherit image directory ownership: the
 operator must create the host directory and chown it to `65532:65532` before
 mounting it at `/data`. See [Permission Denied](#permission-denied).
 
+**Admin audit spool.** With `FERRUM_ADMIN_AUDIT_ENABLED=true`, the gateway
+writes its durable audit spool to `FERRUM_ADMIN_AUDIT_SPOOL_DIR` (default
+`/var/lib/ferrum/audit-spool`). Both images pre-create that directory owned by
+`65532:65532` with mode `0700`, so the default works on a writable root
+filesystem and a fresh named volume mounted there inherits the non-root owner.
+The spool must survive a restart to keep its backlog, so mount a volume:
+
+```bash
+docker volume create ferrum_audit_spool
+docker run -e FERRUM_ADMIN_AUDIT_ENABLED=true \
+  -v ferrum_audit_spool:/var/lib/ferrum/audit-spool ferrum-edge:latest
+```
+
+Like the `/data` example above, this shows only the audit settings and the
+mount: add the database and admin settings from Basic Usage
+(`FERRUM_DB_TYPE`, `FERRUM_DB_URL`, `FERRUM_ADMIN_JWT_SECRET`, ...).
+
+A volume created by an older image at that path, or a bind mount, keeps its
+own ownership: chown it to `65532:65532` first. Alternatively keep the spool
+on the existing `/data` volume with
+`FERRUM_ADMIN_AUDIT_SPOOL_DIR=/data/audit-spool`. Confirm with the credentialed
+`GET /health`: `audit_pipeline.durability` is `"spool"` when the spool opened at
+startup and `"memory"` (with `status: "degraded"`) when it did not. It does not
+change if the spool later fills up or becomes unwritable; that shows as
+`audit_pipeline.available: false` with a `last_unavailable_reason`, so check
+both.
+
 Kubernetes volumes also rely on storage permissions rather than Docker's volume
 copy-up. The gateway Helm chart already sets UID/GID and `fsGroup` to `65532`;
 SQLite needs a writable PVC mounted at `/data` because the container root
@@ -237,7 +264,7 @@ With a wildcard admin bind, `ferrum-edge health` connects to loopback: `127.0.0.
 -e FERRUM_ADMIN_ALLOWED_CIDRS=10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,127.0.0.1/32
 ```
 
-For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The release image sets `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in its environment, which take precedence over file values for both, so change admin ports with container environment variables.
+For a wildcard bind the gateway logs a startup warning when the allowlist does not admit the loopback address the health command uses. The built-in health check is a separate `ferrum-edge health` process: it reads the container environment and `FERRUM_CONF_PATH` (or the default `ferrum.conf` locations), not a settings file passed to `run -s`. If you configure the admin bind or allowlist in a settings file, point `FERRUM_CONF_PATH` at it instead of using `-s`, so the probe and the gateway agree. The images do not preset the admin ports, so a port set in the `FERRUM_CONF_PATH` file is seen by both the probe and the gateway. Container environment variables still take precedence over file values for both.
 
 When the plaintext admin listener is disabled (`FERRUM_ADMIN_HTTP_PORT=0`), the health command automatically detects this and connects via TLS instead. For self-signed certificates, add `--tls-no-verify`:
 
@@ -253,8 +280,10 @@ HEALTHCHECK CMD ["/app/ferrum-edge", "health", "--tls", "--tls-no-verify"]
 Ferrum Edge includes a comprehensive `docker-compose.yml` with multiple deployment configurations.
 Each configuration is a Compose profile (`sqlite`, `postgres`, `mongodb`, `cp-dp`), so a
 command starts only the services it names and needs only the variables its section exports.
-Every gateway service requires `FERRUM_ADMIN_JWT_SECRET` (at least 32 characters); Compose
-refuses to render the file without it. Profile-specific secrets (`POSTGRES_PASSWORD`,
+Every database-mode and control-plane service requires `FERRUM_ADMIN_JWT_SECRET` (at least
+32 characters); Compose refuses to render the file without it. The data-plane services
+deliberately do not receive it: a DP must never hold the CP's admin signing secret, and its
+read-only admin API generates a random key instead. Profile-specific secrets (`POSTGRES_PASSWORD`,
 `MONGO_PASSWORD`, `FERRUM_CP_DP_GRPC_JWT_SECRET`) are checked at startup by the service that
 uses them.
 
@@ -444,6 +473,45 @@ FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret
 > `docker build -f Dockerfile .` therefore reproduces the published default.
 > Override with `-e FERRUM_LOG_LEVEL=<level>` for quieter (`error`) or more
 > verbose (`info`/`debug`/`trace`) logging.
+
+### Variables the image presets
+
+Every published image family presets two Ferrum settings in its environment:
+`FERRUM_MODE=database` and `FERRUM_LOG_LEVEL=warn`. (The `-ebpf` images also set
+`FERRUM_NODE_AGENT_BPF_ELF_PATH`.) Listener ports are not preset. They take the
+binary defaults (`8000`, `8443`, `9000`, `9443`), so a port in `ferrum.conf`, a
+`FERRUM_<PORT>_FILE` source and the node-agent rule for an inherited
+`FERRUM_ADMIN_HTTPS_PORT` behave as documented.
+
+**Upgrade note.** Images up to 1.1.1 preset `FERRUM_PROXY_HTTP_PORT`,
+`FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` and
+`FERRUM_ADMIN_HTTPS_PORT`, which outranked a mounted settings file, so a port
+key in that file was ignored. It now takes effect unless the container
+environment sets the same key (`-e` still outranks the file). Before upgrading
+a container whose settings file sets a port, make published ports (`-p`),
+Service `targetPort`s and probes match the port the gateway will use; a `0` in
+the file now disables that listener. The built-in `HEALTHCHECK` runs
+`ferrum-edge health`, which reads `FERRUM_CONF_PATH` (or a default location:
+`/app/ferrum.conf`, `/app/config/ferrum.conf`, `/etc/ferrum/ferrum.conf`) but
+not a file passed to `run -s`. Select the settings file with `FERRUM_CONF_PATH`
+instead of `run -s`, so the probe checks the same admin port the gateway
+listens on.
+
+A preset is a process-environment variable. It conflicts with a suffixed
+source for the same key, and it outranks the same key in `ferrum.conf`:
+
+| What you want | What happens with the preset | Do this instead |
+|---|---|---|
+| `FERRUM_MODE_FILE` / `FERRUM_LOG_LEVEL_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) | `Multiple secret sources configured for FERRUM_<KEY>` | Also pass `-e FERRUM_<KEY>=` (empty), which the resolver treats as unset |
+| `FERRUM_MODE` or `FERRUM_LOG_LEVEL` in a mounted `ferrum.conf` | Ignored: the environment outranks the settings file | Pass `-e FERRUM_MODE=<mode>` (or `run --mode <mode>`, or an empty `-e FERRUM_MODE=` so the file's mode applies) and `-e FERRUM_LOG_LEVEL=<level>` |
+| [File-mode inference](cli.md#mode-inference) from a spec path alone | Never happens: the container stays in `database` mode | Pass `-e FERRUM_MODE=file`, `run --mode file`, or an empty `-e FERRUM_MODE=` |
+
+An empty `-e FERRUM_MODE=` configures no mode: it clears the conflict with a
+suffixed source and lets the mode in `ferrum.conf` or
+[file-mode inference](cli.md#mode-inference) apply. A whitespace-only value
+also configures no mode but is still refused next to a suffixed source as two
+sources. The same applies to `ferrum-edge validate` inside the image, for
+example the [deployment check](hardening.md#verifying-a-deployment).
 
 ### Setting Variables in Docker
 

@@ -56,6 +56,25 @@ pub fn prepare_synthetic_response_wire(
     headers: &mut HashMap<String, String>,
     representation_len: usize,
 ) -> bool {
+    prepare_synthetic_response_wire_with_representation_len(
+        method,
+        status,
+        headers,
+        Some(representation_len),
+    )
+}
+
+/// [`prepare_synthetic_response_wire`] when the representation length may be
+/// unknown. With `None`, a `HEAD` response that carries no `Content-Length`
+/// is left without one (RFC 9110 §9.3.2 allows omitting it) instead of
+/// advertising the empty body's `0` — for example a `response_caching` replay
+/// of a `HEAD` response stored without the field.
+pub fn prepare_synthetic_response_wire_with_representation_len(
+    method: &str,
+    status: u16,
+    headers: &mut HashMap<String, String>,
+    representation_len: Option<usize>,
+) -> bool {
     if !synthetic_response_omits_body(method, status) {
         return false;
     }
@@ -63,9 +82,10 @@ pub fn prepare_synthetic_response_wire(
     // HEAD keeps representation metadata unless the status itself forbids a
     // body; 1xx/204/205/304 (including HEAD+those statuses) strip Content-Length.
     if method.eq_ignore_ascii_case("HEAD") && !status_forbids_response_body(status) {
-        if !headers
-            .keys()
-            .any(|name| name.eq_ignore_ascii_case("content-length"))
+        if let Some(representation_len) = representation_len
+            && !headers
+                .keys()
+                .any(|name| name.eq_ignore_ascii_case("content-length"))
         {
             headers.insert("content-length".to_string(), representation_len.to_string());
         }

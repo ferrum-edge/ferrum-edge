@@ -339,20 +339,19 @@ fn resolve_local_workload_facts(
     workload_spiffe_id: Option<&SpiffeId>,
     namespace: Option<&str>,
 ) -> LocalWorkloadFacts {
+    // Shared with the destination labels a client resolves for this workload
+    // (`telemetry_facts::pinned_destination_workload_labels`, issue #7768).
     let workload = first_label(
         labels,
-        &[
-            "service.istio.io/canonical-name",
-            "app.kubernetes.io/name",
-            "app",
-            "k8s-app",
-            "workload",
-        ],
+        &crate::plugins::mesh::telemetry_facts::WORKLOAD_NAME_LABELS,
     )
     .or_else(|| workload_spiffe_id.and_then(SpiffeId::service_account))
     .unwrap_or("unknown");
-    let app =
-        first_label(labels, &["app.kubernetes.io/name", "app", "k8s-app"]).unwrap_or(workload);
+    let app = first_label(
+        labels,
+        &crate::plugins::mesh::telemetry_facts::APP_NAME_LABELS,
+    )
+    .unwrap_or(workload);
     let service = first_label(
         labels,
         &["service.istio.io/canonical-name", "service", "app"],
@@ -752,9 +751,12 @@ impl WorkloadMetrics {
                 crate::plugins::otel_tracing::GatewayTraceOwner::WorkloadMetrics,
             );
             // W3C Trace Context: an invalid `tracestate` list is dropped,
-            // never propagated, while its parent is still honored.
+            // never propagated, while its parent is still honored. Without a
+            // valid `traceparent` there is no parent it belongs to, so a fresh
+            // root never inherits it.
             if let Some(tracestate) = probe
                 .tracestate
+                .filter(|_| probe.has_valid_traceparent())
                 .filter(|value| crate::plugins::otel_tracing::is_valid_tracestate(value))
             {
                 ctx.metadata
@@ -1088,8 +1090,12 @@ impl WorkloadMetrics {
         metadata: &HashMap<String, String, MS>,
         probe: &TraceHeaderProbe<'_>,
     ) -> bool {
+        // Any decision this request carries, "not sampled" included, gets a
+        // context: an unsampled hop must still forward `traceparent ...-00`
+        // (and `x-b3-sampled: 0`) so the next hop inherits the decision
+        // instead of drawing its own (issue #7779).
         self.trace_context_enabled()
-            && (trace_is_sampled(metadata)
+            && (metadata_has_sampling_decision(metadata)
                 || probe.has_valid_traceparent()
                 || probe.has_b3_trace_context())
     }
@@ -1219,6 +1225,16 @@ impl WorkloadMetrics {
             self.local_facts.workload(),
             self.local_facts.app(),
             self.local_facts.service(),
+        )
+    }
+
+    /// Whether this instance's mesh topology is a gateway or waypoint whose
+    /// own workload is the proxy deployment, never an application that
+    /// originates the streams its listeners accept (issue #7830).
+    fn topology_serves_only_remote_stream_clients(&self) -> bool {
+        matches!(
+            self.topology.as_deref(),
+            Some("egress_gateway" | "east_west_gateway" | "node_waypoint" | "service_waypoint")
         )
     }
 
@@ -1549,11 +1565,23 @@ impl Plugin for WorkloadMetrics {
         if reconciliation.suppress_local_trace {
             clear_http_trace_metadata(&mut ctx.metadata);
         }
-        if let Some(traceparent) = ctx.metadata.get(TRACEPARENT_HEADER) {
+        // The forwarded `tracestate` belongs to the forwarded `traceparent`:
+        // whenever this hop writes the parent, the state is exactly the one in
+        // metadata or absent, never a caller's list left beside a parent it
+        // did not come with (as `otel_tracing` forwards them). Metrics-only
+        // instances own no trace context and write neither header, so they
+        // cannot replace a later transform's sampling decision with an early
+        // parent.
+        if self.trace_context_enabled()
+            && let Some(traceparent) = ctx.metadata.get(TRACEPARENT_HEADER)
+        {
             set_header_case_insensitive(headers, TRACEPARENT_HEADER, traceparent);
-        }
-        if let Some(tracestate) = ctx.metadata.get(TRACESTATE_HEADER) {
-            set_header_case_insensitive(headers, TRACESTATE_HEADER, tracestate);
+            match ctx.metadata.get(TRACESTATE_HEADER) {
+                Some(tracestate) => {
+                    set_header_case_insensitive(headers, TRACESTATE_HEADER, tracestate);
+                }
+                None => headers.retain(|name, _| !name.eq_ignore_ascii_case(TRACESTATE_HEADER)),
+            }
         }
         // B3 rides beside W3C: always for a Zipkin provider, and whenever the
         // backend request still carries B3 context, whose stale copy (the
@@ -1563,7 +1591,7 @@ impl Plugin for WorkloadMetrics {
         if self.trace_context_enabled() {
             let b3 = backend_b3_headers(headers);
             if self.b3_propagation || b3.any {
-                inject_b3_trace_headers(&ctx.metadata, headers, b3.single);
+                inject_b3_trace_headers(&ctx.metadata, headers, b3);
             }
         }
         PluginResult::Continue
@@ -1645,6 +1673,13 @@ impl Plugin for WorkloadMetrics {
 
     async fn on_stream_connect(&self, ctx: &mut StreamConnectionContext) -> PluginResult {
         let stamped_direction = ctx.mesh_direction;
+        // A listener bound to a named gateway (`FERRUM_STREAM_GATEWAY_REF` =
+        // `namespace/name`) serves remote clients whatever the topology; only
+        // the implicit `mesh` binding carries this workload's own streams.
+        let serves_named_gateway = ctx
+            .trusted_gateway_ref
+            .as_deref()
+            .is_some_and(|gateway| gateway != crate::proxy::stream_match::MESH_GATEWAY_TOKEN);
         let peer_identity = ctx
             .authenticated_identity
             .as_deref()
@@ -1752,11 +1787,42 @@ impl Plugin for WorkloadMetrics {
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
             None => {
-                let source_identity = peer_identity.as_ref().or(self.workload_spiffe_id.as_ref());
-                if let Some(identity) = source_identity {
-                    insert_source_spiffe_labels(metadata, identity);
+                // An undirected stream listener accepts clients that dialed
+                // it. A verified peer other than this workload is the source
+                // on every topology: its SPIFFE and workload labels both come
+                // from the peer, as on the directed arms (issue #7830).
+                match peer_identity.as_ref() {
+                    Some(identity) if Some(identity) != self.workload_spiffe_id.as_ref() => {
+                        insert_source_spiffe_labels(metadata, identity);
+                        self.insert_remote_source_workload_labels(metadata, Some(identity));
+                    }
+                    // A gateway, a waypoint, or a named-gateway listener never
+                    // originates the streams it accepts, so a client without an
+                    // identity is `unknown`, never this gateway's own workload
+                    // or principal. An earlier instance's source principal is
+                    // cleared with it.
+                    None if serves_named_gateway
+                        || self.topology_serves_only_remote_stream_clients() =>
+                    {
+                        clear_source_spiffe_labels(metadata);
+                        self.insert_remote_source_workload_labels(metadata, None);
+                    }
+                    // An instance with no topology cannot tell its own
+                    // streams from a gateway's clients, so it keeps the source
+                    // an earlier instance already attributed (for example a
+                    // gateway instance's `unknown`).
+                    _ if self.topology.is_none()
+                        && metadata.contains_key("mesh.source.workload") => {}
+                    // Sidecar / Ambient (or an unset topology): an undirected
+                    // stream without a peer is this workload's own traffic,
+                    // e.g. a client-side VirtualService L4 route.
+                    _ => {
+                        if let Some(identity) = self.workload_spiffe_id.as_ref() {
+                            insert_source_spiffe_labels(metadata, identity);
+                        }
+                        self.insert_local_source_workload_labels(metadata);
+                    }
                 }
-                self.insert_local_source_workload_labels(metadata);
                 self.insert_proxy_destination_labels(metadata, &proxy_namespace, &proxy_name);
             }
         }
@@ -3065,19 +3131,40 @@ struct BackendB3Headers {
     any: bool,
     /// The single-header `b3` form.
     single: bool,
+    /// Valid trace identifiers, by the rule `has_b3_trace_context` applies: a
+    /// parseable single-header `b3` context when that header is present,
+    /// otherwise a valid `x-b3-traceid` and `x-b3-spanid` pair.
+    ids: bool,
 }
 
 fn backend_b3_headers(headers: &HashMap<String, String>) -> BackendB3Headers {
     let mut found = BackendB3Headers::default();
-    for name in headers.keys() {
+    let mut single_value = None;
+    let mut trace_id = None;
+    let mut span_id = None;
+    for (name, value) in headers {
         if B3_TRACE_HEADERS
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
         {
             found.any = true;
-            found.single |= name.eq_ignore_ascii_case("b3");
+            if name.eq_ignore_ascii_case("b3") {
+                found.single = true;
+                single_value = Some(value.as_str());
+            } else if name.eq_ignore_ascii_case("x-b3-traceid") {
+                trace_id = Some(value.as_str());
+            } else if name.eq_ignore_ascii_case("x-b3-spanid") {
+                span_id = Some(value.as_str());
+            }
         }
     }
+    found.ids = match single_value {
+        Some(value) => parse_b3_single_trace_context(value).is_some(),
+        None => {
+            trace_id.and_then(normalize_b3_trace_id).is_some()
+                && span_id.and_then(normalize_b3_span_id).is_some()
+        }
+    };
     found
 }
 
@@ -3087,11 +3174,18 @@ fn backend_b3_headers(headers: &HashMap<String, String>) -> BackendB3Headers {
 /// `x-b3-spanid` / `x-b3-parentspanid` / `x-b3-sampled`, plus the
 /// single-header `b3` form when the request used it. Without an active span
 /// the headers are left untouched.
+///
+/// An unsampled request forwards B3 trace identifiers only when it arrived
+/// carrying them; otherwise it forwards the deny decision alone. Nothing
+/// records an unsampled trace, and identifiers minted or inherited per
+/// request would make identical requests unreplayable for caches that bind
+/// backend-visible headers, at this hop and every later one (issue #7779).
 fn inject_b3_trace_headers<MS: std::hash::BuildHasher>(
     metadata: &HashMap<String, String, MS>,
     headers: &mut HashMap<String, String>,
-    single_header: bool,
+    incoming: BackendB3Headers,
 ) {
+    let single_header = incoming.single;
     let Some(active) = metadata
         .get(TRACEPARENT_HEADER)
         .and_then(|value| OtelTracing::parse_traceparent(value))
@@ -3114,6 +3208,13 @@ fn inject_b3_trace_headers<MS: std::hash::BuildHasher>(
             .iter()
             .any(|header| name.eq_ignore_ascii_case(header))
     });
+    if sampled == "0" && !incoming.ids {
+        headers.insert("x-b3-sampled".to_string(), sampled.to_string());
+        if single_header {
+            headers.insert("b3".to_string(), sampled.to_string());
+        }
+        return;
+    }
     headers.insert("x-b3-traceid".to_string(), active.trace_id.to_string());
     headers.insert("x-b3-spanid".to_string(), span_id.to_string());
     headers.insert("x-b3-sampled".to_string(), sampled.to_string());

@@ -181,7 +181,7 @@ capability traces to a specific kernel API used by the code.
 | `CAP_NET_ADMIN` | Attaching BPF programs to cgroups (`BPF_PROG_ATTACH` for `BPF_CGROUP_INET_*`/`BPF_CGROUP_SOCK_OPS` types); attaching tc classifiers (incl. the opt-in `ferrum_tc_ingress_redirect` on node capture interfaces); managing host veth qdiscs; the Ferrum-owned `ip rule`/`ip route` policy route for redirect local delivery; binding the single `IP_TRANSPARENT` inbound capture listener (no other listener is transparent); iptables/ip6tables NAT rules on the fallback path. | `bpf(BPF_PROG_ATTACH)` for cgroup hooks; `tc` netlink (`RTM_NEWTFILTER`); `iptables-restore`/`ip6tables` syscalls. | `attach_cgroup`, `attach_tc`, `attach_sock_ops` in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs); `execute_iptables_commands` in [`src/modes/node_agent.rs`](../src/modes/node_agent.rs) |
 | `CAP_PERFMON` | Reading BPF program / map info from the kernel (prog info, map info) on kernel **≥ 5.8**. Split out of `CAP_SYS_ADMIN`. Loading BTF (`BPF_BTF_LOAD`) is gated by `CAP_BPF`, not `CAP_PERFMON`. | `bpf(BPF_OBJ_GET_INFO_BY_FD)` | Program/map info queries; map iteration in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs) |
 | `CAP_SYS_ADMIN` | Kernel-backcompat for BPF on kernel **< 5.8** only. The chart drops `SYS_ADMIN` in every proxy mode, `node_waypoint` included (`nodeAgent.security.dropCapSysAdmin=true`, the default; set it `false` on kernels < 5.8). `node_waypoint` used to add it so veth discovery could `setns()` into pod network namespaces; veth resolution now reads only host route tables and host sysfs, and the operations `node_waypoint` adds (SOCK_OPS cgroup attach, the tc ingress redirect, sock_ops map pinning) need only `CAP_BPF` + `CAP_NET_ADMIN`, the same as `local_pod`'s cgroup/tc attach and orig-dst map pinning. | Older-kernel BPF operations. | Same as `CAP_BPF` / `CAP_PERFMON` |
-| `CAP_SYS_PTRACE` | NodeWaypoint ambient proxy only. With `hostPID: true`, Linux still applies `ptrace_may_access` checks to `/proc/{pid}/ns/net`; workloads running with different UIDs or dumpability can otherwise return `EACCES` before the proxy can enter the pod netns. This is not used for `PTRACE_ATTACH`. | `stat`/`open` of `/proc/{pid}/ns/net` for enrolled pod PIDs. | `netns_inode_for_cgroup` and `NetnsGuard::enter` in [`src/proxy/netns_capture.rs`](../src/proxy/netns_capture.rs) |
+| `CAP_SYS_PTRACE` | Ambient proxy only (NodeWaypoint, or the Ambient UDP lifecycle; see below), never the node-agent DaemonSet. With `hostPID: true`, Linux still applies `ptrace_may_access` checks to `/proc/{pid}/ns/net`; workloads running with different UIDs or dumpability can otherwise return `EACCES` before the proxy can enter the pod netns. This is not used for `PTRACE_ATTACH`. | `stat`/`open` of `/proc/{pid}/ns/net` for enrolled pod PIDs. | `netns_inode_for_cgroup` and `NetnsGuard::enter` in [`src/proxy/netns_capture.rs`](../src/proxy/netns_capture.rs) |
 
 When `nodeAgent.proxyMode=node_waypoint`, the ambient mesh proxy is part of the
 same capture data path. The chart also grants that proxy `CAP_BPF`,
@@ -190,11 +190,28 @@ node-agent-pinned BPF maps by path, reads SOCK_OPS/orig-dst records, resolves
 registered pod PIDs through host `/proc`, and enters each enrolled pod's
 network namespace with `setns(CLONE_NEWNET)` to bind the pod-loopback capture
 listener.
-Those extra proxy permissions are not rendered for regular ambient iptables
-mode.
 
-`CAP_SYS_PTRACE` is intentionally scoped to the NodeWaypoint ambient proxy, not
-the node-agent DaemonSet. It is broader than the Ferrum code path that uses it:
+The Ambient UDP lifecycle grants the regular `ambient` topology the same
+setns privileges. When `ambient.enabled=true` and `nodeAgent.enabled=true`, the
+chart renders `hostPID: true`, `runAsUser: 0`, and adds `SYS_ADMIN` and
+`SYS_PTRACE` to the ambient proxy (`$ambientSetnsCapture` in
+[`charts/ferrum-mesh/templates/ambient-daemonset.yaml`](../charts/ferrum-mesh/templates/ambient-daemonset.yaml)).
+This happens **even while UDP capture is off**, because the disabled-capture
+cleanup manager enters pod network namespaces to remove predecessor UDP rules.
+The exception is the host-network UDP placement
+(`FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`) in every phase except a
+`cleanup` migration away from `pod-netns` or `disabled` capture. There the
+steady-state proxy still runs as root but adds only `NET_ADMIN`/`NET_RAW` and
+gets no `hostPID`, `SYS_ADMIN`, or `SYS_PTRACE`. In the settled `stable` phase,
+`SYS_ADMIN`/`SYS_PTRACE` plus a read-only host `/proc` mount are confined to the
+one-shot `ferrum-udp-node-preflight` init container; the `finalize` phase
+renders no preflight.
+With the lifecycle, the chart's ambient image is the tools-capable
+`:<tag>-ebpf-tools` variant (shell, iproute2, iptables), because the lifecycle
+runs generated `sh -c` scripts.
+
+`CAP_SYS_PTRACE` is intentionally scoped to the ambient proxy (NodeWaypoint, or
+the Ambient UDP lifecycle as described above), not the node-agent DaemonSet. It is broader than the Ferrum code path that uses it:
 Ferrum does not call `ptrace(2)`, but a compromised proxy process with that
 capability should be treated as capable of same-node process inspection unless
 an LSM profile blocks those syscalls.
@@ -341,7 +358,7 @@ corrupt or hostile entry cannot yield a partially-scoped ruleset.
 
 | Mount | Path | Mode | Why required |
 |---|---|---|---|
-| `bpf-fs` (hostPath) | `/sys/fs/bpf` in the container; host side `nodeAgent.bpfFsPath` (default `/sys/fs/bpf`) | rw | Pinned BPF maps must live on bpffs so the mesh proxy can open `/sys/fs/bpf/ferrum/sock_ops_events`, `/sys/fs/bpf/ferrum/sock_ops_stats`, and `/sys/fs/bpf/ferrum/accept_first_byte_sockets` by path ([`src/ebpf/loader.rs::pin_sock_ops_maps`](../src/ebpf/loader.rs)). |
+| `bpf-fs` (hostPath) | `/sys/fs/bpf` in the container; host side `nodeAgent.bpfFsPath` (default `/sys/fs/bpf`) | rw | Pinned BPF maps must live on bpffs so the mesh proxy can open them by path: the telemetry maps `/sys/fs/bpf/ferrum/sock_ops_events`, `/sys/fs/bpf/ferrum/sock_ops_stats`, and `/sys/fs/bpf/ferrum/accept_first_byte_sockets` ([`src/ebpf/loader.rs::pin_sock_ops_maps`](../src/ebpf/loader.rs)), and the original-destination maps `/sys/fs/bpf/ferrum/orig_dst4` and `/sys/fs/bpf/ferrum/orig_dst6` (`pin_orig_dst_maps`), which the NodeWaypoint proxy reads for each captured socket's original destination and source pod identity. |
 | `cgroup` (hostPath) | `/sys/fs/cgroup` (default; override via `FERRUM_NODE_AGENT_CGROUP_ROOT`) | ro | Opening a cgroup directory FD is required to call `BPF_PROG_ATTACH` against it (`attach_cgroup` in [`src/ebpf/loader.rs`](../src/ebpf/loader.rs)). The directory is mounted read-only; BPF attach uses the FD via the BPF subsystem, not direct cgroup writes. |
 | ServiceAccount token | `/var/run/secrets/kubernetes.io/serviceaccount/` | ro | Automatically projected by the kubelet. Consumed by `kube::Config::incluster()` ([`build_node_agent_kube_client` in `src/modes/node_agent.rs`](../src/modes/node_agent.rs)) to authenticate the `pods`/`nodes` watcher to the API server. Operators should prefer a **projected** token with a short `expirationSeconds` (the kubelet handles rotation) over the legacy long-lived Secret token. |
 | Host route tables | `/proc/net/route`, `/proc/net/ipv6_route` (host netns via `hostNetwork: true`) | ro | Veth resolution ([`discover_dedicated_veth_for_pod` in `src/ebpf/veth.rs`](../src/ebpf/veth.rs)) accepts only an unambiguous `RTF_UP` `/32` or `/128` host route to the registry-published pod address, then requires the routed device in host `/sys/class/net/` to have a distinct non-zero peer `iflink` and no `bridge/` directory. A pod reached only through a subnet route on a shared CNI device (`cni0`, `cilium_host`) is refused rather than guarded there, because frames forwarded between pods on that device never cross it. A pod's own sysfs view (`/proc/{pid}/root/sys/class/net/`) is never read: the workload controls it. `/proc/net` follows the reading task's network namespace, not its PID namespace, so this needs `hostNetwork: true` but not `hostPID`. |
@@ -497,10 +514,14 @@ Notes:
   The chart provisions this automatically when `nodeAgent.security.readOnlyRootFilesystem`
   is true.
 - `allowPrivilegeEscalation: false` is safe because the agent never
-  exec's a setuid binary. When operators explicitly enable
-  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` with a custom image that
-  includes `/bin/sh` and iptables tools, that fallback inherits the same
-  uid/caps and does not need to escalate.
+  exec's a setuid binary. The stale-rule removal of the deprecated
+  `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` (on an image that includes
+  `/bin/sh` and iptables tools: the published `:<tag>-ebpf-tools` variant, or
+  an equivalent) inherits the same uid/caps and does not need to escalate. No
+  topology has an iptables fallback: on a node without eBPF support the node
+  agent refuses to start even under `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`
+  (for the Ambient topology with the per-pod registry configured, see also
+  [node_agent.md → Ambient UDP upgrade notes](node_agent.md#ambient-udp-upgrade-notes)).
 - The AppArmor annotation
   (`container.apparmor.security.beta.kubernetes.io/<container>`) shown
   above is the **deprecated** form (deprecated since Kubernetes 1.30).
@@ -747,6 +768,7 @@ complete reports failure instead of success (see
 |---|---|---|---|
 | `ferrum-cni-installer` (init container) | at pod start | rw on both host dirs + socket dir, as uid 0 with every Linux capability dropped, no privilege escalation, and a read-only image root: owning the root-owned host directories is all it needs, since it chmods only files it just created and never chowns | Durable artifacts: `<hostBinDir>/ferrum-cni`, the configured conflist name, `/etc/cni/net.d/.ferrum-cni-owned.marker` (ownership manifest), and `/etc/cni/net.d/.ferrum-cni-install.lock` (lifecycle lock; created/updated and left behind by design). Same-directory `O_EXCL \| O_NOFOLLOW` staging siblings are used for binary, conflist, and manifest publishes and are removed on success or failure. Under the lock, install refuses to overwrite an existing target conflist unless that file is a bounded regular single-link object whose Ferrum marker names this same owner, and refuses to replace the shared plugin binary with different bytes while any other configuration still references it. Reads neighbouring configs only to copy the primary's plugin list; never modifies one. On a failure after the preflight it removes the same-owner chain it had classified — re-proved by owner, generation, and device/inode — so a failed upgrade cannot leave the node depending on a node-agent that never starts. |
 | `ferrum-cni-rollback` (native sidecar) | from this generation's publication until readiness or the deadline | rw on both host dirs, read on the socket | May remove only artifacts carrying this release's owner **and** this pod's generation. Neither its readiness budget nor its STATUS probe starts until this generation's own conflist is observed on disk — the socket is node-scoped, so an answer from an earlier node-agent generation must not be able to disarm this one's rollback — and cleanup holds the node lifecycle lock, so it cannot act against an install that is still running. |
+| `ferrum-cni-disabled-cleanup` (init container) | at node-agent pod start, only while `nodeAgent.cni.enabled=false` and `nodeAgent.cni.cleanupWhenDisabled` asks for it (issue #7853) | rw on both host dirs, no socket dir | Runs `ferrum-cni uninstall` with `EXPECTED_OWNER` only, as uid 0 with every capability dropped, no privilege escalation and a read-only image root, like the installer. May remove only artifacts carrying this release's owner; a node with no chain is a no-op; a foreign conflist at the configured name fails the container and is left alone. No Kubernetes API access. |
 | `ferrum-mesh-cni-cleanup` (pre-delete hook DaemonSet) | during `helm uninstall` | rw on both host dirs | May remove only artifacts carrying this release's owner. No ServiceAccount token, no RBAC, no Kubernetes API access. Runs `hostNetwork: true`, because a pod needing its own CNI sandbox could not start on a node whose chain is broken. Its readiness marker is retracted at process start and republished only by the run that actually completed cleanup; a symlink or any other non-regular file at the marker path is refused, never followed and never deleted. |
 | `ferrum-mesh-cni-cleanup-wait` (pre-delete hook Job) | during `helm uninstall` | Kubernetes API only | No host mounts, runs as non-root. Its Role names one object: `get` + `delete` on `daemonsets` and `get` on `daemonsets/status`, both with `resourceNames: [ferrum-mesh-cni-cleanup]` in the release namespace — no list, no watch, no writes of any other kind. It exists because Helm's hook wait ignores DaemonSets, so without it the release could be deleted mid-cleanup; `delete` is what lets it retire that DaemonSet itself instead of relying on a Helm deletion policy that would also fire on failure. |
 | `ferrum-mesh-cni-cleanup` / `-wait` identity (ServiceAccounts, Role, RoleBinding) | for the lifetime of the release | none of their own | Ordinary release resources, deliberately not hook resources: on Helm 3.19+ and v4, a later hook's failure also deletes the earlier `hook-succeeded` hooks in that phase, so identity held that way would disappear exactly when a retry needs it. Grants are unchanged by this; the cleanup ServiceAccount still has no Role at all. |
@@ -827,8 +849,8 @@ The node agent emits structured `tracing` events at `info!` / `warn!` /
 | `"Pod unenrolled from eBPF capture"` | Cleanup completed; counterpart to enrolled. |
 | `"Failed to attach cgroup program"` | BPF attach failure; `pod_uid`, `program`, `error`. |
 | `"SOCK_OPS program attached and event ringbuf pinned"` | Global SOCK_OPS attach completed at startup. |
-| `"Kernel does not support eBPF capture, falling back to iptables mode"` | Kernel probe failed (< 5.7 or missing cgroup v2 / bpffs); fallback ruleset will apply. |
-| `"iptables ... command failed"` / `"iptables command succeeded"` | Every iptables/ip6tables command run on the fallback path (debug level for success, error for failure). |
+| `"Kernel does not support eBPF capture and fallback_mode=fail"` / `"Kernel does not support eBPF capture; FERRUM_NODE_AGENT_FALLBACK_MODE=iptables no longer installs ..."` | Kernel probe failed (< 5.7 or missing cgroup v2 / bpffs); the agent refuses startup. With the deprecated `iptables` value it first removes stale Ferrum host capture rules (issue #7851). |
+| `"iptables ... command failed"` / `"iptables command succeeded"` | Every stale-rule removal command the deprecated `iptables` fallback runs (debug level for success, error for failure). |
 
 Pod and node identifiers in these events (`pod_uid`, `pod_name`,
 `namespace`, `pod_ip`, `pod_ip6`, `node_name`, and the interface name in
@@ -860,8 +882,9 @@ controls above limit blast radius as follows:
 | Spawn arbitrary host syscalls | Seccomp `RuntimeDefault` (and optionally tighter custom profile) |
 | Attach BPF to other workloads | Only via `CAP_BPF`+`CAP_NET_ADMIN` already granted — the attacker is bounded to what the agent itself can do. Node-level audit on `bpf()` makes this visible. |
 | Forge mesh telemetry | Possible (the agent owns the pinned SOCK_OPS maps). Mesh proxy should treat node-agent telemetry as best-effort, not as authz input. |
+| Forge NodeWaypoint routing or source identity | Possible for anything that can write the pinned `orig_dst4`/`orig_dst6` maps (the node agent itself, or another process with `CAP_BPF` and access to `/sys/fs/bpf/ferrum/`). Those records carry each captured socket's original destination, source pod UID, and workload SPIFFE hash, and the NodeWaypoint proxy uses them to pick the destination and the source identity it authorizes. Treat these pins as security state, not telemetry. |
 | Pivot to API server | RBAC scopes to `get`/`list`/`watch` on `pods` and `nodes` only. Cannot create / patch / delete pods, cannot read secrets, cannot exec into pods. |
-| Persistence across restart | BPF programs are detached when the container exits (kernel-tracked via aya link IDs). Pinned maps survive (under `/sys/fs/bpf/ferrum/`) but contain only metric data; the agent unpins on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). iptables fallback rules are removed by the cleanup path on SIGTERM. |
+| Persistence across restart | BPF programs are detached when the container exits (kernel-tracked via aya link IDs). Pinned maps survive (under `/sys/fs/bpf/ferrum/`): the SOCK_OPS telemetry maps and the `orig_dst4`/`orig_dst6` routing and identity records (see "Forge NodeWaypoint routing or source identity" above); the agent unpins on graceful shutdown ([`cleanup_all` in `src/ebpf/loader.rs`](../src/ebpf/loader.rs)). iptables fallback rules are removed by the cleanup path on SIGTERM. |
 | Lateral movement to other nodes | hostNetwork is scoped to the local node; the watcher is `spec.nodeName`-scoped; ServiceAccount tokens are projected with short TTL. |
 
 Operators worried about compromised-node-agent scenarios should layer
@@ -884,7 +907,7 @@ under the `system:serviceaccount:<ns>:ferrum-node-agent` identity.
 | ServiceAccount token theft | Use projected tokens with short `expirationSeconds`; rotate via kubelet | Operator |
 | Excessive RBAC | Chart's ClusterRole is `pods get/list/watch`; it adds read-only `nodes get/list/watch` only when `nodeAgent.ingressRedirectIfaces` enables the bounded topology cache, or `nodes get` alone for the Ambient UDP lifecycle without an explicit `FERRUM_K8S_NODE_UID` — verify on fork | Operator + Gateway |
 | Audit blind spots | `auditd` rules above; agent emits structured tracing events for every attach | Operator |
-| Iptables fallback running on a bad kernel | Default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; set `iptables` only on custom images that intentionally support it | Operator |
+| Iptables fallback running on a bad kernel | Both fallback values refuse startup in every topology, Ambient included; the deprecated `iptables` value only removes stale Ferrum host capture rules first (issue #7851), which needs an image that carries the iptables tools (the published `:<tag>-ebpf-tools` variant via `nodeAgent.image.tag`, or an equivalent). The chart's default node-agent image is the distroless `-ebpf` variant, which does not | Gateway |
 | AppArmor / SELinux misconfigured | Profile in this doc allows only the documented mounts and syscalls; load before enabling | Operator |
 | PSS misconfigured (restricted / baseline) | This doc explicitly states `privileged` is required; do not apply restricted/baseline to the namespace | Operator |
 | Pinned BPF maps left behind after crash | Cleanup path unpins on SIGTERM; stale pins are removed by `pin_map_at` on next start | Gateway |

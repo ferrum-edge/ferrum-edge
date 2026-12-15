@@ -21,9 +21,9 @@ pub use core::{NodeWaypointInventory, POD_CLAIM_GRACE_WINDOW, PodClaimInventory}
 pub(crate) use gateway_api::{
     TlsListenerMode, allowed_route_namespaces as parse_gateway_listener_allowed_route_namespaces,
     backend_lb_policy_conflict_losers, backend_lb_policy_status, gateway_api_section_name_is_valid,
-    listener_protocol_mode_is_supported, merge_backend_lb_policy_status,
-    namespace_selector_matches, parse_gateway_api_duration_ms, parse_reference_grant_permissions,
-    parse_tls_listener_mode,
+    gateway_frontend_client_validation_error, listener_protocol_mode_is_supported,
+    merge_backend_lb_policy_status, namespace_selector_matches, parse_gateway_api_duration_ms,
+    parse_reference_grant_permissions, parse_tls_listener_mode,
 };
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
@@ -55,9 +55,15 @@ pub(crate) use istio::{telemetry_deferred_fields, virtual_service_retry_deferred
 pub(crate) use istio::{
     virtual_service_route_mirror_is_deferred, virtual_service_route_mirrors_are_deferred,
 };
+// Same for `http[].route[].destination.subset`, which no HTTP route applies
+// (issue #7862).
+pub(crate) use istio::virtual_service_route_subset_is_deferred;
 // Same for the mesh binding of a VirtualService's `http[]` routes (issue #7390):
 // the status writer reports where they apply from the predicate that decides it.
 pub(crate) use istio::virtual_service_binds_mesh;
+// The status writer names the reach of a refused security resource's
+// fail-closed marker from the scope the translator gives it (issue #7863).
+pub(crate) use istio::refused_policy_scope;
 // Issue #7499: the status writer classifies a refused cross-namespace
 // VirtualService destination with the translator's own marker.
 pub(crate) use istio::message_is_virtual_service_cross_namespace_refusal;
@@ -82,8 +88,15 @@ pub(crate) use istio::refused_sidecar;
 // EgressGateway allowlist and the Sidecar/Ambient STATIC-endpoint routes, issue
 // #3263) and by the status writer's deferred-field reporting is one predicate,
 // so a UDP ServiceEntry is never reported as fully accepted without its egress
-// conditions.
-pub(crate) use istio::service_entry_port_protocol_is_udp;
+// conditions. The status writer reaches it through the host-aware wrappers
+// below (issue #7805): exact UDP hosts carry the "conditional" note, wildcard
+// UDP hosts are reported as never materialized.
+pub(crate) use istio::{
+    service_entry_spec_has_udp_exact_host, service_entry_spec_has_udp_wildcard_host,
+};
+// HTTP-family wildcard host under `resolution: STATIC` with no usable endpoint
+// (issue #7805): the materializer has no dial target and refuses it.
+pub(crate) use istio::service_entry_spec_has_unresolvable_static_http_wildcard_host;
 // Same shared-predicate contract for the stream-family egress wildcard-host
 // refusal (issue #4535): a wildcard `spec.hosts[]` element with no declared
 // `endpoints[]` is skipped by the stream-family materialization branch (HTTP
@@ -234,6 +247,14 @@ pub struct K8sTranslationOptions {
     /// flag exists to fix. Defaults to `false` so a caller that has not thought
     /// about ownership cannot widen Kubernetes authority by accident.
     pub mesh_overlay_authority: bool,
+    /// Whether the root-namespace `istio` ConfigMap is a configured meshConfig
+    /// source for the mesh-wide outbound traffic policy (issue #7808). The
+    /// controller sets it from `FERRUM_K8S_WATCH_ISTIO_CRDS &&
+    /// FERRUM_K8S_WATCH_MESH_CONFIG`: a ConfigMap that reaches the translator
+    /// only through another watch (Gateway API CA bundles) must not change
+    /// egress enforcement for an operator who opted out of meshConfig.
+    /// Defaults to `true` for direct translator callers.
+    pub mesh_config_outbound_policy_enabled: bool,
     /// Process-lifetime last Ready NodeWaypoint endpoint per node. Shared
     /// across reconciles so a same-node rolling restart does not publish a
     /// metadata-stripped mesh under an unchanged Kubernetes revision.
@@ -323,6 +344,7 @@ impl K8sTranslationOptions {
             allow_selectorless_external_endpoints: false,
             mesh_sidecar_ingress_enforced: false,
             mesh_overlay_authority: false,
+            mesh_config_outbound_policy_enabled: true,
             node_waypoint_inventory: NodeWaypointInventory::new(),
             pod_claim_inventory: PodClaimInventory::new(),
             excluded_namespaces: crate::ebpf::pod_watcher::excluded_namespaces_from_env(),
@@ -357,6 +379,14 @@ impl K8sTranslationOptions {
     /// See [`K8sTranslationOptions::mesh_overlay_authority`].
     pub fn with_mesh_overlay_authority(mut self, authoritative: bool) -> Self {
         self.mesh_overlay_authority = authoritative;
+        self
+    }
+
+    /// Declare whether the root `istio` ConfigMap's
+    /// `outboundTrafficPolicy` is consumed. See
+    /// [`K8sTranslationOptions::mesh_config_outbound_policy_enabled`].
+    pub fn with_mesh_config_outbound_policy_enabled(mut self, enabled: bool) -> Self {
+        self.mesh_config_outbound_policy_enabled = enabled;
         self
     }
 
@@ -577,6 +607,40 @@ pub struct K8sTranslation {
     /// exposes `Conflicted=True` while preserving `Programmed=True` where the
     /// route still serves.
     pub gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// Telemetry tracing providers this translation skipped, keyed by the
+    /// Telemetry's `(namespace, name)` (issue #7814): a name-only reference
+    /// that `meshConfig.extensionProviders` does not declare as a supported
+    /// tracing provider, or an inline provider of an unrecognised type. The
+    /// Istio status writer lists them in the Telemetry's `deferred_fields`.
+    pub telemetry_skipped_tracing_providers: HashMap<(String, String), SkippedTracingProviders>,
+}
+
+/// Skipped Telemetry tracing providers of one Telemetry, bounded for status
+/// (issue #7814): at most [`SkippedTracingProviders::MAX_ENTRIES`] entries are
+/// kept, and the rest are only counted, so one object's status stays small.
+#[derive(Debug, Clone, Default)]
+pub struct SkippedTracingProviders {
+    /// Status entries, in translation order.
+    pub entries: Vec<String>,
+    /// Distinct skipped references beyond [`Self::MAX_ENTRIES`].
+    pub omitted: usize,
+    keys: HashSet<String>,
+}
+
+impl SkippedTracingProviders {
+    /// Most entries listed for one Telemetry.
+    pub const MAX_ENTRIES: usize = 8;
+
+    pub(crate) fn record(&mut self, key: String, entry: String) {
+        if !self.keys.insert(key) {
+            return;
+        }
+        if self.entries.len() < Self::MAX_ENTRIES {
+            self.entries.push(entry);
+        } else {
+            self.omitted = self.omitted.saturating_add(1);
+        }
+    }
 }
 
 /// One `Service` parentRef of an `HTTPRoute` / `GRPCRoute` (GAMMA, issue
@@ -1143,6 +1207,9 @@ pub(crate) struct K8sAccumulator {
     /// Scoped VirtualService conflicts for programmed producer GAMMA routes
     /// (issue #7538).
     pub(crate) gamma_route_scoped_conflicts: HashMap<GammaParentKey, (String, String)>,
+    /// See [`K8sTranslation::telemetry_skipped_tracing_providers`].
+    pub(crate) telemetry_skipped_tracing_providers:
+        HashMap<(String, String), SkippedTracingProviders>,
     /// Gateway API backendRef EndpointSlice attribution verdicts, built from
     /// the collected Pod/Node/EndpointSlice inventory before routes translate.
     endpoint_slice_guard: backend_ref::EndpointSliceGuard,
@@ -1300,6 +1367,7 @@ impl K8sAccumulator {
             gamma_staged_routes: Vec::new(),
             gamma_route_parents: HashMap::new(),
             gamma_route_scoped_conflicts: HashMap::new(),
+            telemetry_skipped_tracing_providers: HashMap::new(),
             endpoint_slice_guard: backend_ref::EndpointSliceGuard::default(),
             queued_warnings: HashSet::new(),
             mesh_config_registry: mesh_config::MeshConfigProviderRegistry::default(),
@@ -1465,8 +1533,28 @@ impl K8sAccumulator {
         service: &str,
         service_port: u16,
         weight: u32,
+        pin_cluster_ip_endpoints: bool,
     ) -> Vec<RouteBackend> {
-        core::endpoint_route_backends_for_service(self, namespace, service, service_port, weight)
+        core::endpoint_route_backends_for_service(
+            self,
+            namespace,
+            service,
+            service_port,
+            weight,
+            pin_cluster_ip_endpoints,
+        )
+    }
+
+    /// Why a session-pinned Service backendRef keeps its Service DNS target,
+    /// for the translation warning. `None` when the pinned expansion has
+    /// endpoints.
+    pub(crate) fn pinned_service_endpoint_fallback(
+        &self,
+        namespace: &str,
+        service: &str,
+        service_port: u16,
+    ) -> Option<core::ServiceEndpointFallback> {
+        core::service_endpoint_expansion(self, namespace, service, service_port, 1, true).err()
     }
 
     pub(crate) fn service_dns_fallback_dial_port(
@@ -2032,6 +2120,7 @@ impl K8sAccumulator {
             endpoint_slices: self.endpoint_slice_guard,
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
+            telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
         }
     }
 }
@@ -2464,6 +2553,11 @@ where
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
 
+    // Every HTTPRoute / GRPCRoute proxy (and every GAMMA proxy beside it) is
+    // now published: re-check the route tables with the data plane's own
+    // host-overlap rule so no overlapping pair can reach a data plane.
+    gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from
@@ -2628,6 +2722,7 @@ fn carry_refused_security_resources(
     options: &K8sTranslationOptions,
     skipped: &std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
 ) {
+    carry_refused_mesh_config_outbound_policy(translation, objects, options, skipped);
     let mut request_authentications = Vec::new();
     let mut mesh_policies = Vec::new();
     let mut peer_authentications = Vec::new();
@@ -2690,6 +2785,47 @@ fn carry_refused_security_resources(
     mesh.mesh_policies.extend(mesh_policies);
     mesh.peer_authentications.extend(peer_authentications);
     mesh.sidecars.extend(sidecars);
+}
+
+/// Keep the mesh-wide outbound traffic policy of a refused root `istio`
+/// ConfigMap (issue #7808).
+///
+/// A ConfigMap that fails to translate (an invalid `extensionProviders` entry,
+/// say) is dropped from the retried translation, which would also drop its
+/// `outboundTrafficPolicy` and silently fall back to `ALLOW_ANY`. The policy is
+/// read from the refused object on its own, failing closed to
+/// `REGISTRY_ONLY` when the document cannot be read but mentions the field.
+fn carry_refused_mesh_config_outbound_policy(
+    translation: &mut K8sTranslation,
+    objects: &[K8sObject],
+    options: &K8sTranslationOptions,
+    skipped: &std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
+) {
+    if !options.mesh_config_outbound_policy_enabled {
+        return;
+    }
+    let Some(object) = objects.iter().find(|object| {
+        mesh_config::is_istio_mesh_config_map(options, object)
+            && skipped.keys().any(|key| {
+                key.kind == object.kind
+                    && key.namespace == object.metadata.namespace
+                    && key.name == object.metadata.name
+            })
+    }) else {
+        return;
+    };
+    let (policy, warnings) = mesh_config::refused_outbound_traffic_policy(object);
+    translation.warnings.extend(warnings);
+    let Some(policy) = policy else {
+        return;
+    };
+    let mesh = translation.config.mesh.get_or_insert_with(|| {
+        Box::new(MeshConfig {
+            istio_root_namespace: options.istio_root_namespace.clone(),
+            ..MeshConfig::default()
+        })
+    });
+    mesh.outbound_traffic_policy = Some(policy);
 }
 
 fn includes_object_namespace(options: &K8sTranslationOptions, object: &K8sObject) -> bool {

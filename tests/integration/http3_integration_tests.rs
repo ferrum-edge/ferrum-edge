@@ -23,6 +23,11 @@ use tracing::info;
 use crate::scaffolding::clients::{bind_quinn_client_endpoint, bind_quinn_server_endpoint};
 use ferrum_edge::time_compat::UtcTimestamp;
 
+// Native HTTP/3 backend request head: `:authority`, not `host` (issue #7827).
+// A submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/authority_tests.rs"]
+mod backend_authority;
+
 // Initialize rustls crypto provider for tests
 fn init_crypto_provider() {
     // Try to install the crypto provider, but don't panic if it fails
@@ -62,6 +67,11 @@ impl Default for Http3TestConfig {
         }
     }
 }
+
+// Interim (1xx) responses from a native HTTP/3 backend (issue #7828). A
+// submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/interim_response_tests.rs"]
+mod backend_interim_response;
 
 /// Create a test proxy configuration for HTTP/3
 fn create_http3_test_proxy() -> Proxy {
@@ -148,6 +158,11 @@ fn create_http3_test_gateway_config() -> GatewayConfig {
         ..Default::default()
     }
 }
+
+// Pooled HTTP/3 backend at its concurrent-stream limit (issue #7866). A
+// submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/stream_credit_tests.rs"]
+mod backend_stream_credit;
 
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {

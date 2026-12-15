@@ -1278,11 +1278,7 @@ fn h3_flavor_aware_reject_metrics_match_the_http_wire_status() {
     assert!(helper.contains("matches!(flavor, HttpFlavor::Grpc)"));
     assert!(helper.contains("StatusCode::OK.as_u16()"));
 
-    for (status, phase) in [
-        (404, "route miss"),
-        (405, "method reject"),
-        (413, "body reject"),
-    ] {
+    for (status, phase) in [(404, "route miss"), (405, "method reject")] {
         assert!(
             source.contains(&format!(
                 "record_h3_flavor_aware_reject(&state, http_flavor, {status})"
@@ -1290,6 +1286,25 @@ fn h3_flavor_aware_reject_metrics_match_the_http_wire_status() {
             "H3 {phase} must record its normalized gRPC/gRPC-Web wire status"
         );
     }
+
+    // The pre-dispatch 413 body refusals are committed through the shared
+    // terminal finalizer (#7744), which counts the normalized wire status
+    // from `h3_reject_log_status_and_metadata`.
+    let finalizer = source
+        .split("async fn finalize_h3_terminal_body_rejection_with_headers(")
+        .nth(1)
+        .expect("shared H3 terminal body finalizer")
+        .split("\n}\n")
+        .next()
+        .expect("bounded shared H3 terminal body finalizer");
+    let normalized = finalizer
+        .find("h3_reject_log_status_and_metadata(ctx, http_flavor, http_status, &body, &headers)")
+        .expect("the finalizer normalizes the gRPC wire status");
+    let counted = finalizer
+        .find("record_request(state, log_status);")
+        .expect("the finalizer counts the normalized status");
+    assert!(normalized < counted);
+    assert!(source.contains("H3_REQUEST_BODY_TOO_LARGE_REFUSAL"));
 }
 
 #[test]
@@ -1384,4 +1399,31 @@ fn h3_cross_protocol_http1_admission_keys_the_policy_port_not_the_dial_port() {
             "the H1/H2 H1-admission lane port `{binding}` must come from the shared helper"
         );
     }
+}
+
+/// #7825: the HTTP/3 route-miss exits answer gRPC and gRPC-Web with the shared
+/// gateway-authored `404` mapping, `UNIMPLEMENTED`, as HTTP/1.1 and HTTP/2 do,
+/// never a hard-coded `NOT_FOUND`.
+#[test]
+fn h3_grpc_route_miss_uses_the_shared_404_mapping() {
+    for (name, source) in [
+        ("server.rs", include_str!("../../../src/http3/server.rs")),
+        (
+            "cross_protocol.rs",
+            include_str!("../../../src/http3/cross_protocol.rs"),
+        ),
+    ] {
+        assert!(
+            !source.contains("grpc_status::NOT_FOUND"),
+            "src/http3/{name} must not hard-code a gRPC NOT_FOUND route miss"
+        );
+    }
+    let server = include_str!("../../../src/http3/server.rs");
+    assert!(server.contains(
+        "const H3_ROUTE_MISS_GRPC_STATUS: u32 = crate::proxy::grpc_proxy::grpc_status::UNIMPLEMENTED;"
+    ));
+    assert_eq!(server.matches("H3_ROUTE_MISS_GRPC_STATUS,").count(), 3);
+    // The shared mapping the H1/H2 route miss uses names the same status.
+    let grpc_proxy = include_str!("../../../src/proxy/grpc_proxy.rs");
+    assert!(grpc_proxy.contains("StatusCode::NOT_FOUND => grpc_status::UNIMPLEMENTED,"));
 }

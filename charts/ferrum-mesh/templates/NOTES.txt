@@ -38,4 +38,16 @@ Injector webhook is enabled (failurePolicy={{ .Values.injector.failurePolicy }})
 {{- end }}
 {{- end }}
 
+{{- $obs := .Values.observability | default dict }}
+{{- $dash := $obs.dashboards | default dict }}
+{{- $exporter := ($obs.metrics | default dict).meshExporter | default dict }}
+{{- if and $obs.enabled $dash.enabled (not $exporter.enabled) }}
+
+WARNING: the bundled Grafana dashboards are installed, but mesh data planes do
+not record the mesh request, latency and mTLS families they read (and the
+policy-deny alert uses) unless the mesh Prometheus exporter is on. Set
+observability.metrics.meshExporter.enabled=true
+(FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true), or those panels stay empty.
+{{- end }}
+
 Docs: docs/kubernetes_deployment.md and docs/upgrade_guide.md

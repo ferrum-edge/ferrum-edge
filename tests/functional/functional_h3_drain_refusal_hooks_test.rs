@@ -42,6 +42,11 @@
 //! `client_disconnected`, with backend health neutral. A client that leaves
 //! after the response head keeps the committed status.
 //!
+//! The decorator tests (issues #7743, #7857) prove that the gateway's own
+//! dispatch-failure `502` / `504` on the plain bridge and on the native-HTTP/3
+//! backend path carry the reject-path `after_proxy` decorators (CORS,
+//! correlation ID, security headers), as on HTTP/1.1 and HTTP/2.
+//!
 //! Run with:
 //!
 //! ```bash
@@ -72,8 +77,8 @@ use crate::scaffolding::harness::GatewayHarness;
 use crate::scaffolding::ports::{reserve_colocated_tcp_udp, reserve_port};
 
 const PROXY_ID: &str = "h3-drain-refusal";
-const UPLOAD_PATH: &str = "/api/upload";
-const GRPC_PATH: &str = "/api/echo.Echo/Upload";
+pub(super) const UPLOAD_PATH: &str = "/api/upload";
+pub(super) const GRPC_PATH: &str = "/api/echo.Echo/Upload";
 
 /// The header the global reject-path `after_proxy` hook adds.
 const HOOK_HEADER: &str = "x-reject-hook";
@@ -98,7 +103,7 @@ const OK_RESPONSE: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection:
 // Configuration and gateway
 // ────────────────────────────────────────────────────────────────────────────
 
-fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
+pub(super) fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
     let mut proxy = json!({
         "id": PROXY_ID,
         "listen_path": "/api",
@@ -118,14 +123,14 @@ fn base_proxy(backend_scheme: &str, backend_port: u16) -> Value {
 
 /// A retry policy makes the request replayable, so the gateway drains the
 /// upload before dispatch instead of streaming it.
-fn with_retry(mut proxy: Value) -> Value {
+pub(super) fn with_retry(mut proxy: Value) -> Value {
     proxy["retry"] = json!({"max_retries": 1, "retry_on_connect_failure": true});
     proxy
 }
 
 /// File-mode YAML for `proxy` plus the two global plugins every case observes
 /// the refusal through.
-fn gateway_yaml(proxy: Value, extra_plugins: Vec<Value>) -> String {
+pub(super) fn gateway_yaml(proxy: Value, extra_plugins: Vec<Value>) -> String {
     let mut plugin_configs = vec![
         json!({
             "id": "drain-refusal-access-log",
@@ -174,7 +179,7 @@ fn write_frontend_certs(scratch: &std::path::Path) -> (String, String) {
 /// Spawn a gateway with an HTTP/3 frontend on an explicit, retried QUIC port.
 /// An env-pinned QUIC port cannot be reused after a failed startup, so every
 /// attempt takes a fresh port and a fresh scratch directory.
-async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness, u16) {
+pub(super) async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness, u16) {
     const STARTUP_ATTEMPTS: u32 = 3;
     let mut last_error = None;
     for attempt in 1..=STARTUP_ATTEMPTS {
@@ -220,7 +225,7 @@ async fn spawn_h3_gateway(yaml: String, env: &[(&str, &str)]) -> (GatewayHarness
     );
 }
 
-fn proxy_url(https_port: u16, path: &str) -> String {
+pub(super) fn proxy_url(https_port: u16, path: &str) -> String {
     format!("https://127.0.0.1:{https_port}{path}")
 }
 
@@ -231,7 +236,7 @@ async fn fetch_capability_entry(harness: &GatewayHarness) -> Option<Value> {
 
 /// Wait until the capability registry classifies the backend `h3=supported`,
 /// so the request takes the native-H3 backend path.
-async fn wait_for_h3_supported(harness: &GatewayHarness) {
+pub(super) async fn wait_for_h3_supported(harness: &GatewayHarness) {
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
         if let Some(entry) = fetch_capability_entry(harness).await
@@ -294,7 +299,7 @@ async fn spawn_counting_http1_backend(
 
 /// A TLS gRPC backend that would answer any RPC. The refusal cases assert it
 /// never receives one.
-async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
+pub(super) async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind backend");
@@ -317,7 +322,10 @@ async fn spawn_grpc_backend() -> (u16, ScriptedGrpcBackend) {
 
 /// A native-H3 backend running `steps`, plus the TCP+TLS sidecar on the same
 /// port that answers the capability probe. Returns the backend port.
-async fn spawn_native_h3_backend(name: &str, steps: Vec<H3Step>) -> (u16, ScriptedH3Backend) {
+pub(super) async fn spawn_native_h3_backend(
+    name: &str,
+    steps: Vec<H3Step>,
+) -> (u16, ScriptedH3Backend) {
     let ca = TestCa::new(name).expect("ca");
     let (cert, key) = ca.valid().expect("leaf");
     let (tcp_res, udp_res) = reserve_colocated_tcp_udp()
@@ -370,7 +378,7 @@ async fn open_upload_stream(url: &str, content_type: &str) -> Http3GrpcStream {
 }
 
 /// [`open_upload_stream`] with extra request headers.
-async fn open_upload_stream_with_headers(
+pub(super) async fn open_upload_stream_with_headers(
     url: &str,
     content_type: &str,
     headers: &[(&str, &str)],
@@ -420,7 +428,7 @@ async fn h3_upload(url: &str, content_type: &str, body: &[u8]) -> Answer {
 }
 
 /// Length-prefix a gRPC message (1-byte flag + 4-byte BE length + payload).
-fn grpc_frame(message: &[u8]) -> Vec<u8> {
+pub(super) fn grpc_frame(message: &[u8]) -> Vec<u8> {
     let mut framed = Vec::with_capacity(message.len() + 5);
     framed.push(0);
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
@@ -615,6 +623,62 @@ async fn h3_cross_protocol_drain_oversize_runs_reject_hooks_and_logs() {
         Some(413),
         "{entry}"
     );
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the refused upload must never reach the backend"
+    );
+    backend_task.abort();
+}
+
+/// Issue #7744: a declared `Content-Length` over the request ceiling is refused
+/// by the H3 frontend's fast path before any dispatch. The `413` commits through
+/// the reject hooks and is written to the transaction log under the phase
+/// HTTP/1.1 and HTTP/2 use, exactly once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_declared_content_length_oversize_runs_reject_hooks_and_logs() {
+    let (backend_port, hits, backend_task) = spawn_counting_http1_backend(UPLOAD_PATH).await;
+    let yaml = gateway_yaml(base_proxy("http", backend_port), Vec::new());
+    let env = [("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", SMALL_LIMIT)];
+    let (harness, https_port) = spawn_h3_gateway(yaml, &env).await;
+
+    let declared = OVERSIZED_UPLOAD_BYTES.to_string();
+    let mut stream = open_upload_stream_with_headers(
+        &proxy_url(https_port, UPLOAD_PATH),
+        "application/octet-stream",
+        &[("content-length", declared.as_str())],
+    )
+    .await;
+    // The refusal is decided from the declared length; the upload itself may
+    // be stopped before it is sent.
+    let _ = stream.send_raw_data(Bytes::from(vec![b'u'; 64])).await;
+    let (status, headers) = stream.recv_response().await.expect("response head");
+    let body = stream
+        .recv_body_and_trailers()
+        .await
+        .map(|(body, _)| body)
+        .unwrap_or_default();
+    let answer = Answer {
+        status,
+        headers,
+        body,
+    };
+
+    assert_eq!(
+        answer.status,
+        StatusCode::PAYLOAD_TOO_LARGE,
+        "{}",
+        answer.body_text()
+    );
+    assert_reject_hook_ran(&answer);
+    let entry = wait_for_rejection_phase(&harness, "request_body_refused_before_dispatch").await;
+    assert_eq!(
+        entry.get("response_status_code").and_then(Value::as_u64),
+        Some(413),
+        "{entry}"
+    );
+    assert_transaction_count(&harness, UPLOAD_PATH, 1).await;
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
@@ -1039,7 +1103,7 @@ async fn h3_buffered_grpc_upload_reset_is_cancelled_and_logged_before_write() {
 /// connection that closed before its head was complete) apart from one the
 /// gateway left open (an upload head with neither end).
 #[derive(Default)]
-struct StreamedUploadEnds {
+pub(super) struct StreamedUploadEnds {
     /// Connections accepted, the capability probe's included.
     connections: AtomicUsize,
     /// Connections that closed before a complete request head.
@@ -1047,28 +1111,28 @@ struct StreamedUploadEnds {
     /// The bytes those connections delivered before they closed.
     pre_head_bytes: AtomicUsize,
     /// Request heads whose request line names the upload path.
-    upload_heads: AtomicUsize,
+    pub(super) upload_heads: AtomicUsize,
     /// Uploads whose body bytes had begun to arrive after the head.
     upload_bodies_started: AtomicUsize,
     /// Request bodies that reached their end by their own framing.
-    completed: AtomicUsize,
+    pub(super) completed: AtomicUsize,
     /// Request bodies whose connection closed before that end.
-    aborted: AtomicUsize,
+    pub(super) aborted: AtomicUsize,
 }
 
-fn count(counter: &AtomicUsize) -> usize {
+pub(super) fn count(counter: &AtomicUsize) -> usize {
     counter.load(Ordering::SeqCst)
 }
 
 impl StreamedUploadEnds {
     /// Uploads the backend received that have neither completed nor aborted.
-    fn open_uploads(&self) -> usize {
+    pub(super) fn open_uploads(&self) -> usize {
         let ended = count(&self.completed) + count(&self.aborted);
         count(&self.upload_heads).saturating_sub(ended)
     }
 
     /// Every count, for a failure message.
-    fn summary(&self) -> String {
+    pub(super) fn summary(&self) -> String {
         format!(
             "connections = {}, closed before a complete head = {} ({} bytes), \
              upload heads = {}, upload bodies started = {}, completed = {}, aborted = {}, \
@@ -1114,7 +1178,7 @@ fn request_body_complete(head: &str, body: &[u8]) -> bool {
 /// Requests to any other target (the capability probe) are answered and not
 /// counted as uploads. Every connection, and every one that closed before its
 /// head was complete, is counted too.
-async fn spawn_streamed_upload_backend(
+pub(super) async fn spawn_streamed_upload_backend(
     path: &'static str,
 ) -> (u16, Arc<StreamedUploadEnds>, JoinHandle<()>) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
@@ -1460,9 +1524,11 @@ async fn h3_streamed_upload_resets_the_http2_backend_stream_on_a_cancel_after_tr
 }
 
 /// The gateway's own halt. A client that sends its trailers but never its FIN
-/// leaves the backend's body open, so the response-header wait answers `504`.
-/// The gateway gave up on that request, so the backend must see the upload
-/// aborted, not ended cleanly as a truncated body it would accept as complete.
+/// leaves the backend's body open, so the response-header wait fires while
+/// the backend is waiting on the CLIENT: that is the client's timeout, `408`,
+/// never a backend `504`. The gateway gave up on that request, so the backend
+/// must see the upload aborted, not ended cleanly as a truncated body it would
+/// accept as complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn h3_streamed_upload_header_timeout_aborts_the_backend_body() {
@@ -1476,8 +1542,8 @@ async fn h3_streamed_upload_header_timeout_aborts_the_backend_body() {
     let (status, _) = upload.recv_response().await.expect("response head");
     assert_eq!(
         status,
-        StatusCode::GATEWAY_TIMEOUT,
-        "a backend still waiting for the body is answered on the header wait"
+        StatusCode::REQUEST_TIMEOUT,
+        "a backend still waiting for the client's FIN is answered on the header wait as the client's timeout"
     );
     assert_upload_aborted(&harness, &ends).await;
     drop(upload);
@@ -2090,4 +2156,266 @@ async fn h3_streaming_grpc_bridge_clean_fin_then_stop_sending_is_cancelled() {
     assert_eq!(entry["client_disconnected"], true, "{entry}");
     assert_eq!(entry["error_class"], "client_disconnect", "{entry}");
     assert_transaction_count(&harness, GRPC_PATH, 1).await;
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// Gateway-generated dispatch failures carry the reject-path decorators
+// (issues #7743, #7857)
+// ────────────────────────────────────────────────────────────────────────────
+//
+// The gateway's own dispatch-failure responses to an HTTP/3 client run the
+// reject-path `after_proxy` decorators (`cors`, `correlation_id`,
+// `security_headers`), as HTTP/1.1 and HTTP/2 responses to the same failures
+// do: the plain bridge's classified `502` (backend refused), its
+// response-head `504` (`backend_read_timeout_ms`), and the native HTTP/3
+// backend path's dispatch failure on a route with no `retry` block. Each keeps
+// its status and its gateway-owned `X-Gateway-Error` token.
+
+const DECORATOR_ORIGIN: &str = "https://app.example.com";
+
+fn decorator_proxy(id: &str, scheme: &str, backend_port: u16) -> Value {
+    let mut proxy = json!({
+        "id": id,
+        "listen_path": format!("/{id}"),
+        "backend_scheme": scheme,
+        "backend_host": "127.0.0.1",
+        "backend_port": backend_port,
+        "strip_listen_path": true,
+        "backend_connect_timeout_ms": 2000,
+        "backend_read_timeout_ms": 1000,
+        "backend_write_timeout_ms": 5000,
+    });
+    if scheme == "https" {
+        proxy["backend_tls_verify_server_cert"] = json!(false);
+    }
+    proxy
+}
+
+fn decorator_gateway_yaml(proxies: Vec<Value>) -> String {
+    let config = json!({
+        "version": "1",
+        "proxies": proxies,
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [
+            {
+                "id": "decorators-cors",
+                "plugin_name": "cors",
+                "scope": "global",
+                "enabled": true,
+                "config": {"allowed_origins": [DECORATOR_ORIGIN]}
+            },
+            {
+                "id": "decorators-correlation-id",
+                "plugin_name": "correlation_id",
+                "scope": "global",
+                "enabled": true,
+                "config": {"echo_downstream": true}
+            },
+            {
+                "id": "decorators-security-headers",
+                "plugin_name": "security_headers",
+                "scope": "global",
+                "enabled": true,
+                "config": {"frame_options": "DENY"}
+            }
+        ],
+    });
+    serde_yaml::to_string(&config).expect("yaml serialize")
+}
+
+/// An HTTP/1.1 backend that reads requests and never answers.
+async fn spawn_silent_http1_backend() -> u16 {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent backend");
+    let port = listener.local_addr().expect("backend addr").port();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 4096];
+                while let Ok(read) = socket.read(&mut buf).await {
+                    if read == 0 {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    port
+}
+
+async fn decorator_h3_get(
+    https_port: u16,
+    path: &str,
+) -> crate::scaffolding::clients::Http3Response {
+    let client = Http3Client::insecure().expect("H3 client");
+    let url = format!("https://127.0.0.1:{https_port}{path}");
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let options =
+            crate::scaffolding::clients::GetOptions::default().header("origin", DECORATOR_ORIGIN);
+        match tokio::time::timeout(
+            Duration::from_secs(15),
+            client.get_with_options(&url, options),
+        )
+        .await
+        {
+            Ok(Ok(response)) => return response,
+            Ok(Err(error)) if Instant::now() < deadline => {
+                let _ = error;
+                tokio::time::sleep(Duration::from_millis(150)).await;
+            }
+            Ok(Err(error)) => panic!("H3 request to {path} never completed: {error}"),
+            Err(_) => panic!("H3 request to {path} timed out"),
+        }
+    }
+}
+
+fn response_header<'a>(
+    response: &'a crate::scaffolding::clients::Http3Response,
+    name: &str,
+) -> Option<&'a str> {
+    response
+        .headers
+        .get(name)
+        .and_then(|value| value.to_str().ok())
+}
+
+fn assert_decorated_gateway_error(
+    response: &crate::scaffolding::clients::Http3Response,
+    status: StatusCode,
+    token: &str,
+    case: &str,
+) {
+    assert_eq!(response.status, status, "{case}: status");
+    assert_eq!(
+        response_header(response, "x-gateway-error"),
+        Some(token),
+        "{case}: the gateway-owned token is kept"
+    );
+    assert_eq!(
+        response_header(response, "access-control-allow-origin"),
+        Some(DECORATOR_ORIGIN),
+        "{case}: cors decorates the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+    assert_eq!(
+        response_header(response, "x-frame-options"),
+        Some("DENY"),
+        "{case}: security_headers decorates the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+    assert!(
+        response_header(response, "x-request-id").is_some_and(|value| !value.is_empty()),
+        "{case}: correlation_id echoes its ID on the gateway error on HTTP/3; headers: {:?}",
+        response.headers
+    );
+}
+
+/// #7743: the plain bridge's classified `502` and its response-head `504`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_plain_bridge_gateway_errors_carry_reject_path_decorators() {
+    let refused =
+        crate::scaffolding::ports::reserve_refused_tcp_port().expect("reserve refused port");
+    let silent_port = spawn_silent_http1_backend().await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![
+            decorator_proxy("refused", "http", refused.port),
+            decorator_proxy("silent", "http", silent_port),
+        ]),
+        &[],
+    )
+    .await;
+
+    let response = decorator_h3_get(https_port, "/refused/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::BAD_GATEWAY,
+        "connection_failure",
+        "plain bridge 502, backend refused",
+    );
+
+    let response = decorator_h3_get(https_port, "/silent/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "backend_timeout",
+        "plain bridge 504, backend read timeout",
+    );
+    drop(harness);
+}
+
+/// #7857: the native HTTP/3 backend path's dispatch failure on a route with no
+/// `retry` block.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_backend_gateway_error_carries_reject_path_decorators() {
+    let (backend_port, _h3_backend) = spawn_native_h3_backend(
+        "h3-gateway-error-decorators-be",
+        vec![
+            // A bodyless GET: no DATA to read before the backend answers.
+            H3Step::AcceptStream,
+            H3Step::StallFor(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![decorator_proxy("native", "https", backend_port)]),
+        &[],
+    )
+    .await;
+    wait_for_h3_supported(&harness).await;
+
+    let response = decorator_h3_get(https_port, "/native/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::GATEWAY_TIMEOUT,
+        "backend_timeout",
+        "native H3 backend 504, backend read timeout",
+    );
+    drop(harness);
+}
+
+/// #7857: the native HTTP/3 backend path's `502` for a response whose declared
+/// `Content-Length` exceeds the response ceiling.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn h3_native_backend_oversized_response_502_carries_reject_path_decorators() {
+    let (backend_port, _h3_backend) = spawn_native_h3_backend(
+        "h3-gateway-error-decorators-large-be",
+        vec![
+            // A bodyless GET: no DATA to read before the backend answers.
+            H3Step::AcceptStream,
+            H3Step::RespondHeaders(vec![
+                (":status", "200".to_string()),
+                ("content-length", "100000".to_string()),
+            ]),
+            H3Step::StallFor(Duration::from_secs(30)),
+        ],
+    )
+    .await;
+    let (harness, https_port) = spawn_h3_gateway(
+        decorator_gateway_yaml(vec![decorator_proxy("native", "https", backend_port)]),
+        &[("FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES", "1024")],
+    )
+    .await;
+    wait_for_h3_supported(&harness).await;
+
+    let response = decorator_h3_get(https_port, "/native/x").await;
+    assert_decorated_gateway_error(
+        &response,
+        StatusCode::BAD_GATEWAY,
+        "backend_error",
+        "native H3 backend 502, declared response over the ceiling",
+    );
+    // The size refusal's own body: a backend that failed before its head
+    // would also be a decorated `502` / `backend_error`, with another body.
+    assert_eq!(
+        response.body_bytes.as_ref(),
+        br#"{"error":"Backend response body exceeds maximum size"}"#,
+        "native H3 backend 502 must be the response-size refusal"
+    );
+    drop(harness);
 }

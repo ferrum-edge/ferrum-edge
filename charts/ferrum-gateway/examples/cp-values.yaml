@@ -4,9 +4,13 @@
 # Create the Secrets first:
 #   kubectl -n ferrum create secret generic ferrum-cp-db \
 #     --from-literal=url='postgres://ferrum:<percent-encoded-pw>@postgres.ferrum.svc:5432/ferrum'
+#   kubectl -n ferrum create secret generic ferrum-cp-admin-credentials \
+#     --from-literal=admin-jwt-secret="$(openssl rand -hex 32)"
 #   kubectl -n ferrum create secret generic ferrum-grpc-credentials \
-#     --from-literal=admin-jwt-secret="$(openssl rand -hex 32)" \
 #     --from-literal=cp-dp-grpc-jwt-secret="$(openssl rand -hex 32)"
+#
+# The admin JWT secret lives in its own Secret because data planes must never
+# receive it: it mints fleet-global admin tokens this CP accepts.
 #
 #   helm install ferrum-cp ./charts/ferrum-gateway -n ferrum \
 #     --set image.tag=<published-tag> \
@@ -24,7 +28,7 @@ database:
 admin:
   jwtSecret:
     existingSecret:
-      name: ferrum-grpc-credentials
+      name: ferrum-cp-admin-credentials
       key: admin-jwt-secret
 
 grpc:

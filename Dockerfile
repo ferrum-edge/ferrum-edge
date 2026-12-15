@@ -18,8 +18,8 @@
 # Build the eBPF targets with `FEATURES=cloud-secrets,ebpf`; hosted CI exercises
 # all three contracts.
 ARG FEATURES=cloud-secrets
-# Digest resolved 2026-11-30; the tag is kept for readability, the digest is authoritative.
-ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+# Digest resolved 2026-12-14; the tag is kept for readability, the digest is authoritative.
+ARG RUNTIME_BASE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 ARG IPROUTE2_BASE=debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 ARG IPROUTE2_VERSION=6.15.0-1
 ARG BPF_LINKER_VERSION=0.11.0
@@ -42,8 +42,8 @@ ARG EBPF_NIGHTLY_TOOLCHAIN=nightly-2026-09-30
 # `cargo +<toolchain>`, which takes precedence over the toolchain file.
 # `--locked` builds exactly ebpf/Cargo.lock and fails instead of re-resolving.
 # core-only build-std matches the crate's `#![no_std]` + `panic = "abort"`.
-# Digest resolved 2026-11-30; the tag is kept for readability, the digest is authoritative.
-FROM rust:latest@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS ebpf-builder
+# Digest resolved 2026-12-14; the tag is kept for readability, the digest is authoritative.
+FROM rust:latest@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS ebpf-builder
 ARG TARGETARCH
 ARG BPF_LINKER_VERSION
 ARG BPF_LINKER_AMD64_SHA256
@@ -94,8 +94,8 @@ RUN --mount=from=runtime-base,source=/,target=/distroless-root,ro \
         /iproute2-root /distroless-root "${IPROUTE2_VERSION}"
 
 # Stage 1: Builder — rust:latest uses trixie (Debian 13), matching distroless/cc-debian13 glibc
-# Digest resolved 2026-11-30; the tag is kept for readability, the digest is authoritative.
-FROM rust:latest@sha256:e84068000361bf3d4a5ba2b7647f62893528b1eb9f847d7a23b493f5ce8ea254 AS builder
+# Digest resolved 2026-12-14; the tag is kept for readability, the digest is authoritative.
+FROM rust:latest@sha256:df62ac7989cb1de3fe91497ed50fdb5148534baafcb75bdabef0a5f7b965f7a2 AS builder
 
 # Install build dependencies
 # clang/libclang-dev: required by bindgen (used by zstd-sys)
@@ -160,8 +160,13 @@ RUN if [ "${TARGETARCH}" = "arm64" ]; then export ${FERRUM_ARM64_RELEASE_PROFILE
     touch src/main.rs && cargo build --locked --features "${FEATURES}" --profile "${CARGO_PROFILE}" && \
     install -m 0755 "target/${CARGO_PROFILE}/ferrum-edge" "target/${CARGO_PROFILE}/ferrum-cni" /build/
 
-# Distroless has no shell; stage the empty SQLite volume directory here.
-RUN mkdir -m 0755 /data
+# Distroless has no shell; stage the empty SQLite volume directory and the
+# default admin audit spool (`FERRUM_ADMIN_AUDIT_SPOOL_DIR`) here. Both are
+# copied into the runtime owned by 65532 so a named volume mounted at either
+# path inherits the non-root owner.
+RUN mkdir -m 0755 /data \
+    && mkdir -p -m 0755 /var/lib/ferrum \
+    && mkdir -m 0700 /var/lib/ferrum/audit-spool
 
 # Stage 2: common distroless runtime. It intentionally has no shell, package
 # manager, eBPF ELF, or `ip` executable.
@@ -173,17 +178,17 @@ WORKDIR /app
 COPY --from=builder --chown=65532:65532 /build/ferrum-edge /app/ferrum-edge
 COPY --from=builder --chown=65532:65532 /build/ferrum-cni /app/ferrum-cni
 COPY --from=builder --chown=65532:65532 /data/ /data/
+COPY --from=builder --chown=65532:65532 /var/lib/ferrum/ /var/lib/ferrum/
 
-# Set environment variables. `FERRUM_LOG_LEVEL` defaults to `warn` so the startup
-# operability warnings stay visible; every published runtime stage must agree with
-# `Dockerfile.release` and `docs/configuration.md`. See `docs/docker.md`.
+# `FERRUM_LOG_LEVEL` defaults to `warn` so the startup operability warnings stay
+# visible; every published runtime stage must agree with `Dockerfile.release`
+# and `docs/configuration.md`. Listener ports are NOT preset: they equal the
+# binary defaults (8000/8443/9000/9443), and a preset would break
+# `FERRUM_<PORT>_FILE`, `ferrum.conf` ports and the node-agent "inherited 9443"
+# rule (#7676). See docs/docker.md, "Variables the image presets".
 ENV PATH="/app:${PATH}" \
     FERRUM_MODE=database \
-    FERRUM_LOG_LEVEL=warn \
-    FERRUM_PROXY_HTTP_PORT=8000 \
-    FERRUM_PROXY_HTTPS_PORT=8443 \
-    FERRUM_ADMIN_HTTP_PORT=9000 \
-    FERRUM_ADMIN_HTTPS_PORT=9443
+    FERRUM_LOG_LEVEL=warn
 
 # Expose ports
 EXPOSE 8000 8443 9000 9443 50051
@@ -279,14 +284,13 @@ COPY --from=ebpf-builder \
 
 # `FERRUM_LOG_LEVEL` defaults to `warn` so the startup operability warnings stay
 # visible; every published runtime stage must agree with `Dockerfile.release`
-# and `docs/configuration.md`. See `docs/docker.md`.
+# and `docs/configuration.md`. Listener ports are NOT preset: they equal the
+# binary defaults (8000/8443/9000/9443), and a preset would break
+# `FERRUM_<PORT>_FILE`, `ferrum.conf` ports and the node-agent "inherited 9443"
+# rule (#7676). See docs/docker.md, "Variables the image presets".
 ENV PATH="/app:${PATH}" \
     FERRUM_MODE=database \
     FERRUM_LOG_LEVEL=warn \
-    FERRUM_PROXY_HTTP_PORT=8000 \
-    FERRUM_PROXY_HTTPS_PORT=8443 \
-    FERRUM_ADMIN_HTTP_PORT=9000 \
-    FERRUM_ADMIN_HTTPS_PORT=9443 \
     FERRUM_NODE_AGENT_BPF_ELF_PATH=/app/bpf/ferrum-ebpf
 
 EXPOSE 8000 8443 9000 9443 50051

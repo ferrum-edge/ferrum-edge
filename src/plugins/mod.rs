@@ -2582,6 +2582,23 @@ impl std::fmt::Debug for QueryCredentialScans {
     }
 }
 
+/// Per-request `FERRUM_REAL_IP_HEADER` policy state, allocated only when a
+/// configured real-IP header is set or rejected (issue #7547). Keeping both
+/// names behind one `Option<Box<_>>` avoids adding 48 inline bytes to every
+/// `RequestContext` on the default path where `FERRUM_REAL_IP_HEADER` is
+/// unset.
+#[derive(Debug, Clone, Default)]
+struct RealIpHeaderPolicy {
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name (if any), stripped
+    /// from late request trailers on every protocol path.
+    configured: Option<String>,
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name when ingress rejected
+    /// it (untrusted peer, empty trust list, duplicate/non-UTF-8/malformed
+    /// lines). Preserved through final egress so a plugin (such as
+    /// `request_transformer`) cannot reintroduce it.
+    rejected: Option<String>,
+}
+
 /// Context passed through the plugin pipeline for a single request.
 ///
 /// Headers and query parameters are lazily materialized to avoid per-request
@@ -2741,6 +2758,12 @@ pub struct RequestContext {
     /// or framing headers. Kept out of public metadata so a client or plugin
     /// cannot forge cache eligibility.
     replay_request_body_empty_proven: bool,
+    /// The `content-length` an HTTP/3 client declared on the wire, read once at
+    /// admission before any plugin can rewrite request headers (issue #7679).
+    /// Every native-H3 request-body reader checks the DATA it receives against
+    /// it (RFC 9114 §4.1.2). `None` when no usable length was declared or the
+    /// request is not HTTP/3; HTTP/1.1 framing and h2 enforce their own.
+    h3_wire_request_content_length: Option<u64>,
     /// Whether query-param materialization has already populated
     /// `query_params`. Keeps materialization one-shot while preserving
     /// `raw_query_string` for inspection.
@@ -3099,14 +3122,11 @@ pub struct RequestContext {
     /// credential locations above plus every owned gateway-assertion header
     /// (`claim_headers` destinations), precomputed by the plugin cache.
     request_trailer_strip_headers: Option<Arc<Vec<String>>>,
-    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name (if any), stripped
-    /// from late request trailers on every protocol path (issue #7547).
-    configured_real_ip_header: Option<String>,
-    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name when ingress rejected
-    /// it (untrusted peer, empty trust list, duplicate/non-UTF-8/malformed
-    /// lines). Preserved through final egress so a plugin (such as
-    /// `request_transformer`) cannot reintroduce it (issue #7547).
-    rejected_real_ip_header: Option<String>,
+    /// Per-request `FERRUM_REAL_IP_HEADER` policy state (configured and/or
+    /// rejected name, issue #7547). Boxed and `None` whenever
+    /// `FERRUM_REAL_IP_HEADER` is unset so ordinary requests carry one null
+    /// pointer instead of two inline `Option<String>` slots.
+    real_ip_header_policy: Option<Box<RealIpHeaderPolicy>>,
     /// Every gateway-assertion request header a plugin on the matched route
     /// owns, whatever any trigger decides (plugin cache view). `None` when the
     /// route owns none.
@@ -3210,6 +3230,11 @@ pub struct RequestContext {
     /// Kept private so request metadata cannot suppress transforms or inspection,
     /// and unrelated synthetic short-circuits cannot opt into the skip.
     pub(crate) finalized_response_replay: bool,
+    /// Set by a `response_caching` HIT that replays a `HEAD` response stored
+    /// without `Content-Length`. The representation length is unknown, so the
+    /// shared synthetic finalizer must not advertise the empty replay body's
+    /// `0` (#7652). Private, like `finalized_response_replay`.
+    pub(crate) head_replay_length_unknown: bool,
     /// A semantic-cache hit contains decoded JSON, so its transport encoding
     /// must be planned after the synthetic response's final header rules.
     /// Private provenance keeps ordinary rejection responses out of this path.
@@ -4270,6 +4295,12 @@ pub(crate) struct PluginRequestState {
     /// bytes (`GHSA-896v-jx23-9g6p`). Kept out of public metadata: it is
     /// per-instance lifecycle bookkeeping, not observability.
     pub(crate) openapi_validator_client_contract_enforced: HashSet<usize>,
+    /// OpenAPI validator instances that already reported "no operation
+    /// matched" on the request side, so their response side records a skip
+    /// instead of reporting the same request-contract fact again (#7655).
+    /// Per instance, so a sibling's report never suppresses another
+    /// instance's own decision.
+    pub(crate) openapi_validator_unknown_operation_reported: HashSet<usize>,
     /// Per-`ai_tool_governor`-instance internal correlation markers staged between
     /// `on_response_body` / `transform_response_body` and the
     /// `on_final_response_body` re-check. Kept out of public `metadata` so this
@@ -5007,6 +5038,7 @@ impl RequestContext {
             query_credential_scans: None,
             outbound_query_string: None,
             replay_request_body_empty_proven: false,
+            h3_wire_request_content_length: None,
             query_params_materialized: false,
             query_params: HashMap::new(),
             matched_proxy: None,
@@ -5069,8 +5101,7 @@ impl RequestContext {
             plugin_state: None,
             request_headers_to_redact: None,
             request_trailer_strip_headers: None,
-            configured_real_ip_header: None,
-            rejected_real_ip_header: None,
+            real_ip_header_policy: None,
             route_owned_request_assertion_headers: None,
             buffered_initial_response_header_policy_state: None,
             buffered_deadline_response_header_provenance: None,
@@ -5082,6 +5113,7 @@ impl RequestContext {
             json_scan_memo: crate::util::json_dup_keys::JsonScanMemo::default(),
             governed_request_body_plaintext: None,
             finalized_response_replay: false,
+            head_replay_length_unknown: false,
             semantic_cache_response_replay: false,
             response_policy_stamp: None,
             response_presentation_policy_digest: None,
@@ -6723,6 +6755,7 @@ impl RequestContext {
             query_credential_scans: None,
             outbound_query_string: self.outbound_query_string.clone(),
             replay_request_body_empty_proven: self.replay_request_body_empty_proven,
+            h3_wire_request_content_length: self.h3_wire_request_content_length,
             // Carry the materialization state with the query strings. Leaving
             // the flag `false` next to a published outbound query would let a
             // later materialization pass resurrect the *pre-transform* raw
@@ -6817,8 +6850,7 @@ impl RequestContext {
             cors_state: cors::CorsRequestState::default(),
             request_headers_to_redact: self.request_headers_to_redact.clone(),
             request_trailer_strip_headers: self.request_trailer_strip_headers.clone(),
-            configured_real_ip_header: self.configured_real_ip_header.clone(),
-            rejected_real_ip_header: self.rejected_real_ip_header.clone(),
+            real_ip_header_policy: self.real_ip_header_policy.clone(),
             route_owned_request_assertion_headers: self
                 .route_owned_request_assertion_headers
                 .clone(),
@@ -6871,6 +6903,7 @@ impl RequestContext {
             // not describe the bytes it was given.
             governed_request_body_plaintext: None,
             finalized_response_replay: self.finalized_response_replay,
+            head_replay_length_unknown: self.head_replay_length_unknown,
             semantic_cache_response_replay: self.semantic_cache_response_replay,
             response_policy_stamp: self.response_policy_stamp.clone(),
             response_presentation_policy_digest: self.response_presentation_policy_digest,
@@ -7198,12 +7231,16 @@ impl RequestContext {
     /// request cannot slip past ingress or passthrough (issue #7547).
     pub fn set_configured_real_ip_header(&mut self, name: &str) {
         self.remove_raw_header_backend_equivalent_aliases(name);
-        self.configured_real_ip_header = Some(name.to_ascii_lowercase());
+        self.real_ip_header_policy
+            .get_or_insert_with(Box::default)
+            .configured = Some(name.to_ascii_lowercase());
     }
 
     /// Lowercase configured `FERRUM_REAL_IP_HEADER` name, if any.
     pub fn configured_real_ip_header(&self) -> Option<&str> {
-        self.configured_real_ip_header.as_deref()
+        self.real_ip_header_policy
+            .as_deref()
+            .and_then(|policy| policy.configured.as_deref())
     }
 
     /// Record that ingress rejected the configured `FERRUM_REAL_IP_HEADER`
@@ -7212,26 +7249,34 @@ impl RequestContext {
     /// egress and secondary requests (issue #7547).
     pub fn mark_rejected_real_ip_header(&mut self, name: &str) {
         self.remove_raw_header(name);
-        self.rejected_real_ip_header = Some(name.to_ascii_lowercase());
+        self.real_ip_header_policy
+            .get_or_insert_with(Box::default)
+            .rejected = Some(name.to_ascii_lowercase());
     }
 
     /// Lowercase configured `FERRUM_REAL_IP_HEADER` name if ingress rejected
     /// it for this request.
     pub fn rejected_real_ip_header(&self) -> Option<&str> {
-        self.rejected_real_ip_header.as_deref()
+        self.real_ip_header_policy
+            .as_deref()
+            .and_then(|policy| policy.rejected.as_deref())
     }
 
     /// True when `name` must be stripped on outbound primary/secondary header
     /// boundaries because it is either a rejected `FERRUM_REAL_IP_HEADER` (exact
     /// or backend-equivalent alias) or a non-exact backend-equivalent alias
     /// (e.g. underscore spelling) of the configured `FERRUM_REAL_IP_HEADER`.
+    #[inline]
     pub fn should_strip_configured_real_ip_header(&self, name: &str) -> bool {
-        if let Some(rejected) = self.rejected_real_ip_header.as_deref()
+        let Some(policy) = self.real_ip_header_policy.as_deref() else {
+            return false;
+        };
+        if let Some(rejected) = policy.rejected.as_deref()
             && crate::proxy::headers::field_names_equivalent_for_backends(name, rejected)
         {
             return true;
         }
-        if let Some(configured) = self.configured_real_ip_header.as_deref()
+        if let Some(configured) = policy.configured.as_deref()
             && crate::proxy::headers::field_names_equivalent_for_backends(name, configured)
             && !name.eq_ignore_ascii_case(configured)
         {
@@ -7256,7 +7301,7 @@ impl RequestContext {
             .request_trailer_strip_headers
             .clone()
             .or_else(|| self.request_headers_to_redact.clone());
-        let Some(real_ip_header) = self.configured_real_ip_header.as_deref() else {
+        let Some(real_ip_header) = self.configured_real_ip_header() else {
             return base;
         };
         match base {
@@ -7288,8 +7333,7 @@ impl RequestContext {
         use crate::proxy::headers::field_names_equivalent_for_backends;
 
         if self
-            .configured_real_ip_header
-            .as_deref()
+            .configured_real_ip_header()
             .is_some_and(|header| field_names_equivalent_for_backends(name, header))
         {
             return true;
@@ -8562,6 +8606,20 @@ impl RequestContext {
     #[inline]
     pub(crate) fn replay_request_body_empty_proven(&self) -> bool {
         self.replay_request_body_empty_proven
+    }
+
+    /// Record the `content-length` the HTTP/3 client declared, at admission
+    /// (issue #7679). Only the H3 frontend calls this.
+    #[inline]
+    pub(crate) fn set_h3_wire_request_content_length(&mut self, declared: Option<u64>) {
+        self.h3_wire_request_content_length = declared;
+    }
+
+    /// The client's own declared request `content-length` on HTTP/3, for the
+    /// RFC 9114 §4.1.2 DATA-length check (`H3RequestBodyLength`).
+    #[inline]
+    pub(crate) fn h3_wire_request_content_length(&self) -> Option<u64> {
+        self.h3_wire_request_content_length
     }
 
     /// Record the client's original request target after canonicalization
@@ -10738,7 +10796,7 @@ impl Serialize for TransactionSummary {
     where
         S: serde::Serializer,
     {
-        use crate::plugins::utils::metadata_redaction::RedactedMetadata;
+        use crate::plugins::utils::metadata_redaction::RedactedSummaryMetadata;
 
         let mut map = serializer.serialize_map(None)?;
         map.serialize_entry("namespace", &self.namespace)?;
@@ -10815,7 +10873,13 @@ impl Serialize for TransactionSummary {
         if self.mirror {
             map.serialize_entry("mirror", &true)?;
         }
-        map.serialize_entry("metadata", &RedactedMetadata(&self.metadata))?;
+        map.serialize_entry(
+            "metadata",
+            &RedactedSummaryMetadata {
+                metadata: &self.metadata,
+                mirror: self.mirror,
+            },
+        )?;
         map.end()
     }
 }

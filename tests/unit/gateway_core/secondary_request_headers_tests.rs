@@ -321,6 +321,37 @@ fn secondary_filter_strips_untrusted_x_real_ip_for_every_host_policy() {
 }
 
 #[test]
+fn secondary_filter_strips_underscore_forwarding_aliases() {
+    // A CGI-style backend reads `X_Forwarded_For` as the gateway's
+    // `X-Forwarded-For`; mirror and load-test targets must not receive the
+    // client's alias any more than the primary backend does.
+    for peer_trusted in [PEER_UNTRUSTED, PEER_TRUSTED] {
+        let mut headers = HashMap::new();
+        for name in [
+            "x_forwarded_for",
+            "X_Forwarded_Proto",
+            "x-forwarded_host",
+            "x_real_ip",
+            "X_Real_IP",
+        ] {
+            headers.insert(name.to_string(), "spoofed".to_string());
+        }
+        headers.insert("x-keep".to_string(), "ok".to_string());
+        let out = filter_secondary_request_headers(
+            &headers,
+            SecondaryRequestHostPolicy::Preserve,
+            peer_trusted,
+            &[],
+        );
+        assert_eq!(
+            out.iter().map(|(k, _)| k.as_str()).collect::<Vec<_>>(),
+            vec!["x-keep"],
+            "peer_trusted={peer_trusted}: {out:?}"
+        );
+    }
+}
+
+#[test]
 fn secondary_strip_predicate_matches_primary_untrusted_real_ip_rule() {
     // Structural reuse guard: the secondary predicate must delegate to the same
     // helper the primary builders call, not carry a forked name list.

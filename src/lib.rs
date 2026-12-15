@@ -99,6 +99,22 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// Local Service ports that forward to a Sidecar `ingress[]` listener
+    /// (issue #7813), as mesh preparation computes them.
+    pub fn mesh_ingress_listener_service_port_aliases_for_test(
+        services: &[crate::modes::mesh::config::MeshService],
+        workloads: &[crate::modes::mesh::config::Workload],
+        local_spiffe: Option<&str>,
+        listener: &crate::modes::mesh::config::ResolvedIngressListener,
+    ) -> Vec<u16> {
+        crate::modes::mesh::mesh_ingress_listener_service_port_aliases(
+            services,
+            workloads,
+            local_spiffe,
+            listener,
+        )
+    }
+
     /// `(contention error is recognised, a plain datastore error is not)` for
     /// the namespace config admission lease (issue #7684): `GET /backup` keeps
     /// `503` for the first and may fall back to the cached config for the second.
@@ -519,7 +535,7 @@ pub mod _test_support {
     }
 
     /// The plugin material registry as `(plugin, field path, class)`, where
-    /// class is `tls`, `gateway_only` or `open_map`.
+    /// class is `tls`, `gateway_only`, `namespaced_key_prefix` or `open_map`.
     pub fn scoped_plugin_registry_for_test() -> Vec<(&'static str, &'static str, &'static str)> {
         use crate::admin::crud::scoped_references::{PLUGIN_SCOPED_FIELDS, ScopedReferenceClass};
         let mut rows = Vec::new();
@@ -528,6 +544,7 @@ pub mod _test_support {
                 let class = match field.class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 rows.push((entry.plugin, field.path, class));
             }
@@ -573,6 +590,7 @@ pub mod _test_support {
                 let class = match class {
                     ScopedReferenceClass::TlsMaterial(_) => "tls",
                     ScopedReferenceClass::GatewayOnly => "gateway_only",
+                    ScopedReferenceClass::NamespacedKeyPrefix => "namespaced_key_prefix",
                 };
                 (path, value.to_string(), class)
             })
@@ -639,6 +657,8 @@ pub mod _test_support {
             workloads,
             local_spiffe,
             sidecar_labels,
+            false,
+            &[],
             None,
         )
         .len();
@@ -825,6 +845,19 @@ pub mod _test_support {
     pub fn restore_envelope_admission_for_test(body: &[u8]) -> Result<(), serde_json::Error> {
         crate::admin::restore_envelope_admission_for_test(body)
     }
+
+    /// The `409` body an unconditional `POST /restore` returns on a store that
+    /// cannot commit it atomically, or `None` when the restore may proceed.
+    pub fn non_atomic_restore_refusal_body_for_test(
+        atomic_supported: bool,
+        query: Option<&str>,
+    ) -> Option<serde_json::Value> {
+        crate::admin::non_atomic_restore_refusal_body_for_test(atomic_supported, query)
+    }
+
+    /// The error text of that `409`.
+    pub const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str =
+        crate::admin::NON_ATOMIC_RESTORE_REFUSAL_MESSAGE;
 
     /// Database-independent `POST /restore` admission errors for `candidate`,
     /// in the order the restore response reports them. Runs on the calling
@@ -2012,6 +2045,9 @@ pub mod _test_support {
         /// The backend answered with this status.
         Response(u16),
         HeaderTimeout,
+        /// A response-header bound that fired while the client had not
+        /// finished its own streamed upload.
+        ClientUploadStall,
         WriteWatermark,
         /// A gRPC-Web deadline that fired after the attempt was handed to the
         /// backend, or before.
@@ -2029,6 +2065,7 @@ pub mod _test_support {
         end: PlainBridgeAttemptEndForTest,
     ) {
         use crate::http3::cross_protocol::PlainAttemptEnd;
+        let client_upload_stalled = matches!(end, PlainBridgeAttemptEndForTest::ClientUploadStall);
         let end: PlainAttemptEnd<reqwest::Result<reqwest::Response>, ()> = match end {
             PlainBridgeAttemptEndForTest::Response(status) => {
                 let mut response = http::Response::new(reqwest::Body::from(Vec::<u8>::new()));
@@ -2036,7 +2073,8 @@ pub mod _test_support {
                     http::StatusCode::from_u16(status).unwrap_or(http::StatusCode::OK);
                 PlainAttemptEnd::Settled(Ok(reqwest::Response::from(response)))
             }
-            PlainBridgeAttemptEndForTest::HeaderTimeout => PlainAttemptEnd::HeaderTimeout,
+            PlainBridgeAttemptEndForTest::HeaderTimeout
+            | PlainBridgeAttemptEndForTest::ClientUploadStall => PlainAttemptEnd::HeaderTimeout,
             PlainBridgeAttemptEndForTest::WriteWatermark => PlainAttemptEnd::WriteWatermark,
             PlainBridgeAttemptEndForTest::GrpcWebDeadline { handed_off } => {
                 PlainAttemptEnd::GrpcWebDeadline { handed_off }
@@ -2044,7 +2082,7 @@ pub mod _test_support {
             PlainBridgeAttemptEndForTest::PeerGone => PlainAttemptEnd::PeerGone,
             PlainBridgeAttemptEndForTest::UploadTooLarge => PlainAttemptEnd::UploadTooLarge(()),
         };
-        end.record(ctx);
+        end.record_after_header_bound(ctx, client_upload_stalled);
     }
 
     /// The gateway-local refusal of a direct WebSocket dial, as the WebSocket
@@ -7017,6 +7055,43 @@ pub mod _test_support {
         Ok((handshake.stream, proto))
     }
 
+    /// Dial a direct WebSocket backend through the production
+    /// `connect_websocket_backend`, forwarding `client_headers` exactly as the
+    /// H1/H2/H3 bridges hand them over (one entry per client field line, so a
+    /// repeated `Sec-WebSocket-Protocol` stays repeated). Returns the backend's
+    /// negotiated subprotocol, or the dial error unchanged.
+    pub async fn connect_websocket_backend_with_client_headers_for_test(
+        backend_url: &str,
+        proxy: &crate::config::types::Proxy,
+        client_headers: &[(&str, &str)],
+    ) -> Result<Option<String>, Box<dyn std::error::Error + Send + Sync>> {
+        let env_config = crate::config::EnvConfig::default();
+        let tls_configs = websocket_backend_tls_configs_for_test(&env_config);
+        let client_headers: Vec<(String, String)> = client_headers
+            .iter()
+            .map(|(name, value)| ((*name).to_string(), (*value).to_string()))
+            .collect();
+        let handshake = crate::proxy::connect_websocket_backend(
+            backend_url,
+            proxy,
+            &env_config,
+            &client_headers,
+            &tls_configs,
+            65_536,
+            262_144,
+            4_096,
+            None,
+            None,
+            None,
+        )
+        .await?;
+        Ok(handshake
+            .negotiated_subprotocol
+            .as_ref()
+            .and_then(|hv| hv.to_str().ok())
+            .map(|s| s.to_string()))
+    }
+
     /// Invoke the internal `bidirectional_splice` (Linux zero-copy relay) for
     /// unit tests. Only available on Linux — on other platforms there is no
     /// splice path to exercise.
@@ -9326,6 +9401,18 @@ pub mod _test_support {
         crate::plugins::grpc_web::build_trailer_frame(response_headers, http_status)
     }
 
+    /// The status a buffered translated gRPC-Web response records once its
+    /// body trailer frame was synced from `reconciled_trailers` (#7811).
+    pub fn translated_trailer_frame_grpc_status(
+        reconciled_trailers: &HashMap<String, String>,
+        http_status: Option<u16>,
+    ) -> u32 {
+        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+            reconciled_trailers,
+            http_status,
+        )
+    }
+
     pub fn sync_translated_body_trailer_frame_from_trailers(
         body: &mut Vec<u8>,
         content_type: Option<&str>,
@@ -9703,7 +9790,7 @@ pub mod _test_support {
         let pristine_status = map
             .get("grpc-status")
             .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.trim().parse::<u32>().ok());
+            .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
         let governance = crate::proxy::headers::ResponseTrailerGovernance {
             policy_names,
             policy_prefixes: &[],
@@ -15896,6 +15983,10 @@ pub mod _test_support {
         .await
     }
 
+    /// RFC 9114 §4.1.2 request `content-length` accounting shared by every
+    /// native-H3 request-body reader (issue #7679).
+    pub use crate::http3::stream_util::{H3ContentLengthMismatch, H3RequestBodyLength};
+
     /// Race one H3 streaming response HEADERS write against a composed
     /// authorization bound, matching the native-H3 streaming relays.
     pub use crate::http3::stream_util::H3AuthorizedHeadersWrite;
@@ -16023,6 +16114,8 @@ pub mod _test_support {
             upload_observer: None,
             grpc_messages: None,
             grpc_scanner: None,
+            // A pump carries this upload and keeps the stall evidence itself.
+            client_wait: None,
             trailer_credential_header_names: None,
         });
         let first = std::future::poll_fn(|cx| http_body::Body::poll_frame(body.as_mut(), cx)).await;
@@ -16350,6 +16443,26 @@ pub mod _test_support {
             0,
         )
     }
+
+    /// Feed `chunks` of a native backend body through one
+    /// `grpc_web::BackendFrameBoundaryTracker`, as the streaming translator
+    /// does. Returns `(chunk index, offset in that chunk)` of the first frame
+    /// a gRPC-Web client would read as trailers.
+    pub fn grpc_web_backend_trailer_frame_position_for_test(
+        chunks: &[&[u8]],
+    ) -> Option<(usize, usize)> {
+        let mut tracker = crate::plugins::grpc_web::BackendFrameBoundaryTracker::default();
+        chunks.iter().enumerate().find_map(|(index, chunk)| {
+            tracker
+                .find_trailer_frame(chunk)
+                .map(|offset| (index, offset))
+        })
+    }
+
+    /// Fixed `grpc-message` of the terminal that replaces a translated response
+    /// whose backend wrote a trailer frame into its message stream.
+    pub const GRPC_WEB_BACKEND_TRAILER_FRAME_REJECTED_MESSAGE: &str =
+        crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE;
 
     /// Same as [`proxy_body_into_grpc_web_streaming_for_test`], with the
     /// request's effective response ceiling (`0` = unlimited) charged against
@@ -19403,6 +19516,153 @@ pub mod _test_support {
 
     /// Sorted wire `(lowercase-name, raw-bytes)` pairs used by header-parity tests.
     pub type WireHeaderList = Vec<(String, Vec<u8>)>;
+
+    /// Compare [`crate::proxy::build_direct_grpc_passthrough_headers`] over a
+    /// passthrough view against the materialized native-gRPC path
+    /// (`apply_effective_backend_scheme_headers` +
+    /// `merge_proxy_headers_and_strip_for_grpc`). Returns `None` when `raw` is
+    /// ineligible for request-header passthrough or a gateway assertion cannot
+    /// forward unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_grpc_passthrough_headers_parity_for_test(
+        raw: http::HeaderMap,
+        authority: Option<&str>,
+        proxy_hops: Option<u8>,
+        stripped_headers: &[&str],
+        username: Option<&str>,
+        custom_id: Option<&str>,
+        identity: Option<&str>,
+        geo_country: Option<&str>,
+        client_ip: &str,
+        peer_ip: &str,
+        trusted_proxies: &crate::proxy::client_ip::TrustedProxies,
+        request_is_secure: bool,
+        add_forwarded_header: bool,
+    ) -> Option<(WireHeaderList, WireHeaderList)> {
+        fn sorted(map: &http::HeaderMap) -> WireHeaderList {
+            let mut out: WireHeaderList = map
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+                .collect();
+            out.sort();
+            out
+        }
+
+        // Materialized baseline path.
+        let mut eager_ctx = crate::plugins::RequestContext::new(
+            client_ip.to_string(),
+            "POST".to_string(),
+            "/pkg.Svc/Method".to_string(),
+        );
+        eager_ctx.set_raw_headers(raw.clone());
+        eager_ctx.materialize_headers();
+        let mut eager_map = std::mem::take(&mut eager_ctx.headers);
+        if !eager_map.contains_key("host")
+            && let Some(authority) = authority
+        {
+            eager_map.insert("host".to_string(), authority.to_string());
+        }
+        for name in stripped_headers {
+            eager_map.remove(*name);
+        }
+        if let Some(u) = username {
+            eager_map.insert("x-consumer-username".to_string(), u.to_string());
+            if let Some(cid) = custom_id {
+                eager_map.insert("x-consumer-custom-id".to_string(), cid.to_string());
+            }
+        }
+        if let Some(id) = identity {
+            eager_map.insert("x-authenticated-identity".to_string(), id.to_string());
+        }
+        if let Some(geo) = geo_country {
+            eager_map.insert("x-geo-country".to_string(), geo.to_string());
+        }
+        crate::proxy::hop_limit::reassert_outbound_proxy_hops_in_map(proxy_hops, &mut eager_map);
+        crate::proxy::apply_effective_backend_scheme_headers(
+            &mut eager_map,
+            client_ip,
+            peer_ip,
+            trusted_proxies,
+            request_is_secure,
+            add_forwarded_header,
+        );
+        let mut eager_wire = raw.clone();
+        crate::proxy::headers::merge_proxy_headers_and_strip_for_grpc(&mut eager_wire, &eager_map);
+
+        // Passthrough fast path.
+        let mut pt_ctx = crate::plugins::RequestContext::new(
+            client_ip.to_string(),
+            "POST".to_string(),
+            "/pkg.Svc/Method".to_string(),
+        );
+        pt_ctx.set_raw_headers(raw);
+        if !pt_ctx.try_begin_request_header_passthrough(authority) {
+            return None;
+        }
+        pt_ctx.set_request_header_passthrough_proxy_hops(proxy_hops);
+        if !stripped_headers.is_empty() {
+            pt_ctx.set_request_header_passthrough_stripped_headers(std::sync::Arc::new(
+                stripped_headers.iter().map(|s| (*s).to_string()).collect(),
+            ));
+        }
+        if !pt_ctx.try_set_request_header_passthrough_gateway_assertions(
+            username,
+            custom_id,
+            identity,
+            geo_country,
+        ) {
+            return None;
+        }
+        let view = pt_ctx.request_headers_view(None);
+        let passthrough_wire = crate::proxy::build_direct_grpc_passthrough_headers(
+            &view,
+            client_ip,
+            peer_ip,
+            trusted_proxies,
+            request_is_secure,
+            add_forwarded_header,
+        );
+        Some((sorted(&eager_wire), sorted(&passthrough_wire)))
+    }
+
+    /// Expose the authorization-terminal native-gRPC classifier and passthrough
+    /// credential-strip helper for regression testing (verifies hiding
+    /// `content-type` via passthrough `key_auth` does not downgrade an admitted
+    /// native gRPC request to an HTTP 401 terminal).
+    pub fn set_request_header_passthrough_stripped_headers_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        stripped: &[&str],
+    ) {
+        ctx.set_request_header_passthrough_stripped_headers(std::sync::Arc::new(
+            stripped.iter().map(|s| (*s).to_string()).collect(),
+        ));
+    }
+
+    pub fn auth_terminal_classifies_native_grpc_for_test(
+        ctx: &crate::plugins::RequestContext,
+    ) -> bool {
+        crate::proxy::is_native_grpc_request(ctx)
+    }
+
+    /// Return `(prebuilt_count, materialized_count)` for native gRPC dispatches
+    /// on this specific [`crate::proxy::ProxyState`] in debug builds so
+    /// integration tests can prove passthrough execution without cross-test
+    /// interference.
+    #[cfg(debug_assertions)]
+    pub fn proxy_state_grpc_dispatch_mode_counts_for_test(
+        state: &crate::proxy::ProxyState,
+    ) -> (u64, u64) {
+        (
+            state
+                .grpc_pool
+                .streaming_prebuilt_dispatches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            state
+                .grpc_pool
+                .materialized_dispatches
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
 
     /// Compare the deferred `HeaderMap` streaming response-header lane against
     /// the materialized `HashMap` round-trip. Returns `None` when

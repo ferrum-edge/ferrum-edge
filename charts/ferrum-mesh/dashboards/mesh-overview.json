@@ -81,7 +81,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
       "targets": [
         {
-          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m]))",
+          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m]))",
           "legendFormat": "{{destination_workload}}",
           "refId": "A"
         }
@@ -107,7 +107,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
       "targets": [
         {
-          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", response_code!~\"2..\"}[5m])) / clamp_min(sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])), 1)",
+          "expr": "sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\", response_code!~\"2..\"}[5m])) / (sum by (destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m])) > 0)",
           "legendFormat": "{{destination_workload}}",
           "refId": "A"
         }
@@ -134,7 +134,7 @@
       "gridPos": {"h": 8, "w": 24, "x": 0, "y": 8},
       "targets": [
         {
-          "expr": "sum by (source_workload, destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m]))",
+          "expr": "sum by (source_workload, destination_workload) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m]))",
           "legendFormat": "{{source_workload}} -> {{destination_workload}}",
           "refId": "A"
         }
@@ -160,17 +160,17 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 16},
       "targets": [
         {
-          "expr": "histogram_quantile(0.50, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])))",
+          "expr": "histogram_quantile(0.50, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m])))",
           "legendFormat": "p50",
           "refId": "A"
         },
         {
-          "expr": "histogram_quantile(0.95, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])))",
+          "expr": "histogram_quantile(0.95, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m])))",
           "legendFormat": "p95",
           "refId": "B"
         },
         {
-          "expr": "histogram_quantile(0.99, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])))",
+          "expr": "histogram_quantile(0.99, sum by (le) (rate(ferrum_mesh_request_duration_ms_bucket{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m])))",
           "legendFormat": "p99",
           "refId": "C"
         }
@@ -196,7 +196,8 @@
       "gridPos": {"h": 6, "w": 6, "x": 12, "y": 16},
       "targets": [
         {
-          "expr": "sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", connection_security_policy=\"mutual_tls\"}[5m])) / clamp_min(sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\"}[5m])), 1)",
+          "expr": "sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\", connection_security_policy=\"mutual_tls\"}[5m])) / (sum(rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", destination_workload=~\"$destination_workload\", request_protocol!=\"hbone\"}[5m])) > 0)",
+          "instant": true,
           "legendFormat": "mTLS coverage",
           "refId": "A"
         }

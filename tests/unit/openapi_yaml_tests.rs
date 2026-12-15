@@ -6451,6 +6451,45 @@ fn jwks_auth_schema_and_cache_guide_match_runtime_contract() {
         schema["properties"]["providers"]["items"]["properties"]["clock_skew_seconds"]["maximum"],
         json!(ferrum_edge::plugins::jwks_auth::MAX_JWT_CLOCK_SKEW_SECONDS)
     );
+    // Token-type policy bounds match the runtime validator.
+    let provider_properties = &schema["properties"]["providers"]["items"]["properties"];
+    assert_eq!(
+        provider_properties["allow_id_tokens"]["default"],
+        json!(false)
+    );
+    let token_types = &provider_properties["required_token_types"];
+    assert_eq!(token_types["minItems"], json!(1));
+    assert_eq!(
+        token_types["maxItems"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_TOKEN_TYPES)
+    );
+    assert_eq!(
+        token_types["items"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_TOKEN_TYPE_BYTES)
+    );
+    let required_claims = &provider_properties["required_claims"];
+    assert_eq!(required_claims["minProperties"], json!(1));
+    assert_eq!(
+        required_claims["maxProperties"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIMS)
+    );
+    assert_eq!(
+        required_claims["propertyNames"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_NAME_BYTES)
+    );
+    let claim_value = &required_claims["additionalProperties"]["oneOf"];
+    assert_eq!(
+        claim_value[0]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUE_BYTES)
+    );
+    assert_eq!(
+        claim_value[1]["maxItems"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUES)
+    );
+    assert_eq!(
+        claim_value[1]["items"]["maxLength"],
+        json!(ferrum_edge::plugins::jwks_auth::MAX_REQUIRED_CLAIM_VALUE_BYTES)
+    );
     // The removed replay knobs must not reappear: retention is a fixed horizon
     // derived from the clock-skew ceiling, not a configured value.
     assert!(
@@ -7114,6 +7153,161 @@ fn plugin_config_schema_applies_plugin_specific_config() {
         validator.validate(&custom).is_ok(),
         "custom plugins should keep generic PluginConfig config shape"
     );
+}
+
+/// Issue #7745: an omitted `config` is the documented `default: {}`, not
+/// `null`. At runtime the omitted field deserializes to `{}` (an explicit
+/// `null` is kept), and in the schema an omitted `config` is never accepted
+/// where `config: {}` is refused, so a schema-valid body without `config` is
+/// admitted exactly like the same body with `config: {}`. Plugins whose
+/// branch requires `config` keep refusing an omission at runtime too (an
+/// omitted `request_termination` config must not become the 503-everything
+/// `{}`), and that runtime list is exactly the schema's.
+#[test]
+fn omitted_plugin_config_is_the_documented_empty_object() {
+    let spec: serde_json::Value =
+        serde_yaml::from_str(include_str!("../../openapi.yaml")).expect("openapi.yaml parses");
+    assert_eq!(
+        spec["components"]["schemas"]["PluginConfigBase"]["properties"]["config"]["default"],
+        json!({})
+    );
+    let schema_requires_config: BTreeSet<String> = spec
+        .pointer("/components/schemas/PluginConfigBase/allOf/0/then/allOf")
+        .and_then(serde_json::Value::as_array)
+        .expect("enabled PluginConfigBase allOf")
+        .iter()
+        .filter(|branch| {
+            branch
+                .pointer("/then/required")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|required| required.contains(&json!("config")))
+        })
+        .filter_map(|branch| {
+            branch
+                .pointer("/if/properties/plugin_name/const")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string)
+        })
+        .collect();
+    let runtime_requires_config: BTreeSet<String> =
+        ferrum_edge::config::types::PLUGINS_REQUIRING_EXPLICIT_CONFIG
+            .iter()
+            .map(|name| name.to_string())
+            .collect();
+    assert_eq!(
+        runtime_requires_config, schema_requires_config,
+        "PLUGINS_REQUIRING_EXPLICIT_CONFIG must list exactly the plugins whose \
+         openapi.yaml branch requires `config`"
+    );
+
+    let custom_plugins: BTreeSet<_> = ferrum_edge::custom_plugins::custom_plugin_names()
+        .into_iter()
+        .collect();
+    let builtins: Vec<_> = ferrum_edge::plugins::available_plugins()
+        .into_iter()
+        .filter(|name| !custom_plugins.contains(name))
+        .collect();
+    for component in ["PluginConfigCreate", "PluginConfigReplace", "PluginConfig"] {
+        let validator = component_validator(&spec, component);
+        let mut accepted_omissions = 0;
+        for plugin_name in &builtins {
+            let omitted = json!({
+                "plugin_name": plugin_name,
+                "scope": "global",
+                "enabled": true
+            });
+            let mut empty = omitted.clone();
+            empty["config"] = json!({});
+            if validator.validate(&omitted).is_ok() {
+                accepted_omissions += 1;
+                assert!(
+                    validator.validate(&empty).is_ok(),
+                    "{component}: {plugin_name} accepts an omitted `config` but refuses \
+                     `config: {{}}`; the branch must declare `required: [config]`"
+                );
+            }
+        }
+        assert!(
+            accepted_omissions > 0,
+            "{component}: some plugin must accept an omitted config"
+        );
+    }
+
+    // Runtime: the omitted field is `{}`; an explicit `null` stays `null`.
+    let omitted: ferrum_edge::config::types::PluginConfig = serde_json::from_value(json!({
+        "plugin_name": "key_auth",
+        "scope": "global"
+    }))
+    .expect("a body without config deserializes");
+    assert_eq!(omitted.config, json!({}));
+    assert!(omitted.enabled);
+    let explicit_null: ferrum_edge::config::types::PluginConfig = serde_json::from_value(json!({
+        "plugin_name": "stdout_logging",
+        "scope": "global",
+        "config": null
+    }))
+    .expect("an explicit null config deserializes");
+    assert!(explicit_null.config.is_null());
+    assert!(
+        serde_json::to_value(&omitted).expect("serializes")["config"] == json!({}),
+        "the stored and returned form of an omitted config is `{{}}`"
+    );
+    // A plugin whose schema requires `config` keeps the old refusal: the
+    // omission is `null`, which its constructor rejects, so an omitted
+    // `request_termination` config never becomes the 503-everything `{}`.
+    for plugin_name in [
+        "request_termination",
+        "mesh_outbound_registry",
+        "correlation_id",
+        "cors",
+    ] {
+        let omitted: ferrum_edge::config::types::PluginConfig = serde_json::from_value(json!({
+            "plugin_name": plugin_name,
+            "scope": "global",
+            "enabled": true
+        }))
+        .expect("a body without config deserializes");
+        assert!(omitted.config.is_null(), "{plugin_name}");
+        assert!(
+            ferrum_edge::plugins::validate_plugin_config(plugin_name, &omitted.config).is_err(),
+            "{plugin_name}: an omitted config must be refused"
+        );
+    }
+    // Every other field keeps its default through the wire shape, and an
+    // unknown field is still refused.
+    assert_eq!(
+        omitted.namespace,
+        ferrum_edge::config::types::default_namespace()
+    );
+    assert!(omitted.trigger.is_none() && omitted.priority_override.is_none());
+    assert!(
+        serde_json::from_value::<ferrum_edge::config::types::PluginConfig>(json!({
+            "plugin_name": "key_auth",
+            "scope": "global",
+            "confg": {}
+        }))
+        .is_err(),
+        "unknown PluginConfig fields stay refused"
+    );
+
+    // The plugins the issue reproduced: each refused an omitted config with
+    // "config must be an object" and now admits it like `config: {}`.
+    for plugin_name in [
+        "key_auth",
+        "jwt_auth",
+        "grpc_web",
+        "sse",
+        "response_caching",
+        "stdout_logging",
+    ] {
+        let body = json!({"plugin_name": plugin_name, "scope": "global", "enabled": true});
+        let config: ferrum_edge::config::types::PluginConfig =
+            serde_json::from_value(body.clone()).expect("plugin config deserializes");
+        assert_eq!(config.config, json!({}), "{plugin_name}");
+        ferrum_edge::plugins::validate_plugin_config(plugin_name, &config.config)
+            .unwrap_or_else(|error| panic!("{plugin_name}: omitted config refused: {error}"));
+        assert_component_validity(&spec, "PluginConfigCreate", &body, true);
+    }
 }
 
 /// Issue #4996: shared PluginConfig/Create/Replace must admit the same null,

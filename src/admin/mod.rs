@@ -52,7 +52,7 @@ use crate::admin::backup::{
     BACKUP_UNSUPPORTED_RESOURCE_FILTER_ERROR, BackupCounts, BackupPayload, BatchCreateRequest,
     NamespaceRegistryBackupSection, RestorePayload, borrow_backup_resources,
     clear_api_spec_ownership_tags, filter_config_by_namespace, parse_backup_resources,
-    parse_confirm_api_spec_deletion, parse_restore_confirm,
+    parse_confirm_api_spec_deletion, parse_confirm_non_atomic, parse_restore_confirm,
     validate_backup_api_specs_resource_filter, validate_backup_resources_allowlist,
 };
 use crate::admin::jwt_auth::{AdminRole, JwtError, JwtManager};
@@ -8765,7 +8765,81 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors) && !payload.proxies.is_empty() {
+    // A proxy must never become visible to a polling gateway or control plane
+    // without the plugins that guard it. Committed one family at a time, a
+    // proxy row (and therefore its route) exists before its auth and
+    // access-control plugin configs, its proxy↔plugin associations, and any
+    // global plugin do, and a reload in that window serves the route without
+    // them. Proxies, plugin configs and associations therefore commit in one
+    // transaction wherever the store supports it. Consumers and upstreams
+    // above still commit first in bounded chunks: without proxies they route
+    // nothing.
+    let proxy_graph_atomic = db.ensure_atomic_batch_supported().is_ok();
+    if proxy_graph_atomic
+        && should_continue(&errors)
+        && (!payload.proxies.is_empty() || !payload.plugin_configs.is_empty())
+    {
+        // The caller holds the namespace config admission lease and the
+        // restore guard named by `mode` for the whole import, the
+        // exclusive guard `AtomicBatchGraph::admission_lease` may stand
+        // in for.
+        let graph = AtomicBatchGraph {
+            namespace,
+            consumers: &[],
+            upstreams: &[],
+            proxies: &payload.proxies,
+            plugin_configs: &payload.plugin_configs,
+            admission_lease: None,
+        };
+        match db.batch_create_config_graph_atomically(&graph, mode).await {
+            Ok(created) => {
+                counts.proxies = created.proxies;
+                counts.plugin_configs = created.plugin_configs;
+            }
+            Err(e) => {
+                admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
+                let message = payload_persist_error_message(&e);
+                errors.push(format!("proxies and plugin_configs: {message}"));
+            }
+        }
+    }
+    // Without atomic batches (standalone MongoDB, admitted only through
+    // `confirm_non_atomic=true`), write the plugin configs that guard routes
+    // without naming one (global and proxy-group scope) before any proxy.
+    // This narrows the window in which a reload sees a route without them; it
+    // cannot close it (a full reload reads proxies and plugin configs
+    // separately). Named-schema graph participants stay with the proxy-scoped
+    // configs so definitions and referrers are validated together. If the
+    // early write fails, no proxy is written at all.
+    let (early_plugin_configs, late_plugin_configs): (Vec<PluginConfig>, Vec<PluginConfig>) =
+        if proxy_graph_atomic {
+            (Vec::new(), Vec::new())
+        } else {
+            payload.plugin_configs.iter().cloned().partition(|plugin| {
+                plugin.proxy_id.is_none()
+                    && !crate::plugins::transaction_log_schema::participates_in_config_graph(plugin)
+            })
+        };
+    let mut shared_plugin_configs_persisted = true;
+    if !proxy_graph_atomic && should_continue(&errors) && !early_plugin_configs.is_empty() {
+        match db
+            .batch_create_plugin_configs(&early_plugin_configs, mode)
+            .await
+        {
+            Ok(n) => counts.plugin_configs += n,
+            Err(e) => {
+                shared_plugin_configs_persisted = false;
+                admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
+                let message = payload_persist_error_message(&e);
+                errors.push(format!("plugin_configs: {message}"));
+            }
+        }
+    }
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
+        && !payload.proxies.is_empty()
+    {
         match db
             .batch_create_proxies_without_plugins(&payload.proxies, mode)
             .await
@@ -8778,12 +8852,16 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors) && !payload.plugin_configs.is_empty() {
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
+        && !late_plugin_configs.is_empty()
+    {
         match db
-            .batch_create_plugin_configs(&payload.plugin_configs, mode)
+            .batch_create_plugin_configs(&late_plugin_configs, mode)
             .await
         {
-            Ok(n) => counts.plugin_configs = n,
+            Ok(n) => counts.plugin_configs += n,
             Err(e) => {
                 admission_unavailable |= is_mtls_dns_admission_unavailable(&e);
                 let message = payload_persist_error_message(&e);
@@ -8791,7 +8869,9 @@ async fn persist_payload_resources(
             }
         }
     }
-    if should_continue(&errors)
+    if !proxy_graph_atomic
+        && shared_plugin_configs_persisted
+        && should_continue(&errors)
         && !payload.proxies.is_empty()
         && let Err(e) = db.batch_attach_proxy_plugins(&payload.proxies, mode).await
     {
@@ -12677,6 +12757,12 @@ fn restore_candidate_validation_errors(
     // `allowed_ws_origins` the same way `POST /proxies` does. Load snapshots
     // warn instead of failing (issue #5454).
     errors.extend(candidate.allowed_ws_origins_admission_errors());
+    // Same for a `backend_path` that is not a path prefix (issue #7678).
+    for proxy in &candidate.proxies {
+        if let Some(error) = proxy.backend_path_admission_error() {
+            errors.push(format!("Proxy '{}': {}", proxy.id, error));
+        }
+    }
     errors
 }
 
@@ -12710,6 +12796,41 @@ fn restore_recovery_errors(
         errors.push(RESTORE_ADMISSION_GUARD_RETAINED_MESSAGE.to_string());
     }
     errors
+}
+
+/// Why an unconditional restore is refused on a store that cannot commit it
+/// atomically, unless the caller opts in with `confirm_non_atomic=true`.
+pub(crate) const NON_ATOMIC_RESTORE_REFUSAL_MESSAGE: &str = "Restore refused: this database cannot commit an unconditional restore atomically \
+     (MongoDB without a replica set has no multi-document transactions). \
+     Proxies, plugin configs and their associations would be written in separate steps, so \
+     a gateway or data plane that reloads during the restore may briefly serve routes \
+     without their plugins, including authentication and access control. Existing config \
+     was NOT deleted. Restore only while no live gateway polls this database and pass \
+     confirm_non_atomic=true, or set FERRUM_MONGO_REPLICA_SET (or a ?replicaSet= URL option).";
+
+/// The `409` body for an unconditional restore on a store without atomic
+/// batches (standalone MongoDB), or `None` when the restore may proceed: the
+/// store commits the proxy/plugin graph atomically, or the caller passed
+/// `confirm_non_atomic=true`.
+fn non_atomic_restore_refusal_body(
+    atomic_supported: bool,
+    query: Option<&str>,
+) -> Option<serde_json::Value> {
+    if atomic_supported || parse_confirm_non_atomic(query) {
+        return None;
+    }
+    Some(json!({
+        "error": NON_ATOMIC_RESTORE_REFUSAL_MESSAGE,
+        "confirmation_required": "confirm_non_atomic=true",
+    }))
+}
+
+/// Test seam for [`non_atomic_restore_refusal_body`].
+pub(crate) fn non_atomic_restore_refusal_body_for_test(
+    atomic_supported: bool,
+    query: Option<&str>,
+) -> Option<serde_json::Value> {
+    non_atomic_restore_refusal_body(atomic_supported, query)
 }
 
 async fn handle_restore(
@@ -12761,6 +12882,13 @@ async fn handle_restore(
         if let Err(unsupported) = db.ensure_atomic_batch_supported() {
             return Ok(atomic_batch_unsupported_response(&unsupported));
         }
+    } else if let Some(body) =
+        non_atomic_restore_refusal_body(db.ensure_atomic_batch_supported().is_ok(), query)
+    {
+        // Without multi-document transactions the import below writes
+        // proxies and their plugins in separate steps; refuse before
+        // anything is deleted unless the operator accepted that window.
+        return Ok(json_response(StatusCode::CONFLICT, &body));
     }
     // Phase 1: Parse the body straight into typed structs before deleting
     // anything. `from_json_object_slice` forces the JSON-object branch, and

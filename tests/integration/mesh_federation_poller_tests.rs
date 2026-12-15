@@ -42,8 +42,18 @@ use tokio::sync::watch;
 
 const TEST_TRUST_DOMAIN: &str = "remote.example.com";
 
+/// A real self-signed CA root: the poller admits only authorities rustls
+/// accepts as trust roots (issue #7850).
 fn sample_cert_base64() -> String {
-    base64::engine::general_purpose::STANDARD.encode([0xde, 0xad, 0xbe, 0xef])
+    use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+    let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("root key");
+    let mut params = CertificateParams::new(Vec::<String>::new()).expect("root params");
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params
+        .distinguished_name
+        .push(DnType::CommonName, "federation test root");
+    let cert = params.self_signed(&key).expect("root cert");
+    base64::engine::general_purpose::STANDARD.encode(cert.der())
 }
 
 fn td(value: &str) -> TrustDomain {
@@ -126,6 +136,19 @@ async fn start_mock_federation_endpoint(
     body: String,
     extra_failures_before_success: usize,
 ) -> MockFederationEndpoint {
+    start_mock_federation_endpoint_serving(
+        Arc::new(std::sync::Mutex::new(body)),
+        extra_failures_before_success,
+    )
+    .await
+}
+
+/// Like [`start_mock_federation_endpoint`], but each response serves the
+/// current contents of `body`, so a test can change the answer between polls.
+async fn start_mock_federation_endpoint_serving(
+    body: Arc<std::sync::Mutex<String>>,
+    extra_failures_before_success: usize,
+) -> MockFederationEndpoint {
     let (ca_pem, cert_pem, key_pem) = generate_mock_federation_tls();
     let ca_dir = tempfile::tempdir().expect("tempdir");
     let ca_path = ca_dir.path().join("mock-federation-ca.pem");
@@ -147,7 +170,7 @@ async fn start_mock_federation_endpoint(
             tokio::select! {
                 accept = listener.accept() => {
                     let Ok((stream, _)) = accept else { return };
-                    let body = body.clone();
+                    let body = body.lock().expect("mock body lock").clone();
                     let counter = counter.clone();
                     let acceptor = acceptor.clone();
                     tokio::spawn(async move {
@@ -294,6 +317,158 @@ async fn federation_poller_keeps_last_good_after_transient_failure() {
 
     manager.shutdown();
     let _ = mock.shutdown.send(true);
+}
+
+async fn wait_for_requests(mock: &MockFederationEndpoint, at_least: usize) {
+    for _ in 0..300 {
+        if mock.request_count.load(Ordering::SeqCst) >= at_least {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert!(
+        mock.request_count.load(Ordering::SeqCst) >= at_least,
+        "federation endpoint saw fewer than {at_least} polls"
+    );
+}
+
+/// Issue #7850: an `x5c` that is valid base64 but not a certificate must fail
+/// the poll. The last-good bundle stays installed rather than being replaced by
+/// one that makes the merged trust set unusable for every later slice apply.
+#[tokio::test]
+async fn federation_poller_rejects_an_x5c_that_is_not_a_certificate() {
+    let good_root = sample_cert_base64();
+    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+    let jwks = |x5c: Vec<String>| {
+        json!({
+            "keys": x5c
+                .into_iter()
+                .map(|cert| json!({"use": "x509-svid", "kty": "EC", "x5c": [cert]}))
+                .collect::<Vec<_>>(),
+        })
+        .to_string()
+    };
+    let body = Arc::new(std::sync::Mutex::new(jwks(vec![good_root.clone()])));
+    let mock = start_mock_federation_endpoint_serving(body.clone(), 0).await;
+    let multi_cluster = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", &mock.endpoint)],
+        east_west_gateways: Vec::new(),
+    };
+    let store = FederationStore::new();
+    // 1 s poll interval so the bad answer is polled within the test.
+    let mut manager = FederationPollerManager::new(
+        FederationPollerConfig::from_env_with_max_stale(1, 5, false, 3600),
+        mock.http_client.clone(),
+        store.clone(),
+    );
+    manager.reconcile(Some(&multi_cluster));
+    wait_for_first_success(&store, 100).await;
+    assert!(
+        store.has_first_success(),
+        "the valid bundle never installed"
+    );
+
+    *body.lock().expect("mock body lock") = jwks(vec![good_root.clone(), not_a_cert]);
+    // A poll already in flight may still read the valid answer; every later
+    // poll reads the malformed one. The poller polls one target sequentially,
+    // so once request `hits + 2` arrives, poll `hits + 1` has fully finished.
+    let hits = mock.request_count.load(Ordering::SeqCst);
+    wait_for_requests(&mock, hits + 2).await;
+    let installed = |store: &FederationStore| {
+        let snapshot = store.snapshot();
+        let bundle = snapshot
+            .bundles
+            .get(&td(TEST_TRUST_DOMAIN))
+            .expect("last-good bundle must stay installed");
+        (
+            bundle.bundle.x509_authorities.clone(),
+            bundle.fetched_at_unix_seconds,
+        )
+    };
+    let before = installed(&store);
+    wait_for_requests(&mock, hits + 4).await;
+    let after = installed(&store);
+    assert_eq!(
+        after.0,
+        vec![good_root],
+        "a bundle with a non-certificate x5c must never replace the last-good one"
+    );
+    assert_eq!(
+        after, before,
+        "the rejected polls must not reinstall or refresh the bundle"
+    );
+
+    manager.shutdown();
+    let _ = mock.shutdown.send(true);
+}
+
+/// Drive the poller against an endpoint that always serves `x509_authorities`
+/// and assert that no bundle is ever installed.
+async fn assert_polled_authorities_are_never_installed(x509_authorities: Vec<String>) {
+    assert_polled_body_is_never_installed(json!({
+        "trust_domain": TEST_TRUST_DOMAIN,
+        "x509_authorities": x509_authorities,
+    }))
+    .await;
+}
+
+/// Drive the poller against an endpoint that always serves `body` and assert
+/// that no bundle is ever installed.
+async fn assert_polled_body_is_never_installed(body: Value) {
+    let body = body.to_string();
+    let mock = start_mock_federation_endpoint(body, 0).await;
+    let multi_cluster = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", &mock.endpoint)],
+        east_west_gateways: Vec::new(),
+    };
+    let store = FederationStore::new();
+    let mut manager = FederationPollerManager::new(
+        FederationPollerConfig::from_env_with_max_stale(1, 5, false, 3600),
+        mock.http_client.clone(),
+        store.clone(),
+    );
+    manager.reconcile(Some(&multi_cluster));
+    // A second request arrives only after the first poll has finished (and
+    // failed), so the assertions below observe a completed rejection.
+    wait_for_requests(&mock, 2).await;
+
+    assert!(!store.has_first_success());
+    assert!(store.snapshot().bundles.is_empty());
+
+    manager.shutdown();
+    let _ = mock.shutdown.send(true);
+}
+
+#[tokio::test]
+async fn federation_poller_never_installs_a_first_bundle_with_a_non_certificate_x5c() {
+    let not_a_cert = base64::engine::general_purpose::STANDARD.encode(b"not-a-cert");
+    assert_polled_authorities_are_never_installed(vec![not_a_cert]).await;
+}
+
+/// Every trust domain in the X.509 set needs a usable root (the SPIFFE peer
+/// verifier refuses the complete candidate otherwise), so a polled bundle with
+/// only a valid JWT authority must fail the poll too.
+#[tokio::test]
+async fn federation_poller_never_installs_a_bundle_without_x509_roots() {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("jwt key");
+    assert_polled_body_is_never_installed(json!({
+        "trust_domain": TEST_TRUST_DOMAIN,
+        "jwt_authorities": [{"key_id": "jwt-1", "public_key_pem": key.public_key_pem()}],
+    }))
+    .await;
+}
+
+/// The gateway trust stage the slice path runs caps the X.509 authorities of
+/// one bundle; a polled bundle over that cap must fail the poll too.
+#[tokio::test]
+async fn federation_poller_never_installs_a_bundle_over_the_authority_cap() {
+    let over_cap = ferrum_edge::config::gateway_trust::MAX_X509_AUTHORITIES_PER_BUNDLE + 1;
+    let roots = (0..over_cap).map(|_| sample_cert_base64()).collect();
+    assert_polled_authorities_are_never_installed(roots).await;
 }
 
 #[test]
@@ -619,4 +794,81 @@ async fn mesh_federation_endpoint_requires_jwt() {
         .await
         .unwrap();
     assert_eq!(response.status().as_u16(), 401);
+}
+
+/// Issue #7767: polled federation joins the effective trust set only as an
+/// overlay on the slice's `TrustBundleSet`. A slice that declares a polled
+/// `federation_endpoint` but no `trust_bundles` cannot use what the poller
+/// fetches; the runtime warns on exactly that shape.
+#[test]
+fn polled_federation_without_a_trust_bundle_set_is_detected() {
+    use ferrum_edge::modes::mesh::config::{TrustBundle, TrustBundleSet};
+    use ferrum_edge::modes::mesh::federation::{
+        merge_federation_into_trust_bundles, polled_federation_lacks_trust_bundle_set,
+    };
+
+    let polled = MultiClusterConfig {
+        local_cluster: Some("local-cluster".to_string()),
+        federation_endpoint: None,
+        remote_clusters: vec![remote_cluster("remote", "https://remote.example/jwks")],
+        east_west_gateways: Vec::new(),
+    };
+    let set = TrustBundleSet {
+        local: TrustBundle {
+            trust_domain: td("cluster.local"),
+            x509_authorities: vec![sample_cert_base64()],
+            jwt_authorities: Vec::new(),
+            refresh_hint_seconds: None,
+        },
+        federated: Vec::new(),
+    };
+
+    // The defect: with no set, the merge has nothing to overlay polled bundles
+    // onto, so they never become trust.
+    assert!(
+        merge_federation_into_trust_bundles(None, &Default::default(), Some(&polled), false, true)
+            .is_none()
+    );
+    assert!(polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&polled)
+    ));
+
+    // A slice with a set, or with no polled endpoint, is not the unusable shape.
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        Some(&set),
+        Some(&polled)
+    ));
+    let mut unpolled = polled.clone();
+    unpolled.remote_clusters[0].federation_endpoint = None;
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&unpolled)
+    ));
+    let mut blank = polled.clone();
+    blank.remote_clusters[0].federation_endpoint = Some("  ".to_string());
+    assert!(!polled_federation_lacks_trust_bundle_set(
+        None,
+        Some(&blank)
+    ));
+    assert!(!polled_federation_lacks_trust_bundle_set(None, None));
+}
+
+/// Issue #7767: the runtime warning is edge-triggered. It fires when an applied
+/// slice enters the unusable shape, stays quiet while the shape holds across
+/// re-applies, and fires again only after the shape clears and returns.
+#[test]
+fn unused_federation_warning_fires_once_per_transition() {
+    use ferrum_edge::modes::mesh::federation::UnusedFederationWarning;
+
+    let mut warning = UnusedFederationWarning::default();
+    assert!(!warning.observe(false), "a usable slice never warns");
+    assert!(warning.observe(true), "entering the unusable shape warns");
+    assert!(
+        !warning.observe(true),
+        "re-applying the same shape stays quiet"
+    );
+    assert!(!warning.observe(true));
+    assert!(!warning.observe(false), "recovering does not warn");
+    assert!(warning.observe(true), "re-entering the shape warns again");
 }

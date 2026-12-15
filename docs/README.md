@@ -202,6 +202,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([issue](upstream-h3-patches/005-max-buffered-frame-len/issue.md),
   [PR text](upstream-h3-patches/005-max-buffered-frame-len/pr-description.md),
   [patch](upstream-h3-patches/005-max-buffered-frame-len/h3-max-buffered-frame-len.patch))
+- 006 — [refuse repeated and late pseudo-headers](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/README.md)
+  ([patch](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/h3-reject-malformed-pseudo-header-sections.patch))
 
 ### h3-quinn
 
