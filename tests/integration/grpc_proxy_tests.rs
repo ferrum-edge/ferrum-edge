@@ -5686,3 +5686,235 @@ async fn buffered_grpc_expiry_during_response_hooks_logs_one_unauthenticated_sum
         "committed observers must never see the protected response: {committed:?}"
     );
 }
+
+/// Start an h2c gRPC backend that records the exact request headers it received
+/// into a shared vector and returns a valid Trailers-Only gRPC OK response.
+async fn start_header_recording_grpc_backend() -> (
+    SocketAddr,
+    Arc<std::sync::Mutex<Vec<HashMap<String, String>>>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen);
+
+    let handle = tokio::spawn(async move {
+        loop {
+            let (stream, _) = match listener.accept().await {
+                Ok(conn) => conn,
+                Err(_) => break,
+            };
+            let _ = stream.set_nodelay(true);
+            let seen_conn = Arc::clone(&seen_clone);
+
+            tokio::spawn(async move {
+                let io = TokioIo::new(stream);
+                let builder = Http2ServerBuilder::new(TokioExecutor::new());
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let seen_req = Arc::clone(&seen_conn);
+                    async move {
+                        let mut recorded = HashMap::new();
+                        for (name, value) in req.headers() {
+                            if let Ok(text) = value.to_str() {
+                                recorded.insert(name.as_str().to_string(), text.to_string());
+                            }
+                        }
+                        let _ = req.into_body().collect().await;
+                        seen_req.lock().unwrap().push(recorded);
+                        Ok::<_, hyper::Error>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .header("grpc-message", "OK")
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = builder.serve_connection(io, service).await;
+            });
+        }
+    });
+
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    (addr, seen, handle)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_headers() {
+    let (backend_addr, seen, _backend_handle) = start_header_recording_grpc_backend().await;
+
+    let consumer = Consumer {
+        labels: Default::default(),
+        id: "grpc-pt-consumer".to_string(),
+        namespace: ferrum_edge::config::types::default_namespace(),
+        username: "grpc-pt-alice".to_string(),
+        custom_id: Some("cust-grpc-99".to_string()),
+        credentials: HashMap::from([(
+            "keyauth".to_string(),
+            serde_json::json!([{ "key": "secret-grpc-key" }]),
+        )]),
+        acl_groups: vec!["grpc-allowed".to_string()],
+        created_at: UtcTimestamp::now(),
+        updated_at: UtcTimestamp::now(),
+    };
+
+    let make_proxy_and_plugins = |proxy_id: &str, listen_path: &str, with_retry: bool| {
+        let mut proxy = create_grpc_proxy(proxy_id, listen_path, backend_addr.port());
+        let key_auth_id = format!("{proxy_id}-key-auth");
+        let acl_id = format!("{proxy_id}-acl");
+        proxy.plugins = vec![
+            ferrum_edge::config::types::PluginAssociation {
+                plugin_config_id: key_auth_id.clone(),
+            },
+            ferrum_edge::config::types::PluginAssociation {
+                plugin_config_id: acl_id.clone(),
+            },
+        ];
+        if with_retry {
+            proxy.retry = Some(RetryConfig {
+                max_retries: 1,
+                retryable_status_codes: Vec::new(),
+                retryable_methods: vec!["POST".to_string()],
+                backoff: BackoffStrategy::Fixed { delay_ms: 10 },
+                retry_on_connect_failure: true,
+            });
+        }
+        let plugins = vec![
+            test_plugin_config(
+                &key_auth_id,
+                "key_auth",
+                proxy_id,
+                serde_json::json!({
+                    "key_location": "header:X-API-Key",
+                    "hide_credentials": true
+                }),
+            ),
+            test_plugin_config(
+                &acl_id,
+                "access_control",
+                proxy_id,
+                serde_json::json!({
+                    "allowed_consumers": ["grpc-pt-alice"]
+                }),
+            ),
+        ];
+        (proxy, plugins)
+    };
+
+    let (streaming_proxy, mut plugins) =
+        make_proxy_and_plugins("grpc-pt-stream", "/grpc-pt", false);
+    let (retry_proxy, retry_plugins) = make_proxy_and_plugins("grpc-pt-retry", "/grpc-retry", true);
+    plugins.extend(retry_plugins);
+
+    let state = create_test_proxy_state_with_plugins_upstreams_and_consumers(
+        vec![streaming_proxy, retry_proxy],
+        plugins,
+        vec![],
+        vec![consumer],
+    );
+    let grpc_view = state.plugin_cache.request_view(
+        &ferrum_edge::config::types::default_namespace(),
+        "grpc-pt-stream",
+        ferrum_edge::plugins::ProxyProtocol::Grpc,
+    );
+    assert!(
+        grpc_view
+            .capabilities()
+            .has(ferrum_edge::PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
+        "key_auth(header:X-API-Key, hide_credentials=true) + access_control must advertise SUPPORTS_REQUEST_HEADER_PASSTHROUGH on Grpc"
+    );
+    let (gateway_addr, _gateway_handle) = start_test_gateway(state).await;
+
+    let extra_headers = [
+        ("x-api-key", "secret-grpc-key"),
+        ("x-forwarded-for", "1.2.3.4"),
+        ("x_forwarded_for", "5.6.7.8"),
+        ("x-real-ip", "9.9.9.9"),
+        ("x-custom-meta", "grpc-pt-ok"),
+        ("grpc-timeout", "5000m"),
+    ];
+
+    // 1. Direct streaming native gRPC (exercises build_direct_grpc_passthrough_headers).
+    let (status_pt, headers_pt, _) =
+        send_grpc_request(gateway_addr, "/grpc-pt/pkg.Svc/Call", &[], &extra_headers)
+            .await
+            .expect("passthrough gRPC request");
+    assert_eq!(status_pt, 200, "headers={headers_pt:?}");
+    assert_eq!(
+        headers_pt.get("grpc-status").map(String::as_str),
+        Some("0"),
+        "headers={headers_pt:?}"
+    );
+
+    // 2. Retry-enabled native gRPC (exercises late ctx.end_request_header_passthrough()).
+    let (status_retry, headers_retry, _) = send_grpc_request(
+        gateway_addr,
+        "/grpc-retry/pkg.Svc/Call",
+        &[],
+        &extra_headers,
+    )
+    .await
+    .expect("retry-fallback gRPC request");
+    assert_eq!(status_retry, 200);
+    assert_eq!(
+        headers_retry.get("grpc-status").map(String::as_str),
+        Some("0")
+    );
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 2, "both gRPC calls must reach backend");
+    for (label, hdrs) in [
+        ("passthrough streaming", &recorded[0]),
+        ("retry fallback", &recorded[1]),
+    ] {
+        assert!(
+            !hdrs.contains_key("x-api-key"),
+            "{label}: hide_credentials must strip x-api-key"
+        );
+        assert!(
+            !hdrs.contains_key("x-real-ip") && !hdrs.contains_key("x_forwarded_for"),
+            "{label}: untrusted real-ip and underscore forwarding alias must be stripped"
+        );
+        assert_eq!(
+            hdrs.get("x-consumer-username").map(String::as_str),
+            Some("grpc-pt-alice"),
+            "{label}: consumer username assertion must be injected"
+        );
+        assert_eq!(
+            hdrs.get("x-consumer-custom-id").map(String::as_str),
+            Some("cust-grpc-99"),
+            "{label}: consumer custom_id assertion must be injected"
+        );
+        assert_eq!(
+            hdrs.get("x-forwarded-for").map(String::as_str),
+            Some("127.0.0.1"),
+            "{label}: spoofed XFF must be replaced by peer IP"
+        );
+        assert_eq!(
+            hdrs.get("x-forwarded-proto").map(String::as_str),
+            Some("http"),
+            "{label}: X-Forwarded-Proto must reflect frontend scheme"
+        );
+        assert!(
+            hdrs.contains_key("x-forwarded-host"),
+            "{label}: X-Forwarded-Host must be populated"
+        );
+        assert_eq!(
+            hdrs.get("te").map(String::as_str),
+            Some("trailers"),
+            "{label}: te: trailers must be present"
+        );
+        assert_eq!(
+            hdrs.get("x-custom-meta").map(String::as_str),
+            Some("grpc-pt-ok"),
+            "{label}: custom metadata must pass through"
+        );
+        assert!(
+            hdrs.contains_key("grpc-timeout"),
+            "{label}: remaining grpc-timeout must be forwarded"
+        );
+    }
+}

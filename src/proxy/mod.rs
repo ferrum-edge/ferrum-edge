@@ -44668,9 +44668,20 @@ async fn handle_proxy_request_inner(
                             ctx.grpc_deadline_at(),
                             &mut held_frontend_grpc_upload,
                             // Scans the upload's own framing only when a plugin observes
-                            // gRPC message counts (matching direct-H2, H1, reqwest, and
-                            // the response side).
-                            crate::plugins::grpc_web::request_stream_grpc_message_tap(&ctx),
+                            // gRPC message counts (prometheus_metrics or a terminal-summary /
+                            // logging consumer), avoiding per-DATA-frame scanning on
+                            // uninstrumented hot paths while keeping TransactionSummary
+                            // `grpc_request_messages` intact for logging plugins.
+                            (capabilities.has(PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER)
+                                || crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(&ctx))
+                                .then(|| {
+                                    crate::plugins::mesh::prometheus_helpers::GrpcMessageTap::new(
+                                        Arc::clone(&ctx.grpc_request_messages_observed),
+                                        crate::plugins::grpc_web::request_upload_grpc_message_framing(
+                                            &ctx,
+                                        ),
+                                    )
+                                }),
                             // The buffered arms `fetch_max` the collected length into
                             // this counter; the streamed arm has no collected length,
                             // so the body publishes its forwarded DATA tally at upload

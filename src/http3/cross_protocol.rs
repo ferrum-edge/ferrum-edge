@@ -11388,8 +11388,15 @@ pub(crate) async fn dispatch_grpc_streaming(
             None,
             ctx.grpc_deadline_at(),
             &mut held_frontend_grpc_upload,
-            crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(ctx)
-                .then(|| Arc::clone(&ctx.grpc_request_messages_observed)),
+            (crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(ctx)
+                || plugins.iter().any(|p| {
+                    let hooks = p.lifecycle_hooks();
+                    hooks.contains(crate::plugins::PluginHooks::LOG)
+                        || hooks
+                            .contains(crate::plugins::PluginHooks::ON_RESPONSE_STREAM_TERMINATED)
+                        || !crate::plugins::is_builtin_plugin(p.as_ref())
+                }))
+            .then(|| Arc::clone(&ctx.grpc_request_messages_observed)),
             grpc_auth.as_ref(),
             channel_reader_waiting,
         );

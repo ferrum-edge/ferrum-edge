@@ -230,6 +230,22 @@ fn blocks_the_eager_path_reshapes_stay_materialized() {
             "case-folded hop-count spelling next to the canonical one",
             block(&[("x-ferrum-hops", b"1"), ("x_Ferrum_Hops", b"0")]),
         ),
+        (
+            "duplicate grpc-timeout lines stay materialized",
+            block(&[
+                ("content-type", b"application/grpc"),
+                ("grpc-timeout", b"100m"),
+                ("grpc-timeout", b"500m"),
+            ]),
+        ),
+        (
+            "repeated gRPC metadata lines stay materialized",
+            block(&[
+                ("content-type", b"application/grpc"),
+                ("x-grpc-meta", b"v1"),
+                ("x-grpc-meta", b"v2"),
+            ]),
+        ),
     ];
     for (case, raw) in ineligible {
         assert!(
@@ -1289,8 +1305,10 @@ fn proxy_hot_path_keeps_auth_boxed_and_cold_grpc_work_gated() {
         "SealedBackendForwardingHeaders must be gated on body hooks + finalized-request-egress"
     );
     assert!(
-        handler.contains("crate::plugins::grpc_web::request_stream_grpc_message_tap(&ctx),"),
-        "native streaming gRPC must gate GrpcMessageTap on request_stream_grpc_message_tap"
+        handler.contains(
+            "(capabilities.has(PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER)||crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(&ctx)).then(||{"
+        ),
+        "native streaming gRPC must gate GrpcMessageTap on terminal-summary or prometheus observation"
     );
     assert!(
         handler.contains("boxed_service_waypoint_route_miss_response("),
