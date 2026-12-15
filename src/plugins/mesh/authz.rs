@@ -5303,6 +5303,18 @@ impl Plugin for MeshAuthz {
             } else {
                 None
             };
+        // ServiceWaypoint L4 relay (issue #7780): a byte-stream CONNECT to a
+        // NodeWaypoint-enrolled pod is carried on over HBONE through that
+        // pod's NodeWaypoint, asserting `RequestContext::mesh_source_principal`
+        // as its source. That must be the caller this waypoint honored and
+        // authorized, never the asserting transport peer.
+        if self.service_waypoint_destination_scope_required
+            && inbound_hbone_relay_request
+            && baggage_outcome == BaggageOutcome::Honored
+            && ambient_udp_source_scope.is_none()
+        {
+            ctx.mesh_asserted_source_principal = source_principal.clone();
+        }
         // Capture the final authz principal up front so the
         // /mesh/policy-denies/recent drilldown records the identity the rule
         // actually saw, including the HBONE baggage rewrite for trusted

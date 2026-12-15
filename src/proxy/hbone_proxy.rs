@@ -56,6 +56,12 @@ struct HboneBackendConnection {
     stream: HboneBackendStream,
     target_url: String,
     resolved_ip: Option<String>,
+    /// Whether the next hop permits the source to reuse this tunnel for more
+    /// than one inner operation. A direct dial has no further admission to
+    /// skip; a NodeWaypoint hop (issue #7780) answers for itself through its
+    /// own `x-ferrum-mesh-tunnel-reuse` advertisement, and this relay must not
+    /// promise reuse that the hop withheld.
+    next_hop_allows_inner_reuse: bool,
 }
 
 struct HboneConnectError {
@@ -928,6 +934,7 @@ async fn connect_backend(
         stream: HboneBackendStream::Left(stream),
         target_url,
         resolved_ip: Some(addr.ip().to_string()),
+        next_hop_allows_inner_reuse: true,
     })
 }
 
@@ -983,6 +990,7 @@ async fn connect_backend_via_node_waypoint(
         .await
     {
         Ok(tunnel) => Ok(HboneBackendConnection {
+            next_hop_allows_inner_reuse: tunnel.peer_advertises_inner_reuse(),
             stream: HboneBackendStream::Right(tunnel),
             target_url,
             resolved_ip,
@@ -1694,7 +1702,10 @@ pub(super) async fn handle_hbone_request(
     // recorded value back rather than re-folding, so the header the source
     // receives and the obligation the fence takes on cannot disagree.
     let reuse_context = HboneReuseContext::from(&*ctx);
-    let chain_allows_inner_reuse = admitting_chain_allows_inner_reuse(plugins, &reuse_context);
+    // A NodeWaypoint hop (issue #7780) that withheld reuse keeps the whole
+    // path per-operation: its own admission must see every inner operation.
+    let chain_allows_inner_reuse = admitting_chain_allows_inner_reuse(plugins, &reuse_context)
+        && backend.next_hop_allows_inner_reuse;
     // Register the admitted tunnel with the receiver-side admission fence
     // (issue #5042 step 1). The snapshot is what the gates above judged; a
     // later policy generation that would refuse this CONNECT revokes the

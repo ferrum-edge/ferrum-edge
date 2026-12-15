@@ -1605,11 +1605,13 @@ struct NodeWaypointHop {
 /// A fake NodeWaypoint HBONE terminator on `listener`: SPIFFE mTLS presenting
 /// `presented_spiffe` (issued by the fixture CA, which it also trusts for the
 /// client), answering each CONNECT `200` and echoing its bytes, and reporting
-/// the CONNECT authority and the asserted source principal.
+/// the CONNECT authority and the asserted source principal. With
+/// `advertise_reuse` it grants inner-connection reuse on its `200`.
 fn spawn_fake_node_waypoint(
     listener: TcpListener,
     certs: &HboneMtlsCerts,
     presented_spiffe: &str,
+    advertise_reuse: bool,
 ) -> (
     tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
     tokio::task::JoinHandle<()>,
@@ -1650,10 +1652,14 @@ fn spawn_fake_node_waypoint(
                     });
                     tokio::spawn(async move {
                         let mut recv = request.into_body();
-                        let response = hyper::Response::builder()
-                            .status(StatusCode::OK)
-                            .body(())
-                            .expect("CONNECT response");
+                        let mut response = hyper::Response::builder().status(StatusCode::OK);
+                        if advertise_reuse {
+                            response = response.header(
+                                ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_HEADER,
+                                ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_FENCED,
+                            );
+                        }
+                        let response = response.body(()).expect("CONNECT response");
                         let Ok(mut send) = respond.send_response(response, false) else {
                             return;
                         };
@@ -1704,6 +1710,18 @@ async fn start_enrolled_stream_waypoint(
     tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
     tokio::task::JoinHandle<()>,
 ) {
+    start_enrolled_stream_waypoint_with(presented_spiffe, CLIENT_SPIFFE, false).await
+}
+
+async fn start_enrolled_stream_waypoint_with(
+    presented_spiffe: &str,
+    client_spiffe: &str,
+    node_waypoint_advertises_reuse: bool,
+) -> (
+    Waypoint,
+    tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
+    tokio::task::JoinHandle<()>,
+) {
     let node_waypoint_listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind fake NodeWaypoint");
@@ -1725,7 +1743,7 @@ async fn start_enrolled_stream_waypoint(
         }),
         ..Scenario::default()
     };
-    let waypoint = Waypoint::start_with(start_backends().await, scenario, CLIENT_SPIFFE).await;
+    let waypoint = Waypoint::start_with(start_backends().await, scenario, client_spiffe).await;
     // The ServiceWaypoint's own SVID, from the same CA the client and the
     // NodeWaypoint chain to: the identity it originates the hop with.
     let (leaf, key) = waypoint.certs.issue_spiffe_svid(SERVICE_WAYPOINT_SPIFFE);
@@ -1737,8 +1755,12 @@ async fn start_enrolled_stream_waypoint(
             key,
             waypoint.certs.ca_der(),
         ));
-    let (hops, handle) =
-        spawn_fake_node_waypoint(node_waypoint_listener, &waypoint.certs, presented_spiffe);
+    let (hops, handle) = spawn_fake_node_waypoint(
+        node_waypoint_listener,
+        &waypoint.certs,
+        presented_spiffe,
+        node_waypoint_advertises_reuse,
+    );
     (waypoint, hops, handle)
 }
 
@@ -1807,6 +1829,55 @@ async fn stream_connect_to_an_enrolled_pod_refuses_an_unpinned_node_waypoint() {
     assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
     node_waypoint.abort();
     waypoint.teardown().await;
+}
+
+/// Issue #7780 (review): when a trusted assertor (ztunnel) fronts the caller,
+/// the hop asserts the caller the waypoint honored and authorized, never the
+/// asserting transport peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_hop_asserts_the_honored_source_not_the_assertor() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint_with(NODE_WAYPOINT_SPIFFE, ZTUNNEL_SPIFFE, false).await;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let baggage = format!("source.principal={FRONTEND_SPIFFE}");
+    let (response, _send) = waypoint
+        .connect_with(&authority, &[("baggage", baggage.as_str())])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hop = tokio::time::timeout(DEADLINE, hops.recv())
+        .await
+        .expect("the NodeWaypoint saw the hop")
+        .expect("hop record");
+    assert_eq!(
+        hop.asserted_source.as_deref(),
+        Some(FRONTEND_SPIFFE),
+        "the honored caller rides the hop, not the ztunnel that asserted it"
+    );
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #7780 (review): the relay never promises inner-connection reuse its
+/// NodeWaypoint hop withheld, so the hop's own admission sees every inner
+/// operation; it passes the grant on when the hop gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_relay_advertises_reuse_only_when_the_hop_does() {
+    let reuse = ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_HEADER;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    for hop_grants in [true, false] {
+        let (mut waypoint, _hops, node_waypoint) =
+            start_enrolled_stream_waypoint_with(NODE_WAYPOINT_SPIFFE, CLIENT_SPIFFE, hop_grants)
+                .await;
+        let (response, _send) = waypoint.connect_with(&authority, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().contains_key(reuse),
+            hop_grants,
+            "reuse advertised iff the NodeWaypoint hop advertised it (hop_grants={hop_grants})"
+        );
+        node_waypoint.abort();
+        waypoint.teardown().await;
+    }
 }
 
 /// Acceptance: per-branch AuthorizationPolicy. A DENY attached to the
