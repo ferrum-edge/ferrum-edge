@@ -48,7 +48,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   listener rather than the parentRef spelling, so a whole-Gateway route and a
   `sectionName` route making the same match on one listener contend (the
   older keeps it) instead of merging, which let the younger route's rules
-  take over the older route's traffic. **Upgrade note:** a hostless route on
+  take over the older route's traffic, and a claim that lost its listener to
+  the other route kind no longer keeps a same-kind claim off it. A
+  `RequestRedirect` with no `port` and no `scheme` now keeps the port of the
+  listener each proxy serves, a ListenerSet listener no longer derives the same
+  proxy id as a same-named Gateway listener, and a route proxy id that would
+  pass 254 characters falls back to the bounded digest form instead of making
+  data planes refuse the snapshot. **Upgrade note:** a hostless route on
   a Gateway that mixes hostname-less and hostnamed listeners now also claims
   the hostnamed listeners, so it can win or lose arbitration against routes
   already serving them.

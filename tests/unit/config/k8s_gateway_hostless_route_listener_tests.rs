@@ -667,3 +667,212 @@ fn covered_hostnamed_claim_loses_with_the_catch_all_claim_serving_it() {
         "`web` publishes nothing on 8080: {proxies:?}"
     );
 }
+
+#[test]
+fn long_route_name_with_per_listener_suffix_stays_within_the_id_limit() {
+    // A valid 200-character route name fits a single-scope proxy id, but the
+    // per-listener suffix a mixed Gateway now adds would push the plain id
+    // past `MAX_ID_LENGTH` (254), which a data plane refuses as a whole
+    // snapshot. Such ids fall back to the length-bounded digest form.
+    let label = "a".repeat(50);
+    let name = format!("{label}.{label}.{label}.{}", "a".repeat(47));
+    assert_eq!(name.len(), 200);
+    let objects = vec![
+        gateway_class(),
+        gateway(vec![
+            listener("http-host", 8095, Some("h.example.test")),
+            listener("plain", 8096, None),
+        ]),
+        route(&name, json!([{"name": "edge"}]), None),
+    ];
+    let result = translate_admissible(&objects);
+    assert_eq!(
+        slots(&gwapi_route_proxies(&result)),
+        vec![
+            (Some(8095), vec!["h.example.test".to_string()]),
+            (Some(8096), Vec::new()),
+        ],
+    );
+    let ids = result
+        .config
+        .proxies
+        .iter()
+        .map(|proxy| proxy.id.as_str())
+        .chain(
+            result
+                .config
+                .upstreams
+                .iter()
+                .map(|upstream| upstream.id.as_str()),
+        )
+        .chain(
+            result
+                .config
+                .plugin_configs
+                .iter()
+                .map(|plugin| plugin.id.as_str()),
+        );
+    for id in ids {
+        assert!(id.len() <= 254, "id longer than 254 characters: {id:?}");
+    }
+}
+
+#[test]
+fn a_cross_kind_loser_does_not_keep_a_same_kind_route_off_the_listener() {
+    // `multi` (whole Gateway, a + b) loses the single listener to the older
+    // GRPCRoute on `a.example.test` (cross-kind arbitration is whole-route on
+    // a listener). It is then not on that listener at all, so its `b` claim
+    // must not keep the younger `bravo` (same `b` match, pinned by
+    // sectionName) off it.
+    let mut rpc = object(
+        "GRPCRoute",
+        "rpc",
+        json!({
+            "parentRefs": [{"name": "edge"}],
+            "hostnames": ["a.example.test"],
+            "rules": [{
+                "matches": [{"method": {"service": "example.Echo", "method": "Get"}}],
+                "backendRefs": [{"name": "grpc-api", "port": 50051}]
+            }]
+        }),
+    );
+    rpc.metadata.creation_timestamp = OLDER.map(str::to_string);
+    let mut multi = route(
+        "multi",
+        json!([{"name": "edge"}]),
+        Some("2026-03-01T00:00:00Z"),
+    );
+    multi.spec["hostnames"] = json!(["a.example.test", "b.example.test"]);
+    let mut bravo = route(
+        "bravo",
+        json!([{"name": "edge", "sectionName": "plain"}]),
+        YOUNGER,
+    );
+    bravo.spec["hostnames"] = json!(["b.example.test"]);
+    let objects = vec![
+        gateway_class(),
+        gateway(vec![listener("plain", 8080, None)]),
+        rpc,
+        multi,
+        bravo,
+    ];
+    let result = translate_admissible(&objects);
+    let losers = losers(&result);
+    assert!(
+        losers.iter().all(|(loser, _)| loser == "multi"),
+        "only `multi` loses anything: {losers:?}"
+    );
+    let proxies = gwapi_route_proxies(&result);
+    assert!(
+        proxies.iter().any(|proxy| proxy.id.contains("-bravo-")
+            && proxy.listen_port == Some(8080)
+            && proxy.hosts == vec!["b.example.test".to_string()]),
+        "`bravo` serves b.example.test/hn: {proxies:?}"
+    );
+    assert!(
+        proxies.iter().all(|proxy| !proxy.id.contains("-multi-")),
+        "`multi` publishes nothing on the listener it lost: {proxies:?}"
+    );
+}
+
+#[test]
+fn gateway_and_listenerset_listeners_with_one_name_get_distinct_proxy_ids() {
+    // A Gateway and a ListenerSet named `edge` in one namespace both have a
+    // listener `named`. The hostless route attaches to both of them and to the
+    // Gateway's `plain`, so it materializes one proxy per listener; the two
+    // `named` listeners must not derive the same proxy id.
+    let mut edge = gateway(vec![
+        listener("plain", 8080, None),
+        listener("named", 8095, Some("h.example.test")),
+    ]);
+    edge.spec["allowedListeners"] = json!({"namespaces": {"from": "Same"}});
+    let listener_set = object(
+        "ListenerSet",
+        "edge",
+        json!({
+            "parentRef": {
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "name": "edge",
+                "namespace": "default"
+            },
+            "listeners": [listener("named", 9095, Some("h.example.test"))]
+        }),
+    );
+    let objects = vec![
+        gateway_class(),
+        edge,
+        listener_set,
+        route(
+            "web",
+            json!([
+                {"name": "edge"},
+                {"group": "gateway.networking.k8s.io", "kind": "ListenerSet", "name": "edge"}
+            ]),
+            None,
+        ),
+    ];
+    let result = translate_admissible(&objects);
+    let proxies = gwapi_route_proxies(&result);
+    assert_eq!(
+        slots(&proxies),
+        vec![
+            (Some(8080), Vec::new()),
+            (Some(8095), vec!["h.example.test".to_string()]),
+            (Some(9095), vec!["h.example.test".to_string()]),
+        ],
+    );
+    let mut ids: Vec<&str> = proxies.iter().map(|proxy| proxy.id.as_str()).collect();
+    ids.sort_unstable();
+    ids.dedup();
+    assert_eq!(ids.len(), 3, "each listener claim needs its own proxy id");
+}
+
+#[test]
+fn redirect_without_port_keeps_the_port_of_each_listener_it_serves() {
+    // With no `port` and no `scheme`, a redirect keeps the port of the
+    // listener the request arrived on. The hostless route now serves two
+    // listeners on different ports, so each proxy carries its own.
+    let objects = vec![
+        gateway_class(),
+        gateway(vec![
+            listener("plain", 8080, None),
+            listener("named", 8095, Some("h.example.test")),
+        ]),
+        object(
+            "HTTPRoute",
+            "moved",
+            json!({
+                "parentRefs": [{"name": "edge"}],
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/hn"}}],
+                    "filters": [{
+                        "type": "RequestRedirect",
+                        "requestRedirect": {"hostname": "new.example.test"}
+                    }]
+                }]
+            }),
+        ),
+    ];
+    let result = translate_admissible(&objects);
+    let proxies = gwapi_route_proxies(&result);
+    for port in [8080_u16, 8095] {
+        let proxy = proxies
+            .iter()
+            .find(|proxy| proxy.listen_port == Some(port))
+            .unwrap_or_else(|| panic!("no route proxy on {port}: {proxies:?}"));
+        let configs: Vec<String> = result
+            .config
+            .plugin_configs
+            .iter()
+            .filter(|plugin| plugin.proxy_id.as_deref() == Some(proxy.id.as_str()))
+            .map(|plugin| plugin.config.to_string())
+            .collect();
+        assert!(
+            configs
+                .iter()
+                .any(|config| config.contains(&format!("\"port\":{port}"))),
+            "the redirect on {port} must keep port {port}: {configs:?}"
+        );
+    }
+}

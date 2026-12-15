@@ -3033,20 +3033,25 @@ pub(crate) fn route_conflicts<'a>(
         .iter_mut()
         .filter_map(strip_covered_route_claims)
         .collect();
-    for entry in &route_entries {
-        for key in &entry.keys {
-            candidates_by_key
-                .entry(same_kind_arbitration_key(key))
-                .or_default()
-                .push((entry.candidate.clone(), key.clone()));
-        }
-    }
 
     let mut conflicts = cross_kind_route_conflicts(&route_entries);
     let cross_kind_losses: HashSet<(&K8sResourceKey, &GatewayApiRouteConflictKey)> = conflicts
         .iter()
         .map(|conflict| (&conflict.loser, &conflict.key))
         .collect();
+    // A claim that lost its listener to the other route kind is not on that
+    // listener at all, so it cannot keep a same-kind claim off it.
+    for entry in &route_entries {
+        for key in &entry.keys {
+            if cross_kind_losses.contains(&(&entry.candidate.resource, key)) {
+                continue;
+            }
+            candidates_by_key
+                .entry(same_kind_arbitration_key(key))
+                .or_default()
+                .push((entry.candidate.clone(), key.clone()));
+        }
+    }
     let host_overlap_conflicts = host_overlap_route_conflicts(&route_entries, &cross_kind_losses);
     conflicts.extend(host_overlap_conflicts);
     conflicts.extend(udp_route_conflicts(&udp_entries));
@@ -3399,21 +3404,21 @@ fn host_overlap_route_conflicts(
         })
     });
 
-    // Claims that can materialize, in arbitration order. Identical keys are
+    // Claims that can materialize, in arbitration order. Identical claims are
     // arbitrated (oldest wins) by the per-key pass in `route_conflicts`, which
-    // also counts claims that lost cross-kind arbitration, so ownership is
-    // recorded before those losers are skipped; neither kind of loser ever
+    // skips claims that lost cross-kind arbitration, so those losers are
+    // skipped before ownership is recorded; neither kind of loser ever
     // materializes, so it can neither win nor lose a slot here.
     let mut key_owners: HashMap<GatewayApiRouteConflictKey, &K8sResourceKey> = HashMap::new();
     let mut claims = Vec::new();
     for entry in ordered {
         let route = &entry.candidate.resource;
         for key in &entry.keys {
-            if *key_owners
-                .entry(same_kind_arbitration_key(key))
-                .or_insert(route)
-                != route
-                || cross_kind_losses.contains(&(route, key))
+            if cross_kind_losses.contains(&(route, key))
+                || *key_owners
+                    .entry(same_kind_arbitration_key(key))
+                    .or_insert(route)
+                    != route
                 || !claims_gateway_route_table(key)
                 || !entry
                     .publishing_matches
@@ -6881,22 +6886,28 @@ fn http_route_resource_id(
     reserved_len: usize,
 ) -> String {
     if config_namespace == object.metadata.namespace {
-        resource_id(
+        let id = resource_id(
             readable_prefix,
             &object.metadata.namespace,
             &object.metadata.name,
             suffix,
-        )
-    } else {
-        gateway_api_source_bound_id(
-            readable_prefix,
-            &object.kind,
-            &object.metadata.namespace,
-            &object.metadata.name,
-            suffix,
-            reserved_len,
-        )
+        );
+        // A long route name plus a per-listener or per-host suffix can pass
+        // `MAX_ID_LENGTH`, and a data plane refuses the whole snapshot over
+        // one such id. Past the budget, fall back to the length-bounded,
+        // digest-bound form (it contains `__`, which a plain id never does).
+        if id.len().saturating_add(reserved_len) <= MAX_ID_LENGTH {
+            return id;
+        }
     }
+    gateway_api_source_bound_id(
+        readable_prefix,
+        &object.kind,
+        &object.metadata.namespace,
+        &object.metadata.name,
+        suffix,
+        reserved_len,
+    )
 }
 
 fn route_scoped_suffix(
@@ -8271,6 +8282,20 @@ fn http_route_resources(
                         &descriptors_for_path,
                         &losing_conflict_keys,
                     );
+                    // A redirect with no port and no scheme keeps the port of
+                    // the listener the request arrived on. One route can serve
+                    // listeners on several ports (issue #7845), so derive it
+                    // from this proxy's own listener.
+                    let scope_redirect = match (redirect.as_ref(), host_scope.listen_port) {
+                        (Some(_), Some(port)) => {
+                            gateway_request_redirect_value(object, rule, Some(port))?
+                        }
+                        _ => None,
+                    };
+                    let scope_rule_actions = RouteRuleActions {
+                        redirect: scope_redirect.as_ref().or(rule_actions.redirect),
+                        ..rule_actions
+                    };
                     let (rules, has_path_only_match) = http_route_dispatch_rules_for_proxy(
                         object,
                         rule,
@@ -8284,7 +8309,7 @@ fn http_route_resources(
                         },
                         &skipped_descriptors,
                         &entry_descriptors_for_path,
-                        rule_actions,
+                        scope_rule_actions,
                     );
                     let rules_have_request_transform =
                         dispatch_rules_carry_field(&rules, "request_transform");
@@ -8557,9 +8582,23 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
 ///
 /// A sanitized name is not sufficient: valid Gateway names `edge.a` and
 /// `edge-a` both become `edge-a` when projected into Ferrum resource IDs. Bind
-/// the token to the full namespace/Gateway/listener identity instead.
+/// the token to the full namespace/Gateway/listener identity instead. A
+/// ListenerSet may share its namespace, name and listener names with a
+/// Gateway, so its identity also carries the parent kind; a Gateway's keeps
+/// the original three fields, so existing Gateway listener ids do not change.
 fn listener_id_suffix(key: &GatewayApiListenerKey) -> String {
-    let identity = format!("{}|{}|{}", key.namespace, key.gateway, key.listener);
+    let identity = match key.parent_kind {
+        GatewayApiListenerParentKind::Gateway => {
+            format!("{}|{}|{}", key.namespace, key.gateway, key.listener)
+        }
+        GatewayApiListenerParentKind::ListenerSet => format!(
+            "{}|{}|{}|{}",
+            key.namespace,
+            key.parent_kind.as_str(),
+            key.gateway,
+            key.listener
+        ),
+    };
     let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
     const LISTENER_SUFFIX_LEN: usize = 16;
     format!("listener-{}", &digest[..LISTENER_SUFFIX_LEN])
@@ -10256,7 +10295,8 @@ fn gateway_api_l4_proxy_id(
     gateway_api_source_bound_id("gwapi-l4", route_kind, namespace, route_name, suffix, 0)
 }
 
-/// Resource id for a route object materialized OUTSIDE its own namespace.
+/// Resource id for a route object materialized OUTSIDE its own namespace, or
+/// whose plain same-namespace id would exceed `MAX_ID_LENGTH`.
 ///
 /// Cross-namespace routes are materialized in their parent Gateway's
 /// namespace, so distinct route owners share that namespace's proxy, upstream,
