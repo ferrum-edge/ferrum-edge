@@ -6026,3 +6026,292 @@ async fn removing_rule_retry_withdraws_the_policy() {
         );
     }
 }
+
+/// Gateway API `spec.tls.frontend` client certificate validation is not
+/// implemented. A TLS listener it applies to must be refused (no certificate
+/// served, no route materialized, `Accepted=False` / `Programmed=False`)
+/// instead of being served without asking for a client certificate. Listeners
+/// it does not apply to (a `perPort` override without `validation`, plaintext)
+/// keep serving.
+#[test]
+fn gateway_frontend_client_validation_refuses_only_the_listeners_it_applies_to() {
+    use ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips;
+
+    for mode in [None, Some("AllowValidOnly"), Some("AllowInsecureFallback")] {
+        let mut validation = json!({
+            "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "client-ca"}]
+        });
+        if let Some(mode) = mode {
+            validation["mode"] = json!(mode);
+        }
+        let class = object(
+            "gateway.networking.k8s.io/v1",
+            "GatewayClass",
+            "ferrum",
+            "default",
+            json!({"controllerName": FERRUM_GATEWAY_CONTROLLER_NAME}),
+        );
+        let gateway = object(
+            "gateway.networking.k8s.io/v1",
+            "Gateway",
+            "edge-mtls",
+            "default",
+            json!({
+                "gatewayClassName": "ferrum",
+                "tls": {"frontend": {
+                    "default": {"validation": validation},
+                    // A perPort entry replaces `default` for its port; this one
+                    // asks for no client validation.
+                    "perPort": [{"port": 9443, "tls": {}}]
+                }},
+                "listeners": [
+                    {
+                        "name": "secure",
+                        "port": 8443,
+                        "protocol": "HTTPS",
+                        "hostname": "secure.example.com",
+                        "tls": {"mode": "Terminate", "certificateRefs": [{"name": "app-cert"}]},
+                        "allowedRoutes": {"namespaces": {"from": "Same"}}
+                    },
+                    {
+                        "name": "open-tls",
+                        "port": 9443,
+                        "protocol": "HTTPS",
+                        "hostname": "open.example.com",
+                        "tls": {"mode": "Terminate", "certificateRefs": [{"name": "app-cert"}]},
+                        "allowedRoutes": {"namespaces": {"from": "Same"}}
+                    },
+                    {
+                        "name": "plain",
+                        "port": 8080,
+                        "protocol": "HTTP",
+                        "allowedRoutes": {"namespaces": {"from": "Same"}}
+                    },
+                    // `protocol: TLS` is outside the field's scope (it covers
+                    // listeners handling HTTPS traffic).
+                    {
+                        "name": "raw-tls",
+                        "port": 7443,
+                        "protocol": "TLS",
+                        "hostname": "tls.example.com",
+                        "tls": {"mode": "Terminate", "certificateRefs": [{"name": "app-cert"}]},
+                        "allowedRoutes": {"namespaces": {"from": "Same"}}
+                    }
+                ]
+            }),
+        );
+        let route = |name: &str, section: &str| {
+            object(
+                "gateway.networking.k8s.io/v1",
+                "HTTPRoute",
+                name,
+                "default",
+                json!({
+                    "parentRefs": [{"name": "edge-mtls", "sectionName": section}],
+                    "rules": [{"backendRefs": [{"name": "backend", "port": 8080}]}]
+                }),
+            )
+        };
+        let objects = vec![
+            class,
+            gateway,
+            route("secure-route", "secure"),
+            route("open-route", "open-tls"),
+            route("plain-route", "plain"),
+            tls_secret_object("app-cert"),
+        ];
+
+        let (translation, _skipped) =
+            translate_k8s_objects_collecting_skips(&objects, options()).expect("translation");
+        let sources = &translation.config.frontend_tls_certificate_sources;
+        assert!(
+            sources.iter().all(|source| source.listener != "secure"),
+            "mode {mode:?}: the listener under client validation must not serve a \
+             certificate: {sources:?}"
+        );
+        for served in ["open-tls", "raw-tls"] {
+            assert!(
+                sources.iter().any(|source| source.listener == served),
+                "mode {mode:?}: {served} must keep its certificate: {sources:?}"
+            );
+        }
+        let proxies = &translation.config.proxies;
+        assert!(
+            proxies
+                .iter()
+                .all(|proxy| !proxy.id.contains("secure-route")),
+            "mode {mode:?}: the refused listener must not materialize its route"
+        );
+        for served in ["open-route", "plain-route"] {
+            assert!(
+                proxies.iter().any(|proxy| proxy.id.contains(served)),
+                "mode {mode:?}: {served} must still be materialized"
+            );
+        }
+        assert!(
+            translation.warnings.iter().any(|warning| {
+                warning.contains("spec.tls.frontend") && warning.contains("secure")
+            }),
+            "mode {mode:?}: the refusal must be reported: {:?}",
+            translation.warnings
+        );
+
+        let update = gateway_update(&objects, "edge-mtls");
+        let secure = listener_status(&update, "secure");
+        for condition_type in ["Accepted", "Programmed"] {
+            let condition = listener_condition(secure, condition_type);
+            assert_eq!(
+                condition["status"].as_str(),
+                Some("False"),
+                "mode {mode:?}: refused listener {condition_type}: {condition:?}"
+            );
+            assert!(
+                condition["message"]
+                    .as_str()
+                    .is_some_and(|message| message.contains("spec.tls.frontend")),
+                "mode {mode:?}: {condition_type} must name the field: {condition:?}"
+            );
+        }
+        for served in ["open-tls", "plain", "raw-tls"] {
+            let listener = listener_status(&update, served);
+            assert_eq!(
+                listener_condition(listener, "Accepted")["status"].as_str(),
+                Some("True"),
+                "mode {mode:?}: listener {served} must stay accepted"
+            );
+        }
+    }
+}
+
+/// A `perPort` entry's `validation` applies to its own port even when there is
+/// no `default`; listeners on other ports keep serving.
+#[test]
+fn gateway_frontend_per_port_client_validation_refuses_only_that_port() {
+    use ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips;
+
+    let class = object(
+        "gateway.networking.k8s.io/v1",
+        "GatewayClass",
+        "ferrum",
+        "default",
+        json!({"controllerName": FERRUM_GATEWAY_CONTROLLER_NAME}),
+    );
+    let https_listener = |name: &str, port: u64, hostname: &str| {
+        json!({
+            "name": name,
+            "port": port,
+            "protocol": "HTTPS",
+            "hostname": hostname,
+            "tls": {"mode": "Terminate", "certificateRefs": [{"name": "app-cert"}]},
+            "allowedRoutes": {"namespaces": {"from": "Same"}}
+        })
+    };
+    let gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "edge-port",
+        "default",
+        json!({
+            "gatewayClassName": "ferrum",
+            "tls": {"frontend": {"perPort": [{"port": 8443, "tls": {"validation": {
+                "caCertificateRefs": [{"group": "", "kind": "ConfigMap", "name": "client-ca"}]
+            }}}]}},
+            "listeners": [
+                https_listener("secure", 8443, "secure.example.com"),
+                https_listener("open-tls", 9443, "open.example.com")
+            ]
+        }),
+    );
+    let route = |name: &str, section: &str| {
+        object(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            name,
+            "default",
+            json!({
+                "parentRefs": [{"name": "edge-port", "sectionName": section}],
+                "rules": [{"backendRefs": [{"name": "backend", "port": 8080}]}]
+            }),
+        )
+    };
+    let objects = vec![
+        class,
+        gateway,
+        route("secure-route", "secure"),
+        route("open-route", "open-tls"),
+        // One route on both listeners: served through `open-tls`, refused on
+        // `secure`.
+        object(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            "dual-route",
+            "default",
+            json!({
+                "parentRefs": [
+                    {"name": "edge-port", "sectionName": "secure"},
+                    {"name": "edge-port", "sectionName": "open-tls"}
+                ],
+                // Its own path, so it does not contend with `open-route` for
+                // the listener's default match.
+                "rules": [{
+                    "matches": [{"path": {"type": "PathPrefix", "value": "/dual"}}],
+                    "backendRefs": [{"name": "backend", "port": 8080}]
+                }]
+            }),
+        ),
+        tls_secret_object("app-cert"),
+    ];
+
+    let (translation, _skipped) =
+        translate_k8s_objects_collecting_skips(&objects, options()).expect("translation");
+    let sources = &translation.config.frontend_tls_certificate_sources;
+    assert!(
+        !sources.is_empty() && sources.iter().all(|source| source.listener == "open-tls"),
+        "only the listener on the port without validation may serve: {sources:?}"
+    );
+
+    let updates = plan_gateway_api_status_updates(&objects, options(), &[]);
+    let dual = updates
+        .iter()
+        .find(|update| update.kind == "HTTPRoute" && update.name == "dual-route")
+        .expect("dual-route status");
+    let parent_accepted = |section: &str| {
+        dual.status["parents"]
+            .as_array()
+            .expect("route parents")
+            .iter()
+            .find(|parent| parent["parentRef"]["sectionName"].as_str() == Some(section))
+            .and_then(|parent| parent["conditions"].as_array())
+            .and_then(|conditions| {
+                conditions
+                    .iter()
+                    .find(|condition| condition["type"].as_str() == Some("Accepted"))
+            })
+            .and_then(|condition| condition["status"].as_str())
+            .map(str::to_string)
+    };
+    assert_eq!(
+        parent_accepted("secure").as_deref(),
+        Some("False"),
+        "the refused listener must not report the route accepted: {:?}",
+        dual.status
+    );
+    assert_eq!(parent_accepted("open-tls").as_deref(), Some("True"));
+    let proxies = &translation.config.proxies;
+    assert!(
+        proxies
+            .iter()
+            .all(|proxy| !proxy.id.contains("secure-route"))
+    );
+    assert!(proxies.iter().any(|proxy| proxy.id.contains("open-route")));
+
+    let update = gateway_update(&objects, "edge-port");
+    assert_eq!(
+        listener_condition(listener_status(&update, "secure"), "Accepted")["status"].as_str(),
+        Some("False")
+    );
+    assert_eq!(
+        listener_condition(listener_status(&update, "open-tls"), "Accepted")["status"].as_str(),
+        Some("True")
+    );
+}
