@@ -637,6 +637,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now considers numeric rows only; an out-of-contract numeric value still fails
   closed.
 
+- **Mesh: the SPIFFE federation poller rejects a polled bundle whose `x5c` is
+  not a certificate (#7850).** An authority that was valid base64 but not DER
+  was installed as the remote trust domain's bundle. When the mesh document
+  carried `trust_bundles`, the merged trust set was then unusable and every
+  slice apply was refused, so local configuration changes stopped applying.
+  The poller now runs the per-bundle checks the slice path runs (gateway
+  trust validation and the rustls verifier build: authority counts and sizes,
+  at least one complete certificate usable as a trust root, usable JWT keys);
+  otherwise the poll fails, a poll failure is counted, and the last-good
+  bundle stays. A polled bundle carrying only JWT authorities is now rejected
+  too: the SPIFFE peer verifier needs a root for every trust domain, so such
+  a bundle froze X.509 trust updates.
+
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
   (#7610).** `examples/audit-spool-values.yaml` now spools to
   `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the

@@ -579,6 +579,15 @@ pub(crate) fn parse_federation_document(
 /// Validate a federation-fetched bundle through the same invariants the slice
 /// validator applies to [`TrustBundleSet::federated`]. Centralised here so the
 /// poller stays in lock-step with `validate_mesh_config_internal`.
+///
+/// The slice path stages the merged trust set through two validators:
+/// `gateway_trust::validate_trust_bundle_set` (counts, sizes, complete X.509
+/// and usable JWT authorities) and the rustls verifier build. The poller runs
+/// the per-bundle part of both, so a response carrying, for example, an `x5c`
+/// that is valid base64 but not a certificate, or more authorities than a
+/// bundle may hold, is rejected here: the last-good bundle stays and a poll
+/// failure is counted, instead of the bundle being installed and every later
+/// slice apply being refused (issue #7850).
 pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String> {
     if bundle.x509_authorities.is_empty() && bundle.jwt_authorities.is_empty() {
         return Err(format!(
@@ -588,8 +597,27 @@ pub(crate) fn validate_polled_bundle(bundle: &TrustBundle) -> Result<(), String>
     }
     bundle
         .decode_x509_authorities()
-        .map(|_| ())
-        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))
+        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;
+    crate::config::gateway_trust::validate_federated_trust_bundle(bundle).map_err(|errors| {
+        format!(
+            "federation bundle for {:?} failed gateway trust validation: {}",
+            bundle.trust_domain,
+            errors.join("; ")
+        )
+    })?;
+    let runtime = bundle
+        .to_runtime()
+        .map_err(|e| format!("federation bundle for {:?}: {}", bundle.trust_domain, e))?;
+    // Every trust domain in the X.509 set needs at least one usable root: the
+    // SPIFFE peer verifier refuses the complete candidate set otherwise. A
+    // bundle with only JWT authorities therefore fails here as well, instead
+    // of being installed and freezing X.509 trust updates.
+    crate::tls::spiffe::validate_trust_bundle(&runtime).map_err(|e| {
+        format!(
+            "federation bundle for {:?}: x509 authorities are not usable trust roots: {}",
+            bundle.trust_domain, e
+        )
+    })
 }
 
 /// One polling task per [`RemoteCluster.federation_endpoint`].
@@ -1433,11 +1461,25 @@ mod tests {
     }
 
     fn sample_cert_base64() -> String {
-        // Minimal valid base64 for a "DER" blob — the poller validator only
-        // checks that base64 decode succeeds, not that the inner bytes are a
-        // real X.509 cert. The slice validator behaves identically.
+        // A real self-signed CA: the poller validator admits only authorities
+        // rustls accepts as trust roots (issue #7850). Generated once so tests
+        // that compare two calls see the same value.
+        static SAMPLE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        SAMPLE.get_or_init(generate_sample_cert_base64).clone()
+    }
+
+    fn generate_sample_cert_base64() -> String {
         use base64::Engine;
-        base64::engine::general_purpose::STANDARD.encode([0xde, 0xad, 0xbe, 0xef])
+        let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256)
+            .expect("test CA key generates");
+        let mut params =
+            rcgen::CertificateParams::new(Vec::<String>::new()).expect("test CA params build");
+        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        params
+            .distinguished_name
+            .push(rcgen::DnType::CommonName, "federation test root");
+        let cert = params.self_signed(&key).expect("test CA self-signs");
+        base64::engine::general_purpose::STANDARD.encode(cert.der())
     }
 
     #[test]
