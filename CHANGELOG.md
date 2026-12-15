@@ -263,6 +263,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
+  EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
+  unrecognized protocol, so the EgressGateway dialed such a port in plaintext
+  unless a DestinationRule `tls.mode` originated TLS. `HTTPS` now translates
+  like `TLS`, as Kubernetes Service `appProtocol: https` and Gateway API
+  `HTTPS` already did: the gateway always originates verified TLS to the
+  destination, and a DestinationRule still supplies its CA, client
+  certificate, SNI and SAN settings. See
+  [docs/mesh.md](docs/mesh.md#materialization-rules).
+  **Upgrade note:** an `HTTPS` ServiceEntry port with no DestinationRule, or
+  with `tls.mode: DISABLE`, now gets TLS to the destination instead of
+  plaintext. To send plaintext to a port, declare it `protocol: HTTP`.
+  Clients still send plain HTTP to the gateway inside the mesh mTLS hop: the
+  gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
+  workload that originates its own TLS is not relayed through it, as before.
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
