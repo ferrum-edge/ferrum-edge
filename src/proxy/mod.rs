@@ -59146,6 +59146,13 @@ async fn proxy_to_backend_direct_h1(
     *backend_admission_started_at = Instant::now();
     backend_attempt_handoff.mark_handed_to_backend(retained_body.as_ref());
 
+    // From the checkout on, every exit that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062): a checkout that
+    // times out or fails abandons the upload as surely as a backend that never
+    // answers. Admission refusals above stay outside it, like every other
+    // pre-dispatch rejection.
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
     let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
     let conn_proxy = conn_effective_proxy.as_ref();
@@ -59240,10 +59247,6 @@ async fn proxy_to_backend_direct_h1(
     // source as the checkout and the handoff gate.
     let mut checkout = checkout;
     let mut replayed_idle_race = false;
-    // Every exit from this loop that is not the backend's own response
-    // releases an unpumped streaming upload (issue #8062).
-    let mut unpumped_upload_release =
-        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let (response, checkout) = loop {
         if !replayed_idle_race
             && handoff_bound
