@@ -4670,6 +4670,63 @@ pub mod client {
         Client(String),
     }
 
+    /// The ACME connector's own egress-policy refusal (issue #7706).
+    ///
+    /// Carried inside the `PermissionDenied` `io::Error` the connector returns,
+    /// so a refusal can be recognised after hyper has wrapped it as
+    /// `client error (Connect)`. Its text is fixed policy wording: no host, no
+    /// address.
+    #[derive(Debug)]
+    struct AcmeEgressDenied(String);
+
+    impl std::fmt::Display for AcmeEgressDenied {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(&self.0)
+        }
+    }
+
+    impl std::error::Error for AcmeEgressDenied {}
+
+    fn acme_egress_denied(message: impl Into<String>) -> io::Error {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            AcmeEgressDenied(message.into()),
+        )
+    }
+
+    /// The connector's egress refusal anywhere in `error`'s cause chain.
+    ///
+    /// `instant_acme::Error::Other` is `#[error(transparent)]`, which forwards
+    /// `source()` past the boxed error itself, and `io::Error::source()` skips
+    /// its own payload, so both are inspected directly as well as walked.
+    fn acme_egress_denial(error: &instant_acme::Error) -> Option<String> {
+        let start: &(dyn std::error::Error + 'static) = match error {
+            instant_acme::Error::Other(inner) => inner.as_ref(),
+            other => other,
+        };
+        std::iter::successors(Some(start), |cause| cause.source()).find_map(|cause| {
+            cause
+                .downcast_ref::<AcmeEgressDenied>()
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<io::Error>()
+                        .and_then(io::Error::get_ref)
+                        .and_then(|inner| inner.downcast_ref::<AcmeEgressDenied>())
+                })
+                .map(|denied| denied.0.clone())
+        })
+    }
+
+    /// Map an ACME protocol/transport failure. An egress-policy refusal keeps
+    /// its reason and the `400` policy class; everything else stays the
+    /// opaque client error (issue #7706).
+    fn acme_client_error(error: instant_acme::Error) -> AcmeClientError {
+        match acme_egress_denial(&error) {
+            Some(reason) => AcmeClientError::EgressPolicy(reason),
+            None => AcmeClientError::Client(error.to_string()),
+        }
+    }
+
     /// One wall-clock budget for fresh DNS resolution plus every candidate dial.
     const ACME_CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
     /// Maximum complete fresh A/AAAA answer accepted for one ACME connection.
@@ -4710,10 +4767,9 @@ pub mod client {
             }
             for candidate in &candidates {
                 if let Some(reason) = self.egress_policy.deny_reason(candidate) {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("ACME resolved address denied by egress policy: {reason}"),
-                    ));
+                    return Err(acme_egress_denied(format!(
+                        "ACME resolved address denied by egress policy: {reason}"
+                    )));
                 }
             }
             if candidates.len() > MAX_ACME_DNS_CANDIDATES {
@@ -4733,7 +4789,20 @@ pub mod client {
                 .dns_cache
                 .resolve_all_fresh(host)
                 .await
-                .map_err(|error| io::Error::other(error.to_string()))?;
+                .map_err(|error| {
+                    // The resolver applies the same public-only policy and
+                    // reports a refusal with the host and address in its
+                    // text; surface the policy class without either.
+                    if crate::dns::is_egress_policy_denial(&error) {
+                        acme_egress_denied(
+                            "ACME endpoint host resolved to an address denied by egress \
+                             policy: ACME egress is public-only (private/reserved addresses \
+                             are refused whatever FERRUM_BACKEND_ALLOW_IPS says)",
+                        )
+                    } else {
+                        io::Error::other(error.to_string())
+                    }
+                })?;
             self.screen_candidates(candidates)
         }
     }
@@ -4791,10 +4860,9 @@ pub mod client {
                     // open. Only this already-screened address is handed to
                     // Tokio, so no downstream resolver can rebind the dial.
                     if let Some(reason) = egress_policy.deny_reason(&candidate) {
-                        return Err(io::Error::new(
-                            io::ErrorKind::PermissionDenied,
-                            format!("ACME dial candidate denied by egress policy: {reason}"),
-                        ));
+                        return Err(acme_egress_denied(format!(
+                            "ACME dial candidate denied by egress policy: {reason}"
+                        )));
                     }
                     let address = SocketAddr::new(candidate, port);
                     match tokio::time::timeout_at(deadline, tokio::net::TcpStream::connect(address))
@@ -5153,7 +5221,7 @@ pub mod client {
             .account
             .new_order(&NewOrder::new(&identifiers))
             .await
-            .map_err(|error| AcmeClientError::Client(error.to_string()))?;
+            .map_err(acme_client_error)?;
         let order_url = order.url().to_string();
         endpoint_policy
             .validate_endpoint(&order_url, "order URL")
@@ -5161,8 +5229,7 @@ pub mod client {
         let mut challenges = Vec::new();
         let mut authorizations = order.authorizations();
         while let Some(authorization) = authorizations.next().await {
-            let mut authorization =
-                authorization.map_err(|error| AcmeClientError::Client(error.to_string()))?;
+            let mut authorization = authorization.map_err(acme_client_error)?;
             let authorization_url = authorization.url().to_string();
             endpoint_policy
                 .validate_endpoint(&authorization_url, "authorization URL")
@@ -5277,7 +5344,7 @@ pub mod client {
         if status == OrderStatus::Invalid {
             return Err(AcmeClientError::TerminalInvalidOrder);
         }
-        result.map_err(|error| AcmeClientError::Client(error.to_string()))
+        result.map_err(acme_client_error)
     }
 
     /// Whether a pending order should notify a challenge as ready.
@@ -5387,7 +5454,7 @@ pub mod client {
         let mut order = account
             .order(order_url.to_string())
             .await
-            .map_err(|error| AcmeClientError::Client(error.to_string()))?;
+            .map_err(acme_client_error)?;
         let actions = completion_actions(order.state().status)?;
 
         let retry_policy = RetryPolicy::new().timeout(config.poll_timeout);
@@ -5400,8 +5467,7 @@ pub mod client {
                     {
                         let mut authorizations = order.authorizations();
                         while let Some(authorization) = authorizations.next().await {
-                            let mut authorization = authorization
-                                .map_err(|error| AcmeClientError::Client(error.to_string()))?;
+                            let mut authorization = authorization.map_err(acme_client_error)?;
                             let authorization_url = authorization.url().to_string();
                             endpoint_policy
                                 .validate_endpoint(&authorization_url, "authorization URL")
@@ -5437,9 +5503,7 @@ pub mod client {
                                 })?;
                             match challenge_notify_action(challenge.status)? {
                                 ChallengeNotifyAction::SetReady => {
-                                    challenge.set_ready().await.map_err(|error| {
-                                        AcmeClientError::Client(error.to_string())
-                                    })?;
+                                    challenge.set_ready().await.map_err(acme_client_error)?;
                                 }
                                 ChallengeNotifyAction::SkipNotify => {}
                             }
@@ -5520,7 +5584,7 @@ pub mod client {
         let (account, credentials) = builder
             .create(&new_account, config.directory_url.trim().to_string(), None)
             .await
-            .map_err(|error| AcmeClientError::Client(error.to_string()))?;
+            .map_err(acme_client_error)?;
         let credentials_json = serde_json::to_string(&credentials)
             .map_err(|error| AcmeClientError::SerializeCredentials(error.to_string()))?;
         Ok(ResolvedAccount {
@@ -5538,7 +5602,7 @@ pub mod client {
         Account::builder_with_http(build_policy_http_client(endpoint_policy, dns_cache)?)
             .from_credentials(credentials)
             .await
-            .map_err(|error| AcmeClientError::Client(error.to_string()))
+            .map_err(acme_client_error)
     }
 
     fn normalize_order_domains(domains: Vec<String>) -> Result<Vec<String>, AcmeClientError> {
@@ -5670,6 +5734,80 @@ pub mod client {
             HttpClient::request(client, request).await
         }
 
+        /// Issue #7706: a directory *name* that resolves to a private address
+        /// was refused by the connector, but hyper wrapped the refusal as
+        /// `client error (Connect)` and the order request answered the generic
+        /// `502` client error. The real client stack now surfaces the policy
+        /// class (`400`) with a reason that names neither host nor address.
+        #[tokio::test]
+        async fn hostname_resolving_to_a_private_address_reports_the_egress_policy() {
+            let dns_cache = DnsCache::new(DnsConfig {
+                backend_allow_ips: super::super::acme_public_egress_policy(),
+                global_overrides: HashMap::from([(
+                    "acme.test".to_string(),
+                    "127.0.0.1".to_string(),
+                )]),
+                ..DnsConfig::default()
+            });
+            let client = build_policy_http_client(
+                super::super::AcmeEndpointPolicy::new("https://acme.test/directory")
+                    .expect("endpoint policy"),
+                dns_cache,
+            )
+            .expect("policy client");
+            let request = Request::builder()
+                .uri("https://acme.test/directory")
+                .body(BodyWrapper::default())
+                .expect("request");
+            let error = match HttpClient::request(client.as_ref(), request).await {
+                Ok(_) => panic!("a private directory address must be refused"),
+                Err(error) => error,
+            };
+            // Main's mapping: the hyper wrapper text only.
+            assert!(
+                !AcmeClientError::Client(error.to_string())
+                    .to_string()
+                    .contains("egress"),
+                "{error}"
+            );
+            let mapped = acme_client_error(error);
+            let rendered = mapped.to_string();
+            assert!(
+                matches!(mapped, AcmeClientError::EgressPolicy(_)),
+                "{rendered}"
+            );
+            assert!(
+                rendered.contains("ACME egress is public-only"),
+                "{rendered}"
+            );
+            assert!(!rendered.contains("127.0.0.1"), "{rendered}");
+            assert!(!rendered.contains("acme.test"), "{rendered}");
+        }
+
+        #[test]
+        fn only_the_connector_egress_marker_maps_to_the_policy_class() {
+            let marked = acme_client_error(instant_acme::Error::Other(Box::new(
+                acme_egress_denied("ACME dial candidate denied by egress policy: fixed"),
+            )));
+            assert!(
+                matches!(marked, AcmeClientError::EgressPolicy(_)),
+                "{marked}"
+            );
+            assert!(
+                marked
+                    .to_string()
+                    .contains("denied by egress policy: fixed")
+            );
+
+            // Another PermissionDenied (for example an endpoint-policy text a
+            // CA could influence) keeps the generic client class.
+            let unmarked = acme_client_error(instant_acme::Error::Other(Box::new(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "other refusal",
+            ))));
+            assert!(matches!(unmarked, AcmeClientError::Client(_)), "{unmarked}");
+        }
+
         #[test]
         fn normalize_order_domains_trims_lowercases_and_deduplicates() {
             let domains = normalize_order_domains(vec![
@@ -5737,13 +5875,19 @@ pub mod client {
                 .resolve_candidates("rebind.acme.test")
                 .await
                 .expect_err("private DNS answer must be rejected");
-            assert_eq!(error.kind(), io::ErrorKind::Other);
+            // Issue #7706: the resolver's policy refusal carries the ACME
+            // egress marker with fixed text (no host, no address).
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
             assert!(
                 error
-                    .to_string()
-                    .contains("denied by backend egress policy"),
-                "{error}"
+                    .get_ref()
+                    .is_some_and(|inner| inner.is::<AcmeEgressDenied>()),
+                "{error:?}"
             );
+            let rendered = error.to_string();
+            assert!(rendered.contains("denied by egress policy"), "{rendered}");
+            assert!(!rendered.contains("rebind.acme.test"), "{rendered}");
+            assert!(!rendered.contains("169.254.169.254"), "{rendered}");
         }
 
         #[tokio::test]

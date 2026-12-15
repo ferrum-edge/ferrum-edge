@@ -3882,10 +3882,19 @@ pub(crate) fn ensure_trace_metadata<MS: std::hash::BuildHasher>(
         return true;
     }
 
-    let generated = OtelTracing::generate_trace_context(true);
+    // A fresh root keeps the sampling decision already drawn for this request,
+    // so a "not sampled" root still propagates its decision (flags `00`) and
+    // the next hop inherits it instead of sampling again (issue #7779).
+    let sampled = metadata
+        .get("trace_sampled")
+        .is_none_or(|value| value.eq_ignore_ascii_case("true"));
+    let generated = OtelTracing::generate_trace_context(sampled);
     metadata.insert("trace_id".to_string(), generated.trace_id);
     metadata.insert("span_id".to_string(), generated.span_id);
-    metadata.insert("trace_sampled".to_string(), "true".to_string());
+    metadata.insert(
+        "trace_sampled".to_string(),
+        if sampled { "true" } else { "false" }.to_string(),
+    );
     metadata.insert(TRACEPARENT_HEADER.to_string(), generated.traceparent);
     true
 }

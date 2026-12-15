@@ -6350,12 +6350,45 @@ fn unsupported_match_paths(http: &Value) -> Vec<Option<String>> {
     paths
 }
 
+/// Whether an `http[]` route names a DestinationRule subset on any of its
+/// destinations (issue #7862).
+///
+/// Ferrum does not select a subset from an HTTP route: every destination
+/// resolves to the whole Service, so a subset split or a header match to a
+/// subset is served by all of the Service's endpoints. The translator warns
+/// and the status writer reports the field in `deferred_fields` from this one
+/// predicate, so the omission is never silent.
+pub(crate) fn virtual_service_route_subset_is_deferred(http: &Value) -> bool {
+    http.get("route")
+        .and_then(Value::as_array)
+        .is_some_and(|routes| {
+            routes.iter().any(|route| {
+                route
+                    .get("destination")
+                    .and_then(|destination| destination.get("subset"))
+                    .is_some_and(|subset| !subset.is_null())
+            })
+        })
+}
+
 fn route_backends(
     object: &K8sObject,
     http: &Value,
     acc: &mut K8sAccumulator,
     route_index: usize,
 ) -> Result<Vec<RouteBackend>, K8sTranslateError> {
+    if virtual_service_route_subset_is_deferred(http) {
+        // Reported in `deferred_fields` by the status writer.
+        crate::warn_sampled!(
+            namespace = %sanitize_startup_cause(
+                format!("{:?}", object.metadata.namespace.to_string()),
+                &[]
+            ),
+            name = %sanitize_startup_cause(format!("{:?}", object.metadata.name.to_string()), &[]),
+            "VirtualService http[].route[].destination.subset is not translated; the route is \
+             served by every endpoint of the destination Service, not only the subset's"
+        );
+    }
     let mut backends = Vec::new();
     let routes: Vec<_> = http
         .get("route")
@@ -8060,6 +8093,89 @@ pub(crate) fn service_entry_spec_has_unresolvable_stream_wildcard_host_with_endp
         .flatten()
         .filter_map(Value::as_str)
         .any(|host| egress_host_is_unresolvable_wildcard(host.trim(), resolution, endpoint_count))
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on an HTTP-family port under `resolution: STATIC` with no usable
+/// endpoint (issue #7805).
+///
+/// HTTP-family dispatch concretizes a wildcard target from the request
+/// authority only for `DNS`/`NONE`. `STATIC` dials the declared endpoints and
+/// never falls back to the route host, so with no active endpoint the
+/// materializer has no target and refuses the host (the
+/// [`egress_host_is_unresolvable_wildcard`] case under `STATIC`).
+/// `endpoint_count` is the active (non-drained) endpoint count, as for the
+/// stream predicate above.
+pub(crate) fn service_entry_spec_has_unresolvable_static_http_wildcard_host(
+    spec: &Value,
+    endpoint_count: usize,
+) -> bool {
+    if service_entry_resolution(spec) != Some(Resolution::Static) {
+        return false;
+    }
+    let has_http_family_port = spec
+        .get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            let protocol = port.get("protocol").and_then(Value::as_str);
+            !service_entry_port_protocol_is_stream_family(protocol)
+                && !service_entry_port_protocol_is_udp(protocol)
+        });
+    has_http_family_port
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| {
+                egress_host_is_unresolvable_wildcard(
+                    host.trim(),
+                    Resolution::Static,
+                    endpoint_count,
+                )
+            })
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a wildcard `spec.hosts[]`
+/// element on a UDP/DTLS port (issue #7805). The datagram egress materializer
+/// refuses EVERY wildcard host, under any resolution: a UDP destination is
+/// matched by exact CONNECT authority, which a wildcard can never be.
+pub(crate) fn service_entry_spec_has_udp_wildcard_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| host.contains('*'))
+}
+
+/// Whether a raw Istio `ServiceEntry` spec carries a UDP/DTLS port AND at least
+/// one non-wildcard host, i.e. a host the datagram lanes may serve under their
+/// documented conditions.
+pub(crate) fn service_entry_spec_has_udp_exact_host(spec: &Value) -> bool {
+    service_entry_spec_has_udp_port(spec)
+        && spec
+            .get("hosts")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .any(|host| !host.trim().is_empty() && !host.contains('*'))
+}
+
+fn service_entry_spec_has_udp_port(spec: &Value) -> bool {
+    spec.get("ports")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .any(|port| {
+            service_entry_port_protocol_is_udp(port.get("protocol").and_then(Value::as_str))
+        })
 }
 
 /// Map a Sidecar `ingress[].port.protocol` string to the `AppProtocol` carried on

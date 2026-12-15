@@ -12,7 +12,7 @@
 {{- if .Values.eastWest.enabled -}}
 {{- include "ferrum-mesh.validateResources" (dict "component" "eastWest" "resources" .Values.eastWest.resources) -}}
 {{- include "ferrum-mesh.validatePlaintextAdmin" (dict "component" "eastWest" "resolved" (include "ferrum-mesh.resolveComponentAdmin" (dict "component" "eastWest" "env" (.Values.eastWest.env | default dict) "admin" (.Values.eastWest.admin | default dict)) | fromYaml) "hardFail" false "probes" .Values.eastWest.probes) -}}
-{{- include "ferrum-mesh.failReservedEnv" (dict "label" "eastWest.env" "env" .Values.eastWest.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_METRICS_BEARER_TOKEN" "FERRUM_METRICS_ALLOWED_CIDRS")) -}}
+{{- include "ferrum-mesh.failReservedEnv" (dict "label" "eastWest.env" "env" .Values.eastWest.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_METRICS_BEARER_TOKEN" "FERRUM_METRICS_ALLOWED_CIDRS" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED")) -}}
 {{- end -}}
 {{- if .Values.ambient.enabled -}}
 {{- include "ferrum-mesh.validateResources" (dict "component" "ambient" "resources" .Values.ambient.resources) -}}
@@ -21,10 +21,10 @@
        literal and the allowlist are still parsed strictly: the runtime rejects a
        malformed FERRUM_ADMIN_ALLOWED_CIDRS entry in every mode. */ -}}
 {{- include "ferrum-mesh.validatePlaintextAdmin" (dict "component" "ambient" "resolved" (include "ferrum-mesh.resolveComponentAdmin" (dict "component" "ambient" "env" (.Values.ambient.env | default dict) "admin" (.Values.ambient.admin | default dict)) | fromYaml) "hardFail" false "probes" .Values.ambient.probes) -}}
-{{- include "ferrum-mesh.failReservedEnv" (dict "label" "ambient.env" "env" .Values.ambient.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_METRICS_BEARER_TOKEN" "FERRUM_METRICS_ALLOWED_CIDRS" "FERRUM_MESH_CAPTURE_MODE")) -}}
+{{- include "ferrum-mesh.failReservedEnv" (dict "label" "ambient.env" "env" .Values.ambient.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_METRICS_BEARER_TOKEN" "FERRUM_METRICS_ALLOWED_CIDRS" "FERRUM_MESH_CAPTURE_MODE" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED")) -}}
 {{- end -}}
 {{- if .Values.injector.enabled -}}
-{{- include "ferrum-mesh.failReservedEnv" (dict "label" "injector.env" "env" .Values.injector.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_INJECTOR_LISTEN_ADDR" "FERRUM_INJECTOR_REQUIRE_ANNOTATION" "FERRUM_INJECTOR_TLS_CERT_PATH" "FERRUM_INJECTOR_TLS_KEY_PATH")) -}}
+{{- include "ferrum-mesh.failReservedEnv" (dict "label" "injector.env" "env" .Values.injector.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_INJECTOR_LISTEN_ADDR" "FERRUM_INJECTOR_REQUIRE_ANNOTATION" "FERRUM_INJECTOR_TLS_CERT_PATH" "FERRUM_INJECTOR_TLS_KEY_PATH" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED")) -}}
 {{- end -}}
 {{- if .Values.nodeAgent.enabled -}}
 {{- include "ferrum-mesh.validateAdminBind" (dict "component" "nodeAgent" "bind" (.Values.nodeAgent.admin.bindAddress | default "127.0.0.1")) -}}

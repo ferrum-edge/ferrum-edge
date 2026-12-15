@@ -1286,3 +1286,99 @@ async fn vault_ignores_ambient_vaultrs_client_identity() {
         "construction must succeed without reading VAULT_CLIENT_CERT, got: {err}"
     );
 }
+
+/// Issue #7711: every Vault transport failure used to read "An error occurred
+/// with the request". The reason now names a fixed class per cause, without
+/// echoing the source reference.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn vault_transport_failures_name_a_distinct_fixed_reason() {
+    const REFERENCE: &str = "secret/data/reason-reference-sentinel#field";
+    let guard = EnvGuard::new();
+    guard.set("VAULT_TOKEN", "reason-token-sentinel");
+    // Every listener is loopback: keep an ambient runner proxy out of the dial.
+    guard.set_other("NO_PROXY", "127.0.0.1");
+    guard.set_other("no_proxy", "127.0.0.1");
+
+    async fn failure(guard: &EnvGuard, address: String) -> String {
+        guard.set("VAULT_ADDR", address);
+        let error = resolve_external_reference("vault", REFERENCE, "FERRUM_TEST")
+            .await
+            .err()
+            .expect("the read must fail");
+        assert!(!error.contains("reason-reference-sentinel"), "{error}");
+        assert!(!error.contains("reason-token-sentinel"), "{error}");
+        error
+    }
+
+    // Nothing listening.
+    let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let closed_port = closed.local_addr().unwrap().port();
+    drop(closed);
+    let refused = failure(&guard, format!("http://127.0.0.1:{closed_port}")).await;
+    assert!(refused.contains("connection refused"), "{refused}");
+
+    // A server that is not Vault: a non-JSON 404 page.
+    let not_vault = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(404).set_body_string("<html>not here</html>"))
+        .mount(&not_vault)
+        .await;
+    let non_vault = failure(&guard, not_vault.uri()).await;
+    assert!(non_vault.contains("HTTP 404"), "{non_vault}");
+    assert!(
+        non_vault.contains("VAULT_ADDR points at Vault"),
+        "{non_vault}"
+    );
+    assert!(!non_vault.contains("not here"), "{non_vault}");
+
+    // A TLS server whose self-signed certificate nothing trusts.
+    let tls_port = untrusted_tls_listener().await;
+    let untrusted = failure(&guard, format!("https://127.0.0.1:{tls_port}")).await;
+    assert!(
+        untrusted.contains("TLS server certificate not trusted"),
+        "{untrusted}"
+    );
+
+    for error in [&refused, &non_vault, &untrusted] {
+        assert!(
+            error.contains("Failed to read FERRUM_TEST from Vault"),
+            "{error}"
+        );
+    }
+}
+
+/// Accept TLS handshakes with a fresh self-signed certificate for 127.0.0.1.
+async fn untrusted_tls_listener() -> u16 {
+    use std::sync::Arc;
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+
+    let certified = rcgen::generate_simple_self_signed(vec!["127.0.0.1".to_string()])
+        .expect("self-signed certificate");
+    let certs: Vec<CertificateDer<'static>> = vec![certified.cert.der().clone()];
+    let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+        certified.signing_key.serialize_der(),
+    ));
+    let config = rustls::ServerConfig::builder_with_provider(Arc::new(
+        rustls::crypto::ring::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .expect("TLS protocol versions")
+    .with_no_client_auth()
+    .with_single_cert(certs, key)
+    .expect("TLS server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind TLS listener");
+    let port = listener.local_addr().expect("TLS listener addr").port();
+    tokio::spawn(async move {
+        while let Ok((stream, _)) = listener.accept().await {
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let _ = acceptor.accept(stream).await;
+            });
+        }
+    });
+    port
+}
