@@ -189,6 +189,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The message now starts with the calling plugin's name
   (`ai_semantic_cache: \`redis_url\` is required when \`sync_mode=redis\``).
 
+- **An omitted plugin `config` is the documented empty object, not `null`
+  (#7745).** `POST /plugins/config`, `PUT`, batch and file-mode
+  `plugin_configs` entries that left out `config` were admitted as
+  `config: null`, so every object-only plugin (for example `key_auth`,
+  `jwt_auth`, `grpc_web`, `sse`, `response_caching`) answered `400 config must
+  be an object` to a body `openapi.yaml` accepts, and null-tolerant plugins
+  stored and returned `config: null` instead of the documented `default: {}`.
+  An omitted `config` now deserializes to `{}`, except for plugins whose
+  schema requires `config` (for example `request_termination`, where `{}`
+  means "answer every request with `503`"): those keep refusing the omission.
+  An explicit `config: null`, including rows already stored with `null`, keeps
+  its meaning and loads as before. The OpenAPI branches of `a2a_gateway`,
+  `api_chargeback`, `body_validator`, `cors`, `graphql`, `grpc_deadline`,
+  `grpc_method_router`, `request_transformer` and `response_transformer`,
+  whose `{}` is not a valid config, and of `mesh_outbound_registry`, whose
+  `{}` admits no egress destination, now declare `config` required, so the
+  document refuses the omission the gateway refuses.
+
 - **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
   validation are refused instead of served without it.** Ferrum does not
   implement Gateway-level frontend client certificate validation. A Gateway

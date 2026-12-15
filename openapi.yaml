@@ -14237,7 +14237,10 @@ components:
             restricted.
             May be JSON `null` when the
             selected plugin's schema permits it (for example `stdout_logging`);
-            object-only plugins still reject null while enabled. Resource-level
+            object-only plugins still reject null while enabled. An omitted
+            `config` is the empty object `{}` (the default above), except for
+            plugins whose branch below requires `config` while enabled: for
+            them an omission is refused, never defaulted. Resource-level
             size and depth constraints are always validated. Plugin-specific
             construction schemas in this document apply only when `enabled` is
             true or omitted (`POST` defaults `enabled` to true), matching admin
@@ -14532,6 +14535,7 @@ components:
                     plugin_name:
                       const: mesh_outbound_registry
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/MeshOutboundRegistryConfig"
@@ -14550,6 +14554,7 @@ components:
                     plugin_name:
                       const: cors
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/CorsConfig"
@@ -14628,6 +14633,7 @@ components:
                     plugin_name:
                       const: request_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/RequestTransformerConfig"
@@ -14637,6 +14643,7 @@ components:
                     plugin_name:
                       const: response_transformer
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ResponseTransformerConfig"
@@ -14656,6 +14663,7 @@ components:
                     plugin_name:
                       const: graphql
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GraphqlConfig"
@@ -14665,6 +14673,7 @@ components:
                     plugin_name:
                       const: grpc_method_router
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcMethodRouterConfig"
@@ -14674,6 +14683,7 @@ components:
                     plugin_name:
                       const: grpc_deadline
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/GrpcDeadlineConfig"
@@ -14731,6 +14741,7 @@ components:
                     plugin_name:
                       const: body_validator
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/BodyValidatorConfig"
@@ -14946,6 +14957,7 @@ components:
                     plugin_name:
                       const: a2a_gateway
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/A2aGatewayConfig"
@@ -15090,6 +15102,7 @@ components:
                     plugin_name:
                       const: api_chargeback
                 then:
+                  required: [config]
                   properties:
                     config:
                       $ref: "#/components/schemas/ApiChargebackConfig"

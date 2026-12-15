@@ -3167,6 +3167,7 @@ const EXPECTED_OBJECT_ADMISSION_FIELDS: &[&str] = &[
     "src/config/types.rs:HealthCheckConfig.active",
     "src/config/types.rs:HealthCheckConfig.passive",
     "src/config/types.rs:PluginConfig.trigger",
+    "src/config/types.rs:PluginConfigWire.trigger",
     "src/config/types.rs:Proxy.circuit_breaker",
     "src/config/types.rs:Proxy.retry",
     "src/config/types.rs:Proxy.stream_match",
