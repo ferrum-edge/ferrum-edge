@@ -1181,6 +1181,32 @@ pub struct RemoteDiscoveryManager {
     /// discovery credential, so every reconcile does not repeat the warning.
     /// Cleared for a cluster once it starts or is no longer declared.
     credential_warned: HashSet<String>,
+    /// Declared clusters the last reconcile refused to poll, with the reason
+    /// and the value it judged (issue #7769). A refusal is warned once and
+    /// logged at DEBUG on later reconciles while it persists; an entry leaves
+    /// the set as soon as a reconcile no longer observes it (the cluster left
+    /// the config, became eligible, or changed the judged value), so a refusal
+    /// that recurs later is warned again.
+    skip_warned: HashSet<RemoteClusterSkip>,
+}
+
+/// Why a declared remote cluster is not polled for endpoint discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum RemoteClusterSkipReason {
+    NoFederatedTrust,
+    InvalidControlPlaneUrl,
+    TargetCap,
+}
+
+/// One observed refusal: the declared cluster, the reason, and the value the
+/// reason judged (trust domain or `control_plane_url`), so a changed but still
+/// refused value is reported again. The value is kept for comparison only and
+/// is never logged from here.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct RemoteClusterSkip {
+    cluster: String,
+    reason: RemoteClusterSkipReason,
+    judged: String,
 }
 
 impl RemoteDiscoveryManager {
@@ -1200,6 +1226,7 @@ impl RemoteDiscoveryManager {
             credentials: std::sync::Arc::new(std::collections::HashMap::new()),
             revision_gates: HashMap::new(),
             credential_warned: HashSet::new(),
+            skip_warned: HashSet::new(),
         }
     }
 
@@ -1228,6 +1255,7 @@ impl RemoteDiscoveryManager {
             self.stop_all(true);
             self.revision_gates.clear();
             self.credential_warned.clear();
+            self.skip_warned.clear();
             return;
         };
         // Ordering state belongs to the declared remote-cluster identity, not
@@ -1244,11 +1272,16 @@ impl RemoteDiscoveryManager {
             .retain(|name, _| declared_names.contains(name.as_str()));
         self.credential_warned
             .retain(|name| declared_names.contains(name.as_str()));
-        let targets = poll_targets_for_multi_cluster_with_posture(
+        // Reconciles run on every discovery poll, federation poll and slice
+        // change, so a refusal is warned once and then kept at DEBUG while it
+        // persists (issue #7769).
+        let (targets, observed_skips) = poll_targets_for_multi_cluster_reporting(
             multi_cluster,
             &trust_bundle_domains,
             config.production_mode,
+            &self.skip_warned,
         );
+        self.skip_warned = observed_skips;
         if targets.is_empty() {
             self.stop_all(true);
             debug!("No remote clusters eligible for endpoint discovery; pollers stopped");
@@ -1590,11 +1623,41 @@ fn poll_targets_for_multi_cluster(
     poll_targets_for_multi_cluster_with_posture(multi_cluster, trust_bundle_domains, false)
 }
 
+#[cfg(test)]
 fn poll_targets_for_multi_cluster_with_posture(
     multi_cluster: &MultiClusterConfig,
     trust_bundle_domains: &std::collections::HashSet<TrustDomain>,
     production_mode: bool,
 ) -> Vec<RemoteClusterPollTarget> {
+    poll_targets_for_multi_cluster_reporting(
+        multi_cluster,
+        trust_bundle_domains,
+        production_mode,
+        &HashSet::new(),
+    )
+    .0
+}
+
+/// The remote clusters eligible for endpoint discovery under the given
+/// production posture, plus every refusal observed on the way. A refusal
+/// already in `already_warned` is logged at DEBUG instead of WARN.
+fn poll_targets_for_multi_cluster_reporting(
+    multi_cluster: &MultiClusterConfig,
+    trust_bundle_domains: &std::collections::HashSet<TrustDomain>,
+    production_mode: bool,
+    already_warned: &HashSet<RemoteClusterSkip>,
+) -> (Vec<RemoteClusterPollTarget>, HashSet<RemoteClusterSkip>) {
+    let mut observed = HashSet::new();
+    let mut first_sight = |cluster: &str, reason: RemoteClusterSkipReason, judged: &str| {
+        let skip = RemoteClusterSkip {
+            cluster: cluster.to_string(),
+            reason,
+            judged: judged.to_string(),
+        };
+        let first = !already_warned.contains(&skip);
+        observed.insert(skip);
+        first
+    };
     let mut targets = Vec::with_capacity(
         multi_cluster
             .remote_clusters
@@ -1609,29 +1672,60 @@ fn poll_targets_for_multi_cluster_with_posture(
             continue;
         }
         if !trust_bundle_domains.contains(&remote.trust_domain) {
-            warn!(
-                cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
-                trust_domain = %crate::startup::sanitize_startup_scalar(&remote.trust_domain),
-                "Skipping remote-cluster discovery: no federated trust bundle for the remote \
-                 trust domain (cross-cluster discovery is fail-closed). Configure trust \
-                 federation for this cluster first."
-            );
+            if first_sight(
+                &remote.name,
+                RemoteClusterSkipReason::NoFederatedTrust,
+                remote.trust_domain.as_str(),
+            ) {
+                warn!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    trust_domain = %crate::startup::sanitize_startup_scalar(&remote.trust_domain),
+                    "Skipping remote-cluster discovery: no federated trust bundle for the remote \
+                     trust domain (cross-cluster discovery is fail-closed). Configure trust \
+                     federation for this cluster first."
+                );
+            } else {
+                debug!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    "Still skipping remote-cluster discovery: no federated trust bundle for the \
+                     remote trust domain"
+                );
+            }
             continue;
         }
         if let Err(err) = validate_control_plane_url_with_posture(url, production_mode) {
-            warn!(
-                cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
-                error = %crate::startup::sanitize_startup_cause(&err, &[]),
-                "Dropping remote-cluster control_plane_url that failed validation"
-            );
+            if first_sight(
+                &remote.name,
+                RemoteClusterSkipReason::InvalidControlPlaneUrl,
+                url,
+            ) {
+                warn!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    error = %crate::startup::sanitize_startup_cause(&err, &[]),
+                    "Dropping remote-cluster control_plane_url that failed validation"
+                );
+            } else {
+                debug!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    "Still dropping remote-cluster control_plane_url that failed validation"
+                );
+            }
             continue;
         }
         if targets.len() >= MAX_MESH_REMOTE_CLUSTERS {
-            warn!(
-                cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
-                max_remote_clusters = MAX_MESH_REMOTE_CLUSTERS,
-                "Skipping remote-cluster discovery beyond remote-cluster target cap"
-            );
+            if first_sight(&remote.name, RemoteClusterSkipReason::TargetCap, "") {
+                warn!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    max_remote_clusters = MAX_MESH_REMOTE_CLUSTERS,
+                    "Skipping remote-cluster discovery beyond remote-cluster target cap"
+                );
+            } else {
+                debug!(
+                    cluster = %crate::startup::sanitize_startup_scalar(&remote.name),
+                    max_remote_clusters = MAX_MESH_REMOTE_CLUSTERS,
+                    "Still skipping remote-cluster discovery beyond remote-cluster target cap"
+                );
+            }
             continue;
         }
         targets.push(RemoteClusterPollTarget {
@@ -1644,7 +1738,7 @@ fn poll_targets_for_multi_cluster_with_posture(
             credential_ref: remote.discovery_credential_ref.clone(),
         });
     }
-    targets
+    (targets, observed)
 }
 
 /// Normalize a `control_plane_url` for dialing.

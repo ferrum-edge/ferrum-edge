@@ -863,7 +863,7 @@ impl<'a> GatewayApiStatusIndexes<'a> {
 
 /// Backend Service `(namespace, name)` targets named by an HTTP-family route.
 ///
-/// Mirrors [`route_unresolved_backend_ref_reason`]'s traversal: core-group
+/// Mirrors [`route_unresolved_backend_ref`]'s traversal: core-group
 /// `Service` kind only, zero-weight refs skipped (they receive no traffic, so a
 /// policy on them is not effective for this Gateway).
 fn route_backend_service_targets(route: &K8sObject) -> Vec<(&str, &str)> {
@@ -2761,9 +2761,11 @@ fn route_status(
         match result {
             Ok(_) => {
                 let programmed = !materialized_parent_refs.is_empty();
-                let unresolved_refs_reason = route_unresolved_backend_ref_reason(object, indexes);
-                let resolved_refs = unresolved_refs_reason.is_none();
-                let resolved_refs_reason = unresolved_refs_reason.unwrap_or("ResolvedRefs");
+                let unresolved_ref = route_unresolved_backend_ref(object, indexes);
+                let resolved_refs = unresolved_ref.is_none();
+                let resolved_refs_reason = unresolved_ref
+                    .as_ref()
+                    .map_or("ResolvedRefs", |unresolved| unresolved.reason);
                 (
                     true,
                     resolved_refs,
@@ -2771,9 +2773,19 @@ fn route_status(
                     if programmed { "Accepted" } else { "NoRules" },
                     resolved_refs_reason,
                     if !resolved_refs {
-                        format!(
-                            "Ferrum accepted this route but could not resolve all backendRefs: {resolved_refs_reason}"
-                        )
+                        // The reason alone cannot tell a missing ReferenceGrant
+                        // from an EndpointSlice attribution refusal (issue
+                        // #7806), so the message names the cause.
+                        match unresolved_ref.and_then(|unresolved| unresolved.detail) {
+                            Some(detail) => format!(
+                                "Ferrum accepted this route but could not resolve all \
+                                 backendRefs: {resolved_refs_reason}: {detail}"
+                            ),
+                            None => format!(
+                                "Ferrum accepted this route but could not resolve all \
+                                 backendRefs: {resolved_refs_reason}"
+                            ),
+                        }
                     } else if programmed {
                         "Ferrum accepted and programmed this route".to_string()
                     } else {
@@ -2823,10 +2835,21 @@ fn route_status(
                     // which would report a well-formed object as malformed.
                     // Reference resolution is independent of the unsupported
                     // field, so it is still reported on its own terms.
-                    let unresolved_refs_reason =
-                        route_unresolved_backend_ref_reason(object, indexes);
-                    let resolved_refs = unresolved_refs_reason.is_none();
-                    let resolved_refs_reason = unresolved_refs_reason.unwrap_or("ResolvedRefs");
+                    let unresolved_ref = route_unresolved_backend_ref(object, indexes);
+                    let resolved_refs = unresolved_ref.is_none();
+                    let resolved_refs_reason = unresolved_ref
+                        .as_ref()
+                        .map_or("ResolvedRefs", |unresolved| unresolved.reason);
+                    // Name the unresolved backendRef's cause too (issue #7806).
+                    let unresolved_detail = unresolved_ref
+                        .and_then(|unresolved| unresolved.detail)
+                        .map(|detail| {
+                            format!(
+                                "; could not resolve all backendRefs: \
+                                 {resolved_refs_reason}: {detail}"
+                            )
+                        })
+                        .unwrap_or_default();
                     (
                         false,
                         resolved_refs,
@@ -2837,7 +2860,9 @@ fn route_status(
                             "UnsupportedValue"
                         },
                         resolved_refs_reason,
-                        format!("Ferrum does not implement this route shape: {error}"),
+                        format!(
+                            "Ferrum does not implement this route shape: {error}{unresolved_detail}"
+                        ),
                     )
                 } else {
                     (
@@ -3765,16 +3790,41 @@ fn gamma_service_parent_status(
         .and_then(Value::as_str)
         .unwrap_or(&object.metadata.namespace);
     let producer_parent = parent_namespace == object.metadata.namespace;
-    let (resolved_refs, resolved_refs_reason) = match result {
-        Ok(_) => match route_unresolved_backend_ref_reason_with_grant_policy(
-            object,
-            indexes,
-            producer_parent,
-        ) {
-            Some(reason) => (false, reason),
-            None => (true, "ResolvedRefs"),
-        },
-        Err(_) => (verdict.resolved_refs, verdict.resolved_refs_reason),
+    let (resolved_refs, resolved_refs_reason, resolved_refs_detail) = match result {
+        Ok(_) => {
+            match route_unresolved_backend_ref_with_grant_policy(object, indexes, producer_parent) {
+                Some(unresolved) => (false, unresolved.reason, unresolved.detail),
+                None => (true, "ResolvedRefs", None),
+            }
+        }
+        // A route refused for its shape still reports its backendRefs on
+        // their own terms, under this parent's grant policy (issue #7806).
+        Err(error) if error_is_unsupported_shape(error) || error_is_incompatible_filters(error) => {
+            match route_unresolved_backend_ref_with_grant_policy(object, indexes, producer_parent) {
+                Some(unresolved) => (false, unresolved.reason, unresolved.detail),
+                None => (true, "ResolvedRefs", None),
+            }
+        }
+        Err(_) => (verdict.resolved_refs, verdict.resolved_refs_reason, None),
+    };
+    // The route-wide message for a shape refusal judged backendRefs with a
+    // grant required; this parent's verdict above may differ (a consumer
+    // route needs no grant), so every condition of it uses this instead.
+    let shape_error_message = match result {
+        Err(error) if error_is_unsupported_shape(error) || error_is_incompatible_filters(error) => {
+            Some(match (resolved_refs, resolved_refs_detail.as_deref()) {
+                (true, _) => format!("Ferrum does not implement this route shape: {error}"),
+                (false, Some(detail)) => format!(
+                    "Ferrum does not implement this route shape: {error}; could not resolve all \
+                     backendRefs: {resolved_refs_reason}: {detail}"
+                ),
+                (false, None) => format!(
+                    "Ferrum does not implement this route shape: {error}; could not resolve all \
+                     backendRefs: {resolved_refs_reason}"
+                ),
+            })
+        }
+        _ => None,
     };
     let existing = existing_parent_status_for_controller(
         &object.status,
@@ -3798,14 +3848,18 @@ fn gamma_service_parent_status(
         Err(_) => (
             verdict.accepted,
             verdict.accepted_reason.to_string(),
-            verdict.message.to_string(),
+            shape_error_message
+                .clone()
+                .unwrap_or_else(|| verdict.message.to_string()),
             false,
-            if verdict.resolved_refs {
+            if resolved_refs {
                 "TranslationFailed".to_string()
             } else {
-                verdict.resolved_refs_reason.to_string()
+                resolved_refs_reason.to_string()
             },
-            verdict.message.to_string(),
+            shape_error_message
+                .clone()
+                .unwrap_or_else(|| verdict.message.to_string()),
             None,
         ),
         Ok(translation) => match translation.gamma_route_parents.get(&key) {
@@ -3901,10 +3955,20 @@ fn gamma_service_parent_status(
     let resolved_refs_message = if resolved_refs {
         "All backendRefs accepted by Ferrum".to_string()
     } else if result.is_ok() {
-        format!(
-            "Ferrum accepted this route but could not resolve all backendRefs: \
-             {resolved_refs_reason}"
-        )
+        // Name the cause: the reason alone cannot tell a missing
+        // ReferenceGrant from an EndpointSlice attribution refusal (#7806).
+        match resolved_refs_detail {
+            Some(detail) => format!(
+                "Ferrum accepted this route but could not resolve all backendRefs: \
+                 {resolved_refs_reason}: {detail}"
+            ),
+            None => format!(
+                "Ferrum accepted this route but could not resolve all backendRefs: \
+                 {resolved_refs_reason}"
+            ),
+        }
+    } else if let Some(message) = shape_error_message {
+        message
     } else {
         verdict.message.to_string()
     };
@@ -4352,23 +4416,26 @@ fn gateway_listener_programmed(
     )
 }
 
-fn route_unresolved_backend_ref_reason(
+/// The first unresolved non-zero-weight backendRef of a route, with its
+/// `ResolvedRefs` reason and, where the reason alone cannot tell causes apart,
+/// a detail for the condition message (issue #7806).
+fn route_unresolved_backend_ref(
     route: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
-) -> Option<&'static str> {
-    route_unresolved_backend_ref_reason_with_grant_policy(route, indexes, true)
+) -> Option<crate::config_sources::k8s::backend_ref::UnresolvedBackendRef> {
+    route_unresolved_backend_ref_with_grant_policy(route, indexes, true)
 }
 
-/// [`route_unresolved_backend_ref_reason`] with an explicit cross-namespace
+/// [`route_unresolved_backend_ref`] with an explicit cross-namespace
 /// ReferenceGrant policy. `false` is only for a GAMMA consumer route's Service
 /// parent, which translation admits without a grant (issue #7538).
-fn route_unresolved_backend_ref_reason_with_grant_policy(
+fn route_unresolved_backend_ref_with_grant_policy(
     route: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
     require_reference_grant: bool,
-) -> Option<&'static str> {
+) -> Option<crate::config_sources::k8s::backend_ref::UnresolvedBackendRef> {
     use crate::config_sources::k8s::backend_ref::{
-        BackendRefStatusInventory, unresolved_backend_ref_reason,
+        BackendRefStatusInventory, unresolved_backend_ref,
     };
 
     let inventory = BackendRefStatusInventory {
@@ -4390,7 +4457,7 @@ fn route_unresolved_backend_ref_reason_with_grant_policy(
         if backend_ref.get("weight").and_then(Value::as_u64) == Some(0) {
             continue;
         }
-        if let Some(reason) = unresolved_backend_ref_reason(
+        if let Some(reason) = unresolved_backend_ref(
             route,
             backend_ref,
             &inventory,

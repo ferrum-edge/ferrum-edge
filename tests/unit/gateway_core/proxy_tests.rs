@@ -6400,3 +6400,61 @@ fn hot_path_dispatch_work_is_done_once() {
     assert!(!hbone.contains("FERRUM_MESH_TOPOLOGY"));
     assert!(hbone.contains("&& state.node_waypoint_identity_resolver.is_some())"));
 }
+
+/// Issue #7778: an HTTP-family proxy bound to an upstream refuses when that
+/// upstream selects nothing, before the breaker is consulted, instead of
+/// falling back to its own `backend_host`. The H1/H2 handler (which also hands
+/// WebSocket and gRPC their target) and the HTTP/3 handler both carry the gate;
+/// HTTP/3 CONNECT-UDP, which selects nothing by design, is exempt.
+#[test]
+fn empty_upstream_selection_is_refused_before_the_breaker() {
+    fn compact(source: &str) -> String {
+        source.chars().filter(|c| !c.is_whitespace()).collect()
+    }
+    let proxy = compact(include_str!("../../../src/proxy/mod.rs"));
+    let gate = proxy
+        .find("ifproxy.upstream_id.is_some()&&upstream_target.is_none(){")
+        .expect("H1/H2 empty-upstream gate");
+    let breaker = proxy
+        .find("matchbackend_dispatch::check_circuit_breaker(&proxy,&state,upstream_target.as_deref())")
+        .expect("H1/H2 breaker admission");
+    assert!(gate < breaker);
+    let refusal = &proxy[gate..breaker];
+    assert!(refusal.contains("StatusCode::SERVICE_UNAVAILABLE"));
+    assert!(refusal.contains("Bytes::from_static(NO_UPSTREAM_TARGET_REJECT_BODY)"));
+    assert!(refusal.contains("returnOk(build_response_from_normalized_reject(reject));"));
+
+    let server = compact(include_str!("../../../src/http3/server.rs"));
+    assert!(server.contains(
+        "letno_upstream_target=!is_connect_udp_request&&proxy.upstream_id.is_some()&&upstream_target.is_none();"
+    ));
+    assert!(server.contains("}elseifno_upstream_target{Err(())}else{"));
+    assert!(server.contains("Bytes::from_static(crate::proxy::NO_UPSTREAM_TARGET_REJECT_BODY)"));
+
+    // Background dials follow the same rule: startup pool warmup and a
+    // mesh_route_dispatch rule that keeps the base upstream never fall back to
+    // the proxy's own backend_host.
+    assert!(proxy.contains(
+        "iftargets.is_empty()&&proxy.upstream_id.is_none()&&!proxy.backend_host.is_empty(){"
+    ));
+    let rule_probe = proxy
+        .find("fncollect_mesh_route_dispatch_rule_targets(")
+        .expect("mesh_route_dispatch capability probe collection");
+    let rule_probe = &proxy[rule_probe..];
+    let kept_upstream = rule_probe
+        .find("ifletSome(upstream_id)=effective_proxy.upstream_id.as_deref(){")
+        .expect("a rule that keeps the base upstream probes that upstream");
+    let backend_host_probe = rule_probe
+        .find("BackendCapabilityProbeTarget::from_proxy(&effective_proxy,None)")
+        .expect("direct backend probe");
+    assert!(kept_upstream < backend_host_probe);
+    assert!(rule_probe[kept_upstream..backend_host_probe].contains("return;"));
+
+    // Diagnostic references name the phase instead of `other`.
+    let diagnostic = compact(include_str!("../../../src/diagnostic_ref.rs"));
+    let registry = diagnostic
+        .find("constGATEWAY_REJECTION_PHASES:&[&str]=&[")
+        .expect("gateway rejection phase registry");
+    let registry_end = registry + diagnostic[registry..].find("];").expect("registry end");
+    assert!(diagnostic[registry..registry_end].contains("crate::proxy::NO_UPSTREAM_TARGET_PHASE,"));
+}

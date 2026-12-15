@@ -265,6 +265,26 @@ impl MeshValidateInventory {
     }
 }
 
+/// Run the slice-to-config preparation `run` applies to a localized mesh file
+/// before installing it (plugin injection, materialization, DestinationRule
+/// projection), discarding the result (issue #7766). This is where `run`
+/// refuses, for example, a DestinationRule `ISTIO_MUTUAL` that a CA backend
+/// cannot serve; without it `validate` passed a document `run` refuses. Binds
+/// nothing and starts no task.
+pub fn prepare_localized_slice_for_validate(
+    slice: &crate::modes::mesh::slice::MeshSlice,
+    runtime: &crate::modes::mesh::MeshRuntimeConfig,
+) -> Result<(), anyhow::Error> {
+    let empty_federation_snapshot = super::federation::FederationSnapshot::default();
+    super::gateway_config_from_mesh_slice_with_federation(
+        slice,
+        runtime,
+        Some(&empty_federation_snapshot),
+        None,
+    )
+    .map(|_| ())
+}
+
 /// Localized-slice load used only by `ferrum-edge validate`.
 ///
 /// Same parse → normalize → `from_gateway_config` pipeline as runtime file
