@@ -6163,3 +6163,72 @@ async fn native_protobuf_grpc_stays_out_of_scope() {
         );
     }
 }
+
+/// With the compatibility opt-out, a compressed or unreadable message whose
+/// frame boundaries are known is skipped, and the messages after it are still
+/// held to the policies.
+#[tokio::test]
+async fn native_grpc_json_compatibility_mode_still_evaluates_later_messages() {
+    let lenient = AiRequestGuard::new(&json!({
+        "blocked_models": ["evil"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+    let blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+
+    let mut compressed_then_blocked = grpc_frames(&[allowed, blocked]);
+    compressed_then_blocked[0] = 0x01;
+    let (result, _) = grpc_json_final_decision(&lenient, &compressed_then_blocked).await;
+    assert_reject_error(result, 400, "Model not allowed");
+
+    let (result, _) =
+        grpc_json_final_decision(&lenient, &grpc_frames(&[b"not json", blocked])).await;
+    assert_reject_error(result, 400, "Model not allowed");
+
+    let mut compressed_then_allowed = grpc_frames(&[allowed, allowed]);
+    compressed_then_allowed[0] = 0x01;
+    let (result, ctx) = grpc_json_final_decision(&lenient, &compressed_then_allowed).await;
+    assert_continue(result);
+    assert_eq!(uninspectable_reason(&ctx), Some("compressed_grpc_message"));
+}
+
+/// A native gRPC `+json` label written after `before_proxy` saw another label
+/// (a later header rewrite) is still frame-validated and evaluated in the
+/// final hook, because the backend reads the frames as JSON requests.
+#[tokio::test]
+async fn native_grpc_json_label_written_after_before_proxy_is_inspected() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+    let blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+
+    for (final_body, expect_reject) in [
+        (grpc_frames(&[blocked]), true),
+        (grpc_frames(&[allowed]), false),
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        let mut client_headers =
+            HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut client_headers).await);
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &grpc_json_headers(), &final_body)
+            .await;
+        if expect_reject {
+            assert_reject_error(result, 400, "Model not allowed");
+        } else {
+            assert_continue(result);
+        }
+    }
+
+    // Protobuf gRPC that stays protobuf is still out of scope.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, b"\x00\x00\x00\x00\x02\x08\x01")
+            .await,
+    );
+}

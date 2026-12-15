@@ -1183,42 +1183,61 @@ impl AiRequestGuard {
                     "gRPC request frame declares more bytes than the body carries".to_string()
                 });
             };
-            match header[0] {
-                0x00 => {}
-                0x01 => {
-                    return self.handle_uninspectable_body(
-                        ctx,
-                        "compressed_grpc_message",
-                        400,
-                        || "Compressed gRPC request message cannot be inspected".to_string(),
-                    );
-                }
+            rest = after_message;
+            // The frame boundaries are known from here on, so a message this
+            // hook cannot read is uninspectable on its own: under
+            // `fail_on_uninspectable_body: false` it is recorded and skipped,
+            // and the messages after it are still evaluated.
+            let uninspectable = match header[0] {
+                0x00 => self.inspect_grpc_json_message(ctx, message, &path_models),
+                0x01 => Some(self.handle_uninspectable_body(
+                    ctx,
+                    "compressed_grpc_message",
+                    400,
+                    || "Compressed gRPC request message cannot be inspected".to_string(),
+                )),
                 _ => {
                     return self.handle_uninspectable_body(ctx, "malformed_grpc_frames", 400, || {
                         "gRPC request frame carries a flag other than an uncompressed or compressed message"
                             .to_string()
                     });
                 }
-            }
-            rest = after_message;
-
-            if let Some(reason) = crate::util::json_dup_keys::slice_ambiguity(message) {
-                return self
-                    .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
-            }
-            let json: Value = match serde_json::from_slice(message) {
-                Ok(json) => json,
-                Err(err) => {
-                    return self.handle_uninspectable_body(ctx, "malformed_json", 400, || {
-                        format!("Malformed JSON gRPC request message cannot be inspected: {err}")
-                    });
-                }
             };
-            if let Err(rejection) = self.validate_final_body(&json, &path_models) {
-                return policy_reject(ctx, rejection, "final_request_body");
+            match uninspectable {
+                None | Some(PluginResult::Continue) => {}
+                Some(result) => return result,
             }
         }
         PluginResult::Continue
+    }
+
+    /// Evaluate one uncompressed native gRPC `+json` message: `None` when it
+    /// passes the policies, otherwise the uninspectable-body or policy
+    /// decision for it.
+    fn inspect_grpc_json_message(
+        &self,
+        ctx: &mut RequestContext,
+        message: &[u8],
+        path_models: &[String],
+    ) -> Option<PluginResult> {
+        if let Some(reason) = crate::util::json_dup_keys::slice_ambiguity(message) {
+            return Some(
+                self.handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string()),
+            );
+        }
+        let json: Value = match serde_json::from_slice(message) {
+            Ok(json) => json,
+            Err(err) => {
+                return Some(
+                    self.handle_uninspectable_body(ctx, "malformed_json", 400, || {
+                        format!("Malformed JSON gRPC request message cannot be inspected: {err}")
+                    }),
+                );
+            }
+        };
+        self.validate_final_body(&json, path_models)
+            .err()
+            .map(|rejection| policy_reject(ctx, rejection, "final_request_body"))
     }
 
     fn handle_uninspectable_body(
@@ -2920,7 +2939,9 @@ impl Plugin for AiRequestGuard {
     /// an ordinary body or deferring a compressed one. This hook then closes both
     /// post-transform gaps:
     ///
-    /// - If the marker is absent, the request was outside this guard's scope.
+    /// - If the marker is absent, the request was outside this guard's scope,
+    ///   unless the final label is a native gRPC `+json` label written after
+    ///   `before_proxy` (inspected as one).
     /// - If `Content-Encoding` is still non-identity, decompression did not
     ///   happen (no `compression` plugin, or it could not decode the body): the
     ///   body is still compressed and uninspectable — fail closed via
@@ -2939,9 +2960,21 @@ impl Plugin for AiRequestGuard {
     ) -> PluginResult {
         // Only act on requests THIS instance admitted into scope. The marker is
         // instance-specific, so co-located guard instances cannot consume each
-        // other's final validation work.
-        let Some(scope) = ctx.metadata.remove(&self.final_inspection_marker) else {
-            return PluginResult::Continue;
+        // other's final validation work. The one exception is a native gRPC
+        // `+json` label that a later plugin (a `request_transformer` header
+        // rule, which runs after this guard) wrote after `before_proxy` saw
+        // another label: the backend reads these frames as JSON requests, so
+        // they are frame-validated and evaluated like a client-sent `+json`
+        // request.
+        let scope = match ctx.metadata.remove(&self.final_inspection_marker) {
+            Some(scope) => scope,
+            None if ctx.method == "POST"
+                && request_body_scope(headers.get("content-type").map(String::as_str))
+                    == BodyScope::GrpcJson =>
+            {
+                MARKER_GRPC_JSON.to_string()
+            }
+            None => return PluginResult::Continue,
         };
 
         // The marker can only be set by `before_proxy` on a POST. Keep the method

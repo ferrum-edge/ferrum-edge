@@ -43,6 +43,10 @@ fn strict_and_lenient_utf8_documents_may_be_json() {
         format!("[{DOCUMENT}]"),
         "\"a root string\"".to_string(),
         "42".to_string(),
+        "-.5".to_string(),
+        "1.".to_string(),
+        "+1.5E-3".to_string(),
+        " 1e5 ".to_string(),
         "NaN".to_string(),
         format!("\u{feff}{DOCUMENT}"),
         format!("/* comment */{DOCUMENT}"),
@@ -114,6 +118,12 @@ fn ordinary_text_and_binary_uploads_are_not_json() {
         b"hello world",
         b"model=o3&prompt=hi",
         b"2024 report",
+        b"2026-12-15",
+        b"192.168.1.1",
+        b"1-2",
+        b"1e",
+        b".",
+        b"-",
         b"AAAAAAYKBGV2aWw=",
         b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR",
         b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00",
@@ -162,4 +172,18 @@ fn genuine_grpc_web_framing_is_exempt_only_under_a_grpc_web_label() {
         Some("application/grpc-web+json"),
         &wide
     ));
+}
+
+#[test]
+fn number_shaped_text_is_judged_by_number_shape() {
+    for text in ["2026-12-15", "192.168.1.1", "10.0.0.1-10.0.0.9", "1+1"] {
+        assert!(!may_be_json_document(text.as_bytes()), "{text:?}");
+        assert!(!may_be_json_document(&utf16le(text)), "UTF-16LE {text:?}");
+        assert!(!may_be_json_document(&utf32be(text)), "UTF-32BE {text:?}");
+    }
+    for text in ["42", "-0.5e+10", "1.", ".5"] {
+        assert!(may_be_json_document(text.as_bytes()), "{text:?}");
+        assert!(may_be_json_document(&utf16le(text)), "UTF-16LE {text:?}");
+        assert!(may_be_json_document(&utf32be(text)), "UTF-32BE {text:?}");
+    }
 }

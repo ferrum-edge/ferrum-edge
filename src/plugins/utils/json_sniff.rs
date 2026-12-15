@@ -545,13 +545,13 @@ fn is_wide_encoded_scalar(body: &[u8]) -> bool {
 /// Whether `text` is one root JSON number or literal surrounded only by ASCII
 /// whitespace (including `\v` and `\f`). Any other byte, NUL included, makes
 /// it false. Single pass, no allocation: the token is retained in a fixed
-/// buffer only as long as a literal can be.
+/// buffer only as long as a literal can be, and a number is checked for a
+/// number's shape as it streams ([`NumberShape`]).
 fn is_scalar_document(text: impl Iterator<Item = u8>) -> bool {
     const LONGEST_LITERAL: usize = 9;
     let mut token = [0u8; LONGEST_LITERAL];
     let mut token_len = 0usize;
-    let mut numeric = true;
-    let mut has_digit = false;
+    let mut number = NumberShape::Start;
     // 0: leading whitespace, 1: inside the token, 2: trailing whitespace.
     let mut state = 0u8;
     for byte in text {
@@ -560,13 +560,12 @@ fn is_scalar_document(text: impl Iterator<Item = u8>) -> bool {
             (0 | 2, true) => {}
             (0 | 1, false) => {
                 state = 1;
-                has_digit |= byte.is_ascii_digit();
-                numeric &= matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E');
+                number = number.advance(byte);
                 if let Some(slot) = token.get_mut(token_len) {
                     *slot = byte;
                 }
                 token_len = token_len.saturating_add(1);
-                if !numeric && token_len > LONGEST_LITERAL {
+                if number == NumberShape::Invalid && token_len > LONGEST_LITERAL {
                     return false;
                 }
             }
@@ -577,21 +576,59 @@ fn is_scalar_document(text: impl Iterator<Item = u8>) -> bool {
     if token_len == 0 {
         return false;
     }
-    (numeric && has_digit) || token.get(..token_len).is_some_and(is_json_like_scalar)
+    number.is_complete() || token.get(..token_len).is_some_and(is_json_like_scalar)
 }
 
 /// A root JSON scalar other than a string, under strict or lenient spelling.
 fn is_json_like_scalar(text: &[u8]) -> bool {
-    if matches!(
+    matches!(
         text,
         b"true" | b"false" | b"null" | b"NaN" | b"Infinity" | b"-Infinity" | b"+Infinity"
-    ) {
-        return true;
+    ) || text
+        .iter()
+        .fold(NumberShape::Start, |shape, byte| shape.advance(*byte))
+        .is_complete()
+}
+
+/// Incremental recognizer for a decimal number as strict or lenient (JSON5)
+/// decoders spell it: an optional sign, digits with an optional fraction (a
+/// leading or trailing `.` allowed, never a bare `.`), and an optional
+/// exponent. Text that merely consists of number characters (`2026-12-15`,
+/// `192.168.1.1`) is not a number and must not make a prose body look like
+/// a JSON document.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NumberShape {
+    Start,
+    Sign,
+    Integer,
+    LeadingDot,
+    Fraction,
+    Exponent,
+    ExponentSign,
+    ExponentDigits,
+    Invalid,
+}
+
+impl NumberShape {
+    fn advance(self, byte: u8) -> Self {
+        match (self, byte) {
+            (Self::Start, b'+' | b'-') => Self::Sign,
+            (Self::Start | Self::Sign | Self::Integer, b'0'..=b'9') => Self::Integer,
+            (Self::Start | Self::Sign, b'.') => Self::LeadingDot,
+            (Self::Integer, b'.') => Self::Fraction,
+            (Self::LeadingDot | Self::Fraction, b'0'..=b'9') => Self::Fraction,
+            (Self::Integer | Self::Fraction, b'e' | b'E') => Self::Exponent,
+            (Self::Exponent, b'+' | b'-') => Self::ExponentSign,
+            (Self::Exponent | Self::ExponentSign | Self::ExponentDigits, b'0'..=b'9') => {
+                Self::ExponentDigits
+            }
+            _ => Self::Invalid,
+        }
     }
-    text.iter().any(u8::is_ascii_digit)
-        && text
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'+' | b'-' | b'.' | b'e' | b'E'))
+
+    fn is_complete(self) -> bool {
+        matches!(self, Self::Integer | Self::Fraction | Self::ExponentDigits)
+    }
 }
 
 /// `body` without its leading ASCII whitespace (including JSON5's `\v` and
