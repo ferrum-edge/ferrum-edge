@@ -1,16 +1,16 @@
 diff --git a/src/lib.rs b/src/lib.rs
-index 46df0115f..d43618457 100644
+index 67380b6..d75708b 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
-@@ -331,6 +331,19 @@ where
+@@ -355,6 +355,19 @@ where
          self.send.send_id()
      }
  }
-+
 +impl<B> h3::quic::SendStreamStopped for BidiStream<B>
 +where
 +    B: Buf + 'static,
 +{
++    // FERRUM PATCH 002: forward the send half's STOP_SENDING watch.
 +    fn stopped(
 +        &self,
 +    ) -> impl Future<Output = Result<Option<u64>, h3::quic::StreamErrorIncoming>> + Send + 'static
@@ -22,7 +22,7 @@ index 46df0115f..d43618457 100644
  impl<B> quic::SendStreamUnframed<B> for BidiStream<B>
  where
      B: Buf,
-@@ -518,6 +531,41 @@ where
+@@ -570,6 +583,41 @@ where
      }
  }
  
@@ -30,10 +30,10 @@ index 46df0115f..d43618457 100644
 +where
 +    B: Buf + 'static,
 +{
-+    /// FERRUM PATCH: expose Quinn's `&self` + `'static` `stopped()` so a server
-+    /// can observe peer STOP_SENDING without exclusive send-stream access.
-+    /// Return-position `impl Future` stays on stable Rust; associated-type
-+    /// `impl Trait` does not.
++    /// FERRUM PATCH 002: expose Quinn's `&self` + `'static` `stopped()` so a
++    /// server can observe peer STOP_SENDING without exclusive send-stream
++    /// access. Return-position `impl Future` stays on stable Rust;
++    /// associated-type `impl Trait` does not.
 +    fn stopped(
 +        &self,
 +    ) -> impl Future<Output = Result<Option<u64>, h3::quic::StreamErrorIncoming>> + Send + 'static

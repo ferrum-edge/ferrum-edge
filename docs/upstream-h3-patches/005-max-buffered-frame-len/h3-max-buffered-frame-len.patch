@@ -1,40 +1,38 @@
 diff --git a/h3/src/client/builder.rs b/h3/src/client/builder.rs
-index 5ae628d73..e000104d1 100644
+index 7d8982c..7e153b1 100644
 --- a/h3/src/client/builder.rs
 +++ b/h3/src/client/builder.rs
-@@ -88,6 +88,31 @@ impl Builder {
+@@ -93,6 +93,29 @@ impl Builder {
          self
      }
  
 +    /// Set the receive-side ceiling, in bytes, on the DECLARED payload length
-+    /// of a non-`DATA` frame.
++    /// of a HEADERS, PUSH_PROMISE, or SETTINGS frame (FERRUM PATCH 005).
 +    ///
-+    /// Non-`DATA` frames — HEADERS, SETTINGS, GOAWAY, PUSH_PROMISE, and every
-+    /// unknown type, which has to be buffered before it can be skipped — are
-+    /// accumulated whole before they can be interpreted. Without a ceiling a
-+    /// peer can declare a 2^62-1 payload and stream bytes until the process
-+    /// runs out of memory; QUIC flow control bounds only the bytes in flight,
-+    /// because every read re-grants credit.
++    /// Those frames are accumulated whole before they can be interpreted, so a
++    /// declared length is a buffer size; QUIC flow control bounds only the
++    /// bytes in flight, because every read re-grants credit. Upstream refuses
++    /// HEADERS and PUSH_PROMISE above 1 MiB and SETTINGS above 64 KiB; this
++    /// narrows that to the application's own header policy.
 +    ///
-+    /// A frame declaring more than `value` is refused as a connection error of
-+    /// type `H3_EXCESSIVE_LOAD` as soon as its type and length varints are
-+    /// decoded, before any payload byte is buffered.
++    /// A frame declaring more than the lower of the two is refused as a
++    /// connection error of type `H3_EXCESSIVE_LOAD` as soon as its type and
++    /// length varints are decoded, before any payload byte is buffered.
 +    ///
-+    /// `DATA` frames are streamed to the application and are deliberately NOT
-+    /// bounded by this value; bound request bodies with an application-level
-+    /// policy instead.
++    /// `DATA` frames are streamed to the application and unknown frames are
++    /// skipped without buffering, so neither is bounded by this value.
 +    ///
-+    /// Defaults to `FrameDecoder::UNBOUNDED_FRAME_LEN` (`u64::MAX`), which is
-+    /// stock upstream behaviour: no receive-side bound.
++    /// Defaults to `FrameDecoder::UNBOUNDED_FRAME_LEN` (`u64::MAX`): only the
++    /// upstream limits apply.
 +    pub fn max_buffered_frame_len(&mut self, value: u64) -> &mut Self {
 +        self.config.max_buffered_frame_len = value;
 +        self
 +    }
 +
-     /// Just like in HTTP/2, HTTP/3 also uses the concept of "grease"
-     /// to prevent potential interoperability issues in the future.
-     /// In HTTP/3, the concept of grease is used to ensure that the protocol can evolve
-@@ -131,6 +156,7 @@ impl Builder {
+     /// Set the maximum header size this client is willing to accept
+     ///
+     /// See [header size constraints] section of the specification for details.
+@@ -146,6 +169,7 @@ impl Builder {
              open,
              conn_state,
              max_field_section_size: self.config.settings.max_field_section_size,
@@ -43,32 +41,35 @@ index 5ae628d73..e000104d1 100644
              send_grease_frame: self.config.send_grease,
              _buf: PhantomData,
 diff --git a/h3/src/client/connection.rs b/h3/src/client/connection.rs
-index 4090d021b..874554b6d 100644
+index fa08c22..8006be8 100644
 --- a/h3/src/client/connection.rs
 +++ b/h3/src/client/connection.rs
-@@ -114,6 +114,9 @@ where
+@@ -114,6 +114,10 @@ where
      pub(super) open: T,
      pub(super) conn_state: Arc<SharedState>,
      pub(super) max_field_section_size: u64, // maximum size for a header we receive
-+    /// Receive-side ceiling on the declared payload length of a buffered
-+    /// non-`DATA` frame on response streams opened through this sender.
++    /// FERRUM PATCH 005: receive-side ceiling on the declared payload length
++    /// of a buffered HEADERS frame on response streams opened through this
++    /// sender.
 +    pub(super) max_buffered_frame_len: u64,
      // counts instances of SendRequest to close the connection when the last is dropped.
      pub(super) sender_count: Arc<AtomicUsize>,
      pub(super) _buf: PhantomData<fn(B)>,
-@@ -216,7 +219,10 @@ where
+@@ -214,9 +218,12 @@ where
+             .await
+             .map_err(|e| self.handle_quic_stream_error(e))?;
  
++        let mut frame_stream =
++            FrameStream::with_shared(BufRecvStream::new(stream), self.conn_state.clone());
++        frame_stream.set_max_buffered_frame_len(self.max_buffered_frame_len);
          let request_stream = RequestStream {
              inner: connection::RequestStream::new(
--                FrameStream::new(BufRecvStream::new(stream)),
-+                FrameStream::with_max_buffered_frame_len(
-+                    BufRecvStream::new(stream),
-+                    self.max_buffered_frame_len,
-+                ),
+-                FrameStream::with_shared(BufRecvStream::new(stream), self.conn_state.clone()),
++                frame_stream,
                  self.max_field_section_size,
                  self.conn_state.clone(),
                  self.send_grease_frame,
-@@ -241,6 +247,7 @@ where
+@@ -241,6 +248,7 @@ where
              conn_state: self.conn_state.clone(),
              open: self.open.clone(),
              max_field_section_size: self.max_field_section_size,
@@ -77,43 +78,45 @@ index 4090d021b..874554b6d 100644
              _buf: PhantomData,
              send_grease_frame: self.send_grease_frame,
 diff --git a/h3/src/config.rs b/h3/src/config.rs
-index c2a6fe647..fb86947ec 100644
+index 8ddcd4c..07791ee 100644
 --- a/h3/src/config.rs
 +++ b/h3/src/config.rs
-@@ -17,6 +17,23 @@ pub struct Config {
+@@ -20,6 +20,25 @@ pub struct Config {
  
-     /// HTTP/3 Settings
-     pub settings: Settings,
+     /// Maximum number of extension streams buffered awaiting a consumer.
+     pub(crate) max_buffered_extension_streams: usize,
 +
-+    /// Receive-side ceiling, in bytes, on the DECLARED payload length of a
-+    /// non-`DATA` frame on any stream of this connection.
++    /// FERRUM PATCH 005: receive-side ceiling, in bytes, on the DECLARED
++    /// payload length of a HEADERS, PUSH_PROMISE, or SETTINGS frame on any
++    /// stream of this connection.
 +    ///
-+    /// Non-`DATA` frames (HEADERS, SETTINGS, GOAWAY, PUSH_PROMISE, and every
-+    /// unknown type, which must be skipped) are accumulated whole before they
-+    /// can be interpreted, so an unbounded declared length is an unbounded
-+    /// buffer. QUIC flow control does not bound it: reading re-grants credit.
-+    /// A frame declaring more than this is refused as a connection error of
-+    /// type `H3_EXCESSIVE_LOAD` before a single payload byte is stored.
++    /// Those frames are accumulated whole before they can be interpreted, so
++    /// their declared length is a buffer size. QUIC flow control does not
++    /// bound it: reading re-grants credit. Upstream already refuses HEADERS
++    /// and PUSH_PROMISE above 1 MiB and SETTINGS above 64 KiB; this ceiling
++    /// narrows that to the application's own header policy. A frame declaring
++    /// more than the lower of the two is refused as a connection error of type
++    /// `H3_EXCESSIVE_LOAD` before a single payload byte is stored.
 +    ///
-+    /// `DATA` frames are streamed to the caller and are deliberately NOT
-+    /// bounded by this value.
++    /// `DATA` frames are streamed to the caller and unknown frames are skipped
++    /// without buffering, so neither is bounded by this value.
 +    ///
 +    /// Defaults to [`crate::frame::FrameDecoder::UNBOUNDED_FRAME_LEN`], which
-+    /// is stock upstream behaviour.
++    /// leaves only the upstream limits in force.
 +    pub(crate) max_buffered_frame_len: u64,
  }
  
  /// HTTP/3 Settings
-@@ -78,6 +95,8 @@ impl TryFrom<Config> for frame::Settings {
+@@ -80,6 +99,8 @@ impl TryFrom<Config> for frame::Settings {
+         let Config {
              send_grease,
-             #[cfg(test)]
-                 send_settings: _,
+             max_buffered_extension_streams: _,
 +            // Local receive policy, not a wire setting.
 +            max_buffered_frame_len: _,
+             #[cfg(test)]
+                 send_settings: _,
              settings:
-                 Settings {
-                     max_field_section_size,
-@@ -174,6 +193,7 @@ impl Default for Config {
+@@ -179,6 +200,7 @@ impl Default for Config {
              #[cfg(test)]
              send_settings: true,
              settings: Default::default(),
@@ -122,78 +125,56 @@ index c2a6fe647..fb86947ec 100644
      }
  }
 diff --git a/h3/src/connection.rs b/h3/src/connection.rs
-index cfbee8375..b9442697a 100644
+index 73be59c..99bdd83 100644
 --- a/h3/src/connection.rs
 +++ b/h3/src/connection.rs
-@@ -406,9 +406,12 @@ where
-                 .poll_accept_recv(cx)
-                 .map_err(|e| self.handle_connection_error(e))?
-             {
--                Poll::Ready(stream) => self
--                    .pending_recv_streams
--                    .push(Some(AcceptRecvStream::new(stream))),
-+                // The same receive-side ceiling covers unidirectional
-+                // streams: SETTINGS/GOAWAY on the peer control stream are
-+                // decoded by a FrameStream too (issue #4261).
-+                Poll::Ready(stream) => self.pending_recv_streams.push(Some(
-+                    AcceptRecvStream::new(stream, self.config.max_buffered_frame_len),
-+                )),
-                 Poll::Pending => break,
-             }
+@@ -405,8 +405,13 @@ where
+             .poll_accept_recv(cx)
+             .map_err(|e| self.handle_connection_error(e))?
+         {
+-            self.pending_recv_streams
+-                .push(Some(AcceptRecvStream::new(stream)))
++            // FERRUM PATCH 005: the same receive-side ceiling covers
++            // unidirectional streams: SETTINGS on the peer control stream is
++            // decoded by a FrameStream too (issue #4261).
++            self.pending_recv_streams.push(Some(AcceptRecvStream::new(
++                stream,
++                self.config.max_buffered_frame_len,
++            )))
          }
-diff --git a/h3/src/error/internal_error.rs b/h3/src/error/internal_error.rs
-index 419799393..c4b83c326 100644
---- a/h3/src/error/internal_error.rs
-+++ b/h3/src/error/internal_error.rs
-@@ -57,6 +57,21 @@ impl InternalConnectionError {
-             //# after the identified fields or a frame payload that terminates before
-             //# the end of the identified fields MUST be treated as a connection
-             //# error of type H3_FRAME_ERROR.
-+            //= https://www.rfc-editor.org/rfc/rfc9114#section-8.1
-+            //# H3_EXCESSIVE_LOAD (0x0107):  The endpoint detected that its peer is
-+            //#    exhibiting a behavior that might be generating excessive load.
-+            //
-+            // A non-DATA frame is accumulated whole before it can be decoded,
-+            // so a declared length above the receive-side ceiling is a
-+            // resource-exhaustion attempt, not a malformed frame. It is
-+            // refused on the declared length, before any payload is buffered.
-+            FrameProtocolError::ExceedsMaxBufferedFrameLen { ty, len, max } => InternalConnectionError {
-+                code: Code::H3_EXCESSIVE_LOAD,
-+                message: format!(
-+                    "frame 0x{:x} declared a payload of {} bytes, above the receive limit of {}",
-+                    ty, len, max
-+                ),
-+            },
-             FrameProtocolError::InvalidFrameValue | FrameProtocolError::Malformed => InternalConnectionError {
-                 code: Code::H3_FRAME_ERROR,
-                 message: "frame payload that contains additional bytes after the identified fields or a frame payload that terminates before the end of the identified fields".to_string(),
+ 
+         for stream in self.pending_recv_streams.iter_mut().filter(|s| s.is_some()) {
 diff --git a/h3/src/frame.rs b/h3/src/frame.rs
-index e859b4023..9173117fd 100644
+index e804301..a41fe23 100644
 --- a/h3/src/frame.rs
 +++ b/h3/src/frame.rs
-@@ -30,9 +30,20 @@ pub struct FrameStream<S, B> {
+@@ -48,6 +48,25 @@ impl<S, B> FrameStream<S, B> {
+         }
+     }
  
- impl<S, B> FrameStream<S, B> {
-     pub fn new(stream: BufRecvStream<S, B>) -> Self {
-+        Self::with_max_buffered_frame_len(stream, FrameDecoder::UNBOUNDED_FRAME_LEN)
-+    }
-+
-+    /// Build a [`FrameStream`] whose decoder refuses any non-`DATA` frame that
-+    /// declares more than `max_buffered_frame_len` payload bytes.
++    /// Build a [`FrameStream`] whose decoder refuses a HEADERS, PUSH_PROMISE,
++    /// or SETTINGS frame that declares more than `max_buffered_frame_len`
++    /// payload bytes (FERRUM PATCH 005).
 +    ///
 +    /// [`FrameDecoder::UNBOUNDED_FRAME_LEN`] reproduces [`FrameStream::new`].
 +    pub fn with_max_buffered_frame_len(
 +        stream: BufRecvStream<S, B>,
 +        max_buffered_frame_len: u64,
 +    ) -> Self {
-         Self {
-             stream,
--            decoder: FrameDecoder::default(),
-+            decoder: FrameDecoder::with_max_buffered_frame_len(max_buffered_frame_len),
-             remaining_data: 0,
-         }
++        let mut frame_stream = Self::new(stream);
++        frame_stream.set_max_buffered_frame_len(max_buffered_frame_len);
++        frame_stream
++    }
++
++    /// Install the receive-side buffered-frame ceiling (FERRUM PATCH 005).
++    pub(crate) fn set_max_buffered_frame_len(&mut self, max_buffered_frame_len: u64) {
++        self.decoder.max_buffered_frame_len = max_buffered_frame_len;
++    }
++
+     pub(crate) fn set_shared(&mut self, shared: Arc<SharedState>) {
+         self.shared = shared;
      }
-@@ -224,10 +235,11 @@ where
+@@ -261,10 +280,11 @@ where
  {
      pub(crate) fn split(self) -> (FrameStream<S::SendStream, B>, FrameStream<S::RecvStream, B>) {
          let (send, recv) = self.stream.split();
@@ -203,24 +184,24 @@ index e859b4023..9173117fd 100644
                  stream: send,
 -                decoder: FrameDecoder::default(),
 +                decoder: FrameDecoder::with_max_buffered_frame_len(max_buffered_frame_len),
-                 remaining_data: 0,
+                 remaining_data: Some(0),
+                 shared: self.shared.clone(),
              },
-             FrameStream {
-@@ -239,12 +251,39 @@ where
+@@ -278,13 +298,40 @@ where
      }
  }
  
 -#[derive(Default)]
  pub struct FrameDecoder {
      expected: Option<usize>,
-+    /// Receive-side ceiling on the DECLARED payload length of a non-`DATA`
-+    /// frame, which this decoder has to accumulate whole before it can be
-+    /// interpreted. Without it a peer can declare a 2^62-1 length and stream
-+    /// bytes into `BufList` forever: QUIC flow control caps bytes IN FLIGHT,
-+    /// and every poll here consumes from the stream and re-grants credit.
+     skip_remaining: u64,
++    /// FERRUM PATCH 005: receive-side ceiling on the DECLARED payload length
++    /// of a HEADERS, PUSH_PROMISE, or SETTINGS frame, which this decoder has
++    /// to accumulate whole before it can be interpreted. It narrows upstream's
++    /// fixed per-type limits to the application's header policy.
 +    ///
-+    /// Defaults to [`FrameDecoder::UNBOUNDED_FRAME_LEN`], which is stock
-+    /// upstream behaviour, so the bound only applies to callers that opt in.
++    /// Defaults to [`FrameDecoder::UNBOUNDED_FRAME_LEN`], which leaves only the
++    /// upstream limits in force.
 +    max_buffered_frame_len: u64,
 +}
 +
@@ -231,15 +212,16 @@ index e859b4023..9173117fd 100644
  }
  
  impl FrameDecoder {
-+    /// The ceiling value that applies no receive-side bound beyond what the
-+    /// platform can address.
++    /// The ceiling value that applies no receive-side bound beyond upstream's
++    /// fixed per-type limits.
 +    pub const UNBOUNDED_FRAME_LEN: u64 = u64::MAX;
 +
-+    /// Build a decoder that refuses any non-`DATA` frame declaring more than
-+    /// `max_buffered_frame_len` payload bytes.
++    /// Build a decoder that refuses a HEADERS, PUSH_PROMISE, or SETTINGS frame
++    /// declaring more than `max_buffered_frame_len` payload bytes.
 +    pub fn with_max_buffered_frame_len(max_buffered_frame_len: u64) -> Self {
 +        Self {
 +            expected: None,
++            skip_remaining: 0,
 +            max_buffered_frame_len,
 +        }
 +    }
@@ -247,57 +229,22 @@ index e859b4023..9173117fd 100644
      fn decode<B: Buf>(
          &mut self,
          src: &mut BufList<B>,
-@@ -264,7 +303,7 @@ impl FrameDecoder {
- 
-             let (pos, decoded) = {
+@@ -330,7 +377,7 @@ impl FrameDecoder {
+                     }
+                 }
                  let mut cur = src.cursor();
 -                let decoded = Frame::decode(&mut cur);
 +                let decoded = Frame::decode_bounded(&mut cur, self.max_buffered_frame_len);
                  (cur.position(), decoded)
              };
  
-@@ -316,6 +355,14 @@ impl FrameDecoder {
-                 Err(frame::FrameError::Malformed) => {
-                     return Err(FrameStreamError::Proto(FrameProtocolError::Malformed));
-                 }
-+                // Refused on the DECLARED length: `src` is left untouched and
-+                // `self.expected` is never set, so no further accumulation is
-+                // armed; payload bytes already in the chunk remain in `src`.
-+                Err(frame::FrameError::ExceedsMaxBufferedLen { ty, len, max }) => {
-+                    return Err(FrameStreamError::Proto(
-+                        FrameProtocolError::ExceedsMaxBufferedFrameLen { ty, len, max },
-+                    ));
-+                }
-             }
-         }
-     }
-@@ -338,6 +385,16 @@ pub enum FrameProtocolError {
-     Settings(SettingsError),
-     InvalidStreamId(InvalidStreamId),
-     InvalidPushId(InvalidPushId),
-+    /// A non-`DATA` frame declared more payload than the receive-side ceiling
-+    /// permits this decoder to buffer, or more than the platform can address.
-+    ExceedsMaxBufferedFrameLen {
-+        /// The frame type varint as received.
-+        ty: u64,
-+        /// The declared payload length as received.
-+        len: u64,
-+        /// The ceiling that was applied.
-+        max: u64,
-+    },
- }
- 
- #[cfg(test)]
-@@ -423,6 +480,162 @@ mod tests {
-         assert_matches!(decoder.decode(&mut buf), Ok(None));
+@@ -525,6 +572,153 @@ mod tests {
+         assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
      }
  
 +    // ---------------------------------------------------------------
-+    // Receive-side buffered non-DATA frame ceiling (Ferrum patch 005)
++    // Receive-side buffered-frame ceiling (Ferrum patch 005)
 +    // ---------------------------------------------------------------
-+
-+    /// Largest length a QUIC variable-length integer can carry.
-+    const QUIC_VARINT_MAX: u64 = (1 << 62) - 1;
 +
 +    const FRAME_TYPE_DATA: u64 = 0x00;
 +    const FRAME_TYPE_HEADERS: u64 = 0x01;
@@ -306,10 +253,10 @@ index e859b4023..9173117fd 100644
 +    const FRAME_TYPE_UNKNOWN: u64 = 0x21;
 +
 +    /// Encode only a frame header: the type varint followed by a DECLARED
-+    /// payload length. No payload byte follows, which is exactly the attacker
-+    /// shape — declare an enormous frame, then stream bytes forever.
-+    fn declared_frame_header(ty: u64, len: u64) -> BytesMut {
-+        use crate::proto::varint::BufMutExt;
++    /// payload length. No payload byte follows, which is the attacker shape:
++    /// declare a large frame, then stream bytes into it.
++    fn ferrum_declared_frame_header(ty: u64, len: u64) -> BytesMut {
++        use crate::proto::varint::BufMutExt as _;
 +
 +        let mut buf = BytesMut::with_capacity(32);
 +        buf.write_var(ty);
@@ -317,76 +264,72 @@ index e859b4023..9173117fd 100644
 +        buf
 +    }
 +
-+    /// A HEADERS frame whose DECLARED length is above the ceiling must be
-+    /// refused the moment its length varint is decoded: no payload byte is
-+    /// buffered, the source buffer is left untouched, and no accumulation
++    /// A HEADERS frame whose declared length is above the configured ceiling,
++    /// but well inside upstream's fixed 1 MiB limit, is refused the moment its
++    /// length varint is decoded: nothing is consumed and no accumulation
 +    /// target is armed.
 +    #[test]
-+    fn oversized_declared_headers_frame_is_refused_without_buffering() {
-+        let header = declared_frame_header(FRAME_TYPE_HEADERS, QUIC_VARINT_MAX);
++    fn ferrum_max_buffered_frame_len_refuses_declared_headers_before_buffering() {
++        let header = ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024);
 +        let header_len = header.len();
 +        let mut buf = BufList::from(header);
 +
 +        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
-+            Err(FrameStreamError::Proto(
-+                FrameProtocolError::ExceedsMaxBufferedFrameLen {
-+                    ty: FRAME_TYPE_HEADERS,
-+                    len: QUIC_VARINT_MAX,
-+                    max: 16_384,
-+                }
-+            ))
++            decode(&mut decoder, &mut buf),
++            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
 +        );
-+        // Nothing was consumed and, crucially, nothing was retained: the
-+        // decoder did not arm `expected`, so `FrameStream` will not keep
-+        // pulling QUIC chunks into its `BufList` waiting for the payload.
 +        assert_eq!(buf.remaining(), header_len);
 +        assert_eq!(decoder.expected, None);
 +    }
 +
-+    /// Same refusal on the peer control stream, where SETTINGS and GOAWAY are
-+    /// decoded by an identically bounded `FrameDecoder`.
++    /// The same declared length parks on the payload under the stock decoder,
++    /// so the refusal above is the configured ceiling and not upstream's limit.
 +    #[test]
-+    fn oversized_declared_settings_frame_is_refused_without_buffering() {
-+        let mut buf = BufList::from(declared_frame_header(FRAME_TYPE_SETTINGS, 1 << 40));
++    fn ferrum_default_frame_decoder_keeps_upstream_limits_only() {
++        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024));
++
++        let mut decoder = FrameDecoder::default();
++
++        assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
++        assert!(decoder.expected.is_some());
++    }
++
++    /// SETTINGS on the peer control stream is decoded under the same ceiling.
++    #[test]
++    fn ferrum_max_buffered_frame_len_refuses_declared_settings_before_buffering() {
++        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_SETTINGS, 8 * 1024));
 +
 +        let mut decoder = FrameDecoder::with_max_buffered_frame_len(4096);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
-+            Err(FrameStreamError::Proto(
-+                FrameProtocolError::ExceedsMaxBufferedFrameLen { .. }
-+            ))
++            decode(&mut decoder, &mut buf),
++            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
 +        );
 +        assert_eq!(decoder.expected, None);
 +    }
 +
-+    /// The unknown-frame skip arm is reached only AFTER the whole payload is
-+    /// buffered, so an oversized unknown frame must be refused too rather than
-+    /// accumulated merely to be discarded.
++    /// The ceiling only narrows upstream's limit: a configured value above
++    /// 1 MiB still refuses a HEADERS frame upstream refuses.
 +    #[test]
-+    fn oversized_declared_unknown_frame_is_refused_rather_than_buffered_to_skip() {
-+        let mut buf = BufList::from(declared_frame_header(FRAME_TYPE_UNKNOWN, QUIC_VARINT_MAX));
++    fn ferrum_max_buffered_frame_len_never_widens_the_upstream_limit() {
++        let mut buf = BufList::from(ferrum_declared_frame_header(
++            FRAME_TYPE_HEADERS,
++            1024 * 1024 + 1,
++        ));
 +
-+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(64 * 1024);
++        let mut decoder = FrameDecoder::with_max_buffered_frame_len(u64::MAX);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
-+            Err(FrameStreamError::Proto(
-+                FrameProtocolError::ExceedsMaxBufferedFrameLen {
-+                    ty: FRAME_TYPE_UNKNOWN,
-+                    ..
-+                }
-+            ))
++            decode(&mut decoder, &mut buf),
++            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
 +        );
-+        assert_eq!(decoder.expected, None);
 +    }
 +
 +    /// A declared length exactly AT the ceiling is legal and still decodes.
 +    #[test]
-+    fn headers_frame_at_the_max_buffered_frame_len_is_accepted() {
++    fn ferrum_headers_frame_at_the_max_buffered_frame_len_is_accepted() {
 +        const CAP: usize = 1024;
 +
 +        let mut buf = BytesMut::with_capacity(CAP + 16);
@@ -396,14 +339,14 @@ index e859b4023..9173117fd 100644
 +        let mut decoder = FrameDecoder::with_max_buffered_frame_len(CAP as u64);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
++            decode(&mut decoder, &mut buf),
 +            Ok(Some(Frame::Headers(payload))) if payload.len() == CAP
 +        );
 +    }
 +
 +    /// One byte over the ceiling is refused, so the bound is exact.
 +    #[test]
-+    fn headers_frame_one_byte_over_the_max_buffered_frame_len_is_refused() {
++    fn ferrum_headers_frame_one_byte_over_the_max_buffered_frame_len_is_refused() {
 +        const CAP: usize = 1024;
 +
 +        let mut buf = BytesMut::with_capacity(CAP + 16);
@@ -413,56 +356,53 @@ index e859b4023..9173117fd 100644
 +        let mut decoder = FrameDecoder::with_max_buffered_frame_len(CAP as u64);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
-+            Err(FrameStreamError::Proto(
-+                FrameProtocolError::ExceedsMaxBufferedFrameLen { .. }
-+            ))
++            decode(&mut decoder, &mut buf),
++            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
 +        );
 +    }
 +
 +    /// DATA payloads are streamed to the caller, never accumulated by the
-+    /// decoder, so a request body far larger than the header ceiling must keep
-+    /// flowing. Bounding it here would break every large upload.
++    /// decoder, so a body far larger than the header ceiling keeps flowing.
 +    #[test]
-+    fn data_frame_length_is_not_bounded_by_max_buffered_frame_len() {
++    fn ferrum_data_frame_length_is_not_bounded_by_max_buffered_frame_len() {
 +        let declared: u64 = 64 * 1024 * 1024;
-+        let mut buf = BufList::from(declared_frame_header(FRAME_TYPE_DATA, declared));
++        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_DATA, declared));
 +
 +        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
 +
 +        assert_matches!(
-+            decoder.decode(&mut buf),
-+            Ok(Some(Frame::Data(PayloadLen(len)))) if len as u64 == declared
++            decode(&mut decoder, &mut buf),
++            Ok(Some(Frame::Data(PayloadLen(len)))) if len == declared
 +        );
 +    }
 +
-+    /// The bound is opt-in: a default decoder reproduces stock upstream
-+    /// behaviour, parking on the declared length instead of erroring.
++    /// Unknown frames are skipped without buffering (upstream's streaming
++    /// skip), so the ceiling does not apply to them.
 +    #[test]
-+    fn default_frame_decoder_keeps_unbounded_upstream_behaviour() {
-+        let mut buf = BufList::from(declared_frame_header(FRAME_TYPE_HEADERS, 1 << 40));
++    fn ferrum_unknown_frame_is_skipped_not_bounded_by_max_buffered_frame_len() {
++        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_UNKNOWN, 64 * 1024));
 +
-+        let mut decoder = FrameDecoder::default();
++        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
 +
-+        assert_matches!(decoder.decode(&mut buf), Ok(None));
-+        assert!(decoder.expected.is_some());
++        assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
++        assert_eq!(decoder.expected, None);
++        assert_eq!(decoder.skip_remaining, 64 * 1024);
 +    }
 +
      // FrameStream
  
      macro_rules! assert_poll_matches {
-@@ -440,6 +653,27 @@ mod tests {
+@@ -542,6 +736,24 @@ mod tests {
          }
      }
  
-+    /// End-to-end through `FrameStream`: the refusal surfaces on `poll_next`
-+    /// and the payload bytes the peer streamed afterwards are never merged
-+    /// into an accumulation buffer.
++    /// End-to-end through `FrameStream` (Ferrum patch 005): the refusal
++    /// surfaces on `poll_next`, and the split receive half keeps the ceiling.
 +    #[tokio::test]
-+    async fn frame_stream_refuses_oversized_declared_frame_before_accumulating() {
++    async fn ferrum_frame_stream_refuses_declared_frame_above_the_ceiling() {
 +        let mut recv = FakeRecv::default();
-+        recv.chunk(declared_frame_header(FRAME_TYPE_HEADERS, QUIC_VARINT_MAX).freeze());
-+        // The attacker keeps writing payload for the frame it declared.
++        recv.chunk(ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024).freeze());
++        // The peer keeps writing payload for the frame it declared.
 +        recv.chunk(Bytes::from(vec![0x5a_u8; 4096]));
 +
 +        let mut stream: FrameStream<_, ()> =
@@ -470,9 +410,7 @@ index e859b4023..9173117fd 100644
 +
 +        assert_poll_matches!(
 +            |cx| stream.poll_next(cx),
-+            Err(FrameStreamError::Proto(
-+                FrameProtocolError::ExceedsMaxBufferedFrameLen { .. }
-+            ))
++            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
 +        );
 +    }
 +
@@ -480,69 +418,31 @@ index e859b4023..9173117fd 100644
      async fn poll_full_request() {
          let mut recv = FakeRecv::default();
 diff --git a/h3/src/proto/frame.rs b/h3/src/proto/frame.rs
-index a09520bb5..ecd2730c1 100644
+index 7b002fa..e365243 100644
 --- a/h3/src/proto/frame.rs
 +++ b/h3/src/proto/frame.rs
-@@ -22,6 +22,20 @@ pub enum FrameError {
-     UnknownFrame(u64),     // Unknown frames that should be ignored
-     InvalidFrameValue,
-     Incomplete(usize),
-+    /// A frame declared a payload length that must not be buffered.
-+    ///
-+    /// Raised as soon as the frame type and length varint are decoded, before
-+    /// any payload byte is stored, for a non-`DATA` frame whose DECLARED
-+    /// length exceeds the receive-side ceiling, and for any frame whose
-+    /// declared length this platform cannot address.
-+    ExceedsMaxBufferedLen {
-+        /// The frame type varint as received.
-+        ty: u64,
-+        /// The declared payload length as received.
-+        len: u64,
-+        /// The ceiling that was applied.
-+        max: u64,
-+    },
-     Settings(SettingsError),
-     InvalidStreamId(InvalidStreamId),
-     InvalidPushId(InvalidPushId),
-@@ -37,6 +51,11 @@ impl fmt::Display for FrameError {
-             FrameError::UnknownFrame(c) => write!(f, "frame 0x{:x} ignored", c),
-             FrameError::InvalidFrameValue => write!(f, "frame value is invalid"),
-             FrameError::Incomplete(x) => write!(f, "internal error: frame incomplete {}", x),
-+            FrameError::ExceedsMaxBufferedLen { ty, len, max } => write!(
-+                f,
-+                "frame 0x{:x} declared a payload of {} bytes, above the receive limit of {}",
-+                ty, len, max
-+            ),
-             FrameError::Settings(x) => write!(f, "invalid settings: {}", x),
-             FrameError::InvalidStreamId(x) => write!(f, "{}", x),
-             FrameError::InvalidPushId(x) => write!(f, "{}", x),
-@@ -79,7 +98,33 @@ impl Frame<PayloadLen> {
-     pub const MAX_ENCODED_SIZE: usize = VarInt::MAX_SIZE * 7;
+@@ -82,7 +82,28 @@ impl Frame<PayloadLen> {
  
-     /// Decodes a Frame from the stream according to <https://www.rfc-editor.org/rfc/rfc9114#section-7.1>
+     /// Decodes a Frame from the stream according to <https://www.rfc-editor.org/rfc/rfc9114#section-7.1>.
+     /// For unknown frames, consumes only the header and returns the length to skip.
 +    ///
-+    /// Equivalent to [`Frame::decode_bounded`] with no receive-side ceiling on
-+    /// the declared payload length of a buffered non-`DATA` frame, which is
-+    /// stock upstream behaviour.
++    /// Equivalent to [`Frame::decode_bounded`] with no receive-side ceiling
++    /// beyond upstream's fixed per-type limits.
      pub fn decode<T: Buf>(buf: &mut T) -> Result<Self, FrameError> {
 +        Self::decode_bounded(buf, u64::MAX)
 +    }
 +
-+    /// Decodes a Frame, refusing a non-`DATA` frame whose DECLARED payload
-+    /// length exceeds `max_buffered_frame_len`.
++    /// Decodes a Frame, refusing a HEADERS, PUSH_PROMISE, or SETTINGS frame
++    /// whose DECLARED payload length exceeds `max_buffered_frame_len`.
 +    ///
-+    /// Every frame type other than `DATA` (and the length-less WebTransport
-+    /// bidirectional stream header) has to be accumulated whole before it can
-+    /// be interpreted, including the unknown-frame skip arm below. So the
-+    /// declared length is refused here — after the type and length varints are
-+    /// decoded and before a single payload byte is stored or a caller can park
-+    /// on an accumulation target. `DATA` payloads are handed to the caller as
-+    /// a streaming length and are deliberately NOT bounded by this ceiling.
-+    ///
-+    /// The comparison is made on the raw `u64` QUIC varint before any `usize`
-+    /// conversion, so a declared length that would truncate on a 32-bit target
-+    /// cannot present itself as a short frame. A length this platform cannot
-+    /// address is refused the same way, whatever the configured ceiling.
++    /// FERRUM PATCH 005: those frame types are accumulated whole before they
++    /// can be interpreted, so the declared length is refused here, after the
++    /// type and length varints are decoded and before a single payload byte is
++    /// stored or a caller can park on an accumulation target. The comparison
++    /// is on the raw `u64` varint, before any `usize` conversion. The ceiling
++    /// only narrows upstream's fixed limits, never widens them. `DATA` payloads
++    /// are streamed and unknown frames are skipped without buffering, so
++    /// neither is bounded by it.
 +    pub fn decode_bounded<T: Buf>(
 +        buf: &mut T,
 +        max_buffered_frame_len: u64,
@@ -550,111 +450,67 @@ index a09520bb5..ecd2730c1 100644
          let remaining = buf.remaining();
          let ty = FrameType::decode(buf).map_err(|_| FrameError::Incomplete(remaining + 1))?;
  
-@@ -97,21 +142,43 @@ impl Frame<PayloadLen> {
-             .get_var()
-             .map_err(|_| FrameError::Incomplete(remaining + 1))?;
- 
-+        // Widest declared length this platform can even represent as a byte
-+        // count. On every supported target `usize` is 64 bits or narrower, so
-+        // this is a real bound on 32-bit and a no-op on 64-bit.
-+        let addressable_max = usize::MAX as u64;
-+
-         if ty == FrameType::DATA {
-+            if len > addressable_max {
-+                return Err(FrameError::ExceedsMaxBufferedLen {
-+                    ty: ty.0,
-+                    len,
-+                    max: addressable_max,
-+                });
-+            }
-             return Ok(Frame::Data((len as usize).into()));
-         }
- 
--        if buf.remaining() < len as usize {
--            return Err(FrameError::Incomplete(2 + len as usize));
-+        let max = max_buffered_frame_len.min(addressable_max);
-+        if len > max {
-+            return Err(FrameError::ExceedsMaxBufferedLen { ty: ty.0, len, max });
-+        }
-+        // `len <= max <= usize::MAX`, so this conversion cannot truncate.
-+        let len = len as usize;
-+
-+        if buf.remaining() < len {
-+            // `+ 2` is the smallest possible type/length header. Saturating
-+            // keeps the accumulation target from wrapping to a tiny value for
-+            // a length near the platform maximum.
-+            return Err(FrameError::Incomplete(len.saturating_add(2)));
-         }
- 
--        let mut payload = buf.take(len as usize);
-+        let mut payload = buf.take(len);
- 
-         #[cfg(feature = "tracing")]
-         trace!("frame ty: {:?}", ty);
- 
-         let frame = match ty {
--            FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len as usize))),
-+            FrameType::HEADERS => Ok(Frame::Headers(payload.copy_to_bytes(len))),
-             FrameType::SETTINGS => Ok(Frame::Settings(Settings::decode(&mut payload)?)),
-             FrameType::CANCEL_PUSH => Ok(Frame::CancelPush(payload.get_var()?.try_into()?)),
-             FrameType::PUSH_PROMISE => Ok(Frame::PushPromise(PushPromise::decode(&mut payload)?)),
-@@ -127,7 +194,7 @@ impl Frame<PayloadLen> {
-             | FrameType::H2_CONTINUATION => Err(FrameError::UnsupportedFrame(ty.0)),
-             FrameType::WEBTRANSPORT_BI_STREAM | FrameType::DATA => unreachable!(),
-             _ => {
--                buf.advance(len as usize);
-+                buf.advance(len);
-                 //= https://www.rfc-editor.org/rfc/rfc9114#section-7.2.8
-                 //# Endpoints MUST
-                 //# NOT consider these frames to have any meaning upon receipt.
+@@ -119,12 +140,12 @@ impl Frame<PayloadLen> {
+         match ty {
+             FrameType::DATA => return Ok(Frame::Data(PayloadLen(len))),
+             FrameType::HEADERS | FrameType::PUSH_PROMISE => {
+-                if len > MAX_ENCODED_FIELD_FRAME {
++                if len > MAX_ENCODED_FIELD_FRAME || len > max_buffered_frame_len {
+                     return Err(FrameError::ExcessiveLoad);
+                 }
+             }
+             FrameType::SETTINGS => {
+-                if len > MAX_RECEIVED_SETTINGS {
++                if len > MAX_RECEIVED_SETTINGS || len > max_buffered_frame_len {
+                     return Err(FrameError::ExcessiveLoad);
+                 }
+             }
 diff --git a/h3/src/server/builder.rs b/h3/src/server/builder.rs
-index 08be4f472..57743e9fa 100644
+index 0f00db2..fc48c9e 100644
 --- a/h3/src/server/builder.rs
 +++ b/h3/src/server/builder.rs
-@@ -76,6 +76,31 @@ impl Builder {
+@@ -81,6 +81,29 @@ impl Builder {
          self
      }
  
 +    /// Set the receive-side ceiling, in bytes, on the DECLARED payload length
-+    /// of a non-`DATA` frame.
++    /// of a HEADERS, PUSH_PROMISE, or SETTINGS frame (FERRUM PATCH 005).
 +    ///
-+    /// Non-`DATA` frames — HEADERS, SETTINGS, GOAWAY, PUSH_PROMISE, and every
-+    /// unknown type, which has to be buffered before it can be skipped — are
-+    /// accumulated whole before they can be interpreted. Without a ceiling a
-+    /// peer can declare a 2^62-1 payload and stream bytes until the process
-+    /// runs out of memory; QUIC flow control bounds only the bytes in flight,
-+    /// because every read re-grants credit.
++    /// Those frames are accumulated whole before they can be interpreted, so a
++    /// declared length is a buffer size; QUIC flow control bounds only the
++    /// bytes in flight, because every read re-grants credit. Upstream refuses
++    /// HEADERS and PUSH_PROMISE above 1 MiB and SETTINGS above 64 KiB; this
++    /// narrows that to the application's own header policy.
 +    ///
-+    /// A frame declaring more than `value` is refused as a connection error of
-+    /// type `H3_EXCESSIVE_LOAD` as soon as its type and length varints are
-+    /// decoded, before any payload byte is buffered.
++    /// A frame declaring more than the lower of the two is refused as a
++    /// connection error of type `H3_EXCESSIVE_LOAD` as soon as its type and
++    /// length varints are decoded, before any payload byte is buffered.
 +    ///
-+    /// `DATA` frames are streamed to the application and are deliberately NOT
-+    /// bounded by this value; bound request bodies with an application-level
-+    /// policy instead.
++    /// `DATA` frames are streamed to the application and unknown frames are
++    /// skipped without buffering, so neither is bounded by this value.
 +    ///
-+    /// Defaults to `FrameDecoder::UNBOUNDED_FRAME_LEN` (`u64::MAX`), which is
-+    /// stock upstream behaviour: no receive-side bound.
++    /// Defaults to `FrameDecoder::UNBOUNDED_FRAME_LEN` (`u64::MAX`): only the
++    /// upstream limits apply.
 +    pub fn max_buffered_frame_len(&mut self, value: u64) -> &mut Self {
 +        self.config.max_buffered_frame_len = value;
 +        self
 +    }
 +
-     /// Send grease values to the Client.
-     /// See [setting](https://www.rfc-editor.org/rfc/rfc9114.html#settings-parameters), [frame](https://www.rfc-editor.org/rfc/rfc9114.html#frame-reserved) and [stream](https://www.rfc-editor.org/rfc/rfc9114.html#stream-grease) for more information.
-     #[inline]
+     /// Set the maximum header size this client is willing to accept
+     ///
+     /// See [header size constraints] section of the specification for details.
 diff --git a/h3/src/server/connection.rs b/h3/src/server/connection.rs
-index a9ba582a6..85022931b 100644
+index 9392469..fb9518c 100644
 --- a/h3/src/server/connection.rs
 +++ b/h3/src/server/connection.rs
-@@ -123,7 +123,14 @@ where
+@@ -127,7 +127,14 @@ where
      pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
          // Accept the incoming stream
          let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
 -            Some(s) => FrameStream::new(BufRecvStream::new(s)),
-+            // Issue #4261: every request stream decodes under the connection's
-+            // receive-side non-DATA frame ceiling, so a declared HEADERS or
-+            // unknown-frame length above it is refused before any payload is
++            // FERRUM PATCH 005 (issue #4261): every request stream decodes
++            // under the connection's receive-side ceiling, so a declared
++            // HEADERS length above it is refused before any payload is
 +            // buffered.
 +            Some(s) => FrameStream::with_max_buffered_frame_len(
 +                BufRecvStream::new(s),
@@ -664,20 +520,20 @@ index a9ba582a6..85022931b 100644
                  // We always send a last GoAway frame to the client, so it knows which was the last
                  // non-rejected request.
 diff --git a/h3/src/stream.rs b/h3/src/stream.rs
-index 09d1ccfae..5123f58de 100644
+index 3700dc1..a9f0d25 100644
 --- a/h3/src/stream.rs
 +++ b/h3/src/stream.rs
-@@ -270,6 +270,9 @@ pub(super) struct AcceptRecvStream<S, B> {
+@@ -276,6 +276,9 @@ pub(super) struct AcceptRecvStream<S, B> {
      /// push_id or session_id
      id: Option<VarInt>,
      expected: Option<usize>,
-+    /// Receive-side ceiling handed to the [`FrameStream`] this stream resolves
-+    /// into, for the stream types that are frame-decoded (control and push).
++    /// FERRUM PATCH 005: receive-side ceiling handed to the [`FrameStream`]
++    /// this stream resolves into, for the frame-decoded types (control, push).
 +    max_buffered_frame_len: u64,
  }
  
  impl<S, B> AcceptRecvStream<S, B>
-@@ -277,19 +280,24 @@ where
+@@ -283,19 +286,25 @@ where
      S: RecvStream,
      B: Buf,
  {
@@ -699,9 +555,10 @@ index 09d1ccfae..5123f58de 100644
 +            StreamType::CONTROL => AcceptedRecvStream::Control(
 +                FrameStream::with_max_buffered_frame_len(self.stream, self.max_buffered_frame_len),
 +            ),
-+            StreamType::PUSH => AcceptedRecvStream::Push(
-+                FrameStream::with_max_buffered_frame_len(self.stream, self.max_buffered_frame_len),
-+            ),
++            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::with_max_buffered_frame_len(
++                self.stream,
++                self.max_buffered_frame_len,
++            )),
              StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
              StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
              StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(

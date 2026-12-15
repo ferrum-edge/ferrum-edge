@@ -6,8 +6,8 @@
 |---|---|
 | Patch ID | 004-send-stream-stopped-watch |
 | Target crate | `h3` |
-| Target version | 0.0.8 |
-| State | **Applied via vendored crate at `vendor/h3-0.0.8-ferrum-patched`** |
+| Target version | 0.0.9 (re-applied unchanged in substance when Ferrum moved from 0.0.8) |
+| State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
 | Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
 | Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
 | Tracks | Ferrum Edge H3 destination-permit release on per-stream cancel (#3775) |
@@ -17,7 +17,7 @@
 After an H3 request body is complete (or while a streaming upload is still
 being polled on the receive half), the gateway may block on backend response
 headers. A client can `STOP_SENDING` the gateway's response direction without
-closing the multiplexed QUIC connection. Stock `h3` 0.0.8 exposes no way to
+closing the multiplexed QUIC connection. Stock `h3` 0.0.8 and 0.0.9 expose no way to
 observe that signal without taking `&mut` on the send stream, which would
 conflict with a concurrent receive-half poll on an unsplit bidi stream.
 
@@ -35,8 +35,8 @@ avoided: that requires unstable `impl_trait_in_assoc_type`.
 
 Return-position `impl Trait` in traits was stabilized in Rust 1.75, so this
 trait syntax is the vendored source's compiler lower bound: both
-`vendor/h3-0.0.8-ferrum-patched/Cargo.toml` and
-`vendor/h3-quinn-0.0.10-ferrum-patched/Cargo.toml` declare
+`vendor/h3-0.0.9-ferrum-patched/Cargo.toml` and
+`vendor/h3-quinn-0.0.12-ferrum-patched/Cargo.toml` declare
 `rust-version = "1.75"`. That value is the RPITIT syntax floor of the local
 source only, not a guarantee about any particular resolved dependency graph.
 Ferrum's own `Cargo.lock` resolves Quinn 0.11.12, quinn-proto 0.11.19 and
@@ -52,7 +52,7 @@ MSRV-aware resolver), which Ferrum does not test.
 |---|---|
 | `issue.md` | API-gap report for hyperium/h3. |
 | `pr-description.md` | PR description for the API addition. |
-| `h3-send-stream-stopped-watch.patch` | Unified diff for the vendored h3 source change. |
+| `h3-send-stream-stopped-watch.patch` | Unified diff against stock `h3` 0.0.9, stacked on the lower-numbered active patches (apply 002–005 in order). |
 
 ## Hand-off - how to file upstream
 
@@ -67,7 +67,7 @@ MSRV-aware resolver), which Ferrum does not test.
 Once `hyperium/h3` releases a version with equivalent API:
 
 1. Bump the workspace `h3` dependency to that release.
-2. Keep the vendored h3 crate until patches 001, 002, 003, and 005 are also retired (co-retirement group `h3-all`).
-3. When all active h3 patches are available upstream, remove the h3 `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles, and then delete `vendor/h3-0.0.8-ferrum-patched` ([retirement procedure](../../dependency-policy.md#retiring-a-vendored-patch)).
+2. Keep the vendored h3 crate until patches 002, 003, and 005 are also retired (co-retirement group `h3-all`).
+3. When all active h3 patches are available upstream, remove the h3 `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles, and then delete `vendor/h3-0.0.9-ferrum-patched` ([retirement procedure](../../dependency-policy.md#retiring-a-vendored-patch)).
 4. Move this directory under `docs/upstream-h3-patches/_retired/004-send-stream-stopped-watch/` with a `STATUS.md` noting the upstream merge and release.
 5. Keep Ferrum's destination-permit cancellation tests; they should continue to pass against the registry crate.

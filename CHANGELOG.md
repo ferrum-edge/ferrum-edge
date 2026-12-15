@@ -1483,6 +1483,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   not removed or reported: review the stored `redis_key_prefix` values of
   namespace-scoped plugin configs after upgrading.
 
+- **HTTP/3 moves to h3 0.0.9 and h3-quinn 0.0.12.** The new h3 release
+  bounds every buffered frame type at fixed limits. HEADERS and PUSH_PROMISE
+  are capped at 1 MiB and SETTINGS at 64 KiB, and unknown frame types are
+  skipped without being buffered. It also refuses an over-large header field
+  count instead of aborting, and refuses repeated or late pseudo-headers and
+  a repeated `host`. Ferrum's vendored copy drops the two patches 0.0.9 now
+  covers: frame drain before a QUIC close, and malformed header-section
+  refusal (#7679). Four are kept:
+  - case-insensitive `:protocol` tokens (RFC 9110 §7.8; h3 0.0.9 resets
+    `:protocol = WebSocket`);
+  - buffered-trailer peek;
+  - the per-stream `STOP_SENDING` watch;
+  - the frame ceiling derived from `FERRUM_MAX_HEADER_SIZE_BYTES`. It now
+    only narrows h3's fixed limits and no longer applies to unknown frames.
+
+  The h3-quinn `stop_sending` patch is also kept. 0.0.12 defers the code to a
+  later read that a halted upload never runs, so the client would see
+  `STOP_SENDING(0)` instead of `H3_NO_ERROR`.
+
+  **Upgrade notes:**
+  - An HTTP/3 backend that closes its QUIC connection at the transport layer
+    with `NO_ERROR` before sending response headers is now a graceful remote
+    close, like an `H3_NO_ERROR` close. The request still gets a `502`, but
+    the backend's HTTP/3 capability is no longer downgraded.
+  - Unknown HTTP/3 frame types larger than the frame ceiling are now skipped
+    instead of closing the connection with `H3_EXCESSIVE_LOAD`.
+  - Code that names `h3::ext::Protocol::WEB_SOCKET` must use upstream's
+    `Protocol::WEBSOCKET`.
+
 - **Data planes no longer need, and are no longer told to hold, an admin JWT
   signing secret.** `dp` mode now starts without `FERRUM_ADMIN_JWT_SECRET`: its
   always-read-only admin API falls back to a random primary key (plus

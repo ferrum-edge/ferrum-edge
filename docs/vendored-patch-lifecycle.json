@@ -12,19 +12,17 @@
   "co_retirement_groups": [
     {
       "id": "h3-all",
-      "description": "All six logical h3 patches share vendor/h3-0.0.8-ferrum-patched and must retire together.",
+      "description": "All four logical h3 patches (002-005) share vendor/h3-0.0.9-ferrum-patched and must retire together.",
       "patch_ids": [
-        "h3-001-recv-frame-drain-on-quic-close",
         "h3-002-extended-connect-websocket-protocol",
         "h3-003-peek-buffered-trailers-before-fin",
         "h3-004-send-stream-stopped-watch",
-        "h3-005-max-buffered-frame-len",
-        "h3-006-reject-malformed-pseudo-header-sections"
+        "h3-005-max-buffered-frame-len"
       ]
     },
     {
       "id": "h3-quinn-all",
-      "description": "Both logical h3-quinn patches share vendor/h3-quinn-0.0.10-ferrum-patched and must retire together.",
+      "description": "Both logical h3-quinn patches share vendor/h3-quinn-0.0.12-ferrum-patched and must retire together.",
       "patch_ids": [
         "h3-quinn-001-stop-sending-during-in-flight-read",
         "h3-quinn-002-send-stream-stopped-watch"
@@ -238,49 +236,15 @@
       ]
     },
     {
-      "id": "h3-001-recv-frame-drain-on-quic-close",
-      "label": "h3 frame-drain on QUIC close",
-      "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
-      "docs_path": "docs/upstream-h3-patches/001-recv-frame-drain-on-quic-close/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "io_uring batching of STREAM(FIN) + CONNECTION_CLOSE(H3_NO_ERROR) dropped a buffered HEADERS frame, producing a false 502 on graceful close.",
-      "upstream": {
-        "filing": "filed",
-        "github_repo": "hyperium/h3",
-        "pr_number": 339,
-        "issue_number": 338,
-        "fork_ref": "jeremyjpj0916/h3@fix/recv-frame-drain-on-quic-close"
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "Fix ships in an h3 release and patches 002/003/004/005/006 are also retired.",
-        "co_retirement_group": "h3-all",
-        "compatible_release_test": {
-          "status": "not_started",
-          "notes": null
-        }
-      },
-      "regression_tests": [
-        "tests/integration/http3_integration_tests.rs::h3_buffered_response_survives_graceful_close_race",
-        "tests/integration/http3_integration_tests.rs::h3_goaway_after_complete_body_is_treated_as_graceful",
-        "tests/integration/http3_integration_tests.rs::h3_stream_reset_after_partial_body_is_not_treated_as_graceful",
-        "tests/functional/scripted_backend_h3_tests.rs",
-        "vendor/h3-0.0.8-ferrum-patched (frame unit tests)"
-      ]
-    },
-    {
       "id": "h3-002-extended-connect-websocket-protocol",
-      "label": "h3 Extended CONNECT :protocol=websocket",
+      "label": "h3 case-insensitive Extended CONNECT :protocol tokens",
       "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
+      "vendored_version": "0.0.9",
+      "vendor_path": "vendor/h3-0.0.9-ferrum-patched",
       "docs_path": "docs/upstream-h3-patches/002-extended-connect-websocket-protocol/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "Stock h3 0.0.8 rejects :protocol=websocket at the HEADERS layer, making WebSocket-over-HTTP/3 unreachable.",
+      "reason": "h3 0.0.9 ships Protocol::WEBSOCKET (RFC 9220) but matches :protocol tokens byte-exactly, so a mixed-case websocket or connect-udp token is reset with H3_MESSAGE_ERROR; RFC 9110 section 7.8 makes protocol-name tokens case-insensitive. The patch keeps ASCII-case-insensitive Protocol::from_str for every registered token.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
@@ -290,7 +254,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream files and merges the variant and patches 001/003/004/005/006 are also retired.",
+        "trigger": "Upstream h3 parses :protocol tokens ASCII-case-insensitively and patches 003/004/005 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -298,15 +262,17 @@
         }
       },
       "regression_tests": [
-        "tests/functional/functional_websocket_test.rs (HTTP/3 Extended CONNECT)"
+        "tests/functional/functional_websocket_test.rs (HTTP/3 Extended CONNECT)",
+        "tests/unit/gateway_core/http3_websocket_tests.rs::h3_protocol_connect_udp_parses_from_str_case_insensitive",
+        "vendor/h3-0.0.9-ferrum-patched (--lib ext::tests)"
       ]
     },
     {
       "id": "h3-003-peek-buffered-trailers-before-fin",
       "label": "h3 peek buffered trailers before FIN",
       "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
+      "vendored_version": "0.0.9",
+      "vendor_path": "vendor/h3-0.0.9-ferrum-patched",
       "docs_path": "docs/upstream-h3-patches/003-peek-buffered-trailers-before-fin/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
@@ -320,7 +286,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 001/002/004/005/006 are also retired.",
+        "trigger": "Upstream files and merges the API and patches 002/004/005 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -335,12 +301,12 @@
       "id": "h3-004-send-stream-stopped-watch",
       "label": "h3 SendStreamStopped watch",
       "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
+      "vendored_version": "0.0.9",
+      "vendor_path": "vendor/h3-0.0.9-ferrum-patched",
       "docs_path": "docs/upstream-h3-patches/004-send-stream-stopped-watch/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "After request HEADERS the gateway may block on backend headers without polling H3 frames; a client can STOP_SENDING one multiplexed stream and leave destination http2MaxRequests held until the backend answers. Stock h3 0.0.8 has no &self + 'static return-position impl Future watch for that signal.",
+      "reason": "After request HEADERS the gateway may block on backend headers without polling H3 frames; a client can STOP_SENDING one multiplexed stream and leave destination http2MaxRequests held until the backend answers. Stock h3 0.0.9 has no &self + 'static return-position impl Future watch for that signal.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
@@ -350,7 +316,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream files and merges the API and patches 001/002/003/005/006 are also retired.",
+        "trigger": "Upstream files and merges the API and patches 002/003/005 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -367,14 +333,14 @@
     },
     {
       "id": "h3-005-max-buffered-frame-len",
-      "label": "h3 receive-side buffered non-DATA frame ceiling",
+      "label": "h3 configurable receive-side HEADERS/PUSH_PROMISE/SETTINGS frame ceiling",
       "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
+      "vendored_version": "0.0.9",
+      "vendor_path": "vendor/h3-0.0.9-ferrum-patched",
       "docs_path": "docs/upstream-h3-patches/005-max-buffered-frame-len/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "Stock h3 0.0.8 parks on the DECLARED payload length of a non-DATA frame and accumulates QUIC chunks into an unbounded BufList; QUIC flow control caps only bytes in flight because every read re-grants credit, so one unauthenticated stream declaring 2^62-1 bytes drives the process to OOM. The unknown-frame skip arm and the peer control stream have the same shape.",
+      "reason": "h3 0.0.9 refuses over-declared HEADERS/PUSH_PROMISE (1 MiB) and SETTINGS (64 KiB) frames before buffering and skips unknown frames by streaming, which closes the unbounded 2^62-1 declaration reported against 0.0.8, but those limits are fixed: an unauthenticated stream may still park up to 1 MiB per request stream. The patch keeps a builder-configured max_buffered_frame_len that can only narrow the upstream limits, so Ferrum bounds each buffered frame by 2x FERRUM_MAX_HEADER_SIZE_BYTES and refuses an over-declared frame with H3_EXCESSIVE_LOAD before any payload byte is buffered.",
       "upstream": {
         "filing": "reported_privately",
         "github_repo": "hyperium/h3",
@@ -388,7 +354,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "Upstream ships a release that bounds the declared payload length of a buffered non-DATA frame on the receive side, exposes it through the server builder, and refuses an over-declared frame before buffering its payload (a decoded field-section limit alone does not qualify), and patches 001/002/003/004/006 are also retired.",
+        "trigger": "Upstream ships a builder-configurable receive-side declared-length bound for buffered HEADERS/PUSH_PROMISE/SETTINGS frames that refuses the frame before buffering its payload (a decoded field-section limit alone does not qualify), and patches 002/003/004 are also retired.",
         "co_retirement_group": "h3-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -405,63 +371,19 @@
         "tests/unit/gateway_core/http3_server_dispatch_tests.rs::h3_buffered_frame_ceiling_leaves_the_graceful_431_reachable",
         "tests/unit/gateway_core/http3_server_dispatch_tests.rs::h3_field_section_limits_refuse_an_unrepresentable_header_policy",
         "tests/unit/gateway_core/http3_server_dispatch_tests.rs::env_config_validation_screens_h3_field_section_limits",
-        "vendor/h3-0.0.8-ferrum-patched (frame unit tests)"
-      ]
-    },
-    {
-      "id": "h3-006-reject-malformed-pseudo-header-sections",
-      "label": "h3 refuses repeated pseudo-headers, late pseudo-headers, and repeated host",
-      "crate": "h3",
-      "vendored_version": "0.0.8",
-      "vendor_path": "vendor/h3-0.0.8-ferrum-patched",
-      "docs_path": "docs/upstream-h3-patches/006-reject-malformed-pseudo-header-sections/",
-      "owner": "Ferrum Edge maintainers",
-      "owner_github": null,
-      "reason": "Stock h3 0.0.8 let a repeated pseudo-header overwrite the earlier value, accepted a pseudo-header after a regular field, and read only the first host field, so the HTTP/3 frontend forwarded requests RFC 9114 sections 4.1.2 and 4.3 call malformed and the HTTP/2 frontend refuses (#7679). Backports upstream hyperium/h3#395 and the pseudo-header ordering check of hyperium/h3#359 (both shipped in h3 0.0.9).",
-      "upstream": {
-        "filing": "filed",
-        "github_repo": "hyperium/h3",
-        "pr_number": 395,
-        "issue_number": null,
-        "fork_ref": null
-      },
-      "reaffirmation": null,
-      "retirement": {
-        "trigger": "Retire when the vendored h3 0.0.8 patch stack (patches 001-005) is rebased onto h3 >= 0.0.9 (which ships hyperium/h3#395 and #359) and patches 001/002/003/004/005 are also retired, or with the vendored h3 crate.",
-        "co_retirement_group": "h3-all",
-        "compatible_release_test": {
-          "status": "blocked",
-          "notes": "Reviewed 2026-12-14: upstream hyperium/h3#395 merged and shipped in h3 0.0.9 (latest stable 0.0.9), but adopting h3 >= 0.0.9 requires rebasing the existing vendored h3 0.0.8 patch stack (patches 001-005) and re-verifying the pinned crates.io archive manifest."
-        },
-        "merged_release_hold": {
-          "reviewed_on": "2026-12-14",
-          "expires_on": "2027-01-13",
-          "owner": "Ferrum Edge maintainers",
-          "latest_release": "0.0.9",
-          "merge_commit": "84856726b074ce7711b8c2c610bfdecf22a22e55",
-          "reason": "Upstream PR #395 (with the ordering check from #359) merged and shipped in h3 0.0.9 (latest stable 0.0.9), but adopting h3 >= 0.0.9 requires rebasing the existing vendored h3 0.0.8 patch stack (patches 001-005) and re-verifying the pinned crates.io archive manifest.",
-          "evidence": [
-            "https://github.com/hyperium/h3/pull/395",
-            "https://github.com/hyperium/h3/pull/359",
-            "https://github.com/hyperium/h3/releases/tag/h3-v0.0.9"
-          ]
-        }
-      },
-      "regression_tests": [
-        "tests/functional/functional_h3_malformed_request_test.rs::h3_malformed_header_sections_are_refused_before_the_backend",
-        "vendor/h3-0.0.8-ferrum-patched (headers unit tests)"
+        "vendor/h3-0.0.9-ferrum-patched (--lib frame: ferrum_* frame-ceiling tests)"
       ]
     },
     {
       "id": "h3-quinn-001-stop-sending-during-in-flight-read",
       "label": "h3-quinn stop_sending during an in-flight read",
       "crate": "h3-quinn",
-      "vendored_version": "0.0.10",
-      "vendor_path": "vendor/h3-quinn-0.0.10-ferrum-patched",
+      "vendored_version": "0.0.12",
+      "vendor_path": "vendor/h3-quinn-0.0.12-ferrum-patched",
       "docs_path": "docs/upstream-h3-quinn-patches/001-stop-sending-during-in-flight-read/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "RecvStream parks its quinn::RecvStream inside a ReusableBoxFuture while a read is pending, so stop_sending unwraps a None and aborts exactly when a full-duplex H3 server must send STOP_SENDING(H3_NO_ERROR) after its response completes.",
+      "reason": "h3-quinn 0.0.12 no longer panics but defers the stop_sending code until the next poll_data while a read is in flight; a RecvStream dropped before that poll (both H3 upload pumps halt and then drop the receive half) loses the code and Quinn's drop sends STOP_SENDING(0) instead of STOP_SENDING(H3_NO_ERROR). The patch owns quinn::RecvStream inline so stop_sending applies immediately.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
@@ -471,7 +393,7 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "h3-quinn ships a release whose stop_sending is correct while a read is in flight and patch 002 is also retired.",
+        "trigger": "h3-quinn ships a release whose stop_sending applies the requested code immediately (or on drop) while a read is in flight, and patch 002 is also retired.",
         "co_retirement_group": "h3-quinn-all",
         "compatible_release_test": {
           "status": "not_started",
@@ -488,12 +410,12 @@
       "id": "h3-quinn-002-send-stream-stopped-watch",
       "label": "h3-quinn SendStream::stopped watch",
       "crate": "h3-quinn",
-      "vendored_version": "0.0.10",
-      "vendor_path": "vendor/h3-quinn-0.0.10-ferrum-patched",
+      "vendored_version": "0.0.12",
+      "vendor_path": "vendor/h3-quinn-0.0.12-ferrum-patched",
       "docs_path": "docs/upstream-h3-quinn-patches/002-send-stream-stopped-watch/",
       "owner": "Ferrum Edge maintainers",
       "owner_github": null,
-      "reason": "Stock h3-quinn 0.0.10 does not forward Quinn's SendStream::stopped (&self, 'static) as an allocation-free return-position impl Future, so a header wait cannot observe per-stream STOP_SENDING without exclusive send-stream access.",
+      "reason": "Stock h3-quinn 0.0.12 does not forward Quinn's SendStream::stopped (&self, 'static) as an allocation-free return-position impl Future, so a header wait cannot observe per-stream STOP_SENDING without exclusive send-stream access.",
       "upstream": {
         "filing": "deliberate_fork_unfiled",
         "github_repo": "hyperium/h3",
