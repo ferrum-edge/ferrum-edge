@@ -366,6 +366,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **Native HTTP/3 backend requests carry `:authority` (#7827).** Requests
+  the gateway sends to an HTTP/3 backend had `host` and no `:authority`
+  pseudo-header, which Envoy and aioquic / hypercorn origins reject: every
+  request to such a backend failed with `502`, and the target then flapped
+  between HTTP/3 and HTTP/2. The outbound `Host` value is now sent as
+  `:authority` (RFC 9114 §4.3.1) and not repeated as a `host` field.
+
 - **Every rate-limit plugin counts local-fallback decisions (#7663).**
   `ferrum_rate_limit_local_fallback_decisions_total` only counted
   `rate_limiting` decisions. `udp_rate_limiting`, `ws_rate_limiting`, the

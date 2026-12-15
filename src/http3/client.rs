@@ -2074,6 +2074,83 @@ pub struct H3BackendResponseHead {
     pub headers: HashMap<String, String>,
 }
 
+/// The `:authority` an outbound `Host` value can become (issue #7827): a
+/// non-empty RFC 3986 authority without the deprecated userinfo subcomponent,
+/// which RFC 9114 §4.3.1 forbids in `:authority` for `https` targets.
+fn h3_backend_lifted_authority(value: &http::header::HeaderValue) -> Option<http::uri::Authority> {
+    let host = value.to_str().ok()?;
+    if host.is_empty() || host.contains('@') {
+        return None;
+    }
+    host.parse().ok()
+}
+
+/// Begin the request head of a native-H3 backend request (issue #7827).
+///
+/// RFC 9114 §4.3.1: a client that generates HTTP/3 requests directly SHOULD
+/// use `:authority` instead of `Host`, and common HTTP/3 origins (Envoy,
+/// aioquic / hypercorn) reject a request that carries only `host`. The `h3`
+/// crate derives `:authority` from the request target's authority alone, so
+/// the one outbound `Host` value is lifted into an absolute `https://` target
+/// and is not sent again as a regular field. A `Host` that is not exactly one
+/// usable authority (absent, repeated, empty, non-ASCII, or carrying
+/// userinfo) keeps the path-only target and travels as a field, as before.
+///
+/// Hop-by-hop headers are stripped (RFC 9110 §7.6.1, see `proxy::headers`);
+/// `te: trailers` survives only with `preserve_te_trailers` (see
+/// [`build_h3_backend_request_preserving_te`]).
+fn h3_backend_request_builder(
+    method: http::Method,
+    path_and_query: &str,
+    headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+    preserve_te_trailers: bool,
+) -> http::request::Builder {
+    let mut hosts = headers
+        .iter()
+        .filter(|(name, _)| name.as_str() == "host")
+        .map(|(_, value)| value);
+    let absolute_target = match (hosts.next(), hosts.next()) {
+        (Some(value), None) => h3_backend_lifted_authority(value).and_then(|authority| {
+            http::Uri::builder()
+                .scheme(http::uri::Scheme::HTTPS)
+                .authority(authority)
+                .path_and_query(path_and_query)
+                .build()
+                .ok()
+        }),
+        _ => None,
+    };
+    let host_lifted = absolute_target.is_some();
+    let mut req_builder = match absolute_target {
+        Some(target) => Request::builder().method(method).uri(target),
+        None => Request::builder().method(method).uri(path_and_query),
+    };
+    for (name, value) in headers {
+        match name.as_str() {
+            "host" if host_lifted => continue,
+            "te" if preserve_te_trailers && value.as_bytes().eq_ignore_ascii_case(b"trailers") => {
+                req_builder = req_builder.header(name, value);
+            }
+            n if is_backend_request_strip_header(n) => continue,
+            _ => {
+                req_builder = req_builder.header(name, value);
+            }
+        }
+    }
+    req_builder
+}
+
+/// The native-H3 backend request head for `headers` (issue #7827): exposes
+/// `h3_backend_request_builder` to the external test suites.
+#[doc(hidden)]
+pub fn h3_backend_request_head_for_test(
+    method: http::Method,
+    path_and_query: &str,
+    headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+) -> Result<Request<()>, http::Error> {
+    h3_backend_request_builder(method, path_and_query, headers, false).body(())
+}
+
 /// Build the backend request head for a native-H3 streaming dispatch,
 /// preserving the single legal `te: trailers` value.
 ///
@@ -2091,20 +2168,9 @@ fn build_h3_backend_request_preserving_te(
     headers: &[(http::header::HeaderName, http::header::HeaderValue)],
     grpc_deadline_at: Option<tokio::time::Instant>,
 ) -> H3PoolResult<Request<()>> {
-    let mut req_builder = Request::builder().method(method).uri(path_and_query);
-    for (name, value) in headers {
-        match name.as_str() {
-            "te" if value.as_bytes().eq_ignore_ascii_case(b"trailers") => {
-                req_builder = req_builder.header(name, value);
-            }
-            // RFC 9110 §7.6.1 hop-by-hop strip — see `proxy::headers`.
-            n if is_backend_request_strip_header(n) => continue,
-            _ => {
-                req_builder = req_builder.header(name, value);
-            }
-        }
-    }
-    let mut request = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
+    let mut request = h3_backend_request_builder(method, path_and_query, headers, true)
+        .body(())
+        .map_err(H3PoolError::pre_wire)?;
     if let Some(deadline) = grpc_deadline_at {
         // This builder runs after pooled/cold connection acquisition and again
         // on a cached-connection replacement. Keep the original absolute budget.
@@ -3599,16 +3665,7 @@ impl Http3ConnectionPool {
             H3PoolError::pre_wire(anyhow::anyhow!("Invalid HTTP method: {}", method))
         })?;
 
-        let mut req_builder = Request::builder().method(req_method).uri(path_and_query);
-        for (name, value) in headers {
-            match name.as_str() {
-                // RFC 9110 §7.6.1 hop-by-hop strip — see `proxy::headers`.
-                n if is_backend_request_strip_header(n) => continue,
-                _ => {
-                    req_builder = req_builder.header(name, value);
-                }
-            }
-        }
+        let req_builder = h3_backend_request_builder(req_method, path_and_query, headers, false);
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
         // `send_request().await` opens the QUIC stream and commits the
@@ -3723,16 +3780,7 @@ impl Http3ConnectionPool {
             H3PoolError::pre_wire(anyhow::anyhow!("Invalid HTTP method: {}", method))
         })?;
 
-        let mut req_builder = Request::builder().method(req_method).uri(path_and_query);
-        for (name, value) in headers {
-            match name.as_str() {
-                // RFC 9110 §7.6.1 hop-by-hop strip — see `proxy::headers`.
-                n if is_backend_request_strip_header(n) => continue,
-                _ => {
-                    req_builder = req_builder.header(name, value);
-                }
-            }
-        }
+        let req_builder = h3_backend_request_builder(req_method, path_and_query, headers, false);
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
         let mut stream = await_h3_dispatch(auth, false, None, async {
@@ -4336,16 +4384,7 @@ impl Http3ConnectionPool {
             H3PoolError::pre_wire(anyhow::anyhow!("Invalid HTTP method: {}", method))
         })?;
 
-        let mut req_builder = Request::builder().method(req_method).uri(path_and_query);
-        for (name, value) in headers {
-            match name.as_str() {
-                // RFC 9110 §7.6.1 hop-by-hop strip — see `proxy::headers`.
-                n if is_backend_request_strip_header(n) => continue,
-                _ => {
-                    req_builder = req_builder.header(name, value);
-                }
-            }
-        }
+        let req_builder = h3_backend_request_builder(req_method, path_and_query, headers, false);
 
         let req = req_builder.body(()).map_err(H3PoolError::pre_wire)?;
         await_h3_dispatch(auth, false, None, async {
@@ -5613,19 +5652,9 @@ impl Http3Client {
             .parse()
             .map_err(|_| anyhow::anyhow!("Invalid HTTP method: {}", method))?;
 
-        let mut req_builder = Request::builder().method(req_method).uri(path_and_query);
-
-        // Add headers, skipping connection-level headers not valid in HTTP/3
-        for (name, value) in &headers {
-            match name.as_str() {
-                // These are hop-by-hop headers from HTTP/1.1, not valid in HTTP/3
-                // RFC 9110 §7.6.1 hop-by-hop strip — see `proxy::headers`.
-                n if is_backend_request_strip_header(n) => continue,
-                _ => {
-                    req_builder = req_builder.header(name, value);
-                }
-            }
-        }
+        // Hop-by-hop headers are stripped and the single `Host` becomes
+        // `:authority` (issue #7827), exactly as on the pooled paths.
+        let req_builder = h3_backend_request_builder(req_method, path_and_query, &headers, false);
 
         let req = req_builder.body(())?;
 
