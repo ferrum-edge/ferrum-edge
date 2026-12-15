@@ -1608,14 +1608,14 @@ pub(crate) fn build_plain_request_builder(
         req_builder = req_builder.header("Host", &*outbound_host);
     }
 
-    let xff_val = crate::proxy::build_xff_value(
+    let xff_val = crate::proxy::build_xff_value_cow(
         original_xff,
         client_ip,
         xff_append_ip,
         &state.trusted_proxies,
     );
     let request_scheme = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val);
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
     req_builder = req_builder.header("X-Forwarded-Proto", request_scheme);
     if let Some(host) = original_host_header {
         req_builder = req_builder.header("X-Forwarded-Host", host);
@@ -8024,7 +8024,7 @@ fn build_h3_grpc_backend_headers(
             hmap.append(name, val);
         }
     }
-    let xff_val = crate::proxy::build_xff_value(
+    let xff_val = crate::proxy::build_xff_value_cow(
         original_xff,
         client_ip,
         xff_append_ip,
@@ -11657,7 +11657,15 @@ pub(crate) async fn dispatch_grpc_streaming(
             None,
             ctx.grpc_deadline_at(),
             &mut held_frontend_grpc_upload,
-            Some(Arc::clone(&ctx.grpc_request_messages_observed)),
+            (crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(ctx)
+                || plugins.iter().any(|p| {
+                    let hooks = p.lifecycle_hooks();
+                    hooks.contains(crate::plugins::PluginHooks::LOG)
+                        || hooks
+                            .contains(crate::plugins::PluginHooks::ON_RESPONSE_STREAM_TERMINATED)
+                        || !crate::plugins::is_builtin_plugin(p.as_ref())
+                }))
+            .then(|| Arc::clone(&ctx.grpc_request_messages_observed)),
             grpc_auth.as_ref(),
             channel_reader_waiting,
         );

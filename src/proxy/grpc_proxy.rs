@@ -891,6 +891,13 @@ pub struct GrpcConnectionPool {
     /// gateway (`frontend_affinity`). Per pool rather than process-global, so
     /// separate gateways and in-process tests never share balance state.
     frontend_slots: Arc<crate::proxy::frontend_affinity::SlotTable>,
+    /// Per-gateway debug counters proving whether native gRPC dispatches used
+    /// the direct `Prebuilt` passthrough lane or a `Materialized` header map.
+    /// Compiled out in release builds.
+    #[cfg(debug_assertions)]
+    pub(crate) streaming_prebuilt_dispatches: Arc<AtomicU64>,
+    #[cfg(debug_assertions)]
+    pub(crate) materialized_dispatches: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -989,6 +996,10 @@ impl GrpcConnectionPool {
             shard_create_backoff: Arc::new(ShardCreateBackoff::new(shards)),
             shard_fills: Arc::new(DashMap::with_shard_amount(shards)),
             frontend_slots: Arc::new(crate::proxy::frontend_affinity::SlotTable::new()),
+            #[cfg(debug_assertions)]
+            streaming_prebuilt_dispatches: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            materialized_dispatches: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -5419,13 +5430,58 @@ pub async fn proxy_grpc_request_from_bytes(
 /// connection — the SAME transport the H3 bridge uses — instead of being
 /// limited to the direct-dial pool. The request body is consumed on the wire
 /// here, so this entry is never replayable and its caller never retries it.
+/// Crate-sealed wrapper around an already-built direct-transport gRPC
+/// `HeaderMap` produced by [`crate::proxy::build_direct_grpc_passthrough_headers`].
+///
+/// Keeping construction `pub(crate)` prevents external callers from supplying
+/// an unsanitized `HeaderMap` directly to [`proxy_grpc_request_streaming`];
+/// `proxy_grpc_streaming_dispatch` also enforces at runtime that prebuilt
+/// headers are only accepted for [`GrpcDispatchTransport::Direct`].
+#[derive(Debug)]
+pub struct DirectGrpcPrebuiltHeaders(hyper::HeaderMap);
+
+impl DirectGrpcPrebuiltHeaders {
+    #[inline]
+    pub(crate) fn new(headers: hyper::HeaderMap) -> Self {
+        Self(headers)
+    }
+
+    #[inline]
+    pub(crate) fn as_header_map(&self) -> &hyper::HeaderMap {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> hyper::HeaderMap {
+        self.0
+    }
+}
+
+/// Request-header source for [`proxy_grpc_request_streaming`].
+pub enum GrpcStreamingRequestHeaders<'a> {
+    /// Merge the materialized plugin/proxy map on top of the inbound request's
+    /// wire headers and run [`merge_proxy_headers_and_strip_for_grpc`].
+    Materialized(&'a HashMap<String, String>),
+    /// Already-built outbound gRPC `HeaderMap` produced directly from a
+    /// passthrough view with gateway-owned forwarding headers regenerated,
+    /// hop-by-hop headers stripped, and `te: trailers` present (Direct
+    /// transport only).
+    Prebuilt(DirectGrpcPrebuiltHeaders),
+}
+
+impl<'a> From<&'a HashMap<String, String>> for GrpcStreamingRequestHeaders<'a> {
+    fn from(headers: &'a HashMap<String, String>) -> Self {
+        Self::Materialized(headers)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_grpc_request_streaming(
     req: Request<Incoming>,
     proxy: &Proxy,
     backend_url: &str,
     transport: &GrpcDispatchTransport<'_>,
-    proxy_headers: &HashMap<String, String>,
+    proxy_headers: impl Into<GrpcStreamingRequestHeaders<'_>>,
     max_grpc_recv_size_bytes: usize,
     body_size_exceeded: Arc<AtomicBool>,
     upload_observer: Option<Arc<dyn GrpcUploadTerminationObserver>>,
@@ -5488,7 +5544,7 @@ pub async fn proxy_grpc_request_streaming(
     proxy_grpc_streaming_dispatch(
         parts.method,
         parts.headers,
-        proxy_headers,
+        proxy_headers.into(),
         grpc_body,
         proxy,
         backend_url,
@@ -5577,7 +5633,7 @@ pub async fn proxy_grpc_request_streaming_channel(
     proxy_grpc_streaming_dispatch(
         method,
         headers,
-        proxy_headers,
+        GrpcStreamingRequestHeaders::Materialized(proxy_headers),
         grpc_body,
         proxy,
         backend_url,
@@ -5870,8 +5926,8 @@ fn grpc_dispatch_authorization_expired(
 #[allow(clippy::too_many_arguments)]
 async fn proxy_grpc_streaming_dispatch(
     method: hyper::Method,
-    mut headers: hyper::HeaderMap,
-    proxy_headers: &HashMap<String, String>,
+    headers: hyper::HeaderMap,
+    proxy_headers: GrpcStreamingRequestHeaders<'_>,
     grpc_body: GrpcBody,
     proxy: &Proxy,
     backend_url: &str,
@@ -5891,9 +5947,26 @@ async fn proxy_grpc_streaming_dispatch(
     // path and `proxy_grpc_request_core` cannot drift, and so neither
     // can call the steps in the wrong order. See `proxy::headers` for
     // why merging FIRST is required and why `te: trailers` is
-    // synthesised at the end.
-    let proxy_headers = transport.proxy_headers_for_dispatch(proxy_headers);
-    merge_proxy_headers_and_strip_for_grpc(&mut headers, proxy_headers.as_ref());
+    // synthesised at the end. On the direct passthrough fast path, the
+    // caller already constructed the sanitized outbound `HeaderMap`
+    // directly from the wire view without materializing a `HashMap`.
+    let mut headers = match proxy_headers {
+        GrpcStreamingRequestHeaders::Materialized(proxy_headers) => {
+            let mut headers = headers;
+            let proxy_headers = transport.proxy_headers_for_dispatch(proxy_headers);
+            merge_proxy_headers_and_strip_for_grpc(&mut headers, proxy_headers.as_ref());
+            headers
+        }
+        GrpcStreamingRequestHeaders::Prebuilt(prebuilt) => {
+            if !matches!(transport, GrpcDispatchTransport::Direct(_)) {
+                *held_frontend_upload = Some(grpc_body);
+                return Err(GrpcProxyError::Internal(
+                    "prebuilt passthrough gRPC headers require direct transport".to_string(),
+                ));
+            }
+            prebuilt.into_inner()
+        }
+    };
 
     // Bind the request line to the selected transport BEFORE the Host sync,
     // mirroring `proxy_grpc_request_core` (issue #3284). Direct parses

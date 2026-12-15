@@ -14,11 +14,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine;
 use ferrum_edge::_test_support::{
-    RequestHeaderPassthroughProbe, basic_auth_with_secret_for_test,
-    begin_request_header_passthrough_for_test, end_request_header_passthrough_for_test,
-    plugin_capabilities_for_plugins_for_test, preserved_response_content_length_parity_for_test,
+    RequestHeaderPassthroughProbe, auth_terminal_classifies_native_grpc_for_test,
+    basic_auth_with_secret_for_test, begin_request_header_passthrough_for_test,
+    clone_for_final_request_body_hooks_for_test, direct_grpc_passthrough_headers_parity_for_test,
+    end_request_header_passthrough_for_test, plugin_capabilities_for_plugins_for_test,
+    preserved_response_content_length_parity_for_test,
     request_header_passthrough_overlay_probe_for_test, request_header_passthrough_probe_for_test,
     response_header_passthrough_parity_for_test, run_after_proxy_hooks_reject_for_test,
+    set_request_header_passthrough_stripped_headers_for_test, set_request_http_flavor_for_test,
 };
 use ferrum_edge::ConsumerIndex;
 use ferrum_edge::config::types::{GatewayConfig, PluginScope};
@@ -228,6 +231,22 @@ fn blocks_the_eager_path_reshapes_stay_materialized() {
         (
             "case-folded hop-count spelling next to the canonical one",
             block(&[("x-ferrum-hops", b"1"), ("x_Ferrum_Hops", b"0")]),
+        ),
+        (
+            "duplicate grpc-timeout lines stay materialized",
+            block(&[
+                ("content-type", b"application/grpc"),
+                ("grpc-timeout", b"100m"),
+                ("grpc-timeout", b"500m"),
+            ]),
+        ),
+        (
+            "repeated gRPC metadata lines stay materialized",
+            block(&[
+                ("content-type", b"application/grpc"),
+                ("x-grpc-meta", b"v1"),
+                ("x-grpc-meta", b"v2"),
+            ]),
         ),
     ];
     for (case, raw) in ineligible {
@@ -1030,4 +1049,409 @@ async fn generalized_passthrough_builtins_match_materialized_behavior() {
             .has(PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
         "a trigger on any passthrough-eligible built-in must disable request-header passthrough"
     );
+}
+
+#[test]
+fn direct_grpc_passthrough_headers_match_materialized_path_across_forwarding_cases() {
+    use ferrum_edge::proxy::client_ip::TrustedProxies;
+
+    let no_trusted = TrustedProxies::none();
+    let trusted = TrustedProxies::parse_strict("10.0.0.0/8,127.0.0.1/32", "test")
+        .expect("valid trusted proxies");
+
+    struct Case<'a> {
+        label: &'a str,
+        raw: Vec<(&'a str, &'a [u8])>,
+        authority: Option<&'a str>,
+        proxy_hops: Option<u8>,
+        stripped: &'a [&'a str],
+        username: Option<&'a str>,
+        custom_id: Option<&'a str>,
+        identity: Option<&'a str>,
+        geo_country: Option<&'a str>,
+        client_ip: &'a str,
+        peer_ip: &'a str,
+        trusted: &'a TrustedProxies,
+        secure: bool,
+        add_forwarded: bool,
+    }
+
+    let cases = [
+        Case {
+            label: "untrusted direct h2 grpc with spoofed forwarding headers and authority backfill",
+            raw: vec![
+                ("content-type", b"application/grpc"),
+                ("te", b"trailers"),
+                ("grpc-timeout", b"5000m"),
+                ("x-forwarded-for", b"1.2.3.4"),
+                ("x_forwarded_for", b"5.6.7.8"),
+                ("x-forwarded-proto", b"https"),
+                ("x_forwarded_proto", b"https"),
+                ("x-forwarded-host", b"spoof.example"),
+                ("x_forwarded_host", b"spoof2.example"),
+                ("x-real-ip", b"9.9.9.9"),
+                ("x_real_ip", b"8.8.8.8"),
+                ("forwarded", b"for=1.2.3.4"),
+                ("content-length", b"128"),
+                ("x-custom-meta", b"keep-me"),
+            ],
+            authority: Some("grpc.example.com:443"),
+            proxy_hops: Some(1),
+            stripped: &[],
+            username: None,
+            custom_id: None,
+            identity: None,
+            geo_country: None,
+            client_ip: "203.0.113.42",
+            peer_ip: "203.0.113.42",
+            trusted: &no_trusted,
+            secure: true,
+            add_forwarded: true,
+        },
+        Case {
+            label: "trusted proxy preserves x-real-ip, appends peer to xff, strips underscore aliases, keeps client Forwarded when add_forwarded=false",
+            raw: vec![
+                ("content-type", b"application/grpc+proto"),
+                ("host", b"api.internal:50051"),
+                ("x-forwarded-for", b"198.51.100.7"),
+                ("x_forwarded_for", b"6.6.6.6"),
+                ("x-real-ip", b"198.51.100.7"),
+                ("forwarded", b"for=198.51.100.7;proto=https"),
+                ("x-ferrum-hops", b"2"),
+                ("x-api-key", b"secret-key"),
+            ],
+            authority: Some("ignored.example:443"),
+            proxy_hops: Some(3),
+            stripped: &["x-api-key"],
+            username: Some("alice"),
+            custom_id: Some("cust-42"),
+            identity: Some("spiffe://cluster.local/ns/default/sa/web"),
+            geo_country: Some("US"),
+            client_ip: "198.51.100.7",
+            peer_ip: "10.0.0.5",
+            trusted: &trusted,
+            secure: false,
+            add_forwarded: false,
+        },
+        Case {
+            label: "missing te and connection-listed header stripped cleanly",
+            raw: vec![
+                ("content-type", b"application/grpc"),
+                ("connection", b"keep-alive, x-hop-secret"),
+                ("x-hop-secret", b"drop-me"),
+                ("keep-alive", b"timeout=5"),
+                ("grpc-encoding", b"gzip"),
+            ],
+            authority: Some("svc.local:9090"),
+            proxy_hops: None,
+            stripped: &[],
+            username: None,
+            custom_id: None,
+            identity: None,
+            geo_country: None,
+            client_ip: "127.0.0.1",
+            peer_ip: "127.0.0.1",
+            trusted: &no_trusted,
+            secure: false,
+            add_forwarded: true,
+        },
+    ];
+
+    for case in cases {
+        let (eager, passthrough) = direct_grpc_passthrough_headers_parity_for_test(
+            block(&case.raw),
+            case.authority,
+            case.proxy_hops,
+            case.stripped,
+            case.username,
+            case.custom_id,
+            case.identity,
+            case.geo_country,
+            case.client_ip,
+            case.peer_ip,
+            case.trusted,
+            case.secure,
+            case.add_forwarded,
+        )
+        .unwrap_or_else(|| panic!("case '{}' must be passthrough-eligible", case.label));
+        assert_eq!(
+            passthrough, eager,
+            "direct gRPC passthrough headers must match materialized path for '{}'",
+            case.label
+        );
+        assert!(
+            passthrough
+                .iter()
+                .any(|(k, v)| k == "te" && v.as_slice() == b"trailers"),
+            "case '{}' must synthesize te: trailers",
+            case.label
+        );
+    }
+}
+
+#[test]
+fn proxy_owned_forwarding_header_length_gate_preserves_all_variants() {
+    use ferrum_edge::proxy::headers::is_proxy_owned_forwarding_header;
+
+    for (name, add_fwd, expected) in [
+        ("x-forwarded-for", false, true),
+        ("X-Forwarded-For", false, true),
+        ("x_forwarded_for", false, true),
+        ("X_FORWARDED-FOR", false, true),
+        ("x-forwarded-host", false, true),
+        ("X_Forwarded_Host", false, true),
+        ("x-forwarded-proto", false, true),
+        ("X_Forwarded-Proto", false, true),
+        ("forwarded", true, true),
+        ("Forwarded", true, true),
+        ("FORWARDED", true, true),
+        ("forwarded", false, false),
+        ("x-forwarded-port", true, false),
+        ("x_forwarded_port", true, false),
+        ("x-forwarded-fo", true, false),
+        ("x-forwarded-proto2", true, false),
+        ("content-type", true, false),
+        ("authorization", true, false),
+    ] {
+        assert_eq!(
+            is_proxy_owned_forwarding_header(name, add_fwd),
+            expected,
+            "is_proxy_owned_forwarding_header({name:?}, {add_fwd})"
+        );
+    }
+}
+
+#[test]
+fn grpc_deadline_preflight_reads_grpc_timeout_under_request_header_passthrough() {
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "POST".to_string(),
+        "/pkg.Svc/Call".to_string(),
+    );
+    assert!(begin_request_header_passthrough_for_test(
+        &mut ctx,
+        block(&[
+            ("content-type", b"application/grpc"),
+            ("grpc-timeout", b"2500m"),
+        ]),
+        Some("grpc.example.com:443"),
+    ));
+    assert!(
+        ctx.headers.is_empty(),
+        "passthrough must leave ctx.headers empty"
+    );
+
+    let result = ferrum_edge::plugins::grpc_deadline::prepare_request_deadline(&[], &mut ctx);
+    assert!(matches!(result, PluginResult::Continue));
+    assert!(
+        ctx.grpc_deadline_at().is_some(),
+        "prepare_request_deadline must anchor client grpc-timeout while request-header passthrough is active"
+    );
+    assert!(
+        ctx.headers.is_empty(),
+        "reading grpc-timeout under passthrough must not materialize ctx.headers"
+    );
+}
+
+#[test]
+fn real_ip_header_policy_boxed_storage_preserves_accessors_and_hook_clone() {
+    let mut ctx = RequestContext::new(
+        "10.0.0.1".to_string(),
+        "GET".to_string(),
+        "/api".to_string(),
+    );
+    assert_eq!(ctx.configured_real_ip_header(), None);
+    assert_eq!(ctx.rejected_real_ip_header(), None);
+    assert!(!ctx.should_strip_configured_real_ip_header("x-real-ip"));
+
+    ctx.set_configured_real_ip_header("CF-Connecting-IP");
+    assert_eq!(ctx.configured_real_ip_header(), Some("cf-connecting-ip"));
+    assert_eq!(ctx.rejected_real_ip_header(), None);
+    assert!(!ctx.should_strip_configured_real_ip_header("cf-connecting-ip"));
+    assert!(ctx.should_strip_configured_real_ip_header("cf_connecting_ip"));
+
+    ctx.mark_rejected_real_ip_header("CF-Connecting-IP");
+    assert_eq!(ctx.rejected_real_ip_header(), Some("cf-connecting-ip"));
+    assert!(ctx.should_strip_configured_real_ip_header("cf-connecting-ip"));
+    assert!(ctx.should_strip_configured_real_ip_header("cf_connecting_ip"));
+
+    let hook_clone = clone_for_final_request_body_hooks_for_test(&mut ctx);
+    assert_eq!(
+        hook_clone.configured_real_ip_header(),
+        Some("cf-connecting-ip")
+    );
+    assert_eq!(
+        hook_clone.rejected_real_ip_header(),
+        Some("cf-connecting-ip")
+    );
+    assert!(hook_clone.should_strip_configured_real_ip_header("cf-connecting-ip"));
+}
+
+#[test]
+fn proxy_hot_path_keeps_auth_boxed_and_cold_grpc_work_gated() {
+    let source = compact(include_str!("../../../src/proxy/mod.rs"));
+    let handler_start = source
+        .find("asyncfnhandle_proxy_request_inner(")
+        .expect("handle_proxy_request_inner exists");
+    let handler = &source[handler_start..];
+    assert!(
+        handler.contains("boxed_run_authentication_phase_with_envelope("),
+        "handle_proxy_request_inner must box run_authentication_phase_with_envelope out of its frame"
+    );
+    assert!(
+        !handler.contains("=run_authentication_phase_with_envelope("),
+        "handle_proxy_request_inner must not await run_authentication_phase_with_envelope inline"
+    );
+    assert!(
+        handler.contains("letneed_sealed_forwarding=grpc_needs_request_body_hooks&&capabilities.has(PluginCapabilities::DISPATCHES_FINALIZED_REQUEST_EGRESS);"),
+        "SealedBackendForwardingHeaders must be gated on body hooks + finalized-request-egress"
+    );
+    assert!(
+        handler.contains(
+            "(capabilities.has(PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER)||crate::plugins::mesh::prometheus_helpers::request_observes_grpc_messages(&ctx)).then(||{"
+        ),
+        "native streaming gRPC must gate GrpcMessageTap on terminal-summary or prometheus observation"
+    );
+    assert!(
+        handler.contains("boxed_service_waypoint_route_miss_response("),
+        "ServiceWaypoint route-miss async logging must stay boxed out of handle_proxy_request_inner"
+    );
+
+    // Prebuilt streaming gRPC headers must be crate-sealed and fail closed at
+    // runtime (not merely debug_assert!) if paired with a non-direct transport.
+    let grpc_source = compact(include_str!("../../../src/proxy/grpc_proxy.rs"));
+    assert!(
+        grpc_source.contains("pubstructDirectGrpcPrebuiltHeaders(hyper::HeaderMap);"),
+        "prebuilt gRPC headers must be crate-sealed behind DirectGrpcPrebuiltHeaders"
+    );
+    assert!(
+        grpc_source.contains(
+            "if!matches!(transport,GrpcDispatchTransport::Direct(_)){*held_frontend_upload=Some(grpc_body);returnErr(GrpcProxyError::Internal("
+        ),
+        "proxy_grpc_streaming_dispatch must fail closed at runtime for non-direct prebuilt headers"
+    );
+}
+
+#[test]
+fn passthrough_content_type_credential_strip_keeps_native_grpc_auth_terminal_classification() {
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "POST".to_string(),
+        "/pkg.Svc/Call".to_string(),
+    );
+    set_request_http_flavor_for_test(&mut ctx, ferrum_edge::config::types::HttpFlavor::Grpc);
+    assert!(begin_request_header_passthrough_for_test(
+        &mut ctx,
+        block(&[("content-type", b"application/grpc+secret-token")]),
+        Some("grpc.example.com:443"),
+    ));
+    set_request_header_passthrough_stripped_headers_for_test(&mut ctx, &["content-type"]);
+
+    assert!(
+        auth_terminal_classifies_native_grpc_for_test(&ctx),
+        "admitted native gRPC request must remain classified as Grpc under passthrough even if content-type is stripped"
+    );
+    end_request_header_passthrough_for_test(&mut ctx);
+    assert!(
+        !ctx.headers.contains_key("content-type"),
+        "ending passthrough folds the credential strip into ctx.headers"
+    );
+    assert!(
+        auth_terminal_classifies_native_grpc_for_test(&ctx),
+        "admitted native gRPC request must remain classified as Grpc after ending passthrough"
+    );
+}
+
+#[test]
+fn geo_restriction_overlapping_credential_header_disables_passthrough() {
+    const COUNTRY_MMDB_B64: &str =
+        include_str!("../../fixtures/maxmind/GeoIP2-Country-Test.mmdb.b64");
+    let encoded: String = COUNTRY_MMDB_B64.lines().collect();
+    let mmdb_bytes = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .expect("MaxMind fixture base64 decodes");
+    let dir = tempfile::TempDir::new().expect("tempdir");
+    let mmdb_path = dir.path().join("GeoIP2-Country-Test.mmdb");
+    std::fs::write(&mmdb_path, mmdb_bytes).expect("write MMDB fixture");
+    let db_path = mmdb_path.to_str().expect("utf8 mmdb path");
+
+    let proxy = make_proxy("geo-key-overlap", "/grpc", vec!["geo-1", "key-1"]);
+    let cfg = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![proxy],
+        plugin_configs: vec![
+            make_plugin_config_with_json(
+                "geo-1",
+                "geo_restriction",
+                json!({
+                    "db_path": db_path,
+                    "deny_countries": ["KP"],
+                    "inject_headers": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-overlap"),
+            ),
+            make_plugin_config_with_json(
+                "key-1",
+                "key_auth",
+                json!({
+                    "key_location": ["header:X-API-Key", "header:X-Geo-Country"],
+                    "hide_credentials": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-overlap"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let cache = PluginCache::new(&cfg).expect("plugin cache builds");
+    for protocol in [ProxyProtocol::Http, ProxyProtocol::Grpc] {
+        let view = cache.request_view("ferrum", "geo-key-overlap", protocol);
+        assert!(
+            !view
+                .capabilities()
+                .has(PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
+            "geo_restriction + key_auth reading X-Geo-Country must stay materialized on {protocol:?}"
+        );
+    }
+
+    // Without overlap (`key_auth` reads only `X-API-Key`), passthrough remains enabled.
+    let non_overlap_proxy = make_proxy("geo-key-disjoint", "/grpc", vec!["geo-2", "key-2"]);
+    let non_overlap_cfg = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![non_overlap_proxy],
+        plugin_configs: vec![
+            make_plugin_config_with_json(
+                "geo-2",
+                "geo_restriction",
+                json!({
+                    "db_path": db_path,
+                    "deny_countries": ["KP"],
+                    "inject_headers": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-disjoint"),
+            ),
+            make_plugin_config_with_json(
+                "key-2",
+                "key_auth",
+                json!({
+                    "key_location": "header:X-API-Key",
+                    "hide_credentials": true
+                }),
+                PluginScope::Proxy,
+                Some("geo-key-disjoint"),
+            ),
+        ],
+        ..Default::default()
+    };
+    let non_overlap_cache = PluginCache::new(&non_overlap_cfg).expect("plugin cache builds");
+    for protocol in [ProxyProtocol::Http, ProxyProtocol::Grpc] {
+        let view = non_overlap_cache.request_view("ferrum", "geo-key-disjoint", protocol);
+        assert!(
+            view.capabilities()
+                .has(PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
+            "disjoint geo_restriction + key_auth remains passthrough-eligible on {protocol:?}"
+        );
+    }
 }
