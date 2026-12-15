@@ -3226,3 +3226,134 @@ fn the_reconcile_is_node_waypoint_and_registry_scoped() {
         &local_pod
     ));
 }
+
+// ── Destination authorization of a listener session ──────────────────────
+//
+// The listener attributes a session to its SOURCE pod, but namespace- and
+// selector-scoped AuthorizationPolicies protect the DESTINATION. `mesh_authz`
+// judges a session against the workloads its listener actually relays to: the
+// Service's backends enrolled on THIS node (`FERRUM_K8S_NODE_NAME`), the same
+// set `materialize_node_waypoint_udp_listeners` targets.
+
+fn zone_deny(zone: &str) -> MeshPolicy {
+    MeshPolicy {
+        name: format!("deny-zone-{zone}"),
+        namespace: DEFAULT_NAMESPACE.to_string(),
+        scope: PolicyScope::WorkloadSelector {
+            selector: WorkloadSelector {
+                labels: HashMap::from([("zone".to_string(), zone.to_string())]),
+                namespace: Some(DEFAULT_NAMESPACE.to_string()),
+            },
+        },
+        rules: vec![MeshRule {
+            action: PolicyAction::Deny,
+            ..MeshRule::default()
+        }],
+    }
+}
+
+fn two_node_dns_authz(policy: MeshPolicy) -> ferrum_edge::plugins::mesh::authz::MeshAuthz {
+    let mut local = workload_for(
+        "dns-local",
+        DEFAULT_NAMESPACE,
+        [("app", "dns"), ("zone", "a")],
+        ["10.244.3.11"],
+    );
+    local.service_name = "dns".to_string();
+    let mut remote = workload_for(
+        "dns-remote",
+        DEFAULT_NAMESPACE,
+        [("app", "dns"), ("zone", "b")],
+        ["10.244.4.11"],
+    );
+    remote.service_name = "dns".to_string();
+    remote.node_waypoint = Some(NodeWaypointEndpoint {
+        address: "192.0.2.20".to_string(),
+        hbone_port: 15008,
+        spiffe_id: remote.spiffe_id.clone(),
+        node_name: Some("worker-b".to_string()),
+        node_uid: None,
+        network: None,
+        cluster: None,
+    });
+    let mut workloads = vec![local, remote];
+    attach_local_node_waypoint(&mut workloads);
+    let service = udp_service(
+        "dns",
+        5353,
+        AppProtocol::Udp,
+        &[&workloads[0], &workloads[1]],
+    );
+    ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&serde_json::json!({
+        "mesh_slice": ferrum_edge::modes::mesh::slice::MeshSlice {
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            mesh_policies: vec![policy],
+            services: vec![service],
+            workloads,
+            ..ferrum_edge::modes::mesh::slice::MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config")
+}
+
+fn dns_listener_session() -> ferrum_edge::plugins::StreamConnectionContext {
+    let source = "spiffe://cluster.local/ns/default/sa/client";
+    let mut ctx = ferrum_edge::plugins::StreamConnectionContext::new(
+        "10.244.3.12".to_string(),
+        "10.244.3.12".to_string(),
+        nw_udp_proxy_id(DEFAULT_NAMESPACE, "dns", 5353),
+        None,
+        5353,
+        ferrum_edge::config::types::BackendScheme::Udp,
+        Arc::new(ferrum_edge::ConsumerIndex::new(&[])),
+    );
+    ctx.node_waypoint_policy_scope = Some(Arc::new(
+        ferrum_edge::modes::mesh::runtime::PolicyScopeCache::new(
+            spiffe(source),
+            DEFAULT_NAMESPACE,
+            labels(&[("app", "client")]),
+        ),
+    ));
+    ctx.insert_metadata("peer_spiffe_id".to_string(), source.to_string());
+    ctx
+}
+
+#[tokio::test]
+async fn a_listener_session_is_judged_by_its_same_node_destination_policies() {
+    use ferrum_edge::plugins::{Plugin, PluginResult};
+
+    // The plugins read `FERRUM_K8S_NODE_NAME` at construction; the guard is
+    // released before any `.await`.
+    let (local_deny, remote_deny) = {
+        let _env = UdpListenerEnvGuard::set(Some("true"));
+        (
+            two_node_dns_authz(zone_deny("a")),
+            two_node_dns_authz(zone_deny("b")),
+        )
+    };
+
+    // A DENY protecting the replica on THIS node refuses the session.
+    let mut ctx = dns_listener_session();
+    let result = local_deny.on_stream_connect(&mut ctx).await;
+    assert!(
+        matches!(
+            result,
+            PluginResult::Reject {
+                status_code: 403,
+                ..
+            }
+        ),
+        "a DENY selecting the listener's destination workload must refuse it, got {result:?}"
+    );
+
+    // The listener never relays to the other node's replica, so a policy
+    // protecting only that replica does not refuse this node's sessions.
+    let mut ctx = dns_listener_session();
+    let result = remote_deny.on_stream_connect(&mut ctx).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "a policy selecting only another node's replica must not refuse this listener, \
+         got {result:?}"
+    );
+}

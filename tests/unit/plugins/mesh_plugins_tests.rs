@@ -7479,13 +7479,14 @@ async fn mesh_authz_node_waypoint_enforces_capture_destination_allow_floor() {
 
 #[tokio::test]
 async fn mesh_authz_node_waypoint_source_scope_census_ignores_capture_destination_policies() {
-    // A stream without a per-pod scope is SOURCE-attributed (UDP/DTLS sessions,
-    // outbound capture): the transparent capture relay always stamps its
-    // destination scope. Capture-inventory policies select capture
-    // DESTINATIONS, so they must not turn an unattributed UDP/DTLS session into
-    // a `scope_missing` refusal no supplied scope could satisfy — the session
-    // is judged mesh-wide-only exactly as before the inventory existed. An
-    // ordinary scoped policy keeps the fail-closed refusal.
+    // A stream without a per-pod scope is SOURCE-attributed (outbound
+    // capture): the transparent capture relay always stamps its destination
+    // scope. Capture-inventory policies select capture DESTINATIONS, so they
+    // must not turn an unattributed stream into a `scope_missing` refusal no
+    // supplied scope could satisfy — the stream is judged mesh-wide-only
+    // exactly as before the inventory existed. An ordinary scoped policy keeps
+    // the fail-closed refusal. NodeWaypoint UDP/DTLS listener sessions are
+    // judged by their DESTINATION instead (`mesh_authz_node_waypoint_udp_*`).
     let capture_only = MeshAuthz::new(&json!({
         "mesh_slice": MeshSlice {
             namespace: "ferrum".to_string(),
@@ -7519,7 +7520,7 @@ async fn mesh_authz_node_waypoint_source_scope_census_ignores_capture_destinatio
             StreamConnectionContext::new(
                 "10.244.1.7".to_string(),
                 "10.244.1.7".to_string(),
-                "__mesh-nw-udp-echo".to_string(),
+                "echo-stream".to_string(),
                 None,
                 5353,
                 scheme,
@@ -7582,6 +7583,706 @@ async fn mesh_authz_capture_inventory_is_inert_without_per_pod_scoping() {
         plugin.on_stream_connect(&mut ctx).await,
         PluginResult::Continue
     ));
+}
+
+// NodeWaypoint UDP/DTLS listener sessions. The listener attributes each
+// session to its SOURCE pod and stamps that pod's scope (for the principal),
+// but namespace- and selector-scoped AuthorizationPolicies protect the
+// DESTINATION: a session is judged against the policies of the Service
+// workloads the listener relays to, as the TCP capture relay and the HTTP path
+// judge theirs.
+
+const NW_UDP_SOURCE: &str = "spiffe://cluster.local/ns/default/sa/src";
+const NW_UDP_TRUSTED: &str = "spiffe://cluster.local/ns/default/sa/trusted";
+
+fn nw_udp_selector_policy(name: &str, app: &str, from: &str, action: PolicyAction) -> MeshPolicy {
+    MeshPolicy {
+        name: name.to_string(),
+        namespace: "default".to_string(),
+        scope: PolicyScope::WorkloadSelector {
+            selector: WorkloadSelector {
+                labels: HashMap::from([("app".to_string(), app.to_string())]),
+                namespace: Some("default".to_string()),
+            },
+        },
+        rules: vec![MeshRule {
+            from: vec![PrincipalMatch {
+                spiffe_id_pattern: Some(from.to_string()),
+                namespace_pattern: None,
+                trust_domain: Some(TrustDomain::new("cluster.local").expect("trust domain")),
+                trust_domain_pattern: None,
+            }],
+            to: Vec::new(),
+            when: Vec::new(),
+            request_principals: Vec::new(),
+            not_request_principals: Vec::new(),
+            source_negation: Default::default(),
+            never_matches: false,
+            action,
+        }],
+    }
+}
+
+/// A NodeWaypoint mesh_authz whose slice carries the UDP Service `default/dst`
+/// (port 5353) backed by the workload `app=dst`.
+fn nw_udp_plugin(policies: Vec<MeshPolicy>) -> MeshAuthz {
+    nw_udp_plugin_with_capture_policies(policies, Vec::new())
+}
+
+/// [`nw_udp_plugin`] whose slice also carries `capture_policies` on the
+/// NodeWaypoint capture inventory (the destinations' own namespaces).
+fn nw_udp_plugin_with_capture_policies(
+    policies: Vec<MeshPolicy>,
+    capture_policies: Vec<MeshPolicy>,
+) -> MeshAuthz {
+    let dst = capture_destination("default", "dst", "10.244.3.11", &[5353]);
+    // The destination index keeps only workloads on `FERRUM_K8S_NODE_NAME`'s
+    // node when it is set; these fixtures carry no node, so build with every
+    // `FERRUM_*` variable cleared.
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    MeshAuthz::new(&json!({
+        "mesh_slice": MeshSlice {
+            namespace: "default".to_string(),
+            mesh_policies: policies,
+            services: vec![MeshService {
+                name: "dst".to_string(),
+                namespace: "default".to_string(),
+                ports: vec![ServicePort {
+                    port: 5353,
+                    protocol: AppProtocol::Udp,
+                    name: Some("dns".to_string()),
+                    target_port: None,
+                }],
+                workloads: vec![WorkloadRef {
+                    spiffe_id: dst.spiffe_id.clone(),
+                }],
+                protocol_overrides: HashMap::new(),
+                cluster_ips: vec!["10.96.0.10".to_string()],
+                uid: None,
+                allow_path_parameters: false,
+            }],
+            workloads: vec![dst],
+            node_waypoint_capture_mesh_policies: capture_policies,
+            node_waypoint_capture_mesh_policies_resolved: true,
+            ..MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config")
+}
+
+/// A session on the NodeWaypoint UDP/DTLS listener of `default/<service>:5353`,
+/// attributed to the source pod `app=src` with `principal`.
+fn nw_udp_session(
+    service: &str,
+    principal: &str,
+    scheme: BackendScheme,
+) -> StreamConnectionContext {
+    use ferrum_edge::modes::mesh::runtime::PolicyScopeCache;
+
+    let proxy_id = ferrum_edge::modes::mesh::node_waypoint_udp_proxy_id("default", service, 5353)
+        .expect("admitted listener identity");
+    let mut ctx = StreamConnectionContext::new(
+        "10.244.3.12".to_string(),
+        "10.244.3.12".to_string(),
+        proxy_id,
+        None,
+        5353,
+        scheme,
+        Arc::new(ConsumerIndex::new(&[])),
+    );
+    ctx.node_waypoint_policy_scope = Some(Arc::new(PolicyScopeCache::new(
+        SpiffeId::new(principal).expect("spiffe"),
+        "default",
+        HashMap::from([("app".to_string(), "src".to_string())]),
+    )));
+    ctx.insert_metadata("peer_spiffe_id".to_string(), principal.to_string());
+    ctx
+}
+
+fn is_stream_reject(result: &PluginResult) -> bool {
+    matches!(
+        result,
+        PluginResult::Reject {
+            status_code: 403,
+            ..
+        }
+    )
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_enforces_destination_selector_deny() {
+    let plugin = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "deny-src-to-dst",
+        "dst",
+        NW_UDP_SOURCE,
+        PolicyAction::Deny,
+    )]);
+    for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {
+        let mut denied = nw_udp_session("dst", NW_UDP_SOURCE, scheme);
+        let result = plugin.on_stream_connect(&mut denied).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: a DENY selecting the destination workload must refuse the session, got {result:?}"
+        );
+        assert_eq!(
+            denied
+                .metadata
+                .as_ref()
+                .and_then(|m| m.get("mesh_authz.deny_policy"))
+                .map(String::as_str),
+            Some("deny-src-to-dst")
+        );
+
+        let mut other = nw_udp_session("dst", NW_UDP_TRUSTED, scheme);
+        let result = plugin.on_stream_connect(&mut other).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{scheme:?}: a source the DENY does not name is admitted, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_enforces_destination_allow_floor() {
+    let plugin = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "dst-allow-trusted",
+        "dst",
+        NW_UDP_TRUSTED,
+        PolicyAction::Allow,
+    )]);
+    for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {
+        let mut untrusted = nw_udp_session("dst", NW_UDP_SOURCE, scheme);
+        let result = plugin.on_stream_connect(&mut untrusted).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: the destination's ALLOW-list must implicitly deny a source it does not name, got {result:?}"
+        );
+
+        let mut trusted = nw_udp_session("dst", NW_UDP_TRUSTED, scheme);
+        let result = plugin.on_stream_connect(&mut trusted).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{scheme:?}: the source the ALLOW names is admitted, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_ignores_a_policy_selecting_the_source() {
+    // The policy protects the SOURCE workload's own inbound traffic; it does
+    // not govern that workload's outbound session to another destination.
+    let plugin = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "deny-src-self",
+        "src",
+        NW_UDP_SOURCE,
+        PolicyAction::Deny,
+    )]);
+    let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+    let result = plugin.on_stream_connect(&mut ctx).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "a policy selecting only the source pod must not be judged as the destination's, got {result:?}"
+    );
+}
+
+/// A NodeWaypoint mesh_authz whose `default/dst` Service exposes port 5353
+/// over both TCP and UDP, the TCP port forwarding to the workload `app=dst-tcp`
+/// and the UDP port to `app=dst-udp`, declared in `ports` order.
+fn nw_udp_plugin_with_shared_tcp_port(udp_first: bool, policies: Vec<MeshPolicy>) -> MeshAuthz {
+    let backend = |app: &str, address: &str, port_name: &str| {
+        let mut workload = capture_destination("default", app, address, &[]);
+        workload.service_name = "dst".to_string();
+        workload.ports = vec![WorkloadPort {
+            port: 9053,
+            protocol: AppProtocol::Tcp,
+            name: Some(port_name.to_string()),
+        }];
+        workload
+    };
+    let tcp_backend = backend("dst-tcp", "10.244.3.21", "tcp-dns");
+    let udp_backend = backend("dst-udp", "10.244.3.22", "udp-dns");
+    let service_port = |protocol: AppProtocol, target: &str| ServicePort {
+        port: 5353,
+        protocol,
+        name: Some(target.to_string()),
+        target_port: Some(ServiceTargetPort::Name(target.to_string())),
+    };
+    let mut ports = vec![
+        service_port(AppProtocol::Tcp, "tcp-dns"),
+        service_port(AppProtocol::Udp, "udp-dns"),
+    ];
+    if udp_first {
+        ports.reverse();
+    }
+    // The destination index keeps only workloads on `FERRUM_K8S_NODE_NAME`'s
+    // node when it is set; these fixtures carry no node, so build with every
+    // `FERRUM_*` variable cleared.
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    MeshAuthz::new(&json!({
+        "mesh_slice": MeshSlice {
+            namespace: "default".to_string(),
+            mesh_policies: policies,
+            services: vec![MeshService {
+                name: "dst".to_string(),
+                namespace: "default".to_string(),
+                ports,
+                workloads: vec![
+                    WorkloadRef {
+                        spiffe_id: tcp_backend.spiffe_id.clone(),
+                    },
+                    WorkloadRef {
+                        spiffe_id: udp_backend.spiffe_id.clone(),
+                    },
+                ],
+                protocol_overrides: HashMap::new(),
+                cluster_ips: vec!["10.96.0.10".to_string()],
+                uid: None,
+                allow_path_parameters: false,
+            }],
+            workloads: vec![tcp_backend, udp_backend],
+            ..MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config")
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_is_judged_by_the_udp_port_backends_only() {
+    // A TCP port sharing the UDP port's number forwards elsewhere: the UDP
+    // listener's sessions are judged by the UDP port's backends whatever the
+    // declaration order.
+    for udp_first in [false, true] {
+        let udp_deny = nw_udp_plugin_with_shared_tcp_port(
+            udp_first,
+            vec![nw_udp_selector_policy(
+                "deny-udp-backend",
+                "dst-udp",
+                NW_UDP_SOURCE,
+                PolicyAction::Deny,
+            )],
+        );
+        let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+        let result = udp_deny.on_stream_connect(&mut ctx).await;
+        assert!(
+            is_stream_reject(&result),
+            "udp_first={udp_first}: a DENY selecting the UDP port's backend must refuse the session, got {result:?}"
+        );
+
+        let tcp_deny = nw_udp_plugin_with_shared_tcp_port(
+            udp_first,
+            vec![nw_udp_selector_policy(
+                "deny-tcp-backend",
+                "dst-tcp",
+                NW_UDP_SOURCE,
+                PolicyAction::Deny,
+            )],
+        );
+        let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+        let result = tcp_deny.on_stream_connect(&mut ctx).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "udp_first={udp_first}: a DENY selecting only the TCP port's backend does not govern the UDP listener, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_without_destination_scope_fails_closed() {
+    // `default/gone` is not in the slice, so its destination workloads cannot
+    // be resolved: with any scoped policy loaded the session is refused rather
+    // than judged by the source scope or mesh-wide only.
+    let plugin = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "dst-allow-trusted",
+        "dst",
+        NW_UDP_TRUSTED,
+        PolicyAction::Allow,
+    )]);
+    let mut ctx = nw_udp_session("gone", NW_UDP_TRUSTED, BackendScheme::Udp);
+    let result = plugin.on_stream_connect(&mut ctx).await;
+    assert!(
+        is_stream_reject(&result),
+        "an unresolved destination must fail closed while scoped policy exists, got {result:?}"
+    );
+    assert_eq!(
+        ctx.metadata
+            .as_ref()
+            .and_then(|m| m.get("mesh_authz.deny_policy"))
+            .map(String::as_str),
+        Some("destination_scope_missing")
+    );
+
+    // Capture-inventory policies select capture destinations, which is
+    // exactly what an unresolved UDP destination may be.
+    let capture_only = MeshAuthz::new(&json!({
+        "mesh_slice": MeshSlice {
+            namespace: "ferrum".to_string(),
+            node_waypoint_capture_mesh_policies: vec![payments_frontend_only_allow()],
+            node_waypoint_capture_mesh_policies_resolved: true,
+            ..MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config");
+    let mut ctx = nw_udp_session("gone", NW_UDP_TRUSTED, BackendScheme::Dtls);
+    assert!(is_stream_reject(
+        &capture_only.on_stream_connect(&mut ctx).await
+    ));
+
+    // A mesh with only mesh-wide policy is fully evaluable without a scope.
+    let mesh_wide_only = nw_udp_plugin(vec![policy_with_scope(
+        "mesh-wide-allow",
+        PolicyScope::MeshWide,
+        PolicyAction::Allow,
+    )]);
+    let mut ctx = nw_udp_session("gone", NW_UDP_TRUSTED, BackendScheme::Udp);
+    assert!(matches!(
+        mesh_wide_only.on_stream_connect(&mut ctx).await,
+        PluginResult::Continue
+    ));
+}
+
+/// A session on the NodeWaypoint UDP/DTLS listener of `default/dst:5353` whose
+/// source could not be attributed to a pod: no scope and no principal.
+fn nw_udp_unattributed_session(scheme: BackendScheme) -> StreamConnectionContext {
+    let proxy_id = ferrum_edge::modes::mesh::node_waypoint_udp_proxy_id("default", "dst", 5353)
+        .expect("admitted listener identity");
+    StreamConnectionContext::new(
+        "10.244.3.12".to_string(),
+        "10.244.3.12".to_string(),
+        proxy_id,
+        None,
+        5353,
+        scheme,
+        Arc::new(ConsumerIndex::new(&[])),
+    )
+}
+
+fn stream_metadata<'a>(ctx: &'a StreamConnectionContext, key: &str) -> Option<&'a str> {
+    ctx.metadata
+        .as_ref()
+        .and_then(|m| m.get(key))
+        .map(String::as_str)
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_unattributed_session_counts_capture_inventory_policies() {
+    // The destination's DENY rides only the capture inventory. A sender whose
+    // pod cannot be attributed carries no principal for that DENY to match, so
+    // the session is refused as `scope_missing` rather than judged with no
+    // principal.
+    let plugin = nw_udp_plugin_with_capture_policies(
+        Vec::new(),
+        vec![nw_udp_selector_policy(
+            "capture-deny-src",
+            "dst",
+            NW_UDP_SOURCE,
+            PolicyAction::Deny,
+        )],
+    );
+    for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {
+        let mut unattributed = nw_udp_unattributed_session(scheme);
+        let result = plugin.on_stream_connect(&mut unattributed).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: an unattributed sender must be refused while a capture-inventory scoped policy is loaded, got {result:?}"
+        );
+        assert_eq!(
+            stream_metadata(&unattributed, "mesh_authz.deny_policy"),
+            Some("scope_missing")
+        );
+
+        // Attributed sessions are judged by the destination's policy.
+        let mut denied = nw_udp_session("dst", NW_UDP_SOURCE, scheme);
+        let result = plugin.on_stream_connect(&mut denied).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: the capture-inventory DENY selecting the destination refuses the source it names, got {result:?}"
+        );
+        assert_eq!(
+            stream_metadata(&denied, "mesh_authz.deny_policy"),
+            Some("capture-deny-src")
+        );
+        let mut trusted = nw_udp_session("dst", NW_UDP_TRUSTED, scheme);
+        assert!(matches!(
+            plugin.on_stream_connect(&mut trusted).await,
+            PluginResult::Continue
+        ));
+    }
+
+    // With only mesh-wide policy loaded the unattributed session stays
+    // evaluable and is admitted.
+    let mesh_wide_only = nw_udp_plugin(vec![policy_with_scope(
+        "mesh-wide-allow",
+        PolicyScope::MeshWide,
+        PolicyAction::Allow,
+    )]);
+    let mut unattributed = nw_udp_unattributed_session(BackendScheme::Udp);
+    assert!(matches!(
+        mesh_wide_only.on_stream_connect(&mut unattributed).await,
+        PluginResult::Continue
+    ));
+}
+
+/// A NodeWaypoint mesh_authz whose UDP Service `default/dst` (port 5353) is
+/// backed by two workloads on this node, `app=dst-a` and `app=dst-b`.
+fn nw_udp_two_backend_plugin(policies: Vec<MeshPolicy>) -> MeshAuthz {
+    let backend = |app: &str, address: &str| {
+        let mut workload = capture_destination("default", app, address, &[5353]);
+        workload.service_name = "dst".to_string();
+        workload
+    };
+    let dst_a = backend("dst-a", "10.244.3.31");
+    let dst_b = backend("dst-b", "10.244.3.32");
+    // The destination index keeps only workloads on `FERRUM_K8S_NODE_NAME`'s
+    // node when it is set; these fixtures carry no node, so build with every
+    // `FERRUM_*` variable cleared.
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    MeshAuthz::new(&json!({
+        "mesh_slice": MeshSlice {
+            namespace: "default".to_string(),
+            mesh_policies: policies,
+            services: vec![MeshService {
+                name: "dst".to_string(),
+                namespace: "default".to_string(),
+                ports: vec![ServicePort {
+                    port: 5353,
+                    protocol: AppProtocol::Udp,
+                    name: Some("dns".to_string()),
+                    target_port: None,
+                }],
+                workloads: vec![
+                    WorkloadRef {
+                        spiffe_id: dst_a.spiffe_id.clone(),
+                    },
+                    WorkloadRef {
+                        spiffe_id: dst_b.spiffe_id.clone(),
+                    },
+                ],
+                protocol_overrides: HashMap::new(),
+                cluster_ips: vec!["10.96.0.10".to_string()],
+                uid: None,
+                allow_path_parameters: false,
+            }],
+            workloads: vec![dst_a, dst_b],
+            ..MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config")
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_must_be_allowed_by_every_same_node_backend() {
+    // The backend a datagram reaches is chosen after admission, so a source
+    // must be allowed by the ALLOW-list of every backend the listener can relay
+    // to: `dst-a` allows both sources, `dst-b` only the trusted one.
+    let plugin = nw_udp_two_backend_plugin(vec![
+        nw_udp_selector_policy(
+            "dst-a-allow-src",
+            "dst-a",
+            NW_UDP_SOURCE,
+            PolicyAction::Allow,
+        ),
+        nw_udp_selector_policy(
+            "dst-a-allow-trusted",
+            "dst-a",
+            NW_UDP_TRUSTED,
+            PolicyAction::Allow,
+        ),
+        nw_udp_selector_policy(
+            "dst-b-allow-trusted",
+            "dst-b",
+            NW_UDP_TRUSTED,
+            PolicyAction::Allow,
+        ),
+    ]);
+    for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {
+        let mut allowed_by_one = nw_udp_session("dst", NW_UDP_SOURCE, scheme);
+        let result = plugin.on_stream_connect(&mut allowed_by_one).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: a source only one backend allows must be refused, got {result:?}"
+        );
+
+        let mut allowed_by_both = nw_udp_session("dst", NW_UDP_TRUSTED, scheme);
+        let result = plugin.on_stream_connect(&mut allowed_by_both).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{scheme:?}: a source every backend allows is admitted, got {result:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_session_applies_destination_audit_and_custom() {
+    // AUDIT selecting the destination records the policy and never refuses.
+    let audit = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "audit-dst",
+        "dst",
+        NW_UDP_SOURCE,
+        PolicyAction::Audit,
+    )]);
+    let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+    let result = audit.on_stream_connect(&mut ctx).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "an AUDIT policy never refuses, got {result:?}"
+    );
+    assert_eq!(
+        stream_metadata(&ctx, "mesh_authz.audit_policy"),
+        Some("audit-dst")
+    );
+
+    // AUDIT selecting only the source is not the destination's policy.
+    let audit_source = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "audit-src",
+        "src",
+        NW_UDP_SOURCE,
+        PolicyAction::Audit,
+    )]);
+    let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+    assert!(matches!(
+        audit_source.on_stream_connect(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    assert_eq!(stream_metadata(&ctx, "mesh_authz.audit_policy"), None);
+
+    // A session carries no HTTP request, so a CUSTOM delegation selecting the
+    // destination cannot be checked and closes the session.
+    let custom = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "delegate-dst",
+        "dst",
+        NW_UDP_SOURCE,
+        PolicyAction::Custom {
+            provider: "ext-authz".to_string(),
+        },
+    )]);
+    for scheme in [BackendScheme::Udp, BackendScheme::Dtls] {
+        let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, scheme);
+        let result = custom.on_stream_connect(&mut ctx).await;
+        assert!(
+            is_stream_reject(&result),
+            "{scheme:?}: a CUSTOM delegation selecting the destination must close the session, got {result:?}"
+        );
+        assert_eq!(
+            stream_metadata(&ctx, "mesh_authz.deny_policy"),
+            Some("custom:delegate-dst")
+        );
+    }
+
+    // A CUSTOM delegation selecting only the source does not apply.
+    let custom_source = nw_udp_plugin(vec![nw_udp_selector_policy(
+        "delegate-src",
+        "src",
+        NW_UDP_SOURCE,
+        PolicyAction::Custom {
+            provider: "ext-authz".to_string(),
+        },
+    )]);
+    let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+    assert!(matches!(
+        custom_source.on_stream_connect(&mut ctx).await,
+        PluginResult::Continue
+    ));
+}
+
+/// A NodeWaypoint mesh_authz whose `default/dst` Service declares port 5353
+/// twice, once as UDP and once as TCP, with `protocol_overrides` turning the
+/// port into UDP: both entries yield the same listener id. The two entries
+/// forward to different named target ports, served by `app=dst-a` and
+/// `app=dst-b`. The listener materializer refuses this shape (both entries
+/// claim one `(ClusterIP, port)`); the authorization index must still not let
+/// declaration order decide which entry's scopes count.
+fn nw_udp_plugin_with_duplicate_udp_port(udp_first: bool, policies: Vec<MeshPolicy>) -> MeshAuthz {
+    let backend = |app: &str, address: &str, port_name: &str| {
+        let mut workload = capture_destination("default", app, address, &[]);
+        workload.service_name = "dst".to_string();
+        workload.ports = vec![WorkloadPort {
+            port: 9053,
+            protocol: AppProtocol::Udp,
+            name: Some(port_name.to_string()),
+        }];
+        workload
+    };
+    let dst_a = backend("dst-a", "10.244.3.41", "dns-a");
+    let dst_b = backend("dst-b", "10.244.3.42", "dns-b");
+    let service_port = |protocol: AppProtocol, target: &str| ServicePort {
+        port: 5353,
+        protocol,
+        name: Some(target.to_string()),
+        target_port: Some(ServiceTargetPort::Name(target.to_string())),
+    };
+    let mut ports = vec![
+        service_port(AppProtocol::Udp, "dns-a"),
+        service_port(AppProtocol::Tcp, "dns-b"),
+    ];
+    if !udp_first {
+        ports.reverse();
+    }
+    // The destination index keeps only workloads on `FERRUM_K8S_NODE_NAME`'s
+    // node when it is set; these fixtures carry no node, so build with every
+    // `FERRUM_*` variable cleared.
+    let _env = crate::unit::env_lock::EnvGuard::new(&[]);
+    MeshAuthz::new(&json!({
+        "mesh_slice": MeshSlice {
+            namespace: "default".to_string(),
+            mesh_policies: policies,
+            services: vec![MeshService {
+                name: "dst".to_string(),
+                namespace: "default".to_string(),
+                ports,
+                workloads: vec![
+                    WorkloadRef {
+                        spiffe_id: dst_a.spiffe_id.clone(),
+                    },
+                    WorkloadRef {
+                        spiffe_id: dst_b.spiffe_id.clone(),
+                    },
+                ],
+                protocol_overrides: HashMap::from([(5353, AppProtocol::Udp)]),
+                cluster_ips: vec!["10.96.0.10".to_string()],
+                uid: None,
+                allow_path_parameters: false,
+            }],
+            workloads: vec![dst_a, dst_b],
+            ..MeshSlice::default()
+        },
+        "per_pod_policy_scoping": true,
+    }))
+    .expect("plugin config")
+}
+
+#[tokio::test]
+async fn mesh_authz_node_waypoint_udp_listener_unites_scopes_of_port_entries_sharing_its_id() {
+    // Both port entries become UDP and yield the same listener id. The index
+    // unites their scopes: a DENY on either backend refuses the session
+    // whatever the declaration order, so no entry's scopes replace another's.
+    for udp_first in [true, false] {
+        for app in ["dst-a", "dst-b"] {
+            let plugin = nw_udp_plugin_with_duplicate_udp_port(
+                udp_first,
+                vec![nw_udp_selector_policy(
+                    "deny-src",
+                    app,
+                    NW_UDP_SOURCE,
+                    PolicyAction::Deny,
+                )],
+            );
+            let mut ctx = nw_udp_session("dst", NW_UDP_SOURCE, BackendScheme::Udp);
+            let result = plugin.on_stream_connect(&mut ctx).await;
+            assert!(
+                is_stream_reject(&result),
+                "udp_first={udp_first}: a DENY selecting backend {app} must refuse the session, got {result:?}"
+            );
+            let mut other = nw_udp_session("dst", NW_UDP_TRUSTED, BackendScheme::Udp);
+            assert!(matches!(
+                plugin.on_stream_connect(&mut other).await,
+                PluginResult::Continue
+            ));
+        }
+    }
 }
 
 // NodeWaypoint inbound HBONE relay to a capture destination in another
