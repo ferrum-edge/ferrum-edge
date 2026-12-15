@@ -1465,8 +1465,28 @@ impl K8sAccumulator {
         service: &str,
         service_port: u16,
         weight: u32,
+        pin_cluster_ip_endpoints: bool,
     ) -> Vec<RouteBackend> {
-        core::endpoint_route_backends_for_service(self, namespace, service, service_port, weight)
+        core::endpoint_route_backends_for_service(
+            self,
+            namespace,
+            service,
+            service_port,
+            weight,
+            pin_cluster_ip_endpoints,
+        )
+    }
+
+    /// Why a session-pinned Service backendRef keeps its Service DNS target,
+    /// for the translation warning. `None` when the pinned expansion has
+    /// endpoints.
+    pub(crate) fn pinned_service_endpoint_fallback(
+        &self,
+        namespace: &str,
+        service: &str,
+        service_port: u16,
+    ) -> Option<core::ServiceEndpointFallback> {
+        core::service_endpoint_expansion(self, namespace, service, service_port, 1, true).err()
     }
 
     pub(crate) fn service_dns_fallback_dial_port(

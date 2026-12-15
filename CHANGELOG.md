@@ -143,6 +143,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ports stay declared as before, since that file can supply TLS the chart
   cannot read.
 
+- **Gateway API session persistence pins a Pod behind an ordinary ClusterIP
+  Service (#7835, #7846).** A selector-backed ClusterIP Service was always
+  dialed through its Service DNS name, so a sticky cookie bound the Service VIP
+  and kube-proxy spread one session across Pods per upstream connection. A rule
+  with one non-zero-weight backendRef that resolves session persistence
+  (route-rule `sessionPersistence` or a Service-targeted `BackendLBPolicy` /
+  `XBackendTrafficPolicy`) now expands such a Service onto its ready,
+  attribution-checked EndpointSlice Pod endpoints, as headless Services already
+  were. Without pod discovery, with no attributed ready endpoint, or with more
+  ready endpoints than the per-upstream target limit (1000), the rule keeps the
+  Service DNS target and translation warns that the session cannot pin a Pod,
+  naming the cause. Routes without persistence and persistent multi-Service
+  traffic splits are unchanged. Headless and selector-less Services now expand
+  onto the TCP Service port when a UDP or SCTP port shares its number, and a
+  Service port with an empty name matches the slice's single unnamed port.
+
 - **Fix intermittent HTTP/1.1 POST stalls (`504` on healthy backends) when `backend_write_timeout_ms > 0` (#7614).** Backported upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143) (shipped in Hyper 1.11.1) as vendored Hyper patch 011 (`docs/upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/`): `proto::h1::dispatch::Dispatcher::poll_loop` now flushes any buffered write bytes (`Conn::has_buffered_write()`) before yielding from its `wants_write_again` write re-check. Previously, when a streaming request body backed by `tokio::sync::mpsc::Receiver` (such as Ferrum's upload pump) delivered its final frame between the two `poll_write` calls of a single `poll_loop` iteration, `poll_write` buffered the final bytes, dropped `body_rx` (clearing `rx_waker` via `Receiver::drop` before the pump ran `rx_waker.wake()`), and returned `Poll::Pending`, stranding those bytes in `write_buf` until `backend_read_timeout_ms` expired and returned `504`.
 
 - **BREAKING: `FERRUM_ACME_AUTO_RENEW_ENABLED=true` is refused on a build
