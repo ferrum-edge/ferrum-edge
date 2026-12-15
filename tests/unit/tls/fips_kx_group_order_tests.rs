@@ -75,22 +75,12 @@ fn the_fips_base_provider_leads_with_the_approved_classical_groups() {
             .expect("the fips build links the AWS-LC FIPS module"),
     ];
     for provider in &providers {
-        let names = names(provider);
         // The module decides the set (it drops X25519, which is not an
-        // approved scheme); the pin decides only the order. The classical
-        // approved groups lead, and nothing outside the pinned list is offered
-        // until someone decides to offer it.
-        assert_eq!(
-            names[..2],
-            [NamedGroup::secp256r1, NamedGroup::secp384r1],
-            "{names:?}"
-        );
-        let pinned: Vec<NamedGroup> = fips::FIPS_PROFILE_KX_GROUP_ORDER
-            .iter()
-            .copied()
-            .filter(|name| names.contains(name))
-            .collect();
-        assert_eq!(names, pinned);
+        // approved scheme, and keeps the hybrid because rustls classifies
+        // ML-KEM as FIPS whenever the module runs in FIPS mode); the pin
+        // decides the order. Exact equality, so losing a shipped group fails
+        // here as loudly as reordering one.
+        assert_eq!(names(provider), fips::FIPS_PROFILE_KX_GROUP_ORDER);
         assert!(provider.kx_groups.iter().all(|group| group.fips()));
     }
 }
