@@ -24,7 +24,7 @@
 {{- include "ferrum-mesh.failReservedEnv" (dict "label" "ambient.env" "env" .Values.ambient.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_METRICS_BEARER_TOKEN" "FERRUM_METRICS_ALLOWED_CIDRS" "FERRUM_MESH_CAPTURE_MODE" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED")) -}}
 {{- end -}}
 {{- if .Values.injector.enabled -}}
-{{- include "ferrum-mesh.failReservedEnv" (dict "label" "injector.env" "env" .Values.injector.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_INJECTOR_LISTEN_ADDR" "FERRUM_INJECTOR_REQUIRE_ANNOTATION" "FERRUM_INJECTOR_TLS_CERT_PATH" "FERRUM_INJECTOR_TLS_KEY_PATH" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED" "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS")) -}}
+{{- include "ferrum-mesh.failReservedEnv" (dict "label" "injector.env" "env" .Values.injector.env "names" (list "FERRUM_SHUTDOWN_DRAIN_SECONDS" "FERRUM_SHUTDOWN_PREDRAIN_SECONDS" "FERRUM_INJECTOR_LISTEN_ADDR" "FERRUM_INJECTOR_REQUIRE_ANNOTATION" "FERRUM_INJECTOR_TLS_CERT_PATH" "FERRUM_INJECTOR_TLS_KEY_PATH" "FERRUM_MESH_PROMETHEUS_METRICS_ENABLED" "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS" "FERRUM_INJECTOR_SIDECAR_METRICS_OWNER")) -}}
 {{- end -}}
 {{- if .Values.nodeAgent.enabled -}}
 {{- include "ferrum-mesh.validateAdminBind" (dict "component" "nodeAgent" "bind" (.Values.nodeAgent.admin.bindAddress | default "127.0.0.1")) -}}

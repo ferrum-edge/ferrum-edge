@@ -93,8 +93,10 @@ spec:
         - alert: FerrumMeshPolicyDenySpike
           # A Sidecar records a deny on both sides of the hop (`reporter`), and
           # an Ambient or NodeWaypoint deny on one side only, so each edge
-          # counts the larger side once instead of summing both.
-          expr: sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))) > {{ .Values.observability.alerts.policyDenyRatePerSecond }}
+          # counts the larger side once instead of summing both. The edge is
+          # the SPIFFE principal pair: both sides label it identically, unlike
+          # the workload names.
+          expr: sum(max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))) > {{ .Values.observability.alerts.policyDenyRatePerSecond }}
           for: 5m
           labels:
             severity: warning

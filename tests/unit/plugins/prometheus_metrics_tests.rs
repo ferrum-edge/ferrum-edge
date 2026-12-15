@@ -2380,6 +2380,35 @@ async fn mesh_metrics_carry_a_fixed_reporter_from_the_mesh_direction() {
         prometheus_helpers::mesh_label_fragment(&stream_key, None)
     );
 
+    // An EgressGateway's termination listener is inbound, but the gateway
+    // forwards to an external destination: Istio reports a gateway as the
+    // source, and so does every EgressGateway sample.
+    let egress = WorkloadMetrics::new(&json!({"topology": "egress_gateway"}))
+        .expect("egress gateway workload_metrics config");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    ctx.mesh_direction = Some(MeshTrafficDirection::Inbound);
+    let mut headers = HashMap::new();
+    assert!(matches!(
+        egress.before_proxy(&mut ctx, &mut headers).await,
+        ferrum_edge::plugins::PluginResult::Continue
+    ));
+    assert_eq!(
+        ctx.metadata.get("mesh.topology").map(String::as_str),
+        Some("egress_gateway")
+    );
+    assert_eq!(
+        prometheus_helpers::MeshReporter::from_metadata(&ctx.metadata),
+        prometheus_helpers::MeshReporter::Source
+    );
+    let mut egress_stream = stream_metadata.clone();
+    egress_stream.insert("mesh.topology".to_string(), "egress_gateway".to_string());
+    assert_eq!(
+        prometheus_helpers::mesh_stream_key_from_metadata(&egress_stream, "tcp-proxy", None)
+            .expect("egress stream mesh key")
+            .reporter,
+        prometheus_helpers::MeshReporter::Source
+    );
+
     // The label is not part of the Telemetry tag-override vocabulary, so no
     // override can remove, rename, or rewrite it.
     for operation in [

@@ -121,12 +121,15 @@ static WORKLOAD_API_CLOSED_SHUTDOWN_DEADLINE: AtomicU64 = AtomicU64::new(0);
 ///
 /// A Sidecar records the same call twice, once on the client's outbound hop
 /// and once on the server's inbound hop, so a sum over both double counts it.
-/// The value comes only from the gateway-stamped `mesh.direction` metadata:
-/// `inbound` (a mesh inbound termination listener) is the destination, and
-/// everything else is the source, as Istio reports for a client proxy or a
-/// gateway: an outbound capture hop, and a request accepted on a listener that
-/// is not a mesh capture or termination listener. The value set is fixed at
-/// two, and a Telemetry metric tag override cannot remove, rename or set it.
+/// The value comes only from the gateway-stamped `mesh.direction` and
+/// `mesh.topology` metadata: `inbound` (a mesh inbound termination listener) is
+/// the destination, except on an EgressGateway, whose mTLS termination listener
+/// is inbound but which forwards to an external destination and so reports as a
+/// gateway. Everything else is the source, as Istio reports for a client proxy
+/// or a gateway: an outbound capture hop, an EgressGateway, and a request
+/// accepted on a listener that is not a mesh capture or termination listener.
+/// The value set is fixed at two, and a Telemetry metric tag override cannot
+/// remove, rename or set it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum MeshReporter {
     Source,
@@ -146,12 +149,16 @@ impl MeshReporter {
     pub fn from_metadata<MS: std::hash::BuildHasher>(
         metadata: &HashMap<String, String, MS>,
     ) -> Self {
-        match metadata
+        let inbound = metadata
             .get(MESH_DIRECTION_METADATA_KEY)
-            .map(String::as_str)
-        {
-            Some("inbound") => Self::Destination,
-            _ => Self::Source,
+            .is_some_and(|direction| direction == "inbound");
+        let egress_gateway = metadata
+            .get(MESH_TOPOLOGY_METADATA_KEY)
+            .is_some_and(|topology| topology == "egress_gateway");
+        if inbound && !egress_gateway {
+            Self::Destination
+        } else {
+            Self::Source
         }
     }
 }
@@ -159,6 +166,8 @@ impl MeshReporter {
 /// Metadata key `workload_metrics` stamps with the mesh direction of a request
 /// or stream (`inbound` / `outbound`).
 const MESH_DIRECTION_METADATA_KEY: &str = "mesh.direction";
+/// Metadata key `workload_metrics` stamps with its mesh topology.
+const MESH_TOPOLOGY_METADATA_KEY: &str = "mesh.topology";
 
 /// Istio/GAMMA-style RED metric key for mesh HTTP-family requests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

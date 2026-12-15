@@ -1927,11 +1927,16 @@ fn mesh_overview_red_queries_select_one_reporter() {
 /// on the destination for an Ambient CONNECT refusal, and only on the source
 /// for a NodeWaypoint capture-leg deny. Neither reporter alone sees them all
 /// and summing them double-counts Sidecar, so every policy-deny query and the
-/// deny-spike alert sum each reporter per workload edge and keep the larger.
+/// deny-spike alert sum each reporter per edge and keep the larger.
+///
+/// The edge is the SPIFFE principal pair, the one identity both sides of a
+/// Sidecar hop label identically: the caller's sidecar names the workloads by
+/// its app label and the matched route, while the callee's names them by the
+/// peer's service account and its own workload, so a workload-keyed edge splits
+/// one Sidecar deny into two groups and counts it twice.
 #[test]
-fn policy_deny_queries_take_the_larger_reporter_per_edge() {
-    const EDGE: &str =
-        "source_workload, source_namespace, destination_workload, destination_namespace";
+fn policy_deny_queries_take_the_larger_reporter_per_principal_edge() {
+    const EDGE: &str = "source_principal, destination_principal";
     let per_reporter = format!("(reporter, {EDGE})");
     let per_edge = format!("max by ({EDGE})");
     let mut checked = 0;
@@ -1953,8 +1958,19 @@ fn policy_deny_queries_take_the_larger_reporter_per_edge() {
         );
         assert!(
             expr.contains(&per_edge) || expr.contains(&format!("{EDGE})")),
-            "policy-deny panel {title:?} must reduce over the workload edge: {expr}"
+            "policy-deny panel {title:?} must reduce over the principal edge: {expr}"
         );
+        for label in [
+            "source_workload",
+            "destination_workload",
+            "destination_service",
+        ] {
+            assert!(
+                !expr.contains(label),
+                "policy-deny panel {title:?} must not key an edge on {label}, which the two \
+                 sides of a Sidecar hop label differently: {expr}"
+            );
+        }
         checked += 1;
     }
     assert!(
@@ -1969,8 +1985,9 @@ fn policy_deny_queries_take_the_larger_reporter_per_edge() {
         .expect("FerrumMeshPolicyDenySpike has an expr");
     assert!(
         alert.contains(&format!("sum({per_edge} (sum by {per_reporter} (rate(ferrum_mesh_requests_total{{response_code=\"403\"}}[5m]))))")),
-        "FerrumMeshPolicyDenySpike must take the larger reporter per edge: {alert}"
+        "FerrumMeshPolicyDenySpike must take the larger reporter per principal edge: {alert}"
     );
+    assert!(!alert.contains("workload"), "{alert}");
 }
 
 /// policy-deny keeps the tunnel samples in its `response_code="403"` panels

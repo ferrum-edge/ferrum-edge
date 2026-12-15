@@ -1,7 +1,8 @@
 {{- /* Opt-in Sidecar scrape (issue #8057). The injector opens each sidecar's
        admin listener to observability.metrics.podMonitor.sidecars.allowedCidrs
-       on the `ferrum-admin` port; this PodMonitor scrapes that port in every
-       namespace. Plaintext and credential-free by design: a sidecar has no
+       on the `ferrum-admin` port and labels the pod with this release's
+       `ferrum.io/sidecar-metrics` owner; this PodMonitor scrapes that port on
+       the pods carrying that label, in every namespace. Plaintext and credential-free by design: a sidecar has no
        admin certificate, and the metrics bearer token also unlocks full
        /health, /status and /overload detail, so it is never sent here. The
        source allowlist is the access control. */ -}}
@@ -29,9 +30,11 @@ metadata:
 spec:
   namespaceSelector:
     any: true
-  # Every pod; only containers declaring the injector's `ferrum-admin` port
-  # become targets.
-  selector: {}
+  # Only pods this release's injector opened for scraping; another release
+  # sharing the Prometheus selects its own owner value.
+  selector:
+    matchLabels:
+      ferrum.io/sidecar-metrics: {{ $sidecarMetrics.owner | quote }}
   podMetricsEndpoints:
     - port: ferrum-admin
       path: /metrics

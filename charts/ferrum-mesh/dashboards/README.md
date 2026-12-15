@@ -12,7 +12,7 @@ the gateway emits today; no synthetic or aspirational queries.
 | `mesh-overview.json` | `ferrum-mesh-overview` | `ferrum`, `mesh` | Mesh RED grouped by source / destination workload, mTLS coverage, mTLS handshake failures, config freshness. |
 | `certificate-posture.json` | `ferrum-certificate-posture` | `ferrum`, `mesh` | SVID expiry table sorted ascending, < 7d / < 24h counters, CA health, trust-bundle churn, SPIFFE federation poll health. |
 | `egress-scope.json` | `ferrum-egress-scope` | `ferrum`, `mesh` | Admitted vs denied egress destinations from the mesh outbound registry plugin. |
-| `policy-deny.json` | `ferrum-policy-deny` | `ferrum`, `mesh` | Mesh policy denies (HTTP 403) grouped by source workload / destination workload / source principal / destination service, plus egress-registry denies. |
+| `policy-deny.json` | `ferrum-policy-deny` | `ferrum`, `mesh` | Mesh policy denies (HTTP 403) grouped by source / destination principal pair, source principal, destination principal and mTLS posture, counted once per hop across the two `reporter` sides, plus egress-registry denies. |
 
 Every dashboard exposes a `$datasource` (Prometheus) variable and a set of
 scoping selectors (namespace, workload, source / destination, trust domain)
@@ -106,9 +106,10 @@ either:
   JWT-authenticated `GET /metrics/runtime` JSON endpoint.
 - **Per-rule mesh authz denies** are surfaced in transaction logs only
   (`mesh_authz.deny_policy` metadata), not as Prometheus labels. The
-  `policy-deny.json` dashboard groups denies by source / destination
-  workload, source principal, and destination service — the highest
-  cardinality the metrics support today.
+  `policy-deny.json` dashboard groups denies by SPIFFE principal pair,
+  source principal, destination principal and mTLS posture. Workload and
+  service labels are not used there: the two sides of a Sidecar hop label
+  them differently, so they cannot pair the `reporter` sides of one deny.
 - **Egress destination cardinality is bounded.** The mesh outbound registry
   plugin reports deny decisions under a single `<denied>` host bucket to
   keep `/metrics` bounded under hostile traffic; admit decisions report the

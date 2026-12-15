@@ -6,12 +6,15 @@
 //! admits those sources plus loopback (the exec health probe), grants them the
 //! metrics tier, declares a named port for a PodMonitor, and is left out of
 //! iptables inbound capture so the scrape is not redirected into mesh mTLS.
+//! The pod is labeled with the injector's owner so a PodMonitor selects only
+//! the pods its own release opened.
 
 use base64::Engine as _;
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::modes::injector::{
-    InjectorConfig, SIDECAR_METRICS_PORT_NAME, admission_response,
-    parse_sidecar_metrics_allowed_cidrs,
+    DEFAULT_SIDECAR_METRICS_OWNER, InjectorConfig, SIDECAR_METRICS_LABEL,
+    SIDECAR_METRICS_PORT_NAME, SidecarMetricsConfig, admission_response,
+    parse_sidecar_metrics_allowed_cidrs, parse_sidecar_metrics_config,
 };
 use serde_json::{Value, json};
 
@@ -22,6 +25,7 @@ const KEYS: &[&str] = &[
     "FERRUM_INJECTOR_SIDECAR_IMAGE",
     "FERRUM_MESH_CAPTURE_MODE",
     "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS",
+    "FERRUM_INJECTOR_SIDECAR_METRICS_OWNER",
 ];
 
 const SCRAPE_ENV: [&str; 3] = [
@@ -57,6 +61,10 @@ fn pod() -> Value {
 }
 
 fn admit(config: &InjectorConfig) -> Vec<Value> {
+    admit_pod(config, &pod())
+}
+
+fn admit_pod(config: &InjectorConfig, object: &Value) -> Vec<Value> {
     let review = json!({
         "apiVersion": "admission.k8s.io/v1",
         "kind": "AdmissionReview",
@@ -65,7 +73,7 @@ fn admit(config: &InjectorConfig) -> Vec<Value> {
             "namespace": "payments",
             "kind": {"group": "", "version": "v1", "kind": "Pod"},
             "resource": {"group": "", "version": "v1", "resource": "pods"},
-            "object": pod()
+            "object": object
         }
     });
     let response =
@@ -75,14 +83,47 @@ fn admit(config: &InjectorConfig) -> Vec<Value> {
         Some(&Value::Bool(true)),
         "admission must allow: {response}"
     );
-    let patch = response
-        .pointer("/response/patch")
-        .and_then(Value::as_str)
-        .expect("pod is injected");
+    let Some(patch) = response.pointer("/response/patch").and_then(Value::as_str) else {
+        return Vec::new();
+    };
     let decoded = base64::engine::general_purpose::STANDARD
         .decode(patch)
         .expect("base64 patch");
     serde_json::from_slice(&decoded).expect("json patch")
+}
+
+/// Minimal RFC 6902 `add` applier, enough to replay an injector patch onto the
+/// pod it was computed for.
+fn apply(pod: &Value, ops: &[Value]) -> Value {
+    let mut pod = pod.clone();
+    for op in ops {
+        assert_eq!(op["op"], "add", "only add ops are replayed: {op}");
+        let path = op["path"].as_str().expect("path");
+        let tokens: Vec<String> = path
+            .split('/')
+            .skip(1)
+            .map(|t| t.replace("~1", "/").replace("~0", "~"))
+            .collect();
+        let (last, parents) = tokens.split_last().expect("non-root path");
+        let mut target = &mut pod;
+        for token in parents {
+            target = match target {
+                Value::Array(items) => &mut items[token.parse::<usize>().expect("index")],
+                Value::Object(map) => map.get_mut(token).expect("parent exists"),
+                _ => panic!("cannot descend into scalar at {path}"),
+            };
+        }
+        let value = op["value"].clone();
+        match target {
+            Value::Array(items) if last == "-" => items.push(value),
+            Value::Array(items) => items.insert(last.parse::<usize>().expect("index"), value),
+            Value::Object(map) => {
+                map.insert(last.clone(), value);
+            }
+            _ => panic!("cannot add into scalar at {path}"),
+        }
+    }
+    pod
 }
 
 fn added_container<'a>(ops: &'a [Value], name: &str) -> Option<&'a Value> {
@@ -117,8 +158,12 @@ const ADMIN_INBOUND_RETURN: &str = "FERRUM_MESH_INBOUND -p tcp --dport 9000 -j R
 #[test]
 fn unset_keeps_the_sidecar_admin_listener_on_loopback() {
     let config = parse(&[("FERRUM_MESH_CAPTURE_MODE", "iptables")]).expect("config");
-    assert!(config.sidecar_metrics_allowed_cidrs.is_empty());
+    assert_eq!(config.sidecar_metrics, None);
     let ops = admit(&config);
+    assert_eq!(
+        apply(&pod(), &ops)["metadata"]["labels"],
+        pod()["metadata"]["labels"]
+    );
     let sidecar = sidecar(&ops);
     for name in SCRAPE_ENV {
         assert_eq!(env_value(sidecar, name), None, "{name} must stay unset");
@@ -171,6 +216,107 @@ fn allowed_cidrs_open_the_admin_listener_to_those_sources_only() {
         init_script(&ops).contains(ADMIN_INBOUND_RETURN),
         "inbound capture would redirect the scrape into the mesh mTLS listener"
     );
+    // The pod keeps its own labels and gains the default owner label.
+    let injected = apply(&pod(), &ops);
+    assert_eq!(
+        injected["metadata"]["labels"],
+        json!({"ferrum.io/mesh": "enabled", SIDECAR_METRICS_LABEL: DEFAULT_SIDECAR_METRICS_OWNER})
+    );
+}
+
+#[test]
+fn the_owner_label_names_the_release_and_survives_reinvocation() {
+    let config = parse(&[
+        ("FERRUM_MESH_CAPTURE_MODE", "iptables"),
+        (
+            "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS",
+            "10.42.0.0/16",
+        ),
+        ("FERRUM_INJECTOR_SIDECAR_METRICS_OWNER", "mesh-a"),
+    ])
+    .expect("config");
+    assert_eq!(
+        config.sidecar_metrics,
+        Some(SidecarMetricsConfig {
+            allowed_cidrs: vec!["10.42.0.0/16".to_string()],
+            owner: "mesh-a".to_string(),
+        })
+    );
+
+    // A pod without any labels gets a labels object carrying only the owner.
+    let mut bare = pod();
+    bare["metadata"] = json!({"annotations": {"ferrum.io/inject": "true"}});
+    let bare_injected = apply(&bare, &admit_pod(&config, &bare));
+    assert_eq!(
+        bare_injected["metadata"]["labels"],
+        json!({SIDECAR_METRICS_LABEL: "mesh-a"})
+    );
+
+    let injected = apply(&pod(), &admit(&config));
+    assert_eq!(
+        injected["metadata"]["labels"][SIDECAR_METRICS_LABEL],
+        "mesh-a"
+    );
+    // Reinvocation of the webhook on the injected pod is a no-op.
+    assert!(admit_pod(&config, &injected).is_empty());
+
+    // A later mutation that drops or rewrites the label gets only the label back.
+    for label in [None, Some("mesh-b")] {
+        let mut mutated = injected.clone();
+        let labels = mutated["metadata"]["labels"]
+            .as_object_mut()
+            .expect("labels");
+        match label {
+            None => {
+                labels.remove(SIDECAR_METRICS_LABEL);
+            }
+            Some(other) => {
+                labels.insert(SIDECAR_METRICS_LABEL.to_string(), json!(other));
+            }
+        }
+        let ops = admit_pod(&config, &mutated);
+        assert_eq!(
+            ops,
+            vec![json!({
+                "op": "add",
+                "path": "/metadata/labels/ferrum.io~1sidecar-metrics",
+                "value": "mesh-a"
+            })]
+        );
+        assert_eq!(apply(&mutated, &ops), injected);
+    }
+}
+
+#[test]
+fn an_owner_must_be_a_label_value_and_needs_a_cidr_list() {
+    for owner in ["", "  "] {
+        assert_eq!(
+            parse_sidecar_metrics_config(Some("10.42.0.0/16"), Some(owner))
+                .expect("blank owner takes the default")
+                .map(|metrics| metrics.owner),
+            Some(DEFAULT_SIDECAR_METRICS_OWNER.to_string())
+        );
+    }
+    let too_long = "a".repeat(64);
+    for owner in ["-mesh", "mesh-", "mesh/a", "mesh a", too_long.as_str()] {
+        let err = parse_sidecar_metrics_config(Some("10.42.0.0/16"), Some(owner))
+            .expect_err("an owner that is not a label value is refused");
+        assert!(
+            err.contains("FERRUM_INJECTOR_SIDECAR_METRICS_OWNER"),
+            "{err}"
+        );
+        assert!(
+            !err.contains(owner.trim()) || owner.trim().is_empty(),
+            "{err}"
+        );
+    }
+    let err = parse_sidecar_metrics_config(None, Some("mesh-a"))
+        .expect_err("an owner without a scrape list is refused");
+    assert!(
+        err.contains("FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS"),
+        "{err}"
+    );
+    assert_eq!(parse_sidecar_metrics_config(Some(" "), None), Ok(None));
 }
 
 #[test]
@@ -206,6 +352,9 @@ fn a_list_that_admits_a_whole_family_or_is_malformed_is_refused() {
         "10.42.0.0",
         "10.42.0.0/33",
         "not-a-cidr/8",
+        // Accepted by the capture CIDR check but not by the sidecar's strict
+        // admin allowlist parser, so every injected sidecar would fail to start.
+        "::ffff:10.42.0.0/16",
     ] {
         let err = parse_sidecar_metrics_allowed_cidrs(Some(raw))
             .expect_err("an unrestricted or malformed list must be refused");

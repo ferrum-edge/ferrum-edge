@@ -920,8 +920,12 @@ Default off: mesh mode injects no exporter.
 
 {{/*
 Opt-in Sidecar scrape (issue #8057). `observability.metrics.podMonitor.sidecars`
-returns its settings as YAML ({enabled, allowedCidrs}) after failing render on
-an incomplete configuration, so the injector env and the PodMonitor agree.
+returns its settings as YAML ({enabled, allowedCidrs, owner}) after failing
+render on an incomplete configuration, so the injector env and the PodMonitor
+agree. `owner` is the `ferrum.io/sidecar-metrics` pod label value the injector
+stamps and the PodMonitor selects: the release name plus a digest of its
+namespace and name, so two releases sharing one Prometheus never scrape each
+other's sidecars.
 */}}
 {{- define "ferrum-mesh.sidecarMetrics" -}}
 {{- $obs := .Values.observability | default dict -}}
@@ -934,7 +938,14 @@ an incomplete configuration, so the injector env and the PodMonitor agree.
 {{- if not $cidrs -}}
 {{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires observability.metrics.podMonitor.sidecars.allowedCidrs: the Prometheus source ranges the sidecar admin listener admits. The chart will not open sidecar admin listeners to the whole pod network." -}}
 {{- end -}}
+{{- /* The sidecar parses this list with the same strict parser as every
+     admin allowlist, so validate it identically; the injector also requires
+     a prefix length on every entry. */ -}}
+{{- include "ferrum-mesh.validateCidrList" (dict "label" "observability.metrics.podMonitor.sidecars.allowedCidrs" "cidrs" $cidrs) -}}
 {{- range $cidr := splitList "," $cidrs -}}
+{{- if not (contains "/" $cidr) -}}
+{{- fail (printf "observability.metrics.podMonitor.sidecars.allowedCidrs entry %q needs a prefix length, for example 10.42.0.0/16" (trim $cidr)) -}}
+{{- end -}}
 {{- if hasSuffix "/0" (trim $cidr) -}}
 {{- fail "observability.metrics.podMonitor.sidecars.allowedCidrs must not contain a /0 range: it would open every sidecar admin listener to the whole pod network. List the Prometheus source ranges." -}}
 {{- end -}}
@@ -948,6 +959,7 @@ an incomplete configuration, so the injector env and the PodMonitor agree.
 {{- end -}}
 enabled: {{ $enabled }}
 allowedCidrs: {{ $cidrs | quote }}
+owner: {{ printf "%s-%s" (.Release.Name | trunc 54 | trimSuffix "-") (sha256sum (printf "%s/%s" .Release.Namespace .Release.Name) | trunc 8) | quote }}
 {{- end -}}
 
 {{- define "ferrum-mesh.sidecarMetricsEnv" -}}
@@ -955,6 +967,8 @@ allowedCidrs: {{ $cidrs | quote }}
 {{- if $sidecarMetrics.enabled }}
 - name: FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS
   value: {{ $sidecarMetrics.allowedCidrs | quote }}
+- name: FERRUM_INJECTOR_SIDECAR_METRICS_OWNER
+  value: {{ $sidecarMetrics.owner | quote }}
 {{- end }}
 {{- end -}}
 
@@ -1275,7 +1289,13 @@ falls back to liveHandler exactly as renderProbes does).
 {{- $smOn := ne ($sm.enabled | toString) "false" -}}
 {{- $pmOn := ne ($pm.enabled | toString) "false" -}}
 {{- $alertsOn := ne ($alerts.enabled | toString) "false" -}}
-{{- $monitoringOn := or $smOn $pmOn -}}
+{{- /* The global scrape credential (metrics.allowedCidrs or bearerToken) is
+     needed only by monitors that target the control plane, east-west, ambient
+     or node agent admin listeners. The Sidecar PodMonitor (issue #8057) carries
+     its own source allowlist and never uses it. */ -}}
+{{- $smTargets := and $smOn (or .Values.controlPlane.enabled .Values.eastWest.enabled) -}}
+{{- $pmTargets := and $pmOn (or .Values.ambient.enabled (and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled)) -}}
+{{- $monitoringOn := or $smTargets $pmTargets -}}
 {{- $allowedCidrs := trim ($metrics.allowedCidrs | default "") -}}
 {{- /* The runtime parses FERRUM_METRICS_ALLOWED_CIDRS with the same strict
      CidrSet parser as the admin allowlist, so validate it identically instead

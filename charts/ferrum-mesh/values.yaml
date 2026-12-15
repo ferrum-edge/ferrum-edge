@@ -691,10 +691,13 @@ observability:
         # so pods injected from then on bind admin on the pod address, admit
         # only `allowedCidrs` plus loopback, serve `/metrics` to those sources
         # without a token, declare a `ferrum-admin` port, and leave that port
-        # out of iptables inbound capture. With observability.enabled the
-        # chart also renders a PodMonitor that scrapes that port in every
-        # namespace over plaintext HTTP; it never attaches the metrics bearer
-        # token. Requires injector.enabled and meshExporter.enabled.
+        # out of iptables inbound capture, and label the pod
+        # `ferrum.io/sidecar-metrics` with this release's owner value. With
+        # observability.enabled the chart also renders a PodMonitor that
+        # scrapes that port on pods carrying this release's label, in every
+        # namespace, over plaintext HTTP; it never attaches the metrics bearer
+        # token and needs no metrics.allowedCidrs or bearerToken. Requires
+        # injector.enabled and meshExporter.enabled.
         # Restart already-injected pods to pick it up.
         enabled: false
         # Required when enabled: the Prometheus source ranges, comma

@@ -40,11 +40,16 @@ configuration that 1.1.1 accepted; check each section before upgrading.
 
 ### Mesh metrics gain a `reporter` label (#8057)
 
-**Breaking for saved queries.** Every mesh request and TCP family
-(`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`,
-`ferrum_mesh_request_bytes`, `ferrum_mesh_response_bytes`, the gRPC message
-counters and the `ferrum_mesh_tcp_*` families) now carries
-`reporter="source"` or `reporter="destination"`.
+**Breaking for saved queries.** Ten mesh families now carry
+`reporter="source"` or `reporter="destination"`:
+`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`,
+`ferrum_mesh_request_bytes`, `ferrum_mesh_response_bytes`,
+`ferrum_mesh_request_messages_total`, `ferrum_mesh_response_messages_total`,
+`ferrum_mesh_tcp_connections_opened_total`,
+`ferrum_mesh_tcp_connections_closed_total`, `ferrum_mesh_tcp_sent_bytes_total`
+and `ferrum_mesh_tcp_received_bytes_total`. Other mesh families are unchanged:
+`ferrum_mesh_tcp_egress_connections_total` in particular still carries only
+`transport`, `result` and `namespace`, so leave queries over it as they are.
 
 **Who is affected.** Anyone with recording rules, alerts or dashboards of their
 own over these families, and anyone whose Prometheus keeps history across the
@@ -61,15 +66,23 @@ scraped, because the caller's and the callee's sidecar each record the call.
 only side Ambient application traffic is recorded on, and gateways report as
 `source`), or `reporter="destination"` to look at what a server saw. For a
 count that must include denies decided on either side, take the larger side
-per edge, as the bundled policy-deny panels do:
-`max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))`.
+per SPIFFE principal pair, as the bundled policy-deny panels do:
+`max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))`.
+Do not key that on workload labels: the caller's sidecar names the workloads by
+its app label and the matched route, the callee's by the caller's service
+account and its own workload, so a workload-keyed edge counts a Sidecar deny
+twice. The policy-deny "Denies by destination service" panel is now "Denies by
+destination principal" for the same reason.
 A Telemetry `tagOverrides` entry naming `reporter` is rejected. The bundled
 dashboards and the `FerrumMeshPolicyDenySpike` alert are already updated.
 
 Sidecar pods are still not scraped by default. To scrape them, set
 `observability.metrics.podMonitor.sidecars.enabled=true` with `allowedCidrs`
 (or `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` on the injector) and
-re-create the injected pods.
+re-create the injected pods. The chart's Sidecar PodMonitor selects pods by the
+`ferrum.io/sidecar-metrics` label the injector stamps with this release's owner
+value, so pods injected before the setting was enabled are not scraped until
+they are re-created.
 
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 

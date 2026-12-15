@@ -66,7 +66,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
       "targets": [
         {
-          "expr": "sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
+          "expr": "sum(max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
           "legendFormat": "deny rate",
           "refId": "A"
         }
@@ -92,7 +92,7 @@
       "gridPos": {"h": 8, "w": 6, "x": 12, "y": 0},
       "targets": [
         {
-          "expr": "sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))) / (sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", request_protocol!=\"hbone\"}[5m]) or rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", request_protocol=\"hbone\", response_code!=\"200\"}[5m])))) > 0)",
+          "expr": "sum(max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))) / (sum(max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", request_protocol!=\"hbone\"}[5m]) or rate(ferrum_mesh_requests_total{source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\", request_protocol=\"hbone\", response_code!=\"200\"}[5m])))) > 0)",
           "instant": true,
           "legendFormat": "deny ratio",
           "refId": "A"
@@ -129,7 +129,7 @@
       "gridPos": {"h": 8, "w": 6, "x": 18, "y": 0},
       "targets": [
         {
-          "expr": "sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (increase(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[1h]))))",
+          "expr": "sum(max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (increase(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[1h]))))",
           "legendFormat": "denies",
           "refId": "A"
         }
@@ -156,7 +156,7 @@
       "gridPos": {"h": 10, "w": 24, "x": 0, "y": 8},
       "targets": [
         {
-          "expr": "topk(20, max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
+          "expr": "topk(20, max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
           "legendFormat": "",
           "format": "table",
           "instant": true,
@@ -174,18 +174,14 @@
           "options": {
             "excludeByName": {"Time": true, "__name__": true},
             "indexByName": {
-              "source_workload": 0,
-              "source_namespace": 1,
-              "destination_workload": 2,
-              "destination_namespace": 3,
-              "Value": 4
+              "source_principal": 0,
+              "destination_principal": 1,
+              "Value": 2
             },
             "renameByName": {
               "Value": "deny rate",
-              "source_workload": "source workload",
-              "source_namespace": "source ns",
-              "destination_workload": "destination workload",
-              "destination_namespace": "destination ns"
+              "source_principal": "source principal",
+              "destination_principal": "destination principal"
             }
           }
         },
@@ -209,7 +205,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 18},
       "targets": [
         {
-          "expr": "topk(10, sum by (source_principal) (max by (source_principal, source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_principal, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))))",
+          "expr": "topk(10, sum by (source_principal) (max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))))",
           "legendFormat": "{{source_principal}}",
           "refId": "A"
         }
@@ -226,7 +222,7 @@
     },
     {
       "id": 6,
-      "title": "Denies by destination service",
+      "title": "Denies by destination principal (SPIFFE ID)",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -235,8 +231,8 @@
       "gridPos": {"h": 8, "w": 12, "x": 12, "y": 18},
       "targets": [
         {
-          "expr": "topk(10, sum by (destination_service) (max by (destination_service, source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, destination_service, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))))",
-          "legendFormat": "{{destination_service}}",
+          "expr": "topk(10, sum by (destination_principal) (max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m])))))",
+          "legendFormat": "{{destination_principal}}",
           "refId": "A"
         }
       ],
@@ -261,7 +257,7 @@
       "gridPos": {"h": 8, "w": 12, "x": 0, "y": 26},
       "targets": [
         {
-          "expr": "sum by (connection_security_policy) (max by (connection_security_policy, source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, connection_security_policy, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
+          "expr": "sum by (connection_security_policy) (max by (connection_security_policy, source_principal, destination_principal) (sum by (reporter, connection_security_policy, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code=\"403\", source_namespace=~\"$source_namespace\", destination_namespace=~\"$destination_namespace\"}[5m]))))",
           "legendFormat": "{{connection_security_policy}}",
           "refId": "A"
         }
