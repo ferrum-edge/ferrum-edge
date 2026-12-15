@@ -208,8 +208,31 @@ fn secret_fetch_timeout_contract_error() -> String {
 /// renewal claim. A setting that is simply absent yields `None`, which selects
 /// the always-distinct generated identity.
 pub fn tls_store_instance_id_from_env() -> Option<String> {
-    let key = "FERRUM_TLS_STORE_INSTANCE_ID";
-    crate::config::conf_file::resolve_ferrum_var(key)
+    crate::config::conf_file::resolve_ferrum_var(TLS_STORE_INSTANCE_ID_KEY)
+}
+
+/// Settings key for the operator-pinned TLS store lease identity.
+pub const TLS_STORE_INSTANCE_ID_KEY: &str = "FERRUM_TLS_STORE_INSTANCE_ID";
+
+/// Refuse, at settings time, the lazily read TLS store settings that the
+/// stores would otherwise reject only at first use (issue #7710).
+///
+/// The store limits and the lease identity are read again where they are
+/// used; those checks stay as a backstop. Parsing them once here, with the
+/// same parsers, makes `ferrum-edge validate` and startup fail with the same
+/// messages instead of passing and then failing every ACME read or renewal
+/// scan. `resolve` returns the configured value of a key (`None` = unset).
+pub fn validate_tls_store_settings(resolve: impl Fn(&str) -> Option<String>) -> Result<(), String> {
+    parse_tls_store_max_document_bytes(resolve(TLS_STORE_MAX_DOCUMENT_BYTES_KEY).as_deref())?;
+    parse_tls_managed_max_records(resolve(TLS_MANAGED_MAX_RECORDS_KEY).as_deref())?;
+    parse_tls_acme_max_certificates(resolve(TLS_ACME_MAX_CERTIFICATES_KEY).as_deref())?;
+    parse_tls_acme_max_accounts(resolve(TLS_ACME_MAX_ACCOUNTS_KEY).as_deref())?;
+    parse_tls_acme_terminal_order_history(resolve(TLS_ACME_TERMINAL_ORDER_HISTORY_KEY).as_deref())?;
+    if let Some(instance_id) = resolve(TLS_STORE_INSTANCE_ID_KEY) {
+        crate::tls::lease::validate_instance_id(&instance_id)
+            .map_err(|reason| format!("{TLS_STORE_INSTANCE_ID_KEY} is invalid: {reason}"))?;
+    }
+    Ok(())
 }
 
 /// Settings key for the TLS material source byte ceiling.
@@ -5510,6 +5533,9 @@ impl EnvConfig {
                 crate::tls::source::MaterialError::InvalidSource { details, .. } => details,
                 other => other.to_string(),
             })?;
+
+        // Lazily read TLS store limits and lease identity (issue #7710).
+        validate_tls_store_settings(|key| resolve_var(conf, key))?;
 
         // Shared by the Kubernetes translator, mesh slice validation, and
         // DestinationRule application, so install one process snapshot.

@@ -9116,6 +9116,49 @@ fn tls_key_exchange_groups_read_only_the_canonical_env_name() {
     );
 }
 
+/// Issue #7710: the settings loader itself (startup and `ferrum-edge
+/// validate`) refuses a malformed TLS store limit or lease identity without
+/// echoing the value. The bad values come from `ferrum.conf`, never the
+/// process environment, so concurrent store tests cannot observe them.
+#[test]
+fn settings_loader_refuses_malformed_tls_store_settings() {
+    use ferrum_edge::config::conf_file::ConfFile;
+
+    let base = [
+        ("FERRUM_MODE", "file"),
+        ("FERRUM_FILE_CONFIG_PATH", "/path/to/config.yaml"),
+    ];
+    for (key, value) in [
+        ("FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES", "0"),
+        ("FERRUM_TLS_MANAGED_MAX_RECORDS", "0"),
+        ("FERRUM_TLS_ACME_MAX_CERTIFICATES", "0"),
+        ("FERRUM_TLS_ACME_MAX_ACCOUNTS", "nine"),
+        ("FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY", "nine"),
+        ("FERRUM_TLS_STORE_INSTANCE_ID", "bad id!"),
+    ] {
+        // `with_env_vars` clears every ambient FERRUM_* variable first.
+        with_env_vars(&base, || {
+            let conf = ConfFile::parse(&format!("{key}={value}\n")).unwrap();
+            let error = EnvConfig::from_env_with_conf(&conf)
+                .expect_err("a malformed TLS store setting must fail the settings load");
+            assert!(error.contains(key), "{key}={value:?}: {error}");
+            if value.len() > 1 {
+                assert!(!error.contains(value), "{key}: value echoed: {error}");
+            }
+        });
+    }
+
+    with_env_vars(&base, || {
+        let conf = ConfFile::parse(
+            "FERRUM_TLS_ACME_MAX_CERTIFICATES=10\n\
+             FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY=0\n\
+             FERRUM_TLS_STORE_INSTANCE_ID=pod-a_1.example:0\n",
+        )
+        .unwrap();
+        EnvConfig::from_env_with_conf(&conf).expect("valid TLS store settings load");
+    });
+}
+
 /// Issue #7720: the allowed values are fixed text and must survive the startup
 /// sanitizer; only the offending value stays quoted.
 #[test]
