@@ -2060,6 +2060,43 @@ fn prepare_normalized_gateway_config_for_mesh(
             local_addresses.dedup();
         }
         mesh.local_workload_addresses = local_addresses;
+        // Service ports that forward to each surviving HTTP `ingress[]`
+        // listener, read from the same local-inbound views the inbound
+        // materializer uses, so a peer sidecar naming the Service port reaches
+        // the listener (issue #7813).
+        let (alias_services, alias_workloads) = match mesh_slice.local_inbound_workloads.as_deref()
+        {
+            Some(local) => (mesh_slice.local_inbound_services.as_slice(), local),
+            None => (
+                mesh_slice.services.as_slice(),
+                mesh_slice.workloads.as_slice(),
+            ),
+        };
+        let mut authority_aliases: std::collections::BTreeMap<u16, Vec<u16>> = mesh
+            .local_ingress_listeners
+            .iter()
+            .filter_map(|listener| {
+                let aliases = mesh_ingress_listener_service_port_aliases(
+                    alias_services,
+                    alias_workloads,
+                    runtime.workload_spiffe_id.as_deref(),
+                    listener,
+                );
+                (!aliases.is_empty()).then_some((listener.port, aliases))
+            })
+            .collect();
+        // A Service port that aliases more than one listener is ambiguous
+        // (for example the same number declared for two transports): it
+        // selects none of them, so such a request fails closed.
+        let mut alias_owners = std::collections::HashMap::<u16, usize>::new();
+        for alias in authority_aliases.values().flatten() {
+            *alias_owners.entry(*alias).or_default() += 1;
+        }
+        for aliases in authority_aliases.values_mut() {
+            aliases.retain(|alias| alias_owners.get(alias) == Some(&1));
+        }
+        authority_aliases.retain(|_, aliases| !aliases.is_empty());
+        mesh.local_ingress_authority_aliases = authority_aliases;
         // Bound the authenticated inbound CONNECT terminator to the
         // destinations THIS proxy actually terminates for (issue #4150).
         //
@@ -4698,10 +4735,26 @@ fn unprepared_gateway_config_from_mesh_slice(
     let (route_proxies, route_upstreams, plugin_configs) = decode_http_route_set(slice, runtime)?;
     proxies.extend(route_proxies);
     upstreams.extend(route_upstreams);
+    // A mesh data plane serves exactly one namespace: the slice's, or the
+    // process `FERRUM_NAMESPACE` when a slice arrives without one. Publish it
+    // so the admin namespace registry (`GET /namespaces`,
+    // `GET /namespaces/{name}`) agrees with `/health` and the materialized
+    // resources, as the file loader and the CP's per-namespace DP config do
+    // (issue #7822).
+    let served_namespace = match slice.namespace.trim() {
+        "" => runtime.namespace.trim(),
+        namespace => namespace,
+    };
+    let known_namespaces = if served_namespace.is_empty() {
+        Vec::new()
+    } else {
+        vec![served_namespace.to_string()]
+    };
     let config = GatewayConfig {
         proxies,
         upstreams,
         plugin_configs,
+        known_namespaces,
         mesh: Some(Box::new(MeshConfig {
             workloads,
             services,
@@ -11029,6 +11082,87 @@ pub(crate) fn mesh_ingress_listener_groups(
         declared_http_ports,
         siblings,
     }]
+}
+
+/// Local Service ports that forward to a Sidecar `ingress[]` listener's port
+/// (issue #7813).
+///
+/// Istio's `ingress[].port.number` is the workload (container) port, so a
+/// plaintext caller that reaches the pod through the Service arrives with that
+/// port as its captured original destination. A peer sidecar dials the pod
+/// directly instead and names the Service port in `Host` / `:authority`. These
+/// are the HTTP-family Service ports of the listener's owner service whose
+/// `targetPort` resolves to the listener port, so the router can accept them as
+/// the same listener's authority port.
+///
+/// `services` / `workloads` are the local-inbound views the inbound
+/// materializer reads. A numeric `targetPort` is used as-is. A named one is
+/// resolved against the LOCAL workloads (`local_spiffe`, attached to the owner
+/// service; sibling replicas share its pod spec) and counts only when every
+/// one of them resolves it to the listener port. A Service port
+/// with no `targetPort` forwards to its own number, which already matches the
+/// listener only when the two are equal, so it adds nothing. Cold path.
+pub(crate) fn mesh_ingress_listener_service_port_aliases(
+    services: &[crate::modes::mesh::config::MeshService],
+    workloads: &[crate::modes::mesh::config::Workload],
+    local_spiffe: Option<&str>,
+    listener: &crate::modes::mesh::config::ResolvedIngressListener,
+) -> Vec<u16> {
+    use crate::modes::mesh::config::ServiceTargetPort;
+
+    if !listener.is_http_family() {
+        return Vec::new();
+    }
+    let Some(service) = services.iter().find(|service| {
+        service.namespace == listener.owner_namespace && service.name == listener.owner_service
+    }) else {
+        return Vec::new();
+    };
+    let mut aliases: Vec<u16> = service
+        .ports
+        .iter()
+        .filter(|service_port| service_port.port != listener.port && service_port.port != 0)
+        .filter(|service_port| {
+            is_http_family_mesh_protocol(
+                service
+                    .protocol_overrides
+                    .get(&service_port.port)
+                    .copied()
+                    .unwrap_or(service_port.protocol),
+            )
+        })
+        .filter(|service_port| match service_port.target_port.as_ref() {
+            None => false,
+            Some(ServiceTargetPort::Number(port)) => *port == listener.port,
+            Some(ServiceTargetPort::Name(_)) => {
+                // Every local workload must resolve the name to the listener
+                // port: a replica that cannot resolve it (or resolves it
+                // elsewhere) must not accept the Service port as this listener.
+                let mut local = workloads.iter().filter(|workload| {
+                    local_spiffe.is_some_and(|id| workload.spiffe_id.as_str() == id)
+                        && workload.service_name == service.name
+                        && workload.attached_service_namespace() == service.namespace
+                });
+                // Only stream-transport container ports can back this HTTP
+                // Service port: a name declared on a UDP container port is
+                // not a target Kubernetes can forward it to.
+                let resolves_to_listener = |workload: &crate::modes::mesh::config::Workload| {
+                    let stream_ports: Vec<_> = workload
+                        .ports
+                        .iter()
+                        .filter(|port| !is_udp_mesh_protocol(port.protocol))
+                        .cloned()
+                        .collect();
+                    service_port.backend_port_for(&stream_ports) == Some(listener.port)
+                };
+                local.next().is_some_and(resolves_to_listener) && local.all(resolves_to_listener)
+            }
+        })
+        .map(|service_port| service_port.port)
+        .collect();
+    aliases.sort_unstable();
+    aliases.dedup();
+    aliases
 }
 
 /// Upstream id for a materialized mesh outbound route, one per HTTP-family

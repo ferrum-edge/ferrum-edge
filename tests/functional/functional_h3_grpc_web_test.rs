@@ -2008,13 +2008,13 @@ async fn h3_grpc_web_passthrough_uploads_count_decoded_request_messages() {
 
 /// On-the-wire proof that all three HTTP/3 plain-bridge request-side upload
 /// terminals run reject-path `after_proxy` decorators (CORS) for gRPC-Web
-/// clients while leaving plain HTTP clients undecorated:
+/// clients, and for plain HTTP clients too (#7743):
 ///
 /// 1. `413` oversized declared `Content-Length` on a streaming dispatch
 /// 1. `413` oversized declared `Content-Length` on a streaming dispatch
 ///    (`grpc-status: 8` `RESOURCE_EXHAUSTED` + `Access-Control-Allow-Origin`).
 /// 2. `413` mid-body streaming upload overflow (`grpc-status: 8` + CORS).
-/// 3. Plain (non-gRPC-Web) client keeps the undecorated HTTP `413` response.
+/// 3. Plain (non-gRPC-Web) client gets the decorated HTTP `413` response.
 ///
 /// The third site (the force-buffered mesh upload `408` read timeout) only
 /// executes on mesh-tagged targets that file-mode config rejects; it is
@@ -2279,9 +2279,9 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
     }
 
     // 3. Plain (non-gRPC-Web) client streaming overflow hits `dispatch_plain`'s
-    //    `PlainAttemptEnd::UploadTooLarge` arm: keeps the undecorated HTTP 413
-    //    response (no CORS) while still receiving `X-Ferrum-Diagnostic-Ref` in
-    //    `all` mode.
+    //    `PlainAttemptEnd::UploadTooLarge` arm: the HTTP 413 response carries
+    //    the CORS decoration as on HTTP/1.1 and HTTP/2 (#7743) and still
+    //    receives `X-Ferrum-Diagnostic-Ref` in `all` mode.
     {
         let mut stream = client
             .open_request_stream_with_content_type(
@@ -2308,9 +2308,13 @@ async fn h3_grpc_web_request_side_413_terminals_are_cors_decorated() {
             "plain HTTP 413 must emit no trailers: {:?}",
             response.trailers
         );
-        assert!(
-            !response.headers.contains_key("access-control-allow-origin"),
-            "plain HTTP clients keep the undecorated gateway error terminal"
+        assert_eq!(
+            response
+                .headers
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example"),
+            "plain HTTP clients get the decorated gateway error terminal (#7743)"
         );
         let diag_ref = response
             .headers
