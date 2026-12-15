@@ -16712,6 +16712,20 @@ pub mod _test_support {
         crate::plugins::grpc_web::request_uploads_passthrough_grpc_web_text(ctx)
     }
 
+    /// The gRPC-Web text representation check, paired with the reference
+    /// verdict it must equal: decode the whole body, then parse the binary
+    /// frame grammar over the decoded bytes (issue #7811).
+    pub fn grpc_web_text_frames_verdicts_for_test(data: &[u8]) -> (bool, bool) {
+        use crate::plugins::grpc_web::{
+            decode_grpc_web_text_body, grpc_web_binary_frames_are_complete_for_test,
+            grpc_web_text_frames_are_complete_for_test,
+        };
+        let streamed = grpc_web_text_frames_are_complete_for_test(data);
+        let reference = decode_grpc_web_text_body(data)
+            .is_some_and(|decoded| grpc_web_binary_frames_are_complete_for_test(&decoded));
+        (streamed, reference)
+    }
+
     /// Feed `chunks`, in order, to the pass-through gRPC-Web trailer observer
     /// and return the terminal status it read.
     pub fn grpc_web_trailer_status_for_test(chunks: &[&[u8]], text_mode: bool) -> Option<u32> {
@@ -18838,6 +18852,45 @@ pub mod _test_support {
                 },
             }
         }
+    }
+
+    /// Charge a gRPC-Web plugin's text-mode request decode to `probe` instead
+    /// of the process-global request-decode budget, so a test can drive the
+    /// production capacity refusal without exhausting a shared budget.
+    pub fn bind_grpc_web_request_decode_budget_for_test(
+        plugin: &mut crate::plugins::grpc_web::GrpcWebPlugin,
+        probe: &'static ResponseBufferBudgetProbe,
+    ) {
+        plugin.bind_request_decode_budget_for_test(probe.0.handle());
+    }
+
+    /// Charge a WAF's gRPC-Web text decodes (both directions) to `probe`.
+    pub fn bind_waf_grpc_decode_budget_for_test(
+        plugin: &mut crate::plugins::waf::Waf,
+        probe: &'static ResponseBufferBudgetProbe,
+    ) {
+        plugin.bind_grpc_decode_budget_for_test(probe.0.handle());
+    }
+
+    /// A decode charge a plugin handed to the replacement scope; released when
+    /// this drops, as the transform chain drops it after covering the
+    /// replacement.
+    pub struct ReplacementDecodeChargeForTest(
+        #[allow(dead_code)] crate::proxy::response_buffer_budget::DecodeChargeHold,
+    );
+
+    /// Run `future` inside the PRODUCTION replacement-decode scope the request
+    /// transform chain wraps every transform in, returning its output and the
+    /// decode charge it handed off, if any.
+    pub async fn with_replacement_decode_charge_for_test<F>(
+        future: F,
+    ) -> (F::Output, Option<ReplacementDecodeChargeForTest>)
+    where
+        F: std::future::Future,
+    {
+        let (output, charge) =
+            crate::proxy::response_buffer_budget::with_replacement_decode_charge(future).await;
+        (output, charge.map(ReplacementDecodeChargeForTest))
     }
 
     /// What the shared REQUEST representation gate decided for one finalized
