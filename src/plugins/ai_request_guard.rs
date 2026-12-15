@@ -17,13 +17,13 @@
 //! evaluated exactly like a declared JSON body, because many backends parse the
 //! body as JSON regardless of the declared media type. Only opaque upload media
 //! types (`multipart/*`, `application/octet-stream`, `audio/*`, `image/*`,
-//! `video/*`) and framed gRPC are left unbuffered. Bodies are screened for
+//! `video/*`) and native gRPC are left unbuffered. Bodies are screened for
 //! duplicate object members before evaluation (advisory `GHSA-c78j-5w9p-cpq6`),
 //! and Anthropic Message Batches bodies (`{"requests": [{"params": ...}]}`) are
 //! evaluated entry by entry.
 //!
-//! Bodies that are not bare
-//! JSON wire formats — framed gRPC / gRPC-Web — are passed through unmodified
+//! Bodies that are framed
+//! gRPC / gRPC-Web wire formats are passed through unmodified
 //! rather than rejected, because the JSON policies fundamentally do not apply to
 //! length-prefixed (and possibly base64) wire frames:
 //!
@@ -37,9 +37,9 @@
 //!   Normally the `grpc_web` plugin rewrites the content-type to native
 //!   `application/grpc` in `on_request_received` before this runs, so the guard
 //!   sees native gRPC and skips it. On a proxy that has `ai_request_guard` but
-//!   no `grpc_web` plugin the guard would otherwise try to parse the frame as
-//!   JSON and reject valid gRPC-Web traffic; it is skipped for the same scope
-//!   reason as native gRPC.
+//!   no `grpc_web` plugin the body is buffered and judged by its bytes like
+//!   any other non-JSON label: genuine frames never open a JSON object and pass
+//!   through unmodified, while a bare JSON body under the label is evaluated.
 //!
 //! ### Compressed request bodies — fail closed
 //!
@@ -160,10 +160,11 @@ fn is_native_grpc_content_type(content_type: &str) -> bool {
 /// in `+json`, which `is_json_content_type` matches via its `+json` suffix.
 /// Parsing that framing as plain JSON always fails. In a normal deployment the
 /// `grpc_web` plugin rewrites the content-type to native `application/grpc`
-/// (which `is_native_grpc_content_type` already skips) before this plugin runs;
-/// this check covers the edge config where `ai_request_guard` is present without
-/// `grpc_web`, so real gRPC-Web traffic is skipped rather than 400'd as
-/// malformed JSON. Case-insensitive on the prefix; allocation-free.
+/// (which `is_native_grpc_content_type` already skips) before this plugin runs.
+/// Without `grpc_web`, `request_body_scope` SNIFFS such a body instead of
+/// declaring it JSON: real gRPC-Web frames pass rather than being 400'd as
+/// malformed JSON, and a bare JSON body under the label is evaluated.
+/// Case-insensitive on the prefix; allocation-free.
 fn is_grpc_web_content_type(content_type: &str) -> bool {
     const PREFIX: &[u8] = b"application/grpc-web";
     let bytes = content_type.as_bytes();
@@ -217,22 +218,32 @@ enum BodyScope {
     /// a backend that parses JSON regardless of `Content-Type` cannot receive an
     /// unevaluated AI request.
     Sniffed,
-    /// Framed gRPC / gRPC-Web, or an opaque upload media type: never buffered.
+    /// Native gRPC (including a `grpc_web`-translated request), or an opaque
+    /// upload media type: never buffered.
     OutOfScope,
 }
 
 /// Classifies a `POST` body's scope from its declared `Content-Type`. The
-/// client controls that header, so only the media types that are never a bare
-/// JSON document (framed gRPC) or are opaque uploads the guard deliberately
-/// leaves streaming (`multipart/*`, `application/octet-stream`, `audio/*`,
-/// `image/*`, `video/*`) are out of scope; everything else is either declared
-/// JSON or sniffed.
+/// client controls that header, so only native gRPC (whose frames the gRPC
+/// path carries, and which a `grpc_web` translation stamps before this runs)
+/// and the opaque uploads the guard deliberately leaves streaming
+/// (`multipart/*`, `application/octet-stream`, `audio/*`, `image/*`,
+/// `video/*`) are out of scope; everything else is either declared JSON or
+/// sniffed.
+///
+/// An UNTRANSLATED gRPC-Web label is sniffed like any other non-JSON label:
+/// the bytes, not the label, decide. Genuine frames (binary, or base64 in text
+/// mode) never open a JSON object and pass through, while a bare JSON body is
+/// evaluated.
 fn request_body_scope(content_type: Option<&str>) -> BodyScope {
     let Some(content_type) = content_type else {
         return BodyScope::Sniffed;
     };
-    if is_framed_grpc_content_type(content_type) {
+    if is_native_grpc_content_type(content_type) {
         return BodyScope::OutOfScope;
+    }
+    if is_grpc_web_content_type(content_type) {
+        return BodyScope::Sniffed;
     }
     if is_json_content_type(content_type) {
         return BodyScope::DeclaredJson;
@@ -2579,10 +2590,10 @@ impl Plugin for AiRequestGuard {
         }
         // Buffer every POST body that could be an AI request, whatever its
         // declared `Content-Type`: a missing, non-JSON, or joined value is
-        // sniffed in `before_proxy` (see [`BodyScope::Sniffed`]). Only framed
-        // gRPC / gRPC-Web (length-prefixed, possibly base64, wire frames — never
-        // bare JSON, even under `+json`) and opaque upload media types stay
-        // unbuffered.
+        // sniffed in `before_proxy` (see [`BodyScope::Sniffed`]), an
+        // untranslated gRPC-Web label included. Only native gRPC
+        // (length-prefixed wire frames — never bare JSON, even under `+json`)
+        // and opaque upload media types stay unbuffered.
         //
         // Compressed bodies (`content-encoding: gzip|br|…`) ARE buffered: even
         // though they cannot be inspected in `before_proxy`, the guard re-runs
@@ -2607,12 +2618,13 @@ impl Plugin for AiRequestGuard {
         // headers the handler `std::mem::take()`s them out of `ctx.headers` for
         // this phase.
         //
-        // Framed gRPC / gRPC-Web bodies (`application/grpc+json`,
-        // `application/grpc-web-text+json`, etc.) match `is_json_content_type`
-        // via their `+json` suffix but carry length-prefixed (and, for `-text`,
-        // base64) wire frames, not a bare JSON document. Parsing that framing as
-        // JSON always fails; they are out of scope so valid framed requests
-        // reach the backend instead of being 400'd as malformed.
+        // Native gRPC bodies (a native gRPC label, or a `grpc_web`
+        // translation) match `is_json_content_type` via a `+json` suffix
+        // but carry length-prefixed wire frames, not a bare JSON document; they
+        // are out of scope so valid framed requests reach the backend instead
+        // of being 400'd as malformed. An untranslated gRPC-Web label
+        // (`application/grpc-web-text+json`, etc.) is sniffed, never declared
+        // JSON: its frames pass, a bare JSON body under it is evaluated.
         let declared_json =
             match request_body_scope(headers.get("content-type").map(String::as_str)) {
                 BodyScope::OutOfScope => return PluginResult::Continue,

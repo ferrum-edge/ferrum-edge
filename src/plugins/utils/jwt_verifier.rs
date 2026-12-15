@@ -111,6 +111,28 @@ pub fn verify_jwt_with_compiled_validation(
     store: &JwksKeyStore,
     compiled: &CompiledJwtValidation,
 ) -> Option<Value> {
+    verify_jwt_with_compiled_validation_and_header_typ(token, store, compiled)
+        .map(|verified| verified.claims)
+}
+
+/// A token accepted by [`verify_jwt_with_compiled_validation_and_header_typ`].
+pub struct VerifiedJwt {
+    /// The verified payload claims.
+    pub claims: Value,
+    /// The JOSE header `typ` (RFC 7515 §4.1.9) exactly as the token carried
+    /// it, or `None` when absent. The header is covered by the signature, so
+    /// this value is as trustworthy as the claims.
+    pub header_typ: Option<String>,
+}
+
+/// [`verify_jwt_with_compiled_validation`], also returning the JOSE header
+/// `typ` read from the header this call already decoded for key selection,
+/// so a caller that classifies the token type never decodes the header again.
+pub fn verify_jwt_with_compiled_validation_and_header_typ(
+    token: &str,
+    store: &JwksKeyStore,
+    compiled: &CompiledJwtValidation,
+) -> Option<VerifiedJwt> {
     let all_keys = store.trusted_keys()?;
     let header = decode_header(token).ok()?;
     let cached_key = match key_for_header_kid(&header, &all_keys) {
@@ -123,7 +145,12 @@ pub fn verify_jwt_with_compiled_validation(
         }
     };
     let validation = compiled.for_algorithm(cached_key.algorithm)?;
-    decode_with_validation(token, cached_key, validation, compiled.audiences_configured)
+    let claims =
+        decode_with_validation(token, cached_key, validation, compiled.audiences_configured)?;
+    Some(VerifiedJwt {
+        claims,
+        header_typ: header.typ,
+    })
 }
 
 fn decode_with_validation(
