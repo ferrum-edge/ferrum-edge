@@ -1609,7 +1609,7 @@ mod ordinary_profile {
     use rcgen::{CertificateParams, KeyPair};
     use rustls::crypto::CryptoProvider;
     use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer, ServerName};
-    use rustls::quic::{HeaderProtectionKey, KeyChange, Keys, PacketKey};
+    use rustls::quic::{HeaderProtectionKey, KeyChange, Keys, PacketKey, Space};
     use rustls::{CipherSuite, Connection, ConnectionTrafficSecrets, SupportedCipherSuite};
 
     const HOST: &str = "aead-backend.test";
@@ -2160,6 +2160,15 @@ mod ordinary_profile {
         }
     }
 
+    /// The packet number space a QUIC endpoint writes in after `change`.
+    fn space_after(space: Space, change: Option<&KeyChange>) -> Space {
+        match change {
+            Some(KeyChange::Handshake { .. }) => Space::Handshake,
+            Some(KeyChange::OneRtt { .. }) => Space::ApplicationData,
+            None => space,
+        }
+    }
+
     /// Run a QUIC handshake in memory and return each side's 1-RTT keys.
     fn quic_one_rtt_keys(
         server: rustls::ServerConfig,
@@ -2182,19 +2191,29 @@ mod ordinary_profile {
 
         let mut server_keys = None;
         let mut client_keys = None;
+        // The packet number space each side is writing in: a drained chunk ends
+        // at a key change, so all of it was written in the space before it.
+        let mut client_space = Space::Initial;
+        let mut server_space = Space::Initial;
         for _ in 0..16 {
             let (wire, change) = drain_handshake(|wire| client.write_hs(wire));
             if !wire.is_empty() {
-                server.read_hs(&wire).expect("server read_hs");
+                server
+                    .read_hs_in_space(&wire, client_space)
+                    .expect("server read_hs_in_space");
             }
+            client_space = space_after(client_space, change.as_ref());
             if let Some(KeyChange::OneRtt { keys, .. }) = change {
                 client_keys = Some(keys);
             }
 
             let (wire, change) = drain_handshake(|wire| server.write_hs(wire));
             if !wire.is_empty() {
-                client.read_hs(&wire).expect("client read_hs");
+                client
+                    .read_hs_in_space(&wire, server_space)
+                    .expect("client read_hs_in_space");
             }
+            server_space = space_after(server_space, change.as_ref());
             if let Some(KeyChange::OneRtt { keys, .. }) = change {
                 server_keys = Some(keys);
             }
