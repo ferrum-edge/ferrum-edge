@@ -52,6 +52,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **Security: `jwks_auth` no longer admits an OpenID Connect ID token as an API access
+  token, and can require an access-token shape.** An ID token is signed by
+  the same IdP key as an access token and carries `aud = <client id>`, so a
+  provider whose `audiences` named that client admitted it like an access
+  token and made its `sub` the authenticated identity. After signature,
+  issuer, audience and expiry checks a provider now refuses a token that
+  carries an ID-token marker: a payload `typ` claim of `ID`, a `token_use`
+  claim of `id`, an `at_hash` or `c_hash` claim, or a JOSE header `typ` of
+  `id_token+jwt`. Two new opt-in provider settings require an access-token
+  shape for IdPs whose ID tokens carry none of these markers:
+  `required_token_types` (accepted JOSE header `typ` values, for example
+  `["at+jwt"]`) and `required_claims` (top-level claim name to accepted string
+  values, for example `{"typ": "Bearer"}` for Keycloak or
+  `{"token_use": "access"}` for Amazon Cognito). A refused token is tried
+  against the remaining providers and otherwise gets the generic `401`; the
+  first refusal by each provider logs one warning naming the provider index
+  and the reason. Providers that share one exact `issuer` must now agree on
+  `allow_id_tokens`, `required_token_types` and `required_claims`.
+  **Upgrade notes:**
+  - Routes that accept ID tokens as API credentials stop admitting them, as
+    do providers whose access tokens carry one of the markers above. Set
+    `providers[].allow_id_tokens: true` on each provider concerned to keep the
+    earlier behaviour. The warning above identifies the affected provider.
+  - Mesh `RequestAuthentication` rules are unchanged: their translated
+    providers set `allow_id_tokens: true`, matching Istio, which accepts any
+    JWT whose issuer, audience and key match.
+  - A configuration that sets `allow_id_tokens`, `required_token_types` or
+    `required_claims` is rejected by earlier releases as an unknown provider
+    key. Remove those keys before rolling back, and before pushing such a
+    configuration from a control plane to data planes that run an earlier
+    release.
+
 - **The egress-scope diagnostics apply Sidecar identity narrowing (#7841).**
   With Sidecar enforcement and `FERRUM_MESH_SIDECAR_IDENTITY_NARROWING` on,
   `GET /mesh/egress-scope` listed, and `POST /mesh/egress-scope/test` admitted,

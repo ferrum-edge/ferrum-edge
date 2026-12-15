@@ -2751,6 +2751,20 @@ Each `MeshJwtRule` specifies:
 
 Each JWT rule resolves token locations independently. Rules with custom `from_headers` or `from_params` check those locations in declaration order; rules without custom locations continue to use the standard `Authorization: Bearer ...` lookup. When `forward_original_token: false`, the backend-bound request strips the matched rule's configured token headers or query parameters (or `Authorization` for standard lookup).
 
+**Token type.** A RequestAuthentication rule accepts any JWT whose signature,
+issuer, audience and time claims verify, whatever kind of token it is,
+matching Istio. That includes an OpenID Connect ID token presented as the
+bearer (for example by an authenticating proxy that forwards the ID token it
+obtained at login). Each translated `jwks_auth` provider therefore sets
+`allow_id_tokens: true`; `MeshJwtRule` has no token-type field. A directly
+configured `jwks_auth` instead refuses ID tokens by default and offers
+`required_token_types` and `required_claims` to require an access-token shape
+(see the `jwks_auth` token-type section in `docs/plugins.md`). To restrict a
+mesh workload to access tokens, require a claim that only the IdP's access
+tokens carry through an `AuthorizationPolicy` `when` condition on
+`request.auth.claims[<name>]` (for example `typ` equal to `Bearer` for
+Keycloak, or `token_use` equal to `access` for Amazon Cognito).
+
 **Claim output headers (`outputClaimToHeaders`)**: each declared header is
 **gateway-owned**. The injected `jwks_auth` plugin removes every declared header
 from the inbound request — case-insensitively, including duplicates —
