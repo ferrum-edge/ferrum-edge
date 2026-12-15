@@ -784,6 +784,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too: the SPIFFE peer verifier needs a root for every trust domain, so such
   a bundle froze X.509 trust updates.
 
+- **A mesh DestinationRule `portLevelSettings` entry for a port the Service does
+  not declare now logs the documented warning (#7763).** Every mesh outbound
+  upstream is per port, so any `portLevelSettings` key other than an upstream's
+  own port took the "belongs to a sibling per-port upstream" DEBUG skip, even
+  when no sibling owned it. A mistyped port was dropped with no WARN. A port
+  that no per-port upstream of the rule's destination owns is now skipped with
+  `DestinationRule portLevelSettings entry references a port not used by any
+  target; skipping`, once per rule and port; a real sibling's port stays a
+  DEBUG skip.
+
 - **Helm audit-spool overlay no longer crash-loops on a root-owned claim
   (#7610).** `examples/audit-spool-values.yaml` now spools to
   `/var/lib/ferrum/audit-spool/state`, a child of the claim mount, because the
