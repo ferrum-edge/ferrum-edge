@@ -139,7 +139,7 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   |---|---|
   | NodeWaypoint | Applied (Experimental). |
   | Sidecar | Applied (Experimental), client-side on the outbound capture listener, over SVID-mTLS to each destination workload. Never served on the inbound `:15006` listener. Live-gated in `mesh-e2e-sidecar` (issue #7502): a Kubernetes VirtualService that the control plane translates (`FerrumAccepted=True`) and serves over native `MeshSubscribe` splits 1000 captured requests 90/10 (85-95% window) on a Sidecar client across two STRICT-mTLS destinations and dispatches its `x-canary` header rule. Other `http[]` actions (rewrites, retries, timeouts, faults, mirrors, DestinationRule leg-by-leg dispatch) have deterministic integration coverage only. |
-  | ServiceWaypoint (GAMMA) | Applied (Beta) — the control plane projects the bound Services' VirtualService `http[]` routes and producer GAMMA `HTTPRoute`/`GRPCRoute` Service-parent routes (gated on a `waypoint_for: service`/`all` binding, with the producer-only / anti-hijack namespace rule, including ReferenceGrant-admitted cross-namespace destinations under #7499 and #7538), the data plane materializes them per bound Service (issue #7500), and the HBONE `:15008` listener terminates HTTP/1.1 and HTTP/2 inside an authenticated `CONNECT` to a bound Service HTTP port (hostname or IPv4/IPv6 ClusterIP literal) and serves each inner request through that Service's partition (issues #7501, #7538): host pinning, destination-scoped per-branch authorization, admission-fence revocation. Stream-family ports and `connect-udp` stay L4 relays. Covered by deterministic integration tests and the `mesh-e2e-service-waypoint-live.yml` kind suite (#7503, #7538). |
+  | ServiceWaypoint (GAMMA) | Applied (Beta) — the control plane projects the bound Services' VirtualService `http[]` routes and producer GAMMA `HTTPRoute`/`GRPCRoute` Service-parent routes (gated on a `waypoint_for: service`/`all` binding, with the producer-only / anti-hijack namespace rule, including ReferenceGrant-admitted cross-namespace destinations under #7499 and #7538), the data plane materializes them per bound Service (issue #7500), and the HBONE `:15008` listener terminates HTTP/1.1 and HTTP/2 inside an authenticated `CONNECT` to a bound Service HTTP port (hostname or IPv4/IPv6 ClusterIP literal) and serves each inner request through that Service's partition (issues #7501, #7538): host pinning, destination-scoped per-branch authorization, admission-fence revocation. Stream-family ports and `connect-udp` stay L4 relays, which dial the pod directly and cannot reach NodeWaypoint-enrolled backends, except TCP through the opt-in inbound tc redirect to a backend admitting plaintext (#7780). Covered by deterministic integration tests and the `mesh-e2e-service-waypoint-live.yml` kind suite (#7503, #7538). |
   | Ambient | **Not applied** — as in Istio, the L4 ambient data plane does not do L7 routing; bind a waypoint. |
   | Ingress gateways (`spec.gateways` naming a Gateway) | Applied as gateway routes; unrelated to the mesh slice. |
 
@@ -158,9 +158,9 @@ An Istio `ServiceEntry` with a wildcard host (`hosts: ["*.example.com"]`,
 |---|---|
 | `resolution: DNS` or `NONE`, HTTP family | **Supported.** The wildcard route and configured target materialize; request dispatch replaces the target with the matching concrete authority before DNS, SNI, and pool selection. |
 | `resolution: STATIC` + non-empty `endpoints[]`, HTTP or stream family | **Supported.** The declared endpoint addresses are the dial targets and the wildcard is only the route selector. |
-| `resolution: STATIC` + no usable endpoint, HTTP family | **Refused.** STATIC never falls back to resolving the route host or a request authority; without an operator-declared dial target the entry fails closed. |
+| `resolution: STATIC` + no usable endpoint, HTTP family | **Refused.** STATIC never falls back to resolving the route host or a request authority; without an operator-declared dial target the entry fails closed. The Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields`. |
 | `resolution: DNS` or `NONE` (or `STATIC` with no endpoints), stream family | **Refused.** Raw streams have no HTTP authority from which to derive a concrete dial target. The host is skipped with a `hosts[]`-named `warn!`, and the Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields` (`FerrumAccepted` stays `True`). |
-| `protocol: UDP` / `DTLS`, **any** resolution | **Refused.** Datagram egress matches the CONNECT `:authority` exactly, so a wildcard authority could never be named by a client. |
+| `protocol: UDP` / `DTLS`, **any** resolution | **Refused.** Datagram egress matches the CONNECT `:authority` exactly, so a wildcard authority could never be named by a client. The Istio CRD status carries a `spec.hosts[]` entry in `deferred_fields`; the generic "external UDP egress is conditional" note is shown only when the entry also has an exact host. |
 
 For HTTP-family traffic the literal wildcard is only configured selection
 identity: the request path clones the selected target with the matching concrete
@@ -187,6 +187,7 @@ host, as Istio does (issue #7236). The effective `tls.mode` is a
 | `HTTP2` | Plaintext (HTTP/1.1 for ordinary requests; gRPC requests over h2c) | TLS origination |
 | `GRPC` | Plaintext h2c | TLS origination |
 | `TLS` | TLS origination (verified); `DISABLE` does not downgrade it | TLS origination |
+| `HTTPS` | Same as `TLS`: TLS origination (verified); `DISABLE` does not downgrade it | TLS origination |
 
 `ISTIO_MUTUAL` presents the file-based gateway SVID
 (`FERRUM_GATEWAY_SVID_CERT_PATH` / `FERRUM_GATEWAY_SVID_KEY_PATH`) as the

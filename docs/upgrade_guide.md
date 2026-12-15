@@ -33,6 +33,332 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to the next release (unreleased)
+
+These changes are on `main` and ship in the next 1.x release. Some refuse a
+configuration that 1.1.1 accepted; check each section before upgrading.
+
+### Backend path with a query, fragment or whitespace is refused (#7678)
+
+**Breaking.** A proxy `backend_path` or an upstream target `path` that
+contains `?`, `#` or a whitespace character (including non-ASCII whitespace
+such as a no-break space) is now refused on every operator entry point.
+
+**Who is affected.** Any deployment with such a value in a file-mode config,
+in a database (database and CP modes), in a `GET /backup` export it may
+restore, or in the `x-ferrum-proxy` / `x-ferrum-upstream` extension of a
+stored API spec.
+
+**What 1.1.1 does with such a path.** The proxy appends the forwarded request
+path to the base path as text and then parses the result as a URL, so the
+value never worked as a base path:
+
+- `?`: everything after it, including the forwarded path, becomes the backend
+  query string. `backend_path: /base?k=v` sends a request for `/q/x?c=1` to
+  path `/base` with query `k=v/x?c=1`.
+- `#`: everything after it, including the forwarded path and the client's
+  query string, is a fragment and is not sent. `backend_path: /base#frag`
+  sends `/base`.
+- Whitespace: the HTTP/1.1 backend client removes an ASCII tab, CR or LF
+  (`/a<TAB>b` sends `/ab/...`), trims a space at the very end of the URL (a
+  trailing space on a fully stripped request with no query), and
+  percent-encodes any other space or non-ASCII whitespace (`%20`, ...). The
+  direct HTTP/2 and Unix-socket backend clients refuse an ASCII space, tab, CR
+  or LF in the URL and answer `502`.
+
+**What changes on upgrade.**
+
+- File mode: startup, SIGHUP reload and `ferrum-edge validate` fail with
+  ``Configuration validation failed: N backend path(s) are not a path prefix:
+  Proxy <redacted scalar>: backend_path must be a path prefix: it must not
+  contain `?`, `#` or whitespace (query strings and fragments are not
+  supported)`` (for a target: ``Upstream <redacted scalar>: targets[N].path
+  must be a path prefix: ...``). The startup diagnostic withholds the resource
+  id; the field name and rule are shown. A failed SIGHUP reload keeps serving
+  the previous config. No stored-row warning is logged for a refused file.
+- Admin API: `POST` / `PUT` of a proxy or upstream return `400` with
+  ``Invalid proxy fields: backend_path must be a path prefix: ...`` or
+  ``Invalid upstream fields: targets[N].path must be a path prefix: ...``.
+  A `PUT` of an existing row that still carries such a path is refused even
+  when it changes another field, so fix the path in the same request.
+  `POST /batch` returns `400` with `"error": "Batch validation failed"` and
+  the bare field error (without the `Invalid proxy fields:` /
+  `Invalid upstream fields:` prefix), prefixed ``Proxy '<id>':`` or
+  ``Upstream '<id>':``, in `validation_errors`. `POST /api-specs` and `PUT /api-specs/{id}` return
+  `422` with `"error": "Spec validation failed"` and the refusal in
+  `failures`.
+- `POST /restore` and `ferrum-edge validate -m database --backup <file>` (or
+  `-m cp`) refuse a backup that carries such a path, including inside a stored
+  API spec document.
+- Rows already stored in a database or received from a CP keep loading and
+  route exactly as on 1.1.1. Each database, CP and DP config load logs a WARN
+  for each affected proxy or upstream (never per request), for example
+  ``stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a
+  path prefix (issue #7678); the stored value is still loaded, but the next
+  Admin API write to this proxy is refused until `backend_path` is fixed ...``
+  with `proxy_id` (or `upstream_id`, plus the first affected
+  `targets[N].path` and an `affected_targets` count), `namespace` and `field`.
+  The path value is not logged.
+
+**How to check before upgrading.**
+
+- File mode: run the new binary's `ferrum-edge validate -m file -c <config
+  file>` with the deployment's settings (`-s`) or environment.
+- Database and CP modes: take a `GET /backup` export and run the new binary's
+  `ferrum-edge validate -m database --backup backup.json` (`-m cp` on a control
+  plane) with the deployment's environment. This applies the `POST /restore`
+  admission checks that do not need the target database, which include this
+  one for proxies, upstream targets and stored API spec documents, with any
+  whitespace. `GET /backup` exports one namespace (the `X-Ferrum-Namespace`
+  header, default `ferrum`), so take and check one export per namespace in
+  use. Take each export while the database is reachable and without a
+  `resources` filter: an export served from the cached config during a
+  database outage has no `api_specs` section, so it cannot check stored specs.
+- Or query the database directly. These find `?`, `#` and ASCII whitespace
+  (space, tab, CR, LF) in proxy and upstream rows only. They do not look
+  inside stored API spec documents, which `POST /restore` also checks (a spec
+  can still carry the old path after its proxy was fixed directly), so use the
+  backup check above for every namespace that has API specs:
+
+  PostgreSQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path ~ '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_array_elements(u.targets::json) AS t
+   WHERE t->>'path' ~ '[?#[:space:]]';
+  ```
+
+  MySQL:
+
+  ```sql
+  SELECT namespace, id FROM proxies WHERE backend_path REGEXP '[?#[:space:]]';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u,
+         JSON_TABLE(u.targets, '$[*]' COLUMNS (path TEXT PATH '$.path')) AS t
+   WHERE t.path REGEXP '[?#[:space:]]';
+  ```
+
+  SQLite:
+
+  ```sql
+  SELECT namespace, id FROM proxies
+   WHERE backend_path GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  SELECT DISTINCT u.namespace, u.id
+    FROM upstreams u, json_each(u.targets) AS t
+   WHERE json_extract(t.value, '$.path') GLOB '*[?#' || char(9, 10, 13, 32) || ']*';
+  ```
+
+  MongoDB (`mongosh`):
+
+  ```js
+  db.proxies.find({ backend_path: { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  db.upstreams.find({ "targets.path": { $regex: "[?#\\s]" } }, { _id: 0, namespace: 1, id: 1 })
+  ```
+
+**How to fix.** A base path is a path only. If the character belongs to a path
+segment, percent-encode it (`%3F`, `%23`; `%20` for a space inside the path,
+which is what the HTTP/1.1 client already sent). A trailing space was sent as
+`%20` when a forwarded path followed it (`/base ` + `/x` sent `/base%20/x`)
+and trimmed only on a fully stripped request with no query: encode it as
+`%20` to keep the first behaviour, or remove it to keep the second. Remove any
+tab, CR or LF: the HTTP/1.1 client already dropped them. If you relied on a query string in the base path, add the
+parameter to the request instead (for example with a `request_transformer`
+query rule) and keep only the path in `backend_path` / `path`. Drop a
+fragment: it was never sent. Update the row with `PUT` (database/CP) or edit
+the file (file mode) before you upgrade, or right after it; a stored row keeps
+routing as before until you change it. A proxy or upstream created from an
+API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
+/ `x-ferrum-upstream` with `PUT /api-specs/{id}`, which recreates the
+spec-owned resources; fixing only the resource leaves the stored spec
+document, which `POST /restore` and `validate --backup` still refuse.
+
+### ACME auto-renew is refused on a build without the `acme` feature (#7705)
+
+**Who is affected:** every `database`, `file` or `dp` deployment that sets
+`FERRUM_ACME_AUTO_RENEW_ENABLED=true` (in the environment, a chart value or
+`ferrum.conf`) and runs a binary built without the optional `acme` Cargo
+feature. Every published release image and binary, including the `-ebpf` and
+`-ebpf-tools` variants, is built without it. Such a binary has no ACME renewal
+scheduler: up to 1.1.1 it logged one WARN at startup and renewed nothing. It
+now **refuses to start**. `ferrum-edge validate` exits non-zero with:
+
+```text
+Validation error: Settings validation failed: FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; this binary was built without it, so it has no renewal scheduler and certificates would silently stop renewing
+```
+
+and `ferrum-edge run` logs the same message after `Configuration error:` and
+exits with status `1` before binding any listener. Other modes already refused
+the flag (#7251);
+on a build without `acme` they now report this message instead.
+
+**How to check before upgrading:** look for the flag wherever the gateway's
+settings come from, for example:
+
+```bash
+env | grep FERRUM_ACME_AUTO_RENEW_ENABLED
+grep -n FERRUM_ACME_AUTO_RENEW_ENABLED /path/to/ferrum.conf
+kubectl get deploy,sts,ds,configmap -A -o yaml | grep -n -A1 FERRUM_ACME_AUTO_RENEW_ENABLED
+```
+
+or run the new binary's `ferrum-edge validate` with the production settings
+(same environment and `-s`/`FERRUM_CONF_PATH` file) and look for the message
+above.
+
+**How to fix:** on a published image, remove `FERRUM_ACME_AUTO_RENEW_ENABLED`
+or set it to `false`. Nothing changes at runtime, because those images never
+renewed anything with it; keep renewing `acme://` certificates out of band and
+re-import them. A build with the feature
+(`docker build --build-arg FEATURES=acme,cloud-secrets .` or
+`cargo build --release --features acme,cloud-secrets`; see
+[configuration.md](configuration.md#tls-material-sources)) accepts the flag and
+runs the scheduler, but the scheduler renews only certificates that carry an
+ACME account whose credentials Ferrum has stored (in `acme-accounts.json` or on
+a previous order for that certificate) and skips the rest, for example
+certificates imported without their account. Keep the external renewal in
+place until the acme build has renewed each certificate (see
+[admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
+
+### Invalid TLS store limits and instance ids stop startup (#7710)
+
+**Who is affected:** a deployment in any mode that sets one of these keys (in
+the environment, a chart value or `ferrum.conf`) to a value the documentation
+already called invalid. Up to 1.1.1 these keys were read only when the managed
+TLS store, the ACME store or a renewal lease was first used, so the bad value
+passed `ferrum-edge validate` and startup and failed later (ACME and
+managed-store requests failed, and renewal scans warned every interval and
+never renewed). They are now checked with the other settings, so the process
+**refuses to start**, even if it never uses those stores:
+
+| Key | Now refused |
+|-----|-------------|
+| `FERRUM_TLS_STORE_MAX_DOCUMENT_BYTES` | not a whole number (including empty or negative); below `1024` (including `0`) |
+| `FERRUM_TLS_MANAGED_MAX_RECORDS` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_MAX_CERTIFICATES` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_MAX_ACCOUNTS` | not a whole number (including empty or negative); `0` |
+| `FERRUM_TLS_ACME_TERMINAL_ORDER_HISTORY` | not a whole number (including empty or negative); `0` stays valid |
+| `FERRUM_TLS_STORE_INSTANCE_ID` | set but empty; longer than 128 characters; any character other than ASCII letters, digits, `-`, `_`, `.`, `:` |
+
+Values above a key's hard maximum still clamp down, and an unset key keeps its
+default. `ferrum-edge validate` exits non-zero with `Validation error: Settings
+validation failed:` followed by the reason, and `ferrum-edge run` logs the
+reason after `Configuration error:` and exits with status `1` before binding
+any listener. The reason names the key and never the value, for example:
+
+```text
+Validation error: Settings validation failed: FERRUM_TLS_MANAGED_MAX_RECORDS must be at least 1; 0 is not unlimited
+Validation error: Settings validation failed: FERRUM_TLS_ACME_MAX_ACCOUNTS must be a whole number; the configured value is not
+Validation error: Settings validation failed: FERRUM_TLS_STORE_INSTANCE_ID is invalid: must not be empty
+```
+
+**How to check before upgrading:** run the new binary's `ferrum-edge validate`
+with the production settings (same environment and `-s`/`FERRUM_CONF_PATH`
+file), or list where the keys are set and compare each value with the table:
+
+```bash
+env | grep -E 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERTIFICATES|ACME_MAX_ACCOUNTS|ACME_TERMINAL_ORDER_HISTORY|STORE_INSTANCE_ID)='
+grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERTIFICATES|ACME_MAX_ACCOUNTS|ACME_TERMINAL_ORDER_HISTORY|STORE_INSTANCE_ID)' /path/to/ferrum.conf
+```
+
+**How to fix:** remove the key to use its default, or set a valid value (see
+the rows in [configuration.md](configuration.md)). A set-but-empty variable
+counts as set: unset it rather than exporting it empty.
+
+### HEAD responses lose Content-Length under response_transformer body rules (#7652)
+
+**Breaking.** When an enabled `response_transformer` instance that has body
+rules (a rule with `"target": "body"`) applies to a request, a backend `HEAD`
+response is now sent without `Content-Length`. (A mesh instance whose
+`runtime_overlay_scope` gate resolves to off runs no rules and keeps the
+length.) This happens whatever the response
+`Content-Type`, so it also covers non-JSON responses (files, images, archives)
+whose `HEAD` length was correct and equal to the `GET` length on 1.1.1. Body
+rules only ever rewrite JSON, but the length is removed on every backend
+`HEAD` once such an instance is in the chain, because a later header rule can
+still change the `Content-Type` before a `GET`'s body rules decide.
+
+Unchanged: `GET` responses, instances with header rules only, and `HEAD`
+responses the gateway generates itself (a `serverless_function` terminate
+response, a plugin rejection, a `response_caching` replay), which keep the
+length the gateway derived from the body it holds, or the stored length for a
+cache replay. A `response_caching` `HEAD` entry stored without
+`Content-Length` (the origin omitted it, or body rules removed it on the miss)
+is now replayed without the field, on any route, instead of as
+`Content-Length: 0`.
+
+**Who is affected.** Routes covered by an enabled `response_transformer`
+plugin config with body rules, either at `global` scope or attached to a proxy
+(`proxy` / `proxy_group` scope, listed in the proxy's `plugins`), that also
+serve downloads or other non-JSON content to clients
+that read the length from `HEAD`: download managers, sync tools, resumable
+uploaders/downloaders, and object-storage `HeadObject`-style clients. Those
+clients get no length on such routes after the upgrade.
+
+**How to check before upgrading.** Find `response_transformer` plugin configs
+with a body rule:
+
+- `GET /backup` export (any database or CP deployment):
+
+  ```bash
+  jq -r '.plugin_configs[]
+         | select(.plugin_name == "response_transformer" and .enabled
+                  and any(.config.rules[]?; .target == "body"))
+         | [.namespace, .id, .scope, (.proxy_id // "-")] | @tsv' backup.json
+  ```
+
+- PostgreSQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND config::jsonb -> 'rules' @> '[{"target": "body"}]';
+  ```
+
+- MySQL:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND JSON_CONTAINS(config, '{"target": "body"}', '$.rules');
+  ```
+
+- SQLite:
+
+  ```sql
+  SELECT namespace, id, scope, proxy_id FROM plugin_configs
+   WHERE plugin_name = 'response_transformer' AND enabled = 1
+     AND EXISTS (SELECT 1 FROM json_each(config, '$.rules') AS r
+                  WHERE json_extract(r.value, '$.target') = 'body');
+  ```
+
+- MongoDB (`mongosh`):
+
+  ```js
+  db.plugin_configs.find(
+    { plugin_name: "response_transformer", enabled: true, "config.rules.target": "body" },
+    { _id: 0, namespace: 1, id: 1, scope: 1, proxy_id: 1 })
+  ```
+
+- File mode: look for `plugin_name: response_transformer` entries under
+  `plugin_configs` whose `rules` contain `target: body`.
+
+A `proxy` or `proxy_group` result covers the proxies whose `plugins` list
+names its `id`. A `global` result covers every proxy in its namespace except
+those that attach their own enabled `response_transformer`: an enabled
+proxy-scoped instance of the same plugin replaces the global one on that
+proxy, so such a proxy is affected only if its own instance has body rules. A
+disabled attached instance, or a mesh-generated Istio route-transform instance
+(`istio-vs-resp-xform-*`), does not replace the global one. Check whether any affected
+proxy serves downloads.
+
+**How to fix.** Keep `response_transformer` body rules off routes that serve
+downloads: scope the plugin to the JSON routes (`proxy` or `proxy_group`
+scope on those proxies only) instead of `global`, give a download proxy its
+own enabled header-only `response_transformer` (it replaces the global
+instance there), or move the download paths to a proxy that does not carry the body
+rules. Header-only
+`response_transformer` instances are not affected.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
@@ -284,6 +610,10 @@ with no plan record is read as plan version 0. Rebuild-and-restore is still the
 only supported upgrade path for MongoDB, because 1.0.0 rejects stored documents
 that carry removed or unknown keys (see the sections below) and no in-place
 conversion exists. Do not rely on an un-rebuilt 0.9.x MongoDB database.
+A standalone MongoDB target (no `FERRUM_MONGO_REPLICA_SET`) refuses the
+unconditional restore with `409` unless it also carries
+`&confirm_non_atomic=true`; under the freeze no live node polls it, which is
+what that flag asserts.
 
 From 1.0.0 onward, later releases ship schema changes as forward migrations
 (`V002`+) and MongoDB index changes as new index-plan versions, and each
@@ -676,6 +1006,56 @@ objects untouched. The chart renders the CRD with
 it. After adoption, leave `crds.install=true`. Do not set `crds.install=false`
 to silence the error. (The chart's former `crds.adoptExisting` confirmation
 value was removed; removed in #7299.)
+
+### Container images no longer preset listener ports (issue [#7676](https://github.com/ferrum-edge/ferrum-edge/issues/7676))
+
+Images up to 1.1.1 (`Dockerfile.release` and the `-ebpf` / `-ebpf-tools`
+images) set `FERRUM_PROXY_HTTP_PORT=8000`, `FERRUM_PROXY_HTTPS_PORT=8443`,
+`FERRUM_ADMIN_HTTP_PORT=9000` and `FERRUM_ADMIN_HTTPS_PORT=9443` in their
+environment. Environment variables outrank `ferrum.conf`, so a port key in a
+mounted settings file was ignored and the container still listened on the
+default ports. Images built after this change no longer preset these keys. The
+binary defaults are the same four ports, so a container that sets its ports
+with `-e`, chart values or not at all listens exactly as before.
+
+A port key in a mounted settings file now takes effect, unless the container
+environment (`-e`, chart values) sets the same key, which still outranks the
+file. A `0` in the file now disables that listener. A deployment that
+mounts a `ferrum.conf` with, for example, `FERRUM_PROXY_HTTP_PORT = 8080` and
+still publishes `-p 80:8000` (or points a Service `targetPort` or probe at
+`8000`) stops receiving traffic after the image upgrade, with no startup error.
+A port from the file can also collide with another listener's default, for
+example `FERRUM_PROXY_HTTP_PORT = 9000` against the default admin HTTP port,
+which now stops startup. With HTTP/3 enabled, the QUIC (UDP) listener and the
+default `Alt-Svc` advertisement follow `FERRUM_PROXY_HTTPS_PORT`; when clients
+reach it on a different public port, set `FERRUM_HTTP3_ADVERTISED_PORT`.
+
+The built-in `HEALTHCHECK` runs `ferrum-edge health` as a separate process. It
+reads the container environment and `FERRUM_CONF_PATH` (or a default location:
+`/app/ferrum.conf`, `/app/config/ferrum.conf`, `/etc/ferrum/ferrum.conf`), not
+a settings file passed to `run -s`. If that `-s` file sets
+`FERRUM_ADMIN_HTTP_PORT` (or sets it to `0` with an admin HTTPS port), the
+gateway now listens on the new admin port while the health check still probes
+`9000`, and the container reports unhealthy.
+
+A settings file that sets `FERRUM_ADMIN_HTTP_PORT = 0` without admin TLS
+(`FERRUM_ADMIN_TLS_CERT_PATH` and `FERRUM_ADMIN_TLS_KEY_PATH`) now leaves the
+gateway with no admin listener at all. The health check, which then tries
+HTTPS on the admin HTTPS port, finds nothing listening, so the container reports unhealthy even when the file
+is selected with `FERRUM_CONF_PATH`.
+
+**Operator action:** before upgrading, check every mounted settings file for
+`FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` and
+`FERRUM_ADMIN_HTTPS_PORT`. Either remove those keys to keep the default ports,
+or update published ports, Service `targetPort`s and probes to the configured
+values. If a file sets `FERRUM_ADMIN_HTTP_PORT = 0`, configure admin TLS and
+override the built-in health check with one that can verify the admin
+certificate for its probe address, or use `ferrum-edge health --tls
+--tls-no-verify` for a self-signed certificate (see
+[docker.md](docker.md#health-check)). Select the settings file with
+`FERRUM_CONF_PATH` rather than `run -s` so the health check uses the same admin
+port as the gateway. Setting the ports with `-e` keeps the old behaviour,
+because the environment still outranks the settings file. See [docker.md → Variables the image presets](docker.md#variables-the-image-presets).
 
 ### Enabled mesh injector requires a webhook CA trust source (issue [#4433](https://github.com/ferrum-edge/ferrum-edge/issues/4433))
 
@@ -1432,6 +1812,68 @@ This prevents a scenario where a CP pushes config containing fields or structure
 
 You can verify versions via the authenticated `GET /admin/metrics` endpoint on any node — the `gateway.ferrum_version` field reports the running binary version.
 
+### Gateway API Listener Certificates Fail Per Listener
+
+A data plane serving Kubernetes Gateway API HTTPS or TLS-terminate listeners
+no longer refuses a whole configuration snapshot because one listener's
+certificate cannot be loaded. Previously, one unreadable, unparseable,
+mismatched or expired listener certificate rejected the snapshot and the data
+plane kept serving its previous configuration for every listener; while that
+lasted it applied no configuration change at all. Now only that listener is
+withdrawn: its declared hostname refuses TLS handshakes (and, if it was the
+fallback listener, handshakes without a matching SNI name are refused), while
+every other listener and the rest of the snapshot apply. A warning names the
+withdrawn listener.
+
+What to check before upgrading:
+
+- **Data plane Secret access.** Each data plane reads listener Secrets with its
+  own ServiceAccount, with `get` requests only. A data plane that cannot read a
+  Secret now withdraws that listener instead of freezing; grant `get` on the
+  referenced Secrets (see
+  [frontend_tls.md → Data plane Secret access](frontend_tls.md)). `list` and
+  `watch` are not needed for listener certificates.
+- **Expired certificates take their hostname offline.** An expired listener
+  certificate is withdrawn at the next snapshot rather than leaving the
+  previous configuration serving it. Rotate certificates before they expire.
+- **Transient read failures.** When a Secret re-read fails and the listener's
+  digest-pinned reference is unchanged, the certificate the data plane already
+  accepted keeps serving. A listener withdrawn because its certificate could
+  not be read (including one that was never accepted, such as on a new pod, or
+  one whose reference just changed with a certificate renewal) is retried in
+  the background: first after about 2 seconds, then backing off to once a
+  minute, until the read succeeds, and every configuration snapshot also tries it
+  again. A certificate that is not valid yet is retried the same way. Material that was
+  read but is invalid, expired or does not pair is not retried; it changes
+  only with a new snapshot. Retries run while the data plane is connected to a
+  control plane. A background retry never
+  withdraws a serving listener over a failed read.
+- **Readiness.** A data plane becomes Ready once it applies a snapshot, even
+  while a listener is withdrawn: one listener's unreadable Secret no longer
+  keeps a pod out of service. Until a retry succeeds, that listener's handshakes
+  are refused on a Ready pod. Watch data plane warnings for withdrawn listeners.
+- **Removing Secret access does not stop a served certificate.** Revoking the
+  data plane's RBAC on a Secret makes its reads fail, and a failed re-read of an
+  unchanged reference keeps the certificate already accepted. That certificate
+  is served until it expires or the control plane changes the reference (for
+  example by deleting the listener, its Secret or its ReferenceGrant). To stop
+  serving a certificate, change the Gateway configuration, not the RBAC.
+- **No fallback to operator certificates.** A snapshot that carries Gateway
+  certificates replaces any operator `FERRUM_FRONTEND_TLS_*` material. If every
+  Gateway certificate in it is withdrawn, its handshakes are refused; the
+  operator material is served again only when the control plane removes the
+  last Gateway certificate.
+- **Stapled OCSP.** With `FERRUM_FRONTEND_TLS_OCSP_RESPONSE_SOURCE` configured,
+  the staple is attached when exactly one Gateway certificate actually loads,
+  and bound to that certificate. If it cannot be read or does not belong to
+  that certificate, the certificate is served without a staple and a warning
+  is logged; this now also applies when the snapshot holds only one Gateway
+  certificate, which used to refuse the snapshot. If it is authenticated for
+  that certificate and reports it revoked, that listener is withdrawn.
+- **Status.** Gateway and listener status are written by the control plane and
+  still report `Programmed=True` for a listener a data plane withdrew; watch
+  data plane warnings for withdrawn listeners.
+
 ### Upgrade Order
 
 Always upgrade in this order: **CP first, then DPs.** The CP owns the
@@ -1487,11 +1929,17 @@ FERRUM_MODE=dp \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
   FERRUM_PROXY_HTTP_PORT=8100 \
   FERRUM_ADMIN_HTTP_PORT=9200 \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
 Verify the test DP receives the full config snapshot and proxies traffic correctly.
+
+The DP examples here set no `FERRUM_ADMIN_JWT_SECRET`: a data plane's admin
+API is read-only and generates a random primary key when the secret is unset.
+Never give a DP the control plane's admin secret, which signs admin tokens the
+CP accepts. A build that still requires the variable in `dp` mode needs a
+DP-only random value instead (see
+[cp_dp_mode.md](cp_dp_mode.md#dp-admin-credentials)).
 
 #### 3. Upgrade the production CP
 
@@ -1530,7 +1978,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp-host:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
@@ -1555,7 +2002,6 @@ FERRUM_MODE=dp \
   FERRUM_DP_CP_GRPC_URLS=https://cp1:50051,https://cp2:50051 \
   FERRUM_DP_GRPC_TLS_CA_CERT_PATH=/certs/ca.pem \
   FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-  FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
   ./ferrum-edge-new run
 ```
 
@@ -1651,6 +2097,104 @@ FERRUM_MODE=file \
 1. Stop the new binary
 2. Restore the config backup: `cp config.yaml.backup-v1 config.yaml`
 3. Restart the old binary
+
+---
+
+## Mesh Mode (`FERRUM_MODE=mesh`)
+
+### ServiceWaypoint bindings without a class refuse enforcing GatewayClass policies
+
+An AuthorizationPolicy that targets a `GatewayClass` with an `ALLOW`, `DENY`
+or `CUSTOM` action applies to every waypoint of that class, so a waypoint can
+only judge it when its binding records its class. From the next release, a
+ServiceWaypoint whose binding has no `gateway_class_name` refuses its
+configuration while such a policy is visible to it, on every configuration
+source (file, native `MeshSubscribe`, embedded `mesh_slice`, Kubernetes, and
+xDS). `AUDIT`-only policies, a binding with `waypoint_for: none`, and a
+waypoint with no binding at all (which admits no destination) are unchanged.
+See [docs/mesh.md](mesh.md) (AuthorizationPolicy `targetRefs`, "Missing
+evidence never becomes allow-by-default").
+
+**What an affected waypoint does.**
+
+- A running waypoint keeps serving its last accepted configuration and logs
+  the refusal (`no authoritative waypoint gateway class`, or `no authoritative
+  WaypointGatewayClass carrier` over xDS).
+- After a restart or an upgrade it does not serve until the binding records a
+  class or the policy is removed or made `AUDIT`: the file source refuses
+  startup, a native `MeshSubscribe` data plane exits at startup (Kubernetes
+  restarts it with back-off), and an xDS data plane rejects each response and
+  stays not ready. Once the class is recorded, an xDS data plane accepts the
+  next response, a native data plane recovers on its next restart (Kubernetes
+  restarts it on its own), and a file-source waypoint needs a reload (`SIGHUP`
+  on Unix, otherwise a restart) or, if it refused startup, a restart.
+- With a control plane, the control plane builds the waypoint's configuration,
+  so the change takes effect when the control plane is upgraded. Data planes of
+  the previous release already refuse the resulting configuration, so fix
+  affected waypoints before upgrading the control plane.
+
+**Find affected waypoints before upgrading.** A waypoint is affected when both
+of these hold:
+
+1. An enforcing `GatewayClass`-targeted policy exists.
+   - Kubernetes: an Istio `AuthorizationPolicy` (normally in the mesh root
+     namespace, `istio-system` by default) whose `spec.targetRef` or
+     `spec.targetRefs` names `kind: GatewayClass` and whose `spec.action` is
+     `ALLOW` (or omitted), `DENY` or `CUSTOM`:
+
+     ```bash
+     kubectl get authorizationpolicies.security.istio.io -A -o json | jq -r '
+       .items[]
+       | select([.spec.targetRef?, .spec.targetRefs[]?] | any(.kind? == "GatewayClass"))
+       | select((.spec.action // "ALLOW") != "AUDIT")
+       | "\(.metadata.namespace)/\(.metadata.name)"'
+     ```
+
+   - File, native or embedded configuration: a `mesh.mesh_policies[]` entry
+     whose `scope` is `target_refs` with an `attachments[]` entry of
+     `kind: gateway_class`, and with any rule whose action is not `audit`.
+2. The ServiceWaypoint's binding records no class.
+   - Kubernetes: a Service labelled or annotated `istio.io/use-waypoint: <name>`
+     (not `None`) where no Gateway `<name>` with `spec.gatewayClassName`
+     `istio-waypoint` or `ferrum-waypoint` exists in the waypoint namespace
+     (`istio.io/use-waypoint-namespace`, or the Service's own namespace). This
+     covers a Gateway that was deleted, not created yet, or created with a
+     different class. Compare:
+
+     ```bash
+     # Each key is read from the label first, then the annotation.
+     kubectl get svc -A -o json | jq -r '.items[]
+       | (.metadata.labels // {}) as $l | (.metadata.annotations // {}) as $a
+       | ($l["istio.io/use-waypoint"] // $a["istio.io/use-waypoint"]) as $wp
+       | select($wp != null and ($wp | ascii_downcase) != "none")
+       | ($l["istio.io/use-waypoint-namespace"] // $a["istio.io/use-waypoint-namespace"]
+          // .metadata.namespace) as $wpns
+       | "\(.metadata.namespace)/\(.metadata.name) -> \($wpns)/\($wp)"'
+     kubectl get gateways.gateway.networking.k8s.io -A \
+       -o custom-columns=NAMESPACE:.metadata.namespace,NAME:.metadata.name,CLASS:.spec.gatewayClassName
+     ```
+
+   - File, native or embedded configuration: a `mesh.waypoint_bindings[]`
+     entry with no `gateway_class_name` and a `waypoint_for` other than `none`,
+     whose `name` and `namespace` are a ServiceWaypoint's
+     `FERRUM_MESH_WAYPOINT_NAME` and namespace.
+
+**Fix each shape.**
+
+- File, native or embedded binding: add `gateway_class_name` with the
+  waypoint's class (`istio-waypoint` or `ferrum-waypoint`).
+- Kubernetes binding made only from Services: create the waypoint `Gateway`
+  (`gatewayClassName: istio-waypoint` or `ferrum-waypoint`) under the name and
+  namespace the Services name, point the Services at an existing waypoint
+  Gateway, or set `istio.io/use-waypoint: None` on Services that should not use
+  a waypoint.
+- A policy that should not govern that waypoint: record the waypoint's real
+  class with one of the fixes above (a class the policy does not name stops
+  matching it), or replace the policy's `GatewayClass` reference with
+  `kind: Gateway` references to the waypoints it is meant for (a `Gateway`
+  reference must be in the policy's own namespace). Removing the policy or
+  changing it to `AUDIT` also clears the refusal, but drops its enforcement on
+  every waypoint of that class.
 
 ---
 

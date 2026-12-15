@@ -1260,3 +1260,44 @@ fn contested_namespace_fallback_certificate_is_the_same_in_every_snapshot_order(
         stale_first.1
     );
 }
+
+/// A data plane may keep serving a listener's certificate across a failed
+/// Secret re-read only when the material it last read matches the digest the
+/// reference pins. Its digest of the decoded material must therefore equal the
+/// one translation pins, or nothing would ever be retained (or the wrong
+/// content could be).
+#[test]
+fn data_plane_material_digest_matches_the_pinned_reference_digest() {
+    use ferrum_edge::tls::multi_cert::tls_secret_material_digest_of_material;
+
+    let result = translate(&[
+        gateway(
+            "ferrum",
+            "edge",
+            vec![https_listener("https", 443, None, &["edge-cert"])],
+        ),
+        tls_secret("edge-cert", "ferrum"),
+    ]);
+    let source = result
+        .config
+        .frontend_tls_certificate_sources
+        .first()
+        .expect("one certificate source");
+    let pinned = |reference: &str| {
+        reference
+            .split_once("?sha256=")
+            .map(|(_, digest)| digest.to_string())
+            .expect("digest-pinned reference")
+    };
+    let digest = pinned(&source.cert_path);
+    assert_eq!(digest, pinned(&source.key_path));
+
+    let cert = include_bytes!("../../certs/server.crt");
+    let key = include_bytes!("../../certs/server.key");
+    assert_eq!(digest, tls_secret_material_digest_of_material(cert, key));
+    assert_ne!(
+        digest,
+        tls_secret_material_digest_of_material(cert, b"rotated key"),
+        "material that no longer matches the reference must not match its digest"
+    );
+}

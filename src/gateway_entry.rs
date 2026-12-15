@@ -1223,7 +1223,9 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         // stream SIGHUP keeps its POSIX default disposition and *terminates*
         // the gateway with no drain in every mode that does not install its
         // own handler (database, cp, dp, injector, node_agent, migrate, and
-        // native-MeshSubscribe mesh). `ferrum-edge reload` resolves its target
+        // native-MeshSubscribe / Ferrum-xDS mesh). A `file` / `stock_xds` mesh
+        // owns a real reload handler, so this task stays silent for it
+        // (issue #7759). `ferrum-edge reload` resolves its target
         // by process name, so the documented command could take production
         // traffic down. This task registers hangup for every mode and logs
         // what the signal actually means.
@@ -1237,6 +1239,7 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
         #[cfg(unix)]
         {
             let sighup_mode = env_config.mode.clone();
+            let sighup_mesh_protocol = env_config.mesh_config_protocol.clone();
             tokio::spawn(async move {
                 use tokio::signal::unix::{SignalKind, signal};
                 let mut sighup = match signal(SignalKind::hangup()) {
@@ -1250,7 +1253,10 @@ fn run_gateway(cli: &cli::Cli) -> i32 {
                     }
                 };
                 while sighup.recv().await.is_some() {
-                    match startup::sighup_disposition(&sighup_mode) {
+                    match startup::sighup_disposition_for_mesh_protocol(
+                        &sighup_mode,
+                        &sighup_mesh_protocol,
+                    ) {
                         startup::SighupDisposition::ReloadsConfig => {
                             debug!(
                                 "SIGHUP received; handled by this mode's own config reload watcher"

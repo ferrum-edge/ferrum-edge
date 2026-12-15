@@ -1842,3 +1842,142 @@ fn every_trailer_boundary_resolves_the_unbounded_arm_against_the_request() {
          resolve the unbounded arm per request"
     );
 }
+
+/// #7811: the recorded gRPC-Web terminal status is the one the client-visible
+/// trailer frame carries. A tab-prefixed `grpc-status` occurrence fails the
+/// frame's value check, so it is neither emitted nor recorded; a looser
+/// `trim()` parse used to log it while the client received the other value.
+#[test]
+fn grpc_web_recorded_status_matches_the_emitted_frame_status() {
+    let backend = headers(&[("content-type", "application/grpc")]);
+    for trailers in [
+        [("grpc-status", "\t13"), ("grpc-status", "0")],
+        [("grpc-status", "0"), ("grpc-status", "\t13")],
+        [("grpc-status", "\t13"), ("grpc-message", "tabbed")],
+    ] {
+        let (_, decoded, status) =
+            grpc_web_frame(&trailers, &backend, &backend, &[], false, false, 200, false);
+        // Skip the 5-byte frame header (flag + length) before the field block.
+        let frame = frame_text(&decoded[5..]);
+        let emitted: Vec<u32> = frame
+            .split("\r\n")
+            .filter_map(|line| line.strip_prefix("grpc-status: "))
+            .map(|code| code.parse().expect("numeric emitted grpc-status"))
+            .collect();
+        assert_eq!(
+            emitted.len(),
+            1,
+            "exactly one terminal status is emitted: {frame:?}"
+        );
+        assert_eq!(
+            status, emitted[0],
+            "recorded status must equal the emitted one for {trailers:?}: {frame:?}"
+        );
+        assert_ne!(status, 13, "a refused tab-prefixed value is never recorded");
+    }
+
+    // The H3 relay latches its pristine status with the frame's own check.
+    let bridge = include_str!("../../../src/http3/cross_protocol.rs");
+    assert!(bridge.contains(".and_then(crate::plugins::grpc_web::first_emittable_grpc_status);"));
+    assert!(!bridge.contains(".and_then(|value| value.trim().parse::<u32>().ok());"));
+}
+
+/// #7811, buffered translation (a route with retries, `response_body_mode:
+/// buffer`, or a body plugin): the body's trailer frame is synced from the
+/// reconciled trailer map, and the status the buffered gRPC paths record is
+/// read from that same frame plan. The map-based refresh alone parses a
+/// tab-prefixed `grpc-status` the frame refuses, so it logged 13 while the
+/// client received 0 (or the HTTP-mapped UNKNOWN).
+#[test]
+fn buffered_grpc_web_recorded_status_matches_the_synced_frame_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, refresh_grpc_status_metadata_for_test,
+        sync_translated_body_trailer_frame_from_trailers, translated_trailer_frame_grpc_status,
+    };
+
+    let data_frame: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, b'p', b'o', b'n', b'g'];
+    // Buffered collection joins duplicate occurrences with LF.
+    for (joined, expected) in [("\t13\n0", 0u32), ("\t13", 2), ("0\n\t13", 0)] {
+        let trailers = HashMap::from([("grpc-status".to_string(), joined.to_string())]);
+        // A stale frame the sync must replace.
+        let mut body = data_frame.to_vec();
+        body.extend(build_trailer_frame(&HashMap::from([(
+            "grpc-status".to_string(),
+            "7".to_string(),
+        )])));
+        assert!(
+            sync_translated_body_trailer_frame_from_trailers(
+                &mut body,
+                Some("application/grpc-web+proto"),
+                &trailers,
+                Some(200),
+            ),
+            "sync must validate the trailer frame for {joined:?}"
+        );
+        let trailer_frame = &body[data_frame.len()..];
+        assert_eq!(trailer_frame[0], 0x80, "trailer frame flag");
+        let frame = frame_text(&trailer_frame[5..]);
+        let emitted: Vec<u32> = frame
+            .split("\r\n")
+            .filter_map(|line| line.strip_prefix("grpc-status: "))
+            .map(|code| code.parse().expect("numeric emitted grpc-status"))
+            .collect();
+        assert_eq!(emitted, vec![expected], "frame for {joined:?}: {frame:?}");
+
+        let recorded = translated_trailer_frame_grpc_status(&trailers, Some(200));
+        assert_eq!(
+            recorded, expected,
+            "recorded status must equal the emitted one for {joined:?}"
+        );
+
+        // The map refresh the buffered paths run first still reads 13 for the
+        // tab-led orderings; the frame status recorded after it replaces that.
+        let mut metadata = HashMap::new();
+        refresh_grpc_status_metadata_for_test(&mut metadata, &trailers, &HashMap::new(), false);
+        if joined.starts_with('\t') {
+            assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("13"));
+        }
+    }
+
+    // The direct gRPC and H3 bridge buffered reframes record the frame's
+    // status, after the map refresh.
+    let proxy = include_str!("../../../src/proxy/mod.rs");
+    let bridge = include_str!("../../../src/http3/cross_protocol.rs");
+    assert_eq!(
+        proxy
+            .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
+            .count(),
+        1,
+        "the direct gRPC buffered reframe records the frame status"
+    );
+    assert_eq!(
+        bridge
+            .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
+            .count(),
+        1,
+        "the H3 bridge's buffered reframe records the frame status"
+    );
+    for (name, source, refresh) in [
+        (
+            "proxy",
+            proxy,
+            "grpc_proxy::refresh_grpc_status_metadata_with_body_framed_terminal(\n                    &mut ctx.metadata,\n                    &response_trailers,\n                    &response_headers,",
+        ),
+        (
+            "bridge",
+            bridge,
+            "crate::proxy::grpc_proxy::refresh_grpc_status_metadata_with_body_framed_terminal(\n                &mut ctx.metadata,\n                &response_trailers,\n                &plugin_response_headers,",
+        ),
+    ] {
+        let refresh_at = source
+            .find(refresh)
+            .unwrap_or_else(|| panic!("{name}: buffered gRPC refresh call"));
+        let record_at = source
+            .find("if let Some(status) = translated_frame_grpc_status {")
+            .unwrap_or_else(|| panic!("{name}: frame status record"));
+        assert!(
+            record_at > refresh_at,
+            "{name}: the frame status must be recorded after the map refresh"
+        );
+    }
+}

@@ -1220,7 +1220,7 @@ async fn test_mongodb_standalone_restores_an_unchanged_backup_with_its_registry_
         &harness,
         &auth_header,
         reqwest::Method::POST,
-        "/restore?confirm=true",
+        "/restore?confirm=true&confirm_non_atomic=true",
         Some(&backup),
     )
     .await;
@@ -1248,7 +1248,7 @@ async fn test_mongodb_standalone_restores_an_unchanged_backup_with_its_registry_
         &harness,
         &auth_header,
         reqwest::Method::POST,
-        "/restore?confirm=true",
+        "/restore?confirm=true&confirm_non_atomic=true",
         Some(&changed),
     )
     .await;
@@ -1280,6 +1280,223 @@ async fn test_mongodb_standalone_restores_an_unchanged_backup_with_its_registry_
         let _ = client.database(&database).drop().await;
     }
     println!("\n=== MongoDB Standalone Registry Restore Test PASSED ===\n");
+}
+
+/// Standalone MongoDB cannot commit an unconditional restore atomically: the
+/// proxies, plugin configs and their associations land in separate writes, so
+/// a gateway reloading mid-restore could serve a route without its plugins.
+/// The restore is refused with `409` before anything is deleted unless the
+/// caller passes `confirm_non_atomic=true`; with it, the restore runs and
+/// every route comes back with its global, proxy-group and proxy plugins.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_standalone_restore_requires_non_atomic_confirmation() {
+    println!("\n=== MongoDB Standalone Non-Atomic Restore Confirmation Test ===\n");
+
+    let mongo_url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    let mongo_host_port = host_port_from_db_url(&mongo_url);
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&mongo_url).await,
+        &format!("not available at {mongo_host_port}"),
+    ) {
+        return;
+    }
+
+    let database = format!("ferrum_non_atomic_restore_{}", Uuid::new_v4().simple());
+    let mut harness = MongoTestHarness::new().await.expect("Create harness");
+    let mut started = Err(String::new());
+    for attempt in 1..=3 {
+        match harness
+            .try_start_gateway_plaintext_with_env(
+                &mongo_url,
+                None,
+                &[("FERRUM_MONGO_DATABASE", database.as_str())],
+            )
+            .await
+        {
+            Ok(()) => {
+                started = Ok(());
+                break;
+            }
+            Err(error) => {
+                let message = error.to_string();
+                drop(error);
+                eprintln!(
+                    "standalone non-atomic restore start attempt {attempt}/3 failed: {message}"
+                );
+                started = Err(message);
+                harness.reallocate_ports().await.expect("reallocate ports");
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+        }
+    }
+    started.expect("Start gateway with standalone MongoDB");
+
+    let client = reqwest::Client::new();
+    let auth_header = format!("Bearer {}", harness.generate_token().expect("token"));
+    let (status, body) = admin_call(
+        &client,
+        &harness,
+        &auth_header,
+        reqwest::Method::POST,
+        "/proxies",
+        Some(&json!({
+            "id": "pre-restore-proxy",
+            "listen_path": "/pre-restore",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9
+        })),
+    )
+    .await;
+    assert_eq!(status, 201, "create proxy: {body:?}");
+
+    let payload = json!({
+        "proxies": [{
+            "id": "guarded",
+            "listen_path": "/guarded",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9,
+            "plugins": [{"plugin_config_id": "guarded-keyauth"}, {"plugin_config_id": "guarded-acl"}]
+        }],
+        "consumers": [{
+            "id": "alice",
+            "username": "alice",
+            "credentials": {"keyauth": [{"key": "alice-non-atomic-restore-key"}]}
+        }],
+        "plugin_configs": [
+            {
+                "id": "guarded-keyauth",
+                "plugin_name": "key_auth",
+                "scope": "proxy",
+                "proxy_id": "guarded",
+                "enabled": true,
+                "config": {}
+            },
+            {
+                "id": "guarded-acl",
+                "plugin_name": "access_control",
+                "scope": "proxy_group",
+                "enabled": true,
+                "config": {"allowed_consumers": ["alice"]}
+            },
+            {
+                "id": "global-rate-limit",
+                "plugin_name": "rate_limiting",
+                "scope": "global",
+                "enabled": true,
+                "config": {"limits": [{"scope": "default", "window_seconds": 60, "max_requests": 100}]}
+            }
+        ]
+    });
+
+    for path in [
+        "/restore?confirm=true",
+        "/restore?confirm=true&confirm_non_atomic=false",
+    ] {
+        let (status, refused) = admin_call(
+            &client,
+            &harness,
+            &auth_header,
+            reqwest::Method::POST,
+            path,
+            Some(&payload),
+        )
+        .await;
+        assert_eq!(
+            status, 409,
+            "standalone MongoDB must refuse {path} without the opt-in: {refused:?}"
+        );
+        let error = refused["error"].as_str().unwrap_or_default();
+        assert!(
+            error.contains("cannot commit an unconditional restore atomically")
+                && error.contains("without their plugins"),
+            "the refusal explains the risk: {refused:?}"
+        );
+        assert_eq!(
+            refused["confirmation_required"], "confirm_non_atomic=true",
+            "the refusal names the opt-in: {refused:?}"
+        );
+    }
+    let (status, _) = admin_call(
+        &client,
+        &harness,
+        &auth_header,
+        reqwest::Method::GET,
+        "/proxies/pre-restore-proxy",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "the refused restore deleted nothing");
+    println!("  OK: refused with 409 before the clear");
+
+    let (status, restored) = admin_call(
+        &client,
+        &harness,
+        &auth_header,
+        reqwest::Method::POST,
+        "/restore?confirm=true&confirm_non_atomic=true",
+        Some(&payload),
+    )
+    .await;
+    assert_eq!(status, 200, "the opt-in restore succeeds: {restored:?}");
+    assert_eq!(restored["restored"]["proxies"], 1, "{restored:?}");
+    assert_eq!(restored["restored"]["plugin_configs"], 3, "{restored:?}");
+    let (status, _) = admin_call(
+        &client,
+        &harness,
+        &auth_header,
+        reqwest::Method::GET,
+        "/proxies/pre-restore-proxy",
+        None,
+    )
+    .await;
+    assert_eq!(status, 404, "the opt-in restore replaced the namespace");
+    let (status, guarded) = admin_call(
+        &client,
+        &harness,
+        &auth_header,
+        reqwest::Method::GET,
+        "/proxies/guarded",
+        None,
+    )
+    .await;
+    assert_eq!(status, 200, "the restored proxy is present: {guarded:?}");
+    let mut associated: Vec<&str> = guarded["plugins"]
+        .as_array()
+        .map(|plugins| {
+            plugins
+                .iter()
+                .filter_map(|plugin| plugin["plugin_config_id"].as_str())
+                .collect()
+        })
+        .unwrap_or_default();
+    associated.sort_unstable();
+    assert_eq!(
+        associated,
+        ["guarded-acl", "guarded-keyauth"],
+        "the restored proxy keeps both plugin associations: {guarded:?}"
+    );
+    for id in ["guarded-keyauth", "guarded-acl", "global-rate-limit"] {
+        let (status, plugin) = admin_call(
+            &client,
+            &harness,
+            &auth_header,
+            reqwest::Method::GET,
+            &format!("/plugins/config/{id}"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200, "plugin config {id} restored: {plugin:?}");
+    }
+    println!("  OK: confirm_non_atomic=true restores the full graph");
+
+    drop(harness);
+    if let Ok(client) = MongoClient::with_uri_str(&mongo_url).await {
+        let _ = client.database(&database).drop().await;
+    }
+    println!("\n=== MongoDB Standalone Non-Atomic Restore Confirmation Test PASSED ===\n");
 }
 
 /// Replica-set MongoDB persists the whole graph in one transaction. A duplicate
@@ -4285,4 +4502,120 @@ async fn test_mongodb_audit_retention_sweep_ages_out_idle_namespaces() {
         .drop()
         .await
         .unwrap();
+}
+
+/// Issue #7727: one `config_changes` row whose `sequence` is not a number
+/// sorts above every numeric row in BSON. The post-commit live-apply
+/// watermark must skip it and report the newest sequence Ferrum wrote,
+/// instead of failing every later Admin write with `sequence_unavailable`.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_change_watermark_ignores_non_numeric_sequence_rows() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::Proxy;
+
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if !continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        return;
+    }
+    let (store, observer) = expected_ids_mongo_store(&url, None).await;
+
+    let proxy: Proxy =
+        serde_json::from_value(expected_ids_proxy("watermark-1", &[])).expect("proxy fixture");
+    store.create_proxy(&proxy).await.expect("create proxy");
+    let written = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("watermark after a normal write");
+    assert!(written > 0, "a write records a change: {written}");
+
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": "corrupt",
+            "resource_type": "proxy",
+            "resource_id": "x",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a non-numeric change row");
+    // `$type: "number"` alone matches an array holding a number, and a
+    // descending sort keys this one by its string element.
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": [1_i64, "corrupt"],
+            "resource_type": "proxy",
+            "resource_id": "x-array",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a mixed-array change row");
+
+    assert_eq!(
+        store
+            .latest_change_sequence("ferrum")
+            .await
+            .expect("a non-numeric row must not fail the watermark"),
+        written
+    );
+    // The other newest-row readers skip it too: the admin list revision and
+    // the CP's All-scope watermark (whose `$first` grouping picks the
+    // non-numeric row and must fall back to the numeric read).
+    assert_eq!(
+        store
+            .config_collection_revision("ferrum", &["proxy"])
+            .await
+            .expect("a non-numeric row must not fail the list revision"),
+        written
+    );
+    assert_eq!(
+        store
+            .latest_global_change_sequence()
+            .await
+            .expect("a non-numeric row must not fail the All-scope watermark"),
+        written
+    );
+
+    // A later write still advances the watermark past the corrupt row.
+    let proxy: Proxy =
+        serde_json::from_value(expected_ids_proxy("watermark-2", &[])).expect("proxy fixture");
+    store
+        .create_proxy(&proxy)
+        .await
+        .expect("create second proxy");
+    let advanced = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("watermark after a later write");
+    assert!(advanced > written, "{advanced} > {written}");
+
+    // An out-of-contract *numeric* sequence still fails closed.
+    observer
+        .collection::<Document>("config_changes")
+        .insert_one(doc! {
+            "namespace": "ferrum",
+            "sequence": f64::MAX,
+            "resource_type": "proxy",
+            "resource_id": "z",
+            "operation": "upsert",
+        })
+        .await
+        .expect("insert a beyond-2^53 double change row");
+    store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect_err("a numeric sequence beyond 2^53 must still fail the watermark closed");
+    store.latest_global_change_sequence().await.expect_err(
+        "the All-scope watermark must not fall back past a numeric out-of-contract row",
+    );
+
+    observer.drop().await.expect("drop per-run database");
 }

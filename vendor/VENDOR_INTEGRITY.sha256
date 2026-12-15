@@ -226,7 +226,7 @@ def58bded4de24f19473b6d2568b5b2b054a86f6865f9f36a86124f7764f5d2d  vendor/h3-0.0.
 eeb9a057b1a004f034160e2664eb75dfea88bc8e0ee792b70e7882425050f1a9  vendor/h3-0.0.8-ferrum-patched/src/lib.rs
 2800e31ae27b2199cffc8fc014409e09c7f228d01665dd15e8245050fcceefe0  vendor/h3-0.0.8-ferrum-patched/src/proto/coding.rs
 659e5d57a8f84b41ee047f6febab6ce2aa75277350f5ad93cf7b248024f44976  vendor/h3-0.0.8-ferrum-patched/src/proto/frame.rs
-2bc91c1a90441c80fc467eec4aa9657c774e3f0ecded8d20d3244b4280217311  vendor/h3-0.0.8-ferrum-patched/src/proto/headers.rs
+3e2a2ba29378a6a5abcf5c652797bed5f70d5f997c8c5cc541b51f4a697e654f  vendor/h3-0.0.8-ferrum-patched/src/proto/headers.rs
 5c55cf7c13e63912b3a8eddfb702f953d2ee492737cea426f67d0e04b06f5997  vendor/h3-0.0.8-ferrum-patched/src/proto/mod.rs
 85254acacdabbe135a59536397d5ff672e48ff08bc76317a472f9643ef4898c5  vendor/h3-0.0.8-ferrum-patched/src/proto/push.rs
 b1c348c1c9d6bc7abae43fdbba782ba0d22a41072a16c9c11894f7201295357b  vendor/h3-0.0.8-ferrum-patched/src/proto/stream.rs
@@ -562,7 +562,7 @@ b3f8369b474af3e73ae544dae200e5634c45f84a62788c7d6ce50d2eefc8dd1e  vendor/tokio-t
 1a3c9595145c913a4b29a7ff3fc8caaea171b1946e96243edb280986b6eb6172  vendor/tokio-tungstenite-0.29.0-ferrum-patched/src/stream.rs
 ede833940750523f43aecad570e38d9b21de8e4128c8efc3f5e8900116d7c211  vendor/tokio-tungstenite-0.29.0-ferrum-patched/src/tls.rs
 6a87c272eaced3a6db1d4a1b1f63bbfe9052ff5a0e8dc52aec3765b65c7dfc38  vendor/tokio-tungstenite-0.29.0-ferrum-patched/tests/into_inner_with_read_buffer.rs
-b063820e1c9b60e8874ad5a0e94999c54d3af9e9fbbade2b5cfa382d4285d62c  vendor/tungstenite-0.29.0-ferrum-patched/CHANGELOG.md
+00475f63ebc4a9eb344c7a5f28c8a5c782cd305053c7f7ba9ed5dc20d84e8579  vendor/tungstenite-0.29.0-ferrum-patched/CHANGELOG.md
 71403686d95f9b517c04a3c7d50434613bcab363303fce427b1064184e597811  vendor/tungstenite-0.29.0-ferrum-patched/Cargo.toml
 a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2  vendor/tungstenite-0.29.0-ferrum-patched/LICENSE-APACHE
 7fea0ee51a4ca5d5cea7464135fd55e8b09caf3a61da3d451ac8a22af95c033f  vendor/tungstenite-0.29.0-ferrum-patched/LICENSE-MIT
@@ -580,7 +580,7 @@ fe732374176dfe4e5d1f36a3fa09d6d6e3cc95885e920480ef5bcd94206835e0  vendor/tungste
 0b3b99d4c041fbeca72d1cf41706cd07ca9f7bd4caa37acf524f2cd6ba156c30  vendor/tungstenite-0.29.0-ferrum-patched/src/buffer.rs
 b8623d8132368d49b6f0ea0cfaf27f6141bb5c6c70132ab5928c8c56e7113637  vendor/tungstenite-0.29.0-ferrum-patched/src/client.rs
 a0b69baafbcc6a1e8c9337adf76e2669100a5a37afbb38502c20f3ca54a55e56  vendor/tungstenite-0.29.0-ferrum-patched/src/error.rs
-de10261830df421a9a624633c8858eef054c52969b1b2e60f04ed79425003dd5  vendor/tungstenite-0.29.0-ferrum-patched/src/handshake/client.rs
+368f717b634b2d18e935e6bd3af2b0417e67f79da2ab60523ab4870d7d892f51  vendor/tungstenite-0.29.0-ferrum-patched/src/handshake/client.rs
 0e6d3e15faa8b82bd2a239f5094335368e578acef2f17ee74825de606f529b75  vendor/tungstenite-0.29.0-ferrum-patched/src/handshake/headers.rs
 54a82a2643682e2ae17a98e69dcfa8ad10761919ea42f696551970057a428420  vendor/tungstenite-0.29.0-ferrum-patched/src/handshake/machine.rs
 fe625e5455a1dfd2f8f83fb67cc791094c59969331655cab01633c204fd94eb0  vendor/tungstenite-0.29.0-ferrum-patched/src/handshake/mod.rs

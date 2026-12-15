@@ -30,6 +30,8 @@ fn injector_config(capture_mode: CaptureMode) -> InjectorConfig {
             name: "ferrum-edge-secrets".to_string(),
             key: "cp-dp-grpc-jwt-secret".to_string(),
         }),
+        jwt_key_id: None,
+        spire_agent_socket: None,
         sidecar_resources: ContainerResourceConfig {
             cpu_request: "25m".to_string(),
             memory_request: "64Mi".to_string(),
@@ -53,6 +55,7 @@ fn injector_config(capture_mode: CaptureMode) -> InjectorConfig {
         udp_capture_enabled: false,
         udp_outbound_port: DEFAULT_UDP_OUTBOUND_PORT,
         tproxy_mark: DEFAULT_TPROXY_MARK,
+        udp_dns_capture_enabled: false,
         trust_domain: "cluster.local".to_string(),
         tls_cert_path: None,
         tls_key_path: None,
@@ -282,6 +285,36 @@ fn sidecar_env_value<'a>(ops: &'a [Value], name: &str) -> Option<&'a str> {
         })
         .and_then(|entry| entry.pointer("/value"))
         .and_then(Value::as_str)
+}
+
+/// Issue #7852: with UDP capture on, the injected init script lets DNS through
+/// (queries and conntrack-established replies), and
+/// `FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED` keeps it captured without narrowing
+/// any other capture.
+#[test]
+fn injected_udp_capture_lets_dns_through_unless_dns_capture_is_enabled() {
+    let ops = injected_patch_ops(pod_object(), |config| config.udp_capture_enabled = true);
+    let script = init_container_script(&ops);
+    for rule in [
+        "-A FERRUM_MESH_UDP_OUTBOUND -p udp --dport 53 -j RETURN",
+        "-A FERRUM_MESH_UDP_OUTPUT_MARK -p udp --dport 53 -j RETURN",
+        "-A FERRUM_MESH_UDP_INBOUND -p udp --sport 53 -m conntrack --ctstate ESTABLISHED -j RETURN",
+    ] {
+        assert!(script.contains(rule), "missing {rule}:\n{script}");
+    }
+
+    let ops = injected_patch_ops(pod_object(), |config| {
+        config.udp_capture_enabled = true;
+        config.udp_dns_capture_enabled = true;
+    });
+    let script = init_container_script(&ops);
+    assert!(!script.contains("--dport 53 -j RETURN"), "{script}");
+    assert!(!script.contains("--sport 53"), "{script}");
+    assert!(
+        script.contains("-A FERRUM_MESH_UDP_OUTBOUND -p udp -d 0.0.0.0/0 -m addrtype ! --dst-type LOCAL -j TPROXY")
+            || script.contains("-A FERRUM_MESH_UDP_OUTBOUND -p udp -m addrtype ! --dst-type LOCAL -j TPROXY"),
+        "the opt-in must not narrow the UDP catch-all:\n{script}"
+    );
 }
 
 /// Issue #4276: the rendered init script must RETURN locally destined traffic

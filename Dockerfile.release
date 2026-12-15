@@ -1,19 +1,24 @@
 # Minimal distroless runtime image for pre-built binaries (used by CI/CD)
 # For local builds from source, use: docker build -f Dockerfile .
 #
-# Distroless has no shell; only this empty directory crosses into the runtime.
+# Distroless has no shell; only these empty directories cross into the runtime:
+# the SQLite volume directory and the default admin audit spool
+# (`FERRUM_ADMIN_AUDIT_SPOOL_DIR`), both owned by the non-root UID/GID 65532 so
+# a named volume mounted at either path inherits that owner.
 # Digest-pinned Debian base. Dependabot bumps this FROM line directly, while
 # Dockerfile keeps its Debian base in ARG defaults that the weekly base-image
 # refresh updates, so the two digests can differ between those runs.
 FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS data-dir
-RUN mkdir -m 0755 /data
+RUN mkdir -m 0755 /data \
+    && mkdir -p -m 0755 /var/lib/ferrum \
+    && mkdir -m 0700 /var/lib/ferrum/audit-spool
 
 # Debian 13 (trixie) distroless has glibc 2.40. Published GNU binaries are
 # built to the declared GLIBC_2.34 runtime floor (x86_64 from a digest-pinned
 # AlmaLinux 8.10 sysroot; ARM64 from the isolated Xenial Cross image) and
 # remain forward-compatible with this newer distroless libc.
-# Digest resolved 2026-11-30; the tag is kept for readability, the digest is authoritative.
-FROM gcr.io/distroless/cc-debian13:nonroot@sha256:29ee70762214fe8190cea04ef1c0a84a8365879e047ce8f911ae5a5ab2355fa2
+# Digest resolved 2026-12-14; the tag is kept for readability, the digest is authoritative.
+FROM gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
 
 ARG TARGETARCH
 
@@ -22,14 +27,17 @@ WORKDIR /app
 COPY --chmod=755 bin/${TARGETARCH}/ferrum-edge /app/ferrum-edge
 COPY --chmod=755 bin/${TARGETARCH}/ferrum-cni /app/ferrum-cni
 COPY --from=data-dir --chown=65532:65532 /data/ /data/
+COPY --from=data-dir --chown=65532:65532 /var/lib/ferrum/ /var/lib/ferrum/
 
+# `FERRUM_LOG_LEVEL` defaults to `warn` so the startup operability warnings stay
+# visible; every published runtime stage must agree with `Dockerfile.release`
+# and `docs/configuration.md`. Listener ports are NOT preset: they equal the
+# binary defaults (8000/8443/9000/9443), and a preset would break
+# `FERRUM_<PORT>_FILE`, `ferrum.conf` ports and the node-agent "inherited 9443"
+# rule (#7676). See docs/docker.md, "Variables the image presets".
 ENV PATH="/app:${PATH}" \
     FERRUM_MODE=database \
-    FERRUM_LOG_LEVEL=warn \
-    FERRUM_PROXY_HTTP_PORT=8000 \
-    FERRUM_PROXY_HTTPS_PORT=8443 \
-    FERRUM_ADMIN_HTTP_PORT=9000 \
-    FERRUM_ADMIN_HTTPS_PORT=9443
+    FERRUM_LOG_LEVEL=warn
 
 EXPOSE 8000 8443 9000 9443 50051
 

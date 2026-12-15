@@ -3618,8 +3618,14 @@ pub struct Consumer {
 }
 
 /// A plugin configuration resource.
+///
+/// Deserialized through [`PluginConfigWire`], which records whether `config`
+/// was present so an omitted `config` can take the documented default (see
+/// [`PluginConfig::config`]). The field-level deserialization attributes below
+/// mirror the wire struct's (serde ignores them under `from`); keep the two in
+/// step.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, from = "PluginConfigWire")]
 pub struct PluginConfig {
     /// Operator metadata, independent of routing, credentials and API-spec ownership.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -3630,7 +3636,14 @@ pub struct PluginConfig {
     /// Namespace this resource belongs to. Defaults to "ferrum".
     #[serde(default = "default_namespace")]
     pub namespace: String,
-    #[serde(default)]
+    /// Plugin-specific configuration.
+    ///
+    /// An omitted `config` is the empty object `{}`, the documented OpenAPI
+    /// default (#7745), except for the plugins in
+    /// [`PLUGINS_REQUIRING_EXPLICIT_CONFIG`], whose schema requires the field:
+    /// for them an omission stays `null` and is refused while enabled, exactly
+    /// as before. An explicit JSON `null` is always kept as `null`, so stored
+    /// rows and bodies that carry `null` load and admit as before.
     pub config: serde_json::Value,
     pub scope: PluginScope,
     #[serde(default)]
@@ -3671,6 +3684,146 @@ pub struct PluginConfig {
     pub created_at: UtcTimestamp,
     #[serde(default = "UtcTimestamp::now")]
     pub updated_at: UtcTimestamp,
+}
+
+/// Built-in plugins whose OpenAPI `PluginConfigBase` branch declares `config`
+/// required while enabled. An omitted `config` is not defaulted to `{}` for
+/// them: several accept `{}` with a consequential meaning (an empty
+/// `request_termination` config answers every request with `503`; an empty
+/// `mesh_outbound_registry` admits no egress destination), so an accidental
+/// omission must keep being refused rather than silently enable that default. Pinned to `openapi.yaml` by
+/// `omitted_plugin_config_is_the_documented_empty_object`.
+pub const PLUGINS_REQUIRING_EXPLICIT_CONFIG: &[&str] = &[
+    "a2a_gateway",
+    "access_control",
+    "ai_federation",
+    "ai_prompt_compressor",
+    "ai_rate_limiter",
+    "ai_request_guard",
+    "ai_response_guard",
+    "ai_semantic_firewall",
+    "ai_stream_router",
+    "ai_tool_governor",
+    "ai_transcript_audit",
+    "api_chargeback",
+    "api_chargeback_sink",
+    "body_validator",
+    "bot_detection",
+    "correlation_id",
+    "cors",
+    "fault_injection",
+    "geo_restriction",
+    "graphql",
+    "grpc_deadline",
+    "grpc_method_router",
+    "hmac_auth",
+    "http_logging",
+    "ip_restriction",
+    "jwks_auth",
+    "kafka_logging",
+    "ldap_auth",
+    "load_testing",
+    "loki_logging",
+    "mcp_gateway",
+    "mesh_outbound_registry",
+    "mesh_route_dispatch",
+    "oauth2_introspection",
+    "oidc_relying_party",
+    "opa",
+    "openapi_validator",
+    "proxy_alerts",
+    "rate_limiting",
+    "request_mirror",
+    "request_size_limiting",
+    "request_termination",
+    "request_transformer",
+    "response_mock",
+    "response_size_limiting",
+    "response_transformer",
+    "security_headers",
+    "serverless_function",
+    "spec_expose",
+    "statsd_logging",
+    "tcp_connection_throttle",
+    "tcp_logging",
+    "transaction_log_schema",
+    "udp_logging",
+    "udp_rate_limiting",
+    "ws_logging",
+    "ws_message_size_limiting",
+];
+
+/// The wire shape of [`PluginConfig`]: identical fields and defaults, except
+/// that `config` records presence so [`From`] can apply the omitted-config
+/// default per plugin.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PluginConfigWire {
+    #[serde(default)]
+    labels: BTreeMap<String, String>,
+    #[serde(default)]
+    id: String,
+    plugin_name: String,
+    #[serde(default = "default_namespace")]
+    namespace: String,
+    /// `None` when the field is absent; `Some(Value::Null)` for an explicit
+    /// `null`.
+    #[serde(default, deserialize_with = "deserialize_present_value")]
+    config: Option<serde_json::Value>,
+    scope: PluginScope,
+    #[serde(default)]
+    proxy_id: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    #[serde(default)]
+    priority_override: Option<u16>,
+    #[serde(
+        default,
+        deserialize_with = "crate::util::json_object::deserialize_optional_object"
+    )]
+    trigger: Option<PluginTrigger>,
+    #[serde(default)]
+    api_spec_id: Option<String>,
+    #[serde(default = "UtcTimestamp::now")]
+    created_at: UtcTimestamp,
+    #[serde(default = "UtcTimestamp::now")]
+    updated_at: UtcTimestamp,
+}
+
+/// Deserialize a present field, keeping an explicit JSON `null` as
+/// `Some(Value::Null)` (a plain `Option<Value>` would fold it into `None`).
+fn deserialize_present_value<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
+impl From<PluginConfigWire> for PluginConfig {
+    fn from(wire: PluginConfigWire) -> Self {
+        let config = wire.config.unwrap_or_else(|| {
+            if PLUGINS_REQUIRING_EXPLICIT_CONFIG.contains(&wire.plugin_name.as_str()) {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Object(serde_json::Map::new())
+            }
+        });
+        Self {
+            labels: wire.labels,
+            id: wire.id,
+            plugin_name: wire.plugin_name,
+            namespace: wire.namespace,
+            config,
+            scope: wire.scope,
+            proxy_id: wire.proxy_id,
+            enabled: wire.enabled,
+            priority_override: wire.priority_override,
+            trigger: wire.trigger,
+            api_spec_id: wire.api_spec_id,
+            created_at: wire.created_at,
+            updated_at: wire.updated_at,
+        }
+    }
 }
 
 /// Wire format of the stored OpenAPI / Swagger spec document.
@@ -4343,6 +4496,73 @@ pub(crate) fn listen_path_requires_path_parameters(path: &str) -> bool {
 
 const LISTEN_PATH_PARAMETER_ERROR: &str = "listen_path with `;` requires `allow_path_parameters`";
 
+/// Every rule a data plane enforces on one HTTP-family proxy's `listen_path`
+/// in [`Proxy::validate_fields`]: length, control characters, prefix shape,
+/// canonical policy-path encoding, and `;` path parameters.
+///
+/// A data plane refuses a whole configuration snapshot when ANY proxy fails
+/// one of these rules, so a translator that copies a user-controlled path into
+/// `listen_path` must run the same check per source object and refuse only
+/// that object (the report). Keep this the single definition so the
+/// two can never drift. Messages never echo the path itself.
+pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if path.len() > MAX_LISTEN_PATH_LENGTH {
+        errors.push(format!(
+            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
+            MAX_LISTEN_PATH_LENGTH,
+            path.len()
+        ));
+    }
+    if contains_control_chars(path) {
+        errors.push("listen_path must not contain control characters".to_string());
+    }
+    if path.is_empty() {
+        errors.push(
+                "listen_path must not be an empty string — omit the field entirely for host-only routing"
+                    .to_string(),
+            );
+    } else if let Some(pattern) = path.strip_prefix('~') {
+        if pattern.is_empty() {
+            errors.push("regex listen_path `~` has empty pattern".to_string());
+        }
+    } else if let Some(exact) = path.strip_prefix('=') {
+        if !exact.starts_with('/') {
+            errors
+                .push("exact listen_path must start with `=/` (for example, `=/api`)".to_string());
+        }
+    } else if !path.starts_with('/') {
+        errors.push("listen_path must start with `/`, `~` (regex), or `=/` (exact)".to_string());
+    }
+    if let Some(reason) = non_canonical_listen_path_reason(path) {
+        errors.push(format!(
+            "listen_path must already be a canonical policy path ({reason}); \
+                 request paths are canonicalized before route lookup, so a \
+                 non-canonical listen_path is unreachable and creates a routing/auth bypass"
+        ));
+    }
+    if listen_path_requires_path_parameters(path) && !allow_path_parameters {
+        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
+    }
+    errors
+}
+
+/// Why a `~regex` `listen_path` would be refused by
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// (or is not a regex path). Shared with translators for the same reason as
+/// [`listen_path_field_errors`].
+pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
+    let pattern = path.strip_prefix('~')?;
+    if pattern.is_empty() {
+        return Some("regex listen_path `~` has empty pattern");
+    }
+    let anchored = anchor_regex_pattern(pattern);
+    if Regex::new(&anchored).is_err() {
+        return Some("invalid regex listen_path or complexity limit exceeded");
+    }
+    None
+}
+
 /// Return the stable logical identity used by H1 pending-admission scopes.
 ///
 /// Ordinary upstreams retain their resource id: display names are not unique
@@ -4872,21 +5092,8 @@ impl GatewayConfig {
             let Some(path) = proxy.listen_path.as_deref() else {
                 continue;
             };
-            if let Some(pattern) = path.strip_prefix('~') {
-                if pattern.is_empty() {
-                    errors.push(format!(
-                        "Proxy {:?}: regex listen_path `~` has empty pattern",
-                        proxy.id
-                    ));
-                    continue;
-                }
-                let anchored = anchor_regex_pattern(pattern);
-                if Regex::new(&anchored).is_err() {
-                    errors.push(format!(
-                        "Proxy {:?}: invalid regex listen_path or complexity limit exceeded",
-                        proxy.id
-                    ));
-                }
+            if let Some(reason) = regex_listen_path_error(path) {
+                errors.push(format!("Proxy {:?}: {reason}", proxy.id));
             }
         }
         if errors.is_empty() {
@@ -7050,7 +7257,13 @@ pub fn hosts_overlap(a: &[String], b: &[String]) -> bool {
     false
 }
 
-fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
+/// Whether two same-path proxies' host lists overlap in a way
+/// [`GatewayConfig::validate_unique_listen_paths`] refuses.
+///
+/// Translators that materialize several source objects into one route table
+/// must arbitrate with THIS predicate: a data plane
+/// refuses the whole snapshot on any pair it returns `true` for.
+pub(crate) fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
     // Empty = catch-all. The catch-all tier sits behind exact and wildcard
     // routes, but two same-path catch-all/specific routes are still ambiguous
     // for configuration ownership and should fail closed.
@@ -7101,6 +7314,30 @@ fn elem_type_name(v: &serde_json::Value) -> &'static str {
 fn contains_control_chars(s: &str) -> bool {
     s.bytes()
         .any(|b| b < 0x20 && b != b'\t' && b != b'\n' && b != b'\r')
+}
+
+/// Admission-only check for a backend path prefix (`backend_path`, an upstream
+/// target's `path`). The proxy appends the forwarded path to it as text, so a
+/// `?`, `#` or whitespace would put the forwarded path into the backend query,
+/// drop it, or break the request line (issue #7678). Operator entry points
+/// refuse such a value; database/CP/DP loads keep loading stored rows.
+pub(crate) fn backend_path_prefix_error(field_name: &str, value: &str) -> Option<String> {
+    // Backticks, not quotes: the startup/`validate` diagnostic sanitizer
+    // withholds every quoted span, which would hide the rule (issue #7720).
+    (!is_backend_path_prefix(value)).then(|| {
+        format!(
+            "{field_name} must be a path prefix: it must not contain `?`, `#` or whitespace \
+             (query strings and fragments are not supported)"
+        )
+    })
+}
+
+/// The one predicate behind [`backend_path_prefix_error`] (admission refuses)
+/// and the stored-row load warnings ([`Proxy::warn_stored_backend_path_not_a_prefix`],
+/// [`Upstream::warn_stored_target_paths_not_a_prefix`]), so the two never
+/// classify a value differently (issue #7678).
+fn is_backend_path_prefix(value: &str) -> bool {
+    !(value.contains(['?', '#']) || value.chars().any(char::is_whitespace))
 }
 
 /// Validate a string field length and reject control characters.
@@ -7227,12 +7464,26 @@ pub(crate) fn validate_tls_material_source_field(
     value: &str,
     kind: crate::tls::source::MaterialKind,
 ) -> Result<(), String> {
+    validate_tls_material_source_field_with_node_policy(field_name, value, kind, true)
+}
+
+/// [`validate_tls_material_source_field`] with a switch for the checks that
+/// consult this node: a `pkcs11://` source's module resolution reads this
+/// node's PKCS#11 module environment and file system. `node_policy = false`
+/// skips that resolution (issue #7858); every syntax and length check runs.
+fn validate_tls_material_source_field_with_node_policy(
+    field_name: &str,
+    value: &str,
+    kind: crate::tls::source::MaterialKind,
+    node_policy: bool,
+) -> Result<(), String> {
     let source = crate::tls::source::CertSource::parse(value, kind);
     if source.is_system_trust_roots() {
         return validate_system_trust_roots_source_field(field_name, value, kind);
     }
     if let crate::tls::source::CertSource::Uri(uri) = &source
         && uri.scheme == crate::tls::source::SourceScheme::Pkcs11
+        && (node_policy || cfg!(not(feature = "pkcs11")))
     {
         #[cfg(feature = "pkcs11")]
         crate::tls::pkcs11::validate_module_source_uri(uri)
@@ -7464,6 +7715,131 @@ pub fn validate_pem_key_file(field_name: &str, path: &str) -> Result<(), String>
     )
     .map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Parse an inline PEM TLS source (no I/O, no clock, no node policy) for
+/// node-independent validation (issue #7858). Any other source is node-local
+/// and passes here: whether a file, provider or managed entry resolves depends
+/// on the node.
+///
+/// The PEM is parsed in place rather than through the material loader and the
+/// shared certificate-bundle parser, which apply this node's
+/// `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES` and FIPS key policy; the
+/// node-independent bound is the `MAX_TLS_INLINE_PEM_LENGTH` field length,
+/// which `validate_tls_material_source_field` already enforces. Every
+/// certificate record must decode as X.509 and a CA bundle must be admissible
+/// as trust roots. Validity dates are not checked: they change with time alone.
+fn validate_inline_tls_material(
+    field_name: &str,
+    value: &str,
+    kind: crate::tls::source::MaterialKind,
+) -> Result<(), String> {
+    if !matches!(
+        crate::tls::source::CertSource::parse(value, kind),
+        crate::tls::source::CertSource::InlinePem(_)
+    ) || !tls_source_selectors_match(value, kind)
+    {
+        return Ok(());
+    }
+    const INLINE_SOURCE_ID: &str = "inline-pem:<redacted>";
+    match kind {
+        crate::tls::source::MaterialKind::Cert => {
+            inline_certificate_records(field_name, value).map(|_| ())
+        }
+        crate::tls::source::MaterialKind::Key => {
+            crate::tls::parse_pem_private_key(value.as_bytes(), field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        crate::tls::source::MaterialKind::CaBundle => {
+            let records = inline_certificate_records(field_name, value)?;
+            crate::tls::root_cert_store_from_certificates(records, field_name, INLINE_SOURCE_ID)
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Decode every PEM certificate record of an inline source and check that it
+/// is X.509, without consulting validity dates or this node's FIPS policy.
+fn inline_certificate_records(
+    field_name: &str,
+    value: &str,
+) -> Result<Vec<rustls::pki_types::CertificateDer<'static>>, String> {
+    use rustls::pki_types::pem::PemObject;
+    let mut records = Vec::new();
+    for (index, record) in
+        rustls::pki_types::CertificateDer::pem_slice_iter(value.as_bytes()).enumerate()
+    {
+        let der = record.map_err(|_| {
+            format!(
+                "`{field_name}`: inline certificate record #{} is malformed",
+                index + 1
+            )
+        })?;
+        if x509_parser::parse_x509_certificate(der.as_ref()).is_err() {
+            return Err(format!(
+                "`{field_name}`: inline certificate record #{} is not a valid X.509 certificate",
+                index + 1
+            ));
+        }
+        records.push(der);
+    }
+    if records.is_empty() {
+        return Err(format!(
+            "`{field_name}`: no PEM certificates (no CERTIFICATE records) found in the inline \
+             source"
+        ));
+    }
+    Ok(records)
+}
+
+/// Inline backend TLS material checks shared by the proxy and upstream
+/// node-independent field validators.
+fn validate_inline_backend_tls_material(
+    client_cert: Option<&str>,
+    client_key: Option<&str>,
+    server_ca: Option<&str>,
+    errors: &mut Vec<String>,
+) {
+    for (field_name, value, kind) in [
+        (
+            "backend_tls_client_cert_path",
+            client_cert,
+            crate::tls::source::MaterialKind::Cert,
+        ),
+        (
+            "backend_tls_client_key_path",
+            client_key,
+            crate::tls::source::MaterialKind::Key,
+        ),
+        (
+            "backend_tls_server_ca_cert_path",
+            server_ca,
+            crate::tls::source::MaterialKind::CaBundle,
+        ),
+    ] {
+        if let Some(value) = value
+            && let Err(error) = validate_inline_tls_material(field_name, value, kind)
+        {
+            errors.push(error);
+        }
+    }
+}
+
+/// Which whole-config field checks run and which load warnings they emit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FieldCheckScope {
+    /// Database, CP and DP loads and the pre-swap guard: every check,
+    /// including node-local TLS material and egress policy, plus the #5454
+    /// `allowed_ws_origins` grandfathering warning.
+    Load,
+    /// Operator admission (Admin API restore): every check, without the
+    /// grandfathering warning, because admission refuses those values.
+    Admission,
+    /// Only checks whose result is the same on every node (issue #7858).
+    NodeIndependent,
 }
 
 fn tls_validation_cache_key(kind: crate::tls::source::MaterialKind, path: &str) -> String {
@@ -8896,6 +9272,20 @@ impl Proxy {
         };
     }
 
+    /// The field finding for `backend_tls_verify_server_cert: false` on a
+    /// plaintext scheme, where there is no TLS to verify. `None` when the flag
+    /// is on or the scheme is TLS.
+    pub(crate) fn plaintext_verify_opt_out_finding(&self) -> Option<String> {
+        if self.backend_tls_verify_server_cert || self.effective_scheme().is_tls_backend() {
+            return None;
+        }
+        let scheme = self.scheme_display();
+        Some(format!(
+            "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
+             {scheme:?} — there is no TLS to verify on plaintext schemes"
+        ))
+    }
+
     /// Human-readable scheme for error messages. Returns `"<unset>"` before
     /// normalization has resolved the default, so errors point operators at
     /// the missing field without pretending a value exists.
@@ -9171,17 +9561,55 @@ impl Proxy {
     /// This validates field values only — uniqueness checks (listen_path conflicts,
     /// name uniqueness, upstream_id existence) are done separately in the admin handlers.
     pub fn validate_fields(&self) -> Result<(), Vec<String>> {
-        let mut errors =
-            match self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS) {
-                Ok(()) => Vec::new(),
-                Err(errors) => errors,
-            };
+        let mut errors = match self.validate_fields_inner(
+            None,
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            true,
+        ) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
         errors.extend(self.allowed_ws_origins_admission_errors());
+        errors.extend(self.backend_path_admission_error());
         if errors.is_empty() {
             Ok(())
         } else {
             Err(errors)
         }
+    }
+
+    /// Admission-only `backend_path` check (issue #7678): refused by Admin API
+    /// writes, restore and file-mode loads; database/CP/DP loads keep loading
+    /// a stored value.
+    pub fn backend_path_admission_error(&self) -> Option<String> {
+        self.backend_path
+            .as_deref()
+            .and_then(|path| backend_path_prefix_error("backend_path", path))
+    }
+
+    /// Warn on a config load when a stored proxy's `backend_path` is one that
+    /// admission now refuses (issue #7678). Database, CP and DP loads keep
+    /// loading the row; the warning tells the operator that the next Admin
+    /// API write to this proxy is refused until the path is fixed. Returns
+    /// whether it warned. The path value is never logged: a query string in
+    /// it can carry a token.
+    pub fn warn_stored_backend_path_not_a_prefix(&self) -> bool {
+        let Some(path) = self.backend_path.as_deref() else {
+            return false;
+        };
+        if is_backend_path_prefix(path) {
+            return false;
+        }
+        tracing::warn!(
+            proxy_id = ?self.id,
+            namespace = ?self.namespace,
+            field = "backend_path",
+            "stored proxy `backend_path` contains `?`, `#` or whitespace, which is not a path \
+             prefix (issue #7678); the stored value is still loaded, but the next Admin API \
+             write to this proxy is refused until `backend_path` is fixed, and file-mode \
+             loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
     }
 
     /// Validate fields with a shared cache of already-validated TLS file paths.
@@ -9192,13 +9620,26 @@ impl Proxy {
         validated_tls_paths: &mut std::collections::HashSet<String>,
         cert_expiry_warning_days: u64,
     ) -> Result<(), Vec<String>> {
-        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days)
+        self.validate_fields_inner(Some(validated_tls_paths), cert_expiry_warning_days, true)
+    }
+
+    /// The same field checks as [`Self::validate_fields_with_cache`] except
+    /// that the per-proxy backend TLS sources (`backend_tls_client_cert_path`,
+    /// `backend_tls_client_key_path`, `backend_tls_server_ca_cert_path`) are
+    /// not loaded or checked for validity dates, and a `pkcs11://` client
+    /// key's module is not resolved. Those results depend on this node's file
+    /// system, environment and clock, not on the configuration itself (issue
+    /// #7858). Inline PEM is still parsed; path syntax and cert/key pairing
+    /// are still checked.
+    pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
+        self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS, false)
     }
 
     fn validate_fields_inner(
         &self,
         mut validated_tls_paths: Option<&mut std::collections::HashSet<String>>,
         cert_expiry_warning_days: u64,
+        read_tls_material: bool,
     ) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if let Err(error) = validate_resource_labels(&self.labels) {
@@ -9319,48 +9760,7 @@ impl Proxy {
                     }
                 }
                 Some(path) => {
-                    if path.len() > MAX_LISTEN_PATH_LENGTH {
-                        errors.push(format!(
-                            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
-                            MAX_LISTEN_PATH_LENGTH,
-                            path.len()
-                        ));
-                    }
-                    if contains_control_chars(path) {
-                        errors.push("listen_path must not contain control characters".to_string());
-                    }
-                    if path.is_empty() {
-                        errors.push(
-                            "listen_path must not be an empty string — omit the field entirely for host-only routing"
-                                .to_string(),
-                        );
-                    } else if let Some(pattern) = path.strip_prefix('~') {
-                        if pattern.is_empty() {
-                            errors.push("regex listen_path `~` has empty pattern".to_string());
-                        }
-                    } else if let Some(exact) = path.strip_prefix('=') {
-                        if !exact.starts_with('/') {
-                            errors.push(
-                                "exact listen_path must start with `=/` (for example, `=/api`)"
-                                    .to_string(),
-                            );
-                        }
-                    } else if !path.starts_with('/') {
-                        errors.push(
-                            "listen_path must start with `/`, `~` (regex), or `=/` (exact)"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(reason) = non_canonical_listen_path_reason(path) {
-                        errors.push(format!(
-                            "listen_path must already be a canonical policy path ({reason}); \
-                             request paths are canonicalized before route lookup, so a \
-                             non-canonical listen_path is unreachable and creates a routing/auth bypass"
-                        ));
-                    }
-                    if listen_path_requires_path_parameters(path) && !self.allow_path_parameters {
-                        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
-                    }
+                    errors.extend(listen_path_field_errors(path, self.allow_path_parameters));
                 }
             }
         }
@@ -9580,11 +9980,8 @@ impl Proxy {
                      dtls)"
                 ));
             }
-            if !self.backend_tls_verify_server_cert {
-                errors.push(format!(
-                    "backend_tls_verify_server_cert cannot be set to false when backend_scheme is \
-                     {scheme:?} — there is no TLS to verify on plaintext schemes"
-                ));
+            if let Some(finding) = self.plaintext_verify_opt_out_finding() {
+                errors.push(finding);
             }
         }
 
@@ -9620,28 +10017,31 @@ impl Proxy {
 
         // TLS material source lengths
         if let Some(ref path) = self.backend_tls_client_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_cert_path",
                 path,
                 crate::tls::source::MaterialKind::Cert,
+                read_tls_material,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_client_key_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_key_path",
                 path,
                 crate::tls::source::MaterialKind::Key,
+                read_tls_material,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_server_ca_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_server_ca_cert_path",
                 path,
                 crate::tls::source::MaterialKind::CaBundle,
+                read_tls_material,
             )
         {
             errors.push(e);
@@ -9678,8 +10078,17 @@ impl Proxy {
         // that were already validated by a prior proxy are skipped to avoid
         // redundant file I/O when many proxies share the same cert files.
         // Also checks certificate expiration: expired certs are rejected,
-        // near-expiry certs emit a warning log.
-        if let Some(ref path) = self.backend_tls_client_cert_path {
+        // near-expiry certs emit a warning log. When `read_tls_material` is
+        // false (node-independent checks only) just inline PEM is parsed.
+        if !read_tls_material {
+            validate_inline_backend_tls_material(
+                self.backend_tls_client_cert_path.as_deref(),
+                self.backend_tls_client_key_path.as_deref(),
+                self.backend_tls_server_ca_cert_path.as_deref(),
+                &mut errors,
+            );
+        }
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_cert_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Cert, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9701,7 +10110,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_client_key_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_client_key_path {
             let cache_key = tls_validation_cache_key(crate::tls::source::MaterialKind::Key, path);
             let already_validated = validated_tls_paths
                 .as_ref()
@@ -9716,7 +10125,7 @@ impl Proxy {
                 }
             }
         }
-        if let Some(ref path) = self.backend_tls_server_ca_cert_path {
+        if read_tls_material && let Some(ref path) = self.backend_tls_server_ca_cert_path {
             let cache_key =
                 tls_validation_cache_key(crate::tls::source::MaterialKind::CaBundle, path);
             let already_validated = validated_tls_paths
@@ -10633,6 +11042,32 @@ impl Upstream {
 
     /// Validate all fields of an upstream for correctness and safe lengths.
     pub fn validate_fields(&self) -> Result<(), Vec<String>> {
+        self.validate_fields_inner(true)
+    }
+
+    /// [`Self::validate_fields`] without the checks that depend on this node
+    /// (issue #7858): a `pkcs11://` client key's module is not resolved, and
+    /// of the backend TLS sources only inline PEM is parsed (no file,
+    /// provider or managed source is loaded, no validity date is checked).
+    pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
+        let mut errors = match self.validate_fields_inner(false) {
+            Ok(()) => Vec::new(),
+            Err(errors) => errors,
+        };
+        validate_inline_backend_tls_material(
+            self.backend_tls_client_cert_path.as_deref(),
+            self.backend_tls_client_key_path.as_deref(),
+            self.backend_tls_server_ca_cert_path.as_deref(),
+            &mut errors,
+        );
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(errors)
+        }
+    }
+
+    fn validate_fields_inner(&self, node_policy: bool) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         if let Err(error) = validate_resource_labels(&self.labels) {
             errors.push(error);
@@ -10885,28 +11320,31 @@ impl Upstream {
 
         // Backend TLS material source lengths
         if let Some(ref path) = self.backend_tls_client_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_cert_path",
                 path,
                 crate::tls::source::MaterialKind::Cert,
+                node_policy,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_client_key_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_client_key_path",
                 path,
                 crate::tls::source::MaterialKind::Key,
+                node_policy,
             )
         {
             errors.push(e);
         }
         if let Some(ref path) = self.backend_tls_server_ca_cert_path
-            && let Err(e) = validate_tls_material_source_field(
+            && let Err(e) = validate_tls_material_source_field_with_node_policy(
                 "backend_tls_server_ca_cert_path",
                 path,
                 crate::tls::source::MaterialKind::CaBundle,
+                node_policy,
             )
         {
             errors.push(e);
@@ -10989,10 +11427,46 @@ impl Upstream {
     /// addition to `validate_fields`; the mesh slice-prep path never does.
     /// See [`GatewayConfig::validate_operator_provided_fields`] for the config-wide
     /// wrapper the file loader uses.
+    /// Warn on a config load when a stored upstream has a target `path` that
+    /// admission now refuses (issue #7678). One warning per upstream, naming
+    /// the first affected target and the count; database, CP and DP loads keep
+    /// loading the row, and the next Admin API write to this upstream is
+    /// refused until every such path is fixed. Returns whether it warned. The
+    /// path values are never logged: a query string can carry a token.
+    pub fn warn_stored_target_paths_not_a_prefix(&self) -> bool {
+        let mut affected = self.targets.iter().enumerate().filter(|(_, target)| {
+            target
+                .path
+                .as_deref()
+                .is_some_and(|path| !is_backend_path_prefix(path))
+        });
+        let Some((first_index, _)) = affected.next() else {
+            return false;
+        };
+        let affected_targets = 1 + affected.count();
+        let field = format!("targets[{first_index}].path");
+        tracing::warn!(
+            upstream_id = ?self.id,
+            namespace = ?self.namespace,
+            field = %field,
+            affected_targets,
+            "stored upstream target `path` contains `?`, `#` or whitespace, which is not a \
+             path prefix (issue #7678); the stored value is still loaded, but the next Admin \
+             API write to this upstream is refused until every such target `path` is fixed, \
+             and file-mode loads, restore and `ferrum-edge validate` refuse it"
+        );
+        true
+    }
+
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
 
         for (target_index, target) in self.targets.iter().enumerate() {
+            if let Some(error) = target.path.as_deref().and_then(|path| {
+                backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+            }) {
+                errors.push(error);
+            }
             if target.tags.keys().any(|key| key.starts_with("mesh.")) {
                 errors.push(format!(
                     "targets[{target_index}].tags contains a key in the reserved mesh.* namespace \
@@ -11979,7 +12453,27 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            true,
+            FieldCheckScope::Load,
+            &|_| false,
+        )
+    }
+
+    /// [`Self::validate_all_fields_with_ip_policy`] without the plaintext
+    /// `backend_tls_verify_server_cert: false` finding for proxies that
+    /// `generated` selects. Mesh-generated plaintext proxies set the flag to
+    /// `false` on purpose: with it on, building their reqwest client would load
+    /// the backend CA bundle for a backend that never speaks TLS (issue #7770).
+    pub fn validate_all_fields_with_ip_policy_for_generated(
+        &self,
+        cert_expiry_warning_days: u64,
+        backend_allow_ips: &crate::config::BackendEgressPolicy,
+        generated: &dyn Fn(&Proxy) -> bool,
+    ) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            cert_expiry_warning_days,
+            backend_allow_ips,
+            FieldCheckScope::Load,
+            generated,
         )
     }
 
@@ -12003,7 +12497,34 @@ impl GatewayConfig {
         self.validate_all_fields_with_ip_policy_inner(
             cert_expiry_warning_days,
             backend_allow_ips,
-            false,
+            FieldCheckScope::Admission,
+            &|_| false,
+        )
+    }
+
+    /// The field checks of [`Self::validate_all_fields_with_ip_policy`] whose
+    /// result depends only on the configuration, not on the node running them.
+    ///
+    /// Left out: loading and date-checking the backend TLS sources that
+    /// proxies and upstreams name (a file can be missing on one node, and a
+    /// certificate expires with no config change), resolving a backend
+    /// `pkcs11://` key's module against this node's PKCS#11 policy, and
+    /// screening literal backend IPs against this node's
+    /// `FERRUM_BACKEND_ALLOW_IPS`. Inline PEM material is still parsed; path
+    /// syntax, cert/key pairing and every other per-resource check still run.
+    /// No load warning is emitted.
+    ///
+    /// A data plane screens a CP FULL_SNAPSHOT with this before refusing it
+    /// (issue #7858). The node-local checks still run warn-only in the swap
+    /// path (`ProxyState::validate_full_config`), exactly as for a DELTA, so a
+    /// per-proxy TLS file problem fails that proxy's requests instead of
+    /// freezing the data plane on its last snapshot.
+    pub fn validate_all_fields_without_node_local_checks(&self) -> Result<(), Vec<String>> {
+        self.validate_all_fields_with_ip_policy_inner(
+            crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS,
+            &crate::config::BackendEgressPolicy::unrestricted(),
+            FieldCheckScope::NodeIndependent,
+            &|_| false,
         )
     }
 
@@ -12011,8 +12532,10 @@ impl GatewayConfig {
         &self,
         cert_expiry_warning_days: u64,
         backend_allow_ips: &crate::config::BackendEgressPolicy,
-        warn_legacy_allowed_ws_origins: bool,
+        scope: FieldCheckScope,
+        generated: &dyn Fn(&Proxy) -> bool,
     ) -> Result<(), Vec<String>> {
+        let node_local = scope != FieldCheckScope::NodeIndependent;
         let mut errors = Vec::new();
 
         // Distributed frontend keys must pass this node's module policy even
@@ -12066,9 +12589,17 @@ impl GatewayConfig {
         // each file is opened and parsed only once during batch validation.
         let mut validated_tls_paths = std::collections::HashSet::new();
         for proxy in &self.proxies {
-            if let Err(errs) =
+            let result = if node_local {
                 proxy.validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            {
+            } else {
+                proxy.validate_fields_without_node_local_material()
+            };
+            if let Err(mut errs) = result {
+                if generated(proxy)
+                    && let Some(inert) = proxy.plaintext_verify_opt_out_finding()
+                {
+                    errs.retain(|e| *e != inert);
+                }
                 for e in errs {
                     errors.push(format!("Proxy {:?}: {}", proxy.id, e));
                 }
@@ -12079,10 +12610,18 @@ impl GatewayConfig {
             // them in `file_loader` before this runs (issue #7218), and
             // restore validates through the admission variant, which skips
             // the warning because it refuses the same values.
-            if warn_legacy_allowed_ws_origins {
-                proxy.warn_legacy_allowed_ws_origins();
+            match scope {
+                FieldCheckScope::Load => {
+                    proxy.warn_legacy_allowed_ws_origins();
+                    // Same grandfathering for a stored `backend_path` that is
+                    // not a path prefix (issue #7678); restore refuses it instead.
+                    proxy.warn_stored_backend_path_not_a_prefix();
+                    proxy.warn_unreachable_regex_path_parameters();
+                }
+                FieldCheckScope::Admission => proxy.warn_unreachable_regex_path_parameters(),
+                // The swap path re-runs the `Load` scope and warns there.
+                FieldCheckScope::NodeIndependent => {}
             }
-            proxy.warn_unreachable_regex_path_parameters();
         }
         for consumer in &self.consumers {
             if let Err(errs) = consumer.validate_fields() {
@@ -12094,12 +12633,21 @@ impl GatewayConfig {
         for upstream in &self.upstreams {
             // Admission (restore) uses the write-path rules; see
             // `validate_all_fields_for_admission_with_ip_policy` (#7714). Loads
-            // still open the files, warning where the material is missing.
-            let result = if warn_legacy_allowed_ws_origins {
-                upstream
-                    .validate_fields_with_cache(&mut validated_tls_paths, cert_expiry_warning_days)
-            } else {
-                upstream.validate_fields()
+            // still open the files, warning where the material is missing. A
+            // node-independent check loads no node-local material (#7858).
+            let result = match scope {
+                FieldCheckScope::Load => {
+                    // Stored target `path` grandfathering (issue #7678).
+                    upstream.warn_stored_target_paths_not_a_prefix();
+                    upstream.validate_fields_with_cache(
+                        &mut validated_tls_paths,
+                        cert_expiry_warning_days,
+                    )
+                }
+                FieldCheckScope::Admission => upstream.validate_fields(),
+                FieldCheckScope::NodeIndependent => {
+                    upstream.validate_fields_without_node_local_material()
+                }
             };
             if let Err(errs) = result {
                 for e in errs {
@@ -12116,8 +12664,9 @@ impl GatewayConfig {
         }
 
         // SSRF: validate literal IP backend_host / upstream target host values.
-        // Skipped only when the policy can never deny anything (fully open).
-        if !backend_allow_ips.is_fully_open() {
+        // Skipped when the policy can never deny anything (fully open), and
+        // for node-independent checks: the policy is this node's.
+        if node_local && !backend_allow_ips.is_fully_open() {
             for proxy in &self.proxies {
                 if let Err(errs) = proxy.validate_backend_egress_ips(backend_allow_ips) {
                     for e in errs {
@@ -12154,6 +12703,31 @@ impl GatewayConfig {
         }
     }
 
+    /// Every proxy `backend_path` and upstream target `path` that is not a
+    /// path prefix (issue #7678), one error per offending field. File mode
+    /// refuses these before the validation pipeline runs, because the
+    /// pipeline's load-path field validators emit the stored-row warning
+    /// ("the stored value is still loaded"), which would be false for a
+    /// refused file (the same ordering as `allowed_ws_origins`, #7218).
+    pub fn backend_path_admission_errors(&self) -> Vec<String> {
+        let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
+        for upstream in &self.upstreams {
+            for (target_index, target) in upstream.targets.iter().enumerate() {
+                if let Some(error) = target.path.as_deref().and_then(|path| {
+                    backend_path_prefix_error(&format!("targets[{target_index}].path"), path)
+                }) {
+                    errors.push(format!("Upstream {:?}: {}", upstream.id, error));
+                }
+            }
+        }
+        errors
+    }
+
     /// Reject mesh-PROJECTED upstream fields on operator-PROVIDED config loads.
     ///
     /// Reserved `mesh.*` and `ferrum.srv.*` target tags / subset labels,
@@ -12173,8 +12747,17 @@ impl GatewayConfig {
     /// path legitimately PROJECTS these fields and must keep applying clean, so
     /// only operator entry points call this — file mode here, the admin API per
     /// resource on POST/PUT/import/restore.
+    ///
+    /// It also refuses a proxy `backend_path` that is not a path prefix
+    /// ([`Proxy::backend_path_admission_error`], issue #7678); the admin API
+    /// applies that check through [`Proxy::validate_fields`] and restore.
     pub fn validate_operator_provided_fields(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
+        for proxy in &self.proxies {
+            if let Some(error) = proxy.backend_path_admission_error() {
+                errors.push(format!("Proxy {:?}: {}", proxy.id, error));
+            }
+        }
         for upstream in &self.upstreams {
             if let Err(errs) = upstream.validate_operator_provided_fields() {
                 for e in errs {

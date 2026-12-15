@@ -75,6 +75,7 @@ fn runtime() -> MeshRuntimeConfig {
         ca_backend: ferrum_edge::identity::ca::CaBackend::None,
         egress_stream_enabled: false,
         egress_stream_allow_plaintext: false,
+        prometheus_metrics_enabled: false,
         request_auth_require_exp: true,
         locality_lb_strict: false,
     }
@@ -3634,6 +3635,131 @@ fn destination_rule_port_level_connect_timeout_wins_over_top_level_on_raw_tcp() 
         port_connect_timeout(&prepared, DB_TCP_UPSTREAM, 5432),
         Some(300),
         "portLevelSettings must win over the top-level seed"
+    );
+}
+
+// ── Phantom portLevelSettings port on per-port upstreams (issue #7763) ──
+
+#[derive(Clone, Default)]
+struct PortPolicyLogs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl PortPolicyLogs {
+    fn lines(&self) -> Vec<String> {
+        let bytes = self
+            .0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        String::from_utf8_lossy(&bytes)
+            .lines()
+            .map(str::to_string)
+            .collect()
+    }
+}
+
+impl std::io::Write for PortPolicyLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for PortPolicyLogs {
+    type Writer = PortPolicyLogs;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+const PHANTOM_PORT_WARNING: &str =
+    "DestinationRule portLevelSettings entry references a port not used by any target; skipping";
+const SIBLING_PORT_DEBUG: &str =
+    "DestinationRule portLevelSettings entry belongs to a sibling per-port upstream; skipping here";
+
+/// Every mesh outbound upstream is per port, so a `portLevelSettings` key other
+/// than an upstream's own port used to take the "sibling per-port upstream"
+/// DEBUG branch even when no sibling owns it. A port the Service never declared
+/// is a phantom: it must warn (once per rule and port, not once per upstream)
+/// and land nowhere, while a real sibling's port stays a DEBUG skip.
+#[test]
+fn destination_rule_phantom_port_on_per_port_upstreams_warns_once() {
+    let timeout = |ms: u64| MeshTrafficPolicy {
+        connect_timeout_ms: Some(ms),
+        ..MeshTrafficPolicy::default()
+    };
+    // `db` declares 5432 (tcp) and 8080 (http); 5433 is a typo for 5432.
+    let config = raw_tcp_destination_rule_config(
+        None,
+        HashMap::from([
+            (5432u16, timeout(300)),
+            (8080u16, timeout(400)),
+            (5433u16, timeout(999)),
+        ]),
+    );
+
+    let logs = PortPolicyLogs::default();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_target(false)
+        .without_time()
+        .with_max_level(tracing::Level::DEBUG)
+        .with_writer(logs.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let prepared = {
+        let _guard = tracing::subscriber::set_default(subscriber);
+        prepare_gateway_config_via_mesh_slice_with_fixtures(config, &sidecar_client_runtime())
+            .expect("mesh config")
+    };
+
+    let lines = logs.lines();
+    let phantom_warnings: Vec<&String> = lines
+        .iter()
+        .filter(|line| line.contains("WARN") && line.contains(PHANTOM_PORT_WARNING))
+        .collect();
+    assert_eq!(
+        phantom_warnings.len(),
+        1,
+        "the phantom port must warn exactly once for the rule, not once per per-port \
+         upstream, and the declared ports 5432/8080 must not warn at all; got \
+         {phantom_warnings:#?}"
+    );
+    // Mesh diagnostics withhold scalar values, so check the warning carries
+    // the rule, upstream and port fields rather than their values.
+    assert!(
+        ["rule=", "upstream=", "port="]
+            .iter()
+            .all(|field| phantom_warnings[0].contains(field)),
+        "the warning carries the rule, upstream and phantom port fields: {}",
+        phantom_warnings[0]
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.contains("DEBUG") && line.contains(SIBLING_PORT_DEBUG)),
+        "a port a sibling per-port upstream owns keeps the DEBUG skip"
+    );
+
+    // The phantom entry lands on neither per-port upstream; the real entry
+    // still reaches its own upstream.
+    for upstream_id in [DB_TCP_UPSTREAM, DB_HTTP_UPSTREAM] {
+        assert_eq!(
+            port_connect_timeout(&prepared, upstream_id, 5433),
+            None,
+            "{upstream_id} must not carry the phantom port's policy"
+        );
+    }
+    assert_eq!(
+        port_connect_timeout(&prepared, DB_TCP_UPSTREAM, 5432),
+        Some(300)
     );
 }
 

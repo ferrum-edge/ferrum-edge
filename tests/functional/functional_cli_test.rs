@@ -3544,17 +3544,44 @@ async fn functional_cli_pool_shard_one_validates_and_starts_file_database_cp_and
 }
 
 /// Issue #7251: DP mode starts the ACME renewal scheduler, as file and
-/// database mode do. The scheduler entry point warns on a build without the
-/// `acme` feature and, with the feature, logs that it started. Either line in
-/// the DP's own output proves DP mode reached it, whichever feature set CI
-/// built. The challenge type must be valid: an unparseable one is refused at
-/// startup while auto-renew is enabled (issue #7194).
+/// database mode do, and logs that it started. The challenge type must be
+/// valid: an unparseable one is refused at startup while auto-renew is enabled
+/// (issue #7194). A build without the `acme` feature has no scheduler and
+/// refuses the flag at startup (issue #7705), so the DP must exit with that
+/// diagnostic instead of starting.
 #[ignore]
 #[tokio::test]
 async fn functional_dp_starts_acme_renewal_scheduler() {
-    const NO_FEATURE: &str =
-        "FERRUM_ACME_AUTO_RENEW_ENABLED=true but this binary was built without";
     const STARTED: &str = "ACME renewal scheduler started";
+    if !cfg!(feature = "acme") {
+        let directory = TempDir::new().unwrap();
+        let mut command = installed_cli_command(&directory, &["validate"]);
+        command
+            .env("FERRUM_MODE", "dp")
+            .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+            .env("FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT", "true")
+            .env(
+                "FERRUM_CP_DP_GRPC_JWT_SECRET",
+                "functional-acme-feature-dp-secret-0123456789",
+            )
+            .env(
+                "FERRUM_ADMIN_JWT_SECRET",
+                "functional-acme-feature-admin-secret-0123456789",
+            )
+            .env("FERRUM_ACME_AUTO_RENEW_ENABLED", "true")
+            .env("FERRUM_ACME_RENEW_CHALLENGE_TYPE", "http01");
+        let output = cli_contract_output(command).await;
+        let diagnostic = cli_contract_diagnostic(&output);
+        assert!(
+            !output.status.success(),
+            "a build without `acme` must refuse auto-renew: {diagnostic}"
+        );
+        assert!(
+            diagnostic.contains("requires a build with the `acme` Cargo feature"),
+            "the refusal must name the missing feature: {diagnostic}"
+        );
+        return;
+    }
     let (mut cp, address) = start_gateway_with_one_pool_shard("cp", None).await;
     let cp_address = address.expect("cp fixture returns its gRPC listen address");
     let attempts = crate::scaffolding::ports::BIND_DROP_SPAWN_ATTEMPTS;
@@ -3579,14 +3606,11 @@ async fn functional_dp_starts_acme_renewal_scheduler() {
     }
     let mut dp = dp.expect("the final failed attempt panics");
     let output = dp
-        .wait_for_captured_output(
-            |output| output.contains(NO_FEATURE) || output.contains(STARTED),
-            Duration::from_secs(15),
-        )
+        .wait_for_captured_output(|output| output.contains(STARTED), Duration::from_secs(15))
         .await
         .expect("read dp captured output");
     assert!(
-        output.contains(NO_FEATURE) || output.contains(STARTED),
+        output.contains(STARTED),
         "DP mode must start the ACME renewal scheduler: {output}"
     );
     dp.shutdown();
@@ -4272,13 +4296,16 @@ async fn functional_cli_dp_admin_secret_and_listener_admission_match_run() {
             let mut command = installed_cli_command(&directory, &[subcommand]);
             let expected = match invalid {
                 "dp-secret" => {
+                    // The DP admin secret is optional, but a configured one
+                    // must clear the minimum length in validate and run alike.
                     command
                         .env("FERRUM_MODE", "dp")
                         .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
                         .env(
                             "FERRUM_CP_DP_GRPC_JWT_SECRET",
                             "fixture-cp-secret-at-least-32-characters",
-                        );
+                        )
+                        .env("FERRUM_ADMIN_JWT_SECRET", "private-fixture-value");
                     "FERRUM_ADMIN_JWT_SECRET"
                 }
                 _ => {
@@ -4322,24 +4349,132 @@ async fn functional_cli_dp_admin_secret_and_listener_admission_match_run() {
             assert!(!diagnostic.contains("private-fixture-value"));
         }
     }
+    for admin_secret in [Some("fixture-admin-secret-at-least-32-characters"), None] {
+        let directory = TempDir::new().unwrap();
+        let mut command = installed_cli_command(&directory, &["validate", "--mode", "dp"]);
+        command
+            .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+            .env(
+                "FERRUM_CP_DP_GRPC_JWT_SECRET",
+                "fixture-cp-secret-at-least-32-characters",
+            );
+        // A DP must start without an admin signing secret: its read-only
+        // admin plane falls back to a random primary key.
+        match admin_secret {
+            Some(secret) => command.env("FERRUM_ADMIN_JWT_SECRET", secret),
+            None => command.env_remove("FERRUM_ADMIN_JWT_SECRET"),
+        };
+        let output = cli_contract_output(command).await;
+        assert!(
+            output.status.success(),
+            "admin secret {}: {}",
+            admin_secret.is_some(),
+            cli_contract_diagnostic(&output)
+        );
+    }
+}
+
+/// Sign an HS256 admin-API token for the DP runtime test below.
+fn dp_admin_api_token(secret: &str, role: &str) -> String {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let claims = serde_json::json!({
+        "iss": "ferrum-edge",
+        "sub": "dp-admin-secret-test",
+        "role": role,
+        "iat": now,
+        "nbf": now,
+        "exp": now + 600,
+        "jti": uuid::Uuid::new_v4().to_string(),
+    });
+    jsonwebtoken::encode(
+        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+        &claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+/// A DP started without `FERRUM_ADMIN_JWT_SECRET` must come up (the read-only
+/// admin plane falls back to a random primary key), still serve its admin API
+/// to `FERRUM_ADMIN_JWT_VIEWER_SECRET` viewer tokens, and refuse a token signed
+/// with any guessable admin secret, such as a control plane's.
+#[ignore]
+#[tokio::test]
+async fn functional_cli_dp_runs_without_admin_secret() {
+    const VIEWER_SECRET: &str = "fixture-dp-viewer-secret-at-least-32-chars";
+    const CP_ADMIN_SECRET: &str = "fixture-cp-admin-secret-at-least-32-chars";
     let directory = TempDir::new().unwrap();
-    let mut command = installed_cli_command(&directory, &["validate", "--mode", "dp"]);
+    let (proxy_reservation, admin_reservation) =
+        reserve_port_pair().await.expect("reserve gateway ports");
+    let proxy_port = proxy_reservation.drop_and_take_port();
+    let admin_port = admin_reservation.drop_and_take_port();
+    // Hermetic: no inherited FERRUM_* setting (or ferrum.conf) can supply an
+    // admin secret behind the test's back.
+    let mut command = installed_cli_command(&directory, &["run"]);
     command
-        .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:50051")
+        .env("FERRUM_MODE", "dp")
+        // Nothing listens here: the admin plane must not depend on the CP.
+        .env("FERRUM_DP_CP_GRPC_URLS", "http://127.0.0.1:1")
         .env(
             "FERRUM_CP_DP_GRPC_JWT_SECRET",
             "fixture-cp-secret-at-least-32-characters",
         )
-        .env(
-            "FERRUM_ADMIN_JWT_SECRET",
-            "fixture-admin-secret-at-least-32-characters",
+        .env("FERRUM_ADMIN_JWT_VIEWER_SECRET", VIEWER_SECRET)
+        .env("FERRUM_PROXY_HTTP_PORT", proxy_port.to_string())
+        .env("FERRUM_ADMIN_HTTP_PORT", admin_port.to_string())
+        .env("FERRUM_PROXY_HTTPS_PORT", "0")
+        .env("FERRUM_ADMIN_HTTPS_PORT", "0")
+        .env("FERRUM_LOG_LEVEL", "warn")
+        .stdin(Stdio::null());
+    let mut gateway = GatewayChildGuard::spawn(&mut command).expect("spawn ferrum-edge dp");
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(2))
+        .build()
+        .unwrap();
+    let url = format!("http://127.0.0.1:{admin_port}/proxies");
+    let get = |token: String| {
+        client
+            .get(url.clone())
+            .header("authorization", format!("Bearer {token}"))
+            .send()
+    };
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let viewer_status = loop {
+        if let Some(status) = gateway.child_mut().try_wait().unwrap() {
+            panic!(
+                "dp exited without an admin secret ({status}): {}",
+                gateway.startup_diagnostics()
+            );
+        }
+        if let Ok(response) = get(dp_admin_api_token(VIEWER_SECRET, "viewer")).await {
+            break response.status();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "dp admin API never came up: {}",
+            gateway.startup_diagnostics()
         );
-    let output = cli_contract_output(command).await;
+        sleep(Duration::from_millis(200)).await;
+    };
     assert!(
-        output.status.success(),
-        "{}",
-        cli_contract_diagnostic(&output)
+        viewer_status != reqwest::StatusCode::UNAUTHORIZED
+            && viewer_status != reqwest::StatusCode::FORBIDDEN,
+        "viewer-key token must still read the DP admin API, got {viewer_status}"
     );
+    for role in ["admin", "viewer"] {
+        let status = get(dp_admin_api_token(CP_ADMIN_SECRET, role))
+            .await
+            .expect("dp admin request")
+            .status();
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "a token signed with a non-DP secret must be refused ({role})"
+        );
+    }
 }
 
 async fn reserve_cli_probe_listener(host: &str) -> (u16, TcpListener) {
@@ -5031,4 +5166,196 @@ async fn functional_cli_validate_backup_export() {
         diagnostic.contains("file not found; nothing was checked"),
         "{diagnostic}"
     );
+}
+
+// ── Mesh validate/run parity (issue #7766) ─────────────────────────────────
+
+const MESH_PARITY_DOCUMENT: &str = r#"mesh:
+  workloads:
+    - {spiffe_id: "spiffe://cluster.local/ns/ferrum/sa/svc", service_name: svc, namespace: ferrum, trust_domain: cluster.local, service_account: svc, addresses: [127.0.0.1], ports: [{port: 18080, protocol: http, name: http}], selector: {labels: {app: svc}, namespace: ferrum}}
+  services:
+    - {name: svc, namespace: ferrum, ports: [{port: 18080, protocol: http, name: http}], workloads: [{spiffe_id: "spiffe://cluster.local/ns/ferrum/sa/svc"}]}
+  peer_authentications:
+    - {name: strict, namespace: ferrum, scope: {kind: namespace, namespace: ferrum}, mtls_mode: strict}
+"#;
+
+const MESH_PARITY_ISTIO_MUTUAL_RULES: &str = r#"  service_entries:
+    - {name: ext, namespace: ferrum, hosts: [api.example.com], location: mesh_external, resolution: static, endpoints: [{address: 127.0.0.1}], ports: [{port: 18082, protocol: http}]}
+  destination_rules:
+    - {name: ext-mtls, namespace: ferrum, host: api.example.com, traffic_policy: {tls: {mode: istio_mutual}}}
+"#;
+
+/// Write a SPIFFE SVID leaf for `sa/svc` signed by `issuer`, shaped by `shape`.
+fn write_mesh_parity_leaf(
+    dir: &TempDir,
+    name: &str,
+    issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+    shape: impl FnOnce(&mut rcgen::CertificateParams),
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "svc");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::DigitalSignature);
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        rcgen::string::Ia5String::try_from("spiffe://cluster.local/ns/ferrum/sa/svc").unwrap(),
+    ));
+    shape(&mut params);
+    let cert = params.signed_by(&key, issuer).unwrap();
+    let cert_path = dir.path().join(format!("{name}.crt"));
+    let key_path = dir.path().join(format!("{name}.key"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+/// Issue #7766: `validate` must refuse the mesh configurations `run` refuses
+/// before serving — bad gateway SVID file material, host-netns UDP capture
+/// without UDP capture, and a DestinationRule `ISTIO_MUTUAL` the CA backend
+/// cannot serve — instead of printing `Validation passed.`.
+#[ignore]
+#[tokio::test]
+async fn functional_cli_mesh_validate_refuses_what_run_refuses() {
+    let dir = TempDir::new().unwrap();
+    let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut root_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "root");
+    root_params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::KeyCertSign);
+    root_params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let root_path = dir.path().join("root.crt");
+    std::fs::write(&root_path, root.pem()).unwrap();
+    let issuer = rcgen::Issuer::new(root_params, root_key);
+
+    let (good_cert, good_key) = write_mesh_parity_leaf(&dir, "svc", &issuer, |_| {});
+    let (_, other_key) = write_mesh_parity_leaf(&dir, "other", &issuer, |_| {});
+    let (expired_cert, expired_key) = write_mesh_parity_leaf(&dir, "expired", &issuer, |p| {
+        p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2020, 1, 2);
+    });
+    let (ca_cert, ca_key) = write_mesh_parity_leaf(&dir, "ca-leaf", &issuer, |p| {
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+    });
+
+    let mesh_path = dir.path().join("mesh.yaml");
+    std::fs::write(&mesh_path, MESH_PARITY_DOCUMENT).unwrap();
+    let dr_path = dir.path().join("dr.yaml");
+    std::fs::write(
+        &dr_path,
+        format!("{MESH_PARITY_DOCUMENT}{MESH_PARITY_ISTIO_MUTUAL_RULES}"),
+    )
+    .unwrap();
+
+    let base = |mesh_file: &std::path::Path| {
+        let mut command = hermetic_validate_command(&dir, &["-m", "mesh"]);
+        command
+            .env("FERRUM_NAMESPACE", "ferrum")
+            .env("FERRUM_MESH_CONFIG_PROTOCOL", "file")
+            .env("FERRUM_MESH_FILE_CONFIG_PATH", mesh_file)
+            .env(
+                "FERRUM_MESH_WORKLOAD_SPIFFE_ID",
+                "spiffe://cluster.local/ns/ferrum/sa/svc",
+            )
+            .env("FERRUM_MESH_INBOUND_LISTEN_ADDR", "127.0.0.1:15006")
+            .env("FERRUM_MESH_OUTBOUND_LISTEN_ADDR", "127.0.0.1:15001")
+            .env("FERRUM_MESH_DNS_PROXY_ENABLED", "false")
+            .env("FERRUM_MESH_FEDERATION_POLL_INTERVAL_SECONDS", "0")
+            .env("FERRUM_PROXY_HTTP_PORT", "0")
+            .env("FERRUM_ADMIN_HTTP_PORT", "0");
+        command
+    };
+    let with_svid = |cert: &std::path::Path, key: &std::path::Path| {
+        let mut command = base(&mesh_path);
+        command
+            .env("FERRUM_MESH_TOPOLOGY", "sidecar")
+            .env("FERRUM_MESH_EGRESS_MTLS_PORT", "15006")
+            .env("FERRUM_GATEWAY_SVID_CERT_PATH", cert)
+            .env("FERRUM_GATEWAY_SVID_KEY_PATH", key)
+            .env("FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH", &root_path);
+        command
+    };
+    let run_validate = |mut command: Command| {
+        let output = command.output().expect("run validate");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+
+    // Control: the valid file SVID passes, and the new check reports itself.
+    let (ok, combined) = run_validate(with_svid(&good_cert, &good_key));
+    assert!(ok, "valid file SVID must validate: {combined}");
+    assert!(combined.contains("Gateway SVID bundle: OK"), "{combined}");
+    assert!(combined.contains("Validation passed."), "{combined}");
+
+    let mut host_netns = with_svid(&good_cert, &good_key);
+    host_netns
+        .env("FERRUM_MESH_TOPOLOGY", "ambient")
+        .env("FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED", "true");
+
+    let mut istio_mutual = base(&dr_path);
+    istio_mutual
+        .env("FERRUM_MESH_TOPOLOGY", "egress_gateway")
+        .env("FERRUM_MESH_CA_BACKEND", "internal")
+        .env("FERRUM_MESH_CA_BOOTSTRAP_DEV", "true")
+        .env("FERRUM_MESH_EGRESS_LISTEN_ADDR", "127.0.0.1:15090");
+
+    for (case, command, expected) in [
+        (
+            "SVID key that does not match the leaf",
+            with_svid(&good_cert, &other_key),
+            "does not match the supplied private key",
+        ),
+        (
+            "expired SVID leaf",
+            with_svid(&expired_cert, &expired_key),
+            "certificate has expired",
+        ),
+        (
+            "CA:TRUE SVID leaf",
+            with_svid(&ca_cert, &ca_key),
+            "must not be a CA certificate",
+        ),
+        (
+            "host-netns UDP capture without UDP capture",
+            host_netns,
+            "requires FERRUM_MESH_CAPTURE_UDP_ENABLED=true",
+        ),
+        (
+            "ISTIO_MUTUAL with a CA backend",
+            istio_mutual,
+            "generic backend TLS cannot present dynamic runtime SVID",
+        ),
+    ] {
+        let (ok, combined) = run_validate(command);
+        assert!(!ok, "{case}: validate must fail as run does: {combined}");
+        assert!(
+            combined.contains(expected),
+            "{case}: validate must report run's refusal ({expected}): {combined}"
+        );
+        assert!(
+            !combined.contains("Validation passed."),
+            "{case}: {combined}"
+        );
+    }
 }

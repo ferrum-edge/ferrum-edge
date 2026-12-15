@@ -948,4 +948,16 @@ full-reload fallback logs a warning and continues with a `0` watermark rather
 than aborting, so fresh config is still published; the next incremental poll
 re-reads the retained change log.
 
+Every reader that takes the newest (or oldest) `config_changes` row by
+`sequence` considers only rows whose `sequence` has a numeric BSON type: the
+per-namespace watermark read after every Admin API write to wait for live
+apply, the CP's namespace boundaries and All-scope watermark, the Admin list
+revision, the deployment snapshot, and change-log compaction. BSON sorts every
+non-numeric value (a string, an object, …) above every number, so without that
+filter one such row would be the "newest" record on every read, and every
+Admin write would answer `503` `sequence_unavailable` although it committed. A
+non-numeric row is never a change Ferrum wrote and the incremental cursor never
+matches it; delete it when convenient. A numeric value that is out of contract
+(negative, fractional, or beyond 2^53) still fails these reads closed.
+
 Standalone MongoDB does not provide multi-document transactions, so resource writes and their `config_changes` records cannot be made crash-atomic. Ferrum therefore forces standalone MongoDB pollers through the full-load fallback path instead of accepting an incremental cursor that could miss a resource mutation whose change record was not committed.

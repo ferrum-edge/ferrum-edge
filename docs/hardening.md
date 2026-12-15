@@ -148,6 +148,7 @@ Database connections have their own TLS surface: see
 | Serve CP gRPC over TLS | `FERRUM_CP_GRPC_TLS_CERT_PATH`, `FERRUM_CP_GRPC_TLS_KEY_PATH` | file or provider-backed material | [Transport security](cp_dp_mode.md#transport-security-tlsmtls) |
 | Pin the CP's CA on every data plane | `FERRUM_DP_GRPC_TLS_CA_CERT_PATH` | the CP issuing CA | [Transport security](cp_dp_mode.md#transport-security-tlsmtls) |
 | Use a distinct plane secret | `FERRUM_CP_DP_GRPC_JWT_SECRET` | >= 32 chars, distinct from `FERRUM_ADMIN_JWT_SECRET` | [Control Plane / Data Plane](configuration.md#control-plane--data-plane) |
+| Never give a data plane a control plane's admin signing secret | `FERRUM_ADMIN_JWT_SECRET` on DPs | unset (DP admin generates a random key; query DPs with a DP-only `FERRUM_ADMIN_JWT_VIEWER_SECRET`) or a DP-tier value no CP shares | [DP admin credentials](cp_dp_mode.md#dp-admin-credentials) |
 | Prefer an externally issued token so no signing key sits on the node (mesh/xDS clients only; `dp` mode refuses it at startup, so stock DPs need a per-tenant secret plus `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, see [Data-plane side](cp_namespace_tenancy.md#data-plane-side)) | `FERRUM_DP_CP_GRPC_TOKEN_FILE` | a short-lived issued token file | [Control Plane / Data Plane](configuration.md#control-plane--data-plane) |
 | Bind namespace authority to the credential in multi-tenant CPs | `FERRUM_CP_REQUIRE_NAMESPACE_CLAIM` | `true` | [JWT tenancy claim](cp_namespace_tenancy.md#jwt-tenancy-claim) |
 | Use per-namespace verification credentials rather than one shared secret | `FERRUM_CP_DP_GRPC_TRUST_BUNDLE_PATH` | a trust-bundle document | [Trust binding](cp_namespace_tenancy.md#trust-binding-ghsa-3f2j-wwqw-grmg) |
@@ -272,4 +273,7 @@ curl -s http://127.0.0.1:9000/metrics -o /dev/null -w '%{http_code}\n'   # expec
 ```
 
 `ferrum-edge validate` runs the same `EnvConfig` validation path as startup, so a
-setting refused at runtime is refused here too. See [cli.md](cli.md).
+setting refused at runtime is refused here too. See [cli.md](cli.md). Inside the
+published Docker images, add `--mode <mode>`: the images preset
+`FERRUM_MODE=database` in the environment, which outranks `FERRUM_MODE` in the
+settings file (see [docker.md](docker.md#variables-the-image-presets)).

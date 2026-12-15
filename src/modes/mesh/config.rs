@@ -5705,6 +5705,13 @@ pub struct MeshConfig {
     /// never operator-settable, never serialized.
     #[serde(skip)]
     pub declared_ingress_http_ports: usize,
+    /// Runtime-only: for each surviving HTTP `ingress[]` listener port, the
+    /// local Service ports whose `targetPort` resolves to it (issue #7813). A
+    /// peer sidecar names the Service port in its authority, so the router
+    /// accepts these as the listener's authority port as well. Set by mesh
+    /// preparation; `serde(skip)`: never operator-settable, never serialized.
+    #[serde(skip)]
+    pub local_ingress_authority_aliases: std::collections::BTreeMap<u16, Vec<u16>>,
     /// Runtime-only back-projection of local Sidecar stream-family inbound
     /// routes. The accept loop indexes these by captured original-destination
     /// app port before handing plaintext inbound streams to Hyper, so raw TCP
@@ -7141,6 +7148,7 @@ impl Default for MeshConfig {
             local_ingress_listeners: Vec::new(),
             sidecar_ingress_declared: false,
             declared_ingress_http_ports: 0,
+            local_ingress_authority_aliases: std::collections::BTreeMap::new(),
             local_inbound_tcp_routes: Vec::new(),
             local_workload_addresses: Vec::new(),
             sidecar_ingress_bind_overrides: std::collections::BTreeMap::new(),
@@ -7443,10 +7451,19 @@ impl MeshConfig {
     /// from the retained base layer, so an empty overlay simply yields the
     /// base again and the shadowed base object is restored.
     ///
-    /// Mesh-global blocks (`trust_bundles`, `multi_cluster`,
+    /// Root-namespace `meshConfig.extensionProviders` (`ext_authz_providers`)
+    /// ARE produced by the Kubernetes translator: it publishes every provider
+    /// an admitted `action: CUSTOM` AuthorizationPolicy binds. They are layered
+    /// keyed by provider name (an overlay provider shadows a same-named base
+    /// one), because dropping them here would publish CUSTOM policies whose
+    /// provider never reaches the data plane, which refuses every such slice
+    /// and keeps enforcing its previous policy set.
+    ///
+    /// The other mesh-global blocks (`trust_bundles`, `multi_cluster`,
     /// `outbound_traffic_policy`, `extension_configs`, `istio_root_namespace`)
-    /// are NOT namespaced objects and are never layered here — the Kubernetes
-    /// translator does not produce them, so it cannot own them.
+    /// are NOT namespaced objects and are never layered here. The Kubernetes
+    /// merge handles the two it translates (`istio_root_namespace`, and
+    /// `outbound_traffic_policy` from the root `istio` ConfigMap) itself.
     ///
     /// Ordering inside each collection is base-then-overlay, so a source that
     /// emits its objects deterministically keeps that order in the composed
@@ -7477,6 +7494,7 @@ impl MeshConfig {
         overlay_ns(&mut self.proxy_configs, &overlay.proxy_configs);
         overlay_ns(&mut self.sidecars, &overlay.sidecars);
         overlay_ns(&mut self.waypoint_bindings, &overlay.waypoint_bindings);
+        overlay_ext_authz_providers(&mut self.ext_authz_providers, &overlay.ext_authz_providers);
     }
 
     /// `true` when this config carries nothing beyond its root namespace.
@@ -7545,6 +7563,27 @@ fn overlay_ns<T: MeshNamespacedObject + Clone>(base: &mut Vec<T>, overlay: &[T])
     }
     let shadowed: HashSet<(String, String)> = overlay.iter().map(owned_identity).collect();
     base.retain(|item| !shadowed.contains(&owned_identity(item)));
+    base.extend(overlay.iter().cloned());
+}
+
+/// Layer the Kubernetes translation's ext-authz providers onto the base,
+/// keyed by provider name: a base provider whose name an overlay provider also
+/// declares is replaced, so the composed set never carries two definitions of
+/// one name. Withdrawal works like every other overlay collection: the caller
+/// recomposes from the retained base, so a provider no longer bound by any
+/// Kubernetes CUSTOM policy simply disappears.
+fn overlay_ext_authz_providers(
+    base: &mut Vec<MeshExtAuthzProvider>,
+    overlay: &[MeshExtAuthzProvider],
+) {
+    if overlay.is_empty() {
+        return;
+    }
+    let shadowed: HashSet<&str> = overlay
+        .iter()
+        .map(|provider| provider.name.as_str())
+        .collect();
+    base.retain(|provider| !shadowed.contains(provider.name.as_str()));
     base.extend(overlay.iter().cloned());
 }
 

@@ -257,14 +257,30 @@ fn material_load_errors_discard_source_and_provider_chains() {
 
 /// The multi-certificate Gateway loader labels unreadable material like the
 /// single-certificate loader and keeps only the failure class, never the raw
-/// I/O text or the source path (issue #7229).
+/// I/O text or the source path (issue #7229). An unreadable certificate now
+/// withdraws only its listener, so the reason is emitted
+/// as a WARN instead of returned: the same redaction is pinned on that event.
 #[test]
 fn gateway_multi_cert_material_load_errors_keep_label_and_class_only() {
+    use std::sync::{Arc, Mutex};
+
     use ferrum_edge::config::EnvConfig;
     use ferrum_edge::tls::TlsPolicy;
     use ferrum_edge::tls::multi_cert::{
         GatewayCertificateInput, load_gateway_multi_cert_tls_config,
     };
+
+    #[derive(Clone, Default)]
+    struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+    impl std::io::Write for CapturedLogs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
 
     let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     let dir = TempDir::new().unwrap();
@@ -278,8 +294,8 @@ fn gateway_multi_cert_material_load_errors_keep_label_and_class_only() {
     let missing = missing.to_str().unwrap().to_string();
 
     for (cert_source, key_source, label) in [
-        (&missing, &missing, "`Gateway server TLS cert`"),
-        (&cert, &missing, "`Gateway server TLS private key`"),
+        (&missing, &missing, "Gateway server TLS cert"),
+        (&cert, &missing, "Gateway server TLS private key"),
     ] {
         let inputs = vec![GatewayCertificateInput {
             cert_source: cert_source.clone(),
@@ -288,18 +304,29 @@ fn gateway_multi_cert_material_load_errors_keep_label_and_class_only() {
             identity: "ns/gw/listener".to_string(),
             is_default: true,
         }];
-        let error = load_gateway_multi_cert_tls_config(&inputs, None, None, &policy, 0, 0, &[])
-            .expect_err("unreadable Gateway material must fail closed");
-        assert_eq!(
-            error.chain().count(),
-            1,
-            "raw I/O causes must not be retained"
-        );
-        assert_rendered_material_error(
-            error,
-            &[label, "failed to read TLS material", "io"],
-            &["TLS_MISSING_SOURCE_MARKER", &missing],
-        );
+        let logs = CapturedLogs::default();
+        let writer = logs.clone();
+        let subscriber = tracing_subscriber::fmt()
+            .json()
+            .without_time()
+            .with_max_level(tracing::Level::WARN)
+            .with_writer(move || writer.clone())
+            .finish();
+        crate::diagnostic_test_interest::ensure_interest_floor();
+        tracing::subscriber::with_default(subscriber, || {
+            load_gateway_multi_cert_tls_config(&inputs, None, None, &policy, 0, 0, &[])
+                .expect("an unreadable certificate withdraws its listener, not the snapshot");
+        });
+        let output = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        for expected in [label, "failed to read TLS material", "io", "is withdrawn"] {
+            assert!(output.contains(expected), "{expected:?} missing: {output}");
+        }
+        for withheld in ["TLS_MISSING_SOURCE_MARKER", missing.as_str()] {
+            assert!(
+                !output.contains(withheld),
+                "{withheld:?} leaked into the WARN: {output}"
+            );
+        }
     }
 }
 

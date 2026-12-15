@@ -77,13 +77,13 @@ A pod with `spec.hostNetwork: true` shares the **node's** network namespace. The
 
 The skip is evaluated **before** the opt-in gate, so neither `ferrum.io/inject: "true"` nor `ferrum.io/mesh: enabled` can enroll a host-network pod. (An explicit opt-out is still honored first; it reaches the same skip.)
 
-Because the skip is invisible from the workload's point of view, it is logged. Each skipped pod emits one structured `WARN` naming the pod UID, name, and namespace:
+Because the skip is invisible from the workload's point of view, it is logged. Each skipped pod that asked to be meshed (`ferrum.io/mesh: enabled` or `ferrum.io/inject: "true"`) emits one structured `WARN` naming the pod UID, name, and namespace, once for as long as the pod and the node-agent process exist (issue #7818); later watch events for it, and hostNetwork pods that never opted in (kube-proxy, CNI daemons), log at `debug!`. A node-agent restart warns once more per such pod:
 
 ```
 WARN Node-agent skipping enrollment for pod with spec.hostNetwork=true: the pod shares
      the node's network namespace, so cgroup-keyed capture and per-pod veth tc
      attachment cannot be scoped safely; leaving the pod uncaptured
-     pod_uid=… pod_name=kube-proxy-abcde namespace=payments
+     pod_uid=… pod_name=hostnet-app namespace=payments
 ```
 
 Ordinary opt-out / not-selected skips stay at `debug!` — they are the steady-state outcome for most pods the watcher sees. Only the node-safety skip is logged at `WARN`.
@@ -107,7 +107,7 @@ When node-agent mode starts its admin listener, `/metrics` includes:
 | `ferrum_node_agent_attach_errors_total` | BPF attachment or map update failures. |
 | `ferrum_node_agent_pod_annotation_updates_applied_total` | Mid-life `includeOutboundPorts` annotation changes successfully re-applied to the BPF map (excludes initial enrollment, excludes diff-skipped Modified events). |
 | `ferrum_node_agent_pod_annotation_updates_failed_total` | Mid-life `includeOutboundPorts` annotation changes that failed to re-apply (annotation parse error or BPF map write error). The pod retains its previous policy. Cgroup-id-unavailable retries (Pod object reached the watcher before kubelet finished creating the cgroup) are not counted here — they are retried on the next Apply event. |
-| `ferrum_node_agent_capture_state{state}` | Gauge. Exactly one state is `1`: `starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, or `node_global_fallback`. Readiness is only reported after startup BPF maps/programs are loaded and, in NodeWaypoint mode, the SOCK_OPS identity bridge and any configured ingress-interface topology are proved. |
+| `ferrum_node_agent_capture_state{state}` | Gauge. Exactly one state is `1`: `starting`, `ready`, `unavailable`, `partially_attached`, `identity_bridge_unavailable`, `interface_topology_unavailable`, or `node_global_fallback` (kept in the label set but never `1` since the host iptables fallback was withdrawn, issue #7851). Readiness is only reported after startup BPF maps/programs are loaded and, in NodeWaypoint mode, the SOCK_OPS identity bridge and any configured ingress-interface topology are proved. |
 | `ferrum_node_agent_ingress_interface_topology{state,reason}` | Gauge for the optional NodeWaypoint ingress-interface proof. `state` and `reason` are closed sets; configured interface names, route destinations, node addresses, and other host/Kubernetes values are never labels. Notable bounded reasons include `no_remote_topology_evidence`, `node_set_too_large`, `requirement_set_too_large`, and `datapath_update_failed`. |
 | `ferrum_node_agent_ingress_interface_configured_interfaces`, `ferrum_node_agent_ingress_interface_expected_interfaces` | Bounded counts for the explicit operator set and the complete route-derived set. Names are deliberately omitted. |
 | `ferrum_node_agent_ingress_interface_family_required{family}`, `ferrum_node_agent_ingress_interface_family_covered{family}` | Closed `ipv4`/`ipv6` gauges showing which families the observed remote PodCIDRs require and whether the current topology proof covers them. |
@@ -178,10 +178,10 @@ BPF map read are gated behind `#[cfg(all(feature = "ebpf", target_os = "linux"))
 >   On a node that fails the kernel/cgroup/bpffs probe the `-ebpf` pod does **not**
 >   silently degrade to the mock backend: `run()` hands off to `handle_fallback`,
 >   whose default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail` returns an error and the
->   pod **exits** (crash-loops). The only continuing fallback is the explicit
->   `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, which switches to host iptables
->   capture (not the mock) and requires a runtime image with `/bin/sh` +
->   `iptables`/`ip6tables` — see [Kernel fallback](#kernel-fallback). (The mock
+>   pod **exits** (crash-loops). There is no continuing fallback: the deprecated
+>   `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` only removes stale Ferrum host
+>   capture rules an earlier release left behind and then exits the same way —
+>   see [Kernel fallback](#kernel-fallback). (The mock
 >   backend is only ever selected by a build *without* `--features ebpf`, e.g. the
 >   default image, never by the `-ebpf` image on a bad kernel.) **Release
 >   gating:** the default `:<tag>` image and the per-platform binary assets
@@ -209,8 +209,8 @@ BPF map read are gated behind `#[cfg(all(feature = "ebpf", target_os = "linux"))
 >   for the paths that shell out: the Ambient UDP capture lifecycle, the
 >   NodeWaypoint UDP/DTLS Service-path steering enabled by
 >   `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true` (the mesh chart
->   selects this tag automatically for both), and
->   `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`. It is **not distroless**, has a
+>   selects this tag automatically for both), and the stale-rule removal of the
+>   deprecated `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`. It is **not distroless**, has a
 >   package manager, and runs as **root**, so prefer `-ebpf` wherever the tool
 >   contract is not required.
 >   Its manifests are published by `docker-ebpf-tools-manifest`, which `needs:`
@@ -425,9 +425,8 @@ netns and `SYS_ADMIN`/`SYS_PTRACE` for `setns(CLONE_NEWNET)` — plus **`NET_ADM
 to install the in-netns `iptables`/`ip` TPROXY rules and to bind the
 `IP_TRANSPARENT` capture and reply sockets, and `iptables`/`ip6tables`/`ip`/`sh`
 present in the proxy image. Its rules live **only** inside each pod netns; the
-node-agent's own host-netns iptables fallback emits none (there is no
-host-netns-safe `addrtype` direction discriminator, and the node-agent has no UDP
-listener to serve them).
+node-agent installs no host-netns iptables rules at all (its deprecated
+`iptables` fallback only removes stale ones, issue #7851).
 
 ### Host-network UDP capture placement (issue #3288)
 
@@ -1132,7 +1131,11 @@ node-agent resolve `Node.metadata.uid` with a bounded `get nodes` and publish
 into both DaemonSets and fails rendering if `nodeAgent.env` tries to override
 either; it grants the identity `nodes: get` only when Ambient UDP needs the API
 and an explicit UID is absent (ingress-topology monitoring retains its own
-broader read verbs when independently required). A published record is honoured only while
+broader read verbs when independently required). The node-agent matches that
+grant: only the Ambient topology (`FERRUM_MESH_TOPOLOGY=ambient`) resolves and
+publishes the identity. NodeWaypoint publishes the pod registry too but makes no
+Node API call; at startup it only removes an identity file an earlier Ambient
+incarnation may have left (issue #7820). A published record is honoured only while
 the boot id it recorded is this incarnation's. A transient API, RBAC, or
 publication failure does not freeze that absence for the life of the process:
 the node-agent retries and revalidates on its existing enrollment-retry cadence
@@ -1778,12 +1781,10 @@ UDP-readiness and redirect updates); only teardown blockers (pod-IP, probe-port
 and cgroup map removals, program detach) survive until their retry succeeds,
 so a removed pod cannot pin the node in `partially_attached`.
 
-This does **not** remove the node-global iptables fallback: that path exists for
-kernels which cannot run eBPF at all
-(`FERRUM_NODE_AGENT_FALLBACK_MODE=iptables`, see *Kernel Fallback* below) and is
-a separate concern from the covered eBPF path. What changes is that an
-eBPF-capable node no longer has to accept node-global REDIRECT semantics to get
-an inbound capture path.
+An eBPF-capable node therefore never needs node-global REDIRECT semantics to get
+an inbound capture path. (The node-global host iptables fallback for kernels
+that cannot run eBPF at all was withdrawn in issue #7851; see *Kernel Fallback*
+below.)
 
 Like the rest of the in-netns datapath this is Linux-only and gated by
 live-kernel CI. The required `ebpf-live` job:
@@ -1852,14 +1853,14 @@ The node agent probes the kernel once at startup (see `KernelProbeResult::suppor
 
 1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs).
 2. cgroup v2 mounted at `FERRUM_NODE_AGENT_CGROUP_ROOT` (default `/sys/fs/cgroup`).
-3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths).
+3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths). The probe checks the filesystem type (`statfs` magic `BPF_FS_MAGIC`), not just that the directory exists: where bpffs is not mounted, `/sys/fs/bpf` is still a plain sysfs directory, and the probe reports `bpffs_missing` (issue #7817).
 
 If any prerequisite is missing, the node agent fails fast by default. It logs the first-failing prerequisite as `degradation_reason`, sets `ferrum_mesh_node_topology_degraded{reason="<...>"}` to `1`, sets `ferrum_node_agent_capture_state{state="unavailable"}` to `1`, and exits. `FERRUM_NODE_AGENT_FALLBACK_MODE` controls the behaviour:
 
 | Value | Behaviour |
 |---|---|
 | `fail` (default) | Refuse to start, surface the kernel deficiency in the error log, and exit. This matches the published distroless `-ebpf` image, which includes `ip` for the supported eBPF path but deliberately omits a shell and `iptables`/`ip6tables`. |
-| `iptables` | Apply host iptables capture rules and continue serving. This requires a runtime image that includes `/bin/sh`, `iptables`, and `ip6tables` when IPv6 capture is enabled — use the published `:<tag>-ebpf-tools` variant, or your own equivalent. The gauge records the reason; pod-level eBPF enrollment is skipped. Existing pods that were enrolled before degradation keep working until the next reconcile; new pods rely on the iptables capture path. |
+| `iptables` | **Deprecated; no longer keeps the node serving** (issue #7851). The node-agent runs `hostNetwork: true`, and the host iptables capture this mode used to install redirected every host-originated TCP connection (kubelet, container runtime, loopback, the agent's own probes) to `:15001` and every inbound one to `:15006`, ports no host-netns listener serves, which cut the node off. It now removes any Ferrum host capture rules (`FERRUM_MESH_*` nat/mangle chains, the fwmark rule and route) an earlier release left behind, then refuses startup exactly like `fail`. The removal runs first on every start with this value, before the admin listeners and the kernel probe, so a startup error cannot skip it and a node whose probe now passes is cleaned too (the agent then starts normally). It deletes the two host TCP jumps under every iptables backend the image ships (`iptables`, `iptables-legacy`, `iptables-nft` and the `ip6tables` counterparts), because an earlier image may have used a different backend, and it fails with a warning unless each backend answers that the jumps are gone or an address family (`iptables` or `ip6tables`) has no tool at all. It runs with the agent's own capabilities, the same ones the old install had, and only after the node-agent configuration parses. Removal needs `/bin/sh` and `iptables` (the `:<tag>-ebpf-tools` variant); without them it is skipped with a warning. Every node with this value logs a deprecation warning at startup. |
 
 Suggested remediations by reason label:
 
@@ -1874,7 +1875,7 @@ Suggested remediations by reason label:
 In a cluster with heterogeneous kernels, the recommended pattern is:
 
 1. Deploy the node-agent DaemonSet to every node with the default `FERRUM_NODE_AGENT_FALLBACK_MODE=fail`; degraded nodes stay NotReady and the startup error identifies the remediation reason.
-2. If you intentionally want degraded nodes to keep routing while kernels are upgraded, run a node-agent image that includes `/bin/sh`, `iptables`, and `ip6tables` — the published `:<tag>-ebpf-tools` variant, or your own equivalent — then set `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` for those nodes.
+2. There is no way to keep capture running on a degraded node. `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` is deprecated and refuses like `fail` (issue #7851). A node where an earlier release ran it normally lost its host rules on the agent's shutdown cleanup; if that agent crashed instead, the upgraded agent with `iptables` and the `:<tag>-ebpf-tools` image removes the leftover rules on its first start, after which you can return to `fail`.
 3. The admission webhook (`FERRUM_MODE=injector`) applies one cluster-wide `FERRUM_MESH_CAPTURE_MODE`; it has no per-node selector, so it cannot give only pods on degraded nodes iptables init containers. Keep workloads that require capture off degraded nodes (for example with node affinity) until those nodes are upgraded.
 
 The mesh control plane is not changed by node-level degradation: slice apply, `mesh_authz`, `workload_metrics`, and HBONE all continue to function as ambient. Only the per-pod capture mechanism on the affected node changes.
@@ -1980,11 +1981,12 @@ The CNI plugin and the kube-rs watcher feed the same enrollment path, and the wa
 
 > **Availability is a different question, and the answer is a hard dependency.** Installing the chained conflist puts `ferrum-cni` in the ADD path of **every** pod on the node. `ferrum-cni` fails **closed** when it cannot reach the node-agent: a missing socket, a crash-looping or absent node-agent, or an IPC error makes ADD return a CNI error, and kubelet leaves the pod in `ContainerCreating`. So while `nodeAgent.cni.enabled=true`, node-agent availability is a **node-wide pod-creation dependency**, not an optimization. This is the deliberate capture-race posture — passing ADD through unenrolled would silently start a pod outside the mesh — but it must be operated as a dependency.
 >
-> Three mechanisms bound the blast radius, and none of them is optional reading before you enable this:
+> Four mechanisms bound the blast radius, and none of them is optional reading before you enable this:
 >
 > - **CNI 1.1 STATUS** lets a 1.1.0 runtime observe that Ferrum cannot service ADD before it tries (see below). It is informational: per spec it does not stop ADD.
 > - **Automatic rollback** (`nodeAgent.cni.rollback`, on by default) removes this pod's own CNI artifacts if the node-agent never reaches CNI readiness, so a broken install degrades to watcher-only enrollment instead of a node-wide outage.
 > - **Uninstall** (`nodeAgent.cni.uninstall`, on by default) removes the chain from every node during `helm uninstall`, before the socket disappears.
+> - **Turning CNI off** (`nodeAgent.cni.cleanupWhenDisabled`, `auto` by default) removes the chain when a `helm upgrade` sets `nodeAgent.cni.enabled=false` (issue #7853). An upgrade fires no pre-delete hook, so while CNI is off the node-agent runs `ferrum-cni uninstall` as the `ferrum-cni-disabled-cleanup` init container on every node before it starts; it removes only artifacts whose ownership marker names this release and is a no-op on a node without them. `auto` renders it only when the installed node-agent DaemonSet still has the CNI installer or this cleanup step (it uses `lookup`, so `helm template` and client-side dry runs render nothing), and keeps it on later upgrades so a node that was down during the rollout is still cleaned; set `never` to drop it once every node is clean. While it is rendered, the `helm uninstall` cleanup hook is rendered too. Set `always` if CNI was turned off with an earlier chart that left the chain behind, or under a GitOps tool that cannot `lookup`. The cleanup uses the host paths and conflist name of the installed installer when `lookup` finds it, so renaming them in the same upgrade still cleans where the chain was installed. Only this release's DaemonSet counts (Helm's release-name and release-namespace annotations), and a fresh install never reads one. **Order matters:** only the node-agent removes the chain, so turn CNI off first, wait until the node-agent has rolled out on every node (including tainted or cordoned ones that ran the installer), and only then set `nodeAgent.enabled=false`. Setting both in one upgrade removes the node-agent with the chain still in place; the chart does not refuse that, so recover with "Recovering a node". If a conflist at `confFileName` is not Ferrum's, the init container fails and keeps the node-agent pod in `Init`: inspect the file ("Recovering a node").
 >
 > A node-agent that crash-loops *after* it was once ready is **not** rolled back automatically — see "Recovering a node" for the manual path.
 
@@ -2015,7 +2017,7 @@ STATUS reports whether that node-agent + Kubernetes API dependency is ready for 
 - **Valid attachments.** The runtime supplies the CNI 1.1 `cni.dev/valid-attachments` field as `(containerID, ifname)` tuples. Ferrum requires the reserved field even when the list is empty, bounds ingestion (attachment count, field length, safe character set), and rejects omitted, misspelled, hostile, or path-like input before reconciliation.
 - **Ownership.** Successful CNI ADD records Ferrum ownership of that attachment in memory and, when the CNI listener is enabled, in a crash-safe durable file beside the configured CNI socket (filename `cni-owned-attachments.<socket-digest>.v2` under the socket parent, typically `/var/run/ferrum/`). Each durable record stores the `(network name, containerID, ifname) -> pod UID` identity plus a bounded cleanup snapshot (attached proof, pod IPs, cgroup map keys, probe ports, inbound redirect scope) so GC can tear down Ferrum-owned eBPF state after a process restart when live `pod_states` is empty. A detached snapshot is not a valid production ownership claim and is rejected during both decode and encode, so it cannot suppress persisted map/rule cleanup. GC is authoritative only for the named CNI network and removes only its Ferrum-owned attachments absent from that network's valid set. A pod with another valid or differently-scoped Ferrum claim keeps its shared capture state. Watcher-only enrollments and other node-agent generations are never swept. Ordinary IP/map updates refresh the durable cleanup snapshot, while a watcher-detected sandbox/veth replacement retires the prior attachment claim after old-generation teardown rather than transferring that claim to the replacement. On node-agent restart, well-formed durable records are rehydrated before GC can act, and GC remains retryable until the initial Kubernetes pod relist completes; malformed, oversized, truncated, non-regular, hard-linked, symlinked, or path-like durable state is **rejected** and fails closed (GC errors without sweeping, ADD cannot record ownership, and STATUS fails) without echoing raw hostile identifiers; rejection is never re-read and clears only when the store is repaired and the node-agent restarts. A filesystem I/O failure while loading leaves the store **unavailable** with the same fail-closed effect, but the load is retried on each subsequent CNI request, so a transient read error recovers without a restart. ADD that cannot durably persist an ownership claim returns an error and does not leave a false in-memory GC claim (kubelet may retry). Durable ownership is cleared only after removal-blocking cleanup succeeds (including backend detach and map/rule teardown driven from the rehydrated snapshot); a durable-update failure retains ownership for retry and must not report success for that clear.
 - **Idempotency / partial failure.** Repeat GC with the same valid set is a no-op success once every stale Ferrum-owned attachment is fully cleaned. When ownership refresh or BPF/rule/map teardown leaves removal-blocking state for one stale UID, GC fences that UID and retains its ownership (including durable state), continues reconciling independent stale UIDs, then reports the incomplete work. A later GC re-drives the pending-removal retry path until cleanup is complete. Rehydrated ownership after a process crash carries the cleanup snapshot needed to detach and clear stale eBPF maps/rules; GC never reports success merely because live `pod_states` is empty.
-- **Explicit iptables fallback.** The node-global `FERRUM_NODE_AGENT_FALLBACK_MODE=iptables` path has no per-pod eBPF backend or pod watcher. Its CNI passthrough therefore fails ADD/CHECK/STATUS/GC until the fallback rules are fully installed (DEL remains an idempotent no-op). After readiness, STATUS reflects installed node-global capture rather than the eBPF path's pod-relist/API probe because fallback ADD has no per-pod metadata dependency. GC succeeds only when the socket-bound durable ownership file has no stale record for the requested network. A stale record from an earlier eBPF generation is retained and GC returns an error until an eBPF-capable generation can perform the exact teardown; fallback never reports that state reconciled or discards its ownership proof.
+- **Kernel fallback.** A node that fails the eBPF kernel probe refuses node-agent startup in both `FERRUM_NODE_AGENT_FALLBACK_MODE` values, so no listener serves the CNI socket there: with the chained conflist installed, ADD on that node fails closed until the node is upgraded (DEL still returns empty success). Releases before issue #7851 ran a CNI passthrough under the `iptables` fallback; that passthrough is gone with the fallback's host capture.
 
 ### Install steps
 
@@ -2051,7 +2053,7 @@ The Helm chart sets `owner` to `<release namespace>/<release name>` — stable a
 |---|---|---|---|
 | Ferrum-owned, owner matches | removed | removed after its digest matches the manifest | 0 |
 | Already cleaned | absent | absent | 0 |
-| Owned by a different release / generation | retained | retained | 0 |
+| Owned by a different release / generation (when `EXPECTED_OWNER` / `EXPECTED_GENERATION` is set) | retained | retained | 0 |
 | Present but carries no Ferrum marker | retained | retained (still referenced) | **1** |
 | Symlink, hard link, non-regular file, or oversized | retained | retained | **1** for the conflist |
 | Manifest lost or corrupt | removed (the in-file marker is sufficient) | retained (provenance unproven) | 0 |
@@ -2158,12 +2160,25 @@ Symptom: pods on a node stick in `ContainerCreating` with a CNI error mentioning
    cat /etc/cni/net.d/00-ferrum.conflist
    cat /etc/cni/net.d/.ferrum-cni-owned.marker
    ```
-2. Remove the chain. Preferred, because it validates ownership before touching anything:
+   Note the `owner` value: the conflist's `ferrum-cni` plugin entry and the
+   marker both carry it, as `<release namespace>/<release name>` for a Helm
+   install (the `OWNER_ID` you chose for a manual install). Check that it is the
+   release you are recovering. If it names another release, stop: that chain
+   is not yours to remove.
+2. Remove the chain. Preferred, because it checks the Ferrum marker and, with
+   `EXPECTED_OWNER` set, the owner before touching anything:
    ```bash
+   EXPECTED_OWNER=<owner from step 1> \
    HOST_CONF_DIR=/etc/cni/net.d HOST_BIN_DIR=/opt/cni/bin \
    CONF_FILE_NAME=00-ferrum.conflist \
    ferrum-cni uninstall
    ```
+   Always set `EXPECTED_OWNER`. Without it `ferrum-cni uninstall` removes any
+   Ferrum-marked chain and its binary whichever release installed them, so on a
+   node shared by two Ferrum releases (for example during a blue/green mesh
+   migration) it can break the other release's pod networking. With it, a chain
+   owned by another release is retained and reported, and the command still
+   exits 0.
    If the binary is not usable, delete **only** the generated conflist by hand:
    ```bash
    rm /etc/cni/net.d/00-ferrum.conflist
@@ -2183,7 +2198,7 @@ replacement.
 
 ### Fallback semantics
 
-- **Default disabled.** `nodeAgent.cni.enabled=false` (chart) / `FERRUM_NODE_AGENT_CNI_ENABLED=false` (env) keeps the kube-rs watcher as the sole enrollment path. Existing operators upgrade with zero behavior change.
+- **Default disabled.** `nodeAgent.cni.enabled=false` (chart) / `FERRUM_NODE_AGENT_CNI_ENABLED=false` (env) keeps the kube-rs watcher as the sole enrollment path. Existing operators upgrade with zero behavior change. Returning to it from `enabled=true` removes the chain through `nodeAgent.cni.cleanupWhenDisabled` (see the dependency note above); setting `FERRUM_NODE_AGENT_CNI_ENABLED=false` by hand outside the chart does not, so run `ferrum-cni uninstall` on each node ("Recovering a node").
 - **Enabled but UDS unreachable.** If the listener cannot establish or keep its socket (for example a permission error on the parent dir, or a bind or publication failure), the node-agent logs `error!`, runs its normal shutdown cleanup, and exits nonzero so the DaemonSet restarts it; it does not keep running and reporting Ready without a listener. Another live generation holding the ownership lock is not a failure: the new process waits for that owner to exit and then takes the socket over. Stale socket files from crashed owners are recovered only after the new process acquires that lock. While no listener serves the socket, the CNI binary on the host fails **every** kubelet ADD on that node with `IpcFailed`, so new pods stick in `ContainerCreating` — the watcher path still reconciles pods that already have a sandbox, but it cannot create one. kubelet DEL still completes (empty success) so terminating pods are not stranded; stale Ferrum state is reclaimed by GC and node-agent sweeps once the daemon returns. If this happens during initial pod startup the rollback watcher removes the chain once its readiness budget expires; if it happens after the node-agent was once ready, recovery is manual ("Recovering a node").
 - **CNI plugin installed but node-agent not running.** Same effect as above, and the watcher path is irrelevant because the node-agent process is absent. If the pod never became ready in the first place, the rollback watcher unchains the node automatically.
 - **CNI plugin enabled, node-agent running, watcher disabled.** Not a supported configuration. The watcher is the source of truth for enrollment; the CNI hook only acknowledges sandbox-setup events to close the race window.

@@ -1122,7 +1122,7 @@ fn lease_deadline(now: UtcTimestamp, ttl: Duration) -> UtcTimestamp {
 ///
 /// The error names the rule, never the value: the id is operator-supplied text
 /// that flows into logs and shared state.
-fn validate_instance_id(raw: &str) -> Result<String, String> {
+pub fn validate_instance_id(raw: &str) -> Result<String, String> {
     if raw.is_empty() {
         return Err("must not be empty".to_string());
     }
@@ -1136,7 +1136,8 @@ fn validate_instance_id(raw: &str) -> Result<String, String> {
         character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | ':')
     };
     if !raw.chars().all(permitted) {
-        return Err("must contain only ASCII letters, digits, '-', '_', '.', or ':'".to_string());
+        // Backticks, not quotes: startup diagnostics withhold quoted spans.
+        return Err("must contain only ASCII letters, digits, `-`, `_`, `.`, or `:`".to_string());
     }
     Ok(raw.to_string())
 }

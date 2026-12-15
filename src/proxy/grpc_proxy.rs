@@ -261,6 +261,16 @@ pub enum GrpcBody {
         /// request-trailer boundary `UploadSource` applies
         /// (`crate::proxy::body::strip_configured_credential_trailer_frame`).
         trailer_credential_header_names: Option<Arc<Vec<String>>>,
+        /// True while hyper's latest poll of this body found no frame: the
+        /// backend transport has taken everything the client sent and is
+        /// waiting on the CLIENT's upload, not holding unsent data of its own
+        /// (hyper's HTTP/2 pipe polls the body first and reserves flow-control
+        /// capacity for the frame it got afterwards). Read when the
+        /// response-header bound fires, so a header timeout on a request whose
+        /// upload is still open is not charged to the backend. `None` when a
+        /// gateway-owned upload pump carries the body: the pump's own evidence
+        /// (`UploadPumpJoin::client_upload_stalled`) is read instead.
+        client_wait: Option<Arc<AtomicBool>>,
     },
     /// Streaming body sourced from a channel rather than a hyper `Incoming`.
     ///
@@ -304,7 +314,28 @@ pub enum GrpcBody {
         /// `RequestContext.grpc_request_messages_observed`.
         grpc_messages: Option<Arc<AtomicU64>>,
         grpc_scanner: Option<crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner>,
+        /// Same evidence as [`GrpcBody::Streaming::client_wait`], always
+        /// present: no gateway-owned upload pump feeds a channel body. It
+        /// says only that this body found the queue empty; the dispatcher
+        /// also requires the channel's producer to be waiting on the client
+        /// (`proxy_grpc_request_streaming_channel`'s `reader_waiting`), so a
+        /// frame queued but not yet polled, or an upload the producer has
+        /// already finished, never reads as a client stall.
+        client_wait: Arc<AtomicBool>,
     },
+}
+
+impl GrpcBody {
+    /// The streaming upload's "transport is waiting on the client" evidence.
+    /// `None` for a buffered body, and for a streaming body a gateway-owned
+    /// upload pump carries (the pump keeps that evidence itself).
+    pub(crate) fn client_wait_flag(&self) -> Option<Arc<AtomicBool>> {
+        match self {
+            GrpcBody::Streaming { client_wait, .. } => client_wait.as_ref().map(Arc::clone),
+            GrpcBody::Channel { client_wait, .. } => Some(Arc::clone(client_wait)),
+            _ => None,
+        }
+    }
 }
 
 /// Terminal error of a native-gRPC streaming upload cut by the client RPC
@@ -412,6 +443,7 @@ impl http_body::Body for GrpcBody {
                 auth_deadline,
                 rpc_deadline,
                 trailer_credential_header_names,
+                client_wait,
                 ..
             } => {
                 if let Some(deadline) = auth_deadline
@@ -451,6 +483,15 @@ impl http_body::Body for GrpcBody {
                         other => break other,
                     }
                 };
+                // Single writer (this body), so a relaxed load reads its own
+                // last store; store only on change, so a flowing upload pays a
+                // load per poll and nothing else.
+                if let Some(flag) = client_wait.as_ref() {
+                    let waiting = polled.is_pending();
+                    if flag.load(Ordering::Relaxed) != waiting {
+                        flag.store(waiting, Ordering::Release);
+                    }
+                }
                 match polled {
                     Poll::Ready(Some(Ok(frame))) => {
                         if let Some(data) = frame.data_ref() {
@@ -531,6 +572,7 @@ impl http_body::Body for GrpcBody {
                 frontend_failure_relayed,
                 grpc_messages,
                 grpc_scanner,
+                client_wait,
                 ..
             } => {
                 if *cancelled_terminal {
@@ -567,6 +609,15 @@ impl http_body::Body for GrpcBody {
                 // cross the backend boundary. If the queue is pending, the
                 // response-side shutdown also wakes the pump, whose sender
                 // drop wakes this receiver.
+                //
+                // `client_wait` is cleared before the poll: taking a frame
+                // frees queue capacity, so the reader can be back on the
+                // client before this poll returns it. Single writer (this
+                // body), so a relaxed load reads its own last store and a poll
+                // that follows a ready one writes nothing.
+                if client_wait.load(Ordering::Relaxed) {
+                    client_wait.store(false, Ordering::Release);
+                }
                 let next_frame = loop {
                     match receiver.poll_recv(cx) {
                         // Never relay a zero-length DATA frame to the backend
@@ -576,6 +627,16 @@ impl http_body::Body for GrpcBody {
                         other => break other,
                     }
                 };
+                if next_frame.is_pending() {
+                    client_wait.store(true, Ordering::Release);
+                    // A frame queued between the empty poll above and the
+                    // store must not leave the flag set: re-check the queue
+                    // (the waker is registered, so that frame is taken on the
+                    // next poll).
+                    if !receiver.is_empty() {
+                        client_wait.store(false, Ordering::Release);
+                    }
+                }
                 if cancelled.load(Ordering::Acquire) {
                     *cancelled_terminal = true;
                     return Poll::Ready(Some(Err(
@@ -830,6 +891,13 @@ pub struct GrpcConnectionPool {
     /// gateway (`frontend_affinity`). Per pool rather than process-global, so
     /// separate gateways and in-process tests never share balance state.
     frontend_slots: Arc<crate::proxy::frontend_affinity::SlotTable>,
+    /// Per-gateway debug counters proving whether native gRPC dispatches used
+    /// the direct `Prebuilt` passthrough lane or a `Materialized` header map.
+    /// Compiled out in release builds.
+    #[cfg(debug_assertions)]
+    pub(crate) streaming_prebuilt_dispatches: Arc<AtomicU64>,
+    #[cfg(debug_assertions)]
+    pub(crate) materialized_dispatches: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -928,6 +996,10 @@ impl GrpcConnectionPool {
             shard_create_backoff: Arc::new(ShardCreateBackoff::new(shards)),
             shard_fills: Arc::new(DashMap::with_shard_amount(shards)),
             frontend_slots: Arc::new(crate::proxy::frontend_affinity::SlotTable::new()),
+            #[cfg(debug_assertions)]
+            streaming_prebuilt_dispatches: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            materialized_dispatches: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -3112,10 +3184,12 @@ pub(crate) fn grpc_admission_status_from_maps(
 /// retaining HTTP 200 as the transport status.
 ///
 /// Buffered collection joins duplicate `grpc-status` occurrences with LF (see
-/// [`collect_buffered_grpc_trailers`]). Prefer the first valid numeric
-/// occurrence — the same rule gRPC-Web trailer-frame emission uses — and reject
-/// CR-bearing fields so a hostile value cannot inject an additional logical
-/// status line into the parse of a single joined field.
+/// [`collect_buffered_grpc_trailers`]). Prefer the first numeric occurrence and
+/// reject CR-bearing fields so a hostile value cannot inject an additional
+/// logical status line into the parse of a single joined field. This parse is
+/// looser than the gRPC-Web trailer frame, which also refuses non-printable
+/// occurrences: a translated gRPC-Web response records the frame's own status
+/// ([`crate::plugins::grpc_web::translated_trailer_frame_grpc_status`]), #7811.
 pub(crate) fn grpc_status_from_maps(
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
@@ -3145,8 +3219,8 @@ pub(crate) fn parse_grpc_status_value(status: &str) -> u32 {
 
 /// Parse a possibly LF-joined `grpc-status` field from the buffered string map.
 fn parse_grpc_status_joined_value(status: &str) -> u32 {
-    // Match gRPC-Web trailer-frame encoding: CR is never part of the LF-join
-    // representation, so its presence means a hostile/malformed field.
+    // CR is never part of the LF-join representation, so its presence means a
+    // hostile/malformed field.
     if status.contains('\r') {
         return u32::MAX;
     }
@@ -5356,13 +5430,58 @@ pub async fn proxy_grpc_request_from_bytes(
 /// connection — the SAME transport the H3 bridge uses — instead of being
 /// limited to the direct-dial pool. The request body is consumed on the wire
 /// here, so this entry is never replayable and its caller never retries it.
+/// Crate-sealed wrapper around an already-built direct-transport gRPC
+/// `HeaderMap` produced by [`crate::proxy::build_direct_grpc_passthrough_headers`].
+///
+/// Keeping construction `pub(crate)` prevents external callers from supplying
+/// an unsanitized `HeaderMap` directly to [`proxy_grpc_request_streaming`];
+/// `proxy_grpc_streaming_dispatch` also enforces at runtime that prebuilt
+/// headers are only accepted for [`GrpcDispatchTransport::Direct`].
+#[derive(Debug)]
+pub struct DirectGrpcPrebuiltHeaders(hyper::HeaderMap);
+
+impl DirectGrpcPrebuiltHeaders {
+    #[inline]
+    pub(crate) fn new(headers: hyper::HeaderMap) -> Self {
+        Self(headers)
+    }
+
+    #[inline]
+    pub(crate) fn as_header_map(&self) -> &hyper::HeaderMap {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> hyper::HeaderMap {
+        self.0
+    }
+}
+
+/// Request-header source for [`proxy_grpc_request_streaming`].
+pub enum GrpcStreamingRequestHeaders<'a> {
+    /// Merge the materialized plugin/proxy map on top of the inbound request's
+    /// wire headers and run [`merge_proxy_headers_and_strip_for_grpc`].
+    Materialized(&'a HashMap<String, String>),
+    /// Already-built outbound gRPC `HeaderMap` produced directly from a
+    /// passthrough view with gateway-owned forwarding headers regenerated,
+    /// hop-by-hop headers stripped, and `te: trailers` present (Direct
+    /// transport only).
+    Prebuilt(DirectGrpcPrebuiltHeaders),
+}
+
+impl<'a> From<&'a HashMap<String, String>> for GrpcStreamingRequestHeaders<'a> {
+    fn from(headers: &'a HashMap<String, String>) -> Self {
+        Self::Materialized(headers)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_grpc_request_streaming(
     req: Request<Incoming>,
     proxy: &Proxy,
     backend_url: &str,
     transport: &GrpcDispatchTransport<'_>,
-    proxy_headers: &HashMap<String, String>,
+    proxy_headers: impl Into<GrpcStreamingRequestHeaders<'_>>,
     max_grpc_recv_size_bytes: usize,
     body_size_exceeded: Arc<AtomicBool>,
     upload_observer: Option<Arc<dyn GrpcUploadTerminationObserver>>,
@@ -5415,12 +5534,17 @@ pub async fn proxy_grpc_request_streaming(
         upload_observer,
         grpc_messages,
         grpc_scanner,
+        // Evidence for the response-header bound, only when no pump carries
+        // the upload (a pump keeps its own).
+        client_wait: upload_pump
+            .is_none()
+            .then(|| Arc::new(AtomicBool::new(false))),
         trailer_credential_header_names,
     };
     proxy_grpc_streaming_dispatch(
         parts.method,
         parts.headers,
-        proxy_headers,
+        proxy_headers.into(),
         grpc_body,
         proxy,
         backend_url,
@@ -5437,6 +5561,7 @@ pub async fn proxy_grpc_request_streaming(
         upload_pump,
         body_write_timeout,
         auth,
+        None,
     )
     .await
 }
@@ -5456,6 +5581,11 @@ pub async fn proxy_grpc_request_streaming(
 /// a backend request-body error, `body_bytes_forwarded` counts only DATA
 /// frames yielded across that boundary, and `body_frontend_failure_relayed` is
 /// set when the body hands a frontend upload failure to hyper.
+/// `reader_waiting` is the producer's evidence for the response-header bound:
+/// `true` only while the task feeding `receiver` is waiting on the CLIENT for
+/// its next DATA or trailers. A header bound that fires while it and the body's
+/// own [`GrpcBody::Channel::client_wait`] both read `true` is the client's
+/// timeout.
 #[allow(clippy::too_many_arguments)]
 pub async fn proxy_grpc_request_streaming_channel(
     method: hyper::Method,
@@ -5475,6 +5605,7 @@ pub async fn proxy_grpc_request_streaming_channel(
     held_frontend_upload: &mut Option<GrpcBody>,
     grpc_request_messages: Option<Arc<AtomicU64>>,
     auth: Option<&crate::proxy::RequestAuthLifetimePlan>,
+    reader_waiting: Arc<AtomicBool>,
 ) -> Result<GrpcResponseKind, GrpcProxyError> {
     let (grpc_messages, grpc_scanner) = match grpc_request_messages {
         Some(messages) => (
@@ -5497,11 +5628,12 @@ pub async fn proxy_grpc_request_streaming_channel(
         upload_observer,
         grpc_messages,
         grpc_scanner,
+        client_wait: Arc::new(AtomicBool::new(false)),
     };
     proxy_grpc_streaming_dispatch(
         method,
         headers,
-        proxy_headers,
+        GrpcStreamingRequestHeaders::Materialized(proxy_headers),
         grpc_body,
         proxy,
         backend_url,
@@ -5513,6 +5645,7 @@ pub async fn proxy_grpc_request_streaming_channel(
         None,
         None,
         auth,
+        Some(reader_waiting),
     )
     .await
 }
@@ -5787,12 +5920,14 @@ fn grpc_dispatch_authorization_expired(
 /// applies the per-route Host override, sends to the gRPC pool with the
 /// streaming-aware timeout, and returns the live streaming response. One core
 /// keeps the two paths from drifting on header handling, timeout policy, or
-/// size-overflow classification.
+/// size-overflow classification. `channel_reader_waiting` is the channel
+/// producer's "waiting on the client" evidence (`None` for an `Incoming`
+/// body, whose own flag is polled on the transport's task).
 #[allow(clippy::too_many_arguments)]
 async fn proxy_grpc_streaming_dispatch(
     method: hyper::Method,
-    mut headers: hyper::HeaderMap,
-    proxy_headers: &HashMap<String, String>,
+    headers: hyper::HeaderMap,
+    proxy_headers: GrpcStreamingRequestHeaders<'_>,
     grpc_body: GrpcBody,
     proxy: &Proxy,
     backend_url: &str,
@@ -5804,6 +5939,7 @@ async fn proxy_grpc_streaming_dispatch(
     mut upload_pump: Option<crate::proxy::upload_pump::UploadPumpJoin>,
     body_write_timeout: Option<hyper::ext::Http2BodyWriteTimeout>,
     auth: Option<&crate::proxy::RequestAuthLifetimePlan>,
+    channel_reader_waiting: Option<Arc<AtomicBool>>,
 ) -> Result<GrpcResponseKind, GrpcProxyError> {
     // Build headers: merge plugin/proxy headers on top of the inbound
     // request's headers, then run the gRPC-specific strip on the union.
@@ -5811,9 +5947,26 @@ async fn proxy_grpc_streaming_dispatch(
     // path and `proxy_grpc_request_core` cannot drift, and so neither
     // can call the steps in the wrong order. See `proxy::headers` for
     // why merging FIRST is required and why `te: trailers` is
-    // synthesised at the end.
-    let proxy_headers = transport.proxy_headers_for_dispatch(proxy_headers);
-    merge_proxy_headers_and_strip_for_grpc(&mut headers, proxy_headers.as_ref());
+    // synthesised at the end. On the direct passthrough fast path, the
+    // caller already constructed the sanitized outbound `HeaderMap`
+    // directly from the wire view without materializing a `HashMap`.
+    let mut headers = match proxy_headers {
+        GrpcStreamingRequestHeaders::Materialized(proxy_headers) => {
+            let mut headers = headers;
+            let proxy_headers = transport.proxy_headers_for_dispatch(proxy_headers);
+            merge_proxy_headers_and_strip_for_grpc(&mut headers, proxy_headers.as_ref());
+            headers
+        }
+        GrpcStreamingRequestHeaders::Prebuilt(prebuilt) => {
+            if !matches!(transport, GrpcDispatchTransport::Direct(_)) {
+                *held_frontend_upload = Some(grpc_body);
+                return Err(GrpcProxyError::Internal(
+                    "prebuilt passthrough gRPC headers require direct transport".to_string(),
+                ));
+            }
+            prebuilt.into_inner()
+        }
+    };
 
     // Bind the request line to the selected transport BEFORE the Host sync,
     // mirroring `proxy_grpc_request_core` (issue #3284). Direct parses
@@ -5918,6 +6071,9 @@ async fn proxy_grpc_streaming_dispatch(
     // defers the call to its first poll. A client RPC deadline or
     // authorization lifetime that elapsed while the sender was acquired is
     // therefore refused here, with nothing handed over.
+    // Read when the response-header bound fires; the body itself moves into
+    // hyper's pipe below.
+    let client_wait = grpc_body.client_wait_flag();
     let grpc_body = dispatch_bounds.admit_upload_handoff(auth, grpc_body, held_frontend_upload)?;
     let mut backend_req = Request::new(grpc_body);
     *backend_req.method_mut() = method;
@@ -6033,31 +6189,71 @@ async fn proxy_grpc_streaming_dispatch(
         &handed_to_backend,
         protocol_send_wait,
     );
-    let response =
-        match crate::proxy::await_upload_write_watermark_first(send_wait, upload_pump.as_mut())
-            .await
-        {
-            Ok(result) => result?,
-            Err(()) => {
-                if let Some(pump) = upload_pump.take() {
-                    pump.cancel_and_join().await;
-                }
-                if body_size_exceeded.load(Ordering::Acquire) {
-                    return Err(GrpcProxyError::ResourceExhausted(format!(
-                        "gRPC request payload size exceeds maximum of {} bytes",
-                        max_grpc_recv_size_bytes
-                    )));
-                }
-                warn_sampled!(
-                    watermark_ms = proxy.backend_write_timeout_ms,
-                    write_bound = "upload_pump",
-                    "gRPC backend write watermark expired before response headers"
-                );
-                return Err(grpc_backend_write_timeout_error(
-                    proxy.backend_write_timeout_ms,
-                ));
+    let response = match crate::proxy::await_upload_write_watermark_first(
+        send_wait,
+        upload_pump.as_mut(),
+    )
+    .await
+    {
+        // The operator read bound fired while hyper was waiting on the
+        // client's own unfinished request stream: the client stalled, not
+        // the backend. Settled as the neutral
+        // client-side deadline terminal, never a backend
+        // `DEADLINE_EXCEEDED` that trains the breaker and passive health.
+        Ok(Err(GrpcProxyError::BackendTimeout {
+            kind: GrpcTimeoutKind::Read,
+            ..
+        })) if match upload_pump.as_ref() {
+            // A pumped upload: only the pump knows whether it is parked on
+            // the client with the transport waiting. The body's own flag
+            // can still read "waiting" after the pump queued another frame.
+            // Unpumped: the transport's last poll found nothing and, for a
+            // channel body, its producer is itself waiting on the client (a
+            // frame it queued that hyper has not polled yet, or an upload it
+            // has finished, is not a client stall).
+            Some(pump) => pump.client_upload_stalled(),
+            None => {
+                client_wait
+                    .as_ref()
+                    .is_some_and(|waiting| waiting.load(Ordering::Acquire))
+                    && channel_reader_waiting
+                        .as_ref()
+                        .is_none_or(|reader| reader.load(Ordering::Acquire))
             }
-        };
+        } =>
+        {
+            if let Some(pump) = upload_pump.take() {
+                pump.cancel_and_join().await;
+            }
+            debug!(
+                proxy_id = %proxy.id,
+                "gRPC client had not finished its request stream when the response-header bound expired"
+            );
+            return Err(GrpcProxyError::ClientDeadlineExceeded(
+                GrpcDeadlinePhase::StreamingResponseHeaders,
+            ));
+        }
+        Ok(result) => result?,
+        Err(()) => {
+            if let Some(pump) = upload_pump.take() {
+                pump.cancel_and_join().await;
+            }
+            if body_size_exceeded.load(Ordering::Acquire) {
+                return Err(GrpcProxyError::ResourceExhausted(format!(
+                    "gRPC request payload size exceeds maximum of {} bytes",
+                    max_grpc_recv_size_bytes
+                )));
+            }
+            warn_sampled!(
+                watermark_ms = proxy.backend_write_timeout_ms,
+                write_bound = "upload_pump",
+                "gRPC backend write watermark expired before response headers"
+            );
+            return Err(grpc_backend_write_timeout_error(
+                proxy.backend_write_timeout_ms,
+            ));
+        }
+    };
 
     // Check if the request body already exceeded the limit before response
     // headers arrived. If so, fail immediately with a clear error.
