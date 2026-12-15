@@ -5829,7 +5829,7 @@ async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_he
             .has(ferrum_edge::PluginCapabilities::SUPPORTS_REQUEST_HEADER_PASSTHROUGH),
         "key_auth(header:X-API-Key, hide_credentials=true) + access_control must advertise SUPPORTS_REQUEST_HEADER_PASSTHROUGH on Grpc"
     );
-    let (gateway_addr, _gateway_handle) = start_test_gateway(state).await;
+    let (gateway_addr, _gateway_handle) = start_test_gateway(state.clone()).await;
 
     let extra_headers = [
         ("x-api-key", "secret-grpc-key"),
@@ -5851,6 +5851,12 @@ async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_he
         Some("0"),
         "headers={headers_pt:?}"
     );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        ferrum_edge::_test_support::proxy_state_grpc_dispatch_mode_counts_for_test(&state),
+        (1, 0),
+        "direct streaming native gRPC must take the Prebuilt passthrough lane (not Materialized)"
+    );
 
     // 2. Retry-enabled native gRPC (exercises late ctx.end_request_header_passthrough()).
     let (status_retry, headers_retry, _) = send_grpc_request(
@@ -5865,6 +5871,12 @@ async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_he
     assert_eq!(
         headers_retry.get("grpc-status").map(String::as_str),
         Some("0")
+    );
+    #[cfg(debug_assertions)]
+    assert_eq!(
+        ferrum_edge::_test_support::proxy_state_grpc_dispatch_mode_counts_for_test(&state),
+        (1, 1),
+        "retry-enabled gRPC request must exit passthrough and take the Materialized lane"
     );
 
     let recorded = seen.lock().unwrap().clone();
@@ -6047,5 +6059,35 @@ async fn native_grpc_response_buffering_predicate_sees_normalized_forwarding_hea
     assert!(
         ran_on_response_body.load(std::sync::atomic::Ordering::SeqCst),
         "buffered response body hook must run when predicate matches normalized x-forwarded-proto"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn untrusted_grpc_with_rejected_host_real_ip_header_strips_authority_backfill() {
+    let (backend_addr, seen, _backend_handle) = start_header_recording_grpc_backend().await;
+
+    let mut proxy = create_grpc_proxy("grpc-real-ip-host", "/grpc-real-ip", backend_addr.port());
+    proxy.preserve_host_header = true;
+    let mut env = create_test_env_config();
+    // Unusual but accepted configuration: `FERRUM_REAL_IP_HEADER=host` with no
+    // trusted proxies rejects any inbound `Host` (including `:authority`
+    // backfill) before forwarding-header regeneration and Host preservation.
+    env.real_ip_header = Some("host".to_string());
+    let state = create_test_proxy_state_with_env(vec![proxy], env);
+    let (gateway_addr, _gateway_handle) = start_test_gateway(state).await;
+
+    let (status, headers, _) =
+        send_grpc_request(gateway_addr, "/grpc-real-ip/pkg.Svc/Call", &[], &[])
+            .await
+            .expect("grpc request with rejected Host real-IP header");
+    assert_eq!(status, 200, "headers={headers:?}");
+    assert_eq!(headers.get("grpc-status").map(String::as_str), Some("0"));
+
+    let recorded = seen.lock().unwrap().clone();
+    assert_eq!(recorded.len(), 1, "gRPC call must reach backend");
+    assert!(
+        !recorded[0].iter().any(|(k, _)| k == "x-forwarded-host"),
+        "rejected FERRUM_REAL_IP_HEADER=host must strip authority-backfilled Host before X-Forwarded-Host generation: {:?}",
+        recorded[0]
     );
 }

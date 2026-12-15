@@ -19610,6 +19610,26 @@ pub mod _test_support {
         crate::proxy::is_native_grpc_request(ctx)
     }
 
+    /// Return `(prebuilt_count, materialized_count)` for native gRPC dispatches
+    /// on this specific [`crate::proxy::ProxyState`] in debug builds so
+    /// integration tests can prove passthrough execution without cross-test
+    /// interference.
+    #[cfg(debug_assertions)]
+    pub fn proxy_state_grpc_dispatch_mode_counts_for_test(
+        state: &crate::proxy::ProxyState,
+    ) -> (u64, u64) {
+        (
+            state
+                .grpc_pool
+                .streaming_prebuilt_dispatches
+                .load(std::sync::atomic::Ordering::Relaxed),
+            state
+                .grpc_pool
+                .materialized_dispatches
+                .load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     /// Compare the deferred `HeaderMap` streaming response-header lane against
     /// the materialized `HashMap` round-trip. Returns `None` when
     /// `response_headers_passthrough_eligible` rejects `raw`.

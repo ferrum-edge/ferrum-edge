@@ -40296,6 +40296,8 @@ async fn handle_proxy_request_inner(
             && !is_hbone_connect_any
             && method != "OPTIONS"
             && state.mesh_egress_strip_baggage_keys.is_empty()
+            && ctx.configured_real_ip_header().is_none()
+            && ctx.rejected_real_ip_header().is_none()
             && (!plugin_cache_view.has_plugins()
                 || plugin_cache_view
                     .capabilities()
@@ -44433,6 +44435,11 @@ async fn handle_proxy_request_inner(
                 grpc_replay_headers = grpc_headers.clone();
             }
             let headers_view = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
+            #[cfg(debug_assertions)]
+            state
+                .grpc_pool
+                .materialized_dispatches
+                .fetch_add(1, Ordering::Relaxed);
             // The attempt's `otel_tracing` CLIENT span (issue #5864).
             let attempt_span = ctx.begin_backend_attempt_span(&grpc_backend_url, headers_view);
             let result = {
@@ -44654,12 +44661,24 @@ async fn handle_proxy_request_inner(
                 let result = {
                     let streaming_headers = match prebuilt_grpc_headers {
                         Some(prebuilt) => {
+                            #[cfg(debug_assertions)]
+                            state
+                                .grpc_pool
+                                .streaming_prebuilt_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
                             grpc_proxy::GrpcStreamingRequestHeaders::Prebuilt(prebuilt)
                         }
-                        None => grpc_proxy::GrpcStreamingRequestHeaders::Materialized(
-                            attempt_span
-                                .headers(owned_proxy_headers.as_ref().unwrap_or(&ctx.headers)),
-                        ),
+                        None => {
+                            #[cfg(debug_assertions)]
+                            state
+                                .grpc_pool
+                                .materialized_dispatches
+                                .fetch_add(1, Ordering::Relaxed);
+                            grpc_proxy::GrpcStreamingRequestHeaders::Materialized(
+                                attempt_span
+                                    .headers(owned_proxy_headers.as_ref().unwrap_or(&ctx.headers)),
+                            )
+                        }
                     };
                     let attempt = boxed_proxy_future(|| {
                         grpc_proxy::proxy_grpc_request_streaming(
@@ -44820,6 +44839,11 @@ async fn handle_proxy_request_inner(
                             grpc_replay_headers = grpc_headers.clone();
                         }
                         let headers_view = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
+                        #[cfg(debug_assertions)]
+                        state
+                            .grpc_pool
+                            .materialized_dispatches
+                            .fetch_add(1, Ordering::Relaxed);
                         // The attempt's `otel_tracing` CLIENT span (issue #5864).
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&grpc_backend_url, headers_view);

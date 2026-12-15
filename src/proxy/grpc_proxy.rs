@@ -891,6 +891,13 @@ pub struct GrpcConnectionPool {
     /// gateway (`frontend_affinity`). Per pool rather than process-global, so
     /// separate gateways and in-process tests never share balance state.
     frontend_slots: Arc<crate::proxy::frontend_affinity::SlotTable>,
+    /// Per-gateway debug counters proving whether native gRPC dispatches used
+    /// the direct `Prebuilt` passthrough lane or a `Materialized` header map.
+    /// Compiled out in release builds.
+    #[cfg(debug_assertions)]
+    pub(crate) streaming_prebuilt_dispatches: Arc<AtomicU64>,
+    #[cfg(debug_assertions)]
+    pub(crate) materialized_dispatches: Arc<AtomicU64>,
 }
 
 #[derive(Clone)]
@@ -989,6 +996,10 @@ impl GrpcConnectionPool {
             shard_create_backoff: Arc::new(ShardCreateBackoff::new(shards)),
             shard_fills: Arc::new(DashMap::with_shard_amount(shards)),
             frontend_slots: Arc::new(crate::proxy::frontend_affinity::SlotTable::new()),
+            #[cfg(debug_assertions)]
+            streaming_prebuilt_dispatches: Arc::new(AtomicU64::new(0)),
+            #[cfg(debug_assertions)]
+            materialized_dispatches: Arc::new(AtomicU64::new(0)),
         }
     }
 
