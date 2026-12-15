@@ -440,6 +440,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
+  logged with the status the client received (#7824).** When the HTTP/3 to
+  gRPC bridge answered a refused, timed-out or deadline-expired backend call
+  with `UNAVAILABLE` or `DEADLINE_EXCEEDED`, the transaction log recorded
+  `grpc_status: 2` (`UNKNOWN`) and `prometheus_metrics` counted the call with
+  no `grpc_status` label. Both the streaming and the buffered bridge now record
+  the sent status and `metadata.rejection_phase: grpc_backend_error`, as
+  HTTP/1.1 and HTTP/2 do.
+
 - **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
   stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
   `application/vnd.amazon.eventstream` response (Bedrock `ConverseStream` /

@@ -10793,6 +10793,18 @@ where
                 Some(health_class),
                 backend_admission_start.elapsed(),
             );
+            // A gateway-authored backend failure names its phase in the
+            // transaction log, as on HTTP/1.1 and HTTP/2 (#7824); the writer
+            // records the status itself.
+            if !matches!(
+                &err,
+                grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+            ) {
+                ctx.metadata.insert(
+                    "rejection_phase".to_string(),
+                    GRPC_BACKEND_ERROR_REJECTION_PHASE.to_string(),
+                );
+            }
             let mut outcome = write_grpc_error_for_request(
                 stream,
                 ctx,
@@ -11717,11 +11729,33 @@ pub(crate) async fn dispatch_grpc_streaming(
                 Some(health_class),
                 backend_admission_start.elapsed(),
             );
-            if upload_terminal_selected {
+            // The transaction log and `prometheus_metrics` read the call's
+            // status from `ctx.metadata`, so every terminal this arm selects is
+            // recorded there, as the HTTP/1.1 and HTTP/2 gRPC path records it
+            // (#7824). A gateway-authored backend failure also names its phase.
+            // An expired credential's terminal records its own status in the
+            // authorization writer below.
+            if upload_terminal_selected
+                || !matches!(
+                    &err,
+                    grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+                )
+            {
                 crate::proxy::insert_grpc_error_metadata(
                     &mut ctx.metadata,
                     grpc_status_code,
                     grpc_message,
+                );
+            }
+            if !upload_terminal_selected
+                && !matches!(
+                    &err,
+                    grpc_proxy::GrpcProxyError::AuthorizationExpired { .. }
+                )
+            {
+                ctx.metadata.insert(
+                    "rejection_phase".to_string(),
+                    GRPC_BACKEND_ERROR_REJECTION_PHASE.to_string(),
                 );
             }
             // Drop the held upload only after the Trailers-Only error is queued
@@ -15306,6 +15340,10 @@ where
     }
 }
 
+/// Logged `rejection_phase` of a gateway-authored gRPC backend failure, the
+/// label the HTTP/1.1 and HTTP/2 gRPC path writes (#7824).
+const GRPC_BACKEND_ERROR_REJECTION_PHASE: &str = "grpc_backend_error";
+
 /// Write a pre-response gRPC failure using the original client representation.
 /// A translated gRPC-Web request keeps native gRPC framing toward the backend,
 /// but browser clients require the terminal status in a gRPC-Web trailer frame
@@ -15353,6 +15391,10 @@ async fn write_grpc_error_for_request_with_recv_halt<S>(
 where
     S: RecvStream + SendStream<Bytes>,
 {
+    // The status this writer sends is the call's recorded status, for native
+    // gRPC as for gRPC-Web: the transaction log and `prometheus_metrics` read
+    // it from `ctx.metadata` (#7824).
+    crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
     if let Some(mut translated) =
         crate::plugins::grpc_web::translated_error_response(ctx, grpc_status, grpc_message)
     {
@@ -15361,7 +15403,6 @@ where
             initial_response_header_policy_plugins,
             None,
         );
-        crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
         return write_reject_with_headers_and_recv_halt(
             stream,
             StatusCode::OK,
