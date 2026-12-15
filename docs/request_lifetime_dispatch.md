@@ -195,7 +195,10 @@ first stands: the backend's trailer or Trailers-Only status, or a gateway-select
 as a client deadline (`DEADLINE_EXCEEDED`) or an authorization-lifetime expiry
 (`UNAUTHENTICATED`). A stream that ends without a terminal status while the client is still
 connected stays `UNKNOWN`, and so does one whose HTTP/3 connection the gateway itself closed
-(an idle-timeout expiry or a shutdown). After the request has ended, an HTTP/3 relay learns of
+(an idle-timeout expiry or a shutdown) or whose trailer section the gateway's HTTP/3 encoder
+refused. On HTTP/1.1 and HTTP/2 the backend's trailer counts once the response body yields it:
+a trailer still held behind flow-controlled DATA in the response coalescer when the client
+cancels is not observed, so that call is recorded `CANCELLED`. After the request has ended, an HTTP/3 relay learns of
 the cancellation when its next response write fails; a client that cancels while the backend
 sends nothing is recorded when the backend next writes or a timeout ends the stream. On the HTTP/3 to gRPC
 bridge the relay has already reset the response when the backend body fails, so `CANCELLED` is

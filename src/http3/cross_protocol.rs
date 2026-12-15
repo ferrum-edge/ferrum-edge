@@ -8635,6 +8635,9 @@ where
 
     let mut final_body_completed = body_completed;
     let mut final_client_disconnected = client_disconnected;
+    // The gateway's own h3 encoder refused the trailer section: the client
+    // did not cancel, whatever the disconnect accounting says.
+    let mut trailers_refused_locally = false;
     // Late client-upload overflow (codex P2): on a bidi/early-response RPC the
     // channel body can trip `max_grpc_recv_size_bytes` AFTER the response headers
     // were forwarded, so `proxy_grpc_request_streaming_channel` could not surface
@@ -8654,10 +8657,12 @@ where
     // stripped/forwarded, so the admission sample below reflects a backend
     // gRPC failure (e.g. 14 -> 503) instead of the HTTP 200 status line.
     let mut grpc_trailer_status: Option<u32> = None;
-    // The backend's terminal status when its trailers arrived but the relay
-    // could not finish delivering the body. Recorded in the log only; backend
-    // health keeps reading `grpc_trailer_status` exactly as before.
-    let undelivered_trailer_status = (!body_completed)
+    // The backend's terminal status when its trailers arrived but the client
+    // went away before the relay finished delivering the body. A gateway-ended
+    // relay (response size limit, read timeout) keeps its own terminal.
+    // Recorded in the log only; backend health keeps reading
+    // `grpc_trailer_status` exactly as before.
+    let undelivered_trailer_status = (!body_completed && client_disconnected)
         .then(|| trailers.as_ref()?.get("grpc-status")?.to_str().ok())
         .flatten()
         .map(crate::proxy::grpc_proxy::parse_grpc_status_value);
@@ -8901,6 +8906,8 @@ where
                     crate::http3::stream_util::abort_response_stream(stream);
                 } else {
                     final_client_disconnected = true;
+                    trailers_refused_locally =
+                        crate::http3::stream_util::h3_trailer_write_refused_locally(&error);
                     warn!("H3 gRPC streaming send_trailers failed");
                 }
                 final_body_completed = false;
@@ -9052,7 +9059,7 @@ where
             .unwrap_or_else(|| {
                 crate::proxy::client_abort::missing_post_header_grpc_status(
                     crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
-                        final_client_disconnected,
+                        final_client_disconnected && !trailers_refused_locally,
                         ctx.peer_connection.as_ref(),
                     ),
                 )

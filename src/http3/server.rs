@@ -17540,6 +17540,9 @@ async fn dispatch_grpc_native_h3(
     let mut bytes_offered: u64 = 0;
     let mut total_streamed: usize = 0;
     let mut client_disconnected = false;
+    // The gateway's own h3 encoder refused the trailer section: the client
+    // did not cancel, whatever the disconnect accounting says (issue #7826).
+    let mut trailers_refused_locally = false;
     let mut body_completed = false;
     let mut body_error_class: Option<crate::retry::ErrorClass> = None;
     let mut client_deadline_expired = false;
@@ -18444,9 +18447,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18484,9 +18490,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18522,9 +18531,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18697,7 +18709,7 @@ async fn dispatch_grpc_native_h3(
                 } else {
                     crate::proxy::client_abort::missing_post_header_grpc_status(
                         crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
-                            client_disconnected,
+                            client_disconnected && !trailers_refused_locally,
                             ctx.peer_connection.as_ref(),
                         ),
                     )
@@ -20817,6 +20829,10 @@ where
 enum H3GrpcResponseFinish {
     Complete,
     WriteFailed,
+    /// The gateway's own h3 encoder refused the trailer section (larger than
+    /// the client's `SETTINGS_MAX_FIELD_SECTION_SIZE`): handled as
+    /// `WriteFailed`, but never the client's cancellation (issue #7826).
+    TrailersRefused,
     DeadlineExceeded,
 }
 
@@ -20835,6 +20851,9 @@ where
     .await
     {
         Ok(()) => {}
+        Err(error) if crate::http3::stream_util::h3_trailer_write_refused_locally(&error) => {
+            return H3GrpcResponseFinish::TrailersRefused;
+        }
         Err(crate::http3::stream_util::H3ResponseWriteError::Write(_)) => {
             return H3GrpcResponseFinish::WriteFailed;
         }

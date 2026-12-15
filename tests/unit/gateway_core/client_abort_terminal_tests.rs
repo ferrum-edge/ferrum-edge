@@ -884,14 +884,42 @@ fn every_post_header_grpc_terminal_falls_back_through_the_shared_rule() {
         "\nfn resolve_h3_grpc_transport<'a>(",
     ));
     assert!(bridge.contains(
-        "grpc_trailer_status.or(undelivered_trailer_status).or(client_header_grpc_status).unwrap_or_else(||{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(final_client_disconnected,ctx.peer_connection.as_ref(),),)})"
+        "grpc_trailer_status.or(undelivered_trailer_status).or(client_header_grpc_status).unwrap_or_else(||{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(final_client_disconnected&&!trailers_refused_locally,ctx.peer_connection.as_ref(),),)})"
+    ));
+    // Only a client that went away keeps an undelivered backend trailer: a
+    // gateway-ended relay (size limit, read timeout) keeps its own terminal.
+    assert!(
+        bridge
+            .contains("letundelivered_trailer_status=(!body_completed&&client_disconnected).then(")
+    );
+    assert!(bridge.contains(
+        "trailers_refused_locally=crate::http3::stream_util::h3_trailer_write_refused_locally(&error);"
     ));
     assert!(!bridge.contains("unwrap_or(grpc_proxy::grpc_status::UNKNOWN)"));
 
     let server = compact(SERVER);
     assert!(server.contains(
-        "ifctx.authorization_termination().is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(client_disconnected,ctx.peer_connection.as_ref(),),)}"
+        "ifctx.authorization_termination().is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(client_disconnected&&!trailers_refused_locally,ctx.peer_connection.as_ref(),),)}"
     ));
+    // A trailer section the gateway's own h3 encoder refused (larger than the
+    // client's field-section limit) is never the client's cancellation.
+    assert!(server.contains(
+        "Err(error)ifcrate::http3::stream_util::h3_trailer_write_refused_locally(&error)=>{returnH3GrpcResponseFinish::TrailersRefused;}"
+    ));
+    assert_eq!(
+        server
+            .matches("trailers_refused_locally|=finish==H3GrpcResponseFinish::TrailersRefused;")
+            .count(),
+        3
+    );
+    let refusal = compact(region(
+        include_str!("../../../src/http3/stream_util.rs"),
+        "pub(crate) fn h3_trailer_write_refused_locally(",
+        "\npub(crate) fn h3_request_read_error_is_client_abort(",
+    ));
+    assert!(
+        refusal.contains("H3ResponseWriteError::Write(h3::error::StreamError::HeaderTooBig{..})")
+    );
 
     // A client gRPC deadline hyper drops before polling its terminal keeps
     // DEADLINE_EXCEEDED instead of reading as the client's cancellation; an
