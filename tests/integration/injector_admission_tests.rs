@@ -30,6 +30,8 @@ fn injector_config(capture_mode: CaptureMode) -> InjectorConfig {
             name: "ferrum-edge-secrets".to_string(),
             key: "cp-dp-grpc-jwt-secret".to_string(),
         }),
+        jwt_key_id: None,
+        spire_agent_socket: None,
         sidecar_resources: ContainerResourceConfig {
             cpu_request: "25m".to_string(),
             memory_request: "64Mi".to_string(),

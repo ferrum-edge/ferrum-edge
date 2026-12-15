@@ -25,6 +25,17 @@ pub enum EnrollmentDecision {
 /// Default namespaces excluded from enrollment.
 pub const DEFAULT_EXCLUDED_NAMESPACES: &[&str] = &["kube-system", "kube-public", "kube-node-lease"];
 
+/// Whether the pod asked to be meshed (`ferrum.io/mesh` or `ferrum.io/inject`
+/// opt-in), regardless of whether it can be enrolled. Used to decide whether a
+/// hostNetwork skip is worth a `WARN` (issue #7818).
+pub fn requests_enrollment(
+    labels: &std::collections::HashMap<String, String>,
+    annotations: &std::collections::HashMap<String, String>,
+) -> bool {
+    mesh_label_opts_in(labels.get("ferrum.io/mesh").map(String::as_str))
+        || inject_annotation_opts_in(annotations.get("ferrum.io/inject").map(String::as_str))
+}
+
 /// Check whether a pod meets enrollment criteria for eBPF capture.
 ///
 /// A pod is enrolled when:

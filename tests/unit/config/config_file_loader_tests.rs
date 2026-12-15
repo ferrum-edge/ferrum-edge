@@ -3483,3 +3483,44 @@ fn memory_wrong_type_version_keeps_schema_name_when_rendered() {
         assert!(rendered.contains("got boolean"), "{rendered}");
     }
 }
+
+/// Issue #7737: a host-only overlap is still rejected, but the final summary
+/// must not call it a duplicate listen_path. Both a host-only overlap and two
+/// genuinely duplicate listen paths fail with the general route-conflict
+/// summary that names every conflict kind.
+#[test]
+fn route_conflict_summary_names_every_conflict_kind() {
+    let host_only = r#"{"version":"1","consumers":[],"upstreams":[],"plugin_configs":[],"proxies":[
+{"id":"exact","hosts":["api.test"],"backend_host":"127.0.0.1","backend_port":8081,"backend_scheme":"http"},
+{"id":"wild","hosts":["*.test"],"backend_host":"127.0.0.1","backend_port":8081,"backend_scheme":"http"}]}"#;
+    let duplicate_paths = r#"{"version":"1","consumers":[],"upstreams":[],"plugin_configs":[],"proxies":[
+{"id":"a","listen_path":"/api","backend_host":"127.0.0.1","backend_port":8081,"backend_scheme":"http"},
+{"id":"b","listen_path":"/api","backend_host":"127.0.0.1","backend_port":8081,"backend_scheme":"http"}]}"#;
+    for (label, json) in [
+        ("host-only overlap", host_only),
+        ("duplicate listen paths", duplicate_paths),
+    ] {
+        let mut file = NamedTempFile::with_suffix(".json").unwrap();
+        write!(file, "{json}").unwrap();
+        let err = load_config_from_file(
+            file.path().to_str().unwrap(),
+            30,
+            &ferrum_edge::config::BackendEgressPolicy::unrestricted(),
+            "ferrum",
+        )
+        .expect_err("a route conflict must fail validation");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("1 route conflict(s) found"),
+            "{label}: got {msg}"
+        );
+        assert!(
+            msg.contains("overlapping host-only proxies") && msg.contains("duplicate listen_path"),
+            "{label}: the summary names every conflict kind: {msg}"
+        );
+        assert!(
+            !msg.contains("duplicate listen_path(s) found"),
+            "{label}: the summary must not blame only listen paths: {msg}"
+        );
+    }
+}

@@ -27,6 +27,7 @@
 //! proving the summary metadata still holds the shadow's values, so a plugin
 //! that rewrote a label is reported exactly as the string parser would.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::sync::{Arc, LazyLock};
@@ -327,10 +328,74 @@ impl MeshLabelShadow {
     }
 }
 
+/// Pod labels that name a workload, most authoritative first. A workload's
+/// own `workload` metric label and the label a client reports for it as a
+/// destination both resolve through this list, so the two sides of one edge
+/// agree (issue #7768).
+pub(crate) const WORKLOAD_NAME_LABELS: [&str; 5] = [
+    "service.istio.io/canonical-name",
+    "app.kubernetes.io/name",
+    "app",
+    "k8s-app",
+    "workload",
+];
+
+/// Pod labels that name a workload's app, most authoritative first. Falls back
+/// to the workload label.
+pub(crate) const APP_NAME_LABELS: [&str; 3] = ["app.kubernetes.io/name", "app", "k8s-app"];
+
+/// First non-empty value among `keys` in `labels`.
+pub(crate) fn first_nonempty_label<'a, MS: BuildHasher>(
+    labels: &'a HashMap<String, String, MS>,
+    keys: &[&str],
+) -> Option<&'a str> {
+    keys.iter().find_map(|key| {
+        labels
+            .get(*key)
+            .map(String::as_str)
+            .filter(|value| !value.is_empty())
+    })
+}
+
+/// `workload` and `app` labels of the destination workload a selected mesh
+/// target pins, resolved from the workload labels the target carries as tags
+/// with the same precedence the destination uses for itself: the label lists
+/// above, then the service account of the pinned `mesh.spiffe_id`, then
+/// `unknown`. `None` when the target pins no destination workload, so the
+/// route-derived labels stay (issue #7768). A pinned identity names the
+/// destination workload only on a target built from a slice workload, whose
+/// shared tag core stamps `mesh.trust_domain` beside it. A gateway-relayed
+/// target (source-side external UDP egress) pins the EgressGateway, not the
+/// destination, and carries no `mesh.trust_domain`.
+pub(crate) fn pinned_destination_workload_labels<MS: BuildHasher>(
+    tags: &HashMap<String, String, MS>,
+) -> Option<(Cow<'_, str>, Cow<'_, str>)> {
+    let principal = tags.get(crate::proxy::hbone_pool::MESH_SPIFFE_ID_TAG)?;
+    tags.get("mesh.trust_domain")?;
+    let workload = match first_nonempty_label(tags, &WORKLOAD_NAME_LABELS) {
+        Some(label) => Cow::Borrowed(label),
+        // Labelless workloads only: the tag was stamped from a parsed
+        // identity, so this parse is the cold fallback.
+        None => Cow::Owned(
+            SpiffeId::new(principal.clone())
+                .ok()
+                .and_then(|identity| identity.service_account().map(str::to_string))
+                .unwrap_or_else(|| UNKNOWN_LABEL.to_string()),
+        ),
+    };
+    let app = match first_nonempty_label(tags, &APP_NAME_LABELS) {
+        Some(label) => Cow::Borrowed(label),
+        None => workload.clone(),
+    };
+    Some((workload, app))
+}
+
 /// Apply the gateway's outbound mesh-dispatch destination overlay to a
 /// request's label shadow: the selected target's `mesh.spiffe_id`,
 /// `mesh.namespace`, `mesh.service` and `mesh.trust_domain` tags replace the
-/// matching destination labels, exactly as they replace the metadata keys.
+/// matching destination labels, and a pinned destination workload replaces
+/// the route-derived `workload` / `app` labels, exactly as they replace the
+/// metadata keys.
 pub(crate) fn apply_gateway_destination_overlay<MS: BuildHasher>(
     shadow: &mut MeshLabelShadow,
     tags: &HashMap<String, String, MS>,
@@ -344,6 +409,10 @@ pub(crate) fn apply_gateway_destination_overlay<MS: BuildHasher>(
         if let Some(value) = tags.get(tag) {
             shadow.set_str(label, value);
         }
+    }
+    if let Some((workload, app)) = pinned_destination_workload_labels(tags) {
+        shadow.set_str(MeshLabel::DestinationWorkload, &workload);
+        shadow.set_str(MeshLabel::DestinationApp, &app);
     }
 }
 
