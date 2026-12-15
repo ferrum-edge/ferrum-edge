@@ -375,6 +375,412 @@ async fn stalled_buffered_upload_releases_half_open_probe_neutrally() {
     assert_eq!(next_probe.status().as_u16(), 200);
 }
 
+/// Read one chunked request body to its terminal chunk. `false` when the
+/// connection ended (or the framing broke) before the body was complete.
+async fn read_chunked_request_body<R>(reader: &mut R) -> bool
+where
+    R: tokio::io::AsyncBufRead + Unpin,
+{
+    use tokio::io::AsyncBufReadExt;
+    loop {
+        let mut size_line = String::new();
+        match reader.read_line(&mut size_line).await {
+            Ok(0) | Err(_) => return false,
+            Ok(_) => {}
+        }
+        let size_hex = size_line.trim().split(';').next().unwrap_or("");
+        let Ok(size) = usize::from_str_radix(size_hex, 16) else {
+            return false;
+        };
+        if size == 0 {
+            loop {
+                let mut trailer = String::new();
+                match reader.read_line(&mut trailer).await {
+                    Ok(0) | Err(_) => return false,
+                    Ok(_) if trailer == "\r\n" || trailer == "\n" => return true,
+                    Ok(_) => {}
+                }
+            }
+        }
+        // The chunk and its CRLF.
+        let mut chunk = vec![0u8; size + 2];
+        if reader.read_exact(&mut chunk).await.is_err() {
+            return false;
+        }
+    }
+}
+
+/// Read one HTTP/1.1 response from a raw client socket: its head plus the
+/// `Content-Length` body (the head alone when it declares no length). Unlike
+/// `read_to_end`, it does not wait for the gateway to close the connection.
+/// Panics when the connection ends before a complete response.
+async fn read_one_http1_response(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(head_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let end = head_end + 4 + content_length;
+            if buf.len() >= end {
+                return String::from_utf8_lossy(&buf[..end]).into_owned();
+            }
+        }
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(
+            read > 0,
+            "connection closed before a complete response: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
+/// A healthy backend that, like most real servers, reads the complete request
+/// body (`Content-Length` or chunked) before it answers `200`. A request for
+/// `/fail` is answered `503` instead, after its body: the stall tests use it to
+/// seed one charged breaker failure.
+async fn start_complete_body_backend(
+    request_count: Arc<AtomicU32>,
+) -> (u16, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let handle = tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let count = request_count.clone();
+            tokio::spawn(async move {
+                use tokio::io::AsyncBufReadExt;
+                let (reader, mut writer) = socket.into_split();
+                let mut reader = tokio::io::BufReader::new(reader);
+                loop {
+                    let mut line = String::new();
+                    match reader.read_line(&mut line).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(_) => {}
+                    }
+                    let failing = line.contains(" /fail ");
+                    let mut content_length = 0usize;
+                    let mut chunked = false;
+                    loop {
+                        line.clear();
+                        if reader.read_line(&mut line).await.is_err() {
+                            return;
+                        }
+                        if line == "\r\n" || line == "\n" || line.is_empty() {
+                            break;
+                        }
+                        if let Some((name, value)) = line.split_once(':') {
+                            let name = name.trim();
+                            if name.eq_ignore_ascii_case("content-length") {
+                                content_length = value.trim().parse().unwrap_or(0);
+                            } else if name.eq_ignore_ascii_case("transfer-encoding")
+                                && value.to_ascii_lowercase().contains("chunked")
+                            {
+                                chunked = true;
+                            }
+                        }
+                    }
+                    if chunked {
+                        if !read_chunked_request_body(&mut reader).await {
+                            return;
+                        }
+                    } else {
+                        let mut body = vec![0u8; content_length];
+                        if reader.read_exact(&mut body).await.is_err() {
+                            return;
+                        }
+                    }
+                    count.fetch_add(1, Ordering::SeqCst);
+                    let (status, body) = if failing {
+                        ("503 Service Unavailable", r#"{"status":"failing"}"#)
+                    } else {
+                        ("200 OK", r#"{"status":"ok"}"#)
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    if writer.write_all(response.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    (port, handle)
+}
+
+/// A response-header timeout on a request whose upload the client has not
+/// finished is attributed to the client, not the backend: the backend is
+/// correctly waiting for the rest of the request, so the outcome is the
+/// client's timeout (`408`, health-neutral). One charged `503` is seeded first
+/// under `failure_threshold: 2`; the stall must leave that failure streak
+/// exactly as it was (a failure would open the breaker, a success would reset
+/// the streak to zero), and the next request still reaches the backend. Covers
+/// both HTTP/1.1 dispatchers
+/// (the direct pool and reqwest), each with the gateway-owned upload pump
+/// (a live `backend_write_timeout_ms`) and without one
+/// (`backend_write_timeout_ms: 0` and no authorization lifetime, where the
+/// body adapter carries the stall evidence).
+#[tokio::test]
+#[ignore]
+async fn stalled_streaming_upload_does_not_open_the_circuit_breaker() {
+    for (direct_h1, write_timeout_ms) in [
+        ("true", 30_000u64),
+        ("false", 30_000),
+        ("true", 0),
+        ("false", 0),
+    ] {
+        let request_count = Arc::new(AtomicU32::new(0));
+        let (backend_port, _backend) = start_complete_body_backend(request_count.clone()).await;
+        let mut gateway = TestGateway::builder()
+            .mode_database_sqlite()
+            .log_level("debug")
+            .db_poll_interval_seconds(2)
+            .env("FERRUM_POOL_HTTP1_DIRECT", direct_h1)
+            .capture_output()
+            .spawn()
+            .await
+            .expect("start gateway");
+        let client = reqwest::Client::new();
+        let auth = gateway.auth_header();
+        let proxy_id = "proxy-cb-stalled-stream";
+        let create = client
+            .post(gateway.admin_url("/proxies"))
+            .header("Authorization", &auth)
+            .json(&json!({
+                "id": proxy_id,
+                "listen_path": "/cb-stalled-stream",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend_port,
+                "strip_listen_path": true,
+                "backend_read_timeout_ms": 1000,
+                "backend_write_timeout_ms": write_timeout_ms,
+                "circuit_breaker": {
+                    "failure_threshold": 2,
+                    "timeout_seconds": 60,
+                    "success_threshold": 1
+                }
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert!(create.status().is_success(), "Failed to create proxy");
+        let ready = wait_for_proxy_route(
+            &client,
+            &mut gateway,
+            "/cb-stalled-stream/ready",
+            PROXY_ROUTE_PROPAGATION_TIMEOUT,
+        )
+        .await;
+        assert_eq!(ready.status().as_u16(), 200);
+
+        // One charged failure: the breaker stays closed with a streak of one.
+        let seeded = client
+            .post(gateway.proxy_url("/cb-stalled-stream/fail"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seeded.status().as_u16(), 503);
+        assert_eq!(
+            breaker_streak(&client, &gateway, proxy_id).await,
+            ("closed".to_string(), 1),
+            "direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}: the seeded 503 is one charged failure"
+        );
+
+        // Declare ten bytes, send one, and stop: the request reaches dispatch
+        // (no retry, so it streams: through the upload pump when the write
+        // timeout is live, straight through the body adapter when it is `0`)
+        // and the backend waits for the other nine.
+        let mut stalled = tokio::net::TcpStream::connect(("127.0.0.1", gateway.proxy_port))
+            .await
+            .unwrap();
+        stalled
+            .write_all(
+                b"POST /cb-stalled-stream/upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\nx",
+            )
+            .await
+            .unwrap();
+        // Read the one response, not to EOF: without an upload pump the
+        // backend transport still owns the unfinished client body after the
+        // response is written, so the frontend connection can stay open until
+        // the client closes it (the same on main before this change).
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_one_http1_response(&mut stalled),
+        )
+        .await
+        .expect("stalled upload should receive a bounded response");
+        drop(stalled);
+        assert!(
+            response.starts_with("HTTP/1.1 408"),
+            "direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}: a client-stalled upload is the client's timeout, got: {response}"
+        );
+
+        // Neutral: neither a failure (which would open the breaker) nor a
+        // success (which would reset the streak). `breaker_streak` fails when
+        // the metrics list no breaker for the proxy.
+        assert_eq!(
+            breaker_streak(&client, &gateway, proxy_id).await,
+            ("closed".to_string(), 1),
+            "direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}: a client-stalled upload must neither open the breaker nor count as a backend success"
+        );
+
+        let before = request_count.load(Ordering::SeqCst);
+        let next = client
+            .post(gateway.proxy_url("/cb-stalled-stream/upload"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            next.status().as_u16(),
+            200,
+            "direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}: the healthy backend must keep serving"
+        );
+        assert_eq!(request_count.load(Ordering::SeqCst), before + 1);
+    }
+}
+
+/// The HTTP/3 streaming bridge carries the same rule as the HTTP/1.1 and
+/// HTTP/2 dispatchers: an HTTP/3 client that opens an upload, sends one DATA
+/// frame and stops is answered `408` (health-neutral) when the response-header
+/// bound fires. A seeded charged `503` under `failure_threshold: 2` shows the
+/// stall is neither a failure nor a success, and the next request is served.
+#[tokio::test]
+#[ignore]
+async fn stalled_h3_streaming_upload_does_not_open_the_circuit_breaker() {
+    let request_count = Arc::new(AtomicU32::new(0));
+    let (backend_port, _backend) = start_complete_body_backend(request_count.clone()).await;
+    let proxy_id = "proxy-cb-stalled-h3";
+    let config = json!({
+        "version": "1",
+        "proxies": [{
+            "id": proxy_id,
+            "listen_path": "/cb-stalled-h3",
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": backend_port,
+            "strip_listen_path": true,
+            "backend_read_timeout_ms": 1000,
+            "circuit_breaker": {
+                "failure_threshold": 2,
+                "timeout_seconds": 60,
+                "success_threshold": 1
+            }
+        }],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": []
+    });
+    let mut gateway = TestGateway::builder()
+        .mode_file(serde_yaml::to_string(&config).expect("serialize h3 stall config"))
+        .log_level("debug")
+        .env("FERRUM_ENABLE_HTTP3", "true")
+        .env_ephemeral_port("FERRUM_PROXY_HTTPS_PORT")
+        .env("FERRUM_FRONTEND_TLS_CERT_PATH", "tests/certs/server.crt")
+        .env("FERRUM_FRONTEND_TLS_KEY_PATH", "tests/certs/server.key")
+        .capture_output()
+        .spawn()
+        .await
+        .expect("start h3 gateway");
+    let https_port = gateway
+        .env_port("FERRUM_PROXY_HTTPS_PORT")
+        .expect("harness-allocated HTTPS port");
+    let h3 = crate::scaffolding::clients::Http3Client::insecure().expect("h3 client");
+    let url = format!("https://localhost:{https_port}/cb-stalled-h3/upload");
+
+    // Bounded readiness: the first complete upload proves the QUIC listener
+    // and the route are live.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let outcome = h3
+            .post_bytes(&url, bytes::Bytes::from_static(b"ready"))
+            .await;
+        if matches!(&outcome, Ok(response) if response.status.as_u16() == 200) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the HTTP/3 route never became ready: {outcome:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    // One charged failure: the breaker stays closed with a streak of one.
+    let client = reqwest::Client::new();
+    let seeded = h3
+        .post_bytes(
+            &format!("https://localhost:{https_port}/cb-stalled-h3/fail"),
+            bytes::Bytes::from_static(b"0123456789"),
+        )
+        .await
+        .expect("seeded failing h3 upload");
+    assert_eq!(seeded.status.as_u16(), 503);
+    assert_eq!(
+        breaker_streak(&client, &gateway, proxy_id).await,
+        ("closed".to_string(), 1),
+        "the seeded 503 is one charged failure"
+    );
+
+    // One DATA frame, never finished: the bridge forwards it and the healthy
+    // backend waits for the rest of the (chunked) body.
+    let mut stalled = h3
+        .open_request_stream_with_content_type(&url, "application/octet-stream", &[])
+        .await
+        .expect("open stalled h3 upload");
+    stalled
+        .send_raw_data(bytes::Bytes::from_static(b"x"))
+        .await
+        .expect("first DATA frame");
+    let (status, _headers) = stalled
+        .recv_response()
+        .await
+        .expect("stalled h3 upload should receive a bounded response");
+    assert_eq!(
+        status.as_u16(),
+        408,
+        "a client-stalled HTTP/3 upload is the client's timeout, not a backend 504"
+    );
+    stalled.cancel_request_upload();
+
+    // Neutral: neither a failure (which would open the breaker) nor a success
+    // (which would reset the streak).
+    assert_eq!(
+        breaker_streak(&client, &gateway, proxy_id).await,
+        ("closed".to_string(), 1),
+        "a client-stalled HTTP/3 upload must neither open the breaker nor count as a backend success"
+    );
+
+    let before = request_count.load(Ordering::SeqCst);
+    let next = h3
+        .post_bytes(&url, bytes::Bytes::from_static(b"0123456789"))
+        .await
+        .expect("follow-up h3 upload");
+    assert_eq!(
+        next.status.as_u16(),
+        200,
+        "the healthy backend must keep serving after a client-stalled HTTP/3 upload"
+    );
+    assert_eq!(request_count.load(Ordering::SeqCst), before + 1);
+    gateway.shutdown();
+}
+
 // ============================================================================
 // Retry Logic Test
 // ============================================================================
@@ -766,6 +1172,66 @@ async fn drive_breaker_to_half_open(
     );
     fail.store(false, Ordering::SeqCst);
     tokio::time::sleep(Duration::from_secs(2)).await;
+}
+
+/// The named proxy's breaker state and closed-state failure streak
+/// (`failure_count`) as the admin metrics report them, from a snapshot built
+/// after this call started. Fails when the metrics list no breaker for the
+/// proxy.
+///
+/// The gateway serves one cached `/admin/metrics` body for five seconds
+/// (`METRICS_CACHE_TTL` in `src/admin/mod.rs`, answered with `X-Cache: hit`),
+/// so a read shortly after an earlier one would show the streak as it was at
+/// that earlier read and a "streak unchanged" assertion would pass whatever
+/// the gateway did. Poll until the gateway builds a fresh snapshot
+/// (`X-Cache: miss`).
+async fn breaker_streak(
+    client: &reqwest::Client,
+    gateway: &TestGateway,
+    proxy_id: &str,
+) -> (String, u64) {
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let metrics: serde_json::Value = loop {
+        let response = client
+            .get(gateway.admin_url("/admin/metrics"))
+            .header("Authorization", gateway.auth_header())
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "GET /admin/metrics answered {}",
+            response.status()
+        );
+        let fresh = response
+            .headers()
+            .get("x-cache")
+            .is_some_and(|value| value == "miss");
+        let metrics: serde_json::Value = response.json().await.unwrap();
+        if fresh {
+            break metrics;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/admin/metrics never served a fresh snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
+    let entry = metrics["circuit_breakers"]
+        .as_array()
+        .expect("admin metrics must carry a circuit_breakers array")
+        .iter()
+        .find(|breaker| breaker["proxy_id"] == proxy_id)
+        .unwrap_or_else(|| panic!("no circuit-breaker entry for {proxy_id}"));
+    (
+        entry["state"]
+            .as_str()
+            .expect("circuit-breaker state must be a string")
+            .to_string(),
+        entry["failure_count"]
+            .as_u64()
+            .expect("circuit-breaker failure_count must be a number"),
+    )
 }
 
 /// The named proxy's breaker state as the admin metrics report it.
