@@ -1766,22 +1766,22 @@ fn decide_admin_bind_address(
 
     // No opt-in signal: keep the safe loopback default, pinning 127.0.0.1 even
     // if a non-loopback bind was passed without a signal so /metrics is never
-    // silently exposed.
-    if !configured_ip.is_loopback() {
-        warn!(
-            "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
-             defaulting node-agent admin listener to 127.0.0.1:{} so the admin surface is not exposed \
-             on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
-             or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
-            crate::startup::sanitize_startup_scalar(port)
-        );
-        return Ok(std::net::SocketAddr::new(
-            std::net::Ipv4Addr::LOCALHOST.into(),
-            port,
-        ));
-    }
-
-    Ok(std::net::SocketAddr::new(configured_ip, port))
+    // silently exposed. Warn in either case (issue #7785): the usual no-signal
+    // configuration already resolves to loopback, and that is exactly the
+    // operator who enabled the listener for scraping and cannot reach it.
+    let addr = if configured_ip.is_loopback() {
+        std::net::SocketAddr::new(configured_ip, port)
+    } else {
+        std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), port)
+    };
+    warn!(
+        "FERRUM_NODE_AGENT_ADMIN_ENABLED=true with no allowlist or explicit bind address configured; \
+         keeping the node-agent admin listener on loopback port {} so the admin surface is not exposed \
+         on the network. To expose it, set FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list> \
+         or FERRUM_ADMIN_BIND_ADDRESS=<address>.",
+        crate::startup::sanitize_startup_scalar(port)
+    );
+    Ok(addr)
 }
 
 fn create_backend(
@@ -20263,6 +20263,36 @@ mod tests {
             addr,
             std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), 9000)
         );
+    }
+
+    /// Issue #7785: the no-signal warning fires for the default loopback bind
+    /// too, not only when a non-loopback bind is pinned back to loopback.
+    #[test]
+    fn decide_admin_bind_warns_on_every_no_signal_bind() {
+        const OPT_INS: &str = "FERRUM_ADMIN_ALLOWED_CIDRS=<cidr-list>";
+        for (configured, signals, expect_warn) in [
+            ("127.0.0.1", signals(false, false), true),
+            ("::1", signals(false, false), true),
+            ("0.0.0.0", signals(false, false), true),
+            ("127.0.0.1", signals(true, false), false),
+            ("127.0.0.1", signals(false, true), false),
+        ] {
+            let (addr, logs) = crate::modes::tests::capture_logs(|| {
+                decide_admin_bind_address(configured, 9000, &signals).expect("valid bind")
+            });
+            assert!(
+                addr.ip().is_loopback()
+                    || signals.allowed_cidrs_set
+                    || signals.bind_address_explicit
+            );
+            let warned = logs
+                .lines()
+                .any(|line| line.trim_start().starts_with("WARN") && line.contains(OPT_INS));
+            assert_eq!(warned, expect_warn, "{configured} {signals:?}:\n{logs}");
+        }
+        // A configured loopback address is kept as is.
+        let addr = decide_admin_bind_address("::1", 9000, &signals(false, false)).unwrap();
+        assert_eq!(addr, "[::1]:9000".parse().unwrap());
     }
 
     #[test]
