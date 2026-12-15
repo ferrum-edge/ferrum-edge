@@ -1513,6 +1513,70 @@ pub fn validate_stapled_response_at_with_policy(
     now: i64,
     policy: OcspCryptoPolicy,
 ) -> Result<OcspAcceptance, String> {
+    let AuthenticatedStatus {
+        status,
+        this_update,
+        next_update,
+        delegated_responder,
+    } = authenticate_single_response(der, chain, now, policy)?;
+
+    match status {
+        CertStatus::Good => {}
+        status => {
+            return Err(format!(
+                "OCSP response reports certStatus {} for the configured certificate",
+                status.as_str()
+            ));
+        }
+    }
+
+    let Some(next_update) = next_update else {
+        let message = "OCSP response omits nextUpdate, so it has no validity window and cannot \
+                       be stapled";
+        return Err(message.to_string());
+    };
+    if next_update <= this_update {
+        return Err("OCSP nextUpdate is not after thisUpdate".to_string());
+    }
+    if this_update > now.saturating_add(OCSP_CLOCK_SKEW_SECONDS) {
+        return Err(format!(
+            "OCSP thisUpdate is {} seconds in the future, beyond the {OCSP_CLOCK_SKEW_SECONDS}-second skew allowance",
+            this_update.saturating_sub(now)
+        ));
+    }
+    if next_update < now.saturating_sub(OCSP_CLOCK_SKEW_SECONDS) {
+        return Err(format!(
+            "OCSP nextUpdate expired {} seconds ago, beyond the {OCSP_CLOCK_SKEW_SECONDS}-second skew allowance",
+            now.saturating_sub(next_update)
+        ));
+    }
+
+    Ok(OcspAcceptance {
+        der_len: der.len(),
+        this_update,
+        next_update,
+        delegated_responder,
+    })
+}
+
+/// What an OCSP response authenticated for one certificate says about it,
+/// before its status and time bounds are judged.
+struct AuthenticatedStatus {
+    status: CertStatus,
+    this_update: i64,
+    next_update: Option<i64>,
+    delegated_responder: bool,
+}
+
+/// Steps 1-7 of the validation above: the response is well formed, carries
+/// exactly one entry for the leaf of `chain` under its issuer, and is signed
+/// by an authorized responder.
+fn authenticate_single_response(
+    der: &[u8],
+    chain: &[CertificateDer<'_>],
+    now: i64,
+    policy: OcspCryptoPolicy,
+) -> Result<AuthenticatedStatus, String> {
     enforce_size_bound(der)?;
 
     let leaf_der = chain
@@ -1560,43 +1624,21 @@ pub fn validate_stapled_response_at_with_policy(
 
     let delegated_responder = verify_signature_and_authorization(&basic, issuer_der, &issuer, now)?;
 
-    match single.status {
-        CertStatus::Good => {}
-        status => {
-            return Err(format!(
-                "OCSP response reports certStatus {} for the configured certificate",
-                status.as_str()
-            ));
-        }
-    }
-
-    let Some(next_update) = single.next_update else {
-        let message = "OCSP response omits nextUpdate, so it has no validity window and cannot \
-                       be stapled";
-        return Err(message.to_string());
-    };
-    if next_update <= single.this_update {
-        return Err("OCSP nextUpdate is not after thisUpdate".to_string());
-    }
-    if single.this_update > now.saturating_add(OCSP_CLOCK_SKEW_SECONDS) {
-        return Err(format!(
-            "OCSP thisUpdate is {} seconds in the future, beyond the {OCSP_CLOCK_SKEW_SECONDS}-second skew allowance",
-            single.this_update.saturating_sub(now)
-        ));
-    }
-    if next_update < now.saturating_sub(OCSP_CLOCK_SKEW_SECONDS) {
-        return Err(format!(
-            "OCSP nextUpdate expired {} seconds ago, beyond the {OCSP_CLOCK_SKEW_SECONDS}-second skew allowance",
-            now.saturating_sub(next_update)
-        ));
-    }
-
-    Ok(OcspAcceptance {
-        der_len: der.len(),
+    Ok(AuthenticatedStatus {
+        status: single.status,
         this_update: single.this_update,
-        next_update,
+        next_update: single.next_update,
         delegated_responder,
     })
+}
+
+/// Whether `der` is an authenticated OCSP response for the leaf of `chain`
+/// (bound to its issuer and signed by an authorized responder) that reports
+/// the certificate `revoked`. Time bounds are not consulted: a signed
+/// revocation is not undone by the response growing old.
+pub(crate) fn reports_authenticated_revocation(der: &[u8], chain: &[CertificateDer<'_>]) -> bool {
+    authenticate_single_response(der, chain, now_unix(), OcspCryptoPolicy::current())
+        .is_ok_and(|authenticated| authenticated.status == CertStatus::Revoked)
 }
 
 /// Locate the issuer of `leaf` inside the served chain.

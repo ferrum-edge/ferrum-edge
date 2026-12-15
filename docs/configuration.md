@@ -167,11 +167,11 @@ value.
 > write-capable `database`/`cp` modes (where read-only is only an opt-in toggle
 > that does not reduce read/token exposure); the inherently read-only modes
 > (`file`/`dp`/`mesh`) emit a high-severity warning instead of failing. (Note:
-> `file`/`mesh` fall back to a random, unguessable admin JWT secret when
+> `file`/`dp`/`mesh` fall back to a random, unguessable admin JWT secret when
 > `FERRUM_ADMIN_JWT_SECRET` is unset, so externally-minted tokens cannot validate
 > there; an explicitly supplied but invalid admin JWT setting — short secret or
 > malformed `FERRUM_ADMIN_JWT_MAX_TTL` — fails startup instead of replacing that
-> intent. `dp` requires the secret and aborts startup if it is missing. Either way,
+> intent. Either way,
 > if you bind a plaintext admin listener beyond loopback, prefer an allowlist or
 > TLS.) The `node_agent` admin listener also defaults to loopback.
 
@@ -191,8 +191,8 @@ value.
 | `FERRUM_ADMIN_TLS_KEY_PATH` | If HTTPS | — | Path to admin TLS private key |
 | `FERRUM_ADMIN_TLS_KEY_SOURCE` | If HTTPS and set | — | Source override for `FERRUM_ADMIN_TLS_KEY_PATH`; accepts path, `file://`, inline PEM, provider URI, or `pkcs11://` RSA signer URI when built with the `pkcs11` feature |
 | `FERRUM_ADMIN_TLS_OCSP_RESPONSE_SOURCE` | No | — | Source for DER OCSP response bytes to staple on admin TLS handshakes. File/provider-backed sources are watched when frontend/admin TLS live reload is enabled |
-| `FERRUM_ADMIN_JWT_SECRET` | DB/CP/DP modes | — | HS256 secret for Admin API JWT auth. Must be at least 32 characters. Must be distinct from `FERRUM_CP_DP_GRPC_JWT_SECRET` whenever both are configured (identical values are rejected at startup). Tokens must include `role: viewer`, `role: operator`, or `role: admin`; tokens without a `role` claim fail closed. In `file`/`mesh`/`node_agent`, omitting the secret generates a random read-only secret at startup; setting a short or otherwise invalid value fails startup. On a CP that watches a trust bundle this same fleet-shared secret is the HMAC-SHA-256 key for the `cp_dp_trust.active_generation` identifier, shown only to fleet-wide tokens this secret verified; `FERRUM_ADMIN_JWT_VIEWER_SECRET` tokens, metrics bearer tokens, and metrics-allowlisted sources receive `null`, and the secret is never returned to a JWT holder. It never keys `GET /config/export` fingerprints (see `FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET`) |
-| `FERRUM_ADMIN_JWT_VIEWER_SECRET` | No | — | Optional second HS256 verification secret for Admin API JWTs whose tokens are **capped at `viewer`** whatever their `role` claim says, so a read-only process (drift detection, dashboards) holds no material that can mint an `operator` or `admin` token. Must be at least 32 characters and distinct from `FERRUM_ADMIN_JWT_SECRET` and `FERRUM_CP_DP_GRPC_JWT_SECRET`; identical or short values fail startup and `validate` without echoing either value. The ceiling is set by which key verified the signature. Both keys accept only `HS256`, and the viewer key is tried only after the primary key reports a signature mismatch. Viewer-secret tokens pass the same issuer, audience, required-claim, and `FERRUM_ADMIN_JWT_MAX_TTL` checks, and their `scope` claims grant nothing (no `diagnostics:read`). **Without `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES` this is a fleet-wide read credential:** its holder chooses the token's `sub` and `ns`, so it can read every namespace; logs carry `key_tier` next to the actor and audit records name the actor `viewer-key:<sub>`. Cap it with `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES`, or pre-mint per-tenant `viewer` tokens with `FERRUM_ADMIN_JWT_SECRET` and an `ns` claim. `GET /config/export` fingerprints are keyed from `FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET`, never from this secret or `FERRUM_ADMIN_JWT_SECRET`; viewer-key tokens also receive `cp_dp_trust.active_generation: null` and no resource `ETag`, so they never hold a MAC under the primary secret. Unset or empty disables the ceiling key. Works in every mode, including the random-primary-secret fallback of `file`/`mesh`/`node_agent` |
+| `FERRUM_ADMIN_JWT_SECRET` | DB/CP modes | — | HS256 secret for Admin API JWT auth. Must be at least 32 characters. Must be distinct from `FERRUM_CP_DP_GRPC_JWT_SECRET` whenever both are configured (identical values are rejected at startup). Tokens must include `role: viewer`, `role: operator`, or `role: admin`; tokens without a `role` claim fail closed. In `file`/`dp`/`mesh`/`node_agent`, omitting the secret generates a random read-only secret at startup; setting a short or otherwise invalid value fails startup. **A data plane must never hold a control plane's value:** this secret is a signing authority, so its holder can mint fleet-global `admin` tokens (no `ns` claim) that every CP sharing it accepts, which turns one compromised DP into read/write admin over every namespace. Leave it unset on DPs (use `FERRUM_ADMIN_JWT_VIEWER_SECRET`, with a value no CP uses, to query a DP), or give the DP tier its own value that no CP shares. On a CP that watches a trust bundle this same fleet-shared secret is the HMAC-SHA-256 key for the `cp_dp_trust.active_generation` identifier, shown only to fleet-wide tokens this secret verified; `FERRUM_ADMIN_JWT_VIEWER_SECRET` tokens, metrics bearer tokens, and metrics-allowlisted sources receive `null`, and the secret is never returned to a JWT holder. It never keys `GET /config/export` fingerprints (see `FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET`) |
+| `FERRUM_ADMIN_JWT_VIEWER_SECRET` | No | — | Optional second HS256 verification secret for Admin API JWTs whose tokens are **capped at `viewer`** whatever their `role` claim says, so a read-only process (drift detection, dashboards) holds no material that can mint an `operator` or `admin` token. Must be at least 32 characters and distinct from `FERRUM_ADMIN_JWT_SECRET` and `FERRUM_CP_DP_GRPC_JWT_SECRET`; identical or short values fail startup and `validate` without echoing either value. The ceiling is set by which key verified the signature. Both keys accept only `HS256`, and the viewer key is tried only after the primary key reports a signature mismatch. Viewer-secret tokens pass the same issuer, audience, required-claim, and `FERRUM_ADMIN_JWT_MAX_TTL` checks, and their `scope` claims grant nothing (no `diagnostics:read`). **Without `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES` this is a fleet-wide read credential:** its holder chooses the token's `sub` and `ns`, so it can read every namespace; logs carry `key_tier` next to the actor and audit records name the actor `viewer-key:<sub>`. Cap it with `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES`, or pre-mint per-tenant `viewer` tokens with `FERRUM_ADMIN_JWT_SECRET` and an `ns` claim. `GET /config/export` fingerprints are keyed from `FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET`, never from this secret or `FERRUM_ADMIN_JWT_SECRET`; viewer-key tokens also receive `cp_dp_trust.active_generation: null` and no resource `ETag`, so they never hold a MAC under the primary secret. Unset or empty disables the ceiling key. Works in every mode, including the random-primary-secret fallback of `file`/`dp`/`mesh`/`node_agent` |
 | `FERRUM_ADMIN_JWT_VIEWER_NAMESPACES` | No | — (fleet-wide) | Optional namespace ceiling for tokens verified by `FERRUM_ADMIN_JWT_VIEWER_SECRET`: a comma-separated list of the only namespaces they may read, **whatever their `ns` claim or `X-Ferrum-Namespace` header says**. Enforced centrally at admin authorization, like the role ceiling, and independently of `FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM`: every namespace-scoped route (proxies, consumers, upstreams, plugin configs, API specs, trust bundles, `/batch`, `/backup`, `/restore`, `/audit`) and `GET /config/export` refuse a namespace outside the ceiling with `403` before the route runs (the refusal depends only on the credential and the requested name, never on whether resources exist there); `GET /namespaces/{name}` returns the same `403`; `GET /namespaces` is filtered to the ceiling. Namespace matching is exact and case-sensitive. A ceiling-bound viewer is denied with `403` on other global routes except the filtered namespace registry, `GET /plugins` (plugin type catalog), and probes (`GET /health`, `/live`, `/status`, `/overload`). The token adds no detail to `/health`, `/status` and `/overload`: without a `FERRUM_METRICS_ALLOWED_CIDRS` source IP the caller gets the tenant tier of `/health` and `/status` (`status`, `ready`, `mode`, `admin_writes_enabled`, and the `namespace` serving block, whose `active` is `null` when the ceiling does not admit the namespace this data plane routes) and the coarse `/overload` tier, and detailed `/metrics` routes return `403` even from an allowlisted source IP. Other denied routes include `/charges`, `/admin/metrics`, `/metrics/runtime`, `/cluster`, `/backend-capabilities`, mesh introspection, and future global routes by default. Primary-key tokens and viewer-key tokens without a ceiling are unaffected. A present `ns` claim is narrowed to `claim ∩ ceiling`, so diagnostic-reference lookups (which viewer-key tokens cannot reach anyway, having no scopes) see the narrowed set. Tokens verified by `FERRUM_ADMIN_JWT_SECRET` are never affected. `admin_namespace_authz` namespace refusals log `namespace_ceiling = outside` and global-route refusals log `global_route_denied`; export logs carry `namespace_ceiling`, and `GET /backup` security audit records for a ceiling-bound token carry `namespace_ceiling` in their diff. Every entry must satisfy the namespace naming rules (1–254 characters, alphanumeric first, then alphanumerics, `.`, `_`, `-`); an empty value, an empty entry (for example `staging,,prod` or a trailing comma), or `*` fails startup and `validate`. Entries are trimmed; duplicates collapse. Unset keeps today's fleet-wide behaviour. Has no effect (and logs a warning) without `FERRUM_ADMIN_JWT_VIEWER_SECRET` |
 | `FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET` | No | — (random per process) | Key root for the credential fingerprints in `GET /config/export`: `subkey = HMAC-SHA-256(secret, "ferrum-edge/admin-config-export-fingerprint/v1")`. Set the same value on every replica whose exports a drift tool compares; rotating it changes every fingerprint and `redaction.fingerprint_key_id`. Must be at least 32 characters and distinct from `FERRUM_ADMIN_JWT_SECRET`, `FERRUM_ADMIN_JWT_VIEWER_SECRET`, and `FERRUM_CP_DP_GRPC_JWT_SECRET`; short or reused values fail startup and `validate` without echoing any value. Export readers include viewer-key tokens, and fingerprints include MACs over inputs every reader knows, so keying them from a JWT signing secret would give readers an offline verifier for guesses of it (GHSA-crqx-mp2f-v8c8). Unset or empty: each process uses a random key, so fingerprints are stable only within one process lifetime |
 | `FERRUM_ADMIN_JWT_ISSUER` | No | `ferrum-edge` | Required `iss` claim for Admin API JWT tokens |
@@ -1457,7 +1457,57 @@ plugin_configs:
 proxies it has three roles:
 
 - **Header wait:** time from `send()` (or native-H3 `recv_response`) until
-  response headers arrive.
+  response headers arrive. For a streamed upload this includes the time the
+  client takes to send its body. If the bound fires while the backend
+  transport has taken everything the client sent and is waiting for the
+  *client's* next body frame, the timeout is the client's, not the
+  backend's: Ferrum answers `408 Request Timeout`
+  (`error_class=client_disconnect`; native gRPC and gRPC-flavored mesh
+  requests: `grpc-status: 4` / `DEADLINE_EXCEEDED` with the same class). That
+  outcome is not counted against the backend: it is neutral to the circuit
+  breaker, passive health checks, adaptive concurrency, and least-latency. It
+  applies to every streamed-upload dispatcher (HTTP/1.1 direct pool and
+  reqwest, direct HTTP/2 including its unlimited passthrough arm, native gRPC,
+  sidecar mesh-mTLS, HBONE, Unix sockets, and the HTTP/3 streaming bridges),
+  whatever `backend_write_timeout_ms` is and whether or not the request
+  carries an authorization lifetime.
+
+  **Open request streams.** The rule looks only at whether the request body
+  is still open and the transport is waiting on the client. It cannot tell a
+  client that stopped mid-upload from a client correctly waiting on a backend
+  that has hung with the request stream still open. Bidirectional and
+  client-streaming gRPC calls and full-duplex HTTP uploads keep their request
+  stream open while they wait for the response, so a response-header timeout
+  on them is always treated as the client's. A backend that accepts such
+  streams and never answers is therefore not detected by the circuit breaker,
+  passive health, adaptive concurrency, or least-latency: give routes that
+  carry them active health checks. A response-header timeout is still charged
+  to the backend (`504` / `read_write_timeout`; native gRPC: a charged
+  `DEADLINE_EXCEEDED`) when the request body has ended: ordinary requests,
+  unary and server-streaming gRPC. Connect failures, backend resets, and
+  `backend_write_timeout_ms` expiries are charged as before.
+
+  **How the attribution is sampled.** It is a sample of the transport's state
+  when the bound fires:
+
+  - A backend that stops reading the upload is charged (`504` /
+    `read_write_timeout`) once it has stopped the gateway from sending: its
+    HTTP/2 flow-control window (stream or connection) is exhausted (hyper holds
+    the next chunk and stops polling the body), or, over HTTP/1.1, the
+    gateway's write buffer and the kernel socket buffers are full. Until
+    then the gateway keeps taking client data, and if the client has also
+    paused, the timeout is attributed to the client.
+  - An upload that is still arriving when the bound fires stays a `504`.
+  - An upload paced by flow control on both legs alternates between the two
+    states. With a fast client and a slow but live backend that answers only
+    after the whole body, each time the backend opens its window the gateway
+    sends what it holds and briefly waits for the client's next frame; a
+    bound that fires in that short gap is attributed to the client.
+  - A backend whose own request-read timeout is shorter than
+    `backend_read_timeout_ms` and that closes or resets the connection on a
+    slow upload is classified by the ordinary connection-failure rules
+    (charged). Keep the backend's own body-read timeout above the route's
+    `backend_read_timeout_ms` if that matters.
 - **Streaming / SSE bodies:** idle time *between frames*. A slow-but-progressing
   stream keeps the watermark fresh; a stall after headers is a read timeout.
   `0` disables this idle bound so long-lived SSE connections are not killed.

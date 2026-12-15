@@ -2704,6 +2704,9 @@ When a provider sets `require_dpop`, the access token may be presented either as
 | `providers[].from_headers` | Array (optional) | Header token locations, each `{ "name": "...", "prefix": "..." }`; empty prefix is treated as no prefix |
 | `providers[].from_params` | String[] (optional) | Query parameter token locations |
 | `providers[].forward_original_token` | Boolean (optional) | Forward the token-bearing header/query param to the backend (default `true`) |
+| `providers[].allow_id_tokens` | Boolean (optional) | Admit tokens that identify themselves as OpenID Connect ID tokens (default `false`). See [Token type](#jwks_auth-token-type). Equivalent providers that share one exact issuer must agree on this flag |
+| `providers[].required_token_types` | String[] (optional, 1–16 entries, each at most 128 bytes) | Accepted JOSE header `typ` values, for example `["at+jwt"]` (RFC 9068). Compared case-insensitively with the optional `application/` prefix ignored (RFC 7515 §4.1.9). A verified token whose header `typ` is absent or not listed is refused. Equivalent providers that share one exact issuer must declare the same set. See [Token type](#jwks_auth-token-type) |
+| `providers[].required_claims` | Object (optional, 1–16 claims) | Top-level claim name → accepted string value, or a list of up to 16 accepted string values (names and values at most 256 bytes, values non-empty). A verified token must carry every named claim: a string claim equal to an accepted value, or an array claim containing one. Comparison is exact, and a `.` in a name is part of the name, not a path. Any other value shape is refused at config load. Equivalent providers that share one exact issuer must declare the same map. See [Token type](#jwks_auth-token-type) |
 | `providers[].require_exp` | Boolean (optional) | Require an `exp` claim for this provider; expiry is always validated when present. A present `nbf` is always validated (it is not required). JWT `exp`/`nbf` use the effective `clock_skew_seconds` leeway (default `0`); DPoP skew is a separate proof contract |
 | `providers[].clock_skew_seconds` | u64 (optional) | Per-provider JWT `exp`/`nbf` clock leeway in seconds; overrides the plugin-level `clock_skew_seconds` (max `300`). The authenticated-stream deadline is `exp` plus this leeway, never later |
 | `providers[].required_scopes` | String[] (optional) | Scopes that must all be present in the token. Equivalent providers that share one exact issuer must declare the same list **and**, when that list is non-empty, the same effective `scope_claim`: matching order would otherwise let a sibling skip the stricter scope gate |
@@ -2739,6 +2742,54 @@ When a provider sets `require_dpop`, the access token may be presented either as
 
 Claim values are auto-detected as space-delimited strings (OAuth2 standard), JSON arrays, or nested objects via dot-notation paths.
 Claim header fan-out refuses reserved hop-by-hop, authorization, host, and consumer identity headers.
+
+#### jwks_auth token type
+
+An OpenID Connect ID token is addressed to the client that
+requested it, not to an API, but it is signed by the same IdP key as the
+IdP's access tokens and carries `aud = <client id>`. A provider whose
+`audiences` names that client would verify it like an access token. These
+checks run after signature, `kid`, `iss`, `aud`, `exp` and `nbf`
+verification, in this order:
+
+1. Unless `allow_id_tokens: true`, the provider refuses a token that carries
+   an ID-token marker: a payload `typ` claim of `ID` (any case), a
+   `token_use` claim of `id` (any case), an `at_hash` or `c_hash` claim, or a
+   JOSE header `typ` of `id_token+jwt` (any case, with or without the
+   `application/` prefix). `nonce` is not treated as a marker, because some
+   IdPs copy it into access tokens.
+2. With `required_token_types`, the token's JOSE header `typ` must be listed.
+3. With `required_claims`, every named claim must carry an accepted value.
+
+A refused token is not vouched for by that provider: it is tried against the
+remaining candidate providers and, if none accepts it, gets the generic `401`
+`{"error":"Invalid or unrecognized JWT"}`. The first refusal by each provider
+logs one `WARN` that names the provider index and the fixed reason (never the
+token or its claims), so a deployment that relied on ID tokens can see why
+they stopped authenticating. `exp` is always validated.
+
+Many IdPs put none of the markers above on their ID tokens. For those,
+require the IdP's access-token shape explicitly:
+
+- an IdP that issues RFC 9068 JWT access tokens: `required_token_types: ["at+jwt"]`;
+- Keycloak, whose access tokens carry `typ: "Bearer"`: `required_claims: {"typ": "Bearer"}`
+  (this also refuses its refresh and logout tokens);
+- Amazon Cognito, whose access tokens carry `token_use: "access"`:
+  `required_claims: {"token_use": "access"}`;
+- any other IdP: a claim or header `typ` that only its access tokens carry,
+  as its documentation describes. Where no such marker exists, `required_scopes`
+  also refuses tokens without a `scope` claim, which ID tokens normally lack.
+
+Providers that share one exact `issuer` must agree on `allow_id_tokens`,
+`required_token_types` and `required_claims` (the same flag, the same set of
+types, and the same claim map), or the configuration is refused. A refused
+token falls through to the next provider, so a permissive sibling would
+otherwise decide the policy for the whole issuer. Providers that set no
+`issuer` are each judged by their own settings.
+
+Mesh `RequestAuthentication` rules translated to `jwks_auth` set
+`allow_id_tokens: true`, matching Istio, where a rule accepts any JWT whose
+issuer, audience and signing key match (see `docs/mesh.md`).
 
 **`;` sub-parameter aliases (`from_params`).** A request whose configured
 `from_params` name also appears as a `;`-separated sub-parameter
@@ -4837,7 +4888,7 @@ Local mode's token bucket and 64-bucket sliding aggregate are deliberately **not
 
 The default Redis prefix is already determined by the stable policy identity, so it is not hashed again as a compatibility input; this keeps validation and runtime construction equivalent even when their shared HTTP clients carry different namespaces. An explicitly configured `redis_key_prefix` remains a compatibility input and isolates local fallback state. When a semantic change creates a fresh local generation alongside a live one, Ferrum emits one structured info log carrying only `namespace`, `plugin`, and `config_id`; the fingerprint is never logged.
 
-> **Namespace and policy isolation:** The default `redis_key_prefix` (see each plugin's `redis_key_prefix` row) combines the gateway namespace, the plugin name, and the plugin-config id. The namespace component prevents collisions when gateway instances with different namespaces share one Redis cluster; the plugin-config id component prevents collisions between two independent policies of the same plugin type *inside* one namespace. The id is the configured plugin-config resource id, so replicas of the same policy across data planes still share one distributed budget. This applies to `rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`, `ws_rate_limiting`, and `udp_rate_limiting`. An explicit `redis_key_prefix` overrides this behavior entirely and is the supported way to opt two policies into a deliberately shared budget. Redis ACLs must allow `GETRANGE`, `INCR`/`INCRBY`, `DECR`, `EXPIRE`, `MULTI`, and `EXEC` on those keys, in addition to the connection/health commands; no scripting category is needed by any rate-limit plugin.
+> **Namespace and policy isolation:** The default `redis_key_prefix` (see each plugin's `redis_key_prefix` row) combines the gateway namespace, the plugin name, and the plugin-config id. The namespace component prevents collisions when gateway instances with different namespaces share one Redis cluster; the plugin-config id component prevents collisions between two independent policies of the same plugin type *inside* one namespace. The id is the configured plugin-config resource id, so replicas of the same policy across data planes still share one distributed budget. This applies to `rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`, `ws_rate_limiting`, and `udp_rate_limiting`. An explicit `redis_key_prefix` overrides this behavior entirely and is the supported way to opt two policies into a deliberately shared budget. A namespace-bounded `operator` token (one with an `ns` claim, or any operator when `FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM=true`) may only introduce an explicit `redis_key_prefix` that is the addressed namespace or starts with `<addressed namespace>:`, on every Redis-backed plugin, so it can share a budget among its own namespace's policies but never point a policy at another namespace's counters, cache entries or replay markers (`400` otherwise; a value already stored on the plugin config stays admitted, and `admin` tokens are unaffected). Redis ACLs must allow `GETRANGE`, `INCR`/`INCRBY`, `DECR`, `EXPIRE`, `MULTI`, and `EXEC` on those keys, in addition to the connection/health commands; no scripting category is needed by any rate-limit plugin.
 
 ```yaml
 plugin_name: rate_limiting
@@ -7862,7 +7913,7 @@ Mesh mode auto-injects it as the reserved global `__mesh_authz` on every applica
 | `labels` | Object of string → string | `{}` | This proxy workload's labels, used by the scope filter for `WorkloadSelector`-scoped policies. Overrides any labels embedded in `mesh_slice`, and clears the slice's shared-SPIFFE ambiguity marker — supplying it asserts these are the workload's authoritative labels. |
 | `trust_domain_aliases` | Array of trust-domain strings, or `null` | `[]` | Additional SPIFFE trust domains accepted as equivalent to the peer certificate's own when authorizing HBONE baggage `source.principal`. Empty (the default) means strict same-trust-domain match. Each entry must be a valid trust domain; `null` is treated as absent. |
 | `trusted_hbone_assertors` | Array of strings or objects, or `null` | `["ztunnel", "waypoint"]` | Identity-asserting infrastructure whose HBONE baggage may rewrite the authz principal. Absent or `null` restores the built-in defaults; an explicit `[]` disables baggage rewriting entirely. Matching a peer is necessary but **not** sufficient — see [Trusted HBONE Assertors](mesh.md#trusted-hbone-assertors) for the per-entry grant contract. |
-| `per_pod_policy_scoping` | Boolean | `false` | Skips the construction-time scope filter and resolves policy scope per connection from the pod-scoped cache instead. Auto-set by mesh injection on `NodeWaypoint` topology, where one listener serves many pods. Must be a real boolean; a string or number is rejected rather than read as `false`. |
+| `per_pod_policy_scoping` | Boolean | `false` | Skips the construction-time scope filter and resolves policy scope per connection from the pod-scoped cache instead. Auto-set by mesh injection on `NodeWaypoint` topology, where one listener serves many pods. A NodeWaypoint UDP/DTLS listener session is judged by its destination workloads, which are resolved from the `mesh_slice` Service and workload inventory: an instance configured with this flag and a flat `mesh_policies` list has no inventory, so with an enforcing namespace- or selector-scoped policy loaded it refuses those sessions (`destination_scope_missing`). Must be a real boolean; a string or number is rejected rather than read as `false`. |
 | `mesh_slice` | Object | — | **Injection-only.** The embedded mesh slice: the filtered policy set plus the workload identity, ext-authz providers, and destination inventory. Operator-managed instances pass `mesh_policies` instead. |
 | `ambient_udp_source_scoping` | Boolean | `false` | **Injection-only.** Enables node-waypoint ambient UDP source-policy scoping. Same strict boolean admission as `per_pod_policy_scoping`. |
 | `cluster_domain` | String | `cluster.local` | **Injection-only.** Primary Kubernetes cluster domain, used for node-waypoint service-host matching. |

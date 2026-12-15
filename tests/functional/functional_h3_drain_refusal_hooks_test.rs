@@ -1460,9 +1460,11 @@ async fn h3_streamed_upload_resets_the_http2_backend_stream_on_a_cancel_after_tr
 }
 
 /// The gateway's own halt. A client that sends its trailers but never its FIN
-/// leaves the backend's body open, so the response-header wait answers `504`.
-/// The gateway gave up on that request, so the backend must see the upload
-/// aborted, not ended cleanly as a truncated body it would accept as complete.
+/// leaves the backend's body open, so the response-header wait fires while
+/// the backend is waiting on the CLIENT: that is the client's timeout, `408`,
+/// never a backend `504`. The gateway gave up on that request, so the backend
+/// must see the upload aborted, not ended cleanly as a truncated body it would
+/// accept as complete.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore]
 async fn h3_streamed_upload_header_timeout_aborts_the_backend_body() {
@@ -1476,8 +1478,8 @@ async fn h3_streamed_upload_header_timeout_aborts_the_backend_body() {
     let (status, _) = upload.recv_response().await.expect("response head");
     assert_eq!(
         status,
-        StatusCode::GATEWAY_TIMEOUT,
-        "a backend still waiting for the body is answered on the header wait"
+        StatusCode::REQUEST_TIMEOUT,
+        "a backend still waiting for the client's FIN is answered on the header wait as the client's timeout"
     );
     assert_upload_aborted(&harness, &ends).await;
     drop(upload);

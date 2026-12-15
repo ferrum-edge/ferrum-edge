@@ -936,11 +936,13 @@ Validation: fail render on missing/unsafe configuration.
 {{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateDatabase" . -}}
 {{- end -}}
-{{- if or (eq $mode "database") (eq $mode "cp") (eq $mode "dp") -}}
+{{- if or (eq $mode "database") (eq $mode "cp") -}}
 {{- include "ferrum-gateway.validateOneSource" (dict "label" "admin.jwtSecret" "source" (.Values.admin.jwtSecret | default dict) "minLength" 32 "root" . "envName" "FERRUM_ADMIN_JWT_SECRET") -}}
-{{- else if eq $mode "file" -}}
-{{/* file mode generates a random read-only admin JWT when none is supplied, so
-     the credential is optional — but if BOTH admin.jwtSecret.* and a
+{{- else if or (eq $mode "file") (eq $mode "dp") -}}
+{{/* file and dp modes generate a random read-only admin JWT when none is
+     supplied, so the credential is optional (a dp must never be handed the
+     control plane's admin secret, which mints fleet-global admin tokens the CP
+     accepts) — but if BOTH admin.jwtSecret.* and a
      secretFileMounts entry for FERRUM_ADMIN_JWT_SECRET are configured the chart
      would render both FERRUM_ADMIN_JWT_SECRET and _FILE, and startup rejects
      multiple sources for one base key. Enforce the same at-most-one conflict. */}}

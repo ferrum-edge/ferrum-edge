@@ -4989,7 +4989,7 @@ impl EnvConfig {
             admin_bind_address: String = "FERRUM_ADMIN_BIND_ADDRESS" => "127.0.0.1".to_string();
             allow_insecure_admin_http: bool = "FERRUM_ALLOW_INSECURE_ADMIN_HTTP" => false;
             admin_jwt_secret: Option<String> = "FERRUM_ADMIN_JWT_SECRET"
-                => required_for(["database", "cp", "dp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
+                => required_for(["database", "cp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
             admin_jwt_viewer_secret: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_SECRET";
             admin_jwt_viewer_namespaces: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_NAMESPACES";
             admin_config_export_fingerprint_secret: Option<String> = "FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET";
@@ -7914,6 +7914,20 @@ impl EnvConfig {
                 }
                 if !has_cp_dp_secret {
                     return Err("FERRUM_CP_DP_GRPC_JWT_SECRET is required in dp mode".into());
+                }
+                // The DP admin secret is optional: when unset the read-only
+                // DP admin plane generates a random primary key, so a data
+                // plane never has to hold a key that can mint control-plane
+                // admin tokens. When one *is* configured it must still clear
+                // the minimum length, as startup enforces.
+                if let Some(secret) = self.admin_jwt_secret.as_deref()
+                    && secret.len() < crate::config::types::MIN_JWT_SECRET_LENGTH
+                {
+                    return Err(format!(
+                        "FERRUM_ADMIN_JWT_SECRET must be at least {} characters (got {})",
+                        crate::config::types::MIN_JWT_SECRET_LENGTH,
+                        secret.len()
+                    ));
                 }
             }
             _ => {}
