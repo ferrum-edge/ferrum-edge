@@ -123,6 +123,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workloads of admitted services, as the slice does, and the dry-run preview
   shows the narrowing enforcement would apply.
 
+- **File-mode validation no longer summarizes a host-only route overlap as
+  duplicate listen paths (#7737).** Two host-only proxies whose hosts overlap
+  (`api.test` and `*.test`) were correctly rejected, but the final error read
+  `1 duplicate listen_path(s) found`, pointing at a field neither proxy sets.
+  The summary now reads `{n} route conflict(s) found (duplicate listen_path,
+  overlapping host+listen_path, or overlapping host-only proxies)`; the
+  per-conflict lines logged before it are unchanged, and the exit status stays
+  nonzero.
+
 - **Security: `ai_request_guard`, `ai_prompt_shield` and `ai_semantic_firewall` judge
   an untranslated gRPC-Web request body by its bytes.** On a route without the
   `grpc_web` plugin, a request labelled `application/grpc-web`,
