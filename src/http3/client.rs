@@ -1676,41 +1676,69 @@ impl H3PoolError {
     /// The request's own header section exceeds the backend's advertised
     /// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), so h3 refused to
     /// send it. The connection is unaffected and any other connection to the
-    /// same backend refuses the same request, so callers neither evict the
-    /// pooled connection nor reconnect for it.
+    /// same backend refuses the same request, so the pool neither evicts the
+    /// connection nor reconnects for it.
     pub fn is_request_header_section_too_large(&self) -> bool {
+        self.request_stream_open_refusal()
+            == Some(H3RequestStreamOpenRefusal::HeaderSectionTooLarge)
+    }
+
+    /// Opening this request's stream failed for a reason scoped to that one
+    /// stream, not to the connection: the header section is over the
+    /// backend's limit, or the backend stopped or reset the new stream while
+    /// its HEADERS were written. The connection stays usable.
+    fn request_stream_open_refusal(&self) -> Option<H3RequestStreamOpenRefusal> {
         self.inner
-            .downcast_ref::<H3RequestHeaderSectionTooLarge>()
-            .is_some()
+            .downcast_ref::<H3RequestStreamOpenRefused>()
+            .map(|refused| refused.kind)
     }
 }
 
-/// h3 refused to send a request whose header section exceeds the backend's
-/// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`. Request-scoped: see
-/// [`H3PoolError::is_request_header_section_too_large`].
+/// Why opening one request stream failed for that stream alone (see
+/// [`H3PoolError::request_stream_open_refusal`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum H3RequestStreamOpenRefusal {
+    /// h3 refused to send a header section larger than the backend's
+    /// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2).
+    HeaderSectionTooLarge,
+    /// The backend stopped or reset the new request stream (for example
+    /// `H3_REQUEST_REJECTED`) before its HEADERS were fully written.
+    StreamTerminatedByBackend,
+}
+
 #[derive(Debug)]
-struct H3RequestHeaderSectionTooLarge {
+struct H3RequestStreamOpenRefused {
+    kind: H3RequestStreamOpenRefusal,
     message: String,
 }
 
-impl std::fmt::Display for H3RequestHeaderSectionTooLarge {
+impl std::fmt::Display for H3RequestStreamOpenRefused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.message)
     }
 }
 
-impl std::error::Error for H3RequestHeaderSectionTooLarge {}
+impl std::error::Error for H3RequestStreamOpenRefused {}
 
 /// The pre-wire error for a failed h3 `send_request`. The text is unchanged
-/// for every cause; a header section the backend's settings refuse is typed
-/// so the pool keeps the connection (see
-/// [`H3PoolError::is_request_header_section_too_large`]).
+/// for every cause. A refusal scoped to the one request stream is typed so
+/// the pool keeps the connection (see
+/// [`H3PoolError::request_stream_open_refusal`]); a connection error or a
+/// `GOAWAY` (`RemoteClosing`) stays an untyped connection-level failure.
 fn h3_send_request_error(error: h3::error::StreamError) -> H3PoolError {
     let message = format!("send_request failed: {error}");
-    if matches!(error, h3::error::StreamError::HeaderTooBig { .. }) {
-        H3PoolError::pre_wire(H3RequestHeaderSectionTooLarge { message })
-    } else {
-        H3PoolError::pre_wire(anyhow::anyhow!(message))
+    let kind = match error {
+        h3::error::StreamError::HeaderTooBig { .. } => {
+            Some(H3RequestStreamOpenRefusal::HeaderSectionTooLarge)
+        }
+        h3::error::StreamError::RemoteTerminate { .. } => {
+            Some(H3RequestStreamOpenRefusal::StreamTerminatedByBackend)
+        }
+        _ => None,
+    };
+    match kind {
+        Some(kind) => H3PoolError::pre_wire(H3RequestStreamOpenRefused { kind, message }),
+        None => H3PoolError::pre_wire(anyhow::anyhow!(message)),
     }
 }
 
@@ -1749,14 +1777,14 @@ fn cached_h3_failure_evicts_connection(
 
 /// Whether a failed request ended for a reason scoped to that one request,
 /// not to the connection it ran on (see [`cached_h3_failure_evicts_connection`]).
-/// Such a failure is never retried on another connection either: the request
-/// would end the same way there.
+/// The pool does not reopen such a request on another connection itself; the
+/// gateway's retry policy decides whether it is retried.
 fn cached_h3_failure_is_request_scoped(error: &H3PoolError) -> bool {
     error.client_request_fault().is_some()
         || error.lifetime_expired()
         || error.is_stream_credit_timeout()
         || error.route_deadline_expiry().is_some()
-        || error.is_request_header_section_too_large()
+        || error.request_stream_open_refusal().is_some()
 }
 
 /// A request waited longer than its bound for the backend to allow a new
@@ -2413,9 +2441,9 @@ pub(crate) async fn buffer_h3_response_under_authorization(
 /// forward on a fresh connection. Once `request_on_wire` is true, replay would
 /// risk double-executing a non-idempotent gRPC call.
 ///
-/// A request-scoped failure (`cached_h3_failure_is_request_scoped`) is never
-/// reopened either: it left the connection pooled and would end the same way
-/// on a fresh one.
+/// A request-scoped failure (`cached_h3_failure_is_request_scoped`) is not
+/// reopened either: it left the connection pooled, and the gateway's retry
+/// policy decides whether the request is retried.
 fn should_reconnect_streaming_body_after_cached_failure(error: &H3PoolError) -> bool {
     !error.request_on_wire() && !cached_h3_failure_is_request_scoped(error)
 }
@@ -3246,13 +3274,23 @@ impl Http3ConnectionPool {
     ) {
         if cached_h3_failure_evicts_connection(error, connection) {
             debug!("HTTP/3 cached connection failed, evicting: {}", error);
-            self.pool.invalidate(key);
+            self.evict_cached_connection(key, connection);
         } else {
             debug!(
                 "HTTP/3 request on a cached connection failed; keeping the connection pooled: {}",
                 error
             );
         }
+    }
+
+    /// Evict `connection` from `key`, only while it is still the connection
+    /// published there. A request that failed on a connection which another
+    /// request has since replaced under the same key must not evict the
+    /// replacement.
+    fn evict_cached_connection(&self, key: &str, connection: &quinn::Connection) {
+        let failed = connection.stable_id();
+        self.pool
+            .invalidate_if(key, |pooled| pooled.connection.stable_id() == failed);
     }
 
     /// Recover from a create the destination's `maxConnections` ceiling refused
@@ -3441,7 +3479,7 @@ impl Http3ConnectionPool {
         // the backend on this stream, so replaying it on another connection
         // would double-execute a possibly non-idempotent request and bypass the
         // gateway's retry_on_methods policy — surface it immediately instead.
-        let mut fast_path_failed_pre_wire = false;
+        let mut fast_path_failed_connection = None;
         if let Some(pooled) = cached {
             let mut sr = pooled.send_request;
             match Self::construct_request(
@@ -3457,15 +3495,15 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
                 Err(_) => {
                     // Pre-wire cached failure — fall through to the full
                     // retry/reconnect path below which allocates pool keys.
-                    fast_path_failed_pre_wire = true;
+                    fast_path_failed_connection = Some(pooled.connection);
                 }
             }
         }
@@ -3474,9 +3512,10 @@ impl Http3ConnectionPool {
         // and new connection creation.
         let key = self.pool_key_with_generation(proxy, start, svid_generation);
 
+        let fast_path_failed_pre_wire = fast_path_failed_connection.is_some();
         let mut try_fallback_indices = fast_path_failed_pre_wire;
-        if fast_path_failed_pre_wire {
-            self.pool.invalidate(&key);
+        if let Some(connection) = &fast_path_failed_connection {
+            self.evict_cached_connection(&key, connection);
         }
 
         // Try cached connection on the selected index first, unless the
@@ -3499,14 +3538,14 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
                 Err(e) => {
                     debug!("HTTP/3 cached connection failed, reconnecting: {}", e);
-                    self.pool.invalidate(&key);
+                    self.evict_cached_connection(&key, &pooled.connection);
                     try_fallback_indices = true;
                 }
             }
@@ -3533,8 +3572,8 @@ impl Http3ConnectionPool {
                     {
                         Ok(result) => return Ok(result),
                         Err(e) if e.request_on_wire() => return Err(e),
-                        // A request-scoped failure leaves the connection pooled and
-                        // would end the same way on any other connection.
+                        // A request-scoped failure leaves the connection pooled; the
+                        // gateway's retry policy decides whether it is retried.
                         Err(e)
                             if !cached_h3_failure_evicts_connection(
                                 &e,
@@ -3544,7 +3583,10 @@ impl Http3ConnectionPool {
                             return Err(e);
                         }
                         Err(_) => {
-                            self.pool.invalidate(&fallback_key);
+                            self.evict_cached_connection(
+                                &fallback_key,
+                                &fallback_pooled.connection,
+                            );
                         }
                     }
                 }
@@ -3663,8 +3705,8 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
@@ -3673,7 +3715,7 @@ impl Http3ConnectionPool {
                         "HTTP/3 cached connection to {}:{} failed, reconnecting: {}",
                         target_host, target_port, e
                     );
-                    self.pool.invalidate(&key);
+                    self.evict_cached_connection(&key, &pooled.connection);
 
                     // Try other cached indices before creating a new connection
                     for offset in 1..conns_per_backend {
@@ -3700,8 +3742,8 @@ impl Http3ConnectionPool {
                             {
                                 Ok(result) => return Ok(result),
                                 Err(e) if e.request_on_wire() => return Err(e),
-                                // A request-scoped failure leaves the connection pooled and
-                                // would end the same way on any other connection.
+                                // A request-scoped failure leaves the connection pooled; the
+                                // gateway's retry policy decides whether it is retried.
                                 Err(e)
                                     if !cached_h3_failure_evicts_connection(
                                         &e,
@@ -3711,7 +3753,10 @@ impl Http3ConnectionPool {
                                     return Err(e);
                                 }
                                 Err(_) => {
-                                    self.pool.invalidate(&fallback_key);
+                                    self.evict_cached_connection(
+                                        &fallback_key,
+                                        &fallback_pooled.connection,
+                                    );
                                 }
                             }
                         }
@@ -5582,7 +5627,7 @@ impl Http3ConnectionPool {
         // POST-WIRE failure means the request already reached the backend on
         // this stream, so return it immediately rather than replaying it (see
         // `request()`).
-        let mut fast_path_failed_pre_wire = false;
+        let mut fast_path_failed_connection = None;
         if let Some(pooled) = cached {
             let mut sr = pooled.send_request;
             match Self::construct_streaming_request(
@@ -5598,13 +5643,13 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
                 Err(_) => {
-                    fast_path_failed_pre_wire = true;
+                    fast_path_failed_connection = Some(pooled.connection);
                 }
             }
         }
@@ -5612,9 +5657,10 @@ impl Http3ConnectionPool {
         // Slow path: allocate pool key String
         let key = self.pool_key_with_generation(proxy, start, svid_generation);
 
+        let fast_path_failed_pre_wire = fast_path_failed_connection.is_some();
         let mut try_fallback_indices = fast_path_failed_pre_wire;
-        if fast_path_failed_pre_wire {
-            self.pool.invalidate(&key);
+        if let Some(connection) = &fast_path_failed_connection {
+            self.evict_cached_connection(&key, connection);
         }
 
         if should_probe_selected_h3_cache_after_fast_path(fast_path_failed_pre_wire)
@@ -5634,14 +5680,14 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
                 Err(e) => {
                     debug!("HTTP/3 cached connection failed, reconnecting: {}", e);
-                    self.pool.invalidate(&key);
+                    self.evict_cached_connection(&key, &pooled.connection);
                     try_fallback_indices = true;
                 }
             }
@@ -5667,8 +5713,8 @@ impl Http3ConnectionPool {
                     {
                         Ok(result) => return Ok(result),
                         Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
-                        // A request-scoped failure leaves the connection pooled and
-                        // would end the same way on any other connection.
+                        // A request-scoped failure leaves the connection pooled; the
+                        // gateway's retry policy decides whether it is retried.
                         Err(e)
                             if !cached_h3_failure_evicts_connection(
                                 &e,
@@ -5678,7 +5724,10 @@ impl Http3ConnectionPool {
                             return Err(e);
                         }
                         Err(_) => {
-                            self.pool.invalidate(&fallback_key);
+                            self.evict_cached_connection(
+                                &fallback_key,
+                                &fallback_pooled.connection,
+                            );
                         }
                     }
                 }
@@ -5795,8 +5844,8 @@ impl Http3ConnectionPool {
             {
                 Ok(result) => return Ok(result),
                 Err(e) if e.request_on_wire() || e.lifetime_expired() => return Err(e),
-                // A request-scoped failure leaves the connection pooled and
-                // would end the same way on any other connection.
+                // A request-scoped failure leaves the connection pooled; the
+                // gateway's retry policy decides whether it is retried.
                 Err(e) if !cached_h3_failure_evicts_connection(&e, &pooled.connection) => {
                     return Err(e);
                 }
@@ -5805,7 +5854,7 @@ impl Http3ConnectionPool {
                         "HTTP/3 cached connection to {}:{} failed, reconnecting: {}",
                         target_host, target_port, e
                     );
-                    self.pool.invalidate(&key);
+                    self.evict_cached_connection(&key, &pooled.connection);
 
                     for offset in 1..conns_per_backend {
                         let fallback_index = (start + offset) % conns_per_backend;
@@ -5833,8 +5882,8 @@ impl Http3ConnectionPool {
                                 Err(e) if e.request_on_wire() || e.lifetime_expired() => {
                                     return Err(e);
                                 }
-                                // A request-scoped failure leaves the connection pooled and
-                                // would end the same way on any other connection.
+                                // A request-scoped failure leaves the connection pooled; the
+                                // gateway's retry policy decides whether it is retried.
                                 Err(e)
                                     if !cached_h3_failure_evicts_connection(
                                         &e,
@@ -5844,7 +5893,10 @@ impl Http3ConnectionPool {
                                     return Err(e);
                                 }
                                 Err(_) => {
-                                    self.pool.invalidate(&fallback_key);
+                                    self.evict_cached_connection(
+                                        &fallback_key,
+                                        &fallback_pooled.connection,
+                                    );
                                 }
                             }
                         }

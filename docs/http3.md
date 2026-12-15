@@ -478,8 +478,9 @@ drops the connection from the pool only when the failure is connection-level:
 - a new request stream could not be opened on it, for a reason the connection
   caused.
 
-A failure scoped to one request leaves the connection pooled, and the request
-is not retried on another connection, where it would end the same way:
+A failure scoped to one request leaves the connection pooled, and the pool
+does not reopen that request on another connection itself (the gateway's retry
+policy decides whether it is retried):
 
 - a fault in the client's own upload (the client reset or closed its stream or
   connection, a malformed body or trailers, a body over the request-body
@@ -489,7 +490,8 @@ is not retried on another connection, where it would end the same way:
 - the wait for backend stream credit (`backend_read_timeout_ms`, issue #7866);
 - a request header section larger than the backend's advertised
   `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), which the client refuses
-  before sending;
+  before sending, or a backend that stops or resets the new request stream
+  (for example with `H3_REQUEST_REJECTED`) while its HEADERS are written;
 - a stream error after the request reached the backend (the backend reset that
   one stream, or a read or write timeout) while the connection itself stays
   open.
@@ -502,7 +504,9 @@ A request-scoped failure says nothing about the connection, so evicting on
 one would only force the next request to dial a new QUIC and TLS connection
 while the old one kept serving its other streams (and, under a DestinationRule
 `connectionPool.tcp.maxConnections` cap, kept its slot). A connection that
-later dies is still evicted by the next request that finds it closed.
+later dies is still evicted by the next request that finds it closed. An
+eviction removes only the connection the request failed on: if another request
+has already replaced it under the same pool key, the replacement stays.
 
 ## Cross-protocol bridge
 

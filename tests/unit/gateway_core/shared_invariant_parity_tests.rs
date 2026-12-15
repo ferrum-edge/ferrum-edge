@@ -2445,26 +2445,44 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
             .and_then(|rest| rest.split(['<', '(']).next())
             .unwrap_or("an HTTP/3 checkout");
         let compact = without_whitespace(body);
-        let invalidations = compact.matches("self.pool.invalidate(").count();
+        assert!(
+            !compact.contains("self.pool.invalidate("),
+            "`{name}` must evict a failed cached connection by identity, never by key alone"
+        );
+        let evictions = compact.matches("self.evict_cached_connection(").count();
         let guards = compact
             .matches("if!cached_h3_failure_evicts_connection(")
             .count();
-        let evictions = compact.matches("self.evict_after_cached_failure(").count();
+        let decided = compact.matches("self.evict_after_cached_failure(").count();
         assert!(
-            invalidations + evictions > 0,
+            evictions + decided > 0,
             "`{name}` must decide what a failed request on a cached connection evicts"
         );
         assert_eq!(
-            invalidations, guards,
-            "`{name}`: every direct pool invalidation after a cached failure must sit \
-             behind a `cached_h3_failure_evicts_connection` guard arm"
+            evictions, guards,
+            "`{name}`: every direct eviction after a cached failure must sit behind a \
+             `cached_h3_failure_evicts_connection` guard arm"
         );
     }
 
-    let helper = item_body(&client, "    fn evict_after_cached_failure(", "\n    }\n");
+    let decide = without_whitespace(item_body(
+        &client,
+        "    fn evict_after_cached_failure(",
+        "\n    }\n",
+    ));
     assert!(
-        helper.contains("if cached_h3_failure_evicts_connection(error, connection)"),
+        decide.contains("ifcached_h3_failure_evicts_connection(error,connection){")
+            && decide.contains("self.evict_cached_connection(key,connection);"),
         "`evict_after_cached_failure` must evict only on the connection-level predicate"
+    );
+    let evict = without_whitespace(item_body(
+        &client,
+        "    fn evict_cached_connection(",
+        "\n    }\n",
+    ));
+    assert!(
+        evict.contains(".invalidate_if(key,|pooled|pooled.connection.stable_id()==failed)"),
+        "an eviction must remove only the connection that failed, never its replacement"
     );
     let predicate = item_body(&client, "fn cached_h3_failure_is_request_scoped(", "\n}\n");
     for request_scoped in [
@@ -2472,7 +2490,7 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
-        "error.is_request_header_section_too_large()",
+        "error.request_stream_open_refusal().is_some()",
     ] {
         assert!(
             predicate.contains(request_scoped),

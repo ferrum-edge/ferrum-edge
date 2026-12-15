@@ -6486,9 +6486,11 @@ fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
 
 /// Issue #7866: a stream-credit timeout means the cached connection is healthy
 /// and only at the backend's concurrent-stream limit. The streaming-body entry
-/// points evict a cached connection on other failures; they must keep this
-/// one, or a `maxConnections`-capped destination loses its only shard while
-/// the streams holding it stay open.
+/// points must keep it, or a `maxConnections`-capped destination loses its
+/// only shard while the streams holding it stay open. They decide every cached
+/// failure through `evict_after_cached_failure`, whose predicate treats a
+/// credit timeout as request-scoped (pinned with the rest of that predicate in
+/// `shared_invariant_parity_tests.rs`).
 #[test]
 fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
     let client = include_str!("../../../src/http3/client.rs");
@@ -6499,17 +6501,24 @@ fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
         "pub(crate) async fn request_with_target_streaming_incoming_body_under_authorization<TlsFut>(",
     ] {
         let body = compact_code(source_region(client, entry, "\n    }\n"));
-        let kept = body
-            .find("e.lifetime_expired()||e.is_stream_credit_timeout()")
-            .unwrap_or_else(|| panic!("{entry} must return a credit timeout unevicted"));
-        let evicted = body
-            .find("self.pool.invalidate(&key);")
-            .unwrap_or_else(|| panic!("{entry} evicts other cached failures"));
         assert!(
-            kept < evicted,
-            "{entry}: the credit-timeout return must precede the eviction"
+            body.contains("self.evict_after_cached_failure(&key,&e,&pooled.connection);"),
+            "{entry} must decide a cached failure through the connection-level predicate"
+        );
+        assert!(
+            !body.contains("self.pool.invalidate("),
+            "{entry} must not evict a cached connection unconditionally"
         );
     }
+    let request_scoped = compact_code(source_region(
+        client,
+        "fn cached_h3_failure_is_request_scoped(",
+        "\n}\n",
+    ));
+    assert!(
+        request_scoped.contains("error.is_stream_credit_timeout()"),
+        "a stream-credit timeout must keep the cached connection"
+    );
 }
 
 /// Issue #7744: every H3 request-body `413` refused before dispatch (the

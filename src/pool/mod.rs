@@ -1041,6 +1041,19 @@ impl<M: PoolManager> GenericPool<M> {
         }
     }
 
+    /// Remove the connection at `key` only while `is_same` holds for the
+    /// connection published there. A caller that observed a failure on one
+    /// connection evicts that connection, never a replacement another request
+    /// published under the same key in the meantime.
+    pub fn invalidate_if(&self, key: &str, is_same: impl FnOnce(&M::Connection) -> bool) {
+        if let Some((_, entry)) = self.entries.remove_if(key, |_, entry| is_same(&entry.conn)) {
+            if let Some(kind) = self.manager.runtime_metrics_kind() {
+                crate::runtime_metrics::global_ref().record_pool_eviction(kind);
+            }
+            self.manager.destroy(entry.conn);
+        }
+    }
+
     /// Drain every published connection, and stop every cold acquisition
     /// already under way from publishing the connection it creates.
     ///

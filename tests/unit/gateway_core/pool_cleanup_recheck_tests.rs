@@ -194,3 +194,50 @@ async fn cleanup_still_evicts_entry_unhealthy_at_removal() {
     assert_eq!(pool.pool_size(), 0);
     assert_eq!(manager.destroys.load(Ordering::Relaxed), 1);
 }
+
+/// A request that failed on one connection evicts that connection only: when
+/// another request has since replaced it under the same key, the identity
+/// check keeps the replacement (`GenericPool::invalidate_if`).
+#[tokio::test]
+async fn identity_checked_invalidate_removes_only_the_matching_connection() {
+    let manager = Arc::new(CleanupRecheckManager {
+        healthy: AtomicBool::new(true),
+        ..Default::default()
+    });
+    let pool = GenericPool::new(
+        manager.clone(),
+        PoolConfig::default(),
+        Duration::from_secs(3600),
+        64,
+    );
+    let proxy = test_proxy();
+    let conn = pool
+        .get(&proxy, "backend.example.com", 443, 0)
+        .await
+        .expect("initial create succeeds");
+    let key = "backend.example.com|443|0";
+    assert_eq!(conn, key);
+
+    pool.invalidate_if(key, |pooled| pooled == "a replaced connection");
+    assert_eq!(
+        pool.pool_size(),
+        1,
+        "a failure on another connection must not evict the published one"
+    );
+    assert_eq!(manager.destroys.load(Ordering::Relaxed), 0);
+
+    pool.invalidate_if(key, |pooled| pooled == &conn);
+    assert_eq!(
+        pool.pool_size(),
+        0,
+        "the failed connection itself is evicted"
+    );
+    assert_eq!(manager.destroys.load(Ordering::Relaxed), 1);
+
+    pool.invalidate_if(key, |_| true);
+    assert_eq!(
+        manager.destroys.load(Ordering::Relaxed),
+        1,
+        "an absent key evicts nothing"
+    );
+}
