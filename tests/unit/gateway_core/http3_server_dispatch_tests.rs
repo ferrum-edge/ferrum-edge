@@ -5979,6 +5979,7 @@ fn h3_request_handler_boxes_its_largest_dispatch_relays() {
 
     for name in [
         "boxed_dispatch_grpc_native_h3",
+        "boxed_proxy_to_backend_h3_refined_response",
         "boxed_proxy_to_backend_h3_streaming",
         "boxed_run_authentication_phase_with_envelope",
     ] {
@@ -6045,6 +6046,33 @@ fn h3_request_handler_boxes_its_largest_dispatch_relays() {
     assert!(
         streaming_factory.contains("Box::pin(async move {"),
         "boxed_dispatch_grpc_streaming must box an async trampoline"
+    );
+
+    // The H3 WebSocket bridge is awaited from `handle_h3_request` as well; its
+    // factory lives beside the handler in `websocket.rs`.
+    let websocket = include_str!("../../../src/http3/websocket.rs");
+    assert!(
+        handler.contains("crate::http3::websocket::boxed_handle_h3_websocket("),
+        "the H3 WebSocket bridge must be entered through its boxing factory"
+    );
+    assert!(
+        !handler.contains("crate::http3::websocket::handle_h3_websocket("),
+        "handle_h3_websocket must not be awaited inline in handle_h3_request"
+    );
+    assert!(
+        websocket.contains("#[inline(never)]\npub(crate) fn boxed_handle_h3_websocket("),
+        "boxed_handle_h3_websocket must stay an out-of-line boxing factory"
+    );
+    let websocket_factory = websocket
+        .split("fn boxed_handle_h3_websocket(")
+        .nth(1)
+        .expect("H3 WebSocket boxing factory must exist")
+        .split("\n}\n")
+        .next()
+        .expect("H3 WebSocket boxing factory must be bounded");
+    assert!(
+        websocket_factory.contains("Box::pin(async move {"),
+        "boxed_handle_h3_websocket must box an async trampoline"
     );
 
     // The charged request-body phases (the normalizer chain and the transform
