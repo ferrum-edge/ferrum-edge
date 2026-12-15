@@ -1,0 +1,40 @@
+{{- /* Opt-in Sidecar scrape (issue #8057). The injector opens each sidecar's
+       admin listener to observability.metrics.podMonitor.sidecars.allowedCidrs
+       on the `ferrum-admin` port; this PodMonitor scrapes that port in every
+       namespace. Plaintext and credential-free by design: a sidecar has no
+       admin certificate, and the metrics bearer token also unlocks full
+       /health, /status and /overload detail, so it is never sent here. The
+       source allowlist is the access control. */ -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $metrics := $obs.metrics | default dict -}}
+{{- $pm := $metrics.podMonitor | default dict -}}
+{{- $sidecarMetrics := include "ferrum-mesh.sidecarMetrics" . | fromYaml -}}
+{{- if and $obs.enabled (ne ($pm.enabled | toString) "false") $sidecarMetrics.enabled }}
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  name: ferrum-mesh-sidecar-metrics
+  namespace: {{ .Release.Namespace }}
+  labels:
+    app.kubernetes.io/name: ferrum-mesh-sidecar
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: mesh-metrics
+    {{- with $pm.labels }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- with $pm.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  namespaceSelector:
+    any: true
+  # Every pod; only containers declaring the injector's `ferrum-admin` port
+  # become targets.
+  selector: {}
+  podMetricsEndpoints:
+    - port: ferrum-admin
+      path: /metrics
+      interval: {{ $pm.interval | default "30s" | quote }}
+      scrapeTimeout: {{ $pm.scrapeTimeout | default "10s" | quote }}
+{{- end }}

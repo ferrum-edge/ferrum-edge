@@ -34,6 +34,19 @@ runs the process-global `prometheus_metrics` exporter. Mesh mode does not
 inject it by default: set `observability.metrics.meshExporter.enabled=true`
 (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true`), or those panels stay empty.
 
+Every mesh request and TCP series carries a `reporter` label: `source` when
+the client side of the hop recorded it, `destination` when the server side did.
+A Sidecar mesh records each call on both sides, so a query must not sum them.
+mesh-overview filters every request and latency query with
+`reporter="$reporter"` (variable default `source`, which counts each call once
+and is the only side Ambient application traffic is recorded on;
+`destination` shows the server side of Sidecar and waypoint hops). The
+policy-deny panels and the `FerrumMeshPolicyDenySpike` alert instead take, per
+source/destination workload edge, the larger of the two sides
+(`max by (edge) (sum by (reporter, edge) (...))`): a Sidecar deny is recorded
+on both sides, an Ambient deny only on the destination's CONNECT, and a
+NodeWaypoint deny only on the source capture leg.
+
 In Ambient the destination data plane also records one sample per inbound
 HBONE CONNECT tunnel (`request_protocol="hbone"`, status `200` for an accepted
 tunnel, duration = tunnel lifetime). The mesh-overview request-rate,

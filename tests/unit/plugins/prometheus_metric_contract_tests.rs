@@ -1885,6 +1885,94 @@ fn mesh_overview_red_queries_exclude_hbone_tunnel_samples() {
     assert_eq!(filtered_selectors, 9);
 }
 
+/// Issue #8057: a Sidecar mesh records each call twice, once per side of the
+/// hop (`reporter="source"` and `reporter="destination"`). Every mesh-overview
+/// query over a RED family pins one side through the `reporter` variable, so
+/// no panel sums the two, and the variable offers exactly the two sides with
+/// `source` (the only side Ambient application traffic is recorded on) as the
+/// default and no "All" option.
+#[test]
+fn mesh_overview_red_queries_select_one_reporter() {
+    const REPORTER_SELECTOR: &str = "reporter=\"$reporter\"";
+    let text = include_str!("../../../charts/ferrum-mesh/dashboards/mesh-overview.json");
+    let mut selectors_checked = 0;
+    for (title, expr) in dashboard_panel_exprs(text) {
+        for family in MESH_RED_FAMILIES {
+            for selector in metric_selectors(&expr, family) {
+                assert!(
+                    selector.contains(REPORTER_SELECTOR),
+                    "mesh-overview panel {title:?} sums both reporters of {family}: {{{selector}}}"
+                );
+                selectors_checked += 1;
+            }
+        }
+    }
+    // The nine HBONE-filtered selectors plus the three exempt panels.
+    assert_eq!(selectors_checked, 12);
+
+    let doc: Value = serde_json::from_str(text).expect("dashboard JSON");
+    let variable = doc
+        .pointer("/templating/list")
+        .and_then(Value::as_array)
+        .and_then(|list| list.iter().find(|v| v["name"] == "reporter"))
+        .expect("mesh-overview declares a reporter variable");
+    assert_eq!(variable["type"], "custom");
+    assert_eq!(variable["query"], "source,destination");
+    assert_eq!(variable["current"]["value"], "source");
+    assert_eq!(variable["includeAll"], false);
+    assert_eq!(variable["multi"], false);
+}
+
+/// Issue #8057: a policy deny is recorded on both sides of a Sidecar hop, only
+/// on the destination for an Ambient CONNECT refusal, and only on the source
+/// for a NodeWaypoint capture-leg deny. Neither reporter alone sees them all
+/// and summing them double-counts Sidecar, so every policy-deny query and the
+/// deny-spike alert sum each reporter per workload edge and keep the larger.
+#[test]
+fn policy_deny_queries_take_the_larger_reporter_per_edge() {
+    const EDGE: &str =
+        "source_workload, source_namespace, destination_workload, destination_namespace";
+    let per_reporter = format!("(reporter, {EDGE})");
+    let per_edge = format!("max by ({EDGE})");
+    let mut checked = 0;
+    for (title, expr) in dashboard_panel_exprs(include_str!(
+        "../../../charts/ferrum-mesh/dashboards/policy-deny.json"
+    )) {
+        if metric_selectors(&expr, "ferrum_mesh_requests_total").is_empty() {
+            continue;
+        }
+        let reporter_sums = expr.matches("sum by (reporter, ").count();
+        assert!(
+            reporter_sums >= 1 && expr.contains(EDGE) && expr.contains(") (sum by (reporter, "),
+            "policy-deny panel {title:?} must group each reporter per edge: {expr}"
+        );
+        assert_eq!(
+            expr.matches("max by (").count(),
+            reporter_sums,
+            "policy-deny panel {title:?} must take the larger reporter of every per-reporter sum: {expr}"
+        );
+        assert!(
+            expr.contains(&per_edge) || expr.contains(&format!("{EDGE})")),
+            "policy-deny panel {title:?} must reduce over the workload edge: {expr}"
+        );
+        checked += 1;
+    }
+    assert!(
+        checked >= 7,
+        "expected the policy-deny panels, checked {checked}"
+    );
+
+    let alert = BUNDLED_PROMETHEUS_RULE_TEMPLATE
+        .lines()
+        .skip_while(|line| !line.contains("alert: FerrumMeshPolicyDenySpike"))
+        .find(|line| line.trim_start().starts_with("expr:"))
+        .expect("FerrumMeshPolicyDenySpike has an expr");
+    assert!(
+        alert.contains(&format!("sum({per_edge} (sum by {per_reporter} (rate(ferrum_mesh_requests_total{{response_code=\"403\"}}[5m]))))")),
+        "FerrumMeshPolicyDenySpike must take the larger reporter per edge: {alert}"
+    );
+}
+
 /// policy-deny keeps the tunnel samples in its `response_code="403"` panels
 /// (an Ambient policy denial is recorded on the destination's CONNECT). Its
 /// deny-ratio denominator drops only ACCEPTED tunnels (always status 200), so

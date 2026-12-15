@@ -919,6 +919,46 @@ Default off: mesh mode injects no exporter.
 {{- end -}}
 
 {{/*
+Opt-in Sidecar scrape (issue #8057). `observability.metrics.podMonitor.sidecars`
+returns its settings as YAML ({enabled, allowedCidrs}) after failing render on
+an incomplete configuration, so the injector env and the PodMonitor agree.
+*/}}
+{{- define "ferrum-mesh.sidecarMetrics" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $metrics := $obs.metrics | default dict -}}
+{{- $pm := $metrics.podMonitor | default dict -}}
+{{- $sidecars := $pm.sidecars | default dict -}}
+{{- $enabled := eq ($sidecars.enabled | toString) "true" -}}
+{{- $cidrs := trim ($sidecars.allowedCidrs | default "" | toString) -}}
+{{- if $enabled -}}
+{{- if not $cidrs -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires observability.metrics.podMonitor.sidecars.allowedCidrs: the Prometheus source ranges the sidecar admin listener admits. The chart will not open sidecar admin listeners to the whole pod network." -}}
+{{- end -}}
+{{- range $cidr := splitList "," $cidrs -}}
+{{- if hasSuffix "/0" (trim $cidr) -}}
+{{- fail "observability.metrics.podMonitor.sidecars.allowedCidrs must not contain a /0 range: it would open every sidecar admin listener to the whole pod network. List the Prometheus source ranges." -}}
+{{- end -}}
+{{- end -}}
+{{- if not .Values.injector.enabled -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires injector.enabled=true: the injector configures each sidecar's scrape listener." -}}
+{{- end -}}
+{{- if not (($metrics.meshExporter | default dict).enabled) -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires observability.metrics.meshExporter.enabled=true: without the mesh exporter a sidecar records no mesh request metrics to scrape." -}}
+{{- end -}}
+{{- end -}}
+enabled: {{ $enabled }}
+allowedCidrs: {{ $cidrs | quote }}
+{{- end -}}
+
+{{- define "ferrum-mesh.sidecarMetricsEnv" -}}
+{{- $sidecarMetrics := include "ferrum-mesh.sidecarMetrics" . | fromYaml -}}
+{{- if $sidecarMetrics.enabled }}
+- name: FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS
+  value: {{ $sidecarMetrics.allowedCidrs | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
 SleepAction preStop support gate. lifecycle.preStop.sleep is Kubernetes 1.29+
 (GA in 1.30) and is silently pruned by older API servers, so every workload
 that renders it shares this one guard rather than copying the version parse.

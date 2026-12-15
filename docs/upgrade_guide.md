@@ -38,6 +38,39 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Mesh metrics gain a `reporter` label (#8057)
+
+**Breaking for saved queries.** Every mesh request and TCP family
+(`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`,
+`ferrum_mesh_request_bytes`, `ferrum_mesh_response_bytes`, the gRPC message
+counters and the `ferrum_mesh_tcp_*` families) now carries
+`reporter="source"` or `reporter="destination"`.
+
+**Who is affected.** Anyone with recording rules, alerts or dashboards of their
+own over these families, and anyone whose Prometheus keeps history across the
+upgrade.
+
+**What changes.** Each series gains a label, so it becomes a new series: a
+`rate()` across the upgrade boundary sees the old series stop and the new one
+start, exactly as after a restart. A query that sums without naming `reporter`
+keeps working while only one side is scraped (the chart's ambient and
+east-west monitors), but double-counts a Sidecar hop once sidecars are
+scraped, because the caller's and the callee's sidecar each record the call.
+
+**What to do.** Add `reporter="source"` to queries that count calls (it is the
+only side Ambient application traffic is recorded on, and gateways report as
+`source`), or `reporter="destination"` to look at what a server saw. For a
+count that must include denies decided on either side, take the larger side
+per edge, as the bundled policy-deny panels do:
+`max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))`.
+A Telemetry `tagOverrides` entry naming `reporter` is rejected. The bundled
+dashboards and the `FerrumMeshPolicyDenySpike` alert are already updated.
+
+Sidecar pods are still not scraped by default. To scrape them, set
+`observability.metrics.podMonitor.sidecars.enabled=true` with `allowedCidrs`
+(or `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` on the injector) and
+re-create the injected pods.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that

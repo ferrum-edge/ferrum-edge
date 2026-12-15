@@ -684,6 +684,23 @@ observability:
       labels: {}
       annotations: {}
       tlsConfig: {}
+      sidecars:
+        # Injected Sidecar pods (issue #8057). Off by default: the sidecar
+        # admin listener stays on loopback and nothing can scrape it. `true`
+        # sets FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS on the injector,
+        # so pods injected from then on bind admin on the pod address, admit
+        # only `allowedCidrs` plus loopback, serve `/metrics` to those sources
+        # without a token, declare a `ferrum-admin` port, and leave that port
+        # out of iptables inbound capture. With observability.enabled the
+        # chart also renders a PodMonitor that scrapes that port in every
+        # namespace over plaintext HTTP; it never attaches the metrics bearer
+        # token. Requires injector.enabled and meshExporter.enabled.
+        # Restart already-injected pods to pick it up.
+        enabled: false
+        # Required when enabled: the Prometheus source ranges, comma
+        # separated (for example the Prometheus pod's node or pod CIDR). A
+        # list covering a whole address family (0.0.0.0/0, ::/0) is refused.
+        allowedCidrs: ""
     meshExporter:
       # Mesh data planes record the mesh request/latency/mTLS families that
       # the bundled mesh dashboards and the policy-deny alert read ONLY when

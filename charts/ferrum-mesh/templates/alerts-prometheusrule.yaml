@@ -91,7 +91,10 @@ spec:
             summary: Ferrum NodeWaypoint HBONE handshake failures increased
             description: "NodeWaypoint HBONE handshake failures (inbound_tls, inbound_connect, or outbound_dial) are above the configured threshold."
         - alert: FerrumMeshPolicyDenySpike
-          expr: sum(rate(ferrum_mesh_requests_total{response_code="403"}[5m])) > {{ .Values.observability.alerts.policyDenyRatePerSecond }}
+          # A Sidecar records a deny on both sides of the hop (`reporter`), and
+          # an Ambient or NodeWaypoint deny on one side only, so each edge
+          # counts the larger side once instead of summing both.
+          expr: sum(max by (source_workload, source_namespace, destination_workload, destination_namespace) (sum by (reporter, source_workload, source_namespace, destination_workload, destination_namespace) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))) > {{ .Values.observability.alerts.policyDenyRatePerSecond }}
           for: 5m
           labels:
             severity: warning

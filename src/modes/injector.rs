@@ -91,6 +91,11 @@ const NATIVE_SIDECAR_PATCH_PATH: &str = "/spec/initContainers/0";
 const IPTABLES_INIT_PATCH_PATH: &str = "/spec/initContainers/1";
 const SIDECAR_HEALTH_BINARY: &str = "/app/ferrum-edge";
 const SIDECAR_HEALTH_ADMIN_PORT: &str = "9000";
+/// The injected sidecar's admin listener port (`FERRUM_ADMIN_HTTP_PORT`'s
+/// default). Issue #8057: an opted-in Prometheus scrape reaches `/metrics` here.
+const SIDECAR_ADMIN_PORT: u16 = 9000;
+/// The named container port a Sidecar PodMonitor scrapes (issue #8057).
+pub const SIDECAR_METRICS_PORT_NAME: &str = "ferrum-admin";
 const SIDECAR_STARTUP_PROBE_PERIOD_SECONDS: u64 = 2;
 const SIDECAR_STARTUP_PROBE_FAILURE_THRESHOLD: u64 = 150;
 const SIDECAR_READINESS_PROBE_PERIOD_SECONDS: u64 = 5;
@@ -185,6 +190,14 @@ pub struct InjectorConfig {
     /// Keep UDP port 53 captured (`FERRUM_MESH_CAPTURE_UDP_DNS_ENABLED`);
     /// by default the UDP chains let DNS through (issue #7852).
     pub udp_dns_capture_enabled: bool,
+    /// Source CIDRs allowed to scrape an injected sidecar's `/metrics`
+    /// (`FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS`, issue #8057). Empty
+    /// (the default) keeps the sidecar admin listener on loopback. When set, the
+    /// listener binds the pod address, admits only these sources plus loopback
+    /// (the exec health probe), grants them the metrics tier, declares the
+    /// `ferrum-admin` container port, and leaves that port out of iptables
+    /// inbound capture.
+    pub sidecar_metrics_allowed_cidrs: Vec<String>,
     pub trust_domain: String,
     pub tls_cert_path: Option<String>,
     pub tls_key_path: Option<String>,
@@ -256,6 +269,9 @@ impl InjectorConfig {
             udp_host_netns_enabled: _,
         } = udp_capture_settings_from_env()?;
         let udp_dns_capture_enabled = crate::capture::udp_dns_capture_enabled_from_env()?;
+        let sidecar_metrics_allowed_cidrs = parse_sidecar_metrics_allowed_cidrs(
+            resolve_ferrum_var("FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS").as_deref(),
+        )?;
         let trust_domain = resolve_ferrum_var("FERRUM_INJECTOR_TRUST_DOMAIN")
             .filter(|value| !value.trim().is_empty())
             .unwrap_or_else(|| DEFAULT_INJECTOR_TRUST_DOMAIN.to_string());
@@ -295,6 +311,7 @@ impl InjectorConfig {
             udp_outbound_port,
             tproxy_mark,
             udp_dns_capture_enabled,
+            sidecar_metrics_allowed_cidrs,
             trust_domain,
             tls_cert_path,
             tls_key_path,
@@ -443,6 +460,63 @@ fn parse_cidr_list_env(raw: Option<&str>) -> Vec<String> {
         .filter(|s| !s.is_empty())
         .map(String::from)
         .collect()
+}
+
+/// Parse `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` (issue #8057).
+///
+/// Every entry must be a CIDR with a prefix length, and the list must not admit
+/// a whole address family (`0.0.0.0/0`, `::/0`, or a union that spans one):
+/// that would expose every sidecar's plaintext admin listener to the whole pod
+/// network, so it is refused rather than accepted as "no restriction".
+pub fn parse_sidecar_metrics_allowed_cidrs(raw: Option<&str>) -> Result<Vec<String>, String> {
+    let cidrs = parse_cidr_list_env(raw);
+    if cidrs.is_empty() {
+        return Ok(cidrs);
+    }
+    validate_cidr_list(&cidrs)
+        .map_err(|e| format!("Invalid FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS: {e}"))?;
+    if crate::proxy::client_ip::TrustedProxies::cidr_list_permits_all(&cidrs.join(",")) {
+        return Err(
+            "Invalid FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS: the list admits an entire \
+             address family, which would expose every sidecar admin listener to the whole pod \
+             network; list the Prometheus source ranges instead"
+                .to_string(),
+        );
+    }
+    Ok(cidrs)
+}
+
+/// The admin listener settings an opted-in sidecar scrape needs (issue #8057),
+/// or `None` when the sidecar admin listener stays on loopback.
+struct SidecarMetricsScrape {
+    bind_address: &'static str,
+    admin_allowed_cidrs: String,
+    metrics_allowed_cidrs: String,
+}
+
+fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrape> {
+    if config.sidecar_metrics_allowed_cidrs.is_empty() {
+        return None;
+    }
+    let ipv6 = config.sidecar_metrics_allowed_cidrs.iter().any(|cidr| {
+        cidr.split_once('/')
+            .is_some_and(|(addr, _)| addr.contains(':'))
+    });
+    // An IPv6 source needs the IPv6 wildcard, which also accepts IPv4 on a
+    // dual-stack pod; an IPv4-only list keeps the IPv4 wildcard so a pod without
+    // IPv6 never fails to bind. Loopback stays admitted for the exec health
+    // probe, which connects to 127.0.0.1.
+    let (bind_address, loopback) = if ipv6 {
+        ("::", "127.0.0.1/32,::1/128")
+    } else {
+        ("0.0.0.0", "127.0.0.1/32")
+    };
+    let metrics_allowed_cidrs = config.sidecar_metrics_allowed_cidrs.join(",");
+    Some(SidecarMetricsScrape {
+        bind_address,
+        admin_allowed_cidrs: format!("{loopback},{metrics_allowed_cidrs}"),
+        metrics_allowed_cidrs,
+    })
 }
 
 fn validate_injector_trust_domain(value: &str) -> Result<(), String> {
@@ -1945,6 +2019,19 @@ fn sidecar_env(
     // open the probe listener at all. `BTreeMap` ordering makes the serialized
     // value stable, which is what lets reinvocation recompute a byte-identical
     // sidecar container.
+    // Opt-in Prometheus scrape of the sidecar (issue #8057). These keys are not
+    // in `SIDECAR_ENV_KEYS`, so only this setting can open the listener.
+    if let Some(scrape) = sidecar_metrics_scrape(config) {
+        env.push(json!({"name": "FERRUM_ADMIN_BIND_ADDRESS", "value": scrape.bind_address}));
+        env.push(json!({
+            "name": "FERRUM_ADMIN_ALLOWED_CIDRS",
+            "value": scrape.admin_allowed_cidrs
+        }));
+        env.push(json!({
+            "name": "FERRUM_METRICS_ALLOWED_CIDRS",
+            "value": scrape.metrics_allowed_cidrs
+        }));
+    }
     if !app_probes.is_empty() {
         env.push(json!({
             "name": APP_PROBE_PORT_ENV,
@@ -2056,6 +2143,14 @@ fn sidecar_container(
         ),
         "env": sidecar_env(config, pod, namespace, app_probes)
     });
+    if sidecar_metrics_scrape(config).is_some()
+        && let Some(ports) = container.get_mut("ports").and_then(Value::as_array_mut)
+    {
+        ports.push(json!({
+            "containerPort": SIDECAR_ADMIN_PORT,
+            "name": SIDECAR_METRICS_PORT_NAME
+        }));
+    }
     if let Some(spire) = &config.spire_agent_socket
         && let Some(object) = container.as_object_mut()
     {
@@ -2214,6 +2309,12 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
         capture
             .exclude_inbound_tcp_ports
             .push(DEFAULT_APP_PROBE_PORT);
+    }
+    // An opted-in sidecar scrape (issue #8057) terminates on the sidecar's own
+    // admin listener, which admits only the configured sources; inbound capture
+    // would otherwise redirect the scrape into the mesh mTLS listener.
+    if sidecar_metrics_scrape(config).is_some() {
+        capture.exclude_inbound_tcp_ports.push(SIDECAR_ADMIN_PORT);
     }
     capture.ip6tables_mode = config.ip6tables_mode;
     // UDP TPROXY capture (F3 §3.3 Stage 2), flag-gated default-off. When off the
@@ -2806,6 +2907,7 @@ mod tests {
             udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
             tproxy_mark: crate::capture::DEFAULT_TPROXY_MARK,
             udp_dns_capture_enabled: false,
+            sidecar_metrics_allowed_cidrs: Vec::new(),
             trust_domain: "cluster.local".to_string(),
             tls_cert_path: None,
             tls_key_path: None,

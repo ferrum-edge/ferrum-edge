@@ -56,6 +56,7 @@ fn injector_config(capture_mode: CaptureMode) -> InjectorConfig {
         udp_outbound_port: DEFAULT_UDP_OUTBOUND_PORT,
         tproxy_mark: DEFAULT_TPROXY_MARK,
         udp_dns_capture_enabled: false,
+        sidecar_metrics_allowed_cidrs: Vec::new(),
         trust_domain: "cluster.local".to_string(),
         tls_cert_path: None,
         tls_key_path: None,
