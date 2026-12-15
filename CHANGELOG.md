@@ -949,6 +949,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `docs/plugins/mesh_route_dispatch.md`. The rejected value stays withheld in
   rendered diagnostics, as for every other document value.
 
+- Mesh Sidecar: a canary pod (or the new ReplicaSet of a rolling update) whose
+  labels differ only in, for example, `version` no longer removes the inbound
+  routes of every pod behind the Service. With `FERRUM_MESH_WORKLOAD_LABELS`
+  unset, divergent labels under one service account left the sidecar only the
+  shared labels, which matched no workload record exactly, so no sidecar of
+  the Service, old or new, built an inbound route and every request got 404.
+  Those shared labels now identify the local Service when every candidate
+  backs that one Service, resolves its ports to the same container ports and
+  selects a Sidecar with the same `ingress[]`; any other ambiguity still
+  materializes nothing (#7861).
+
 - **Decorate HTTP/3 gRPC-Web bridge request-side `413` and `408` terminals.**
   The HTTP/3 cross-protocol plain bridge's three remaining direct request-side
   error terminals — `413` for an oversized declared `Content-Length` on a

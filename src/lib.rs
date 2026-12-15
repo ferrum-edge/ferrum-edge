@@ -657,6 +657,8 @@ pub mod _test_support {
             workloads,
             local_spiffe,
             sidecar_labels,
+            false,
+            &[],
             None,
         )
         .len();
