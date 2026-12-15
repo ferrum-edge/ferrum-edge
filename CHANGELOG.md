@@ -574,6 +574,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
 
+- **The HTTP/3 frontend refuses malformed requests instead of forwarding them
+  (#7679).** RFC 9114 §4.1.2 forbids an intermediary from forwarding a
+  malformed request, and the HTTP/2 frontend already refused these. A request
+  whose header section repeats a pseudo-header, puts a pseudo-header after a
+  regular field, or carries more than one `host` field is now reset with
+  `H3_MESSAGE_ERROR` before routing (vendored h3 patch 006, a backport of
+  hyperium/h3#395 and #359 from h3 0.0.9). A request whose DATA adds up to more
+  or less than its declared `content-length` is now refused on every HTTP/3
+  request-body path (buffered drains, the streamed H3-to-HTTP bridge, native
+  HTTP/3 uploads, and both gRPC upload pumps): `STOP_SENDING(H3_MESSAGE_ERROR)`
+  and a `400` (gRPC `INVALID_ARGUMENT`), or an `H3_MESSAGE_ERROR` reset of the
+  response stream where the path writes no response head. The backend request
+  is aborted, never completed. Before, a repeated pseudo-header silently replaced the earlier
+  value, an overrun body was forwarded, and a short body was forwarded as
+  complete.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was
@@ -647,21 +663,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     backend attempt span records it as `client_disconnect` instead of
     `read_write_timeout`.
 
-- **The HTTP/3 frontend refuses malformed requests instead of forwarding them
-  (#7679).** RFC 9114 §4.1.2 forbids an intermediary from forwarding a
-  malformed request, and the HTTP/2 frontend already refused these. A request
-  whose header section repeats a pseudo-header, puts a pseudo-header after a
-  regular field, or carries more than one `host` field is now reset with
-  `H3_MESSAGE_ERROR` before routing (vendored h3 patch 006, a backport of
-  hyperium/h3#395 and #359 from h3 0.0.9). A request whose DATA adds up to more
-  or less than its declared `content-length` is now refused on every HTTP/3
-  request-body path (buffered drains, the streamed H3-to-HTTP bridge, native
-  HTTP/3 uploads, and both gRPC upload pumps): `STOP_SENDING(H3_MESSAGE_ERROR)`
-  and a `400` (gRPC `INVALID_ARGUMENT`), or an `H3_MESSAGE_ERROR` reset of the
-  response stream where the path writes no response head. The backend request
-  is aborted, never completed. Before, a repeated pseudo-header silently replaced the earlier
-  value, an overrun body was forwarded, and a short body was forwarded as
-  complete.
+- **The published images now ship the default admin audit spool directory
+  (#7677).** `/var/lib/ferrum/audit-spool` (the `FERRUM_ADMIN_AUDIT_SPOOL_DIR`
+  default) did not exist in `Dockerfile` / `Dockerfile.release` images and the
+  non-root user could not create it, so `FERRUM_ADMIN_AUDIT_ENABLED=true` fell
+  back to memory-only delivery, and a named volume mounted at that path was
+  created root-owned. Both images now pre-create it owned by `65532:65532`
+  with mode `0700`, like `/data`. A volume an older image already created
+  there keeps its root ownership; see `docs/docker.md`.
 
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
@@ -676,6 +685,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **Injected sidecars can hold a workload identity and present a JWT key id
+  (#7860).** The injector derived `FERRUM_MESH_WORKLOAD_SPIFFE_ID` but gave
+  the sidecar no identity source, so every injected sidecar exited with "mesh
+  mode has no workload identity", and it had no way to pass
+  `FERRUM_CP_DP_GRPC_JWT_KEY_ID`, which a trust-bundle (multi-namespace) control
+  plane requires. New injector settings
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_HOST_PATH` /
+  `FERRUM_INJECTOR_SPIRE_AGENT_SOCKET_CSI_DRIVER` (with `_MOUNT_PATH` and
+  `_FILE_NAME`) mount the SPIRE Agent socket read-only into the sidecar and set
+  `FERRUM_MESH_CA_BACKEND=spire_agent`; `FERRUM_INJECTOR_JWT_KEY_ID` or
+  `FERRUM_INJECTOR_JWT_KEY_ID_REF_KEY` injects the key id, as a value or from the
+  signing-secret Secret. All are opt-in; existing injector configurations
+  produce the same patch as before.
 
 - **Security: a hostless and a hostname Gateway API route on one path no
   longer stop every data plane from taking new configuration.** An HTTPRoute
@@ -693,6 +716,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the same path. Such a pair was never served before (the configuration froze), but
   operators should know that a hostless default route and a hostname route on
   the same path and port are not both served.
+
+- **Container images no longer preset the listener port variables (#7676).**
+  The published images (`Dockerfile.release`, and the `-ebpf` / `-ebpf-tools`
+  images) set `FERRUM_PROXY_HTTP_PORT`, `FERRUM_PROXY_HTTPS_PORT`,
+  `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` in their environment.
+  As process environment they outranked `ferrum.conf`, conflicted with a
+  `FERRUM_<PORT>_FILE` (or `_VAULT` / `_AWS` / `_AZURE` / `_GCP`) source, and
+  made the node-agent admin opt-in without TLS fail on the inherited
+  `FERRUM_ADMIN_HTTPS_PORT`. The presets are removed; the binary defaults are
+  the same ports (`8000`, `8443`, `9000`, `9443`), so a container that sets its
+  ports with `-e`, chart values or not at all listens exactly as before.
+  **Upgrade note:** a port key in a mounted settings file was ignored up to
+  1.1.1 and now takes effect, so published ports, Service `targetPort`s and
+  probes must match it. The built-in `HEALTHCHECK` does not see a file passed
+  to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
+  uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
