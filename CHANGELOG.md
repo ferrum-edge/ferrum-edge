@@ -315,6 +315,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   onto the TCP Service port when a UDP or SCTP port shares its number, and a
   Service port with an empty name matches the slice's single unnamed port.
 
+- **A failed Vault read names why it failed (#7711).** Every `_VAULT` /
+  `vault://` transport failure reported the client's outer text, "An error
+  occurred with the request", so an untrusted server certificate, a refused
+  connection and a server that is not Vault looked identical. The diagnostic
+  now appends one fixed reason class picked from the typed cause (for example
+  `TLS server certificate not trusted (unknown issuer)`, `connection
+  refused`, or `the server answered HTTP 404 without a Vault error body`). No text from the underlying error or
+  response body is echoed, so the source reference and token stay out of it.
+
 - **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
   before serving (#7766).** `validate` printed `Validation passed.` for a
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
