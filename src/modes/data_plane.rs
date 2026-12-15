@@ -791,8 +791,24 @@ pub async fn run(
 
     // Start Admin API listeners (read-only in DP mode)
     let admin_http_addr: SocketAddr = env_config.admin_socket_addr(env_config.admin_http_port);
-    let jwt_manager = create_jwt_manager_from_env()
-        .map_err(|e| anyhow::anyhow!("Failed to create JWT manager: {}", e))?;
+    // The DP admin plane is always read-only, so it never needs a key that
+    // can mint admin tokens. An unset FERRUM_ADMIN_JWT_SECRET falls back to a
+    // random primary key (plus FERRUM_ADMIN_JWT_VIEWER_SECRET when set), as in
+    // file/mesh/node_agent mode. A DP must never hold a control plane's admin
+    // secret: its holder could mint fleet-global admin tokens for that CP.
+    let jwt_manager = match create_jwt_manager_from_env() {
+        Ok(manager) => manager,
+        Err(crate::admin::jwt_auth::JwtError::NotConfigured) => {
+            warn!(
+                "Admin JWT not configured for dp mode, generating a random read-only secret; \
+                 admin endpoints will reject externally minted tokens other than \
+                 FERRUM_ADMIN_JWT_VIEWER_SECRET viewer tokens"
+            );
+            crate::admin::jwt_auth::random_read_only_jwt_manager()
+                .map_err(|e| anyhow::anyhow!("Failed to create JWT manager: {}", e))?
+        }
+        Err(e) => return Err(anyhow::anyhow!("Failed to create JWT manager: {}", e)),
+    };
     let reserved_ports = env_config.reserved_gateway_ports();
     // Shared admin connection limiter (plaintext + HTTPS listeners share one
     // management-plane cap, independent of the data-plane FERRUM_MAX_CONNECTIONS).
