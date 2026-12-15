@@ -93,6 +93,29 @@ impl Builder {
         self
     }
 
+    /// Set the receive-side ceiling, in bytes, on the DECLARED payload length
+    /// of a HEADERS, PUSH_PROMISE, or SETTINGS frame (FERRUM PATCH 005).
+    ///
+    /// Those frames are accumulated whole before they can be interpreted, so a
+    /// declared length is a buffer size; QUIC flow control bounds only the
+    /// bytes in flight, because every read re-grants credit. Upstream refuses
+    /// HEADERS and PUSH_PROMISE above 1 MiB and SETTINGS above 64 KiB; this
+    /// narrows that to the application's own header policy.
+    ///
+    /// A frame declaring more than the lower of the two is refused as a
+    /// connection error of type `H3_EXCESSIVE_LOAD` as soon as its type and
+    /// length varints are decoded, before any payload byte is buffered.
+    ///
+    /// `DATA` frames are streamed to the application and unknown frames are
+    /// skipped without buffering, so neither is bounded by this value.
+    ///
+    /// Defaults to `FrameDecoder::UNBOUNDED_FRAME_LEN` (`u64::MAX`): only the
+    /// upstream limits apply.
+    pub fn max_buffered_frame_len(&mut self, value: u64) -> &mut Self {
+        self.config.max_buffered_frame_len = value;
+        self
+    }
+
     /// Set the maximum header size this client is willing to accept
     ///
     /// See [header size constraints] section of the specification for details.
@@ -146,6 +169,7 @@ impl Builder {
             open,
             conn_state,
             max_field_section_size: self.config.settings.max_field_section_size,
+            max_buffered_frame_len: self.config.max_buffered_frame_len,
             sender_count: Arc::new(AtomicUsize::new(1)),
             send_grease_frame: self.config.send_grease,
             _buf: PhantomData,

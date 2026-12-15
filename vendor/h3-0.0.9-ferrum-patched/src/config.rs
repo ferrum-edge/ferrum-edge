@@ -20,6 +20,25 @@ pub struct Config {
 
     /// Maximum number of extension streams buffered awaiting a consumer.
     pub(crate) max_buffered_extension_streams: usize,
+
+    /// FERRUM PATCH 005: receive-side ceiling, in bytes, on the DECLARED
+    /// payload length of a HEADERS, PUSH_PROMISE, or SETTINGS frame on any
+    /// stream of this connection.
+    ///
+    /// Those frames are accumulated whole before they can be interpreted, so
+    /// their declared length is a buffer size. QUIC flow control does not
+    /// bound it: reading re-grants credit. Upstream already refuses HEADERS
+    /// and PUSH_PROMISE above 1 MiB and SETTINGS above 64 KiB; this ceiling
+    /// narrows that to the application's own header policy. A frame declaring
+    /// more than the lower of the two is refused as a connection error of type
+    /// `H3_EXCESSIVE_LOAD` before a single payload byte is stored.
+    ///
+    /// `DATA` frames are streamed to the caller and unknown frames are skipped
+    /// without buffering, so neither is bounded by this value.
+    ///
+    /// Defaults to [`crate::frame::FrameDecoder::UNBOUNDED_FRAME_LEN`], which
+    /// leaves only the upstream limits in force.
+    pub(crate) max_buffered_frame_len: u64,
 }
 
 /// HTTP/3 Settings
@@ -80,6 +99,8 @@ impl TryFrom<Config> for frame::Settings {
         let Config {
             send_grease,
             max_buffered_extension_streams: _,
+            // Local receive policy, not a wire setting.
+            max_buffered_frame_len: _,
             #[cfg(test)]
                 send_settings: _,
             settings:
@@ -179,6 +200,7 @@ impl Default for Config {
             #[cfg(test)]
             send_settings: true,
             settings: Default::default(),
+            max_buffered_frame_len: crate::frame::FrameDecoder::UNBOUNDED_FRAME_LEN,
         }
     }
 }

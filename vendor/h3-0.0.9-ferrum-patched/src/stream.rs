@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
@@ -275,6 +276,9 @@ pub(super) struct AcceptRecvStream<S, B> {
     /// push_id or session_id
     id: Option<VarInt>,
     expected: Option<usize>,
+    /// FERRUM PATCH 005: receive-side ceiling handed to the [`FrameStream`]
+    /// this stream resolves into, for the frame-decoded types (control, push).
+    max_buffered_frame_len: u64,
 }
 
 impl<S, B> AcceptRecvStream<S, B>
@@ -282,19 +286,25 @@ where
     S: RecvStream,
     B: Buf,
 {
-    pub fn new(stream: S) -> Self {
+    pub fn new(stream: S, max_buffered_frame_len: u64) -> Self {
         Self {
             stream: BufRecvStream::new(stream),
             ty: None,
             id: None,
             expected: None,
+            max_buffered_frame_len,
         }
     }
 
     pub fn into_stream(self) -> AcceptedRecvStream<S, B> {
         match self.ty.expect("Stream type not resolved yet") {
-            StreamType::CONTROL => AcceptedRecvStream::Control(FrameStream::new(self.stream)),
-            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::new(self.stream)),
+            StreamType::CONTROL => AcceptedRecvStream::Control(
+                FrameStream::with_max_buffered_frame_len(self.stream, self.max_buffered_frame_len),
+            ),
+            StreamType::PUSH => AcceptedRecvStream::Push(FrameStream::with_max_buffered_frame_len(
+                self.stream,
+                self.max_buffered_frame_len,
+            )),
             StreamType::ENCODER => AcceptedRecvStream::Encoder(self.stream),
             StreamType::DECODER => AcceptedRecvStream::Decoder(self.stream),
             StreamType::WEBTRANSPORT_UNI => AcceptedRecvStream::WebTransportUni(
@@ -557,6 +567,18 @@ where
 
     fn send_data<T: Into<WriteBuf<B>>>(&mut self, data: T) -> Result<(), StreamErrorIncoming> {
         self.stream.send_data(data)
+    }
+}
+
+impl<S, B> crate::quic::SendStreamStopped for BufRecvStream<S, B>
+where
+    S: crate::quic::SendStreamStopped,
+{
+    // FERRUM PATCH 004: forward the `&self` + `'static` STOP_SENDING watch.
+    fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<u64>, StreamErrorIncoming>> + Send + 'static {
+        self.stream.stopped()
     }
 }
 

@@ -7,7 +7,7 @@ use crate::{
         connection_error_creators::CloseStream, internal_error::InternalConnectionError, Code,
         StreamError,
     },
-    quic::{self},
+    quic::{self, StreamErrorIncoming},
     shared_state::{ConnectionState, SharedState},
 };
 
@@ -15,6 +15,7 @@ use super::connection::RequestEnd;
 use std::sync::Arc;
 
 use std::{
+    future::Future,
     option::Option,
     result::Result,
     task::{Context, Poll},
@@ -60,6 +61,23 @@ impl<S, B> ConnectionState for RequestStream<S, B> {
 
 impl<S, B> CloseStream for RequestStream<S, B> {}
 
+impl<S, B> crate::quic::SendStreamStopped for RequestStream<S, B>
+where
+    S: crate::quic::SendStreamStopped,
+{
+    /// Observe peer `STOP_SENDING` on the response (send) direction
+    /// (FERRUM PATCH 004).
+    ///
+    /// The future is `'static` and does not borrow this stream, so a server can
+    /// race it against a backend wait while still using the receive half or a
+    /// later response write on the same send half.
+    fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<u64>, StreamErrorIncoming>> + Send + 'static {
+        crate::quic::SendStreamStopped::stopped(&self.inner)
+    }
+}
+
 impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
@@ -97,6 +115,14 @@ where
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
         self.inner.poll_recv_trailers(cx)
+    }
+
+    /// Return request trailers that have already been received and buffered
+    /// internally, without consuming them or waiting for the terminal QUIC stream
+    /// FIN (FERRUM PATCH 003).
+    #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
+    pub fn peek_recv_trailers(&self) -> Result<Option<HeaderMap>, StreamError> {
+        self.inner.peek_recv_trailers()
     }
 
     /// Tell the peer to stop sending into the underlying QUIC stream

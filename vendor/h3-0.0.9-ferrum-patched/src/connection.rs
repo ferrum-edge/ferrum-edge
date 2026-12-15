@@ -1,5 +1,6 @@
 use std::{
     convert::TryFrom,
+    future::Future,
     marker::PhantomData,
     sync::Arc,
     task::{Context, Poll},
@@ -404,8 +405,13 @@ where
             .poll_accept_recv(cx)
             .map_err(|e| self.handle_connection_error(e))?
         {
-            self.pending_recv_streams
-                .push(Some(AcceptRecvStream::new(stream)))
+            // FERRUM PATCH 005: the same receive-side ceiling covers
+            // unidirectional streams: SETTINGS on the peer control stream is
+            // decoded by a FrameStream too (issue #4261).
+            self.pending_recv_streams.push(Some(AcceptRecvStream::new(
+                stream,
+                self.config.max_buffered_frame_len,
+            )))
         }
 
         for stream in self.pending_recv_streams.iter_mut().filter(|s| s.is_some()) {
@@ -839,6 +845,18 @@ impl<S, B> ConnectionState for RequestStream<S, B> {
 
 impl<S, B> CloseStream for RequestStream<S, B> {}
 
+impl<S, B> crate::quic::SendStreamStopped for RequestStream<S, B>
+where
+    S: crate::quic::SendStreamStopped,
+{
+    // FERRUM PATCH 004: forward the `&self` + `'static` STOP_SENDING watch.
+    fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<u64>, StreamErrorIncoming>> + Send + 'static {
+        self.stream.stopped()
+    }
+}
+
 impl<S, B> RequestStream<S, B>
 where
     S: quic::RecvStream,
@@ -908,7 +926,7 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Option<HeaderMap>, StreamError>> {
-        let mut trailers = if let Some(encoded) = self.trailers.take() {
+        let trailers = if let Some(encoded) = self.trailers.take() {
             encoded
         } else {
             match ready!(self.stream.poll_next(cx)) {
@@ -984,45 +1002,85 @@ where
             }
         }
 
+        // FERRUM PATCH 003: decoding is shared with `peek_recv_trailers`; the
+        // error mapping below is the stock one (QPACK failure is a connection
+        // error, a malformed section stops the stream with H3_MESSAGE_ERROR).
+        match self.decode_trailers(trailers) {
+            Ok(trailers) => Poll::Ready(Ok(Some(trailers))),
+            Err(StreamError::StreamError { code, reason })
+                if code == Code::QPACK_DECOMPRESSION_FAILED =>
+            {
+                Poll::Ready(Err(self.handle_connection_error_on_stream(
+                    InternalConnectionError {
+                        code,
+                        message: reason,
+                    },
+                )))
+            }
+            Err(StreamError::StreamError { code, reason }) if code == Code::H3_MESSAGE_ERROR => {
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                //# Malformed requests or responses that are
+                //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
+                //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
+                //# Clients MUST NOT
+                //# accept a malformed response.
+                self.stop_sending(Code::H3_MESSAGE_ERROR);
+                Poll::Ready(Err(StreamError::StreamError { code, reason }))
+            }
+            Err(err) => Poll::Ready(Err(err)),
+        }
+    }
+
+    /// Decode one encoded trailer section without touching stream state.
+    ///
+    /// FERRUM PATCH 003: shared by `poll_recv_trailers` and
+    /// `peek_recv_trailers`. The caller maps the errors: a QPACK failure is a
+    /// connection error and a malformed section is `H3_MESSAGE_ERROR`.
+    fn decode_trailers(&self, mut trailers: Bytes) -> Result<HeaderMap, StreamError> {
         let qpack::Decoded { fields, .. } =
             match qpack::decode_stateless(&mut trailers, self.max_field_section_size) {
                 //= https://www.rfc-editor.org/rfc/rfc9114#section-4.2.2
                 //# An HTTP/3 implementation MAY impose a limit on the maximum size of
                 //# the message header it will accept on an individual HTTP message.
                 Err(qpack::DecoderError::HeaderTooLong(cancel_size)) => {
-                    return Poll::Ready(Err(StreamError::HeaderTooBig {
+                    return Err(StreamError::HeaderTooBig {
                         actual_size: cancel_size,
                         max_size: self.max_field_section_size,
-                    }));
+                    });
                 }
                 Ok(decoded) => decoded,
                 Err(_e) => {
-                    return Poll::Ready(Err(self.handle_connection_error_on_stream(
-                        InternalConnectionError {
-                            code: Code::QPACK_DECOMPRESSION_FAILED,
-                            message: "Failed to decode trailers".to_string(),
-                        },
-                    )))
+                    return Err(StreamError::StreamError {
+                        code: Code::QPACK_DECOMPRESSION_FAILED,
+                        reason: "Failed to decode trailers".to_string(),
+                    });
                 }
             };
 
-        Poll::Ready(Ok(Some(
-            Header::try_from(fields)
-                .map_err(|_e| {
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
-                    //# Malformed requests or responses that are
-                    //# detected MUST be treated as a stream error of type H3_MESSAGE_ERROR.
-                    //= https://www.rfc-editor.org/rfc/rfc9114#section-4.1.2
-                    //# Clients MUST NOT
-                    //# accept a malformed response.
-                    self.stop_sending(Code::H3_MESSAGE_ERROR);
-                    StreamError::StreamError {
-                        code: Code::H3_MESSAGE_ERROR,
-                        reason: "malformed request".to_string(),
-                    }
-                })?
-                .into_fields(),
-        )))
+        Ok(Header::try_from(fields)
+            .map_err(|_e| StreamError::StreamError {
+                code: Code::H3_MESSAGE_ERROR,
+                reason: "malformed request".to_string(),
+            })?
+            .into_fields())
+    }
+
+    /// Return trailers that have already been received and buffered internally,
+    /// without consuming them or waiting for the terminal QUIC stream FIN.
+    ///
+    /// FERRUM PATCH 003: `poll_recv_trailers` intentionally waits for FIN after
+    /// receiving trailer HEADERS so it can reject any known frame that arrives
+    /// after trailers. Some applications still need to recover already-buffered
+    /// trailers when their own post-body trailer wait deadline fires before that
+    /// FIN; this method exposes only the already-buffered trailer block and
+    /// leaves normal stream validation state untouched for callers that keep
+    /// polling.
+    #[allow(missing_docs)]
+    pub fn peek_recv_trailers(&self) -> Result<Option<HeaderMap>, StreamError> {
+        match self.trailers.as_ref() {
+            Some(trailers) => self.decode_trailers(trailers.clone()).map(Some),
+            None => Ok(None),
+        }
     }
 
     #[allow(missing_docs)]

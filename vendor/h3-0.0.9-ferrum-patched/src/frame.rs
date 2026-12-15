@@ -1,4 +1,5 @@
 use std::{
+    future::Future,
     sync::Arc,
     task::{Context, Poll},
 };
@@ -47,6 +48,25 @@ impl<S, B> FrameStream<S, B> {
         }
     }
 
+    /// Build a [`FrameStream`] whose decoder refuses a HEADERS, PUSH_PROMISE,
+    /// or SETTINGS frame that declares more than `max_buffered_frame_len`
+    /// payload bytes (FERRUM PATCH 005).
+    ///
+    /// [`FrameDecoder::UNBOUNDED_FRAME_LEN`] reproduces [`FrameStream::new`].
+    pub fn with_max_buffered_frame_len(
+        stream: BufRecvStream<S, B>,
+        max_buffered_frame_len: u64,
+    ) -> Self {
+        let mut frame_stream = Self::new(stream);
+        frame_stream.set_max_buffered_frame_len(max_buffered_frame_len);
+        frame_stream
+    }
+
+    /// Install the receive-side buffered-frame ceiling (FERRUM PATCH 005).
+    pub(crate) fn set_max_buffered_frame_len(&mut self, max_buffered_frame_len: u64) {
+        self.decoder.max_buffered_frame_len = max_buffered_frame_len;
+    }
+
     pub(crate) fn set_shared(&mut self, shared: Arc<SharedState>) {
         self.shared = shared;
     }
@@ -55,6 +75,18 @@ impl<S, B> FrameStream<S, B> {
     /// partially received/read frames.
     pub fn into_inner(self) -> BufRecvStream<S, B> {
         self.stream
+    }
+}
+
+impl<S, B> crate::quic::SendStreamStopped for FrameStream<S, B>
+where
+    S: crate::quic::SendStreamStopped,
+{
+    // FERRUM PATCH 004: forward the `&self` + `'static` STOP_SENDING watch.
+    fn stopped(
+        &self,
+    ) -> impl Future<Output = Result<Option<u64>, StreamErrorIncoming>> + Send + 'static {
+        self.stream.stopped()
     }
 }
 
@@ -248,10 +280,11 @@ where
 {
     pub(crate) fn split(self) -> (FrameStream<S::SendStream, B>, FrameStream<S::RecvStream, B>) {
         let (send, recv) = self.stream.split();
+        let max_buffered_frame_len = self.decoder.max_buffered_frame_len;
         (
             FrameStream {
                 stream: send,
-                decoder: FrameDecoder::default(),
+                decoder: FrameDecoder::with_max_buffered_frame_len(max_buffered_frame_len),
                 remaining_data: Some(0),
                 shared: self.shared.clone(),
             },
@@ -265,13 +298,40 @@ where
     }
 }
 
-#[derive(Default)]
 pub struct FrameDecoder {
     expected: Option<usize>,
     skip_remaining: u64,
+    /// FERRUM PATCH 005: receive-side ceiling on the DECLARED payload length
+    /// of a HEADERS, PUSH_PROMISE, or SETTINGS frame, which this decoder has
+    /// to accumulate whole before it can be interpreted. It narrows upstream's
+    /// fixed per-type limits to the application's header policy.
+    ///
+    /// Defaults to [`FrameDecoder::UNBOUNDED_FRAME_LEN`], which leaves only the
+    /// upstream limits in force.
+    max_buffered_frame_len: u64,
+}
+
+impl Default for FrameDecoder {
+    fn default() -> Self {
+        Self::with_max_buffered_frame_len(Self::UNBOUNDED_FRAME_LEN)
+    }
 }
 
 impl FrameDecoder {
+    /// The ceiling value that applies no receive-side bound beyond upstream's
+    /// fixed per-type limits.
+    pub const UNBOUNDED_FRAME_LEN: u64 = u64::MAX;
+
+    /// Build a decoder that refuses a HEADERS, PUSH_PROMISE, or SETTINGS frame
+    /// declaring more than `max_buffered_frame_len` payload bytes.
+    pub fn with_max_buffered_frame_len(max_buffered_frame_len: u64) -> Self {
+        Self {
+            expected: None,
+            skip_remaining: 0,
+            max_buffered_frame_len,
+        }
+    }
+
     fn decode<B: Buf>(
         &mut self,
         src: &mut BufList<B>,
@@ -317,7 +377,7 @@ impl FrameDecoder {
                     }
                 }
                 let mut cur = src.cursor();
-                let decoded = Frame::decode(&mut cur);
+                let decoded = Frame::decode_bounded(&mut cur, self.max_buffered_frame_len);
                 (cur.position(), decoded)
             };
 
@@ -512,6 +572,153 @@ mod tests {
         assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
     }
 
+    // ---------------------------------------------------------------
+    // Receive-side buffered-frame ceiling (Ferrum patch 005)
+    // ---------------------------------------------------------------
+
+    const FRAME_TYPE_DATA: u64 = 0x00;
+    const FRAME_TYPE_HEADERS: u64 = 0x01;
+    const FRAME_TYPE_SETTINGS: u64 = 0x04;
+    /// A reserved "grease" type: unknown to h3, so the decoder's skip arm.
+    const FRAME_TYPE_UNKNOWN: u64 = 0x21;
+
+    /// Encode only a frame header: the type varint followed by a DECLARED
+    /// payload length. No payload byte follows, which is the attacker shape:
+    /// declare a large frame, then stream bytes into it.
+    fn ferrum_declared_frame_header(ty: u64, len: u64) -> BytesMut {
+        use crate::proto::varint::BufMutExt as _;
+
+        let mut buf = BytesMut::with_capacity(32);
+        buf.write_var(ty);
+        buf.write_var(len);
+        buf
+    }
+
+    /// A HEADERS frame whose declared length is above the configured ceiling,
+    /// but well inside upstream's fixed 1 MiB limit, is refused the moment its
+    /// length varint is decoded: nothing is consumed and no accumulation
+    /// target is armed.
+    #[test]
+    fn ferrum_max_buffered_frame_len_refuses_declared_headers_before_buffering() {
+        let header = ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024);
+        let header_len = header.len();
+        let mut buf = BufList::from(header);
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
+        );
+        assert_eq!(buf.remaining(), header_len);
+        assert_eq!(decoder.expected, None);
+    }
+
+    /// The same declared length parks on the payload under the stock decoder,
+    /// so the refusal above is the configured ceiling and not upstream's limit.
+    #[test]
+    fn ferrum_default_frame_decoder_keeps_upstream_limits_only() {
+        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024));
+
+        let mut decoder = FrameDecoder::default();
+
+        assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
+        assert!(decoder.expected.is_some());
+    }
+
+    /// SETTINGS on the peer control stream is decoded under the same ceiling.
+    #[test]
+    fn ferrum_max_buffered_frame_len_refuses_declared_settings_before_buffering() {
+        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_SETTINGS, 8 * 1024));
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(4096);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
+        );
+        assert_eq!(decoder.expected, None);
+    }
+
+    /// The ceiling only narrows upstream's limit: a configured value above
+    /// 1 MiB still refuses a HEADERS frame upstream refuses.
+    #[test]
+    fn ferrum_max_buffered_frame_len_never_widens_the_upstream_limit() {
+        let mut buf = BufList::from(ferrum_declared_frame_header(
+            FRAME_TYPE_HEADERS,
+            1024 * 1024 + 1,
+        ));
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(u64::MAX);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
+        );
+    }
+
+    /// A declared length exactly AT the ceiling is legal and still decodes.
+    #[test]
+    fn ferrum_headers_frame_at_the_max_buffered_frame_len_is_accepted() {
+        const CAP: usize = 1024;
+
+        let mut buf = BytesMut::with_capacity(CAP + 16);
+        Frame::headers(vec![0x2a_u8; CAP]).encode_with_payload(&mut buf);
+        let mut buf = BufList::from(buf);
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(CAP as u64);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Ok(Some(Frame::Headers(payload))) if payload.len() == CAP
+        );
+    }
+
+    /// One byte over the ceiling is refused, so the bound is exact.
+    #[test]
+    fn ferrum_headers_frame_one_byte_over_the_max_buffered_frame_len_is_refused() {
+        const CAP: usize = 1024;
+
+        let mut buf = BytesMut::with_capacity(CAP + 16);
+        Frame::headers(vec![0x2a_u8; CAP + 1]).encode_with_payload(&mut buf);
+        let mut buf = BufList::from(buf);
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(CAP as u64);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
+        );
+    }
+
+    /// DATA payloads are streamed to the caller, never accumulated by the
+    /// decoder, so a body far larger than the header ceiling keeps flowing.
+    #[test]
+    fn ferrum_data_frame_length_is_not_bounded_by_max_buffered_frame_len() {
+        let declared: u64 = 64 * 1024 * 1024;
+        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_DATA, declared));
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
+
+        assert_matches!(
+            decode(&mut decoder, &mut buf),
+            Ok(Some(Frame::Data(PayloadLen(len)))) if len == declared
+        );
+    }
+
+    /// Unknown frames are skipped without buffering (upstream's streaming
+    /// skip), so the ceiling does not apply to them.
+    #[test]
+    fn ferrum_unknown_frame_is_skipped_not_bounded_by_max_buffered_frame_len() {
+        let mut buf = BufList::from(ferrum_declared_frame_header(FRAME_TYPE_UNKNOWN, 64 * 1024));
+
+        let mut decoder = FrameDecoder::with_max_buffered_frame_len(16 * 1024);
+
+        assert_matches!(decode(&mut decoder, &mut buf), Ok(None));
+        assert_eq!(decoder.expected, None);
+        assert_eq!(decoder.skip_remaining, 64 * 1024);
+    }
+
     // FrameStream
 
     macro_rules! assert_poll_matches {
@@ -527,6 +734,24 @@ mod tests {
                 $match if $cond
             );
         }
+    }
+
+    /// End-to-end through `FrameStream` (Ferrum patch 005): the refusal
+    /// surfaces on `poll_next`, and the split receive half keeps the ceiling.
+    #[tokio::test]
+    async fn ferrum_frame_stream_refuses_declared_frame_above_the_ceiling() {
+        let mut recv = FakeRecv::default();
+        recv.chunk(ferrum_declared_frame_header(FRAME_TYPE_HEADERS, 32 * 1024).freeze());
+        // The peer keeps writing payload for the frame it declared.
+        recv.chunk(Bytes::from(vec![0x5a_u8; 4096]));
+
+        let mut stream: FrameStream<_, ()> =
+            FrameStream::with_max_buffered_frame_len(BufRecvStream::new(recv), 16 * 1024);
+
+        assert_poll_matches!(
+            |cx| stream.poll_next(cx),
+            Err(FrameStreamError::Proto(FrameProtocolError::ExcessiveLoad))
+        );
     }
 
     #[tokio::test]

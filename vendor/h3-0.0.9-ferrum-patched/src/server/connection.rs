@@ -127,7 +127,14 @@ where
     pub async fn accept(&mut self) -> Result<Option<RequestResolver<C, B>>, ConnectionError> {
         // Accept the incoming stream
         let stream = match poll_fn(|cx| self.poll_accept_request_stream_internal(cx)).await? {
-            Some(s) => FrameStream::new(BufRecvStream::new(s)),
+            // FERRUM PATCH 005 (issue #4261): every request stream decodes
+            // under the connection's receive-side ceiling, so a declared
+            // HEADERS length above it is refused before any payload is
+            // buffered.
+            Some(s) => FrameStream::with_max_buffered_frame_len(
+                BufRecvStream::new(s),
+                self.inner.config.max_buffered_frame_len,
+            ),
             None => {
                 // We always send a last GoAway frame to the client, so it knows which was the last
                 // non-rejected request.
@@ -344,79 +351,7 @@ pub(super) struct RequestEnd {
     pub(super) stream_id: StreamId,
 }
 
-#[cfg(test)]
-mod cancellation_tests {
-    use super::*;
-    use crate::tests::Pair;
-    use std::time::Duration;
-
-    #[tokio::test]
-    async fn cancelled_request_resolver_releases_ongoing_stream() {
-        check_resolver_cleanup(ResolverExit::Cancelled).await;
-    }
-
-    #[tokio::test]
-    async fn dropped_request_resolver_releases_ongoing_stream() {
-        check_resolver_cleanup(ResolverExit::Dropped).await;
-    }
-
-    #[tokio::test]
-    async fn incomplete_request_resolver_releases_ongoing_stream() {
-        check_resolver_cleanup(ResolverExit::Incomplete).await;
-    }
-
-    #[derive(Clone, Copy)]
-    enum ResolverExit {
-        Cancelled,
-        Dropped,
-        Incomplete,
-    }
-
-    async fn check_resolver_cleanup(exit: ResolverExit) {
-        let mut pair = Pair::default();
-        let mut server = pair.server();
-        let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-        let client = async {
-            let connection = pair.client_inner().await;
-            let mut control = connection.open_uni().await.unwrap();
-            control.write_all(&[0, 4, 0]).await.unwrap(); // Control stream, empty SETTINGS.
-            let (mut send, _recv) = connection.open_bi().await.unwrap();
-            send.write_all(&[1, 0x40]).await.unwrap(); // HEADERS with incomplete length.
-            if matches!(exit, ResolverExit::Incomplete) {
-                send.finish().unwrap();
-            }
-            let _ = done_rx.await;
-        };
-        let server = async {
-            let mut incoming: Connection<_, bytes::Bytes> =
-                Connection::new(server.next().await).await.unwrap();
-            let resolver = incoming.accept().await.unwrap().unwrap();
-            assert_eq!(incoming.ongoing_streams.len(), 1);
-            match exit {
-                ResolverExit::Cancelled => assert!(tokio::time::timeout(
-                    Duration::from_millis(50),
-                    resolver.resolve_request()
-                )
-                .await
-                .is_err()),
-                ResolverExit::Dropped => drop(resolver),
-                ResolverExit::Incomplete => assert!(resolver.resolve_request().await.is_err()),
-            }
-            std::future::poll_fn(|cx| {
-                let _ = incoming.poll_requests_completion(cx);
-                Poll::Ready(())
-            })
-            .await;
-            assert!(
-                incoming.ongoing_streams.is_empty(),
-                "finished resolver retained in ongoing_streams"
-            );
-            let _ = done_tx.send(());
-        };
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(client, server);
-        })
-        .await
-        .unwrap();
-    }
-}
+// FERRUM VENDOR: upstream's `cancellation_tests` module is dropped with
+// `src/tests/` (it builds on `crate::tests::Pair`, which needs the sibling
+// h3-quinn source tree). Ferrum's request-resolver lifecycle coverage lives in
+// its own HTTP/3 integration and functional suites.

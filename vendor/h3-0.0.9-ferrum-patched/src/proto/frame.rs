@@ -82,7 +82,28 @@ impl Frame<PayloadLen> {
 
     /// Decodes a Frame from the stream according to <https://www.rfc-editor.org/rfc/rfc9114#section-7.1>.
     /// For unknown frames, consumes only the header and returns the length to skip.
+    ///
+    /// Equivalent to [`Frame::decode_bounded`] with no receive-side ceiling
+    /// beyond upstream's fixed per-type limits.
     pub fn decode<T: Buf>(buf: &mut T) -> Result<Self, FrameError> {
+        Self::decode_bounded(buf, u64::MAX)
+    }
+
+    /// Decodes a Frame, refusing a HEADERS, PUSH_PROMISE, or SETTINGS frame
+    /// whose DECLARED payload length exceeds `max_buffered_frame_len`.
+    ///
+    /// FERRUM PATCH 005: those frame types are accumulated whole before they
+    /// can be interpreted, so the declared length is refused here, after the
+    /// type and length varints are decoded and before a single payload byte is
+    /// stored or a caller can park on an accumulation target. The comparison
+    /// is on the raw `u64` varint, before any `usize` conversion. The ceiling
+    /// only narrows upstream's fixed limits, never widens them. `DATA` payloads
+    /// are streamed and unknown frames are skipped without buffering, so
+    /// neither is bounded by it.
+    pub fn decode_bounded<T: Buf>(
+        buf: &mut T,
+        max_buffered_frame_len: u64,
+    ) -> Result<Self, FrameError> {
         let remaining = buf.remaining();
         let ty = FrameType::decode(buf).map_err(|_| FrameError::Incomplete(remaining + 1))?;
 
@@ -119,12 +140,12 @@ impl Frame<PayloadLen> {
         match ty {
             FrameType::DATA => return Ok(Frame::Data(PayloadLen(len))),
             FrameType::HEADERS | FrameType::PUSH_PROMISE => {
-                if len > MAX_ENCODED_FIELD_FRAME {
+                if len > MAX_ENCODED_FIELD_FRAME || len > max_buffered_frame_len {
                     return Err(FrameError::ExcessiveLoad);
                 }
             }
             FrameType::SETTINGS => {
-                if len > MAX_RECEIVED_SETTINGS {
+                if len > MAX_RECEIVED_SETTINGS || len > max_buffered_frame_len {
                     return Err(FrameError::ExcessiveLoad);
                 }
             }
