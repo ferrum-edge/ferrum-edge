@@ -5705,6 +5705,13 @@ pub struct MeshConfig {
     /// never operator-settable, never serialized.
     #[serde(skip)]
     pub declared_ingress_http_ports: usize,
+    /// Runtime-only: for each surviving HTTP `ingress[]` listener port, the
+    /// local Service ports whose `targetPort` resolves to it (issue #7813). A
+    /// peer sidecar names the Service port in its authority, so the router
+    /// accepts these as the listener's authority port as well. Set by mesh
+    /// preparation; `serde(skip)`: never operator-settable, never serialized.
+    #[serde(skip)]
+    pub local_ingress_authority_aliases: std::collections::BTreeMap<u16, Vec<u16>>,
     /// Runtime-only back-projection of local Sidecar stream-family inbound
     /// routes. The accept loop indexes these by captured original-destination
     /// app port before handing plaintext inbound streams to Hyper, so raw TCP
@@ -7141,6 +7148,7 @@ impl Default for MeshConfig {
             local_ingress_listeners: Vec::new(),
             sidecar_ingress_declared: false,
             declared_ingress_http_ports: 0,
+            local_ingress_authority_aliases: std::collections::BTreeMap::new(),
             local_inbound_tcp_routes: Vec::new(),
             local_workload_addresses: Vec::new(),
             sidecar_ingress_bind_overrides: std::collections::BTreeMap::new(),
@@ -7453,8 +7461,9 @@ impl MeshConfig {
     ///
     /// The other mesh-global blocks (`trust_bundles`, `multi_cluster`,
     /// `outbound_traffic_policy`, `extension_configs`, `istio_root_namespace`)
-    /// are NOT namespaced objects and are never layered here — the Kubernetes
-    /// translator does not produce them, so it cannot own them.
+    /// are NOT namespaced objects and are never layered here. The Kubernetes
+    /// merge handles the two it translates (`istio_root_namespace`, and
+    /// `outbound_traffic_policy` from the root `istio` ConfigMap) itself.
     ///
     /// Ordering inside each collection is base-then-overlay, so a source that
     /// emits its objects deterministically keeps that order in the composed

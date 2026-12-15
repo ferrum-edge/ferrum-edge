@@ -5167,3 +5167,195 @@ async fn functional_cli_validate_backup_export() {
         "{diagnostic}"
     );
 }
+
+// ── Mesh validate/run parity (issue #7766) ─────────────────────────────────
+
+const MESH_PARITY_DOCUMENT: &str = r#"mesh:
+  workloads:
+    - {spiffe_id: "spiffe://cluster.local/ns/ferrum/sa/svc", service_name: svc, namespace: ferrum, trust_domain: cluster.local, service_account: svc, addresses: [127.0.0.1], ports: [{port: 18080, protocol: http, name: http}], selector: {labels: {app: svc}, namespace: ferrum}}
+  services:
+    - {name: svc, namespace: ferrum, ports: [{port: 18080, protocol: http, name: http}], workloads: [{spiffe_id: "spiffe://cluster.local/ns/ferrum/sa/svc"}]}
+  peer_authentications:
+    - {name: strict, namespace: ferrum, scope: {kind: namespace, namespace: ferrum}, mtls_mode: strict}
+"#;
+
+const MESH_PARITY_ISTIO_MUTUAL_RULES: &str = r#"  service_entries:
+    - {name: ext, namespace: ferrum, hosts: [api.example.com], location: mesh_external, resolution: static, endpoints: [{address: 127.0.0.1}], ports: [{port: 18082, protocol: http}]}
+  destination_rules:
+    - {name: ext-mtls, namespace: ferrum, host: api.example.com, traffic_policy: {tls: {mode: istio_mutual}}}
+"#;
+
+/// Write a SPIFFE SVID leaf for `sa/svc` signed by `issuer`, shaped by `shape`.
+fn write_mesh_parity_leaf(
+    dir: &TempDir,
+    name: &str,
+    issuer: &rcgen::Issuer<'static, rcgen::KeyPair>,
+    shape: impl FnOnce(&mut rcgen::CertificateParams),
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "svc");
+    params.is_ca = rcgen::IsCa::ExplicitNoCa;
+    params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::DigitalSignature);
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ServerAuth);
+    params
+        .extended_key_usages
+        .push(rcgen::ExtendedKeyUsagePurpose::ClientAuth);
+    params.subject_alt_names.push(rcgen::SanType::URI(
+        rcgen::string::Ia5String::try_from("spiffe://cluster.local/ns/ferrum/sa/svc").unwrap(),
+    ));
+    shape(&mut params);
+    let cert = params.signed_by(&key, issuer).unwrap();
+    let cert_path = dir.path().join(format!("{name}.crt"));
+    let key_path = dir.path().join(format!("{name}.key"));
+    std::fs::write(&cert_path, cert.pem()).unwrap();
+    std::fs::write(&key_path, key.serialize_pem()).unwrap();
+    (cert_path, key_path)
+}
+
+/// Issue #7766: `validate` must refuse the mesh configurations `run` refuses
+/// before serving — bad gateway SVID file material, host-netns UDP capture
+/// without UDP capture, and a DestinationRule `ISTIO_MUTUAL` the CA backend
+/// cannot serve — instead of printing `Validation passed.`.
+#[ignore]
+#[tokio::test]
+async fn functional_cli_mesh_validate_refuses_what_run_refuses() {
+    let dir = TempDir::new().unwrap();
+    let root_key = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
+    let mut root_params = rcgen::CertificateParams::new(Vec::<String>::new()).unwrap();
+    root_params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+    root_params
+        .distinguished_name
+        .push(rcgen::DnType::CommonName, "root");
+    root_params
+        .key_usages
+        .push(rcgen::KeyUsagePurpose::KeyCertSign);
+    root_params.key_usages.push(rcgen::KeyUsagePurpose::CrlSign);
+    let root = root_params.self_signed(&root_key).unwrap();
+    let root_path = dir.path().join("root.crt");
+    std::fs::write(&root_path, root.pem()).unwrap();
+    let issuer = rcgen::Issuer::new(root_params, root_key);
+
+    let (good_cert, good_key) = write_mesh_parity_leaf(&dir, "svc", &issuer, |_| {});
+    let (_, other_key) = write_mesh_parity_leaf(&dir, "other", &issuer, |_| {});
+    let (expired_cert, expired_key) = write_mesh_parity_leaf(&dir, "expired", &issuer, |p| {
+        p.not_before = rcgen::date_time_ymd(2020, 1, 1);
+        p.not_after = rcgen::date_time_ymd(2020, 1, 2);
+    });
+    let (ca_cert, ca_key) = write_mesh_parity_leaf(&dir, "ca-leaf", &issuer, |p| {
+        p.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
+        p.key_usages.push(rcgen::KeyUsagePurpose::KeyCertSign);
+    });
+
+    let mesh_path = dir.path().join("mesh.yaml");
+    std::fs::write(&mesh_path, MESH_PARITY_DOCUMENT).unwrap();
+    let dr_path = dir.path().join("dr.yaml");
+    std::fs::write(
+        &dr_path,
+        format!("{MESH_PARITY_DOCUMENT}{MESH_PARITY_ISTIO_MUTUAL_RULES}"),
+    )
+    .unwrap();
+
+    let base = |mesh_file: &std::path::Path| {
+        let mut command = hermetic_validate_command(&dir, &["-m", "mesh"]);
+        command
+            .env("FERRUM_NAMESPACE", "ferrum")
+            .env("FERRUM_MESH_CONFIG_PROTOCOL", "file")
+            .env("FERRUM_MESH_FILE_CONFIG_PATH", mesh_file)
+            .env(
+                "FERRUM_MESH_WORKLOAD_SPIFFE_ID",
+                "spiffe://cluster.local/ns/ferrum/sa/svc",
+            )
+            .env("FERRUM_MESH_INBOUND_LISTEN_ADDR", "127.0.0.1:15006")
+            .env("FERRUM_MESH_OUTBOUND_LISTEN_ADDR", "127.0.0.1:15001")
+            .env("FERRUM_MESH_DNS_PROXY_ENABLED", "false")
+            .env("FERRUM_MESH_FEDERATION_POLL_INTERVAL_SECONDS", "0")
+            .env("FERRUM_PROXY_HTTP_PORT", "0")
+            .env("FERRUM_ADMIN_HTTP_PORT", "0");
+        command
+    };
+    let with_svid = |cert: &std::path::Path, key: &std::path::Path| {
+        let mut command = base(&mesh_path);
+        command
+            .env("FERRUM_MESH_TOPOLOGY", "sidecar")
+            .env("FERRUM_MESH_EGRESS_MTLS_PORT", "15006")
+            .env("FERRUM_GATEWAY_SVID_CERT_PATH", cert)
+            .env("FERRUM_GATEWAY_SVID_KEY_PATH", key)
+            .env("FERRUM_GATEWAY_SVID_TRUST_BUNDLE_PATH", &root_path);
+        command
+    };
+    let run_validate = |mut command: Command| {
+        let output = command.output().expect("run validate");
+        (
+            output.status.success(),
+            format!(
+                "{}{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ),
+        )
+    };
+
+    // Control: the valid file SVID passes, and the new check reports itself.
+    let (ok, combined) = run_validate(with_svid(&good_cert, &good_key));
+    assert!(ok, "valid file SVID must validate: {combined}");
+    assert!(combined.contains("Gateway SVID bundle: OK"), "{combined}");
+    assert!(combined.contains("Validation passed."), "{combined}");
+
+    let mut host_netns = with_svid(&good_cert, &good_key);
+    host_netns
+        .env("FERRUM_MESH_TOPOLOGY", "ambient")
+        .env("FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED", "true");
+
+    let mut istio_mutual = base(&dr_path);
+    istio_mutual
+        .env("FERRUM_MESH_TOPOLOGY", "egress_gateway")
+        .env("FERRUM_MESH_CA_BACKEND", "internal")
+        .env("FERRUM_MESH_CA_BOOTSTRAP_DEV", "true")
+        .env("FERRUM_MESH_EGRESS_LISTEN_ADDR", "127.0.0.1:15090");
+
+    for (case, command, expected) in [
+        (
+            "SVID key that does not match the leaf",
+            with_svid(&good_cert, &other_key),
+            "does not match the supplied private key",
+        ),
+        (
+            "expired SVID leaf",
+            with_svid(&expired_cert, &expired_key),
+            "certificate has expired",
+        ),
+        (
+            "CA:TRUE SVID leaf",
+            with_svid(&ca_cert, &ca_key),
+            "must not be a CA certificate",
+        ),
+        (
+            "host-netns UDP capture without UDP capture",
+            host_netns,
+            "requires FERRUM_MESH_CAPTURE_UDP_ENABLED=true",
+        ),
+        (
+            "ISTIO_MUTUAL with a CA backend",
+            istio_mutual,
+            "generic backend TLS cannot present dynamic runtime SVID",
+        ),
+    ] {
+        let (ok, combined) = run_validate(command);
+        assert!(!ok, "{case}: validate must fail as run does: {combined}");
+        assert!(
+            combined.contains(expected),
+            "{case}: validate must report run's refusal ({expected}): {combined}"
+        );
+        assert!(
+            !combined.contains("Validation passed."),
+            "{case}: {combined}"
+        );
+    }
+}

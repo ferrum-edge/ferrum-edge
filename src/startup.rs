@@ -303,10 +303,50 @@ pub enum SighupDisposition {
     IgnoredWithNotice(&'static str),
 }
 
+/// Map an operating mode, plus the mesh config protocol for `Mesh`, to its
+/// SIGHUP disposition (issue #7759).
+///
+/// A mesh data plane whose `FERRUM_MESH_CONFIG_PROTOCOL` is `file` or
+/// `stock_xds` owns a real SIGHUP reload handler (the localized mesh document,
+/// or the stock xDS policy document), exactly like file mode, so the
+/// process-wide task stays silent for it instead of warning that the signal is
+/// ignored right before the reload happens. `native` and the Ferrum-private
+/// `xds` stream their config from the control plane and have no SIGHUP reload
+/// path, so they keep a notice. An unparsable protocol (startup refuses it
+/// anyway) keeps the protocol-agnostic mesh notice. Every other mode answers
+/// exactly as [`sighup_disposition`].
+pub fn sighup_disposition_for_mesh_protocol(
+    mode: &crate::config::env_config::OperatingMode,
+    mesh_config_protocol: &str,
+) -> SighupDisposition {
+    use crate::config::env_config::OperatingMode;
+    use crate::modes::mesh::MeshConfigProtocol;
+
+    if *mode != OperatingMode::Mesh {
+        return sighup_disposition(mode);
+    }
+    match MeshConfigProtocol::parse(mesh_config_protocol) {
+        Ok(MeshConfigProtocol::File | MeshConfigProtocol::StockXds) => {
+            SighupDisposition::ReloadsConfig
+        }
+        Ok(MeshConfigProtocol::Native | MeshConfigProtocol::Xds) => {
+            SighupDisposition::IgnoredWithNotice(
+                "SIGHUP received: this mesh data plane receives its config from the control \
+                 plane stream (FERRUM_MESH_CONFIG_PROTOCOL native or xds), which does not \
+                 reload on SIGHUP. This process is ignoring the signal and will not terminate",
+            )
+        }
+        Err(_) => sighup_disposition(mode),
+    }
+}
+
 /// Map an operating mode to its SIGHUP disposition.
 ///
 /// Every non-`File` notice ends with the operationally load-bearing fact: the
-/// process is ignoring the signal and will not terminate.
+/// process is ignoring the signal and will not terminate. `Mesh` answers with
+/// a protocol-agnostic notice here; the process-wide task uses
+/// [`sighup_disposition_for_mesh_protocol`], which knows which mesh config
+/// protocols reload on SIGHUP.
 pub fn sighup_disposition(mode: &crate::config::env_config::OperatingMode) -> SighupDisposition {
     use crate::config::env_config::OperatingMode;
 
