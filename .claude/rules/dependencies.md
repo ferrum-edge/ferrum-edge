@@ -24,7 +24,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1`, `reqwest 0.13.4`,
-  `h3 0.0.8`, `h3-quinn 0.0.10`, `tungstenite 0.29.0`,
+  `h3 0.0.8` (patches 001–006), `h3-quinn 0.0.10`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1`, `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–011), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
@@ -277,3 +277,8 @@ sections:
   `tests/functional/functional_destination_active_requests_h3_test.rs`. Without
   the watch, destination `http2MaxRequests` stays held until a slow backend
   answers after a client cancels one multiplexed stream.
+- h3 malformed header sections (h3 patch 006, issue #7679): the vendored
+  `--lib headers` tests (run by the `test-vendor-patches` job) plus
+  `tests/functional/functional_h3_malformed_request_test.rs`. Without the patch
+  a repeated pseudo-header replaces the earlier value and the request is
+  forwarded.

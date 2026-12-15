@@ -6350,12 +6350,45 @@ fn unsupported_match_paths(http: &Value) -> Vec<Option<String>> {
     paths
 }
 
+/// Whether an `http[]` route names a DestinationRule subset on any of its
+/// destinations (issue #7862).
+///
+/// Ferrum does not select a subset from an HTTP route: every destination
+/// resolves to the whole Service, so a subset split or a header match to a
+/// subset is served by all of the Service's endpoints. The translator warns
+/// and the status writer reports the field in `deferred_fields` from this one
+/// predicate, so the omission is never silent.
+pub(crate) fn virtual_service_route_subset_is_deferred(http: &Value) -> bool {
+    http.get("route")
+        .and_then(Value::as_array)
+        .is_some_and(|routes| {
+            routes.iter().any(|route| {
+                route
+                    .get("destination")
+                    .and_then(|destination| destination.get("subset"))
+                    .is_some_and(|subset| !subset.is_null())
+            })
+        })
+}
+
 fn route_backends(
     object: &K8sObject,
     http: &Value,
     acc: &mut K8sAccumulator,
     route_index: usize,
 ) -> Result<Vec<RouteBackend>, K8sTranslateError> {
+    if virtual_service_route_subset_is_deferred(http) {
+        // Reported in `deferred_fields` by the status writer.
+        crate::warn_sampled!(
+            namespace = %sanitize_startup_cause(
+                format!("{:?}", object.metadata.namespace.to_string()),
+                &[]
+            ),
+            name = %sanitize_startup_cause(format!("{:?}", object.metadata.name.to_string()), &[]),
+            "VirtualService http[].route[].destination.subset is not translated; the route is \
+             served by every endpoint of the destination Service, not only the subset's"
+        );
+    }
     let mut backends = Vec::new();
     let routes: Vec<_> = http
         .get("route")
