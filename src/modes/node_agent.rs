@@ -7705,8 +7705,11 @@ fn handle_pod_added_inner(
         // A prior sandbox-replacement pass removed live state but could not
         // durably retire the old CNI claim. Re-drive that teardown before any
         // replacement enrollment can publish new state under the old
-        // generation's ownership.
-        handle_pod_removed(backend, pod_states, config, metrics, pod_uid);
+        // generation's ownership. After a restart this also matches a running
+        // pod whose first re-enrollment failed (rehydrated claim plus a failed
+        // attempt), so the earlier generation's pinned links are kept: only
+        // this pod's own successful enrollment or a real removal releases them.
+        handle_pod_removed_inner(backend, pod_states, config, metrics, pod_uid, false);
         if has_pending_removal_blocking_failure(&state_key)
             || !cni_owned_claims_for_pod(pod_states, pod_uid).is_empty()
         {
@@ -9688,6 +9691,22 @@ pub fn handle_pod_removed(
     metrics: &NodeAgentMetrics,
     pod_uid: &str,
 ) {
+    handle_pod_removed_inner(backend, pod_states, config, metrics, pod_uid, true);
+}
+
+/// `release_adopted_links: false` is for a teardown that is NOT evidence the
+/// pod is gone (re-driving an unconfirmed sandbox-replacement teardown before
+/// re-enrolling the same, still-running pod): the links an earlier generation
+/// pinned keep enforcing until this generation's own enrollment succeeds or a
+/// real removal arrives (GHSA-7q68-vc4h-r27x).
+fn handle_pod_removed_inner(
+    backend: &mut dyn EbpfBackend,
+    pod_states: &DashMap<String, PodAttachmentState>,
+    config: &NodeAgentConfig,
+    metrics: &NodeAgentMetrics,
+    pod_uid: &str,
+    release_adopted_links: bool,
+) {
     let state_key = pod_state_key(pod_states, pod_uid);
     // Snapshot before teardown: a failed attempt may have written partial
     // BPF state without ever entering `pod_states`.
@@ -9719,7 +9738,9 @@ pub fn handle_pod_removed(
     // A removal (pod deleted, left the mesh, sandbox replaced, or absent from
     // the relist) also ends the enforcement an earlier node-agent generation
     // pinned for this pod and this generation never re-enrolled.
-    release_adopted_pod_links(backend, metrics, pod_uid, "pod removed");
+    if release_adopted_links {
+        release_adopted_pod_links(backend, metrics, pod_uid, "pod removed");
+    }
 
     let removed = pod_states.remove(pod_uid);
     // Teardown below owns the tracked addresses (and their removal order);
@@ -13013,6 +13034,33 @@ mod tests {
             vec!["pod-adopted-3".to_string()]
         );
         assert!(backend.adopted_pods.contains("pod-adopted-keep"));
+    }
+
+    #[test]
+    fn sandbox_replacement_redrive_keeps_adopted_links() {
+        // Re-driving an unconfirmed sandbox-replacement teardown before
+        // re-enrolling the same pod is not evidence the pod is gone: after a
+        // restart it also matches a running pod whose first re-enrollment
+        // failed, which must stay guarded by the earlier generation's links.
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-redrive".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+
+        handle_pod_removed_inner(
+            &mut backend,
+            &pod_states,
+            &config,
+            &metrics,
+            "pod-redrive",
+            false,
+        );
+
+        assert!(backend.released_adopted_pods.is_empty());
+        assert!(backend.adopted_pods.contains("pod-redrive"));
     }
 
     #[test]

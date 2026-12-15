@@ -395,6 +395,19 @@ impl EbpfBackend for AyaEbpfBackend {
             match pin_pod_link(pod_uid, &format!("cgroup-{program}"), link) {
                 Ok(pinned) => pinned,
                 Err(PinPodLinkError::Kept(link, reason)) => {
+                    if self.adopted_pod_links.contains_key(pod_uid) {
+                        // An unpinned hook must not replace the earlier
+                        // generation's pinned one: releasing that after this
+                        // enrollment would make the pod's capture die with this
+                        // process again. Fail the enrollment for retry; the
+                        // adopted hook keeps enforcing.
+                        drop(link);
+                        return Err(format!(
+                            "Could not pin the pod's '{program}' capture hook on \
+                             '{cgroup_path}' ({reason}); keeping the previous node-agent \
+                             generation's pinned hook"
+                        ));
+                    }
                     warn!(
                         program,
                         cgroup_path,
@@ -405,6 +418,13 @@ impl EbpfBackend for AyaEbpfBackend {
                     (link, None)
                 }
                 Err(PinPodLinkError::Lost(reason)) => {
+                    if self.adopted_pod_links.contains_key(pod_uid) {
+                        return Err(format!(
+                            "Pinning the pod's '{program}' capture hook on '{cgroup_path}' \
+                             failed ({reason}); keeping the previous node-agent generation's \
+                             pinned hook"
+                        ));
+                    }
                     // The failed pin consumed the only handle and detached it.
                     // Attach once more, unpinned: the pod must be captured now.
                     warn!(
@@ -485,6 +505,18 @@ impl EbpfBackend for AyaEbpfBackend {
             match pin_pod_link(pod_uid, &format!("tc-{}", direction.as_str()), link) {
                 Ok(pinned) => pinned,
                 Err(PinPodLinkError::Kept(link, reason)) => {
+                    if self.adopted_pod_links.contains_key(pod_uid) {
+                        // As for the capture hook: never trade the earlier
+                        // generation's pinned guard for one that dies with
+                        // this process.
+                        drop(link);
+                        return Err(format!(
+                            "Could not pin the pod's direct-pod guard on '{iface}' {} \
+                             ({reason}); keeping the previous node-agent generation's pinned \
+                             guard",
+                            direction.as_str()
+                        ));
+                    }
                     warn!(
                         program,
                         iface,
@@ -496,6 +528,14 @@ impl EbpfBackend for AyaEbpfBackend {
                     (link, None)
                 }
                 Err(PinPodLinkError::Lost(reason)) => {
+                    if self.adopted_pod_links.contains_key(pod_uid) {
+                        return Err(format!(
+                            "Pinning the pod's direct-pod guard on '{iface}' {} failed \
+                             ({reason}); keeping the previous node-agent generation's pinned \
+                             guard",
+                            direction.as_str()
+                        ));
+                    }
                     warn!(
                         program,
                         iface,
@@ -1476,7 +1516,9 @@ fn scan_pinned_pod_links(root: &Path) -> Result<HashMap<String, Vec<PathBuf>>, S
         let Some(dir) = pod_link_pin_dir_under(root, &pod_uid) else {
             continue;
         };
-        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+        // Only a confirmed non-directory is skipped; an unknown type is
+        // listed below, and a listing failure adopts the pod unscanned.
+        if entry.file_type().is_ok_and(|kind| !kind.is_dir()) {
             continue;
         }
         let pins = match list_pod_link_pins(&dir) {
@@ -1506,18 +1548,21 @@ fn scan_pinned_pod_links(root: &Path) -> Result<HashMap<String, Vec<PathBuf>>, S
 }
 
 /// The link pins in one pod's pin directory, sorted. A missing directory has
-/// none.
+/// none. Any entry that cannot be read fails the whole listing: a pin missed
+/// here would never be released.
 fn list_pod_link_pins(dir: &Path) -> std::io::Result<Vec<PathBuf>> {
     let entries = match fs::read_dir(dir) {
         Ok(entries) => entries,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e),
     };
-    let mut pins: Vec<PathBuf> = entries
-        .flatten()
-        .filter(|pin| pin.file_type().is_ok_and(|kind| kind.is_file()))
-        .map(|pin| pin.path())
-        .collect();
+    let mut pins = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        if !entry.file_type()?.is_dir() {
+            pins.push(entry.path());
+        }
+    }
     pins.sort();
     Ok(pins)
 }
