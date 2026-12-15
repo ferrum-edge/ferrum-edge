@@ -3101,6 +3101,9 @@ fn node_waypoint_udp_resource_id(
 ///   Kubernetes identity bound (the generated proxy/upstream id would be
 ///   invalid or another collision class),
 /// - a port already claimed by a mesh runtime listener (`listener_plan()`),
+/// - a port the stream-proxy validator reserves for the gateway's own
+///   proxy/admin/CP gRPC listeners (`publish_gateway_reserved_ports`, issue
+///   #7855): materializing it would fail validation for the whole slice,
 /// - a port already claimed by another stream proxy in this generation,
 /// - a port whose claimants disagree on frontend posture (`udp` beside `dtls`):
 ///   a shared socket is built from ONE posture before any route can be
@@ -3131,6 +3134,23 @@ fn node_waypoint_udp_resource_id(
 /// live process-global steering datapath. Preparation is not commit —
 /// `apply_destination_rules`, validation, and revision acceptance can still
 /// reject the candidate, and read-only callers reach this path too.
+/// The ports this process's stream-proxy validator reserves
+/// ([`EnvConfig::reserved_gateway_ports`]: proxy HTTP/HTTPS, admin HTTP/HTTPS,
+/// CP gRPC, and the mesh UDP capture port where it binds), published by mesh
+/// startup from the same `EnvConfig` the serving `ProxyState` validates with
+/// (issue #7855). Empty until published, so read-only callers that never serve
+/// keep the previous behavior.
+static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+
+/// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS materializer
+/// must skip (issue #7855). Mesh startup calls this with
+/// [`EnvConfig::reserved_gateway_ports`].
+#[doc(hidden)]
+pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
+    GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
+}
+
 fn materialize_node_waypoint_udp_listeners(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -3171,6 +3191,19 @@ fn materialize_node_waypoint_udp_listeners(
         .map(|listener| listener.addr.port())
         .filter(|port| *port != 0)
         .collect();
+    // Ports the proxy's own stream-proxy validator reserves (proxy/admin/CP
+    // gRPC listeners, issue #7855). A Service on one of them would be
+    // materialized and then fail `validate_stream_proxy_port_conflicts`, which
+    // is fatal outside DP mode: the WHOLE slice would be rejected, freezing the
+    // node's config (policy changes included) until the Service went away.
+    // Skipping only that claimant keeps the rest of the slice applying.
+    reserved_ports.extend(
+        GATEWAY_RESERVED_PORTS
+            .load()
+            .iter()
+            .copied()
+            .filter(|port| *port != 0),
+    );
     // Ports already claimed by a stream proxy in THIS generation (VirtualService
     // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
     // win; a datagram listener never shares a port with them.
@@ -3229,7 +3262,8 @@ fn materialize_node_waypoint_udp_listeners(
                     namespace = %sanitize_startup_scalar(service.namespace.to_string()),
                     service_port = %sanitize_startup_scalar(service_port.port.to_string()),
                     "Skipping NodeWaypoint UDP/DTLS listener: the port is already claimed by a \
-                     mesh runtime listener or another stream proxy in this generation"
+                     mesh runtime listener, a gateway proxy/admin listener, or another stream \
+                     proxy in this generation"
                 );
                 continue;
             }
@@ -21921,6 +21955,10 @@ pub async fn run(
         .to_string();
     let runtime = MeshRuntimeConfig::from_env_config(&env_config)
         .map_err(|e| anyhow::anyhow!("invalid mesh runtime configuration: {e}"))?;
+    // Issue #7855: the NodeWaypoint UDP/DTLS materializer must skip every port
+    // the proxy's stream-proxy validator reserves, or one Service on such a
+    // port fails validation for the whole slice.
+    publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
