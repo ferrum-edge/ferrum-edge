@@ -139,7 +139,8 @@ const MAX_NUL_TOLERANT_NESTING: usize = 16;
 /// - an object: a member name (double-quoted, single-quoted, or unquoted
 ///   letters, digits, `_` and `$`) followed by `:`;
 /// - an array, after any leading `,` (each one an undefined element to such a
-///   decoder): a string or scalar token followed by `,` or `]`, a constructor
+///   decoder): a string, number or literal ([`is_array_scalar_token`])
+///   followed by `,` or `]`, a constructor
 ///   (`new`), a nested array or object whose own first entry is read, or any
 ///   other nested array or object that closes and is followed by `,`.
 ///
@@ -177,12 +178,32 @@ fn reads_first_container_entry(opener: u8, bytes: &[u8], depth: usize) -> bool {
         b'"' | b'\'' => after_quoted_string(after_first, first)
             .is_some_and(|after| next_significant_is_one_of(after, b",]")),
         _ => after_scalar_token(element).is_some_and(|after| {
-            let is_constructor = element
-                .strip_prefix(b"new")
-                .is_some_and(|rest| rest.len() == after.len());
-            is_constructor || next_significant_is_one_of(after, b",]")
+            let token = element
+                .get(..element.len() - after.len())
+                .unwrap_or_default();
+            token == b"new"
+                || (is_array_scalar_token(token) && next_significant_is_one_of(after, b",]"))
         }),
     }
+}
+
+/// Whether an unquoted array element is a value a lenient decoder reads: a
+/// number (decimal, or `0x` hexadecimal) or a literal (`true`, `false`,
+/// `null`, `undefined`, `NaN`, `Infinity`). Any other bare word (`YHello`
+/// in a protobuf string a frame header happens to open as `[`) is a syntax
+/// error to every such decoder, so it does not make the body a document.
+fn is_array_scalar_token(token: &[u8]) -> bool {
+    if token == b"undefined" || is_json_like_scalar(token) {
+        return true;
+    }
+    let unsigned = token
+        .strip_prefix(b"-")
+        .or_else(|| token.strip_prefix(b"+"))
+        .unwrap_or(token);
+    unsigned
+        .strip_prefix(b"0x")
+        .or_else(|| unsigned.strip_prefix(b"0X"))
+        .is_some_and(|digits| !digits.is_empty() && digits.iter().all(u8::is_ascii_hexdigit))
 }
 
 /// Where a NUL-skipping decoder ends a nested array or object.

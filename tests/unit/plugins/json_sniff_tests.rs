@@ -3,7 +3,8 @@
 //! `mcp_jsonrpc::may_carry_tool_call`.
 
 use ferrum_edge::plugins::utils::json_sniff::{
-    is_opaque_grpc_web_framing, may_be_json_document, sniffed_body_may_be_json,
+    is_opaque_grpc_web_framing, may_be_json_document, may_be_nul_tolerant_json_container,
+    sniffed_body_may_be_json,
 };
 
 const DOCUMENT: &str = r#"{"model":"o3","messages":[{"role":"user","content":"hi"}]}"#;
@@ -209,4 +210,34 @@ fn wide_root_scalars_led_by_unicode_whitespace_may_be_json() {
     }
     // Number-shaped prose stays prose in a wide encoding too.
     assert!(!may_be_json_document(&utf16le("\u{3000}2026-12-15")));
+}
+
+/// A protobuf gRPC-Web frame whose length byte reads as `[` and whose message
+/// opens with a bare word is not a NUL-tolerant JSON array: no lenient decoder
+/// reads `[\nYHello, …` as one, so the frame keeps its exemption.
+#[test]
+fn protobuf_frame_opening_as_an_array_of_a_bare_word_is_exempt() {
+    // Field 1, wire type 2, length 89: an 89-byte string.
+    let mut message = vec![0x0A, 0x59];
+    message.extend_from_slice(b"Hello, world");
+    while message.len() < 91 {
+        message.push(b'!');
+    }
+    let mut frame = vec![0x00, 0x00, 0x00, 0x00, 91];
+    frame.extend_from_slice(&message);
+    assert_eq!(frame[4], b'[');
+    for label in ["application/grpc-web", "application/grpc-web+proto"] {
+        assert!(is_opaque_grpc_web_framing(Some(label), &frame), "{label}");
+        assert!(!sniffed_body_may_be_json(Some(label), &frame), "{label}");
+    }
+
+    // A NUL-led array of numbers or literals is still a document.
+    for body in [
+        &b"\x00[1, 2]"[..],
+        b"\x00[NaN, null]",
+        b"\x00[0x1F, undefined]",
+    ] {
+        assert!(may_be_nul_tolerant_json_container(body), "{body:?}");
+    }
+    assert!(!may_be_nul_tolerant_json_container(b"\x00[YHello, 2]"));
 }

@@ -3465,11 +3465,26 @@ async fn final_hook_revalidates_after_grpc_content_type_relabel() {
         "content-type".to_string(),
         "application/grpc+json".to_string(),
     );
-    // The body is still JSON and violates policy; the relabeled header is not
-    // allowed to erase the original scope marker.
+    // The relabeled header cannot erase the scope: under the native gRPC
+    // `+json` label the backend reads frames, so a bare JSON body is refused
+    // as malformed framing.
     let body = json!({"model": "evil"}).to_string().into_bytes();
     let result = plugin
         .on_final_request_body_with_context(&mut ctx, &headers, &body)
+        .await;
+    assert_reject_error(result, 400, "Request body uninspectable");
+    assert_eq!(uninspectable_reason(&ctx), Some("malformed_grpc_frames"));
+
+    // Framed, the policy-violating message is still refused by policy.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.metadata.insert(
+        plugin.final_inspection_marker_key().to_string(),
+        "true".to_string(),
+    );
+    let framed = grpc_frames(&[&body]);
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, &framed)
         .await;
     assert_reject_error(result, 400, "Model not allowed");
     assert!(
@@ -6070,8 +6085,9 @@ async fn native_grpc_json_messages_are_each_evaluated() {
     assert_reject_error(result, 400, "Request body uninspectable");
     assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
 
-    // A grpc_web translation of `application/grpc-web+json` stamps the same
-    // native label, with any parameters.
+    // The label is matched case-insensitively and with parameters, as a
+    // `grpc_web` translation or a client may spell it. (This drives the hook
+    // directly; it does not exercise the translation itself.)
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
     let mut headers = HashMap::from([(
