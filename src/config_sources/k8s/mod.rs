@@ -2309,6 +2309,22 @@ pub(crate) fn translate_k8s_objects_with_filter<F>(
 where
     F: Fn(&K8sObject) -> bool,
 {
+    translate_k8s_objects_pass(objects, options, include, &mut Vec::new())
+}
+
+/// One translation pass. When the route-table admission pass refuses several
+/// route objects, the first is returned as the error and the rest land in
+/// `further_refusals`, so the skip-collecting loop can exclude them all before
+/// it retranslates (issue #8052) instead of retranslating once per refusal.
+fn translate_k8s_objects_pass<F>(
+    objects: &[K8sObject],
+    options: K8sTranslationOptions,
+    include: F,
+    further_refusals: &mut Vec<K8sTranslateError>,
+) -> Result<K8sTranslation, K8sTranslateError>
+where
+    F: Fn(&K8sObject) -> bool,
+{
     // Borrow included objects in place. Each `K8sObject` carries arbitrary-size
     // `spec`/`status` JSON; deep-cloning the filtered set once per translate
     // (and historically once per status object) dominated large-cluster
@@ -2579,7 +2595,13 @@ where
     // data plane would refuse as a whole snapshot refuses the newer route
     // object here instead, so the published snapshot stays one every data
     // plane of the namespace accepts.
-    route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)?;
+    let mut refusals =
+        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
+            .into_iter();
+    if let Some(first) = refusals.next() {
+        further_refusals.extend(refusals);
+        return Err(first);
+    }
 
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
@@ -2658,6 +2680,42 @@ impl SkippedObjectIdentities {
     }
 }
 
+/// The skip key of the object a translation error names, preferring an object
+/// that is not already skipped so an exact-version sibling can still be
+/// identified after its peer was filtered out (#2397).
+fn skipped_object_key(
+    objects: &[K8sObject],
+    skipped_identities: &SkippedObjectIdentities,
+    error: &K8sTranslateError,
+) -> K8sResourceKey {
+    objects
+        .iter()
+        .find(|object| {
+            if skipped_identities.contains_object(object) {
+                return false;
+            }
+            match error {
+                K8sTranslateError::Unsupported(resource) => {
+                    object.kind == resource.kind
+                        && object.metadata.namespace == resource.namespace
+                        && object.metadata.name == resource.name
+                }
+                K8sTranslateError::InvalidResource {
+                    kind,
+                    namespace,
+                    name,
+                    ..
+                } => {
+                    object.kind == *kind
+                        && object.metadata.namespace == *namespace
+                        && object.metadata.name == *name
+                }
+            }
+        })
+        .map(K8sResourceKey::from_object)
+        .unwrap_or_else(|| K8sResourceKey::from_error(error))
+}
+
 /// Translate the snapshot while collecting per-object failures that were
 /// skipped so a later object could succeed.
 ///
@@ -2677,9 +2735,20 @@ pub fn translate_k8s_objects_collecting_skips(
     let mut skipped_identities = SkippedObjectIdentities::new();
 
     loop {
-        let translation = translate_k8s_objects_with_filter(objects, options.clone(), |object| {
-            !skipped_identities.contains_object(object)
-        });
+        let mut further_refusals = Vec::new();
+        let translation = translate_k8s_objects_pass(
+            objects,
+            options.clone(),
+            |object| !skipped_identities.contains_object(object),
+            &mut further_refusals,
+        );
+        // Route objects refused together with the returned error (issue
+        // #8052). Each names an included object, so its key is new.
+        for refusal in further_refusals {
+            let key = skipped_object_key(objects, &skipped_identities, &refusal);
+            skipped_identities.insert_key(&key);
+            skipped.entry(key).or_insert(refusal);
+        }
 
         match translation {
             Ok(mut translation) => {
@@ -2687,35 +2756,7 @@ pub fn translate_k8s_objects_collecting_skips(
                 return Some((translation, skipped));
             }
             Err(error) => {
-                let key = objects
-                    .iter()
-                    .find(|object| {
-                        // Prefer an object that is not already skipped so an
-                        // exact-version sibling can still be identified after
-                        // its peer was filtered out (#2397).
-                        if skipped_identities.contains_object(object) {
-                            return false;
-                        }
-                        match &error {
-                            K8sTranslateError::Unsupported(resource) => {
-                                object.kind == resource.kind
-                                    && object.metadata.namespace == resource.namespace
-                                    && object.metadata.name == resource.name
-                            }
-                            K8sTranslateError::InvalidResource {
-                                kind,
-                                namespace,
-                                name,
-                                ..
-                            } => {
-                                object.kind == *kind
-                                    && object.metadata.namespace == *namespace
-                                    && object.metadata.name == *name
-                            }
-                        }
-                    })
-                    .map(K8sResourceKey::from_object)
-                    .unwrap_or_else(|| K8sResourceKey::from_error(&error));
+                let key = skipped_object_key(objects, &skipped_identities, &error);
                 skipped_identities.insert_key(&key);
                 if skipped.insert(key, error).is_some() {
                     return None;

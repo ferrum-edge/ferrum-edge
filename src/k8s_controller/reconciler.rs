@@ -1210,11 +1210,28 @@ fn contain_k8s_frontend_tls(
         || previous
             .and_then(|previous| previous.frontend_tls_source_namespace.as_deref())
             .is_some_and(contained_namespace);
-    if single_certificate_contained {
-        contained.frontend_tls_cert_path = previous.and_then(|p| p.frontend_tls_cert_path.clone());
-        contained.frontend_tls_key_path = previous.and_then(|p| p.frontend_tls_key_path.clone());
+    if !single_certificate_contained {
+        return;
+    }
+    // The single-certificate block is process-wide, so it is restored only
+    // when the last accepted one also came from a contained namespace. A
+    // certificate another namespace has since withdrawn is never brought back.
+    let restored = previous.filter(|previous| {
+        previous
+            .frontend_tls_source_namespace
+            .as_deref()
+            .is_some_and(contained_namespace)
+    });
+    if contained
+        .frontend_tls_source_namespace
+        .as_deref()
+        .is_some_and(contained_namespace)
+        || restored.is_some()
+    {
+        contained.frontend_tls_cert_path = restored.and_then(|p| p.frontend_tls_cert_path.clone());
+        contained.frontend_tls_key_path = restored.and_then(|p| p.frontend_tls_key_path.clone());
         contained.frontend_tls_source_namespace =
-            previous.and_then(|p| p.frontend_tls_source_namespace.clone());
+            restored.and_then(|p| p.frontend_tls_source_namespace.clone());
     }
 }
 
@@ -1222,18 +1239,42 @@ fn contain_k8s_frontend_tls(
 /// last accepted overlay. A binding names route proxy ids that ride mesh
 /// slices; pairing a new binding with a restored proxy could carry a route to
 /// mesh workloads that its accepted VirtualService never bound to the mesh.
+///
+/// Authorization is never restored, only narrowed: a restored binding keeps a
+/// cross-namespace target only while the current translation still authorizes
+/// it for the same VirtualService, so a revoked `ReferenceGrant` takes effect
+/// in a contained namespace too.
 fn contain_k8s_virtual_service_bindings(
     contained: &mut GatewayConfig,
     previous: Option<&GatewayConfig>,
     contained_namespace: &dyn Fn(&str) -> bool,
 ) {
+    let current_targets = |binding: &MeshVirtualServiceHttpRoutes| {
+        contained
+            .mesh
+            .as_ref()
+            .and_then(|mesh| {
+                mesh.virtual_service_http_routes.iter().find(|current| {
+                    current.namespace == binding.namespace && current.name == binding.name
+                })
+            })
+            .map(|current| current.authorized_cross_namespace_targets.clone())
+            .unwrap_or_default()
+    };
     let restored: Vec<MeshVirtualServiceHttpRoutes> = previous
         .and_then(|previous| previous.mesh.as_ref())
         .map(|mesh| {
             mesh.virtual_service_http_routes
                 .iter()
                 .filter(|binding| contained_namespace(&binding.namespace))
-                .cloned()
+                .map(|binding| {
+                    let still_authorized = current_targets(binding);
+                    let mut restored = binding.clone();
+                    restored
+                        .authorized_cross_namespace_targets
+                        .retain(|target| still_authorized.contains(target));
+                    restored
+                })
                 .collect()
         })
         .unwrap_or_default();

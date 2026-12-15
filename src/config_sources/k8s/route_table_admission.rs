@@ -16,11 +16,12 @@
 //! object owns (a GAMMA Service proxy, say) are kept. Owning objects (Istio
 //! VirtualServices and Gateway API routes) are admitted in one conflict order
 //! across all failing namespaces: oldest `creationTimestamp`, then
-//! `{namespace}/{name}`, then kind. The first object whose proxies make a
-//! namespace fail is refused as a whole with `invalid_resource`. The
-//! translation loop (`translate_k8s_objects_collecting_skips`) then
-//! retranslates without it, so the refusal is atomic, independent of object
-//! order, and visible in status: `FerrumAccepted=False` on a VirtualService,
+//! `{namespace}/{name}`, then kind. Each object whose proxies make a
+//! namespace fail on top of the older admitted ones is refused as a whole with
+//! `invalid_resource`. The translation loop
+//! (`translate_k8s_objects_collecting_skips`) then retranslates once without
+//! every refused object, so a refusal is atomic, independent of object order,
+//! and visible in status: `FerrumAccepted=False` on a VirtualService,
 //! `Accepted=False` on a Gateway API route. A newer object never displaces an
 //! older one's routes.
 
@@ -76,25 +77,25 @@ struct FailingNamespace<'a> {
     unowned: Vec<&'a Proxy>,
 }
 
-/// Refuse the first route-owning object whose proxies would make a data plane
-/// refuse a namespace's snapshot. See the module documentation.
+/// The route-owning objects whose proxies would make a data plane refuse a
+/// namespace's snapshot, as refusals in conflict order. See the module
+/// documentation.
 ///
-/// Returns `Ok(())` when every namespace passes (the normal case: one
-/// validator run per namespace and no further work), or when the only failures
-/// come from proxies no route object owns, which no refusal here could repair;
-/// those are left for the publication gate (`publish_k8s_reconcile`), which
-/// keeps the namespace on its last accepted Kubernetes resources.
+/// Empty when every namespace passes (the normal case: one validator run per
+/// namespace and no further work), or when the only failures come from
+/// proxies no route object owns, which no refusal here could repair; those
+/// are left for the publication gate (`publish_k8s_reconcile`), which keeps
+/// the namespace on its last accepted Kubernetes resources.
 ///
 /// Owners are admitted in ONE global conflict order across every failing
 /// namespace, not namespace by namespace. A public VirtualService projects its
 /// L4 routes into several namespaces; judging namespaces one at a time could
 /// refuse a newer route in one namespace because of a VirtualService that a
-/// later pass then refuses in another, and a refused object is never
-/// reconsidered.
+/// later pass then refuses in another.
 pub(super) fn refuse_data_plane_rejected_route_owners(
     acc: &mut K8sAccumulator,
     objects: &[&K8sObject],
-) -> Result<(), K8sTranslateError> {
+) -> Vec<K8sTranslateError> {
     let cluster_domain = acc.options.cluster_domain.clone();
     let mut by_namespace: BTreeMap<&str, Vec<&Proxy>> = BTreeMap::new();
     for proxy in &acc.config.proxies {
@@ -160,53 +161,53 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
     let mut owners: Vec<OwnedRoutes<'_>> = owners.into_values().collect();
     owners.sort_by(OwnedRoutes::conflict_order);
 
-    // Find the first owner, in conflict order, whose routes make a namespace
-    // fail on top of every older owner's. Admitting them one at a time would
-    // revalidate a growing table once per owner, which is cubic for many
-    // routes sharing one path, so bisect the conflict order instead: the
-    // unowned proxies alone pass (checked above) and every owner together
-    // fails (that is why the namespace is here), so the search always ends on
-    // an owner whose routes break a table its older owners keep valid.
-    let failing_namespace_for = |prefix: usize| {
-        failing.iter().find_map(|(namespace, view)| {
-            let mut table = view.unowned.clone();
-            for owner in &owners[..prefix] {
-                if let Some(proxies) = owner.proxies.get(namespace) {
-                    table.extend(proxies.iter().copied());
-                }
-            }
+    // Admit owners one at a time in conflict order, keeping each failing
+    // namespace's admitted table valid, and refuse every owner whose routes
+    // would make one of its namespaces fail. All refusals of this pass are
+    // returned together, so the translation loop retranslates once for them
+    // rather than once per refused object. Each step validates only the
+    // namespaces the candidate reaches, against a table that already passes,
+    // so its diagnostics name the candidate's own conflicts only.
+    let mut admitted: BTreeMap<&str, Vec<&Proxy>> = failing
+        .iter()
+        .map(|(namespace, view)| (*namespace, view.unowned.clone()))
+        .collect();
+    let mut admitted_owners: Vec<&OwnedRoutes<'_>> = Vec::new();
+    let mut refusals: Vec<K8sTranslateError> = Vec::new();
+    for candidate in &owners {
+        let failed = candidate.proxies.iter().find_map(|(namespace, proxies)| {
+            let view = failing.get(namespace)?;
+            let mut table = admitted.get(namespace).cloned().unwrap_or_default();
+            table.extend(proxies.iter().copied());
             (!namespace_view_errors(&table, &view.mesh, &cluster_domain).is_empty())
-                .then_some(*namespace)
-        })
-    };
-    let mut refusal: Option<K8sTranslateError> = None;
-    if !owners.is_empty() {
-        let (mut passing, mut failing_prefix) = (0usize, owners.len());
-        while failing_prefix - passing > 1 {
-            let middle = passing + (failing_prefix - passing) / 2;
-            if failing_namespace_for(middle).is_some() {
-                failing_prefix = middle;
-            } else {
-                passing = middle;
+                .then_some((*namespace, view))
+        });
+        let Some((namespace, view)) = failed else {
+            for (namespace, proxies) in &candidate.proxies {
+                admitted
+                    .entry(*namespace)
+                    .or_default()
+                    .extend(proxies.iter().copied());
             }
-        }
-        if let Some(namespace) = failing_namespace_for(failing_prefix) {
-            let candidate = &owners[failing_prefix - 1];
-            let older = &owners[..failing_prefix - 1];
-            let reason = failing.get(namespace).map_or_else(
-                || "its routes conflict with older routes in that namespace".to_string(),
-                |view| refusal_reason(candidate, namespace, older, view, &cluster_domain),
-            );
-            refusal = Some(invalid_resource(
-                candidate.object,
-                format!(
-                    "{} routes are refused in namespace {:?}: {reason}. A data plane refuses \
-                     the whole snapshot of a namespace that fails its checks, so an older \
-                     resource keeps its routes",
-                    candidate.object.kind, namespace
-                ),
-            ));
-        }
+            admitted_owners.push(candidate);
+            continue;
+        };
+        let reason = refusal_reason(
+            candidate,
+            namespace,
+            &admitted_owners,
+            view,
+            &cluster_domain,
+        );
+        refusals.push(invalid_resource(
+            candidate.object,
+            format!(
+                "{} routes are refused in namespace {:?}: {reason}. A data plane refuses the \
+                 whole snapshot of a namespace that fails its checks, so an older resource \
+                 keeps its routes",
+                candidate.object.kind, namespace
+            ),
+        ));
     }
 
     for namespace in unresolvable {
@@ -216,10 +217,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
              Kubernetes configuration until they are fixed"
         ));
     }
-    match refusal {
-        Some(error) => Err(error),
-        None => Ok(()),
-    }
+    refusals
 }
 
 /// Name what `candidate` conflicts with in `namespace`, as precisely as the
@@ -227,7 +225,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
 fn refusal_reason(
     candidate: &OwnedRoutes<'_>,
     namespace: &str,
-    older_owners: &[OwnedRoutes<'_>],
+    older_owners: &[&OwnedRoutes<'_>],
     view: &FailingNamespace<'_>,
     cluster_domain: &str,
 ) -> String {

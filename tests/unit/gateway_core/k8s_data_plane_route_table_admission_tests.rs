@@ -357,6 +357,49 @@ fn newer_virtual_service_sharing_a_host_and_path_is_refused_not_published() {
 }
 
 #[test]
+fn many_virtual_services_on_one_host_and_path_keep_only_the_oldest() {
+    // One pass refuses every newer VirtualService together; the loop does not
+    // retranslate once per refusal.
+    let mut objects: Vec<K8sObject> = (0..40)
+        .map(|index| {
+            http_virtual_service(
+                &format!("vs-{index:02}"),
+                &format!("2026-01-01T00:{index:02}:00Z"),
+                &["api.example.com"],
+                &format!("svc-{index:02}"),
+            )
+        })
+        .collect();
+    objects.reverse();
+
+    let (translation, skipped) = translate(&objects);
+
+    assert!(!skipped.contains_key("VirtualService/team-a/vs-00"));
+    for index in 1..40 {
+        let key = format!("VirtualService/team-a/vs-{index:02}");
+        let message = skipped
+            .get(&key)
+            .map(ToString::to_string)
+            .unwrap_or_default();
+        assert!(
+            message.contains("VirtualService \"team-a\"/\"vs-00\""),
+            "{key} is refused against the oldest: {message:?}"
+        );
+    }
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .filter(|proxy| proxy.backend_host.starts_with("svc-"))
+            .all(|proxy| proxy.backend_host.starts_with("svc-00")),
+        "{:?}",
+        backend_hosts(&translation.config)
+    );
+    assert_data_plane_accepts(&translation.config);
+}
+
+#[test]
 fn a_virtual_service_host_the_data_plane_refuses_is_refused_alone() {
     // A literal `*` is not a host a data plane accepts (`validate_hosts`), so
     // the VirtualService carrying it is refused instead of freezing the
