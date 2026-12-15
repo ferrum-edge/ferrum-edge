@@ -189,6 +189,33 @@ in Basic Usage. **Bind mounts** do not inherit image directory ownership: the
 operator must create the host directory and chown it to `65532:65532` before
 mounting it at `/data`. See [Permission Denied](#permission-denied).
 
+**Admin audit spool.** With `FERRUM_ADMIN_AUDIT_ENABLED=true`, the gateway
+writes its durable audit spool to `FERRUM_ADMIN_AUDIT_SPOOL_DIR` (default
+`/var/lib/ferrum/audit-spool`). Both images pre-create that directory owned by
+`65532:65532` with mode `0700`, so the default works on a writable root
+filesystem and a fresh named volume mounted there inherits the non-root owner.
+The spool must survive a restart to keep its backlog, so mount a volume:
+
+```bash
+docker volume create ferrum_audit_spool
+docker run -e FERRUM_ADMIN_AUDIT_ENABLED=true \
+  -v ferrum_audit_spool:/var/lib/ferrum/audit-spool ferrum-edge:latest
+```
+
+Like the `/data` example above, this shows only the audit settings and the
+mount: add the database and admin settings from Basic Usage
+(`FERRUM_DB_TYPE`, `FERRUM_DB_URL`, `FERRUM_ADMIN_JWT_SECRET`, ...).
+
+A volume created by an older image at that path, or a bind mount, keeps its
+own ownership: chown it to `65532:65532` first. Alternatively keep the spool
+on the existing `/data` volume with
+`FERRUM_ADMIN_AUDIT_SPOOL_DIR=/data/audit-spool`. Confirm with the credentialed
+`GET /health`: `audit_pipeline.durability` is `"spool"` when the spool opened at
+startup and `"memory"` (with `status: "degraded"`) when it did not. It does not
+change if the spool later fills up or becomes unwritable; that shows as
+`audit_pipeline.available: false` with a `last_unavailable_reason`, so check
+both.
+
 Kubernetes volumes also rely on storage permissions rather than Docker's volume
 copy-up. The gateway Helm chart already sets UID/GID and `fsGroup` to `65532`;
 SQLite needs a writable PVC mounted at `/data` because the container root
