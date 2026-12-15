@@ -2302,6 +2302,7 @@ impl MeshMtlsConnectionPool {
             // its clone, so only an established connection keeps the slot.
             let conn_slot = conn_slot.clone();
             let trust_registry = trust_registry.clone();
+            let crl_index = std::sync::Arc::clone(&crl_index);
             async move {
                 let tcp = crate::socket_opts::connect_with_socket_opts(sock_addr)
                     .await
