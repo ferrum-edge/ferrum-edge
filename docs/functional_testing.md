@@ -221,7 +221,7 @@ When FERRUM_MODE=dp:
 FERRUM_MODE=dp
 FERRUM_DP_CP_GRPC_URLS=http://cp-host:50051
 FERRUM_CP_DP_GRPC_JWT_SECRET=<change-me-to-a-32-character-grpc-secret>
-FERRUM_ADMIN_JWT_SECRET=<change-me-to-a-32-character-admin-secret>
+# FERRUM_ADMIN_JWT_SECRET is optional on a DP; never give it the CP's value.
 # A non-loopback http:// CP URL also needs https:// or:
 # FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true
 ```
@@ -320,7 +320,6 @@ curl -X POST http://localhost:9000/proxies \
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS=http://127.0.0.1:50051 \
 FERRUM_CP_DP_GRPC_JWT_SECRET=change-me-to-a-32-character-grpc-secret \
-FERRUM_ADMIN_JWT_SECRET=change-me-to-a-32-character-admin-secret \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_PROXY_HTTP_PORT=8000 \
 FERRUM_LOG_LEVEL=debug \
