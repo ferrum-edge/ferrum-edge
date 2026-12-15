@@ -43633,39 +43633,25 @@ async fn handle_proxy_request_inner(
     //     `MeshMtls` still falls through for native gRPC and translated
     //     gRPC-Web, including request-body representations finalized by policy.
     if grpc_uses_native_dispatch {
-        // Streaming-response safety:
-        //   * Retries are triggered by CONNECTION errors (BackendUnavailable,
-        //     BackendTimeout::Connect) that fire BEFORE response headers
-        //     arrive. Once headers arrive we have already committed to a
-        //     single attempt — response-body streaming does not prevent
-        //     retry, so retry alone is NOT a reason to buffer.
-        //   * The REQUEST body still has to be collected up-front when
-        //     retry is configured (caller side), so the retry loop can
-        //     replay the collected request bytes regardless of the
-        //     `stream_response` flag.
-        //   * Streaming IS unsafe when a plugin (or explicit
-        //     `response_body_mode = Buffer`) requires the full response
-        //     body in memory to make an admission decision.
         let grpc_has_retry = crate::retry::can_retry_connection_failures(proxy.retry.as_ref());
-        let grpc_should_stream = should_stream_response_body(
-            &proxy,
-            &plugins,
-            &ctx,
-            plugin_cache_view.requires_response_body_buffering(),
-        );
         let grpc_needs_request_body_hooks =
             requires_request_body_buffering && !request_body_prepared;
-        let grpc_can_use_streaming_fast_path = grpc_should_stream && !grpc_has_retry;
         // Direct streaming native gRPC requests with an active passthrough view
         // build their outbound `HeaderMap` directly from the wire view instead
-        // of materializing and mutating `ctx.headers`. Every other native gRPC
-        // arm (buffered/retry, body hooks, mesh HBONE, tracing, or configured
-        // real-IP policy) ends passthrough here so the materialized path stays
-        // unchanged.
+        // of materializing and mutating `ctx.headers`. Gate strictly on static
+        // capabilities here so per-request `should_stream_response_body` hooks
+        // on the materialized path still observe normalized forwarding headers
+        // (after `apply_effective_backend_scheme_headers`, below). Every other
+        // native gRPC arm (buffered/retry, body hooks, mesh HBONE, tracing, or
+        // configured real-IP policy) ends passthrough here so the materialized
+        // path stays unchanged.
         let grpc_uses_header_passthrough = ctx.request_header_passthrough_active()
             && owned_proxy_headers.is_none()
             && !grpc_needs_request_body_hooks
-            && grpc_can_use_streaming_fast_path
+            && !grpc_has_retry
+            && matches!(proxy.response_body_mode, ResponseBodyMode::Stream)
+            && !plugin_cache_view.requires_response_body_buffering()
+            && !grpc_request_is_web_translated
             && matches!(client_request_body, ClientRequestBody::Streaming(_))
             && !capabilities.has(PluginCapabilities::DISPATCHES_FINALIZED_REQUEST_EGRESS)
             && ctx.configured_real_ip_header().is_none()
@@ -43987,6 +43973,28 @@ async fn handle_proxy_request_inner(
         let mut grpc_backend_admission_started_at = backend_start;
         let mut grpc_final_upstream_target = upstream_target.clone();
         let mut grpc_lb_connection_guard: Option<LoadBalancerConnectionGuard> = None;
+
+        // Streaming-response safety (evaluated AFTER `apply_effective_backend_scheme_headers`
+        // so materialized response-buffering hooks see authoritative forwarding headers):
+        //   * Retries are triggered by CONNECTION errors (BackendUnavailable,
+        //     BackendTimeout::Connect) that fire BEFORE response headers
+        //     arrive. Once headers arrive we have already committed to a
+        //     single attempt — response-body streaming does not prevent
+        //     retry, so retry alone is NOT a reason to buffer.
+        //   * The REQUEST body still has to be collected up-front when
+        //     retry is configured (caller side), so the retry loop can
+        //     replay the collected request bytes regardless of the
+        //     `stream_response` flag.
+        //   * Streaming IS unsafe when a plugin (or explicit
+        //     `response_body_mode = Buffer`) requires the full response
+        //     body in memory to make an admission decision.
+        let grpc_should_stream = should_stream_response_body(
+            &proxy,
+            &plugins,
+            &ctx,
+            plugin_cache_view.requires_response_body_buffering(),
+        );
+        let grpc_can_use_streaming_fast_path = grpc_should_stream && !grpc_has_retry;
 
         // Deferred circuit-breaker probe recorder for the fully-streaming fast
         // path. Set only when that path is taken AND the request was admitted as
@@ -44522,13 +44530,15 @@ async fn handle_proxy_request_inner(
                 // settle.
                 let body_size_exceeded = Arc::new(std::sync::atomic::AtomicBool::new(false));
                 let prebuilt_grpc_headers = grpc_uses_header_passthrough.then(|| {
-                    build_direct_grpc_passthrough_headers(
-                        &ctx.request_headers_view(None),
-                        &ctx.client_ip,
-                        &socket_ip,
-                        &state.trusted_proxies,
-                        ctx.request_is_secure,
-                        state.add_forwarded_header,
+                    grpc_proxy::DirectGrpcPrebuiltHeaders::new(
+                        build_direct_grpc_passthrough_headers(
+                            &ctx.request_headers_view(None),
+                            &ctx.client_ip,
+                            &socket_ip,
+                            &state.trusted_proxies,
+                            ctx.request_is_secure,
+                            state.add_forwarded_header,
+                        ),
                     )
                 });
                 // Build the recorder whenever a breaker is configured (not just for
@@ -44558,7 +44568,7 @@ async fn handle_proxy_request_inner(
                             {
                                 Some(prebuilt) => {
                                     grpc_proxy::streaming_post_header_upload_timeout_ms(
-                                        prebuilt,
+                                        prebuilt.as_header_map(),
                                         proxy.as_ref(),
                                     )
                                 }
@@ -64072,7 +64082,7 @@ pub(crate) fn settle_precommit_authorization_expiry(
 
 /// Whether this request is native gRPC (not gRPC-Web, which
 /// [`authorization_expired_pre_commitment_response`] frames for itself).
-fn is_native_grpc_request(ctx: &RequestContext) -> bool {
+pub(crate) fn is_native_grpc_request(ctx: &RequestContext) -> bool {
     matches!(
         request_upload_auth_family(ctx),
         crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Grpc
@@ -64088,6 +64098,12 @@ fn request_upload_auth_family(
     use crate::proxy::auth_lifetime::StreamAuthProtocolFamily;
     if crate::plugins::grpc_web::request_is_grpc_web_translated(ctx) {
         return StreamAuthProtocolFamily::GrpcWeb;
+    }
+    // An admitted native gRPC request keeps its immutable flavor even if a
+    // passthrough credential strip (`key_auth` `hide_credentials` on
+    // `content-type`) hid the outbound `content-type` header.
+    if ctx.is_native_grpc_request() {
+        return StreamAuthProtocolFamily::Grpc;
     }
     match ctx.effective_request_header("content-type") {
         Some(content_type) if crate::plugins::grpc_web::is_grpc_web_content_type(content_type) => {

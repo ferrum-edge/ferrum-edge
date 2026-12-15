@@ -19591,6 +19591,25 @@ pub mod _test_support {
         Some((sorted(&eager_wire), sorted(&passthrough_wire)))
     }
 
+    /// Expose the authorization-terminal native-gRPC classifier and passthrough
+    /// credential-strip helper for regression testing (verifies hiding
+    /// `content-type` via passthrough `key_auth` does not downgrade an admitted
+    /// native gRPC request to an HTTP 401 terminal).
+    pub fn set_request_header_passthrough_stripped_headers_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        stripped: &[&str],
+    ) {
+        ctx.set_request_header_passthrough_stripped_headers(std::sync::Arc::new(
+            stripped.iter().map(|s| (*s).to_string()).collect(),
+        ));
+    }
+
+    pub fn auth_terminal_classifies_native_grpc_for_test(
+        ctx: &crate::plugins::RequestContext,
+    ) -> bool {
+        crate::proxy::is_native_grpc_request(ctx)
+    }
+
     /// Compare the deferred `HeaderMap` streaming response-header lane against
     /// the materialized `HashMap` round-trip. Returns `None` when
     /// `response_headers_passthrough_eligible` rejects `raw`.

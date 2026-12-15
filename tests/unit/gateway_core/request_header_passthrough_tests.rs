@@ -14,12 +14,14 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine;
 use ferrum_edge::_test_support::{
-    RequestHeaderPassthroughProbe, basic_auth_with_secret_for_test,
-    begin_request_header_passthrough_for_test, clone_for_final_request_body_hooks_for_test,
-    direct_grpc_passthrough_headers_parity_for_test, end_request_header_passthrough_for_test,
-    plugin_capabilities_for_plugins_for_test, preserved_response_content_length_parity_for_test,
+    RequestHeaderPassthroughProbe, auth_terminal_classifies_native_grpc_for_test,
+    basic_auth_with_secret_for_test, begin_request_header_passthrough_for_test,
+    clone_for_final_request_body_hooks_for_test, direct_grpc_passthrough_headers_parity_for_test,
+    end_request_header_passthrough_for_test, plugin_capabilities_for_plugins_for_test,
+    preserved_response_content_length_parity_for_test,
     request_header_passthrough_overlay_probe_for_test, request_header_passthrough_probe_for_test,
     response_header_passthrough_parity_for_test, run_after_proxy_hooks_reject_for_test,
+    set_request_header_passthrough_stripped_headers_for_test, set_request_http_flavor_for_test,
 };
 use ferrum_edge::ConsumerIndex;
 use ferrum_edge::config::types::{GatewayConfig, PluginScope};
@@ -1313,5 +1315,49 @@ fn proxy_hot_path_keeps_auth_boxed_and_cold_grpc_work_gated() {
     assert!(
         handler.contains("boxed_service_waypoint_route_miss_response("),
         "ServiceWaypoint route-miss async logging must stay boxed out of handle_proxy_request_inner"
+    );
+
+    // Prebuilt streaming gRPC headers must be crate-sealed and fail closed at
+    // runtime (not merely debug_assert!) if paired with a non-direct transport.
+    let grpc_source = compact(include_str!("../../../src/proxy/grpc_proxy.rs"));
+    assert!(
+        grpc_source.contains("pubstructDirectGrpcPrebuiltHeaders(hyper::HeaderMap);"),
+        "prebuilt gRPC headers must be crate-sealed behind DirectGrpcPrebuiltHeaders"
+    );
+    assert!(
+        grpc_source.contains(
+            "if!matches!(transport,GrpcDispatchTransport::Direct(_)){*held_frontend_upload=Some(grpc_body);returnErr(GrpcProxyError::Internal("
+        ),
+        "proxy_grpc_streaming_dispatch must fail closed at runtime for non-direct prebuilt headers"
+    );
+}
+
+#[test]
+fn passthrough_content_type_credential_strip_keeps_native_grpc_auth_terminal_classification() {
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "POST".to_string(),
+        "/pkg.Svc/Call".to_string(),
+    );
+    set_request_http_flavor_for_test(&mut ctx, ferrum_edge::config::types::HttpFlavor::Grpc);
+    assert!(begin_request_header_passthrough_for_test(
+        &mut ctx,
+        block(&[("content-type", b"application/grpc+secret-token")]),
+        Some("grpc.example.com:443"),
+    ));
+    set_request_header_passthrough_stripped_headers_for_test(&mut ctx, &["content-type"]);
+
+    assert!(
+        auth_terminal_classifies_native_grpc_for_test(&ctx),
+        "admitted native gRPC request must remain classified as Grpc under passthrough even if content-type is stripped"
+    );
+    end_request_header_passthrough_for_test(&mut ctx);
+    assert!(
+        !ctx.headers.contains_key("content-type"),
+        "ending passthrough folds the credential strip into ctx.headers"
+    );
+    assert!(
+        auth_terminal_classifies_native_grpc_for_test(&ctx),
+        "admitted native gRPC request must remain classified as Grpc after ending passthrough"
     );
 }

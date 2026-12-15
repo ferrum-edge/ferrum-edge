@@ -5918,3 +5918,107 @@ async fn native_grpc_passthrough_and_retry_fallback_produce_identical_backend_he
         );
     }
 }
+
+/// Regression probe for native gRPC response-buffering ordering: a custom
+/// plugin whose `should_buffer_response_body` inspects `x-forwarded-proto`
+/// must observe the gateway-normalized scheme (written by
+/// `apply_effective_backend_scheme_headers`) rather than an absent or spoofed
+/// client header.
+struct XfpSensitiveGrpcBufferProbe {
+    saw_expected_xfp: Arc<std::sync::atomic::AtomicBool>,
+    ran_on_response_body: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[async_trait::async_trait]
+impl ferrum_edge::plugins::Plugin for XfpSensitiveGrpcBufferProbe {
+    fn name(&self) -> &str {
+        "xfp_sensitive_grpc_buffer_probe"
+    }
+
+    fn supported_protocols(&self) -> &'static [ferrum_edge::plugins::ProxyProtocol] {
+        ferrum_edge::plugins::HTTP_GRPC_PROTOCOLS
+    }
+
+    fn response_body_production(&self) -> ferrum_edge::plugins::ResponseBodyProduction {
+        ferrum_edge::plugins::ResponseBodyProduction::Never
+    }
+
+    fn requires_response_body_buffering(&self) -> bool {
+        true
+    }
+
+    fn should_buffer_response_body(&self, ctx: &ferrum_edge::plugins::RequestContext) -> bool {
+        let matched = ctx.headers.get("x-forwarded-proto").map(String::as_str) == Some("http");
+        self.saw_expected_xfp
+            .store(matched, std::sync::atomic::Ordering::SeqCst);
+        matched
+    }
+
+    async fn on_response_body(
+        &self,
+        _ctx: &mut ferrum_edge::plugins::RequestContext,
+        _status: u16,
+        _headers: &mut HashMap<String, String>,
+        _body: &[u8],
+    ) -> ferrum_edge::plugins::PluginResult {
+        self.ran_on_response_body
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        ferrum_edge::plugins::PluginResult::Continue
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn native_grpc_response_buffering_predicate_sees_normalized_forwarding_headers() {
+    let (backend_addr, _backend_handle) =
+        start_streaming_grpc_backend(1, 32, Duration::ZERO, false).await;
+
+    let proxy_id = "grpc-xfp-buffer-order";
+    let proxy = create_grpc_proxy(proxy_id, "/grpc-xfp", backend_addr.port());
+    let namespace = proxy.namespace.clone();
+    let state = create_test_proxy_state(vec![proxy]);
+
+    let saw_expected_xfp = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ran_on_response_body = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let probe = XfpSensitiveGrpcBufferProbe {
+        saw_expected_xfp: Arc::clone(&saw_expected_xfp),
+        ran_on_response_body: Arc::clone(&ran_on_response_body),
+    };
+    ferrum_edge::_test_support::prepend_proxy_plugin_for_test(
+        &state.plugin_cache,
+        &namespace,
+        proxy_id,
+        Arc::new(probe),
+    )
+    .expect("attach xfp-sensitive buffer probe");
+    state
+        .request_epoch
+        .republish_from_runtime_parts_for_test(
+            (*state.config.load_full()).clone(),
+            &state.plugin_cache,
+            &state.consumer_index,
+            &state.load_balancer_cache,
+        )
+        .expect("republish epoch");
+    let (gateway_addr, _gateway_handle) = start_test_gateway(state).await;
+
+    // Client sends a spoofed `x-forwarded-proto: https` over plaintext HTTP/2;
+    // gateway normalization overwrites it to `http` before evaluating
+    // `should_buffer_response_body`.
+    let (status, _headers, _body) = send_grpc_request(
+        gateway_addr,
+        "/grpc-xfp/pkg.Svc/Call",
+        &[],
+        &[("x-forwarded-proto", "https")],
+    )
+    .await
+    .expect("grpc request with spoofed x-forwarded-proto");
+    assert_eq!(status, 200);
+    assert!(
+        saw_expected_xfp.load(std::sync::atomic::Ordering::SeqCst),
+        "should_buffer_response_body must see gateway-normalized x-forwarded-proto=http"
+    );
+    assert!(
+        ran_on_response_body.load(std::sync::atomic::Ordering::SeqCst),
+        "buffered response body hook must run when predicate matches normalized x-forwarded-proto"
+    );
+}

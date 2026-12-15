@@ -5417,6 +5417,33 @@ pub async fn proxy_grpc_request_from_bytes(
 /// connection — the SAME transport the H3 bridge uses — instead of being
 /// limited to the direct-dial pool. The request body is consumed on the wire
 /// here, so this entry is never replayable and its caller never retries it.
+/// Crate-sealed wrapper around an already-built direct-transport gRPC
+/// `HeaderMap` produced by [`crate::proxy::build_direct_grpc_passthrough_headers`].
+///
+/// Keeping construction `pub(crate)` prevents external callers from supplying
+/// an unsanitized `HeaderMap` directly to [`proxy_grpc_request_streaming`];
+/// `proxy_grpc_streaming_dispatch` also enforces at runtime that prebuilt
+/// headers are only accepted for [`GrpcDispatchTransport::Direct`].
+#[derive(Debug)]
+pub struct DirectGrpcPrebuiltHeaders(hyper::HeaderMap);
+
+impl DirectGrpcPrebuiltHeaders {
+    #[inline]
+    pub(crate) fn new(headers: hyper::HeaderMap) -> Self {
+        Self(headers)
+    }
+
+    #[inline]
+    pub(crate) fn as_header_map(&self) -> &hyper::HeaderMap {
+        &self.0
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> hyper::HeaderMap {
+        self.0
+    }
+}
+
 /// Request-header source for [`proxy_grpc_request_streaming`].
 pub enum GrpcStreamingRequestHeaders<'a> {
     /// Merge the materialized plugin/proxy map on top of the inbound request's
@@ -5426,18 +5453,12 @@ pub enum GrpcStreamingRequestHeaders<'a> {
     /// passthrough view with gateway-owned forwarding headers regenerated,
     /// hop-by-hop headers stripped, and `te: trailers` present (Direct
     /// transport only).
-    Prebuilt(hyper::HeaderMap),
+    Prebuilt(DirectGrpcPrebuiltHeaders),
 }
 
 impl<'a> From<&'a HashMap<String, String>> for GrpcStreamingRequestHeaders<'a> {
     fn from(headers: &'a HashMap<String, String>) -> Self {
         Self::Materialized(headers)
-    }
-}
-
-impl From<hyper::HeaderMap> for GrpcStreamingRequestHeaders<'static> {
-    fn from(headers: hyper::HeaderMap) -> Self {
-        Self::Prebuilt(headers)
     }
 }
 
@@ -5924,11 +5945,13 @@ async fn proxy_grpc_streaming_dispatch(
             headers
         }
         GrpcStreamingRequestHeaders::Prebuilt(prebuilt) => {
-            debug_assert!(
-                matches!(transport, GrpcDispatchTransport::Direct(_)),
-                "prebuilt passthrough gRPC headers are only valid for direct dispatch"
-            );
-            prebuilt
+            if !matches!(transport, GrpcDispatchTransport::Direct(_)) {
+                *held_frontend_upload = Some(grpc_body);
+                return Err(GrpcProxyError::Internal(
+                    "prebuilt passthrough gRPC headers require direct transport".to_string(),
+                ));
+            }
+            prebuilt.into_inner()
         }
     };
 
