@@ -136,10 +136,10 @@ use crate::proxy::grpc_proxy::{
 use crate::proxy::headers::{
     BACKEND_REQUEST_STRIP_HEADER_NAMES, ClientResponseFraming, PrePolicyResponseHeaders,
     RejectBodyDisposition, ResponseTrailerGovernance, TrailerSectionKind, apply_response_headers,
-    is_backend_request_strip_header, is_backend_response_strip_header, is_untrusted_real_ip_header,
-    parse_connection_listed_headers, reconcile_streaming_backend_trailers,
-    sanitize_backend_request_trailers, sanitize_client_response_headers_for_wire,
-    strip_response_hop_by_hop_trailers,
+    is_backend_request_strip_header, is_backend_response_strip_header,
+    is_proxy_owned_forwarding_header, is_untrusted_real_ip_header, parse_connection_listed_headers,
+    reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
+    sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
@@ -15295,15 +15295,20 @@ const CROSS_PROTOCOL_BACKEND_SKIP_NAMES: &[&str] = &[
 /// builder's `reqwest::RequestBuilder::header` APPENDS, so a spoofed
 /// `Forwarded` would precede the gateway-owned element on the wire.
 ///
-/// Hot path: the two lowercase `matches!` arms answer every real request with no
-/// scan. The case-insensitive sweep is only reached for a name that actually
-/// carries an uppercase ASCII byte, and it allocates nothing.
+/// Hot path: the two lowercase `matches!` arms answer the names a real request
+/// carries; a name they miss costs one allocation-free pass for the folded
+/// (`_` / uppercase) forwarding spellings. The case-insensitive sweep is only
+/// reached for a name that actually carries an uppercase ASCII byte, and it
+/// allocates nothing.
 pub(crate) fn should_skip_cross_protocol_backend_header(name: &str) -> bool {
     if is_backend_request_strip_header(name)
         || matches!(
             name,
             "x-forwarded-for" | "x-forwarded-proto" | "x-forwarded-host" | "via" | "forwarded"
         )
+        // Backend-equivalent `_` spellings of the regenerated forwarding
+        // family (`x_forwarded_for`), which the exact arm above misses.
+        || is_proxy_owned_forwarding_header(name, true)
     {
         return true;
     }
