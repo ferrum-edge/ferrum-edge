@@ -900,3 +900,224 @@ async fn fast_reserve_path_yields_on_coop_budget_for_ready_multi_frame_upload() 
         "fast try_reserve path must yield via Tokio coop budget before all 512 frames finish"
     );
 }
+
+/// Wait (bounded) for the detached pump to reach `expected`.
+async fn await_client_upload_stalled(join: &UploadPumpJoin, expected: bool) -> bool {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while join.client_upload_stalled() != expected {
+        if tokio::time::Instant::now() >= deadline {
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    true
+}
+
+/// Wait (bounded) until the detached pump is parked on the client.
+async fn await_pump_on_client(join: &UploadPumpJoin) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while !join.shared.awaiting_client.load(Ordering::Acquire) {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pump never parked on the client"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+/// One transport poll of the source, as hyper makes it.
+fn poll_source_once(source: &mut UploadPumpSource) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    source.poll_frame(&mut cx)
+}
+
+fn stalled_client() -> (
+    tokio::sync::mpsc::UnboundedSender<Result<Frame<Bytes>, io::Error>>,
+    UploadPumpSource,
+    UploadPumpJoin,
+) {
+    let (client_tx, mut client_rx) =
+        tokio::sync::mpsc::unbounded_channel::<Result<Frame<Bytes>, io::Error>>();
+    let body = http_body_util::StreamBody::new(futures_util::stream::poll_fn(move |cx| {
+        client_rx.poll_recv(cx)
+    }));
+    let (source, join) = spawn_upload_pump(body, None, 0, false);
+    (client_tx, source, join)
+}
+
+/// `client_upload_stalled` is the evidence a
+/// response-header bound uses to tell a client that stopped sending its own
+/// declared body from a backend that stopped taking it. It is `true` only
+/// while the transport waits on the upload (its latest poll found nothing)
+/// and the pump is parked on the client. A transport that is not draining
+/// the bridge, one that holds a frame it has not sent (hyper's HTTP/2 pipe
+/// takes a frame before it reserves flow-control capacity), and a completed
+/// upload all read `false`.
+#[tokio::test]
+async fn client_upload_stalled_tracks_who_is_holding_the_upload() {
+    let (client_tx, mut source, join) = stalled_client();
+
+    // Nothing sent yet: the transport waits, the pump waits on the client.
+    assert!(poll_source_once(&mut source).is_pending());
+    assert!(await_client_upload_stalled(&join, true).await);
+
+    // The client sends frames the transport does not take: the pump is now
+    // parked on bridge capacity, which is the backend side's stall.
+    client_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"x"))))
+        .expect("client frame");
+    client_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"y"))))
+        .expect("client frame");
+    assert!(await_client_upload_stalled(&join, false).await);
+
+    // The transport takes both frames but polls no further: it is holding
+    // the last one, so even with the pump back on the client this is not a
+    // client stall.
+    for _ in 0..2 {
+        let frame = std::future::poll_fn(|cx| source.poll_frame(cx))
+            .await
+            .expect("relayed frame")
+            .expect("data frame");
+        assert!(frame.is_data());
+    }
+    await_pump_on_client(&join).await;
+    assert!(!join.client_upload_stalled());
+
+    // The transport asks for more and finds nothing: the client is stalled.
+    assert!(poll_source_once(&mut source).is_pending());
+    assert!(await_client_upload_stalled(&join, true).await);
+
+    // The client finishes: a completed upload is never a client stall.
+    drop(client_tx);
+    assert!(
+        std::future::poll_fn(|cx| source.poll_frame(cx))
+            .await
+            .is_none()
+    );
+    assert!(await_client_upload_stalled(&join, false).await);
+    assert_eq!(join.join().await, Some(UploadPumpOutcome::Completed));
+}
+
+/// The response-header timer drops the send future, and with it the transport
+/// that owns the body, before the dispatcher reads the evidence. A pump that
+/// was parked on the client when its consumer went away still reports the
+/// client stall.
+#[tokio::test]
+async fn client_upload_stall_survives_the_transport_dropping_the_body() {
+    let (client_tx, mut source, join) = stalled_client();
+    client_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"x"))))
+        .expect("client frame");
+    let frame = std::future::poll_fn(|cx| source.poll_frame(cx))
+        .await
+        .expect("relayed frame")
+        .expect("data frame");
+    assert!(frame.is_data());
+    assert!(poll_source_once(&mut source).is_pending());
+    assert!(await_client_upload_stalled(&join, true).await);
+
+    drop(source);
+    // Give the pump time to observe the closed bridge.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(join.client_upload_stalled());
+    drop(client_tx);
+}
+
+/// A client body with a declared length whose end of stream arrives only when
+/// the client sends it (an HTTP/2 client can send exactly its
+/// `Content-Length` and withhold `END_STREAM`).
+struct ExactLengthClient {
+    frames: tokio::sync::mpsc::UnboundedReceiver<Result<Frame<Bytes>, io::Error>>,
+    declared: u64,
+}
+
+impl http_body::Body for ExactLengthClient {
+    type Data = Bytes;
+    type Error = io::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, io::Error>>> {
+        self.frames.poll_recv(cx)
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.declared)
+    }
+}
+
+/// Wait (bounded) until the pump has settled as `Completed`.
+async fn await_pump_completed(join: &UploadPumpJoin) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while join.shared.terminal_code() != super::PUMP_COMPLETED {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "pump never settled as completed"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn exact_length_client(
+    declared: u64,
+) -> (
+    tokio::sync::mpsc::UnboundedSender<Result<Frame<Bytes>, io::Error>>,
+    UploadPumpSource,
+    UploadPumpJoin,
+) {
+    let (client_tx, frames) =
+        tokio::sync::mpsc::unbounded_channel::<Result<Frame<Bytes>, io::Error>>();
+    let (source, join) = spawn_upload_pump(ExactLengthClient { frames, declared }, None, 0, false);
+    (client_tx, source, join)
+}
+
+/// Every declared byte was taken, but the transport
+/// asked for the end of the stream and the client withheld it. A transport
+/// released in that state (the response-header timer dropping the send
+/// future) settles the pump as `Completed` (issue #4411), and the client
+/// stall must still be reported. A transport that stops at the declared
+/// length, as hyper's HTTP/1 encoder does, last took a frame: the backend
+/// has the complete request, so that is never a client stall.
+#[tokio::test]
+async fn client_upload_stall_survives_release_after_every_declared_byte() {
+    // Waiting for END_STREAM when released: still the client's stall.
+    let (client_tx, mut source, join) = exact_length_client(1);
+    client_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"x"))))
+        .expect("client frame");
+    let frame = std::future::poll_fn(|cx| source.poll_frame(cx))
+        .await
+        .expect("relayed frame")
+        .expect("data frame");
+    assert!(frame.is_data());
+    assert!(poll_source_once(&mut source).is_pending());
+    assert!(await_client_upload_stalled(&join, true).await);
+    drop(source);
+    await_pump_completed(&join).await;
+    assert!(
+        join.client_upload_stalled(),
+        "a release while waiting on the client's END_STREAM is still the client's stall"
+    );
+    drop(client_tx);
+
+    // Stopped at the declared length: the backend has the whole request.
+    let (client_tx, mut source, join) = exact_length_client(1);
+    client_tx
+        .send(Ok(Frame::data(Bytes::from_static(b"x"))))
+        .expect("client frame");
+    let frame = std::future::poll_fn(|cx| source.poll_frame(cx))
+        .await
+        .expect("relayed frame")
+        .expect("data frame");
+    assert!(frame.is_data());
+    await_pump_on_client(&join).await;
+    drop(source);
+    await_pump_completed(&join).await;
+    assert!(
+        !join.client_upload_stalled(),
+        "a transport that took the last declared byte and stopped is not waiting on the client"
+    );
+    drop(client_tx);
+}

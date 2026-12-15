@@ -115,14 +115,17 @@ A CP that authenticates DPs with a trust bundle can set
 # Data Plane - Admin API is always read-only (loopback CP — local only)
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS="http://127.0.0.1:50051" \
-FERRUM_ADMIN_JWT_SECRET="change-me-to-a-32-character-admin-secret" \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-to-a-32-character-grpc-secret" \
 cargo run --release --bin ferrum-edge -- run
 ```
 
 `FERRUM_ADMIN_HTTP_PORT=9001` keeps the DP's admin listener from colliding with
-a CP on the same host. A remote CP needs an `https://` URL: a non-loopback
+a CP on the same host. The DP deliberately gets no `FERRUM_ADMIN_JWT_SECRET`: a
+data plane must never hold a control plane's admin signing secret, which would
+let its holder mint admin tokens the CP accepts. Without it the DP generates a
+random read-only key; to query the DP, set a `FERRUM_ADMIN_JWT_VIEWER_SECRET`
+that no CP uses. A remote CP needs an `https://` URL: a non-loopback
 `http://` URL is refused unless `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true`. Set
 `FERRUM_DP_GRPC_TLS_CA_CERT_PATH` when the CP certificate is not signed by a
 public CA in the bundled Mozilla/webpki roots (see [cp_dp_mode.md](cp_dp_mode.md)).
