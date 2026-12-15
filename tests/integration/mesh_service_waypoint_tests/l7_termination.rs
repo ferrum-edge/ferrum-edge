@@ -1880,6 +1880,31 @@ async fn enrolled_pod_relay_advertises_reuse_only_when_the_hop_does() {
     }
 }
 
+/// Issue #7780 (review): the hop originates with the ADMITTED generation's
+/// gateway trust. While that trust is not live (here: an unresolved trust
+/// authority), the relay fails closed before any CONNECT reaches the
+/// NodeWaypoint, and never falls back to a direct dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_hop_fails_closed_without_a_live_gateway_trust_generation() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint(NODE_WAYPOINT_SPIFFE).await;
+    waypoint.state.mark_gateway_trust_authority_unresolved();
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let (response, _send) = waypoint.connect_with(&authority, &[]).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "no hop without a live gateway trust generation"
+    );
+    assert!(
+        hops.try_recv().is_err(),
+        "no CONNECT reached the NodeWaypoint"
+    );
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
 /// Acceptance: per-branch AuthorizationPolicy. A DENY attached to the
 /// ratings Service (`targetRefs`) refuses the header-dispatched branch to
 /// ratings while the route's own destination keeps serving; an ALLOW

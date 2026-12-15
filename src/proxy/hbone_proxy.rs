@@ -977,22 +977,31 @@ async fn connect_backend_via_node_waypoint(
         .parse::<IpAddr>()
         .ok()
         .map(|ip| ip.to_canonical().to_string());
-    match state
-        .hbone_pool
-        .get_tunnel_via(
-            proxy,
-            &node_waypoint.address,
-            host,
-            port,
-            policy_port,
-            node_waypoint.hbone_port,
-            Some(&node_waypoint.spiffe_id),
-            None,
-            None,
-            asserted_source_identity,
-        )
-        .await
-    {
+    // The ADMITTED generation's gateway trust gates the hop, not the live
+    // SVID slot: during an accepted trust rotation or revocation the slot can
+    // still hold material the accepted generation withdrew (issue #3727, the
+    // same gate as raw-TCP mesh egress). A fenced generation refuses the hop
+    // as the pool's own health-neutral `TrustWithdrawn`.
+    let dial = if state.admits_gateway_mesh_identity() {
+        state
+            .hbone_pool
+            .get_tunnel_via(
+                proxy,
+                &node_waypoint.address,
+                host,
+                port,
+                policy_port,
+                node_waypoint.hbone_port,
+                Some(&node_waypoint.spiffe_id),
+                None,
+                None,
+                asserted_source_identity,
+            )
+            .await
+    } else {
+        Err(super::hbone_pool::HbonePoolError::TrustWithdrawn)
+    };
+    match dial {
         Ok(tunnel) => Ok(HboneBackendConnection {
             next_hop_allows_inner_reuse: tunnel.peer_advertises_inner_reuse(),
             stream: HboneBackendStream::Right(tunnel),
@@ -1706,10 +1715,12 @@ pub(super) async fn handle_hbone_request(
     // recorded value back rather than re-folding, so the header the source
     // receives and the obligation the fence takes on cannot disagree.
     let reuse_context = HboneReuseContext::from(&*ctx);
+    let chain_allows_inner_reuse = admitting_chain_allows_inner_reuse(plugins, &reuse_context);
     // A NodeWaypoint hop (issue #7780) that withheld reuse keeps the whole
     // path per-operation: its own admission must see every inner operation.
-    let chain_allows_inner_reuse = admitting_chain_allows_inner_reuse(plugins, &reuse_context)
-        && backend.next_hop_allows_inner_reuse;
+    // Recorded with the fold, so a withheld grant is never advertised and the
+    // fence never takes on an obligation for it.
+    let chain_allows_inner_reuse = chain_allows_inner_reuse && backend.next_hop_allows_inner_reuse;
     // Register the admitted tunnel with the receiver-side admission fence
     // (issue #5042 step 1). The snapshot is what the gates above judged; a
     // later policy generation that would refuse this CONNECT revokes the
