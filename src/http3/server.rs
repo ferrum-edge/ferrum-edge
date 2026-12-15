@@ -15103,9 +15103,13 @@ pub(crate) struct H3GrpcUploadState {
     /// Wakes the response relay the instant a fault is latched, so a bidi RPC
     /// whose upload dies does not wait out the backend read timeout.
     fault_signal: tokio::sync::Notify,
-    /// Wakes the response-header wait once `complete` is set, so the operator
-    /// read bound can start then (issue #7810).
-    complete_signal: tokio::sync::Notify,
+    /// When the gateway's upload to the backend ended: forwarded in full
+    /// (`complete`) or halted by the backend (`BackendUploadHalted`). From
+    /// then on the backend alone owes the response head, so the operator read
+    /// bound starts (issue #7810).
+    upload_ended_at: std::sync::OnceLock<tokio::time::Instant>,
+    /// Wakes the response-header wait once `upload_ended_at` is set.
+    upload_ended_signal: tokio::sync::Notify,
     /// The client's connection, consulted when a gateway-terminated read fault
     /// is published (issue #6772).
     peer_connection: Option<crate::plugins::PeerConnectionSignal>,
@@ -15119,7 +15123,8 @@ impl H3GrpcUploadState {
             fault: std::sync::atomic::AtomicU8::new(H3GrpcUploadFault::NONE),
             blocked_on_backend: std::sync::atomic::AtomicBool::new(false),
             fault_signal: tokio::sync::Notify::new(),
-            complete_signal: tokio::sync::Notify::new(),
+            upload_ended_at: std::sync::OnceLock::new(),
+            upload_ended_signal: tokio::sync::Notify::new(),
             peer_connection: None,
         }
     }
@@ -15156,24 +15161,48 @@ impl H3GrpcUploadState {
     pub(crate) fn mark_complete(&self) {
         self.complete
             .store(true, std::sync::atomic::Ordering::Release);
-        self.complete_signal.notify_waiters();
+        self.mark_upload_ended();
+    }
+
+    fn mark_upload_ended(&self) {
+        let _ = self.upload_ended_at.set(tokio::time::Instant::now());
+        self.upload_ended_signal.notify_waiters();
     }
 
     fn is_complete(&self) -> bool {
         self.complete.load(std::sync::atomic::Ordering::Acquire)
     }
 
-    /// Resolves once the upload is complete, including before the first poll.
-    pub(crate) async fn completed(&self) {
+    /// Resolves once the upload has ended (see `upload_ended_at`), including
+    /// before the first poll.
+    pub(crate) async fn upload_ended(&self) {
         loop {
-            let notified = self.complete_signal.notified();
+            let notified = self.upload_ended_signal.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            if self.is_complete() {
+            if self.upload_ended_at.get().is_some() {
                 return;
             }
             notified.await;
         }
+    }
+
+    /// The post-upload operator read bound (issue #7810): `read_timeout_ms`
+    /// after the upload ended. `None` while the upload is open, without an
+    /// operator bound, or when it would land at or after `deadline`, which
+    /// keeps its own terminal.
+    pub(crate) fn post_upload_read_at(
+        &self,
+        read_timeout_ms: Option<u64>,
+        deadline: Option<tokio::time::Instant>,
+    ) -> Option<tokio::time::Instant> {
+        let read_at = self
+            .upload_ended_at
+            .get()?
+            .checked_add(Duration::from_millis(read_timeout_ms?))?;
+        deadline
+            .is_none_or(|deadline| read_at < deadline)
+            .then_some(read_at)
     }
 
     /// Latch the FIRST fault and wake the relay. Later faults are dropped: the
@@ -15205,6 +15234,11 @@ impl H3GrpcUploadState {
         {
             self.fault_signal.notify_one();
         }
+        // The backend stopped taking the upload: from here on it owes the
+        // response head on its own.
+        if fault == H3GrpcUploadFault::BackendUploadHalted {
+            self.mark_upload_ended();
+        }
     }
 
     pub(crate) fn fault(&self) -> Option<H3GrpcUploadFault> {
@@ -15232,7 +15266,7 @@ pub(crate) async fn h3_grpc_terminating_upload_fault(
 /// The operator read bound on a native-H3 gRPC response-header wait under a
 /// client RPC deadline (issue #7810): the client deadline alone bounds the
 /// wait while the upload is open, and `read_timeout_ms` bounds the rest from
-/// the moment the upload completes. Resolves when that bound expires; never
+/// the moment the upload ends (forwarded in full, or halted by the backend). Resolves when that bound expires; never
 /// resolves without one, or when it would land at or after `deadline`, which
 /// keeps its own terminal.
 pub(crate) async fn h3_grpc_post_upload_read_bound(
@@ -15240,18 +15274,20 @@ pub(crate) async fn h3_grpc_post_upload_read_bound(
     read_timeout_ms: Option<u64>,
     deadline: Option<tokio::time::Instant>,
 ) {
-    let Some(read_timeout_ms) = read_timeout_ms else {
+    if read_timeout_ms.is_none() {
         return std::future::pending().await;
-    };
-    upload.completed().await;
-    let read_at = tokio::time::Instant::now().checked_add(Duration::from_millis(read_timeout_ms));
-    match (read_at, deadline) {
-        (Some(read_at), Some(deadline)) if read_at < deadline => {
-            tokio::time::sleep_until(read_at).await
-        }
-        (Some(read_at), None) => tokio::time::sleep_until(read_at).await,
-        _ => std::future::pending().await,
     }
+    upload.upload_ended().await;
+    match upload.post_upload_read_at(read_timeout_ms, deadline) {
+        Some(read_at) => tokio::time::sleep_until(read_at).await,
+        None => std::future::pending().await,
+    }
+}
+
+fn h3_grpc_post_upload_read_timeout() -> crate::http3::client::H3PoolError {
+    crate::http3::client::H3PoolError::read_timeout(anyhow::anyhow!(
+        "gRPC backend sent no response headers within backend_read_timeout after the upload ended"
+    ))
 }
 
 /// How a native-H3 gRPC response-header wait expiry is attributed.
@@ -16833,6 +16869,14 @@ async fn dispatch_grpc_native_h3(
                     && dispatch_deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at)
                 {
                     None
+                } else if head.is_err()
+                    && upload
+                        .post_upload_read_at(post_upload_read_ms, dispatch_deadline_at)
+                        .is_some_and(|at| tokio::time::Instant::now() >= at)
+                {
+                    // The same cutoff rule for the post-upload read bound
+                    // (issue #7810): charged to the backend as its expiry.
+                    Some(Ok(Err(h3_grpc_post_upload_read_timeout())))
                 } else {
                     Some(Ok(head))
                 }
@@ -16842,14 +16886,10 @@ async fn dispatch_grpc_native_h3(
                 peer_connection.as_ref(),
                 true,
             )))),
-            // The upload is complete, so the backend owes HEADERS: charged like
+            // The upload has ended, so the backend owes HEADERS: charged like
             // the `BackendStalled` expiry below.
             () = h3_grpc_post_upload_read_bound(&upload, post_upload_read_ms, dispatch_deadline_at) => {
-                Some(Ok(Err(crate::http3::client::H3PoolError::read_timeout(
-                    anyhow::anyhow!(
-                        "gRPC backend sent no response headers within backend_read_timeout after the upload completed"
-                    ),
-                ))))
+                Some(Ok(Err(h3_grpc_post_upload_read_timeout())))
             }
         }
     };
@@ -24661,11 +24701,11 @@ mod response_routing_header_tests {
 mod h3_grpc_post_upload_read_bound_tests {
     //! Issue #7810: the native-H3 gRPC response-header wait keeps the client
     //! deadline alone while the upload is open, and adds the operator read
-    //! bound from the moment the upload completes.
+    //! bound from the moment the upload ends.
 
     use std::time::Duration;
 
-    use super::{H3GrpcUploadState, h3_grpc_post_upload_read_bound};
+    use super::{H3GrpcUploadFault, H3GrpcUploadState, h3_grpc_post_upload_read_bound};
 
     #[tokio::test(start_paused = true)]
     async fn read_bound_starts_at_upload_completion() {
@@ -24684,6 +24724,19 @@ mod h3_grpc_post_upload_read_bound_tests {
         upload.mark_complete();
         let started = tokio::time::Instant::now();
         h3_grpc_post_upload_read_bound(&upload, Some(100), Some(far)).await;
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+        assert_eq!(
+            upload.post_upload_read_at(Some(100), Some(far)),
+            Some(started + Duration::from_millis(100)),
+            "a late head failure is checked against the same instant"
+        );
+
+        // The backend halting the upload ends it too: it owes the head alone.
+        let halted = H3GrpcUploadState::new();
+        assert_eq!(halted.post_upload_read_at(Some(100), Some(far)), None);
+        halted.publish_fault(H3GrpcUploadFault::BackendUploadHalted);
+        let started = tokio::time::Instant::now();
+        h3_grpc_post_upload_read_bound(&halted, Some(100), Some(far)).await;
         assert_eq!(started.elapsed(), Duration::from_millis(100));
 
         // No operator bound, or one at/after the client deadline: never fires.

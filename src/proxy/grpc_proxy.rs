@@ -6222,6 +6222,20 @@ async fn proxy_grpc_streaming_dispatch(
                 upload_end,
                 post_upload_read_timeout_ms,
                 deadline,
+                |result| match result {
+                    // The gateway's own upload terminals keep their shape in
+                    // the error mapping below.
+                    Err(GrpcDispatchSendError::Hyper(err)) => {
+                        !body_size_exceeded.load(Ordering::Acquire)
+                            && !body_write_timeout
+                                .as_ref()
+                                .is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)
+                            && !crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(
+                                err,
+                            )
+                    }
+                    Err(GrpcDispatchSendError::TrustWithdrawn) | Ok(_) => false,
+                },
             );
             match tokio::time::timeout_at(deadline, bounded).await {
                 Ok(Ok(result)) => result,
@@ -6448,12 +6462,18 @@ async fn proxy_grpc_streaming_dispatch(
 /// stream open. A bound that would land at or after `client_deadline` is not
 /// armed, so the client deadline keeps its own terminal.
 ///
-/// `Err(timeout_ms)` is the post-upload bound firing.
+/// `Err(timeout_ms)` is the post-upload bound firing. A send outcome that
+/// `backend_failure` accepts, observed at/after that bound but before its timer
+/// fired (a lagged timer wheel), settles as the bound too (the issue #6976
+/// cutoff rule), unless the client deadline has also passed and owns it.
+/// `backend_failure` must reject the gateway's own typed terminals (a request
+/// size or upload-write cutoff, a client abort) so they keep their shape.
 pub(crate) async fn send_with_post_upload_read_bound<F, T>(
     send_fut: F,
     upload_end: Option<Arc<GrpcUploadEndSignal>>,
     read_timeout_ms: Option<u64>,
     client_deadline: tokio::time::Instant,
+    backend_failure: impl FnOnce(&T) -> bool,
 ) -> Result<T, u64>
 where
     F: std::future::Future<Output = T>,
@@ -6475,9 +6495,14 @@ where
     if read_at >= client_deadline {
         return Ok(send_fut.await);
     }
-    tokio::time::timeout_at(read_at, send_fut)
+    let result = tokio::time::timeout_at(read_at, send_fut)
         .await
-        .map_err(|_| read_timeout_ms)
+        .map_err(|_| read_timeout_ms)?;
+    let now = tokio::time::Instant::now();
+    if now >= read_at && now < client_deadline && backend_failure(&result) {
+        return Err(read_timeout_ms);
+    }
+    Ok(result)
 }
 
 /// Collect the incoming gRPC request body and split the `Request<Incoming>` into
@@ -7774,6 +7799,7 @@ mod tests {
                 Some(Arc::clone(&open)),
                 Some(100),
                 far,
+                |_| true,
             ),
         )
         .await;
@@ -7792,6 +7818,7 @@ mod tests {
             Some(ended),
             Some(100),
             far,
+            |_| true,
         )
         .await;
         assert_eq!(result, Err(100));
@@ -7800,9 +7827,14 @@ mod tests {
         // A ready response wins.
         let ended = GrpcUploadEndSignal::new();
         drop(UploadEndGuard::new(Arc::clone(&ended)));
-        let result =
-            send_with_post_upload_read_bound(std::future::ready(7), Some(ended), Some(100), far)
-                .await;
+        let result = send_with_post_upload_read_bound(
+            std::future::ready(7),
+            Some(ended),
+            Some(100),
+            far,
+            |_| true,
+        )
+        .await;
         assert_eq!(result, Ok(7));
 
         // A bound at/after the client deadline is not armed.
@@ -7816,6 +7848,7 @@ mod tests {
                 Some(ended),
                 Some(100),
                 near,
+                |_| true,
             ),
         )
         .await;
@@ -7823,6 +7856,37 @@ mod tests {
             waited.is_err(),
             "the client deadline owns an earlier expiry"
         );
+
+        // A send outcome that lands at the bound, before the timer's own arm is
+        // polled (a lagged timer wheel), settles as the bound when the caller
+        // calls it a backend failure (the issue #6976 cutoff rule); a success
+        // at that instant, or one of the gateway's own terminals, keeps its
+        // shape.
+        for (outcome, backend, expected) in [
+            (Err(()), true, Err(100)),
+            (Ok(()), true, Ok(Ok(()))),
+            (Err(()), false, Ok(Err(()))),
+        ] {
+            let ended = GrpcUploadEndSignal::new();
+            drop(UploadEndGuard::new(Arc::clone(&ended)));
+            let at = tokio::time::Instant::now() + Duration::from_millis(100);
+            let send = std::future::poll_fn(move |_| {
+                if tokio::time::Instant::now() >= at {
+                    std::task::Poll::Ready(outcome)
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let result = send_with_post_upload_read_bound(
+                send,
+                Some(ended),
+                Some(100),
+                far,
+                |result: &Result<(), ()>| backend && result.is_err(),
+            )
+            .await;
+            assert_eq!(result, expected, "outcome {outcome:?}, backend {backend}");
+        }
     }
 
     /// The signal chained onto a streaming body's upload observer fires from

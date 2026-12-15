@@ -69007,37 +69007,42 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     };
     let mut post_upload_read_fired = false;
     let send_result = if let Some(deadline) = send_bound.at {
+        // Gateway-caused upload errors (a client abort or malformed upload,
+        // issue #6776) and the pipe write watermark keep their typed terminals
+        // in the error arm below, whichever bound a late failure lands on.
+        let backend_send_failure = |err: &hyper::Error| {
+            !pipe_write_timeout
+                .as_ref()
+                .is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)
+                && !crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(err)
+        };
         let send_fut = grpc_proxy::send_with_post_upload_read_bound(
             send_fut,
             mesh_upload_end,
             post_upload_read_ms,
             deadline,
+            |result: &Result<_, hyper::Error>| {
+                result.as_ref().err().is_some_and(backend_send_failure)
+            },
         );
         let bounded = await_upload_write_watermark_first(
             crate::plugins::await_deadline_first(Some(deadline), send_fut),
             upload_pump.as_mut(),
         )
         .await;
-        // The post-upload operator read bound fired: the same arm as the
-        // composed bound's timer, attributed to the operator bound.
-        let bounded = match bounded {
-            Ok(Ok(Ok(result))) => Ok(Ok(result)),
-            Ok(Ok(Err(_read_timeout_ms))) => {
-                post_upload_read_fired = true;
-                Ok(Err(()))
-            }
-            Ok(Err(())) => Ok(Err(())),
-            Err(()) => Err(()),
-        };
+        // The post-upload operator read bound (issue #7810) fired, or a late
+        // backend failure landed on it: the same arm as the composed bound's
+        // timer, attributed to the operator bound.
         // A send failure observed at/after the composed bound, before its timer
         // fired, settles exactly as that timer's arm below: the request-size
         // terminal first, then the authorization lifetime, then the client or
         // operator deadline (issue #6976).
-        // Gateway-caused upload errors (a client abort or malformed upload,
-        // issue #6776) and the pipe write watermark keep their typed terminals
-        // in the error arm below.
         let bounded = match bounded {
-            Ok(Ok(Err(err)))
+            Ok(Ok(Err(_read_timeout_ms))) => {
+                post_upload_read_fired = true;
+                Ok(Err(()))
+            }
+            Ok(Ok(Ok(Err(err))))
                 if tokio::time::Instant::now() >= deadline
                     && !pipe_write_timeout
                         .as_ref()
@@ -69048,7 +69053,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             {
                 Ok(Err(()))
             }
-            other => other,
+            Ok(Ok(Ok(result))) => Ok(Ok(result)),
+            Ok(Err(())) => Ok(Err(())),
+            Err(()) => Err(()),
         };
         match bounded {
             Ok(Ok(result)) => Some(result),
