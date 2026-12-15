@@ -1,20 +1,10 @@
-{{- $ports := .Values.ports | default dict -}}
-{{- $frontendTls := (.Values.tls | default dict).frontend | default dict -}}
-{{/* file/database only start the HTTPS proxy listener when frontend TLS material
-     is configured, so the Service HTTPS port is gated on a complete cert/key
-     pair. The pair may come from the first-class mounted Secret or from supported
-     FERRUM_FRONTEND_TLS_{CERT,KEY}_SOURCE envs (including resolver-suffixed and
-     valueFrom forms). A dp binds the HTTPS listener whenever the port is nonzero
-     (empty dynamic slot hot-swapped with CP-delivered Gateway TLS,
-     src/modes/data_plane.rs), so its Service HTTPS port tracks the port alone. */}}
-{{- $frontendTlsSet := include "ferrum-gateway.serverTlsConfigured" (dict "root" . "surface" $frontendTls "certSource" "FERRUM_FRONTEND_TLS_CERT_SOURCE" "keySource" "FERRUM_FRONTEND_TLS_KEY_SOURCE") -}}
-{{- $httpsListenerActive := or $frontendTlsSet (eq .Values.mode "dp") -}}
-{{- $hasHttp := and (hasKey $ports "proxyHttp") (ne ($ports.proxyHttp | toString) "0") -}}
-{{- $hasHttps := and (hasKey $ports "proxyHttps") (ne ($ports.proxyHttps | toString) "0") $httpsListenerActive -}}
-{{/* HTTP/3 (QUIC) rides UDP on the SAME HTTPS port; when enabled the Service must
-     publish a UDP port next to the TCP one or kube-proxy drops the QUIC datagrams.
-     The same predicate makes the pod advertise this Service port in Alt-Svc
-     (FERRUM_HTTP3_ADVERTISED_PORT, ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{/* Each proxy port is published only when its listener runs; the predicates
+     live in _helpers.tpl (ferrum-gateway.*ListenerActive) and also gate the
+     Deployment's container ports. The HTTP/3 predicate makes the pod advertise
+     this Service port in Alt-Svc (FERRUM_HTTP3_ADVERTISED_PORT,
+     ferrum-gateway.http3AdvertisedPortEnv). */}}
+{{- $hasHttp := eq (include "ferrum-gateway.proxyHttpListenerActive" .) "true" -}}
+{{- $hasHttps := eq (include "ferrum-gateway.proxyHttpsListenerActive" .) "true" -}}
 {{- $hasHttp3 := eq (include "ferrum-gateway.http3ServicePublished" .) "true" -}}
 {{- $hasStreamSvc := false -}}
 {{- range .Values.streamPorts -}}{{- if .service -}}{{- $hasStreamSvc = true -}}{{- end -}}{{- end -}}
