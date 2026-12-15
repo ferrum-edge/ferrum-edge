@@ -191,6 +191,39 @@ fn acme_renewal_reachability_rejects_an_unserviceable_admin_source() {
 }
 
 // ===========================================================================
+// Issue #7705: auto-renew on a build without the `acme` feature is refused
+// ===========================================================================
+
+#[test]
+fn acme_renewal_feature_check_refuses_auto_renew_without_the_feature() {
+    let error = EnvConfig::acme_renewal_feature_check(true, false)
+        .expect_err("a build without the scheduler must refuse auto-renew");
+    assert!(
+        error.contains("FERRUM_ACME_AUTO_RENEW_ENABLED") && error.contains("`acme` Cargo feature"),
+        "the diagnostic must name the flag and the missing feature: {error}"
+    );
+    EnvConfig::acme_renewal_feature_check(true, true).expect("an `acme` build runs the scheduler");
+    EnvConfig::acme_renewal_feature_check(false, false).expect("auto-renew off needs no scheduler");
+    EnvConfig::acme_renewal_feature_check(false, true).expect("auto-renew off is always valid");
+}
+
+#[test]
+fn acme_renewal_feature_validation_follows_this_build() {
+    let enabled = EnvConfig {
+        acme_auto_renew_enabled: true,
+        ..Default::default()
+    };
+    assert_eq!(
+        enabled.validate_acme_renewal_feature().is_ok(),
+        cfg!(feature = "acme"),
+        "auto-renew must be refused exactly when this binary lacks the `acme` feature"
+    );
+    EnvConfig::default()
+        .validate_acme_renewal_feature()
+        .expect("auto-renew off is valid on every build");
+}
+
+// ===========================================================================
 // Issue #7194: an unparseable ACME renewal challenge type is refused
 // ===========================================================================
 
