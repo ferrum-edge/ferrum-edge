@@ -8936,6 +8936,7 @@ async fn handle_h3_request(
                 // reject write. A proven client abort gets no response at all:
                 // `499` is logging vocabulary, so the response direction is
                 // reset instead of carrying a gateway `502`.
+                let mut written_status = None;
                 let reject_sent = if client_abort.is_some() {
                     stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
                     false
@@ -8943,15 +8944,22 @@ async fn handle_h3_request(
                     crate::http3::stream_util::abort_response_stream(&mut stream);
                     false
                 } else {
-                    send_h3_backend_failure_response(
+                    match send_h3_backend_failure_response(
                         &mut stream,
-                        &ctx,
+                        &plugins,
+                        &mut ctx,
                         reject_status,
                         reject_body,
                         outcome_connection_error,
                     )
                     .await
-                    .is_ok()
+                    {
+                        Ok(written) => {
+                            written_status = Some(written.as_u16());
+                            true
+                        }
+                        Err(_) => false,
+                    }
                 };
                 crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
                     &state,
@@ -8977,6 +8985,11 @@ async fn handle_h3_request(
                 // The backend exchange is settled: release the least-connections
                 // count now, not after the logging below.
                 drop(lb_connection_guard);
+                // Backend health and admission above keep the backend failure;
+                // the log and the request count record what the client got,
+                // which is the authorization terminal when the reject-path
+                // decorators selected it (#7857).
+                let reject_status_code = written_status.unwrap_or(reject_status_code);
 
                 let backend_total_ms = backend_start.elapsed().as_secs_f64() * 1000.0;
                 let total_ms = start_time.elapsed().as_secs_f64() * 1000.0;
@@ -9080,7 +9093,11 @@ async fn handle_h3_request(
             // Do NOT propagate a send error: the outcome record below releases
             // the CB probe slot and the admission outcome, so a `?` here would
             // skip them when the client disconnects during the reject write.
-            let reject_sent = send_h3_response_too_large(&mut stream, &ctx).await.is_ok();
+            let size_reject = send_h3_response_too_large(&mut stream, &plugins, &mut ctx).await;
+            let reject_sent = size_reject.is_ok();
+            // What the client got: the gateway's `502`, or the authorization
+            // terminal the reject-path decorators selected (#7857).
+            let size_reject_status = size_reject.map_or(502, |status| status.as_u16());
 
             crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
                 &state,
@@ -9143,7 +9160,7 @@ async fn handle_h3_request(
                     proxy_name: proxy.name.clone(),
                     backend_target: Some(strip_query_params(&backend_url).to_string()),
                     backend_resolved_ip: backend_resolved_ip.clone(),
-                    response_status_code: 502,
+                    response_status_code: size_reject_status,
                     latency_total_ms: total_ms,
                     latency_gateway_processing_ms: gateway_processing_ms,
                     latency_backend_ttfb_ms: backend_admission_response_elapsed.as_secs_f64()
@@ -9168,7 +9185,7 @@ async fn handle_h3_request(
                 crate::plugins::log_with_mirror(&plugins, &summary, &ctx).await;
             })
             .await;
-            record_request(&state, 502);
+            record_request(&state, size_reject_status);
             return Ok(());
         }
 
@@ -13617,24 +13634,30 @@ async fn proxy_to_backend_h3_refined_response(
             // the reject write. Report the disconnect in the result so the
             // caller still records the outcome — mirrors the size-limit /
             // after_proxy reject paths in `stream_h3_open_response_to_client`.
-            let reject_sent = send_h3_backend_failure_response(
+            let reject_write = send_h3_backend_failure_response(
                 h3_stream,
+                plugins,
                 ctx,
                 reject_status,
                 reject_body,
                 handoff.connection_error(),
             )
-            .await
-            .is_ok();
-            return Ok(H3RefinedResponse::Streamed(
-                h3_backend_unavailable_stream_result(
-                    reject_status.as_u16(),
-                    h3_error_class,
-                    request_on_wire,
-                    reject_sent,
-                    backend_admission_start.elapsed(),
-                ),
-            ));
+            .await;
+            let reject_sent = reject_write.is_ok();
+            // An authorization terminal the reject-path decorators selected is
+            // what the client received (#7857).
+            let written_status = reject_write.unwrap_or(reject_status);
+            let mut result = h3_backend_unavailable_stream_result(
+                written_status.as_u16(),
+                h3_error_class,
+                request_on_wire,
+                reject_sent,
+                backend_admission_start.elapsed(),
+            );
+            // Backend health keeps the backend failure, not a substituted
+            // authorization terminal.
+            result.backend_status = reject_status.as_u16();
+            return Ok(H3RefinedResponse::Streamed(result));
         }
     };
 
@@ -14059,9 +14082,12 @@ async fn stream_h3_open_response_to_client(
             max_response_body_size_bytes = effective_max_response_body_size_bytes,
             "HTTP/3 backend response body exceeds configured size limit"
         );
-        let size_reject_sent = send_h3_response_too_large(h3_stream, ctx).await.is_ok();
+        let size_reject = send_h3_response_too_large(h3_stream, plugins, ctx).await;
+        let size_reject_sent = size_reject.is_ok();
         return Ok(H3StreamResult {
-            status: 502,
+            // The authorization terminal when the reject-path decorators
+            // selected it (#7857); backend health keeps the backend status.
+            status: size_reject.map_or(502, |status| status.as_u16()),
             backend_status: response_status,
             error_class: Some(crate::retry::ErrorClass::ResponseBodyTooLarge),
             body_completed: false,
@@ -18794,25 +18820,32 @@ async fn proxy_to_backend_h3_streaming(
             // the reject write. Report the disconnect so the caller still
             // records the outcome — same contract as the size-limit /
             // after_proxy reject paths below.
-            let reject_sent = send_h3_backend_failure_response(
+            let reject_write = send_h3_backend_failure_response(
                 h3_stream,
+                plugins,
                 ctx,
                 reject_status,
                 reject_body,
                 connection_error,
             )
-            .await
-            .is_ok();
+            .await;
+            let reject_sent = reject_write.is_ok();
+            // An authorization terminal the reject-path decorators selected is
+            // what the client received (#7857).
+            let written_status = reject_write.unwrap_or(reject_status);
             // No backend response was received (pre-headers dispatch failure),
             // so backend_status is the gateway-synthesized reject status
-            // (502 generic, 504 for a backend read timeout).
-            return Ok(h3_backend_unavailable_stream_result(
-                reject_status.as_u16(),
+            // (502 generic, 504 for a backend read timeout), never a
+            // substituted authorization terminal.
+            let mut result = h3_backend_unavailable_stream_result(
+                written_status.as_u16(),
                 h3_error_class,
                 request_on_wire,
                 reject_sent,
                 backend_admission_start.elapsed(),
-            ));
+            );
+            result.backend_status = reject_status.as_u16();
+            return Ok(result);
         }
     };
 
@@ -19279,15 +19312,102 @@ async fn send_h3_protocol_method_not_allowed(
 }
 
 /// Gateway-synthesized backend-dispatch failure (502/504) with the same
-/// `X-Gateway-Error` token the H1/H2 builder attaches.
+/// `X-Gateway-Error` token the H1/H2 builder attaches. Returns the status
+/// actually written, which the caller logs and counts.
+///
+/// The reject-path `after_proxy` decorators (CORS, correlation ID, security
+/// headers) run over it as HTTP/1.1 and HTTP/2 run them over the same
+/// gateway-built failure, in the bounded charged-terminal mode the plain
+/// bridge's gateway terminals use (#7857): a replacer never rewrites the
+/// terminal, each decorator gets one poll, and decorator-authored gateway
+/// diagnostic headers are stripped before the authoritative token is written.
+///
+/// The authorization-expiry `401` stays undecorated. A credential that elapses
+/// while the decorators run, or before the decorated terminal is written,
+/// turns the terminal into that fixed `401` (the hook runner selects it, and
+/// the bound is re-read after the hooks, as the plain bridge does). A
+/// decorated terminal's write is raced against the credential's lifetime, so
+/// a flow-control stall cannot deliver decorations after it elapses: the
+/// response is reset instead.
 async fn send_h3_backend_failure_response(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    ctx: &RequestContext,
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
     status: StatusCode,
     body: &str,
     connection_error: bool,
-) -> Result<(), anyhow::Error> {
-    let mut headers = HashMap::new();
+) -> Result<StatusCode, anyhow::Error> {
+    // `body` is a runtime `&str` — the classifier picks the message per
+    // failure — so it cannot be promoted to `&'static [u8]`. These are short
+    // fixed error bodies; a copy is the correct trade.
+    send_h3_decorated_gateway_terminal(
+        stream,
+        plugins,
+        ctx,
+        status,
+        Bytes::copy_from_slice(body.as_bytes()),
+        HashMap::new(),
+        connection_error,
+    )
+    .await
+}
+
+/// The decorated native-H3 gateway terminal [`send_h3_backend_failure_response`]
+/// documents, over a caller-supplied initial header map. Returns the status
+/// actually written.
+async fn send_h3_decorated_gateway_terminal(
+    stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
+    status: StatusCode,
+    body: Bytes,
+    headers: HashMap<String, String>,
+    connection_error: bool,
+) -> Result<StatusCode, anyhow::Error> {
+    let mut headers = headers;
+    let mut status = status;
+    let mut connection_error = connection_error;
+    let mut body = body;
+    let mut decorated_write_deadline = None;
+    if !plugins.is_empty() && status != StatusCode::UNAUTHORIZED {
+        let mut status_code = status.as_u16();
+        // Boxed: the hook runner is large and its callers are cold arms of
+        // large request coroutines.
+        Box::pin(
+            crate::proxy::apply_after_proxy_hooks_to_gateway_error_terminal(
+                plugins,
+                ctx,
+                &mut status_code,
+                &mut body,
+                &mut headers,
+            ),
+        )
+        .await;
+        // A credential that elapsed after the last hook poll still gets the
+        // authorization terminal, as on the plain bridge.
+        if let Some(termination) = ctx.precommit_response_phase_bound().elapsed_authorization() {
+            ctx.record_authorization_termination_once(
+                termination,
+                crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+            );
+        }
+        if ctx.authorization_termination().is_some() {
+            // The fixed authorization terminal replaces the decorated gateway
+            // error, so no credential-dependent header reaches the client. It
+            // is not a backend connection failure.
+            headers.clear();
+            status = StatusCode::UNAUTHORIZED;
+            body = Bytes::from_static(br#"{"error":"Unauthorized"}"#);
+            connection_error = false;
+        } else {
+            status = StatusCode::from_u16(status_code).unwrap_or(status);
+            crate::proxy::headers::strip_gateway_owned_diagnostic_response_headers(&mut headers);
+            decorated_write_deadline = crate::proxy::auth_lifetime::effective_request_auth_deadline(
+                ctx,
+                crate::proxy::auth_lifetime::authenticated_stream_max_lifetime_seconds(),
+            );
+        }
+    }
     // Context-aware so a route-deadline `504` no backend held reads
     // `request_timeout`, as proxy core's builder does.
     crate::proxy::apply_authoritative_gateway_error_header_for_response(
@@ -19304,16 +19424,13 @@ async fn send_h3_backend_failure_response(
     let write = send_h3_finalized_reject_response(
         stream,
         status,
-        // `body` is a runtime `&str` — the classifier picks the message per
-        // failure — so it cannot be promoted to `&'static [u8]`. These are
-        // short fixed error bodies; a copy is the correct trade.
-        Bytes::copy_from_slice(body.as_bytes()),
+        body,
         &headers,
         RejectBodyDisposition::WireBody,
     );
     if ctx.authorization_termination_latch().observed().is_some() {
         match crate::http3::stream_util::await_post_deadline_terminal_response_write(write).await {
-            Ok(()) => Ok(()),
+            Ok(()) => Ok(status),
             Err(error) => {
                 crate::http3::stream_util::abort_response_stream(stream);
                 crate::http3::stream_util::halt_request_body(stream);
@@ -19325,8 +19442,28 @@ async fn send_h3_backend_failure_response(
                 }
             }
         }
+    } else if let Some(deadline) = decorated_write_deadline {
+        // Deadline-first, as the plain bridge bounds its decorated terminal:
+        // a write that becomes ready as the credential elapses is not
+        // completed after it.
+        match crate::proxy::await_deadline_first(deadline.at, write).await {
+            Ok(result) => result.map(|()| status),
+            Err(_) => {
+                // The credential elapsed mid-write: the decorated terminal is
+                // abandoned rather than finished after it.
+                ctx.record_authorization_termination_once(
+                    deadline.termination,
+                    crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Http,
+                );
+                crate::http3::stream_util::abort_response_stream(stream);
+                crate::http3::stream_util::halt_request_body(stream);
+                Err(anyhow::anyhow!(
+                    "authorization expired before the gateway terminal was written"
+                ))
+            }
+        }
     } else {
-        write.await
+        write.await.map(|()| status)
     }
 }
 
@@ -19399,22 +19536,21 @@ async fn send_h3_reject_response(
 /// reads `backend_error`.
 async fn send_h3_response_too_large(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
-    ctx: &RequestContext,
-) -> Result<(), anyhow::Error> {
+    plugins: &[Arc<dyn Plugin>],
+    ctx: &mut RequestContext,
+) -> Result<StatusCode, anyhow::Error> {
     let mut headers = HashMap::with_capacity(2);
     headers.insert("content-type".to_string(), "application/json".to_string());
-    crate::proxy::apply_authoritative_gateway_error_header_for_response(
-        &mut headers,
-        ctx,
-        false,
-        StatusCode::BAD_GATEWAY.as_u16(),
-    );
-    send_h3_finalized_reject_response(
+    // The gateway's own `502` refusal of an oversized declared response is
+    // decorated like its other dispatch-failure terminals (#7857).
+    send_h3_decorated_gateway_terminal(
         stream,
+        plugins,
+        ctx,
         StatusCode::BAD_GATEWAY,
         Bytes::from_static(br#"{"error":"Backend response body exceeds maximum size"}"#),
-        &headers,
-        RejectBodyDisposition::WireBody,
+        headers,
+        false,
     )
     .await
 }

@@ -512,6 +512,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
   workload that originates its own TLS is not relayed through it, as before.
 
+- **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
+  decorators (#7743, #7857).** A backend dispatch failure answered by the
+  gateway (backend refused, backend read timeout, backend closed the
+  connection), and the native HTTP/3 path's `502` for a backend response whose
+  declared `Content-Length` exceeds the response ceiling, now runs the reject-path `after_proxy` decorators for plain HTTP
+  clients on the HTTP/3 frontend, as on HTTP/1.1 and HTTP/2: `cors`,
+  `correlation_id` and `security_headers` decorate it on the bridge to
+  HTTP/1.1 and HTTP/2 backends and on the native HTTP/3 backend path. Before,
+  only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
+  them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
+  Status, body and `X-Gateway-Error` are unchanged.
+
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` (and of an untrusted peer's
