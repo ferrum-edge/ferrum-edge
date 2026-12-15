@@ -15,7 +15,9 @@
 //! the payload: another namespace already owning the process-global
 //! `prometheus_metrics` instance, the `confirm_api_spec_deletion` confirmation
 //! a backup *without* an `api_specs` section needs when the target namespace
-//! holds specs, and a conditional restore's `If-Match` precondition.
+//! holds specs, the `confirm_non_atomic` confirmation an unconditional restore
+//! needs on a store without atomic batches (standalone MongoDB), and a
+//! conditional restore's `If-Match` precondition.
 
 use crate::admin::backup::{
     NamespaceRegistryBackupSection, RestorePayload, restore_missing_resource_id_errors,

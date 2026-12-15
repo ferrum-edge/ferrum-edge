@@ -275,10 +275,10 @@ cargo run --release --bin ferrum-edge -- run
 
 # Data Plane (single CP, loopback — local development only; its read-only
 # Admin API is on http://127.0.0.1:9001 so it does not collide with the CP's
-# admin listener on 9000 on the same host)
+# admin listener on 9000 on the same host). No FERRUM_ADMIN_JWT_SECRET: never
+# give a DP the CP's admin signing secret.
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS="http://localhost:50051" \
-FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_ADMIN_HTTP_PORT=9001 \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-dev-cp-dp-secret-min-32-chars" \
 cargo run --release --bin ferrum-edge -- run
@@ -287,10 +287,15 @@ cargo run --release --bin ferrum-edge -- run
 FERRUM_MODE=dp \
 FERRUM_DP_CP_GRPC_URLS="https://cp1:50051,https://cp2:50051,https://cp3:50051" \
 FERRUM_DP_GRPC_TLS_CA_CERT_PATH="/certs/ca.pem" \
-FERRUM_ADMIN_JWT_SECRET="change-me-dev-admin-secret-min-32-chars" \
 FERRUM_CP_DP_GRPC_JWT_SECRET="change-me-dev-cp-dp-secret-min-32-chars" \
 cargo run --release --bin ferrum-edge -- run
 ```
+
+A data plane does not need `FERRUM_ADMIN_JWT_SECRET`, and must **never** hold a
+control plane's: that secret can mint fleet-global admin tokens the CP accepts.
+Without it the DP's read-only Admin API generates a random primary key at
+startup; to query it, set `FERRUM_ADMIN_JWT_VIEWER_SECRET` on the DP to a value
+that no control plane uses.
 
 For production CP/DP with TLS/mTLS, see [docs/cp_dp_mode.md](docs/cp_dp_mode.md#transport-security-tlsmtls). To intentionally run plaintext config sync on a networked address (trusted network, with compensating controls), set `FERRUM_CP_DP_GRPC_ALLOW_PLAINTEXT=true` on both the CP and the DP. For multi-region high availability, see [docs/multi_region_ha.md](docs/multi_region_ha.md).
 
@@ -321,7 +326,7 @@ Ferrum Edge is configured through environment variables, with an optional `ferru
 | `FERRUM_PROXY_HTTPS_PORT` | No | `8443` | HTTPS proxy port |
 | `FERRUM_ACCEPT_THREADS` | No | `0` (auto-detect) | Parallel accept loops on duplicated fds of one exclusive listen socket (0 = CPU cores; Unix only, non-Unix falls back to one loop) |
 | `FERRUM_ADMIN_HTTP_PORT` | No | `9000` | Admin API HTTP port (`0` = disabled) |
-| `FERRUM_ADMIN_JWT_SECRET` | DB/CP | — | HS256 secret for Admin API (min 32 chars) |
+| `FERRUM_ADMIN_JWT_SECRET` | DB/CP | — | HS256 secret for Admin API (min 32 chars). Optional in DP mode; a DP must never hold a CP's value |
 | `FERRUM_DB_TYPE` | DB/CP | — | `postgres`, `mysql`, `sqlite`, `mongodb` |
 | `FERRUM_DB_URL` | DB/CP | — | Database connection string |
 | `FERRUM_FILE_CONFIG_PATH` | File mode | — | Path to YAML/JSON config file |

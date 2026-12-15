@@ -133,6 +133,7 @@ use crate::util::json_dup_keys;
 use crate::util::unknown_keys::reject_unknown_keys;
 
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
+use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::json_escape::escape_json_string;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
@@ -3428,6 +3429,71 @@ impl AiToolGovernor {
         }
         PluginResult::Continue
     }
+
+    /// Why a buffered 2xx body that is neither SSE- nor JSON-shaped is
+    /// uninspectable under streaming governance, or `None` when it is out of
+    /// scope and may be forwarded.
+    ///
+    /// Only `streaming_response_tool_calls` governs streamed responses, and the
+    /// live inspector (`response_stream_inspector`) cuts opaque bytes in
+    /// enforce mode. The header-time refinement keeps every non-SSE label
+    /// buffered, so that inspector never attaches to a Bedrock event stream or
+    /// to opaque bytes under another label. The buffered path applies the same
+    /// posture here:
+    /// - an `application/vnd.amazon.eventstream` body is Bedrock's binary
+    ///   streaming framing, which carries `toolUse` events this plugin cannot
+    ///   parse. The label decides, and so do the bytes: a body that opens with
+    ///   a valid event-stream prelude is the same framing under any (or no)
+    ///   label. Either applies whether or not the request was marked as
+    ///   streaming: an AWS SDK `ConverseStream` call carries no marker.
+    /// - on a stream-marked request, binary bytes (invalid UTF-8 or C0 control
+    ///   bytes, see `is_binary_body`) are the inspector's opaque case.
+    ///
+    /// A body with a `Content-Encoding` is judged after decoding, by
+    /// `uninspectable_decoded_body_reason`, at the points that already decode
+    /// it: the buffered hook's SSE and JSON decode paths, and the final
+    /// re-check, which decodes every encoded body under this config before its
+    /// hash skip. No extra decode is added for it.
+    fn uninspectable_streamed_body_reason(
+        &self,
+        ctx: &RequestContext,
+        content_type: &str,
+        response_headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> Option<&'static str> {
+        if !self.inspect.streaming_response_tool_calls || body.is_empty() {
+            return None;
+        }
+        const EVENT_STREAM: &str = "binary event-stream response body cannot be inspected";
+        const OPAQUE: &str = "opaque response body on a streaming request cannot be inspected";
+        if is_aws_event_stream_content_type(content_type)
+            || opens_with_aws_event_stream_prelude(body)
+        {
+            return Some(EVENT_STREAM);
+        }
+        if content_encoding_value(response_headers).is_some() {
+            return None;
+        }
+        (request_is_streaming(ctx) && is_binary_body(body)).then_some(OPAQUE)
+    }
+
+    /// The same posture for the DECODED bytes of a body that carried a
+    /// `Content-Encoding`: event-stream framing on any request, binary bytes on
+    /// a stream-marked one.
+    fn uninspectable_decoded_body_reason(
+        &self,
+        ctx: &RequestContext,
+        decoded: &[u8],
+    ) -> Option<&'static str> {
+        if !self.inspect.streaming_response_tool_calls || decoded.is_empty() {
+            return None;
+        }
+        if opens_with_aws_event_stream_prelude(decoded) {
+            return Some("binary event-stream response body cannot be inspected");
+        }
+        (request_is_streaming(ctx) && is_binary_body(decoded))
+            .then_some("opaque response body on a streaming request cannot be inspected")
+    }
 }
 
 #[async_trait]
@@ -3923,6 +3989,19 @@ impl Plugin for AiToolGovernor {
         if is_framed_grpc_content_type(content_type) {
             return PluginResult::Continue;
         }
+        // A streamed response that streaming governance would have inspected
+        // (Bedrock event-stream framing, or opaque bytes on a stream-marked
+        // request) stays BUFFERED, so the live inspector's opaque cut never
+        // runs: fail closed here instead of forwarding a denied tool call
+        // ungoverned. Decided before every label/shape route below, because
+        // the label does not change the bytes: binary framing under an SSE
+        // label yields no SSE events, and under a JSON label it is not
+        // parseable JSON, so either route would forward it.
+        if let Some(reason) =
+            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
+        {
+            return self.uninspectable_governed_response(ctx, reason);
+        }
         // A buffered `text/event-stream` body means the stream inspector never
         // attached (streaming inspection disabled, or another plugin/guard
         // kept it buffered): govern the SSE tool calls here rather than
@@ -3962,6 +4041,9 @@ impl Plugin for AiToolGovernor {
                         "response body has a content-encoding that cannot be inspected",
                     );
                 };
+                if let Some(reason) = self.uninspectable_decoded_body_reason(ctx, &decoded) {
+                    return self.uninspectable_governed_response(ctx, reason);
+                }
                 if looks_like_json(&decoded) {
                     // Mislabeled Chat Completions JSON under an SSE label,
                     // encoded: govern the decoded JSON. Redaction is
@@ -4092,6 +4174,9 @@ impl Plugin for AiToolGovernor {
                         "response body has a content-encoding that cannot be inspected",
                     );
                 };
+                if let Some(reason) = self.uninspectable_decoded_body_reason(ctx, &decoded) {
+                    return self.uninspectable_governed_response(ctx, reason);
+                }
                 // Decoded SSE frames under a JSON (or relabeled) header:
                 // buffered-SSE governance on the decoded bytes, mirroring the
                 // final re-check's decoded-shape routing (it records the
@@ -4463,6 +4548,16 @@ impl Plugin for AiToolGovernor {
         }
         let json_ct = is_json_content_type(content_type);
 
+        // Same opaque/event-stream posture as `on_response_body`, for a final
+        // body that hook never judged: a synthetic response, or a transform or
+        // relabel that changed the bytes (the unchanged backend body was
+        // hash-skipped above).
+        if let Some(reason) =
+            self.uninspectable_streamed_body_reason(ctx, content_type, response_headers, body)
+        {
+            return self.uninspectable_governed_response(ctx, reason);
+        }
+
         // Buffered-SSE parity for the final re-check (mirrors
         // `on_response_body`), shape first then label: a transform can rewrite
         // an SSE body (hash changed above) or strip/relabel its content type,
@@ -4521,6 +4616,12 @@ impl Plugin for AiToolGovernor {
             && self.inspect.streaming_response_tool_calls
         {
             if let Some(decoded) = decompress_within_limit(encoding, body) {
+                // Event-stream framing or opaque bytes behind the encoding:
+                // judged BEFORE the hash skip below, which can match a decoded
+                // hash the buffered SSE route recorded for these same bytes.
+                if let Some(reason) = self.uninspectable_decoded_body_reason(ctx, &decoded) {
+                    return self.uninspectable_governed_response(ctx, reason);
+                }
                 // Compression-only rewrite of an already-governed body: decoded
                 // bytes match the recorded hash, so skip (no duplicate approval
                 // webhook), regardless of the request-streaming gate.
@@ -8319,6 +8420,37 @@ fn looks_like_json(body: &[u8]) -> bool {
             .find(|b| !b.is_ascii_whitespace()),
         Some(b'{') | Some(b'[')
     )
+}
+
+/// Whether `body` opens with a structurally valid AWS event-stream prelude:
+/// a big-endian total length of at least the 16-byte minimum message, a
+/// headers length that fits inside it, and the CRC32 of those eight bytes.
+/// This recognises Bedrock streaming framing from the bytes, whatever the
+/// `Content-Type` says.
+fn opens_with_aws_event_stream_prelude(body: &[u8]) -> bool {
+    const MIN_MESSAGE_LEN: u32 = 16;
+    let Some(prelude) = body.get(..12) else {
+        return false;
+    };
+    let total_len = u32::from_be_bytes([prelude[0], prelude[1], prelude[2], prelude[3]]);
+    let headers_len = u32::from_be_bytes([prelude[4], prelude[5], prelude[6], prelude[7]]);
+    let prelude_crc = u32::from_be_bytes([prelude[8], prelude[9], prelude[10], prelude[11]]);
+    total_len >= MIN_MESSAGE_LEN
+        && headers_len <= total_len - MIN_MESSAGE_LEN
+        && crc32fast::hash(&prelude[..8]) == prelude_crc
+}
+
+/// Whether a body is binary: not valid UTF-8, or carrying a C0 control byte
+/// other than tab, line feed and carriage return. JSON forbids raw C0
+/// controls (they must be escaped), so neither a JSON reply nor SSE carrying
+/// JSON contains one, while binary framing does (a Bedrock event-stream
+/// prelude opens with a big-endian length). DEL (0x7F) is legal unescaped in
+/// a JSON string and is not counted.
+fn is_binary_body(body: &[u8]) -> bool {
+    std::str::from_utf8(body).is_err()
+        || body
+            .iter()
+            .any(|b| *b < 0x20 && !matches!(*b, b'\t' | b'\n' | b'\r'))
 }
 
 /// Whether a body is shaped like a Server-Sent Events stream: after an optional
