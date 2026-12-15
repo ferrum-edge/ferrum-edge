@@ -44131,7 +44131,15 @@ components:
               format: uri
               minLength: 1
               pattern: '^[hH][tT][tT][pP][sS]?://(?![^/?#]*@)(?:\[[^\]\s]+\]|[^/?#:\s]+)(?::[0-9]+)?(?:[/?#]\S*)?$'
-              description: ClickHouse HTTP endpoint. Must use http:// or https://, include a host, and must not contain user-info (use username/password_ref instead).
+              description: >-
+                ClickHouse HTTP endpoint. Must use http:// or https://, include
+                a host, and must not contain user-info (use
+                username/password_ref instead). A query string or fragment is
+                deprecated: the sink replaces the URL query with its own INSERT
+                parameters, so neither reaches ClickHouse. Such a URL is still
+                accepted with a configuration-load warning, and a future
+                release will refuse it; put ClickHouse settings in
+                `insert_query_params`.
             database:
               type: string
               minLength: 1
@@ -44372,8 +44380,11 @@ components:
               default: /var/lib/ferrum/chargeback-spool
               description: >-
                 Spool root. Constrained only while spooling is enabled (the
-                default): the constructor requires a nonempty, NUL-free path,
-                and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
+                default): the constructor requires a nonempty, NUL-free path
+                that neither starts with a `.` component nor contains any `..`
+                component (an absolute path is recommended; a plain relative
+                path such as `spool` resolves against the gateway's working
+                directory), and ignores `dir`, `max_bytes`, `replay_interval_secs`, and
                 `delivery_queue_capacity` entirely when `enabled` is false.
             max_bytes:
               type: integer

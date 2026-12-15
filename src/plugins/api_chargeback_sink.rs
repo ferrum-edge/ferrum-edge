@@ -3161,6 +3161,7 @@ impl ApiChargebackSink {
         }
 
         let parsed_url = parse_clickhouse_url(&config.clickhouse.url)?;
+        warn_ignored_clickhouse_url_components(&parsed_url);
         // The ClickHouse sink builds a dedicated client, so screen a literal-IP
         // clickhouse.url against the egress policy at config-load (the shared
         // DNS-cache screen still applies at send time).
@@ -5823,7 +5824,42 @@ fn validate_spool_dir_shape(path: &Path) -> Result<(), String> {
             "{PLUGIN_NAME}: `spool.dir` must not contain NUL bytes"
         ));
     }
+    // The managed-path containment check compares lexically normalized spool
+    // paths with `spool.dir` as written, so a leading `.` or any `..`
+    // component can never pass it: such a config used to validate and then
+    // abort `run` with "managed spool path ... is outside root" (issue #7660).
+    // A plain relative path (`spool`) still resolves against the working
+    // directory.
+    if path.components().any(|component| {
+        matches!(
+            component,
+            std::path::Component::CurDir | std::path::Component::ParentDir
+        )
+    }) {
+        return Err(format!(
+            "{PLUGIN_NAME}: `spool.dir` must not start with a `.` component or contain a `..` \
+             component; use an absolute path"
+        ));
+    }
     Ok(())
+}
+
+/// `build_insert_url` replaces the URL query with the sink's own INSERT
+/// parameters, so settings written into `clickhouse.url` never reach
+/// ClickHouse. Configs carrying them were accepted before, so this warns
+/// rather than refusing (issue #7660). The query itself is not logged: it can
+/// carry credentials.
+fn warn_ignored_clickhouse_url_components(url: &Url) {
+    let has_query = url.query().is_some_and(|query| !query.is_empty());
+    let has_fragment = url.fragment().is_some_and(|fragment| !fragment.is_empty());
+    if has_query || has_fragment {
+        warn!(
+            plugin = PLUGIN_NAME,
+            "{PLUGIN_NAME}: the query string and fragment of `clickhouse.url` are ignored; \
+             set ClickHouse INSERT settings in `clickhouse.insert_query_params` instead \
+             (deprecated: a future release will refuse them)"
+        );
+    }
 }
 
 fn parse_clickhouse_url(raw: &str) -> Result<Url, String> {
