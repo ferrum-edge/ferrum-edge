@@ -37,7 +37,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   route namespaces still govern attachment, Secret / ReferenceGrant resolution
   and status. Host-overlap arbitration now compares such a route against the
   Gateway namespace's route table, as it already did for a same-namespace
-  ListenerSet.
+  ListenerSet. A `RequestRedirect` without a port now takes the port of the
+  listener each proxy serves, so a route attached to listeners on two ports in
+  one namespace no longer drops the port from both redirects.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
