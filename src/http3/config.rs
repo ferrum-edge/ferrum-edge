@@ -502,7 +502,26 @@ pub struct H3BackendTransportParams {
     /// negotiates the MINIMUM of the two endpoints' values — no larger
     /// configured timeout could ever take effect.
     pub max_idle_timeout: Option<quinn::IdleTimeout>,
+    /// QUIC keep-alive (PING) interval for backend connections (issue #7856).
+    ///
+    /// QUIC's idle timer runs on packets, not on open streams (RFC 9000
+    /// §10.1): a connection whose only stream is waiting for a slow response
+    /// head or for the next SSE event sends nothing, so without PINGs both
+    /// ends close it as idle after `min(gateway, backend)` idle timeout,
+    /// whatever `backend_read_timeout_ms` allows. A third of the configured
+    /// idle timeout, capped at [`H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL`] so a
+    /// backend that negotiates a shorter idle timeout is still kept alive;
+    /// the cap alone when the idle timer is disabled (`0`), since the backend
+    /// may still run its own. quinn does not expose the negotiated idle
+    /// timeout per connection, so a backend that advertises one at or below
+    /// the cap can still close a silent connection between PINGs. Unused
+    /// pooled connections are retired by the pool's own idle eviction
+    /// (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`).
+    pub keep_alive_interval: Duration,
 }
+
+/// Upper bound of the backend QUIC keep-alive interval (issue #7856).
+pub const H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL: Duration = Duration::from_secs(5);
 
 impl H3BackendTransportParams {
     /// Derive the backend transport parameters from the H3 configuration.
@@ -533,6 +552,11 @@ impl H3BackendTransportParams {
             ),
             send_window: cfg.backend_send_window,
             max_idle_timeout,
+            keep_alive_interval: if cfg.idle_timeout.is_zero() {
+                H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL
+            } else {
+                (cfg.idle_timeout / 3).min(H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL)
+            },
         })
     }
 
@@ -543,6 +567,7 @@ impl H3BackendTransportParams {
         transport_config.receive_window(self.receive_window);
         transport_config.send_window(self.send_window);
         transport_config.max_idle_timeout(self.max_idle_timeout);
+        transport_config.keep_alive_interval(Some(self.keep_alive_interval));
         disable_quic_datagrams(transport_config);
     }
 }

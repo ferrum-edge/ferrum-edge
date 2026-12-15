@@ -145,6 +145,11 @@ fn create_http3_test_proxy() -> Proxy {
     }
 }
 
+// Backend QUIC keep-alive against the idle timeout (issue #7856). A
+// submodule so the existing `http3_integration_tests` shard filter runs it.
+#[path = "http3_backend_client/keep_alive_tests.rs"]
+mod backend_keep_alive;
+
 /// Create a test gateway configuration with HTTP/3
 fn create_http3_test_gateway_config() -> GatewayConfig {
     GatewayConfig {
