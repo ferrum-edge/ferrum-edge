@@ -393,6 +393,19 @@ fn binary_frames_are_complete(data: &[u8], trailer_frame_allowed: bool) -> bool 
     frames > 0
 }
 
+/// [`binary_frames_are_complete`] with a trailer frame allowed, for the
+/// text-mode parity test in `_test_support`.
+#[doc(hidden)]
+pub(crate) fn grpc_web_binary_frames_are_complete_for_test(data: &[u8]) -> bool {
+    binary_frames_are_complete(data, true)
+}
+
+/// The incremental text-mode frame check, for the same parity test.
+#[doc(hidden)]
+pub(crate) fn grpc_web_text_frames_are_complete_for_test(data: &[u8]) -> bool {
+    bytes_are_grpc_web_text_frames(data)
+}
+
 /// Validate the complete backend-bound gRPC-Web request envelope.
 ///
 /// Request bodies may contain one or more native gRPC DATA frames. By the time
@@ -873,16 +886,140 @@ fn validated_request_trailer_map(trailers: Vec<(String, String)>) -> Option<http
 /// that base64-decodes to valid frames is not a JSON document a field rule could
 /// have redacted.
 ///
-/// The encoding is decoded segment-wise by [`decode_grpc_web_text_body`] because
-/// a text-mode producer may flush — and therefore pad — at frame or chunk
-/// boundaries, so in-stream `=` is valid rather than a defect.
+/// The encoding is walked segment-wise, with the same grammar as
+/// [`decode_grpc_web_text_body`], because a text-mode producer may flush — and
+/// therefore pad — at frame or chunk boundaries, so in-stream `=` is valid
+/// rather than a defect.
 ///
 /// Reachable ONLY through [`GrpcFramingRepresentation::WebText`]. A native or
 /// binary gRPC-Web response body is not base64, so base64-shaped bytes there are
 /// an unprovable representation rather than framing.
+///
+/// The check never materializes the decoded body: each base64 segment is decoded
+/// a bounded chunk at a time into a stack buffer and fed to an incremental copy
+/// of the [`binary_frames_are_complete`] grammar (issue #7811). Decoding the
+/// whole body first allocated three quarters of its size outside any buffer
+/// budget just to answer yes or no.
 fn bytes_are_grpc_web_text_frames(data: &[u8]) -> bool {
-    decode_grpc_web_text_body(data)
-        .is_some_and(|decoded| binary_frames_are_complete(&decoded, true))
+    let mut frames = IncrementalFrameGrammar::new(true);
+    let mut chunk_out = [0u8; GRPC_WEB_TEXT_VALIDATE_CHUNK / 4 * 3];
+    let walked = walk_grpc_web_text_segments(data, |segment| {
+        for chunk in segment.chunks(GRPC_WEB_TEXT_VALIDATE_CHUNK) {
+            let decoded_len = BASE64.decode_slice(chunk, &mut chunk_out).ok()?;
+            if !frames.feed(chunk_out.get(..decoded_len)?) {
+                return None;
+            }
+        }
+        Some(())
+    });
+    walked.is_some() && frames.is_complete()
+}
+
+/// Base64 characters decoded per step by [`bytes_are_grpc_web_text_frames`].
+/// A multiple of four, so every chunk but a segment's last is whole unpadded
+/// groups and decodes exactly as the same bytes would inside the segment.
+const GRPC_WEB_TEXT_VALIDATE_CHUNK: usize = 4096;
+
+/// [`binary_frames_are_complete`] over input that arrives in pieces.
+///
+/// Same grammar and verdicts: every frame needs a flag byte the mode admits and
+/// a length that the remaining bytes cover, a trailer frame must be the final
+/// byte of input, and at least one frame is required. `feed` answers `false` as
+/// soon as the bytes seen so far can no longer be a valid sequence.
+struct IncrementalFrameGrammar {
+    trailer_frame_allowed: bool,
+    header: [u8; 5],
+    header_len: usize,
+    /// Payload bytes still owed by the current frame, once its header is read.
+    payload_remaining: Option<u64>,
+    current_is_trailer: bool,
+    frames: usize,
+    /// A trailer frame completed: nothing may follow it.
+    terminated: bool,
+}
+
+impl IncrementalFrameGrammar {
+    fn new(trailer_frame_allowed: bool) -> Self {
+        Self {
+            trailer_frame_allowed,
+            header: [0; 5],
+            header_len: 0,
+            payload_remaining: None,
+            current_is_trailer: false,
+            frames: 0,
+            terminated: false,
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            if self.terminated {
+                return false;
+            }
+            match self.payload_remaining {
+                Some(remaining) => {
+                    let available = bytes.len() as u64;
+                    let take = remaining.min(available);
+                    // `take <= bytes.len()`, so the conversion cannot fail.
+                    let take_usize = usize::try_from(take).unwrap_or(bytes.len());
+                    bytes = &bytes[take_usize..];
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.finish_frame();
+                    } else {
+                        self.payload_remaining = Some(left);
+                    }
+                }
+                None => {
+                    let need = 5 - self.header_len;
+                    let take = need.min(bytes.len());
+                    self.header[self.header_len..self.header_len + take]
+                        .copy_from_slice(&bytes[..take]);
+                    self.header_len += take;
+                    bytes = &bytes[take..];
+                    if self.header_len < 5 {
+                        continue;
+                    }
+                    let is_trailer = match self.header[0] {
+                        GRPC_FRAME_DATA | GRPC_FRAME_DATA_COMPRESSED => false,
+                        GRPC_FRAME_TRAILER | GRPC_FRAME_TRAILER_COMPRESSED => true,
+                        _ => return false,
+                    };
+                    if is_trailer && !self.trailer_frame_allowed {
+                        return false;
+                    }
+                    let length = u32::from_be_bytes([
+                        self.header[1],
+                        self.header[2],
+                        self.header[3],
+                        self.header[4],
+                    ]);
+                    self.header_len = 0;
+                    self.current_is_trailer = is_trailer;
+                    if length == 0 {
+                        self.finish_frame();
+                    } else {
+                        self.payload_remaining = Some(u64::from(length));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_frame(&mut self) {
+        self.payload_remaining = None;
+        self.frames += 1;
+        if self.current_is_trailer {
+            self.terminated = true;
+        }
+    }
+
+    /// Whether the input fed so far ends exactly on a frame boundary after at
+    /// least one frame.
+    fn is_complete(&self) -> bool {
+        self.frames > 0 && self.header_len == 0 && self.payload_remaining.is_none()
+    }
 }
 
 fn is_base64_alphabet(byte: u8) -> bool {
@@ -920,6 +1057,28 @@ pub(crate) fn decode_grpc_web_text_body(data: &[u8]) -> Option<Vec<u8>> {
     // per-segment allocation — only the linear decode itself.
     let mut decoded = vec![0u8; data.len() / 4 * 3];
     let mut written = 0usize;
+    walk_grpc_web_text_segments(data, |segment| {
+        written = decode_grpc_web_text_segment(segment, &mut decoded, written)?;
+        Some(())
+    })?;
+    decoded.truncate(written);
+    Some(decoded)
+}
+
+/// Split a gRPC-Web text body into its independently padded base64 segments,
+/// calling `on_segment` with each in order, or `None` when the bytes are not a
+/// total parse (see [`decode_grpc_web_text_body`] for the grammar) or
+/// `on_segment` refuses one.
+///
+/// The structural checks run here; `on_segment` is responsible for decoding the
+/// segment and surfaces a decode failure as `None`.
+fn walk_grpc_web_text_segments(
+    data: &[u8],
+    mut on_segment: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    if data.is_empty() || !data.len().is_multiple_of(4) {
+        return None;
+    }
     let mut segment_start = 0usize;
     let mut pos = 0usize;
     while pos < data.len() {
@@ -940,16 +1099,14 @@ pub(crate) fn decode_grpc_web_text_body(data: &[u8]) -> Option<Vec<u8>> {
         if padded {
             // Padding closes this flush. Decode it on its own so the next group,
             // if any, is read as a fresh segment rather than as trailing garbage.
-            written =
-                decode_grpc_web_text_segment(&data[segment_start..pos], &mut decoded, written)?;
+            on_segment(&data[segment_start..pos])?;
             segment_start = pos;
         }
     }
     if segment_start < data.len() {
-        written = decode_grpc_web_text_segment(&data[segment_start..], &mut decoded, written)?;
+        on_segment(&data[segment_start..])?;
     }
-    decoded.truncate(written);
-    Some(decoded)
+    Some(())
 }
 
 /// Decode one base64 segment into `output[written..]`, returning the new
@@ -4985,17 +5142,24 @@ impl Plugin for GrpcWebPlugin {
                     };
                     ctx.grpc_web_request_trailers = staged;
                 }
-                Some(framed[..data_end].to_vec())
+                Some(data_end)
             }
             None => None,
         };
         // `framed` borrows `decoded`; that borrow ends above so the text-mode
         // decode can be moved out below.
-        let output = match stripped {
-            Some(output) => output,
+        let output = match (stripped, decoded) {
+            // Text mode: drop the trailer frame from the decoded buffer in place
+            // rather than copying its message frames into a second buffer that
+            // nothing charges until the transform returns (issue #7811).
+            (Some(data_end), Some(mut decoded)) => {
+                decoded.truncate(data_end);
+                decoded
+            }
+            (Some(data_end), None) => body.get(..data_end)?.to_vec(),
             // Nothing to strip: forward the decoded bytes in text mode, and
             // leave a binary body untouched.
-            None => decoded?,
+            (None, decoded) => decoded?,
         };
 
         ctx.metadata.insert(

@@ -5889,3 +5889,107 @@ async fn buffered_translation_keeps_data_frames_with_high_payload_bytes() {
         &mut ctx
     ));
 }
+
+// ── Text-mode representation check without a whole-body decode (issue #7811) ──
+
+/// The text-mode representation check decodes and parses in bounded chunks
+/// instead of materializing the decoded body. It must answer exactly what the
+/// whole-body reference (decode, then parse the binary grammar) answers, for
+/// valid bodies, every truncation of them, and the shapes the grammar refuses.
+#[test]
+fn text_mode_frame_check_matches_the_whole_body_reference() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use ferrum_edge::_test_support::grpc_web_text_frames_verdicts_for_test as verdicts;
+
+    fn frame(flag: u8, len: usize, fill: u8) -> Vec<u8> {
+        let mut out = vec![flag];
+        out.extend_from_slice(&(len as u32).to_be_bytes());
+        out.extend(std::iter::repeat_n(fill, len));
+        out
+    }
+    fn concat(parts: &[Vec<u8>]) -> Vec<u8> {
+        parts.concat()
+    }
+
+    let big = 9_000; // spans several 3 KiB decode chunks
+    let bodies: Vec<Vec<u8>> = vec![
+        frame(0x00, 0, 0),
+        frame(0x00, 5, b'a'),
+        frame(0x01, big, b'b'),
+        concat(&[frame(0x00, 3, b'c'), frame(0x80, 20, b'd')]),
+        concat(&[frame(0x00, big, b'e'), frame(0x81, 0, 0)]),
+        concat(&[
+            frame(0x00, 1, b'f'),
+            frame(0x00, big, b'g'),
+            frame(0x80, 7, b'h'),
+        ]),
+        frame(0x80, 4, b'i'),
+        // A trailer that is not last.
+        concat(&[frame(0x80, 2, b'j'), frame(0x00, 2, b'k')]),
+        // Two trailers.
+        concat(&[frame(0x80, 2, b'l'), frame(0x80, 2, b'm')]),
+        // Undefined flag.
+        frame(0x02, 3, b'n'),
+        // Declared length beyond the body.
+        {
+            let mut f = frame(0x00, 10, b'o');
+            f.truncate(12);
+            f
+        },
+    ];
+
+    let mut cases: Vec<Vec<u8>> = Vec::new();
+    for body in &bodies {
+        // One padded run.
+        cases.push(STANDARD.encode(body).into_bytes());
+        // Each byte its own flush: maximal interior padding.
+        cases.push(
+            body.iter()
+                .flat_map(|byte| STANDARD.encode([*byte]).into_bytes())
+                .collect(),
+        );
+        // A flush at every frame-ish boundary of 7 bytes.
+        cases.push(
+            body.chunks(7)
+                .flat_map(|chunk| STANDARD.encode(chunk).into_bytes())
+                .collect(),
+        );
+        // Truncations at whole groups, and one that is not a multiple of four.
+        let encoded = STANDARD.encode(body).into_bytes();
+        for cut in [4usize, 8, 4096, 4100, 8192] {
+            if cut < encoded.len() {
+                cases.push(encoded[..cut].to_vec());
+            }
+        }
+        if encoded.len() > 1 {
+            cases.push(encoded[..encoded.len() - 1].to_vec());
+        }
+        // Trailing bytes after the body.
+        let mut extra = body.clone();
+        extra.push(0);
+        cases.push(STANDARD.encode(&extra).into_bytes());
+    }
+    cases.push(Vec::new());
+    cases.push(b"{\"a\":1}".to_vec());
+    cases.push(b"AA=B".to_vec());
+    cases.push(b"AAAA====".to_vec());
+    // Non-canonical trailing bits in a padded group.
+    cases.push(b"AB==".to_vec());
+
+    let mut accepted = 0;
+    for case in &cases {
+        let (streamed, reference) = verdicts(case);
+        assert_eq!(
+            streamed,
+            reference,
+            "text-mode check disagrees with the whole-body reference for {:?}",
+            String::from_utf8_lossy(&case[..case.len().min(64)])
+        );
+        accepted += usize::from(reference);
+    }
+    assert!(
+        accepted >= 15,
+        "the case set must exercise accepting bodies too"
+    );
+}

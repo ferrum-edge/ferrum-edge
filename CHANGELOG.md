@@ -26,6 +26,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **gRPC-Web text bodies are no longer decoded into uncharged copies just to
+  classify them (#7811).** The text-mode representation check that response
+  body rules run decoded the whole base64 body into a new buffer to answer
+  yes or no; it now decodes and parses the frames in fixed-size chunks with
+  no body-sized allocation. The request translation no longer copies the
+  decoded message frames into a second buffer when it strips a trailer frame:
+  it truncates the decoded buffer in place, which the buffered-request charge
+  then covers.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
