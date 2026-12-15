@@ -1173,6 +1173,20 @@ async fn a_grpc_web_text_decode_the_budget_refuses_is_a_capacity_terminal() {
         Some("grpc_decode_capacity")
     );
 
+    // An observing JSON-path rule reports no hit on the undecoded messages.
+    let mut json_path_monitor = json_path_bio_rule();
+    json_path_monitor["mode"] = json!("monitor");
+    let mut json_path_monitor = waf(json_path_monitor).unwrap();
+    bind_waf_grpc_decode_budget_for_test(&mut json_path_monitor, probe);
+    let (result, request) =
+        final_request_body(&json_path_monitor, "POST", &headers, clean.as_bytes()).await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert_eq!(meta(&request, "waf.rule_hits"), None);
+    assert_eq!(
+        meta(&request, "waf.body_uninspected"),
+        Some("grpc_decode_capacity")
+    );
+
     // Response bodies are charged the same way.
     let mut response_plugin = waf(enforcing_response_rule()).unwrap();
     bind_waf_grpc_decode_budget_for_test(&mut response_plugin, probe);

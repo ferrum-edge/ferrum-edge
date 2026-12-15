@@ -1068,11 +1068,12 @@ impl Waf {
         Err(self.reject())
     }
 
-    /// A gRPC-Web text decode the budget refused, under an enforcing body
-    /// policy, is answered BEFORE the scan with the capacity terminal. The scan
-    /// would read the undecoded body as unreadable messages, and a JSON-path
-    /// rule failing closed on them would turn gateway memory pressure into a
-    /// WAF block of a clean body.
+    /// A gRPC-Web text decode the budget refused is decided BEFORE the scan:
+    /// an enforcing body policy answers with the capacity terminal, any other
+    /// records `grpc_decode_capacity` and passes. Nothing was decoded, so the
+    /// scan would only read the undecoded body as unreadable messages, and a
+    /// JSON-path rule reporting them would turn gateway memory pressure into a
+    /// WAF block (enforcing) or a false hit (observing) on a clean body.
     fn grpc_decode_capacity_terminal(
         &self,
         ctx: &mut RequestContext,
@@ -1080,13 +1081,15 @@ impl Waf {
         grpc_messages: Option<&grpc::GrpcMessages<'_>>,
     ) -> Option<PluginResult> {
         let reason = grpc_messages?.uninspectable()?;
-        if reason != grpc::GrpcUninspectable::DecodeCapacity
-            || !self.has_enforcing_body_policy(direction, ctx)
-        {
+        if reason != grpc::GrpcUninspectable::DecodeCapacity {
             return None;
         }
-        self.decide_uninspectable_grpc_body(ctx, direction, reason)
-            .err()
+        Some(
+            match self.decide_uninspectable_grpc_body(ctx, direction, reason) {
+                Ok(()) => PluginResult::Continue,
+                Err(refusal) => refusal,
+            },
+        )
     }
 
     /// Apply the uninspectable-gRPC decision AFTER the scan: hits always
