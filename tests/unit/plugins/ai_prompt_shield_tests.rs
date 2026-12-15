@@ -6798,8 +6798,9 @@ async fn wide_json_led_by_unicode_whitespace_is_judged_as_json() {
     let plugin = AiPromptShield::new(&json!({"action": "reject", "patterns": ["email"]})).unwrap();
     let document = r#"{"prompt":"alice@example.com"}"#;
     for whitespace in [
-        '\u{00A0}', '\u{0085}', '\u{1680}', '\u{2001}', '\u{2004}', '\u{2008}', '\u{2028}',
-        '\u{2029}', '\u{205F}', '\u{3000}',
+        '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2028}', '\u{2029}', '\u{205F}',
+        '\u{3000}',
     ] {
         let text = format!("{whitespace}{document}");
         for body in [
@@ -6814,6 +6815,24 @@ async fn wide_json_led_by_unicode_whitespace_is_judged_as_json() {
                 Some("application/grpc-web+json"),
                 Some("application/json"),
             ] {
+                if let Ok(utf8_body) = std::str::from_utf8(&body) {
+                    let mut ctx = create_test_context();
+                    ctx.method = "POST".to_string();
+                    ctx.metadata
+                        .insert("request_body".to_string(), utf8_body.to_string());
+                    ctx.metadata.insert(
+                        "request_body_size_bytes".to_string(),
+                        body.len().to_string(),
+                    );
+                    let mut headers = optional_content_type_headers(content_type);
+                    assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+                    assert_eq!(
+                        shield_metadata(&ctx, "ai_shield_rejected"),
+                        Some("malformed_json"),
+                        "before_proxy U+{:04X} {content_type:?}",
+                        u32::from(whitespace)
+                    );
+                }
                 let mut ctx = create_test_context();
                 ctx.method = "POST".to_string();
                 let headers = optional_content_type_headers(content_type);
@@ -6830,7 +6849,26 @@ async fn wide_json_led_by_unicode_whitespace_is_judged_as_json() {
                     u32::from(whitespace)
                 );
             }
-            // A declared UTF-16 charset is refused before any parse.
+            // A declared UTF-16 charset is refused before any parse (in both
+            // `before_proxy` when valid UTF-8 and the final hook).
+            if let Ok(utf8_body) = std::str::from_utf8(&body) {
+                let mut ctx = create_test_context();
+                ctx.method = "POST".to_string();
+                ctx.metadata
+                    .insert("request_body".to_string(), utf8_body.to_string());
+                ctx.metadata.insert(
+                    "request_body_size_bytes".to_string(),
+                    body.len().to_string(),
+                );
+                let mut headers = optional_content_type_headers(Some(
+                    "application/grpc-web+json; charset=utf-16",
+                ));
+                assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+                assert_eq!(
+                    shield_metadata(&ctx, "ai_shield_rejected"),
+                    Some("unsupported_charset")
+                );
+            }
             let mut ctx = create_test_context();
             ctx.method = "POST".to_string();
             let headers =

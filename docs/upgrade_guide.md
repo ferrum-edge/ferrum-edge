@@ -65,15 +65,16 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
 - Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
   are judged as JSON and refused when they do not parse.
 
-**Native gRPC with a `+json` subtype.** On a route with `ai_request_guard`, a
-request labelled `application/grpc+json` is no longer skipped. The guard
-buffers it (bidirectional streams included), requires the body to be a complete sequence of uncompressed gRPC
-frames, and applies the policy to each message. A body that is not a valid
-frame sequence is refused with `malformed_grpc_frames`, a compressed message
-with `compressed_grpc_message`; the proxy returns these to gRPC clients as
-`INVALID_ARGUMENT`. `clamp` and `default` rules cannot rewrite a framed message
-and refuse it instead. Protobuf gRPC (`application/grpc`,
-`application/grpc+proto`) stays out of scope.
+**Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
+requests are no longer skipped. The guard buffers them (bidirectional streams
+included) and requires the body to be a complete sequence of native gRPC DATA
+frames (`malformed_grpc_frames` otherwise, returned to gRPC clients as
+`INVALID_ARGUMENT`). Under `application/grpc+json`, frames must be uncompressed
+(`compressed_grpc_message` otherwise), each message is evaluated as a JSON
+request, and `clamp` and `default` rules refuse a message that needs a rewrite
+instead of rewriting it. Under `application/grpc` and `application/grpc+proto`,
+genuine protobuf frames pass untouched while bare JSON or framed bytes that
+read as JSON fail closed.
 
 **What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
 To keep passing bodies the plugins cannot inspect, set

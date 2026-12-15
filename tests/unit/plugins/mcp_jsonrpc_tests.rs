@@ -258,7 +258,9 @@ fn lenient_tool_call_prefilter_flags_encodings_comments_and_json5_whitespace() {
     // a NUL nor an ASCII whitespace byte (U+3000 in UTF-16LE is `00 30`): a
     // decoder that skips NULs and Unicode whitespace reads the call.
     for whitespace in [
-        '\u{a0}', '\u{85}', '\u{1680}', '\u{2001}', '\u{2028}', '\u{205f}', '\u{3000}',
+        '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2028}', '\u{2029}', '\u{205F}',
+        '\u{3000}',
     ] {
         let mut nul_led = vec![0u8];
         nul_led.extend(format!("{whitespace}{call}").into_bytes());
