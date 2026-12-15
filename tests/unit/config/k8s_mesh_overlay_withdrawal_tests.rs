@@ -38,11 +38,11 @@ use ferrum_edge::config_sources::k8s::{
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
-    MeshConfig, MeshCorsOriginMatch, MeshCorsPolicy, MeshDestinationRule, MeshPolicy,
-    MeshProxyConfig, MeshRequestAuthentication, MeshService, MeshSidecar, MeshTelemetryConfig,
-    MeshTelemetryResource, MeshVirtualServiceCorsPolicy, MeshVirtualServiceHttpRoutes,
-    MeshWaypointBinding, MtlsMode, OutboundTrafficPolicy, PeerAuthentication, PolicyScope,
-    ServiceEntry, Workload, WorkloadSelector,
+    MeshConfig, MeshCorsOriginMatch, MeshCorsPolicy, MeshDestinationRule, MeshExtAuthzProvider,
+    MeshPolicy, MeshProxyConfig, MeshRequestAuthentication, MeshService, MeshSidecar,
+    MeshTelemetryConfig, MeshTelemetryResource, MeshVirtualServiceCorsPolicy,
+    MeshVirtualServiceHttpRoutes, MeshWaypointBinding, MtlsMode, OutboundTrafficPolicy,
+    PeerAuthentication, PolicyScope, ServiceEntry, Workload, WorkloadSelector,
 };
 use serde_json::{Value, json};
 
@@ -896,6 +896,157 @@ fn mesh_config_outbound_traffic_policy_reaches_the_composed_mesh_and_is_withdraw
     );
 }
 
+// ── Root-namespace ext-authz providers ───────────────────────────────────
+
+/// The root-namespace `istio` ConfigMap declaring one HTTP ext-authz provider.
+fn ext_authz_mesh_config_map() -> K8sObject {
+    object(
+        "v1",
+        "ConfigMap",
+        "istio-system",
+        "istio",
+        json!({ "data": { "mesh": r#"
+extensionProviders:
+- name: lab-authz
+  envoyExtAuthzHttp:
+    service: ext-authz.istio-system.svc.cluster.local
+    port: 8000
+    scheme: https
+"# } }),
+    )
+}
+
+/// An `action: CUSTOM` AuthorizationPolicy delegating `/admin` to `lab-authz`.
+fn custom_authorization_policy(namespace: &str) -> K8sObject {
+    object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        namespace,
+        "delegate-admin",
+        json!({
+            "action": "CUSTOM",
+            "provider": {"name": "lab-authz"},
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    )
+}
+
+/// A non-Kubernetes (native / file) ext-authz provider for the base layer.
+fn base_ext_authz_provider(name: &str, service: &str) -> MeshExtAuthzProvider {
+    serde_json::from_value(json!({
+        "name": name,
+        "service": service,
+        "port": 9000,
+        "tls": true,
+        "timeout_ms": 500,
+        "status_on_error": 403
+    }))
+    .expect("valid ext-authz provider fixture")
+}
+
+fn provider_names(mesh: &MeshConfig) -> Vec<&str> {
+    mesh.ext_authz_providers
+        .iter()
+        .map(|provider| provider.name.as_str())
+        .collect()
+}
+
+fn unbound_custom_errors(mesh: &MeshConfig) -> Vec<String> {
+    mesh.validate()
+        .into_iter()
+        .filter(|error| error.contains("not declared in meshConfig.extensionProviders"))
+        .collect()
+}
+
+#[test]
+fn kubernetes_custom_policy_provider_reaches_the_published_mesh() {
+    // A CUSTOM policy is published only together with the provider it binds:
+    // the data plane refuses (and keeps its previous slice for) any slice whose
+    // CUSTOM rule names a provider the slice does not carry, which would leave
+    // the delegation unenforced and freeze every later policy change.
+    let translation = authoritative_translation(&[
+        ext_authz_mesh_config_map(),
+        custom_authorization_policy("default"),
+    ]);
+    assert_eq!(
+        provider_names(mesh_of(&translation)),
+        vec!["lab-authz"],
+        "precondition: the translator binds the root-namespace provider"
+    );
+    let managed = managed(&["default", "istio-system"]);
+
+    let published = merge_k8s_translation(&GatewayConfig::default(), &translation, &managed);
+
+    let mesh = mesh_of(&published);
+    assert!(
+        mesh.mesh_policies
+            .iter()
+            .any(|policy| policy.name == "delegate-admin"),
+        "the CUSTOM policy is published"
+    );
+    assert_eq!(
+        provider_names(mesh),
+        vec!["lab-authz"],
+        "the provider the CUSTOM policy binds must be published with it"
+    );
+    assert_eq!(
+        unbound_custom_errors(mesh),
+        Vec::<String>::new(),
+        "the published mesh must never carry an unbound CUSTOM policy"
+    );
+
+    let withdrawn = merge_k8s_translation(&published, &authoritative_empty_translation(), &managed);
+    assert!(
+        withdrawn
+            .mesh
+            .as_deref()
+            .is_none_or(|mesh| mesh.ext_authz_providers.is_empty()),
+        "withdrawing the CUSTOM policy withdraws the Kubernetes-bound provider"
+    );
+}
+
+#[test]
+fn kubernetes_ext_authz_providers_layer_by_name_over_another_sources_providers() {
+    let base = other_source_config(MeshConfig {
+        ext_authz_providers: vec![
+            base_ext_authz_provider("file-authz", "file-authz.example.internal"),
+            base_ext_authz_provider("lab-authz", "stale.example.internal"),
+        ],
+        ..MeshConfig::default()
+    });
+    let managed = managed(&["default", "istio-system"]);
+    let translation = authoritative_translation(&[
+        ext_authz_mesh_config_map(),
+        custom_authorization_policy("default"),
+    ]);
+
+    let published = merge_k8s_translation(&base, &translation, &managed);
+
+    let mesh = mesh_of(&published);
+    assert_eq!(
+        provider_names(mesh),
+        vec!["file-authz", "lab-authz"],
+        "another source's provider survives and a same-named one is replaced, never duplicated"
+    );
+    let lab = mesh
+        .ext_authz_providers
+        .iter()
+        .find(|provider| provider.name == "lab-authz")
+        .expect("Kubernetes provider published");
+    assert_eq!(
+        lab.service, "ext-authz.istio-system.svc.cluster.local",
+        "Kubernetes wins a same-name collision while its overlay is present"
+    );
+    assert_eq!(unbound_custom_errors(mesh), Vec::<String>::new());
+
+    let withdrawn = merge_k8s_translation(&published, &authoritative_empty_translation(), &managed);
+    assert_eq!(
+        mesh_of(&withdrawn).ext_authz_providers,
+        mesh_of(&base).ext_authz_providers,
+        "a Kubernetes withdrawal restores the base providers exactly"
+    );
+}
+
 // ── Watch-scope shrink ────────────────────────────────────────────────────
 
 #[test]
@@ -1700,17 +1851,20 @@ fn mesh_config_fields_are_accounted_for_in_overlay_ownership() {
         proxy_configs: _,
         sidecars: _,
         waypoint_bindings: _,
-        // Mesh-global blocks: not namespaced collections, so the Kubernetes
-        // overlay never layers or withdraws them by object identity.
-        // `ext_authz_providers` is root-namespace meshConfig state (issue
-        // #3235), and `outbound_traffic_policy` is read from the same
-        // ConfigMap and layered by `merge_k8s_mesh_overlay` itself (issue
-        // #7808); the rest are never produced by the Kubernetes translator.
+        // Root-namespace meshConfig ext-authz providers (issue #3235): not a
+        // namespaced collection, but the Kubernetes translator DOES produce
+        // them for admitted CUSTOM policies, so `overlay_objects_from` layers
+        // them keyed by provider name (covered by the ext-authz tests above).
+        ext_authz_providers: _,
+        // Mesh-global blocks: not namespaced collections, so the overlay never
+        // layers or withdraws them by object identity. `outbound_traffic_policy`
+        // is read from the root-namespace `istio` ConfigMap and layered by
+        // `merge_k8s_mesh_overlay` itself (issue #7808); the rest are never
+        // produced by the Kubernetes translator.
         trust_bundles: _,
         multi_cluster: _,
         outbound_traffic_policy: _,
         extension_configs: _,
-        ext_authz_providers: _,
         // Runtime-only back-projections: derived per slice, never source-owned,
         // always default on a control-plane snapshot.
         node_waypoint_assertors: _,

@@ -7443,7 +7443,15 @@ impl MeshConfig {
     /// from the retained base layer, so an empty overlay simply yields the
     /// base again and the shadowed base object is restored.
     ///
-    /// Mesh-global blocks (`trust_bundles`, `multi_cluster`,
+    /// Root-namespace `meshConfig.extensionProviders` (`ext_authz_providers`)
+    /// ARE produced by the Kubernetes translator: it publishes every provider
+    /// an admitted `action: CUSTOM` AuthorizationPolicy binds. They are layered
+    /// keyed by provider name (an overlay provider shadows a same-named base
+    /// one), because dropping them here would publish CUSTOM policies whose
+    /// provider never reaches the data plane, which refuses every such slice
+    /// and keeps enforcing its previous policy set.
+    ///
+    /// The other mesh-global blocks (`trust_bundles`, `multi_cluster`,
     /// `outbound_traffic_policy`, `extension_configs`, `istio_root_namespace`)
     /// are NOT namespaced objects and are never layered here. The Kubernetes
     /// merge handles the two it translates (`istio_root_namespace`, and
@@ -7478,6 +7486,7 @@ impl MeshConfig {
         overlay_ns(&mut self.proxy_configs, &overlay.proxy_configs);
         overlay_ns(&mut self.sidecars, &overlay.sidecars);
         overlay_ns(&mut self.waypoint_bindings, &overlay.waypoint_bindings);
+        overlay_ext_authz_providers(&mut self.ext_authz_providers, &overlay.ext_authz_providers);
     }
 
     /// `true` when this config carries nothing beyond its root namespace.
@@ -7546,6 +7555,27 @@ fn overlay_ns<T: MeshNamespacedObject + Clone>(base: &mut Vec<T>, overlay: &[T])
     }
     let shadowed: HashSet<(String, String)> = overlay.iter().map(owned_identity).collect();
     base.retain(|item| !shadowed.contains(&owned_identity(item)));
+    base.extend(overlay.iter().cloned());
+}
+
+/// Layer the Kubernetes translation's ext-authz providers onto the base,
+/// keyed by provider name: a base provider whose name an overlay provider also
+/// declares is replaced, so the composed set never carries two definitions of
+/// one name. Withdrawal works like every other overlay collection: the caller
+/// recomposes from the retained base, so a provider no longer bound by any
+/// Kubernetes CUSTOM policy simply disappears.
+fn overlay_ext_authz_providers(
+    base: &mut Vec<MeshExtAuthzProvider>,
+    overlay: &[MeshExtAuthzProvider],
+) {
+    if overlay.is_empty() {
+        return;
+    }
+    let shadowed: HashSet<&str> = overlay
+        .iter()
+        .map(|provider| provider.name.as_str())
+        .collect();
+    base.retain(|provider| !shadowed.contains(provider.name.as_str()));
     base.extend(overlay.iter().cloned());
 }
 

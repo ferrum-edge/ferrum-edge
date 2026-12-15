@@ -1080,3 +1080,7 @@ mod app_probe_rewrite {
         );
     }
 }
+
+// Startup-posture adoption predicates for the sidecar topology; kept in this
+// module so they run in its integration shard.
+mod startup_posture;
