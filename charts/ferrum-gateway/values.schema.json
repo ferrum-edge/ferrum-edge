@@ -118,7 +118,7 @@
         "requireNamespaceClaim": { "type": "boolean" },
         "jwtSecret": {
           "type": "object",
-          "description": "Required in database/cp/dp unless supplied by secretFileMounts name=FERRUM_ADMIN_JWT_SECRET.",
+          "description": "Required in database/cp unless supplied by secretFileMounts name=FERRUM_ADMIN_JWT_SECRET. Optional in file/dp (random read-only secret when unset); a dp must never receive a control plane's admin secret.",
           "additionalProperties": false,
           "properties": {
             "value": { "type": "string", "minLength": 32 },

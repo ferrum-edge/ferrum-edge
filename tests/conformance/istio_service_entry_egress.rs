@@ -237,6 +237,86 @@ fn se_http_egress_materializes() {
     );
 }
 
+fn destination_rule(name: &str, spec: Value) -> K8sObject {
+    K8sObject {
+        api_version: "networking.istio.io/v1beta1".to_string(),
+        kind: "DestinationRule".to_string(),
+        metadata: K8sMetadata {
+            name: name.to_string(),
+            namespace: "default".to_string(),
+            ..K8sMetadata::default()
+        },
+        spec,
+        status: Value::Object(serde_json::Map::new()),
+    }
+}
+
+/// A DestinationRule for `host` with a top-level `trafficPolicy.tls.mode`.
+fn tls_mode_rule(host: &str, mode: &str) -> K8sObject {
+    destination_rule(
+        "api-tls",
+        json!({
+            "host": host,
+            "trafficPolicy": {"tls": {"mode": mode}}
+        }),
+    )
+}
+
+/// The backend scheme of the egress proxy materialized for `host` from
+/// `objects`.
+fn egress_scheme_for_host(objects: &[K8sObject], host: &str) -> Option<BackendScheme> {
+    let translation = translate_k8s_objects(objects, options()).expect("translation succeeds");
+    let prepared = prepare_gateway_config_via_mesh_slice(translation.config, &egress_runtime())
+        .expect("mesh apply");
+    prepared
+        .proxies
+        .iter()
+        .find(|p| p.id.starts_with("mesh-egress") && p.hosts.iter().any(|h| h == host))
+        .expect("HTTP-family egress proxy materialized")
+        .backend_scheme
+}
+
+/// An Istio `protocol: HTTPS` port translates as `TLS`: the gateway always
+/// originates verified TLS to it, and a DestinationRule `DISABLE` does not
+/// downgrade it to plaintext.
+#[test]
+fn se_https_egress_always_originates_tls() {
+    register_feature!(
+        category = CATEGORY,
+        feature = "HTTPS ServiceEntry port → TLS origination",
+        status = Status::Supported,
+        notes = "protocol: HTTPS is classified like TLS (as the Kubernetes Service and Gateway API translators already do): the egress gateway re-originates verified TLS with or without a DestinationRule, and tls.mode DISABLE does not downgrade it.",
+    );
+    let host = "api.external.com";
+    let config = build_mesh_config_from(&[external_se("api", vec![host], 443, "HTTPS")]);
+    let mesh = config.mesh.expect("mesh config");
+    assert_eq!(mesh.service_entries[0].ports[0].protocol, AppProtocol::Tls);
+
+    let https_se = external_se("api", vec![host], 443, "HTTPS");
+    assert_eq!(
+        egress_scheme_for_host(std::slice::from_ref(&https_se), host),
+        Some(BackendScheme::Https),
+        "an HTTPS port with no DestinationRule is never dialed in plaintext"
+    );
+    assert_eq!(
+        egress_scheme_for_host(&[https_se, tls_mode_rule(host, "DISABLE")], host),
+        Some(BackendScheme::Https),
+        "DISABLE does not downgrade an HTTPS port"
+    );
+
+    // Control: the same rules drive an HTTP port, so the rule reaches the
+    // upstream and the HTTPS result is the port classification.
+    let http_se = external_se("api", vec![host], 443, "HTTP");
+    assert_eq!(
+        egress_scheme_for_host(&[http_se.clone(), tls_mode_rule(host, "DISABLE")], host),
+        Some(BackendScheme::Http)
+    );
+    assert_eq!(
+        egress_scheme_for_host(&[http_se, tls_mode_rule(host, "SIMPLE")], host),
+        Some(BackendScheme::Https)
+    );
+}
+
 /// Stream-family ServiceEntry — T5-A (PR #907). `TCP` protocol materializes
 /// as a TCP listener on the entry's own destination port.
 #[test]

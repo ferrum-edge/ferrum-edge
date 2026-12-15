@@ -1048,6 +1048,8 @@ fn egress_runtime() -> ferrum_edge::modes::mesh::MeshRuntimeConfig {
     runtime
 }
 
+/// An external ServiceEntry with one `HTTP` port (`AppProtocol::Http`) on
+/// `port`, whatever its number.
 fn external_service_entry(name: &str, host: &str, port: u16) -> ServiceEntry {
     ServiceEntry {
         name: name.to_string(),
@@ -1416,8 +1418,9 @@ fn egress_gateway_materialises_database_protocols_as_tcp_stream_proxies() {
 
 #[test]
 fn egress_gateway_materialises_http_and_stream_entries_side_by_side() {
-    // Mixed manifest: an HTTPS SE and a TCP SE coexist. HTTP-family uses
-    // host-routed listener at 15090; stream-family binds its own listen_port.
+    // Mixed manifest: an HTTP SE (port 443, plaintext unless a DestinationRule
+    // originates TLS) and a TCP SE coexist. HTTP-family uses the host-routed
+    // listener at 15090; stream-family binds its own listen_port.
     // Both must materialize without interference.
     use ferrum_edge::config::types::BackendScheme;
 
