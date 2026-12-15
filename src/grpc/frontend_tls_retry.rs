@@ -7,13 +7,23 @@
 //! Kubernetes API is briefly unreachable) is withdrawn, the rest of the
 //! snapshot applies, and the pod becomes ready. Without a retry that listener
 //! would stay withdrawn until the next snapshot, which on a quiet control
-//! plane can be as late as the ConfigSync stream rotation. The ConfigSync loop
-//! therefore stages the applied snapshot's frontend TLS again on this
+//! plane can be as late as the ConfigSync stream rotation. The data plane
+//! client therefore stages the applied snapshot's frontend TLS again on this
 //! schedule while any listener is withdrawn for a retryable reason.
 //!
-//! This type only decides *when*. It holds no configuration and performs no
-//! I/O, so it is driven with explicit instants and jitter entropy.
+//! Retries run whether or not the data plane is connected to a control plane:
+//! the retry belongs to the applied snapshot, not to the ConfigSync stream that
+//! delivered it, so a listener withdrawn over a transient read error recovers
+//! during a control-plane outage as soon as its Secret reads again.
+//!
+//! [`WithdrawnListenerRetry`] only decides *when*. It holds no configuration
+//! and performs no I/O, so it is driven with explicit instants and jitter
+//! entropy.
+//!
+//! [`WithdrawnListenerGauge`] records how many listeners the committed
+//! resolver withdrew, for `ferrum_frontend_tls_withdrawn_listeners`.
 
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::util::backoff::jittered_backoff_with_entropy;
@@ -147,5 +157,111 @@ fn scheduled(delay_secs: u64, retryable: usize, now: Instant, entropy: u64) -> S
         delay_secs,
         retryable,
         failed: false,
+    }
+}
+
+/// How many Gateway listeners the committed frontend TLS resolver of this
+/// data plane withdrew, split by whether a background retry can restore them.
+///
+/// Fixed cardinality: no listener, hostname or Secret name is ever a label.
+/// The data plane's warning log names each withdrawn listener.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WithdrawnListenerCounts {
+    /// Withdrawn because a certificate could not be read, was not read
+    /// because the failed-read budget was spent, or is not valid yet. Retried
+    /// in the background, connected to a control plane or not.
+    pub retrying: u64,
+    /// Withdrawn over material that was read but cannot be served (invalid,
+    /// expired, not pairing with its key, or a staple reporting it revoked).
+    /// Not retried: only a new snapshot changes it.
+    pub invalid: u64,
+}
+
+impl WithdrawnListenerCounts {
+    /// The counts for a committed build that withdrew `all` listeners, of
+    /// which `retryable` can be restored by a retry.
+    pub fn from_withdrawn(all: usize, retryable: usize) -> Self {
+        let retrying = u64::try_from(retryable).unwrap_or(u64::MAX);
+        let all = u64::try_from(all).unwrap_or(u64::MAX);
+        Self {
+            retrying,
+            invalid: all.saturating_sub(retrying),
+        }
+    }
+}
+
+/// Process-wide record of [`WithdrawnListenerCounts`] for the resolver this
+/// data plane commits, read lock-free by the Prometheus renderer.
+#[derive(Debug, Default)]
+pub struct WithdrawnListenerGauge {
+    /// Set once this process commits CP-delivered frontend TLS (or clears
+    /// it); the family is absent before, and in every other mode.
+    published: AtomicBool,
+    retrying: AtomicU64,
+    invalid: AtomicU64,
+}
+
+impl WithdrawnListenerGauge {
+    /// A gauge that has published nothing.
+    pub const fn new() -> Self {
+        Self {
+            published: AtomicBool::new(false),
+            retrying: AtomicU64::new(0),
+            invalid: AtomicU64::new(0),
+        }
+    }
+
+    /// Record what the resolver just committed withdrew.
+    pub fn record(&self, counts: WithdrawnListenerCounts) {
+        self.retrying.store(counts.retrying, Ordering::Relaxed);
+        self.invalid.store(counts.invalid, Ordering::Relaxed);
+        self.published.store(true, Ordering::Release);
+    }
+
+    /// The last recorded counts, or `None` before anything was committed.
+    pub fn snapshot(&self) -> Option<WithdrawnListenerCounts> {
+        self.published
+            .load(Ordering::Acquire)
+            .then(|| WithdrawnListenerCounts {
+                retrying: self.retrying.load(Ordering::Relaxed),
+                invalid: self.invalid.load(Ordering::Relaxed),
+            })
+    }
+}
+
+static WITHDRAWN_LISTENERS: WithdrawnListenerGauge = WithdrawnListenerGauge::new();
+
+/// The process-wide gauge the data plane records its committed withdrawals
+/// in.
+pub fn withdrawn_listener_gauge() -> &'static WithdrawnListenerGauge {
+    &WITHDRAWN_LISTENERS
+}
+
+/// Prometheus family name of [`WithdrawnListenerCounts`].
+pub const WITHDRAWN_LISTENERS_METRIC: &str = "ferrum_frontend_tls_withdrawn_listeners";
+
+/// Render `ferrum_frontend_tls_withdrawn_listeners{reason}` for `counts`;
+/// nothing when `counts` is `None` (no CP-delivered frontend TLS was
+/// committed in this process). `ns_label` is the registry's standard
+/// `,namespace="…"` fragment, or empty.
+pub fn render_withdrawn_listeners_prometheus(
+    output: &mut String,
+    ns_label: &str,
+    counts: Option<WithdrawnListenerCounts>,
+) {
+    use std::fmt::Write as _;
+
+    let Some(counts) = counts else {
+        return;
+    };
+    output.push_str(
+        "# HELP ferrum_frontend_tls_withdrawn_listeners Gateway API listeners whose certificate this data plane does not serve, by bounded reason.\n",
+    );
+    output.push_str("# TYPE ferrum_frontend_tls_withdrawn_listeners gauge\n");
+    for (reason, value) in [("retrying", counts.retrying), ("invalid", counts.invalid)] {
+        let _ = writeln!(
+            output,
+            "{WITHDRAWN_LISTENERS_METRIC}{{reason=\"{reason}\"{ns_label}}} {value}"
+        );
     }
 }

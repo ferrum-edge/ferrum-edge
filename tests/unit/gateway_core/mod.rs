@@ -85,6 +85,7 @@ mod frontend_tls_retry_tests;
 mod fuzz_target_schedule_parity_tests;
 mod gateway_admin_insecure_http_networkpolicy_helm_tests;
 mod gateway_admin_namespace_claim_helm_tests;
+mod gateway_api_secret_reader_helm_tests;
 mod gateway_api_status_scope_docs_tests;
 mod gateway_backend_lb_policy_tests;
 mod gateway_backend_ref_kinds_tests;

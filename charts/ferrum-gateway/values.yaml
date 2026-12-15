@@ -387,6 +387,42 @@ dp:
   configStaleAction: ""
 
 # -----------------------------------------------------------------------------
+# Kubernetes Gateway API listener certificates (mode=dp). Default off.
+#
+# A data plane behind a Kubernetes-controller control plane (ferrum-mesh)
+# receives Gateway listener certificates as k8s://<namespace>/<secret>
+# references and reads each referenced Secret from the Kubernetes API with this
+# release's ServiceAccount (`get` on that Secret only; never list or watch).
+# Without that permission every Gateway TLS listener it serves is withdrawn:
+# handshakes for the listener's hostname are refused, the data plane logs a
+# warning naming the listener, and
+# ferrum_frontend_tls_withdrawn_listeners{reason="retrying"} stays above 0
+# while it retries the read in the background. Gateway status still reports
+# the listener Programmed (see docs/frontend_tls.md).
+#
+# secretReaderRbac.enabled=true renders, for each `secrets` entry, one Role and
+# RoleBinding in that entry's namespace granting this release's ServiceAccount
+# `get` on Secrets there:
+#   namespace      - "" (the default) is the namespace this data plane serves,
+#                    ferrumNamespace, or `ferrum` (the FERRUM_NAMESPACE
+#                    default) when that is unset. That is the Gateway's
+#                    namespace. Add an entry for each other namespace a
+#                    ReferenceGrant lets a listener take its Secret from.
+#   resourceNames  - the listener Secrets to grant (least privilege, and
+#                    recommended). Empty grants `get` on EVERY Secret in the
+#                    namespace, including ones that have nothing to do with
+#                    Gateway listeners.
+# Each namespace may appear once. The chart refuses to render the grant for the
+# shared `default` ServiceAccount (serviceAccount.create=false without a name).
+# -----------------------------------------------------------------------------
+gatewayApi:
+  secretReaderRbac:
+    enabled: false
+    secrets:
+      - namespace: ""
+        resourceNames: []
+
+# -----------------------------------------------------------------------------
 # TLS material. Each enabled surface mounts a Secret (standard tls.crt/tls.key/
 # ca.crt keys) read-only and sets the matching FERRUM_*_TLS_*_PATH env vars.
 # Complete server cert/key SOURCE pairs in env/extraEnv are supported alternatives

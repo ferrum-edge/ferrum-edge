@@ -33,6 +33,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Gateway API listeners withdrawn over an unreadable certificate are
+  visible, retried while disconnected, and avoidable with chart RBAC (#8061).**
+  A data plane that cannot read a listener's certificate Secret withdraws that
+  listener. The `ferrum-gateway` chart rendered no grant for that read, the
+  withdrawal showed only in a warning log (Gateway status still reports
+  `Programmed=True`), and its background retries stopped whenever the data
+  plane lost its control plane. The chart now renders an opt-in, namespaced,
+  `get`-only Role and RoleBinding (`gatewayApi.secretReaderRbac`, mode `dp`);
+  data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
+  chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
+  keep their schedule while the data plane is disconnected or reconnecting.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**

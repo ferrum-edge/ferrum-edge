@@ -886,6 +886,46 @@ Validation: fail render on missing/unsafe configuration.
 {{- end -}}
 {{- end -}}
 
+{{/* Namespace of one gatewayApi.secretReaderRbac.secrets entry: its own
+     namespace, else the Ferrum namespace this data plane serves (the Gateway
+     namespace whose listener Secrets it reads): ferrumNamespace, or the
+     binary's FERRUM_NAMESPACE default `ferrum` when that is unset. */}}
+{{- define "ferrum-gateway.gatewayApiSecretNamespace" -}}
+{{- $grant := .grant | default dict -}}
+{{- $grant.namespace | default .root.Values.ferrumNamespace | default "ferrum" -}}
+{{- end -}}
+
+{{/* Issue #8061: gatewayApi.secretReaderRbac grants Secret `get` to this
+     release's ServiceAccount. Only a data plane reads Gateway listener
+     Secrets, the grant must name at least one namespace, each namespace at
+     most once (one Role per namespace keeps resourceNames in one place), and
+     the subject must be a ServiceAccount this release owns: granting the
+     namespace's shared `default` ServiceAccount would hand every pod that
+     runs as it the same Secrets. */}}
+{{- define "ferrum-gateway.validateGatewayApiSecretReader" -}}
+{{- $rbac := (.Values.gatewayApi | default dict).secretReaderRbac | default dict -}}
+{{- if $rbac.enabled -}}
+{{- if ne .Values.mode "dp" -}}
+{{- fail (printf "gatewayApi.secretReaderRbac.enabled=true requires mode=dp (got %q): only a data plane reads Gateway API listener certificate Secrets." .Values.mode) -}}
+{{- end -}}
+{{- $secrets := $rbac.secrets | default list -}}
+{{- if eq (len $secrets) 0 -}}
+{{- fail "gatewayApi.secretReaderRbac.enabled=true needs at least one gatewayApi.secretReaderRbac.secrets entry (namespace \"\" is the namespace this data plane serves)." -}}
+{{- end -}}
+{{- $seen := dict -}}
+{{- range $grant := $secrets -}}
+{{- $namespace := include "ferrum-gateway.gatewayApiSecretNamespace" (dict "root" $ "grant" $grant) -}}
+{{- if hasKey $seen $namespace -}}
+{{- fail (printf "gatewayApi.secretReaderRbac.secrets names namespace %q more than once; list every Secret of a namespace in one entry's resourceNames." $namespace) -}}
+{{- end -}}
+{{- $_ := set $seen $namespace true -}}
+{{- end -}}
+{{- if eq (include "ferrum-gateway.serviceAccountName" .) "default" -}}
+{{- fail "gatewayApi.secretReaderRbac.enabled=true would grant Secret get to the namespace's shared \"default\" ServiceAccount, and so to every pod that runs as it. Set serviceAccount.create=true (the default) or name a dedicated ServiceAccount in serviceAccount.name." -}}
+{{- end -}}
+{{- end -}}
+{{- end -}}
+
 {{- define "ferrum-gateway.validate" -}}
 {{- $mode := .Values.mode | default "" -}}
 {{- if eq $mode "migrate" -}}
@@ -900,6 +940,7 @@ Validation: fail render on missing/unsafe configuration.
 {{- if (.Values.k8sController | default dict).enabled -}}
 {{- fail "k8sController.enabled=true is not supported on the ferrum-gateway chart: this chart does not render the ClusterRole the in-cluster Kubernetes CRD controller needs (core namespace/service/secret/configmap/endpointslice watches 403-retry for the life of the process without it). Use the ferrum-mesh chart (charts/ferrum-mesh, controlPlane.rbac) instead. Leave k8sController.enabled=false (the default) so mode=cp renders FERRUM_K8S_CONTROLLER_ENABLED=false and FERRUM_K8S_POD_DISCOVERY_ENABLED=false." -}}
 {{- end -}}
+{{- include "ferrum-gateway.validateGatewayApiSecretReader" . -}}
 {{/* Issue #7426: Kubernetes refuses an autoscaling/v2 HPA whose maxReplicas
      is below minReplicas, and allows minReplicas=0 only with an Object or
      External metric. hpa.yaml emits only Resource (cpu/memory) metrics, so an

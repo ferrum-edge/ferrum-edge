@@ -55,7 +55,7 @@ use super::configsync_lifecycle::{
     snapshot_failure_stream_disposition, snapshot_requires_older_payload_exception,
     stale_reject_from_reconcile,
 };
-use super::frontend_tls_retry::{RetryProgress, WithdrawnListenerRetry};
+use super::frontend_tls_retry::{RetryProgress, WithdrawnListenerCounts, WithdrawnListenerRetry};
 use super::proto::SubscribeRequest;
 use super::proto::config_sync_client::ConfigSyncClient;
 use crate::FERRUM_VERSION;
@@ -1085,6 +1085,13 @@ pub async fn start_dp_client_with_stream_timings(
     // has failed since an attempt last delivered config (#7829).
     let mut connect_failure_round =
         super::configsync_lifecycle::CpConnectFailureRound::new(cp_count);
+    // Background retries of Gateway listeners the applied snapshot withdrew
+    // over a failed or skipped certificate read. Held here, across streams,
+    // because the applied snapshot keeps serving after the stream that
+    // delivered it ends: the retries keep running while this DP connects,
+    // backs off, or fails over (issue #8061). Only the next applied snapshot
+    // replaces them.
+    let mut frontend_tls_retry: Option<FrontendTlsRetry> = None;
 
     loop {
         if let Some(ref rx) = shutdown_rx
@@ -1170,6 +1177,7 @@ pub async fn start_dp_client_with_stream_timings(
             timings,
             cp_count,
             &mut source_failover,
+            &mut frontend_tls_retry,
         )
         .await;
 
@@ -1491,59 +1499,39 @@ pub async fn start_dp_client_with_stream_timings(
 
         let sleep_duration = jittered_backoff(backoff.backoff_secs);
 
-        if let Some(ref rx) = shutdown_rx {
-            let mut rx_clone = rx.clone();
-            if tls_reload.is_some() {
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_duration) => {}
-                    _ = async {
-                        while !*rx_clone.borrow() {
-                            if rx_clone.changed().await.is_err() { return; }
-                        }
-                    } => {
-                        info!("DP client shutting down");
-                        return;
-                    }
-                    _ = wait_optional_tls_reload(
-                        tls_reload.as_ref().map(|reload| reload.revision_rx.clone()),
-                        last_tls_revision,
-                    ) => {
-                        // TLS material rotated mid-backoff: reconnect immediately
-                        // with the new material (rebuilt at the top of the loop),
-                        // but PRESERVE accumulated failure backoff. No connection
-                        // has succeeded, so resetting to the initial delay would
-                        // let a flapping TLS source defeat backoff against a
-                        // still-failing CP (L2). Only real healthy progress or an
-                        // intentional connected disconnect resets backoff.
-                        continue;
-                    }
-                }
-            } else {
-                tokio::select! {
-                    _ = tokio::time::sleep(sleep_duration) => {}
-                    _ = async {
-                        while !*rx_clone.borrow() {
-                            if rx_clone.changed().await.is_err() { return; }
-                        }
-                    } => {
-                        info!("DP client shutting down");
-                        return;
-                    }
-                }
+        // Wait out the backoff. Withdrawn Gateway listeners keep being
+        // retried meanwhile (issue #8061).
+        match pause_between_connection_attempts(
+            sleep_duration,
+            shutdown_rx.clone(),
+            tls_reload.as_ref().map(|reload| reload.revision_rx.clone()),
+            last_tls_revision,
+            &mut frontend_tls_retry,
+            FrontendTlsRetryTargets {
+                proxy_state: &proxy_state,
+                frontend_tls_slot: frontend_tls_slot.as_ref(),
+                frontend_tls_runtime: frontend_tls_runtime.as_ref(),
+                cp_frontend_tls_materialized: cp_frontend_tls_materialized.as_ref(),
+                frontend_tls_restore_slot: frontend_tls_restore_slot.as_ref(),
+                accepted_gateway_certificates: accepted_gateway_certificates.as_ref(),
+            },
+        )
+        .await
+        {
+            ReconnectPauseEnd::Elapsed => {}
+            ReconnectPauseEnd::Shutdown => {
+                info!("DP client shutting down");
+                return;
             }
-        } else {
-            tokio::select! {
-                _ = tokio::time::sleep(sleep_duration) => {}
-                _ = wait_optional_tls_reload(
-                    tls_reload.as_ref().map(|reload| reload.revision_rx.clone()),
-                    last_tls_revision,
-                ) => {
-                    // Same as the shutdown-aware arm above: reconnect immediately
-                    // with rotated TLS material while preserving accumulated
-                    // failure backoff. A TLS source flap is not healthy progress
-                    // and must not reset the delay against a still-failing CP (L2).
-                    continue;
-                }
+            ReconnectPauseEnd::TlsReload => {
+                // TLS material rotated mid-backoff: reconnect immediately
+                // with the new material (rebuilt at the top of the loop), but
+                // PRESERVE accumulated failure backoff. No connection has
+                // succeeded, so resetting to the initial delay would let a
+                // flapping TLS source defeat backoff against a still-failing
+                // CP (L2). Only real healthy progress or an intentional
+                // connected disconnect resets backoff.
+                continue;
             }
         }
 
@@ -2578,12 +2566,15 @@ async fn commit_frontend_tls_snapshot(
             // No CP certificate is served any more: nothing may be retained.
             accepted_gateway_certificates.store(Arc::new(AcceptedGatewayCertificates::default()));
             cp_frontend_tls_materialized.store(false, Ordering::Release);
+            // Nor is any Gateway listener withdrawn.
+            super::frontend_tls_retry::withdrawn_listener_gauge()
+                .record(WithdrawnListenerCounts::default());
         }
         FrontendTlsSnapshotUpdate::Replace {
             tls_config,
             cert_source,
             gateway_certificates,
-            withdrawn: _,
+            withdrawn,
             staple_enrollment,
         } => {
             if let Some(slot) = frontend_tls_slot {
@@ -2619,6 +2610,16 @@ async fn commit_frontend_tls_snapshot(
                 }
                 cp_frontend_tls_materialized.store(true, Ordering::Release);
                 bump_frontend_tls_revision(frontend_tls_runtime);
+                // What the resolver just committed withdraws, for
+                // `ferrum_frontend_tls_withdrawn_listeners` (issue #8061).
+                // Empty for the single-certificate path, which withdraws
+                // nothing.
+                super::frontend_tls_retry::withdrawn_listener_gauge().record(
+                    WithdrawnListenerCounts::from_withdrawn(
+                        withdrawn.all.len(),
+                        withdrawn.retryable.len(),
+                    ),
+                );
                 info!(
                     cert_source = %cert_source,
                     "Applied CP-delivered Gateway frontend TLS material"
@@ -2638,8 +2639,14 @@ fn bump_frontend_tls_revision(frontend_tls_runtime: Option<&DpFrontendTlsRuntime
 
 /// The applied snapshot's frontend TLS, kept while some of its Gateway
 /// listeners are withdrawn because a certificate read failed or was not
-/// attempted, so the ConfigSync loop can stage it again on the schedule in
+/// attempted, so the data plane client can stage it again on the schedule in
 /// [`super::frontend_tls_retry`].
+///
+/// Owned by the client's reconnect loop rather than by one ConfigSync stream:
+/// it describes the applied snapshot, which keeps serving after the stream
+/// that delivered it ends, so retries continue while the data plane is
+/// disconnected or reconnecting (issue #8061). Only the next applied
+/// snapshot replaces it.
 ///
 /// Readiness never waits for it: a pod serves every other listener while a
 /// withdrawn one is retried, so one listener's unreadable Secret cannot keep
@@ -2809,6 +2816,134 @@ impl FrontendTlsRetry {
     }
 }
 
+/// Where a retry of withdrawn Gateway listeners stages and commits: the
+/// same state a snapshot's frontend TLS goes through.
+#[derive(Clone, Copy)]
+struct FrontendTlsRetryTargets<'a> {
+    proxy_state: &'a ProxyState,
+    frontend_tls_slot: Option<&'a crate::tls::SharedFrontendTls>,
+    frontend_tls_runtime: Option<&'a DpFrontendTlsRuntime>,
+    cp_frontend_tls_materialized: &'a AtomicBool,
+    frontend_tls_restore_slot: &'a ArcSwap<Option<Arc<rustls::ServerConfig>>>,
+    accepted_gateway_certificates: &'a ArcSwap<AcceptedGatewayCertificates>,
+}
+
+impl FrontendTlsRetryTargets<'_> {
+    /// Run the pending retry now and drop it once nothing retryable remains
+    /// withdrawn.
+    async fn run(self, frontend_tls_retry: &mut Option<FrontendTlsRetry>) {
+        let keep_retrying = match frontend_tls_retry.as_mut() {
+            Some(retry) => {
+                retry
+                    .run(
+                        self.proxy_state,
+                        self.frontend_tls_slot,
+                        self.frontend_tls_runtime,
+                        self.cp_frontend_tls_materialized,
+                        self.frontend_tls_restore_slot,
+                        self.accepted_gateway_certificates,
+                    )
+                    .await
+            }
+            None => false,
+        };
+        if !keep_retrying {
+            *frontend_tls_retry = None;
+        }
+    }
+}
+
+/// When the pending retry is due; `None` without one.
+fn frontend_tls_retry_due(frontend_tls_retry: &Option<FrontendTlsRetry>) -> Option<Instant> {
+    frontend_tls_retry.as_ref().and_then(FrontendTlsRetry::due)
+}
+
+/// Await `work` (a step of connecting to a control plane) while running the
+/// retries of withdrawn Gateway listeners that fall due meanwhile, so a slow
+/// or unanswered connection attempt does not hold them back (issue #8061).
+///
+/// `work` keeps being polled while a retry runs, and a retry that has started
+/// always finishes, even when `work` completes first: a retry cut short
+/// between swapping the resolver and recording what it serves would leave the
+/// two out of step.
+async fn await_while_retrying_frontend_tls<F: std::future::Future>(
+    work: F,
+    frontend_tls_retry: &mut Option<FrontendTlsRetry>,
+    targets: FrontendTlsRetryTargets<'_>,
+) -> F::Output {
+    tokio::pin!(work);
+    loop {
+        tokio::select! {
+            biased;
+            output = &mut work => return output,
+            _ = wait_for_frontend_tls_retry(frontend_tls_retry_due(frontend_tls_retry)) => {
+                let retry = targets.run(frontend_tls_retry);
+                tokio::pin!(retry);
+                let mut finished = None;
+                loop {
+                    tokio::select! {
+                        biased;
+                        () = &mut retry => break,
+                        output = &mut work, if finished.is_none() => {
+                            finished = Some(output);
+                        }
+                    }
+                }
+                if let Some(output) = finished {
+                    return output;
+                }
+            }
+        }
+    }
+}
+
+/// How a pause between connection attempts ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReconnectPauseEnd {
+    /// The backoff elapsed: try the next control plane.
+    Elapsed,
+    /// The CP/DP gRPC TLS material rotated: reconnect now, keeping the
+    /// accumulated backoff.
+    TlsReload,
+    /// The process is shutting down.
+    Shutdown,
+}
+
+/// Wait out the backoff between connection attempts while still running the
+/// retries of withdrawn Gateway listeners that fall due, so a listener whose
+/// Secret reads again recovers while no control plane is reachable
+/// (issue #8061). Only shutdown interrupts a retry that has started; a TLS
+/// rotation ends the pause once it finishes.
+async fn pause_between_connection_attempts(
+    backoff: Duration,
+    shutdown_rx: Option<watch::Receiver<bool>>,
+    tls_revision_rx: Option<watch::Receiver<u64>>,
+    last_tls_revision: u64,
+    frontend_tls_retry: &mut Option<FrontendTlsRetry>,
+    targets: FrontendTlsRetryTargets<'_>,
+) -> ReconnectPauseEnd {
+    let deadline = tokio::time::Instant::now() + backoff;
+    let shutdown = wait_optional_shutdown(shutdown_rx);
+    tokio::pin!(shutdown);
+    let tls_reload = wait_optional_tls_reload(tls_revision_rx, last_tls_revision);
+    tokio::pin!(tls_reload);
+    loop {
+        tokio::select! {
+            biased;
+            _ = &mut shutdown => return ReconnectPauseEnd::Shutdown,
+            _ = &mut tls_reload => return ReconnectPauseEnd::TlsReload,
+            _ = tokio::time::sleep_until(deadline) => return ReconnectPauseEnd::Elapsed,
+            _ = wait_for_frontend_tls_retry(frontend_tls_retry_due(frontend_tls_retry)) => {
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown => return ReconnectPauseEnd::Shutdown,
+                    () = targets.run(frontend_tls_retry) => {}
+                }
+            }
+        }
+    }
+}
+
 /// The frontend TLS fields of `config`, which are all a retry stages.
 fn frontend_tls_retry_config(config: &GatewayConfig) -> GatewayConfig {
     GatewayConfig {
@@ -2843,6 +2978,7 @@ pub async fn connect_and_subscribe(
     namespace: &str,
 ) -> Result<(), anyhow::Error> {
     let mut authority = None;
+    let mut frontend_tls_retry = None;
     match connect_and_subscribe_with_startup_ready_inner(
         cp_url,
         jwt_secret,
@@ -2868,6 +3004,7 @@ pub async fn connect_and_subscribe(
         ConfigSyncStreamTimings::production(),
         1,
         &mut CpSourceFailoverState::new(),
+        &mut frontend_tls_retry,
     )
     .await?
     {
@@ -2954,7 +3091,22 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     timings: ConfigSyncStreamTimings,
     cp_count: usize,
     source_failover: &mut CpSourceFailoverState,
+    frontend_tls_retry: &mut Option<FrontendTlsRetry>,
 ) -> Result<DpStreamEnd, anyhow::Error> {
+    // Re-staging of Gateway listeners the applied snapshot withdrew over a
+    // failed or skipped certificate read. Owned by the caller's reconnect
+    // loop, so it outlives this stream and keeps running while the DP is
+    // disconnected (issue #8061). Within this attempt it runs between stream
+    // messages (and while connecting), never overlapping a snapshot's
+    // staging; each accepted snapshot replaces it.
+    let retry_targets = FrontendTlsRetryTargets {
+        proxy_state,
+        frontend_tls_slot,
+        frontend_tls_runtime,
+        cp_frontend_tls_materialized: cp_frontend_tls_materialized.as_ref(),
+        frontend_tls_restore_slot: frontend_tls_restore_slot.as_ref(),
+        accepted_gateway_certificates: accepted_gateway_certificates.as_ref(),
+    };
     let mut endpoint = configure_configsync_endpoint(Channel::from_shared(cp_url.to_string())?);
 
     // Apply TLS configuration if the URL uses https:// or TLS config is provided
@@ -2962,7 +3114,9 @@ async fn connect_and_subscribe_with_startup_ready_inner(
         endpoint = endpoint.tls_config(configsync_client_tls_config(tls, cp_url))?;
     }
 
-    let channel = endpoint.connect().await?;
+    let channel =
+        await_while_retrying_frontend_tls(endpoint.connect(), frontend_tls_retry, retry_targets)
+            .await?;
 
     // Mint a fresh short-lived JWT for this connection attempt. The `iss`
     // claim is set from the operator-configured issuer carried alongside
@@ -3018,15 +3172,19 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     // budget as the stream itself: a CP that accepts the connection but never
     // answers must end this attempt like a silent stream, not hold the DP in
     // `reconnecting` forever (issue #7829).
-    let mut stream = tokio::time::timeout(timings.max_silence, client.subscribe(request))
-        .await
-        .map_err(|_elapsed| {
-            anyhow::anyhow!(
-                "ConfigSync Subscribe was not answered within {}s",
-                timings.max_silence.as_secs()
-            )
-        })??
-        .into_inner();
+    let mut stream = await_while_retrying_frontend_tls(
+        tokio::time::timeout(timings.max_silence, client.subscribe(request)),
+        frontend_tls_retry,
+        retry_targets,
+    )
+    .await
+    .map_err(|_elapsed| {
+        anyhow::anyhow!(
+            "ConfigSync Subscribe was not answered within {}s",
+            timings.max_silence.as_secs()
+        )
+    })??
+    .into_inner();
     // Startup readiness is independent of subscription base gating: callers with
     // `startup_ready = None` may skip startup-only wait/capability work, but every
     // new subscription still requires an accepted FULL_SNAPSHOT before any DELTA.
@@ -3049,12 +3207,6 @@ async fn connect_and_subscribe_with_startup_ready_inner(
     tokio::pin!(shutdown_fut);
     let tls_reload_fut = wait_optional_tls_reload(tls_revision_rx.clone(), last_tls_revision);
     tokio::pin!(tls_reload_fut);
-    // Re-staging of Gateway listeners the applied snapshot withdrew over a
-    // failed or skipped certificate read. Owned by this loop, so a retry runs
-    // between stream messages and never overlaps a snapshot's staging; each
-    // accepted snapshot replaces it, and it ends with this stream (the next
-    // stream's FULL_SNAPSHOT stages every listener again).
-    let mut frontend_tls_retry: Option<FrontendTlsRetry> = None;
     let mut source_state = StreamSourceState::default();
 
     // Mark connected while preserving last applied-config age and sticky
@@ -3114,31 +3266,16 @@ async fn connect_and_subscribe_with_startup_ready_inner(
             // After the message arm, so a snapshot that has already arrived
             // is applied (and supersedes the retry) first. Not stream
             // activity: the silence bound keeps running.
-            _ = wait_for_frontend_tls_retry(
-                frontend_tls_retry.as_ref().and_then(FrontendTlsRetry::due)
-            ) => {
-                let keep_retrying = match frontend_tls_retry.as_mut() {
-                    // Like a snapshot's staging, a retry holds this loop
-                    // while its reads run (bounded by the failed-read
-                    // budget); shutdown does not wait for it.
-                    Some(retry) => tokio::select! {
-                        biased;
-                        _ = &mut shutdown_fut => {
-                            return Ok(DpStreamEnd::Shutdown);
-                        }
-                        keep_retrying = retry.run(
-                            proxy_state,
-                            frontend_tls_slot,
-                            frontend_tls_runtime,
-                            cp_frontend_tls_materialized.as_ref(),
-                            frontend_tls_restore_slot.as_ref(),
-                            accepted_gateway_certificates.as_ref(),
-                        ) => keep_retrying,
-                    },
-                    None => false,
-                };
-                if !keep_retrying {
-                    frontend_tls_retry = None;
+            _ = wait_for_frontend_tls_retry(frontend_tls_retry_due(frontend_tls_retry)) => {
+                // Like a snapshot's staging, a retry holds this loop while
+                // its reads run (bounded by the failed-read budget);
+                // shutdown does not wait for it.
+                tokio::select! {
+                    biased;
+                    _ = &mut shutdown_fut => {
+                        return Ok(DpStreamEnd::Shutdown);
+                    }
+                    () = retry_targets.run(frontend_tls_retry) => {}
                 }
                 continue;
             }
@@ -3528,7 +3665,7 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                         .await;
                         // This snapshot supersedes any pending retry; retry
                         // its own withdrawals, if any were retryable.
-                        frontend_tls_retry = frontend_tls_retry_basis
+                        *frontend_tls_retry = frontend_tls_retry_basis
                             .map(|(config, withdrawn)| FrontendTlsRetry::start(config, withdrawn));
                         // A CP that reported a reachable source has now also
                         // delivered usable configuration: clear the previous
@@ -4868,6 +5005,241 @@ mod tests {
         assert_eq!(*revision_rx.borrow(), 2, "the cured resolver is committed");
         assert!(retry.due().is_none());
         assert!(listener_slot.load_full().as_ref().is_some());
+    }
+
+    /// A data plane's frontend TLS state just after it committed a snapshot
+    /// whose `https` listener certificate could not be read, with that
+    /// listener's retry pending.
+    struct WithdrawnListenerFixture {
+        proxy_state: ProxyState,
+        listener_slot: crate::tls::SharedFrontendTls,
+        runtime: DpFrontendTlsRuntime,
+        revision_rx: watch::Receiver<u64>,
+        restore_slot: ArcSwap<Option<Arc<rustls::ServerConfig>>>,
+        accepted: ArcSwap<AcceptedGatewayCertificates>,
+        dir: tempfile::TempDir,
+        retry: Option<FrontendTlsRetry>,
+    }
+
+    impl WithdrawnListenerFixture {
+        async fn new() -> Self {
+            let env_config = EnvConfig::default();
+            let tls_policy =
+                crate::tls::TlsPolicy::from_env_config(&env_config).expect("default TLS policy");
+            let proxy_state = ProxyState::new(
+                GatewayConfig::default(),
+                DnsCache::new(DnsConfig::default()),
+                env_config,
+                Some(tls_policy),
+                None,
+            )
+            .expect("ProxyState with a TLS policy")
+            .0;
+            let listener_slot = crate::tls::empty_frontend_tls_slot();
+            let (revision_tx, revision_rx) = watch::channel(0_u64);
+            let runtime = DpFrontendTlsRuntime {
+                listener_slot: listener_slot.clone(),
+                restore_source_slot: None,
+                h3_revision_tx: Some(revision_tx),
+                cp_materialized: Arc::new(AtomicBool::new(false)),
+                h3_pairing: None,
+            };
+            let restore_slot = ArcSwap::from_pointee(None);
+            let accepted = ArcSwap::from_pointee(AcceptedGatewayCertificates::default());
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (fallback_cert, fallback_key) =
+                write_test_certificate(dir.path(), "fallback", "fallback.example.com");
+            // Not written yet: reading it fails, as a Secret read does while
+            // the data plane lacks RBAC or the Kubernetes API is unreachable.
+            let alpha_cert = dir.path().join("alpha.crt").to_string_lossy().into_owned();
+            let alpha_key = dir.path().join("alpha.key").to_string_lossy().into_owned();
+            let source = |listener: &str, cert: &str, key: &str, hostname: Option<&str>| {
+                crate::config::types::FrontendTlsCertificateSource {
+                    namespace: "ferrum".to_string(),
+                    gateway: "edge".to_string(),
+                    listener: listener.to_string(),
+                    hostname: hostname.map(str::to_string),
+                    cert_path: cert.to_string(),
+                    key_path: key.to_string(),
+                    default_certificate: hostname.is_none(),
+                }
+            };
+            let config = GatewayConfig {
+                frontend_tls_cert_path: Some(fallback_cert.clone()),
+                frontend_tls_key_path: Some(fallback_key.clone()),
+                frontend_tls_source_namespace: Some("ferrum".to_string()),
+                frontend_tls_certificate_sources: vec![
+                    source("catch-all", &fallback_cert, &fallback_key, None),
+                    source("https", &alpha_cert, &alpha_key, Some("a.example.com")),
+                ],
+                ..Default::default()
+            };
+            let update = stage_frontend_tls_snapshot(
+                &config,
+                &proxy_state,
+                Some(&listener_slot),
+                Some(&runtime),
+                runtime.cp_materialized.as_ref(),
+                &restore_slot,
+                &accepted,
+                GatewayCertificateBuild::Snapshot,
+            )
+            .await
+            .expect("an unreadable listener certificate never refuses the snapshot");
+            let withdrawn = update
+                .withdrawn_gateway_listeners()
+                .cloned()
+                .expect("a Gateway certificate set was staged");
+            assert_eq!(withdrawn.retryable.len(), 1);
+            commit_frontend_tls_snapshot(
+                update,
+                &proxy_state,
+                Some(&listener_slot),
+                Some(&runtime),
+                runtime.cp_materialized.as_ref(),
+                &accepted,
+            )
+            .await;
+            assert_eq!(*revision_rx.borrow(), 1);
+            let retry = Some(FrontendTlsRetry::start(
+                frontend_tls_retry_config(&config),
+                withdrawn,
+            ));
+            Self {
+                proxy_state,
+                listener_slot,
+                runtime,
+                revision_rx,
+                restore_slot,
+                accepted,
+                dir,
+                retry,
+            }
+        }
+
+        fn targets(&self) -> FrontendTlsRetryTargets<'_> {
+            FrontendTlsRetryTargets {
+                proxy_state: &self.proxy_state,
+                frontend_tls_slot: Some(&self.listener_slot),
+                frontend_tls_runtime: Some(&self.runtime),
+                cp_frontend_tls_materialized: self.runtime.cp_materialized.as_ref(),
+                frontend_tls_restore_slot: &self.restore_slot,
+                accepted_gateway_certificates: &self.accepted,
+            }
+        }
+
+        /// The withdrawn listener's certificate becomes readable.
+        fn make_readable(&self) {
+            write_test_certificate(self.dir.path(), "alpha", "a.example.com");
+        }
+
+        /// The committed resolver serves the once-withdrawn listener again.
+        fn assert_restored(&self, retry: &Option<FrontendTlsRetry>) {
+            assert!(
+                retry.is_none(),
+                "nothing retryable is withdrawn any more, so retries stop"
+            );
+            assert_eq!(
+                *self.revision_rx.borrow(),
+                2,
+                "the retry committed a resolver serving the listener"
+            );
+            assert!(self.listener_slot.load_full().as_ref().is_some());
+        }
+    }
+
+    /// Issue #8061: while the data plane waits between connection attempts
+    /// (no control plane reachable), a withdrawn listener is still retried
+    /// and is restored once its certificate reads again.
+    #[tokio::test]
+    async fn a_withdrawn_listener_is_retried_between_connection_attempts() {
+        let mut fixture = WithdrawnListenerFixture::new().await;
+        fixture.make_readable();
+        let mut retry = fixture.retry.take();
+        let due = frontend_tls_retry_due(&retry).expect("a retry is pending");
+
+        // Longer than the first retry delay (2s, +25% jitter at most).
+        let end = pause_between_connection_attempts(
+            Duration::from_secs(4),
+            None,
+            None,
+            0,
+            &mut retry,
+            fixture.targets(),
+        )
+        .await;
+
+        assert_eq!(end, ReconnectPauseEnd::Elapsed);
+        assert!(Instant::now() >= due);
+        fixture.assert_restored(&retry);
+    }
+
+    /// Issue #8061: a retry that falls due while the data plane is still
+    /// connecting runs, and the connection attempt still completes with its
+    /// own result.
+    #[tokio::test]
+    async fn a_withdrawn_listener_is_retried_while_connecting() {
+        let mut fixture = WithdrawnListenerFixture::new().await;
+        fixture.make_readable();
+        let mut retry = fixture.retry.take();
+
+        let connected = await_while_retrying_frontend_tls(
+            async {
+                tokio::time::sleep(Duration::from_secs(4)).await;
+                "connected"
+            },
+            &mut retry,
+            fixture.targets(),
+        )
+        .await;
+
+        assert_eq!(connected, "connected");
+        fixture.assert_restored(&retry);
+    }
+
+    /// The pause between connection attempts still ends at once on shutdown
+    /// or a CP/DP gRPC TLS rotation, with a retry pending, and the retry is
+    /// kept for later.
+    #[tokio::test]
+    async fn a_pending_retry_never_delays_shutdown_or_a_tls_rotation() {
+        let mut fixture = WithdrawnListenerFixture::new().await;
+        let mut retry = fixture.retry.take();
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(true);
+        let end = tokio::time::timeout(
+            Duration::from_secs(1),
+            pause_between_connection_attempts(
+                Duration::from_secs(60),
+                Some(shutdown_rx),
+                None,
+                0,
+                &mut retry,
+                fixture.targets(),
+            ),
+        )
+        .await
+        .expect("shutdown ends the pause at once");
+        assert_eq!(end, ReconnectPauseEnd::Shutdown);
+        drop(shutdown_tx);
+
+        let (_revision_tx, revision_rx) = watch::channel(7_u64);
+        let end = tokio::time::timeout(
+            Duration::from_secs(1),
+            pause_between_connection_attempts(
+                Duration::from_secs(60),
+                None,
+                Some(revision_rx),
+                6,
+                &mut retry,
+                fixture.targets(),
+            ),
+        )
+        .await
+        .expect("a TLS rotation ends the pause at once");
+        assert_eq!(end, ReconnectPauseEnd::TlsReload);
+
+        assert!(retry.is_some(), "the pending retry is kept for later");
+        assert_eq!(*fixture.revision_rx.borrow(), 1, "nothing was committed");
     }
 
     #[test]
