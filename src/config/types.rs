@@ -116,6 +116,9 @@ pub const MAX_COUNTRY_MMDB_AGGREGATE_SIZE_BYTES: u64 = MAX_COUNTRY_MMDB_SIZE_BYT
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_SIZE: usize = 14_680_064; // 14 MiB
 /// Maximum OpenAPI validator config JSON nesting depth.
 pub const MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH: usize = 64;
+
+/// Maximum JSON nesting depth of an ordinary plugin `config` object.
+pub const MAX_PLUGIN_CONFIG_DEPTH: usize = 10;
 /// Default OpenAPI validator media types for generated and direct configs.
 pub const OPENAPI_VALIDATOR_DEFAULT_CONTENT_TYPES: &[&str] = &[
     "application/json",
@@ -4340,6 +4343,73 @@ pub(crate) fn listen_path_requires_path_parameters(path: &str) -> bool {
 
 const LISTEN_PATH_PARAMETER_ERROR: &str = "listen_path with `;` requires `allow_path_parameters`";
 
+/// Every rule a data plane enforces on one HTTP-family proxy's `listen_path`
+/// in [`Proxy::validate_fields`]: length, control characters, prefix shape,
+/// canonical policy-path encoding, and `;` path parameters.
+///
+/// A data plane refuses a whole configuration snapshot when ANY proxy fails
+/// one of these rules, so a translator that copies a user-controlled path into
+/// `listen_path` must run the same check per source object and refuse only
+/// that object (the report). Keep this the single definition so the
+/// two can never drift. Messages never echo the path itself.
+pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) -> Vec<String> {
+    let mut errors = Vec::new();
+    if path.len() > MAX_LISTEN_PATH_LENGTH {
+        errors.push(format!(
+            "listen_path must not exceed {} bytes (UTF-8) (got {} bytes)",
+            MAX_LISTEN_PATH_LENGTH,
+            path.len()
+        ));
+    }
+    if contains_control_chars(path) {
+        errors.push("listen_path must not contain control characters".to_string());
+    }
+    if path.is_empty() {
+        errors.push(
+                "listen_path must not be an empty string — omit the field entirely for host-only routing"
+                    .to_string(),
+            );
+    } else if let Some(pattern) = path.strip_prefix('~') {
+        if pattern.is_empty() {
+            errors.push("regex listen_path `~` has empty pattern".to_string());
+        }
+    } else if let Some(exact) = path.strip_prefix('=') {
+        if !exact.starts_with('/') {
+            errors
+                .push("exact listen_path must start with `=/` (for example, `=/api`)".to_string());
+        }
+    } else if !path.starts_with('/') {
+        errors.push("listen_path must start with `/`, `~` (regex), or `=/` (exact)".to_string());
+    }
+    if let Some(reason) = non_canonical_listen_path_reason(path) {
+        errors.push(format!(
+            "listen_path must already be a canonical policy path ({reason}); \
+                 request paths are canonicalized before route lookup, so a \
+                 non-canonical listen_path is unreachable and creates a routing/auth bypass"
+        ));
+    }
+    if listen_path_requires_path_parameters(path) && !allow_path_parameters {
+        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
+    }
+    errors
+}
+
+/// Why a `~regex` `listen_path` would be refused by
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// (or is not a regex path). Shared with translators for the same reason as
+/// [`listen_path_field_errors`].
+pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
+    let pattern = path.strip_prefix('~')?;
+    if pattern.is_empty() {
+        return Some("regex listen_path `~` has empty pattern");
+    }
+    let anchored = anchor_regex_pattern(pattern);
+    if Regex::new(&anchored).is_err() {
+        return Some("invalid regex listen_path or complexity limit exceeded");
+    }
+    None
+}
+
 /// Return the stable logical identity used by H1 pending-admission scopes.
 ///
 /// Ordinary upstreams retain their resource id: display names are not unique
@@ -4869,21 +4939,8 @@ impl GatewayConfig {
             let Some(path) = proxy.listen_path.as_deref() else {
                 continue;
             };
-            if let Some(pattern) = path.strip_prefix('~') {
-                if pattern.is_empty() {
-                    errors.push(format!(
-                        "Proxy {:?}: regex listen_path `~` has empty pattern",
-                        proxy.id
-                    ));
-                    continue;
-                }
-                let anchored = anchor_regex_pattern(pattern);
-                if Regex::new(&anchored).is_err() {
-                    errors.push(format!(
-                        "Proxy {:?}: invalid regex listen_path or complexity limit exceeded",
-                        proxy.id
-                    ));
-                }
+            if let Some(reason) = regex_listen_path_error(path) {
+                errors.push(format!("Proxy {:?}: {reason}", proxy.id));
             }
         }
         if errors.is_empty() {
@@ -6881,7 +6938,7 @@ pub fn validate_host_entry(host: &str) -> Result<(), String> {
     }
     if host.len() > MAX_HOST_LENGTH {
         return Err(format!(
-            "host {:?} must not exceed {} characters (got {})",
+            "host {:?} must not exceed {} bytes (UTF-8) (got {} bytes)",
             host,
             MAX_HOST_LENGTH,
             host.len()
@@ -7047,7 +7104,13 @@ pub fn hosts_overlap(a: &[String], b: &[String]) -> bool {
     false
 }
 
-fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
+/// Whether two same-path proxies' host lists overlap in a way
+/// [`GatewayConfig::validate_unique_listen_paths`] refuses.
+///
+/// Translators that materialize several source objects into one route table
+/// must arbitrate with THIS predicate: a data plane
+/// refuses the whole snapshot on any pair it returns `true` for.
+pub(crate) fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
     // Empty = catch-all. The catch-all tier sits behind exact and wildcard
     // routes, but two same-path catch-all/specific routes are still ambiguous
     // for configuration ownership and should fail closed.
@@ -7101,11 +7164,14 @@ fn contains_control_chars(s: &str) -> bool {
 }
 
 /// Validate a string field length and reject control characters.
-/// Returns `Err(message)` if the value exceeds `max_len` or contains control characters.
+/// Returns `Err(message)` if the value exceeds `max_len` UTF-8 bytes or
+/// contains control characters. The bound is in bytes (storage widths are
+/// byte-bounded), so the message says bytes: a 200-character non-ASCII value
+/// can exceed a 255 limit (issue #7666).
 fn validate_string_field(field_name: &str, value: &str, max_len: usize) -> Result<(), String> {
     if value.len() > max_len {
         return Err(format!(
-            "{} must not exceed {} characters (got {})",
+            "{} must not exceed {} bytes (UTF-8) (got {} bytes)",
             field_name,
             max_len,
             value.len()
@@ -9279,9 +9345,10 @@ impl Proxy {
         for host in &self.hosts {
             if host.len() > MAX_HOST_LENGTH {
                 errors.push(format!(
-                    "host entry {:?} (truncated) must not exceed {} characters",
+                    "host entry {:?} (truncated) must not exceed {} bytes (UTF-8) (got {} bytes)",
                     host.chars().take(40).collect::<String>(),
-                    MAX_HOST_LENGTH
+                    MAX_HOST_LENGTH,
+                    host.len()
                 ));
             }
         }
@@ -9312,48 +9379,7 @@ impl Proxy {
                     }
                 }
                 Some(path) => {
-                    if path.len() > MAX_LISTEN_PATH_LENGTH {
-                        errors.push(format!(
-                            "listen_path must not exceed {} characters (got {})",
-                            MAX_LISTEN_PATH_LENGTH,
-                            path.len()
-                        ));
-                    }
-                    if contains_control_chars(path) {
-                        errors.push("listen_path must not contain control characters".to_string());
-                    }
-                    if path.is_empty() {
-                        errors.push(
-                            "listen_path must not be an empty string — omit the field entirely for host-only routing"
-                                .to_string(),
-                        );
-                    } else if let Some(pattern) = path.strip_prefix('~') {
-                        if pattern.is_empty() {
-                            errors.push("regex listen_path `~` has empty pattern".to_string());
-                        }
-                    } else if let Some(exact) = path.strip_prefix('=') {
-                        if !exact.starts_with('/') {
-                            errors.push(
-                                "exact listen_path must start with '=/' (for example, '=/api')"
-                                    .to_string(),
-                            );
-                        }
-                    } else if !path.starts_with('/') {
-                        errors.push(
-                            "listen_path must start with '/', '~' (regex), or '=/' (exact)"
-                                .to_string(),
-                        );
-                    }
-                    if let Some(reason) = non_canonical_listen_path_reason(path) {
-                        errors.push(format!(
-                            "listen_path must already be a canonical policy path ({reason}); \
-                             request paths are canonicalized before route lookup, so a \
-                             non-canonical listen_path is unreachable and creates a routing/auth bypass"
-                        ));
-                    }
-                    if listen_path_requires_path_parameters(path) && !self.allow_path_parameters {
-                        errors.push(LISTEN_PATH_PARAMETER_ERROR.to_string());
-                    }
+                    errors.extend(listen_path_field_errors(path, self.allow_path_parameters));
                 }
             }
         }
@@ -10749,13 +10775,13 @@ impl Upstream {
             for (key, val) in &target.tags {
                 if key.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags key must not exceed {} characters",
+                        "targets[{}].tags key must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
                 if val.len() > MAX_TAG_LENGTH {
                     errors.push(format!(
-                        "targets[{}].tags value must not exceed {} characters",
+                        "targets[{}].tags value must not exceed {} bytes (UTF-8)",
                         i, MAX_TAG_LENGTH
                     ));
                 }
@@ -10851,13 +10877,13 @@ impl Upstream {
                 for (key, val) in &subset.labels {
                     if key.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels key must not exceed {} characters",
+                            "subsets[{}].labels key must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
                     if val.len() > MAX_TAG_LENGTH {
                         errors.push(format!(
-                            "subsets[{}].labels value must not exceed {} characters",
+                            "subsets[{}].labels value must not exceed {} bytes (UTF-8)",
                             i, MAX_TAG_LENGTH
                         ));
                     }
@@ -11407,9 +11433,32 @@ impl PluginConfig {
         let max_config_depth = if generated_openapi_config {
             MAX_OPENAPI_VALIDATOR_CONFIG_DEPTH
         } else {
-            10
+            MAX_PLUGIN_CONFIG_DEPTH
         };
-        if json_depth(&self.config) > max_config_depth {
+        if self.plugin_name == "body_validator"
+            && let Some(map) = self.config.as_object()
+        {
+            // `json_schema` / `response_json_schema` are bounded by the
+            // plugin's own documented schema audit (`MAX_SCHEMA_DEPTH`
+            // levels), which runs at construction. Every other field keeps the
+            // ordinary budget (issue #7670).
+            use crate::plugins::body_validator::{JSON_SCHEMA_CONFIG_KEYS, MAX_SCHEMA_DEPTH};
+            for (key, value) in map {
+                let (depth, max_depth) = if JSON_SCHEMA_CONFIG_KEYS.contains(&key.as_str()) {
+                    // The audit admits an (empty) container at schema depth
+                    // `MAX_SCHEMA_DEPTH`, i.e. `MAX_SCHEMA_DEPTH + 1` container
+                    // levels; the `config` object adds one more.
+                    (json_depth(value) + 1, MAX_SCHEMA_DEPTH + 2)
+                } else {
+                    (json_depth(value) + 1, max_config_depth)
+                };
+                if depth > max_depth {
+                    errors.push(format!(
+                        "config JSON nesting depth must not exceed {max_depth} (in `{key}`)"
+                    ));
+                }
+            }
+        } else if json_depth(&self.config) > max_config_depth {
             errors.push(format!(
                 "config JSON nesting depth must not exceed {}",
                 max_config_depth

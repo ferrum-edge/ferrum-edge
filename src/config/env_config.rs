@@ -4989,7 +4989,7 @@ impl EnvConfig {
             admin_bind_address: String = "FERRUM_ADMIN_BIND_ADDRESS" => "127.0.0.1".to_string();
             allow_insecure_admin_http: bool = "FERRUM_ALLOW_INSECURE_ADMIN_HTTP" => false;
             admin_jwt_secret: Option<String> = "FERRUM_ADMIN_JWT_SECRET"
-                => required_for(["database", "cp", "dp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
+                => required_for(["database", "cp"]) min_len(crate::config::types::MIN_JWT_SECRET_LENGTH);
             admin_jwt_viewer_secret: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_SECRET";
             admin_jwt_viewer_namespaces: Option<String> = "FERRUM_ADMIN_JWT_VIEWER_NAMESPACES";
             admin_config_export_fingerprint_secret: Option<String> = "FERRUM_ADMIN_CONFIG_EXPORT_FINGERPRINT_SECRET";
@@ -7906,7 +7906,7 @@ impl EnvConfig {
                     return Err(
                         "FERRUM_DP_CP_GRPC_TOKEN_FILE is not supported in dp mode: a DP \
                          sends a random per-process node_id and ConfigSync.Subscribe requires \
-                         the token's sub to equal it, so the CP would refuse the token. Use \
+                         the `sub` claim of the token to equal it, so the CP would refuse the token. Use \
                          FERRUM_CP_DP_GRPC_JWT_SECRET (plus FERRUM_CP_DP_GRPC_JWT_KEY_ID \
                          against a trust-bundle CP) instead"
                             .into(),
@@ -7914,6 +7914,20 @@ impl EnvConfig {
                 }
                 if !has_cp_dp_secret {
                     return Err("FERRUM_CP_DP_GRPC_JWT_SECRET is required in dp mode".into());
+                }
+                // The DP admin secret is optional: when unset the read-only
+                // DP admin plane generates a random primary key, so a data
+                // plane never has to hold a key that can mint control-plane
+                // admin tokens. When one *is* configured it must still clear
+                // the minimum length, as startup enforces.
+                if let Some(secret) = self.admin_jwt_secret.as_deref()
+                    && secret.len() < crate::config::types::MIN_JWT_SECRET_LENGTH
+                {
+                    return Err(format!(
+                        "FERRUM_ADMIN_JWT_SECRET must be at least {} characters (got {})",
+                        crate::config::types::MIN_JWT_SECRET_LENGTH,
+                        secret.len()
+                    ));
                 }
             }
             _ => {}
@@ -8930,6 +8944,9 @@ impl EnvConfig {
         // A TLS source must not select material of another kind (issue #5959).
         self.validate_tls_source_field_kinds()?;
 
+        // ACME auto-renewal on a build without the `acme` feature (#7705).
+        self.validate_acme_renewal_feature()?;
+
         // ACME auto-renewal in a mode that never runs the scheduler (#7251).
         self.validate_acme_renewal_mode()?;
 
@@ -8940,6 +8957,34 @@ impl EnvConfig {
         self.validate_acme_renewal_challenge_type()?;
 
         Ok(())
+    }
+
+    /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` on a binary built without
+    /// the `acme` Cargo feature (issue #7705).
+    ///
+    /// Such a binary has no renewal scheduler: it used to log one warning and
+    /// start healthy, so certificates expired while `ferrum-edge validate`
+    /// reported success. Like the mode and challenge-type checks, automation
+    /// that cannot renew must not start silently.
+    pub fn validate_acme_renewal_feature(&self) -> Result<(), String> {
+        Self::acme_renewal_feature_check(self.acme_auto_renew_enabled, cfg!(feature = "acme"))
+    }
+
+    /// Feature-independent core of [`Self::validate_acme_renewal_feature`], so
+    /// both outcomes are testable from either build.
+    pub fn acme_renewal_feature_check(
+        auto_renew_enabled: bool,
+        acme_feature_compiled: bool,
+    ) -> Result<(), String> {
+        if !auto_renew_enabled || acme_feature_compiled {
+            return Ok(());
+        }
+        Err(
+            "FERRUM_ACME_AUTO_RENEW_ENABLED=true requires a build with the `acme` Cargo feature; \
+             this binary was built without it, so it has no renewal scheduler and certificates \
+             would silently stop renewing"
+                .to_string(),
+        )
     }
 
     /// Refuse `FERRUM_ACME_AUTO_RENEW_ENABLED=true` in a mode that never runs
