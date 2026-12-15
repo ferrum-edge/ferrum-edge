@@ -3144,6 +3144,23 @@ fn test_http_backend_dispatch_maps_request_header_too_large_to_431_health_neutra
     assert!(!error_class_is_backend_failure_for_test(
         ErrorClass::RequestHeaderTooLarge
     ));
+
+    // A local 431 refusal (including after retry rotation from another target)
+    // must never mint or rebind a sticky-session cookie on either HTTP/1-2 or
+    // HTTP/3 response paths.
+    let proxy = include_str!("../../../src/proxy/mod.rs");
+    assert!(
+        proxy.contains(
+            "if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge)"
+        ),
+        "H1/H2 response path must suppress sticky-session binding on RequestHeaderTooLarge"
+    );
+    let h3_server = include_str!("../../../src/http3/server.rs");
+    assert!(
+        h3_server
+            .contains("if h3_error_class == Some(crate::retry::ErrorClass::RequestHeaderTooLarge)"),
+        "H3 buffered response path must suppress sticky-session binding on RequestHeaderTooLarge"
+    );
 }
 
 #[test]

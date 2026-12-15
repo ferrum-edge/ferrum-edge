@@ -49523,6 +49523,12 @@ async fn handle_proxy_request_inner(
         // is gateway-authored and must not mint session affinity.
         sticky_dispatch_refused = true;
     }
+    if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge) {
+        // Refused locally against the backend's advertised header limit before
+        // any request bytes reached the target, so it must not mint or rebind
+        // session affinity.
+        sticky_dispatch_refused = true;
+    }
     // Client end-to-end gRPC deadline for any gRPC-flavored request riding the
     // generic path (native gRPC or gRPC-Web). The typed instant was anchored at
     // receipt by policy preflight and survives representation/transport

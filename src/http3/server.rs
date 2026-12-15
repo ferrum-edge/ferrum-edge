@@ -11727,6 +11727,12 @@ async fn handle_h3_request(
         if crate::http3::route_deadline::total_expiry_recorded(route, &ctx) {
             sticky_dispatch_refused = true;
         }
+        if h3_error_class == Some(crate::retry::ErrorClass::RequestHeaderTooLarge) {
+            // Refused locally against the backend's advertised header limit
+            // before any request bytes reached the target, so it must not mint
+            // or rebind session affinity.
+            sticky_dispatch_refused = true;
+        }
         ctx.record_backend_dispatch_outcome(h3_error_class, h3_request_on_wire);
         if !last_attempt_recorded {
             ctx.record_backend_attempt(h3_error_class, h3_request_on_wire, Some(response_status));
