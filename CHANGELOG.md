@@ -246,6 +246,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   did before this release. Ferrum does not check client certificates per
   Gateway; `docs/frontend_tls.md` describes the gateway-wide options.
 
+- **WebSocket upgrades now reach passive health and `least_latency` (#7823).**
+  The HTTP/1.1, HTTP/2 and HTTP/3 WebSocket handlers settled only the circuit
+  breaker for a backend handshake. A target that refused connections, closed
+  before answering, or answered every upgrade with `503` was therefore never
+  passively ejected on a WebSocket-only route, `least_latency` got neither a
+  sample nor a failure penalty, and a successful upgrade could not clear a
+  passive mark. Every dispatched handshake attempt (including one a retry
+  rotates away from) and every successful upgrade is now reported, as for
+  plain HTTP. An upgrade whose backend `permessage-deflate` answer the gateway
+  rejects counts as a failure, and gateway-side refusals that dialed nothing
+  stay neutral.
+
 - **`ferrum-gateway` chart declares only the container ports a listener binds
   (#7787).** The Deployment declared `proxy-https` (and `proxy-h3-udp` with
   HTTP/3) without frontend TLS, `admin-https` without admin TLS, and
