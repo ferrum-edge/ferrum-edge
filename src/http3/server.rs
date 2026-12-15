@@ -12879,7 +12879,7 @@ fn build_h3_backend_url_for_flavor(
 /// `proxy.backend_host`/`proxy.backend_port` only when no upstream selection
 /// is available (single-target proxies).
 #[allow(clippy::too_many_arguments)]
-fn build_h3_backend_headers(
+pub(crate) fn build_h3_backend_headers(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     headers: &HashMap<String, String>,
@@ -12977,8 +12977,9 @@ fn build_h3_backend_headers(
             // own injection of `Early-Data: 1` below). Treated as a
             // hop-by-hop-style header on the request path: gateway
             // re-injects the correct value only when the request actually
-            // arrived as 0-RTT early data.
-            "early-data" => continue,
+            // arrived as 0-RTT early data. Every spelling a backend reads as
+            // `Early-Data` (`early_data`, `Early_Data`) goes too (issue #8053).
+            n if crate::proxy::headers::is_early_data_request_header(n) => continue,
             k if k.starts_with(':') => continue,
             _ => {
                 if let (Ok(name), Ok(val)) = (

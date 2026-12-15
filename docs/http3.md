@@ -1239,7 +1239,10 @@ reject every other non-zero value; Ferrum's method allowlist is the
 application-layer admission control (there is no finite QUIC TLS byte cap). On
 accepted 0-RTT requests the gateway forwards `Early-Data: 1` to the backend
 (same shim as plain H3 / cross-protocol bridge) so origins can apply their own
-replay-safety policy.
+replay-safety policy. `Early-Data` is gateway-owned on every HTTP/3 backend
+path: a client copy is dropped first, in every spelling a CGI-style backend
+reads as the same field (`early_data`, `Early_Data`, any case), so the
+backend sees only the gateway's own value.
 
 A request counts as early data only when the handshake was still pending
 when the accept loop checked it, right after accepting the request's stream.

@@ -945,7 +945,9 @@ before the trailer section reaches a backend:
 Removed from the trailer section: RFC 9110 §7.6.1 request-direction hop-by-hop
 and framing fields (`connection`, `expect`, `keep-alive`, `proxy-authorization`,
 `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`,
-`content-length`); reserved gateway assertions (the whole `x-consumer-*`
+`content-length`, in every ASCII case and `_` spelling a CGI-style backend
+reads as the same field, such as `Transfer_Encoding`, exactly as on the
+initial header block); reserved gateway assertions (the whole `x-consumer-*`
 namespace and `x-geo-country`, matched with the same ASCII-case-insensitive,
 `_`-equals-`-` predicate as the initial header block, so `x_geo_country`,
 `x_geo-country`, and `x-geo_country` are removed too); Ferrum-owned names

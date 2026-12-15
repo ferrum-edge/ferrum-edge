@@ -359,6 +359,27 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
+
+**Behaviour change.** A request field whose name is a non-exact spelling of a
+field the gateway strips before the backend (`Content_Length`,
+`Transfer_Encoding`, `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`,
+`TE` in any case, `X_Grpc_Web_Mode`, `X_Ferrum_Original_Content_Encoding`,
+and the other hop-by-hop and framing names) is now removed too, on every
+protocol path, the request-trailer boundary and `request_mirror` /
+`load_testing` secondaries. On HTTP/3 a client `early_data` (any case) is
+removed like a client `Early-Data`, and a backend WebSocket handshake drops
+`Sec_WebSocket_Key`-style spellings of the handshake fields.
+
+**Who is affected.** Only a client or plugin that relied on sending such a
+field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
+spellings as the same variable as the hyphenated field, so before this change
+a client could put a value next to, or in place of, the one the gateway sent
+or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
+
+**How to fix:** nothing to configure. If an application genuinely needs one of
+these values, send it under an application-specific name.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

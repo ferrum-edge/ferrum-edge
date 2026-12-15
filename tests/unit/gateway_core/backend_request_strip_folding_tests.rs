@@ -1,0 +1,376 @@
+//! Underscore and mixed-case spellings of the backend request strip set
+//! (issue #8053).
+//!
+//! CGI-style backends (Rack, WSGI, PHP-FPM) map `Transfer-Encoding` and
+//! `Transfer_Encoding` onto the same `HTTP_TRANSFER_ENCODING` variable. The
+//! hop-by-hop / framing / internal-marker strip used to match the exact
+//! lowercase hyphenated names only, so `Content_Length`, `Transfer_Encoding`,
+//! `Proxy_Authorization` and friends reached backends while their hyphenated
+//! spellings were removed. The HTTP/3 `early-data` strip had the same gap: a
+//! client `early_data` travelled next to the gateway's own `Early-Data: 1`.
+
+use std::collections::HashMap;
+
+use ferrum_edge::_test_support::{
+    collect_forwardable_h3_websocket_headers_for_test,
+    collect_forwardable_websocket_headers_for_test, h3_grpc_bridge_backend_headers_for_test,
+    h3_native_backend_headers_for_test, h3_plain_bridge_backend_request_with_early_data_for_test,
+    sanitized_backend_request_trailers_for_route,
+};
+use ferrum_edge::config::env_config::EnvConfig;
+use ferrum_edge::config::types::{GatewayConfig, Proxy};
+use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::proxy::ProxyState;
+use ferrum_edge::proxy::headers::{
+    BACKEND_REQUEST_STRIP_HEADER_NAMES, SecondaryRequestHostPolicy,
+    WEBSOCKET_HANDSHAKE_STRIP_HEADER_NAMES, filter_secondary_request_headers,
+    is_backend_request_strip_header, is_early_data_request_header,
+    is_websocket_backend_request_strip_header, is_websocket_handshake_strip_header,
+    merge_proxy_headers_and_strip_for_grpc, strip_backend_request_headers,
+};
+
+/// Every non-exact spelling a folding backend reads as `name`: all `-` as `_`,
+/// the same in title case and upper case, and the first `-` alone as `_`.
+fn folded_spellings(name: &str) -> Vec<String> {
+    let underscored = name.replace('-', "_");
+    let title: String = underscored
+        .split('_')
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => first.to_ascii_uppercase().to_string() + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("_");
+    let mut out = vec![
+        underscored.clone(),
+        title,
+        underscored.to_ascii_uppercase(),
+        name.to_ascii_uppercase(),
+    ];
+    if name.contains('-') {
+        out.push(name.replacen('-', "_", 1));
+    }
+    out.retain(|spelling| spelling != name);
+    out.dedup();
+    out
+}
+
+/// The request fields a client could send to reach a backend under a folded
+/// spelling: every strip-set member except the ones without a `-`, which have
+/// no underscore alias (`te`, `expect`, ...) and are covered by case alone.
+fn hostile_request_headers() -> HashMap<String, String> {
+    let mut headers = HashMap::from([
+        ("host".to_string(), "api.example".to_string()),
+        ("content-type".to_string(), "application/json".to_string()),
+        ("x_request_id".to_string(), "keep-me".to_string()),
+    ]);
+    for name in BACKEND_REQUEST_STRIP_HEADER_NAMES {
+        headers.insert(name.replace('-', "_"), "client".to_string());
+    }
+    headers.insert("early_data".to_string(), "1".to_string());
+    headers
+}
+
+fn assert_no_strip_alias(names: &[String], path: &str) {
+    for name in names {
+        assert!(
+            !is_backend_request_strip_header(name),
+            "{path} forwarded `{name}`, a spelling a folding backend reads as a stripped field"
+        );
+    }
+    assert!(
+        names.iter().any(|name| name == "x_request_id"),
+        "{path} must keep an ordinary underscore field: {names:?}"
+    );
+}
+
+fn early_data_values(headers: &[(String, String)]) -> Vec<&str> {
+    headers
+        .iter()
+        .filter(|(name, _)| is_early_data_request_header(name))
+        .map(|(_, value)| value.as_str())
+        .collect()
+}
+
+fn proxy_state() -> ProxyState {
+    let (state, _) = ProxyState::new(
+        GatewayConfig::default(),
+        DnsCache::new(DnsConfig::default()),
+        EnvConfig::default(),
+        None,
+        None,
+    )
+    .expect("test proxy state should build");
+    state
+}
+
+fn https_proxy() -> Proxy {
+    let mut proxy: Proxy = serde_json::from_value(serde_json::json!({
+        "backend_scheme": "https",
+        "backend_host": "backend.example",
+        "backend_port": 443
+    }))
+    .expect("proxy fixture");
+    proxy.normalize_fields();
+    proxy
+}
+
+#[test]
+fn backend_request_strip_matches_every_folded_spelling_of_every_member() {
+    for &name in BACKEND_REQUEST_STRIP_HEADER_NAMES {
+        assert!(is_backend_request_strip_header(name), "{name}");
+        for spelling in folded_spellings(name) {
+            assert!(
+                is_backend_request_strip_header(&spelling),
+                "`{spelling}` is `{name}` to a folding backend and must be stripped"
+            );
+        }
+    }
+    // The exact examples from the issue.
+    for name in [
+        "Content_Length",
+        "Transfer_Encoding",
+        "Proxy_Authorization",
+        "Keep_Alive",
+        "Proxy_Connection",
+        "x_ferrum_original_content_encoding",
+        "x_grpc_web_mode",
+        "TE",
+        "Expect",
+    ] {
+        assert!(is_backend_request_strip_header(name), "{name}");
+    }
+}
+
+#[test]
+fn backend_request_strip_folding_does_not_widen_past_the_inventory() {
+    for name in [
+        "content_type",
+        "content_lengths",
+        "x_content_length",
+        "transfer_encodings",
+        "proxy_authenticate",
+        "x_request_id",
+        "Content-Type",
+        "X-Grpc-Web",
+        "x_grpc_web",
+        "connection_id",
+        "upgrade_insecure_requests",
+        "",
+        "a_very_long_header_name_that_is_longer_than_sixty_four_bytes_in_total_x",
+    ] {
+        assert!(
+            !is_backend_request_strip_header(name),
+            "`{name}` is not a strip-set spelling and must pass through"
+        );
+    }
+}
+
+#[test]
+fn websocket_handshake_strip_matches_folded_spellings() {
+    for &name in WEBSOCKET_HANDSHAKE_STRIP_HEADER_NAMES {
+        for spelling in folded_spellings(name) {
+            assert!(
+                is_websocket_handshake_strip_header(&spelling),
+                "`{spelling}` must be stripped from a backend WebSocket handshake"
+            );
+            assert!(is_websocket_backend_request_strip_header(&spelling));
+        }
+    }
+    assert!(!is_websocket_handshake_strip_header(
+        "sec_websocket_protocol"
+    ));
+    assert!(!is_websocket_handshake_strip_header("x_geo_city"));
+}
+
+#[test]
+fn early_data_predicate_folds_case_and_underscore_only() {
+    for name in [
+        "early-data",
+        "early_data",
+        "Early-Data",
+        "EARLY_DATA",
+        "Early_data",
+    ] {
+        assert!(is_early_data_request_header(name), "{name}");
+    }
+    for name in ["early-datum", "x-early-data", "early_data_", "earlydata"] {
+        assert!(!is_early_data_request_header(name), "{name}");
+    }
+}
+
+#[test]
+fn h1_h2_header_map_strip_removes_underscore_spellings() {
+    let mut headers = http::HeaderMap::new();
+    for (name, value) in [
+        ("content_length", "0"),
+        ("transfer_encoding", "chunked"),
+        ("proxy_authorization", "Basic Zm9vOmJhcg=="),
+        ("keep_alive", "timeout=5"),
+        ("proxy_connection", "keep-alive"),
+        ("x_ferrum_original_content_encoding", "gzip"),
+        ("x_grpc_web_mode", "text"),
+        ("x_request_id", "keep-me"),
+    ] {
+        headers.insert(
+            http::header::HeaderName::from_static(name),
+            http::HeaderValue::from_static(value),
+        );
+    }
+    strip_backend_request_headers(&mut headers);
+    let names: Vec<String> = headers.keys().map(|name| name.to_string()).collect();
+    assert_eq!(names, vec!["x_request_id".to_string()]);
+}
+
+#[test]
+fn native_grpc_merge_removes_underscore_spellings() {
+    let proxy_headers = hostile_request_headers();
+    let mut raw = http::HeaderMap::new();
+    for (name, value) in &proxy_headers {
+        raw.insert(
+            http::header::HeaderName::from_bytes(name.as_bytes()).expect("valid name"),
+            http::HeaderValue::from_str(value).expect("valid value"),
+        );
+    }
+    merge_proxy_headers_and_strip_for_grpc(&mut raw, &proxy_headers);
+    let names: Vec<String> = raw.keys().map(|name| name.to_string()).collect();
+    // `te: trailers` is the gateway's own synthesis, not the client's `te`.
+    let names: Vec<String> = names.into_iter().filter(|name| name != "te").collect();
+    assert_no_strip_alias(&names, "native gRPC merge");
+    assert_eq!(
+        raw.get("te").and_then(|value| value.to_str().ok()),
+        Some("trailers")
+    );
+}
+
+#[test]
+fn h1_h2_websocket_collector_removes_underscore_spellings() {
+    let mut proxy_headers = hostile_request_headers();
+    proxy_headers.insert("sec_websocket_key".to_string(), "client".to_string());
+    let mut raw = http::HeaderMap::new();
+    for (name, value) in &proxy_headers {
+        raw.insert(
+            http::header::HeaderName::from_bytes(name.as_bytes()).expect("valid name"),
+            http::HeaderValue::from_str(value).expect("valid value"),
+        );
+    }
+    let out = collect_forwardable_websocket_headers_for_test(&raw, &proxy_headers);
+    let names: Vec<String> = out.into_iter().map(|(name, _)| name).collect();
+    assert_no_strip_alias(&names, "H1/H2 WebSocket collector");
+    assert!(!names.iter().any(|name| name == "sec_websocket_key"));
+}
+
+#[test]
+fn secondary_request_filter_removes_underscore_spellings() {
+    let headers = hostile_request_headers();
+    let out =
+        filter_secondary_request_headers(&headers, SecondaryRequestHostPolicy::Strip, false, &[]);
+    let names: Vec<String> = out.into_iter().map(|(name, _)| name).collect();
+    assert_no_strip_alias(&names, "secondary request filter");
+}
+
+#[test]
+fn request_trailer_boundary_removes_underscore_spellings() {
+    let out = sanitized_backend_request_trailers_for_route(
+        &[
+            ("content_length", "0"),
+            ("transfer_encoding", "chunked"),
+            ("early_data", "1"),
+            ("Early_Data", "1"),
+            ("x_request_id", "keep-me"),
+        ],
+        &[],
+    );
+    let names: Vec<String> = out.into_iter().map(|(name, _)| name).collect();
+    assert_eq!(names, vec!["x_request_id".to_string()]);
+}
+
+#[test]
+fn h3_websocket_collector_replaces_every_early_data_spelling() {
+    let headers = hostile_request_headers();
+    for is_early_data in [false, true] {
+        let out = collect_forwardable_h3_websocket_headers_for_test(&headers, is_early_data);
+        let names: Vec<String> = out.iter().map(|(name, _)| name.clone()).collect();
+        assert_no_strip_alias(&names, "H3 WebSocket collector");
+        let expected: Vec<&str> = if is_early_data { vec!["1"] } else { vec![] };
+        assert_eq!(
+            early_data_values(&out),
+            expected,
+            "only the gateway's own Early-Data may reach the backend (0-RTT={is_early_data}): {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn h3_native_backend_headers_remove_underscore_spellings_and_client_early_data() {
+    let state = proxy_state();
+    let proxy = https_proxy();
+    let headers = hostile_request_headers();
+    for is_early_data in [false, true] {
+        let out = h3_native_backend_headers_for_test(&state, &proxy, &headers, is_early_data);
+        let names: Vec<String> = out.iter().map(|(name, _)| name.clone()).collect();
+        assert_no_strip_alias(&names, "native H3 builder");
+        let expected: Vec<&str> = if is_early_data { vec!["1"] } else { vec![] };
+        assert_eq!(
+            early_data_values(&out),
+            expected,
+            "native H3 (0-RTT={is_early_data}): {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn h3_grpc_bridge_headers_remove_underscore_spellings_and_client_early_data() {
+    let state = proxy_state();
+    let headers = hostile_request_headers();
+    for is_early_data in [false, true] {
+        let out = h3_grpc_bridge_backend_headers_for_test(&state, &headers, is_early_data);
+        let names: Vec<String> = out.iter().map(|(name, _)| name.clone()).collect();
+        assert_no_strip_alias(&names, "H3 gRPC bridge");
+        let expected: Vec<&str> = if is_early_data { vec!["1"] } else { vec![] };
+        assert_eq!(
+            early_data_values(&out),
+            expected,
+            "H3 gRPC bridge (0-RTT={is_early_data}): {out:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn h3_plain_bridge_request_removes_underscore_spellings_and_client_early_data() {
+    let state = proxy_state();
+    let proxy = https_proxy();
+    let headers = hostile_request_headers();
+    for is_early_data in [false, true] {
+        let request = h3_plain_bridge_backend_request_with_early_data_for_test(
+            &state,
+            &proxy,
+            &headers,
+            "https://backend.example/echo",
+            None,
+            is_early_data,
+        )
+        .expect("request should build");
+        let out: Vec<(String, String)> = request
+            .headers()
+            .iter()
+            .map(|(name, value)| {
+                (
+                    name.as_str().to_string(),
+                    value.to_str().expect("ascii value").to_string(),
+                )
+            })
+            .collect();
+        let names: Vec<String> = out.iter().map(|(name, _)| name.clone()).collect();
+        assert_no_strip_alias(&names, "H3 plain bridge");
+        let expected: Vec<&str> = if is_early_data { vec!["1"] } else { vec![] };
+        assert_eq!(
+            early_data_values(&out),
+            expected,
+            "H3 plain bridge (0-RTT={is_early_data}): {out:?}"
+        );
+    }
+}

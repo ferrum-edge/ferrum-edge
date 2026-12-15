@@ -33,6 +33,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **Underscore spellings of hop-by-hop and framing request headers no longer
+  reach backends (#8053).** The backend request strip list matched exact
+  lowercase names only, so `Content_Length`, `Transfer_Encoding`,
+  `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`, `X_Grpc_Web_Mode`
+  and `X_Ferrum_Original_Content_Encoding` were forwarded while their
+  hyphenated spellings were removed. CGI-style backends (Rack, WSGI, PHP-FPM)
+  read both spellings as the same variable, so the client's value could stand
+  in for, or sit next to, what the gateway framed or removed. The strip set and
+  the WebSocket handshake strip set now match ASCII case-insensitively with
+  `_` read as `-`, as the forwarding headers already did, on every protocol
+  path, request trailers, and `request_mirror` / `load_testing` secondaries.
+  The HTTP/3 builders also drop every client spelling of `Early-Data`
+  (`early_data`) before writing their own `Early-Data: 1`. Lowercase
+  hyphenated names still take the exact match; the folded comparison runs only
+  for a name of a member's length that carries an uppercase byte or `_`.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
