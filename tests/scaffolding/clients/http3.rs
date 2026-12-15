@@ -249,7 +249,7 @@ impl Http3Client {
                 // forwarded request.
             }
             HostHeader::Explicit(value) => {
-                req_builder = req_builder.header(http::header::HOST, value.as_str());
+                req_builder = req_builder.header(http::header::HOST, value.as_bytes());
             }
             HostHeader::SameAsAuthority => {
                 let host_header = format!("{host}:{port}");
@@ -555,7 +555,7 @@ impl Http3Client {
         match &options.host_header {
             HostHeader::Auto => {}
             HostHeader::Explicit(value) => {
-                req_builder = req_builder.header(http::header::HOST, value.as_str());
+                req_builder = req_builder.header(http::header::HOST, value.as_bytes());
             }
             HostHeader::SameAsAuthority => {
                 let host_header = format!("{host}:{port}");
@@ -1034,7 +1034,7 @@ impl Http3Connection {
         match &options.host_header {
             HostHeader::Auto => {}
             HostHeader::Explicit(value) => {
-                req_builder = req_builder.header(http::header::HOST, value.as_str());
+                req_builder = req_builder.header(http::header::HOST, value.as_bytes());
             }
             HostHeader::SameAsAuthority => {
                 let host_header = format!("{host}:{port}");
