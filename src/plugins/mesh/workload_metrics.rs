@@ -339,20 +339,19 @@ fn resolve_local_workload_facts(
     workload_spiffe_id: Option<&SpiffeId>,
     namespace: Option<&str>,
 ) -> LocalWorkloadFacts {
+    // Shared with the destination labels a client resolves for this workload
+    // (`telemetry_facts::pinned_destination_workload_labels`, issue #7768).
     let workload = first_label(
         labels,
-        &[
-            "service.istio.io/canonical-name",
-            "app.kubernetes.io/name",
-            "app",
-            "k8s-app",
-            "workload",
-        ],
+        &crate::plugins::mesh::telemetry_facts::WORKLOAD_NAME_LABELS,
     )
     .or_else(|| workload_spiffe_id.and_then(SpiffeId::service_account))
     .unwrap_or("unknown");
-    let app =
-        first_label(labels, &["app.kubernetes.io/name", "app", "k8s-app"]).unwrap_or(workload);
+    let app = first_label(
+        labels,
+        &crate::plugins::mesh::telemetry_facts::APP_NAME_LABELS,
+    )
+    .unwrap_or(workload);
     let service = first_label(
         labels,
         &["service.istio.io/canonical-name", "service", "app"],

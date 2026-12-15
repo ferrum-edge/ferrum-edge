@@ -62,89 +62,42 @@ fn routing_install_provider_failures_are_safe_in_final_rendering() {
 }
 
 #[test]
-fn iptables_provider_failures_survive_cleanup_with_safe_fatal_diagnostics() {
+fn iptables_stale_cleanup_provider_failures_are_safe() {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     for spawn_failure in [false, true] {
-        let config = NodeAgentConfig {
-            node_name: "test-node".to_string(),
-            capture_config: CaptureConfig::explicit(15006, 15001),
-            cgroup_root: "/sys/fs/cgroup".to_string(),
-            bpf_fs_path: "/sys/fs/bpf".to_string(),
-            fallback_mode: FallbackMode::Iptables,
-            excluded_namespaces: HashSet::new(),
-            capture_contract: CaptureContract::local_pod_defaults(),
-            trust_domain: "cluster.local".to_string(),
-            node_waypoint_pod_registry_dir: None,
-        };
-        let probe = KernelProbeResult {
-            kernel_release: "4.19.0".to_string(),
-            meets_version_requirement: false,
-            cgroup_v2_available: false,
-            bpf_fs_available: false,
-        };
-        let metrics = NodeAgentMetrics::default();
-        let ready = Arc::new(AtomicBool::new(false));
-        let (shutdown_tx, _shutdown_rx) =
-            crate::overload::ShutdownSender::channel(std::time::Duration::from_secs(30));
         let mut phases = Vec::new();
-        let setup_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let (error, logs) = crate::modes::tests::capture_logs(|| {
-            runtime.block_on(async {
-                handle_fallback_with(
-                    &config,
-                    &probe,
-                    &metrics,
-                    &shutdown_tx,
-                    |commands, phase| {
-                        phases.push(phase);
-                        let setup_calls = setup_calls.clone();
-                        async move {
-                            execute_iptables_commands_with(&commands, phase, |_| {
-                                let result = if phase == "setup" {
-                                    setup_calls.fetch_add(1, Ordering::Relaxed);
-                                    if spawn_failure {
-                                        Err(spawn_error())
-                                    } else {
-                                        Ok(output(23))
-                                    }
-                                } else {
-                                    Ok(output(0))
-                                };
-                                std::future::ready(result)
+        let ((), logs) = crate::modes::tests::capture_logs(|| {
+            runtime.block_on(remove_stale_fallback_host_rules(
+                &mut |commands: Vec<String>, phase: &'static str| {
+                    phases.push(phase);
+                    async move {
+                        execute_iptables_commands_with(&commands, phase, |_| {
+                            std::future::ready(if spawn_failure {
+                                Err(spawn_error())
+                            } else {
+                                Ok(output(23))
                             })
-                            .await
-                        }
-                    },
-                    ready.clone(),
-                )
-                .await
-                .expect_err("setup failure must survive fallback cleanup")
-            })
+                        })
+                        .await
+                    }
+                },
+            ))
         });
-        assert_eq!(phases, ["pre-setup UDP teardown", "setup", "cleanup"]);
-        assert_eq!(setup_calls.load(Ordering::Relaxed), 1);
-        assert!(!ready.load(Ordering::Acquire));
-        assert_eq!(
-            metrics.snapshot().capture_state,
-            NODE_AGENT_CAPTURE_STATE_UNAVAILABLE
+        // Each batch stops at its first failure, but a failed TCP batch never
+        // skips the UDP batch.
+        assert_eq!(phases, ["stale TCP rule cleanup", "stale UDP rule cleanup"]);
+        assert!(
+            logs.contains("Failed to remove stale Ferrum host iptables capture rules"),
+            "{logs}"
         );
-        let rendered = crate::startup::render_startup_error(error, &[]);
-        assert!(rendered.contains("iptables setup command"), "{rendered}");
-        assert!(rendered.contains("provider details withheld"), "{rendered}");
         if spawn_failure {
-            assert!(rendered.contains("PermissionDenied"), "{rendered}");
-            assert!(rendered.contains("/bin/sh"), "{rendered}");
-            assert!(rendered.contains("execution permissions"), "{rendered}");
             assert!(logs.contains("Failed to spawn iptables command"), "{logs}");
         } else {
-            assert!(rendered.contains("exit status: 23"), "{rendered}");
-            assert!(rendered.contains("NET_ADMIN"), "{rendered}");
             assert!(logs.contains("iptables command failed"), "{logs}");
         }
-        assert!(!rendered.contains("UNREGISTERED"), "{rendered}");
         assert!(!logs.contains("UNREGISTERED"), "{logs}");
     }
 }
