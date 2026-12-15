@@ -694,6 +694,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
 
+- **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
+  rule sets `tls.sni` (#7762).** The dispatch fork let a backend TLS SNI
+  override win over `DO_NOT_UPGRADE`, a leftover from before the reqwest/HTTP/1.1
+  SNI dial existed (#3276), so the backend was offered `h2` and one whose HTTP/2
+  is broken failed with `502`. `DO_NOT_UPGRADE` is now final: the request stays
+  on HTTP/1.1 (ALPN `http/1.1`) and the SNI override rides the HTTP/1.1 SNI
+  dial, or is refused `502` `backend_tls_sni_requires_direct_h2` when that dial
+  cannot be built, as for the other H1-only cases.
+
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
   collector closed it (restart, crash, rolling deploy) the next batch was

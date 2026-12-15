@@ -3631,13 +3631,15 @@ pub(crate) fn can_use_direct_http2_pool(
 /// `can_dispatch` is the body-compat/`enable_http2` gate
 /// ([`can_use_direct_http2_pool`]). `supports` is the registry's
 /// `h2_tls == Supported`; `known_unsupported` is `h2_tls == Unsupported`
-/// (absence / `Unknown` is neither). `requires_sni` forces direct-H2 because
-/// reqwest cannot apply a per-request backend SNI.
+/// (absence / `Unknown` is neither). `requires_sni` (a backend TLS SNI
+/// override) prefers direct-H2; when direct-H2 is not taken the caller honors
+/// the override on the reqwest/H1 SNI dial (issue #3276), or refuses `502`
+/// `backend_tls_sni_requires_direct_h2` when that dial cannot be built.
 ///
 /// Policy interaction (scope is strictly plain-HTTPS h1-vs-h2; gRPC and
 /// HBONE/mesh-mTLS never reach this):
-/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), UNLESS a
-///   backend-TLS SNI override mandates it (`requires_sni` wins).
+/// * `DoNotUpgrade` → never take direct-H2 (force reqwest/H1), an SNI override
+///   included: the override rides the reqwest/H1 SNI dial (issue #7762).
 /// * `Upgrade` → also take direct-H2 when the registry verdict is `Unknown`
 ///   (no record yet / `h2_tls == Unknown`), as a hint to try H2 instead of
 ///   defaulting to reqwest — but stays fail-safe: a target proven
@@ -3655,8 +3657,9 @@ pub(crate) fn should_dispatch_direct_h2(
     if !can_dispatch {
         return false;
     }
-    // DO_NOT_UPGRADE forces reqwest/H1 unless a per-request SNI mandates H2.
-    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) && !requires_sni {
+    // DO_NOT_UPGRADE forces reqwest/H1. A backend TLS SNI override does not
+    // win over it: the reqwest/H1 SNI dial carries the override (issue #7762).
+    if matches!(policy, Some(H2UpgradePolicy::DoNotUpgrade)) {
         return false;
     }
     // UPGRADE treats an unclassified target as a hint to try H2, but never
@@ -56026,10 +56029,11 @@ async fn proxy_to_backend(
             // after its own request-body collection / final-body hooks.
         }
         if requires_direct_h2_for_sni && sni_dial.is_none() {
-            // Retry body replay, a request-body-buffering plugin, or
-            // `pool_enable_http2: false` makes this request incompatible with the
-            // direct-H2 sender. The reqwest/H1 path supports all three, so honor
-            // the overridden TLS server name there rather than failing closed.
+            // Retry body replay, a request-body-buffering plugin,
+            // `pool_enable_http2: false`, or a DestinationRule `DO_NOT_UPGRADE`
+            // (issue #7762) keeps this request off the direct-H2 sender. The
+            // reqwest/H1 path supports all of them, so honor the overridden TLS
+            // server name there rather than failing closed.
             let sni_ip_fallback;
             let sni_resolved_ip = match resolved_ip.as_deref() {
                 Some(ip) => Some(ip),
@@ -84661,17 +84665,26 @@ mod tests {
             ),
             "DO_NOT_UPGRADE must force reqwest/H1 even when h2_tls is Supported"
         );
-        // ...unless a backend-TLS SNI override mandates direct-H2 (reqwest can't
-        // do per-request SNI). SNI wins; documented.
+        // A backend-TLS SNI override does not win over DO_NOT_UPGRADE (issue
+        // #7762): the reqwest/H1 SNI dial carries the override, so the request
+        // stays on HTTP/1.1, whether or not the target is H2-capable.
+        for supports in [false, true] {
+            assert!(
+                !should_dispatch_direct_h2(
+                    true,
+                    supports,
+                    false,
+                    true, // requires_sni
+                    Some(H2UpgradePolicy::DoNotUpgrade),
+                ),
+                "DO_NOT_UPGRADE must force reqwest/H1 even with a backend-TLS SNI override \
+                 (supports={supports})"
+            );
+        }
+        // Without DO_NOT_UPGRADE an SNI override still prefers direct-H2.
         assert!(
-            should_dispatch_direct_h2(
-                true,
-                false,
-                false,
-                true, // requires_sni
-                Some(H2UpgradePolicy::DoNotUpgrade),
-            ),
-            "a backend-TLS SNI override still requires direct-H2 under DO_NOT_UPGRADE"
+            should_dispatch_direct_h2(true, false, false, true, None),
+            "a backend-TLS SNI override keeps preferring direct-H2 under the default policy"
         );
     }
 
