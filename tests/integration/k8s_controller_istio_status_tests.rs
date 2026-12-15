@@ -2729,12 +2729,11 @@ fn refused_translation(update: &IstioStatusUpdate) -> (&Value, &str) {
     )
 }
 
-/// Issue #7863: a refused `targetRefs` AuthorizationPolicy is enforced as a
-/// namespace-wide marker, so its status must say so instead of "the workloads
-/// it selects", which for a waypoint-only policy reads as "nothing on a
-/// sidecar".
+/// Issue #7863: a refused `targetRefs` AuthorizationPolicy whose only target
+/// is missing applies to nothing (no marker), and its status says so instead
+/// of claiming a deny-all over the namespace.
 #[test]
-fn refused_target_refs_authorization_policy_names_its_namespace_wide_reach() {
+fn refused_target_refs_authorization_policy_with_no_target_applies_to_nothing() {
     let policy = object(
         "security.istio.io/v1",
         "AuthorizationPolicy",
@@ -2751,6 +2750,73 @@ fn refused_target_refs_authorization_policy_names_its_namespace_wide_reach() {
         "AuthorizationPolicy",
         "deny-legacy-admin",
     ));
+    assert_eq!(translation["enforcement"].as_str(), Some("none"));
+    assert!(
+        translation.get("enforcement_scope").is_none(),
+        "{translation}"
+    );
+    assert!(
+        message.contains("applies to nothing") && !message.contains("is denied"),
+        "{message}"
+    );
+}
+
+/// A refused `targetRefs` AuthorizationPolicy whose target exists is enforced
+/// at that target's waypoints only, and its status names that reach.
+#[test]
+fn refused_target_refs_authorization_policy_names_its_waypoint_reach() {
+    let service = object(
+        "v1",
+        "Service",
+        "srva",
+        json!({ "ports": [{ "name": "http", "port": 80 }] }),
+    );
+    let policy = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-bad-port",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{ "kind": "Service", "group": "", "name": "srva" }],
+            "rules": [{ "to": [{ "operation": { "ports": ["not-a-port"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[service, policy], options());
+    let (translation, message) =
+        refused_translation(update_for(&updates, "AuthorizationPolicy", "deny-bad-port"));
+    assert_eq!(translation["enforcement"].as_str(), Some("deny_all"));
+    assert_eq!(
+        translation["enforcement_scope"].as_str(),
+        Some("target_refs")
+    );
+    assert!(
+        message.contains("1 resolvable targetRefs attachment(s) at their waypoints")
+            && message.contains("sidecars are not affected"),
+        "{message}"
+    );
+}
+
+/// A refused `targetRefs` policy whose targets Ferrum cannot place (a
+/// `ServiceEntry` attachment) keeps the namespace-wide marker and says so.
+#[test]
+fn refused_unplaceable_target_refs_policy_names_its_namespace_wide_reach() {
+    let policy = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-entry",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "ServiceEntry",
+                "group": "networking.istio.io",
+                "name": "external"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[policy], options());
+    let (translation, message) =
+        refused_translation(update_for(&updates, "AuthorizationPolicy", "deny-entry"));
     assert_eq!(translation["enforcement"].as_str(), Some("deny_all"));
     assert_eq!(translation["enforcement_scope"].as_str(), Some("namespace"));
     assert!(
@@ -2761,7 +2827,7 @@ fn refused_target_refs_authorization_policy_names_its_namespace_wide_reach() {
 }
 
 #[test]
-fn refused_root_namespace_target_refs_policy_names_its_mesh_wide_reach() {
+fn refused_root_namespace_gateway_class_typo_policy_applies_to_nothing() {
     // Scoped to the root namespace, so the policy is translated (and refused)
     // rather than skipped as out of scope.
     let options = K8sTranslationOptions::new(
@@ -2790,8 +2856,12 @@ fn refused_root_namespace_target_refs_policy_names_its_mesh_wide_reach() {
         "AuthorizationPolicy",
         "deny-waypoint-admin",
     ));
-    assert_eq!(translation["enforcement_scope"].as_str(), Some("mesh"));
-    assert!(message.contains("every workload in the mesh"), "{message}");
+    assert_eq!(translation["enforcement"].as_str(), Some("none"));
+    assert!(
+        message.contains("is unsupported") && message.contains("applies to nothing"),
+        "{message}"
+    );
+    assert!(!message.contains("every workload in the mesh"), "{message}");
 }
 
 #[test]

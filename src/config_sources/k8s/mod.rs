@@ -63,6 +63,7 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 pub(crate) use istio::virtual_service_binds_mesh;
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
+pub use istio::RefusedTargetRefsReach;
 pub(crate) use istio::refused_policy_scope;
 // Issue #7499: the status writer classifies a refused cross-namespace
 // VirtualService destination with the translator's own marker.
@@ -613,6 +614,14 @@ pub struct K8sTranslation {
     /// tracing provider, or an inline provider of an unrecognised type. The
     /// Istio status writer lists them in the Telemetry's `deferred_fields`.
     pub telemetry_skipped_tracing_providers: HashMap<(String, String), SkippedTracingProviders>,
+    /// Where the fail-closed marker of each `targetRefs` AuthorizationPolicy
+    /// this translation left out applies, computed against this snapshot's
+    /// Services and waypoint bindings (issue #7863). Keyed by the excluded
+    /// object's exact identity. A policy absent from the map keeps the
+    /// namespace-wide (mesh-wide in the Istio root namespace) marker. The
+    /// marker builder and the Istio status writer both read it, so status
+    /// names the reach that is enforced.
+    pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -2121,6 +2130,9 @@ impl K8sAccumulator {
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
+            // Filled by `translate_k8s_objects_with_filter` once the
+            // accumulator's inventory is complete.
+            refused_authorization_policy_reach: HashMap::new(),
         }
     }
 }
@@ -2570,7 +2582,28 @@ where
         core::finalize(&mut acc)?;
     }
 
-    Ok(acc.finish())
+    // Issue #7863: place the targets of every AuthorizationPolicy this pass
+    // left out (the refused ones, when called from
+    // `translate_k8s_objects_collecting_skips`) against the complete Service
+    // and waypoint inventory, so its fail-closed marker keeps the policy's own
+    // waypoint-only reach instead of covering every sidecar in its namespace.
+    let refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach> =
+        objects
+            .iter()
+            .filter(|object| {
+                object.kind == "AuthorizationPolicy"
+                    && !include(object)
+                    && includes_object_namespace(&acc.options, object)
+            })
+            .filter_map(|object| {
+                istio::refused_target_refs_reach(&acc, object)
+                    .map(|reach| (K8sResourceKey::from_object(object), reach))
+            })
+            .collect();
+
+    let mut translation = acc.finish();
+    translation.refused_authorization_policy_reach = refused_authorization_policy_reach;
+    Ok(translation)
 }
 
 /// O(1)-average skipped-object membership that preserves
@@ -2749,7 +2782,10 @@ fn carry_refused_security_resources(
                 request_authentications.push(istio::refused_request_authentication(options, object))
             }
             "AuthorizationPolicy" => {
-                mesh_policies.extend(istio::refused_authorization_policy(options, object));
+                let reach = translation
+                    .refused_authorization_policy_reach
+                    .get(&K8sResourceKey::from_object(object));
+                mesh_policies.extend(istio::refused_authorization_policy(options, object, reach));
             }
             "PeerAuthentication" => {
                 peer_authentications.push(istio::refused_peer_authentication(options, object));

@@ -516,6 +516,48 @@ fn resolve_authorization_policy_target_refs(
     object: &K8sObject,
     kind: &str,
 ) -> Result<Vec<PolicyTargetAttachment>, K8sTranslateError> {
+    let entries = authorization_policy_target_ref_entries(object, kind)?;
+
+    // Issue #7863: an arm whose exact target is absent from the inventory (a
+    // missing Service, or a Gateway that is not a waypoint) can never match,
+    // so it is retained beside a resolved sibling instead of refusing the
+    // whole policy, matching native/file validation
+    // (`validate_mesh_policy_target_refs_scope`). Runtime matching stays
+    // exact, so the retained arm never becomes a wildcard. A policy with no
+    // resolved arm is still refused. Structural and ownership refusals are
+    // never deferred.
+    let mut attachments = Vec::with_capacity(entries.len());
+    let mut resolved = 0usize;
+    let mut first_missing: Option<K8sTranslateError> = None;
+    for (path, entry) in entries {
+        match resolve_one_authorization_policy_target_ref(acc, object, kind, &path, entry)? {
+            TargetRefResolution::Resolved(attachment) => {
+                resolved += 1;
+                attachments.push(attachment);
+            }
+            TargetRefResolution::Missing { attachment, error } => {
+                if first_missing.is_none() {
+                    first_missing = Some(error);
+                }
+                attachments.push(attachment);
+            }
+            TargetRefResolution::Refused { error, .. } => return Err(error),
+        }
+    }
+    if resolved == 0
+        && let Some(error) = first_missing
+    {
+        return Err(error);
+    }
+    Ok(attachments)
+}
+
+/// The declared `targetRef` / `targetRefs[]` entries with their display paths,
+/// refusing a non-array `targetRefs`, an empty list, or one over the bound.
+fn authorization_policy_target_ref_entries<'a>(
+    object: &'a K8sObject,
+    kind: &str,
+) -> Result<Vec<(String, &'a Value)>, K8sTranslateError> {
     let mut entries: Vec<(String, &Value)> = Vec::new();
     if let Some(entry) = object.spec.get("targetRef") {
         entries.push(("targetRef".to_string(), entry));
@@ -545,14 +587,85 @@ fn resolve_authorization_policy_target_refs(
             ),
         ));
     }
+    Ok(entries)
+}
 
+/// Outcome of resolving one well-formed `targetRefs[]` entry against the
+/// snapshot. A structural or ownership refusal (malformed entry,
+/// cross-namespace target, non-root `GatewayClass`, unsupported kind) is the
+/// resolver's `Err` instead: Ferrum cannot tell where such an arm would apply.
+enum TargetRefResolution {
+    /// The target exists; the arm attaches to it.
+    Resolved(PolicyTargetAttachment),
+    /// A `Service` or `Gateway` named by exact `(namespace, name)` that is not
+    /// in the snapshot (or is not a waypoint Gateway). The arm matches
+    /// nothing; it is deferred beside a resolved sibling.
+    Missing {
+        attachment: PolicyTargetAttachment,
+        error: K8sTranslateError,
+    },
+    /// A `GatewayClass` arm the policy cannot be accepted with. `attachment`
+    /// is where a fail-closed marker for the refused policy still applies: the
+    /// waypoints of a supported class whose GatewayClass object is absent, or
+    /// `None` for a class no Ferrum waypoint carries.
+    Refused {
+        attachment: Option<PolicyTargetAttachment>,
+        error: K8sTranslateError,
+    },
+}
+
+/// Where the fail-closed marker of a refused `targetRefs` AuthorizationPolicy
+/// applies (issue #7863).
+///
+/// A valid `targetRefs` policy applies at the waypoints of its targets only,
+/// never on a sidecar. Its marker keeps that reach: it is scoped to the arms
+/// that still resolve against the snapshot, so a refused DENY keeps denying
+/// (and a refused ALLOW keeps its allow-nothing floor) wherever the policy
+/// would have applied, and nowhere else.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RefusedTargetRefsReach {
+    /// The marker is published with `PolicyScope::TargetRefs` over these
+    /// resolvable attachments.
+    Attachments(Vec<PolicyTargetAttachment>),
+    /// No arm can apply anywhere (every target is missing, or names a waypoint
+    /// class no Ferrum waypoint carries): the policy applies to nothing, as in
+    /// Istio, so no marker is published.
+    Nothing,
+}
+
+/// Compute the marker reach of a refused `targetRefs` AuthorizationPolicy
+/// against the snapshot inventory, or `None` when Ferrum cannot tell where the
+/// policy would apply (no target references, `selector` set as well, a
+/// malformed or over-long list, or an arm refused for its structure or
+/// ownership such as a `ServiceEntry`, an unsupported kind, a cross-namespace
+/// target or a non-root `GatewayClass`). With `None` the marker keeps the
+/// namespace-wide (mesh-wide in the Istio root namespace) fallback of
+/// [`refused_policy_scope`].
+pub(crate) fn refused_target_refs_reach(
+    acc: &K8sAccumulator,
+    object: &K8sObject,
+) -> Option<RefusedTargetRefsReach> {
+    if !has_istio_target_refs(&object.spec) || object.spec.get("selector").is_some() {
+        return None;
+    }
+    let kind = "AuthorizationPolicy";
+    let entries = authorization_policy_target_ref_entries(object, kind).ok()?;
     let mut attachments = Vec::with_capacity(entries.len());
     for (path, entry) in entries {
-        attachments.push(resolve_one_authorization_policy_target_ref(
-            acc, object, kind, &path, entry,
-        )?);
+        match resolve_one_authorization_policy_target_ref(acc, object, kind, &path, entry).ok()? {
+            TargetRefResolution::Resolved(attachment)
+            | TargetRefResolution::Refused {
+                attachment: Some(attachment),
+                ..
+            } => attachments.push(attachment),
+            TargetRefResolution::Missing { .. } | TargetRefResolution::Refused { .. } => {}
+        }
     }
-    Ok(attachments)
+    Some(if attachments.is_empty() {
+        RefusedTargetRefsReach::Nothing
+    } else {
+        RefusedTargetRefsReach::Attachments(attachments)
+    })
 }
 
 fn has_istio_target_refs(spec: &Value) -> bool {
@@ -565,7 +678,7 @@ fn resolve_one_authorization_policy_target_ref(
     kind_label: &str,
     path: &str,
     entry: &Value,
-) -> Result<PolicyTargetAttachment, K8sTranslateError> {
+) -> Result<TargetRefResolution, K8sTranslateError> {
     use crate::modes::mesh::config::{
         MAX_POLICY_TARGET_REF_GROUP_LEN, MAX_POLICY_TARGET_REF_KIND_LEN,
         MAX_POLICY_TARGET_REF_NAME_LEN, MAX_POLICY_TARGET_REF_NAMESPACE_LEN,
@@ -644,18 +757,22 @@ fn resolve_one_authorization_policy_target_ref(
                 "Service",
                 name,
             )?;
-            if !acc.service_exists(&target_namespace, name) {
-                return Err(invalid_resource(
+            let missing = (!acc.service_exists(&target_namespace, name)).then(|| {
+                invalid_resource(
                     object,
                     format!(
                         "{kind_label} {path} Service {target_namespace:?}/{name:?} was not found; \
-                         targeted policies fail closed when the target is missing"
+                         a target that does not exist matches nothing"
                     ),
-                ));
-            }
-            Ok(PolicyTargetAttachment::Service {
+                )
+            });
+            let attachment = PolicyTargetAttachment::Service {
                 namespace: target_namespace,
                 name: name.to_string(),
+            };
+            Ok(match missing {
+                Some(error) => TargetRefResolution::Missing { attachment, error },
+                None => TargetRefResolution::Resolved(attachment),
             })
         }
         (GATEWAY_API_GROUP, "Gateway") => {
@@ -667,19 +784,23 @@ fn resolve_one_authorization_policy_target_ref(
                 "Gateway",
                 name,
             )?;
-            if !acc.waypoint_gateway_exists(&target_namespace, name) {
-                return Err(invalid_resource(
+            let missing = (!acc.waypoint_gateway_exists(&target_namespace, name)).then(|| {
+                invalid_resource(
                     object,
                     format!(
                         "{kind_label} {path} Gateway {target_namespace:?}/{name:?} was not found \
-                         or is not a waypoint Gateway (istio-waypoint/ferrum-waypoint); \
-                         targeted policies fail closed when the target is missing"
+                         or is not a waypoint Gateway (istio-waypoint/ferrum-waypoint); a target \
+                         that does not exist matches nothing"
                     ),
-                ));
-            }
-            Ok(PolicyTargetAttachment::Gateway {
+                )
+            });
+            let attachment = PolicyTargetAttachment::Gateway {
                 namespace: target_namespace,
                 name: name.to_string(),
+            };
+            Ok(match missing {
+                Some(error) => TargetRefResolution::Missing { attachment, error },
+                None => TargetRefResolution::Resolved(attachment),
             })
         }
         (GATEWAY_API_GROUP, "GatewayClass") => {
@@ -709,30 +830,44 @@ fn resolve_one_authorization_policy_target_ref(
                     .is_some_and(|class| class == name)
             }) || super::gateway_api::is_supported_waypoint_gateway_class(name);
             if !known {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{kind_label} {path} GatewayClass {name:?} is unsupported; \
-                         Ferrum accepts istio-waypoint/ferrum-waypoint class attachments"
+                // No waypoint binding carries this class, so no Ferrum
+                // waypoint can match the arm: a marker for the refused policy
+                // has nowhere to apply (issue #7863).
+                return Ok(TargetRefResolution::Refused {
+                    attachment: None,
+                    error: invalid_resource(
+                        object,
+                        format!(
+                            "{kind_label} {path} GatewayClass {name:?} is unsupported; \
+                             Ferrum accepts istio-waypoint/ferrum-waypoint class attachments"
+                        ),
                     ),
-                ));
+                });
             }
             // Supported waypoint class names alone are not enough — the
             // cluster-scoped GatewayClass object must be present (fail closed).
             // Presence is independent of Ferrum ownership; Istio-owned
             // `istio-waypoint` classes are valid attachment targets.
-            if !acc.gateway_class_exists(name) {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{kind_label} {path} GatewayClass {name:?} was not found; \
-                         targeted policies fail closed when the target is missing"
-                    ),
-                ));
-            }
-            Ok(PolicyTargetAttachment::GatewayClass {
+            //
+            // Waypoints of a supported class can still be bound without the
+            // object, so a marker for the refused policy keeps the class arm
+            // and fails closed on those waypoints (issue #7863).
+            let attachment = PolicyTargetAttachment::GatewayClass {
                 name: name.to_string(),
-            })
+            };
+            if !acc.gateway_class_exists(name) {
+                return Ok(TargetRefResolution::Refused {
+                    attachment: Some(attachment),
+                    error: invalid_resource(
+                        object,
+                        format!(
+                            "{kind_label} {path} GatewayClass {name:?} was not found; \
+                             targeted policies fail closed when the target is missing"
+                        ),
+                    ),
+                });
+            }
+            Ok(TargetRefResolution::Resolved(attachment))
         }
         // Istio lists same-namespace `ServiceEntry` as a supported attachment,
         // but Ferrum has no ServiceEntry ↔ waypoint association model: waypoint
@@ -1589,14 +1724,15 @@ pub(crate) fn refused_request_authentication(
     }
 }
 
-/// Scope a refused security resource's fail-closed marker.
+/// Scope a refused security resource's fail-closed marker when its reach is
+/// not narrowed any further.
 ///
 /// The resource's own `selector` scope when it declares no `targetRef(s)`.
-/// A refused resource's attachment cannot be trusted to resolve (it may be the
-/// reason it was refused), so a `targetRef(s)` resource covers its namespace,
-/// or the mesh in the Istio root namespace: the narrowest scope that still
-/// contains every target it could name. A selector that does not parse also
-/// falls back to that scope.
+/// A `targetRef(s)` resource whose targets Ferrum cannot place covers its
+/// namespace, or the mesh in the Istio root namespace: the narrowest scope that
+/// still contains every target it could name. A selector that does not parse
+/// also falls back to that scope. A refused AuthorizationPolicy whose targets
+/// can be placed is narrowed to them first ([`refused_target_refs_reach`]).
 ///
 /// The status writer reports this scope from the same function (issue
 /// #7863), so the `FerrumAccepted=False` message names who the marker really
@@ -1621,9 +1757,13 @@ pub(crate) fn refused_policy_scope(
 /// denying, a refused CUSTOM stops delegating to its external authorizer, and a
 /// refused ALLOW that was a workload's only ALLOW removes the implicit-deny
 /// floor, so every caller is allowed. Ferrum cannot enforce the resource
-/// faithfully, so it is published under its own name and scope
-/// ([`refused_policy_scope`]) with one rule that never grants more than the
-/// resource did:
+/// faithfully, so it is published under its own name with one rule that never
+/// grants more than the resource did. Its scope is `reach` when the translator
+/// could place a `targetRefs` policy's targets (issue #7863): the resolvable
+/// attachments, so the marker applies at their waypoints only, or no marker at
+/// all when no target exists. Otherwise it is [`refused_policy_scope`].
+///
+/// The rule:
 ///
 /// * `ALLOW` (or an omitted action): Istio's allow-nothing rule. It keeps the
 ///   implicit-deny floor and grants nothing, so the workload accepts only what
@@ -1639,7 +1779,15 @@ pub(crate) fn refused_policy_scope(
 pub(crate) fn refused_authorization_policy(
     options: &K8sTranslationOptions,
     object: &K8sObject,
+    reach: Option<&RefusedTargetRefsReach>,
 ) -> Option<MeshPolicy> {
+    let scope = match reach {
+        Some(RefusedTargetRefsReach::Attachments(attachments)) => PolicyScope::TargetRefs {
+            attachments: attachments.clone(),
+        },
+        Some(RefusedTargetRefsReach::Nothing) => return None,
+        None => refused_policy_scope(options, object),
+    };
     let rule = match object.spec.get("action") {
         None => allow_nothing_rule(),
         Some(action) => match action.as_str() {
@@ -1651,7 +1799,7 @@ pub(crate) fn refused_authorization_policy(
     Some(MeshPolicy {
         name: object.metadata.name.clone(),
         namespace: object.metadata.namespace.clone(),
-        scope: refused_policy_scope(options, object),
+        scope,
         rules: vec![rule],
     })
 }

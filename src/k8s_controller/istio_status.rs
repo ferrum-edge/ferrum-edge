@@ -100,8 +100,9 @@ use tokio::time::Instant as TokioInstant;
 use tracing::warn;
 
 use crate::config_sources::k8s::{
-    K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, SidecarOutboundPolicy,
-    classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
+    K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
+    RefusedTargetRefsReach, SidecarOutboundPolicy, classify_sidecar_outbound_traffic_policy,
+    refused_sidecar, route_local_fault_delay_for_rule,
     service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
     service_entry_spec_has_udp_wildcard_host,
     service_entry_spec_has_unresolvable_static_http_wildcard_host,
@@ -602,7 +603,13 @@ pub fn plan_istio_status_updates_budgeted(
     for (_, object) in fair_work_window_iter(&eligible, window) {
         let result = reuse.result_for(object);
         let (status, ferrum_detail) = match object.kind.as_str() {
-            "AuthorizationPolicy" => authorization_policy_status(object, result, &options),
+            "AuthorizationPolicy" => {
+                let target_reach = reuse
+                    .translation
+                    .refused_authorization_policy_reach
+                    .get(&K8sResourceKey::from_object(object));
+                authorization_policy_status(object, result, &options, target_reach)
+            }
             "PeerAuthentication" => {
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
@@ -835,11 +842,12 @@ const FERRUM_CONDITION_PREFIX: &str = "Ferrum";
 /// [`refused_policy_scope`](crate::config_sources::k8s::refused_policy_scope)
 /// (issue #7863): `(enforcement_scope, reach, note)`.
 ///
-/// A refused `targetRef(s)` resource cannot be narrowed to its targets (the
-/// attachment may be why it was refused), so its marker covers the whole
-/// namespace, or the whole mesh in the Istio root namespace: every sidecar and
-/// waypoint there, not only the targets a valid policy would reach. The
-/// message says so instead of "the workloads it selects".
+/// A refused `targetRef(s)` resource whose targets the translator could not
+/// place covers the whole namespace, or the whole mesh in the Istio root
+/// namespace: every sidecar and waypoint there, not only the targets a valid
+/// policy would reach. The message says so instead of "the workloads it
+/// selects". A refused AuthorizationPolicy whose targets were placed is
+/// reported by [`refused_target_refs_marker_reach`] instead.
 fn refused_marker_reach(
     options: &K8sTranslationOptions,
     object: &K8sObject,
@@ -864,10 +872,30 @@ fn refused_marker_reach(
     }
 }
 
+/// The reach of a refused `targetRefs` AuthorizationPolicy's marker once the
+/// translator placed its targets (issue #7863): `(enforcement_scope, reach)`,
+/// or `None` when no target exists and no marker is published.
+fn refused_target_refs_marker_reach(
+    target_reach: &RefusedTargetRefsReach,
+) -> Option<(&'static str, String)> {
+    match target_reach {
+        RefusedTargetRefsReach::Attachments(attachments) => Some((
+            "target_refs",
+            format!(
+                "its {} resolvable targetRefs attachment(s) at their waypoints (sidecars are \
+                 not affected, as for a valid targetRefs policy)",
+                attachments.len()
+            ),
+        )),
+        RefusedTargetRefsReach::Nothing => None,
+    }
+}
+
 fn authorization_policy_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
     options: &K8sTranslationOptions,
+    target_reach: Option<&RefusedTargetRefsReach>,
 ) -> (Value, Option<Value>) {
     let action = object
         .spec
@@ -995,11 +1023,27 @@ fn authorization_policy_status(
             // effect on the workloads it selects.
             //
             // Issue #7863: the marker's reach is stated from the scope the
-            // translator gives it, which for a `targetRefs` policy is the
-            // whole namespace (or mesh), not the targets.
+            // translator gives it: the resolvable targets of a `targetRefs`
+            // policy at their waypoints, nothing when no target exists, or
+            // the whole namespace (or mesh) when its targets cannot be placed.
             let action_value = object.spec.get("action");
-            let (enforcement_scope, reach, note) = refused_marker_reach(options, object);
+            let (enforcement_scope, reach, note) = match target_reach {
+                Some(target_reach) => match refused_target_refs_marker_reach(target_reach) {
+                    Some((scope, reach)) => (scope, reach, ""),
+                    None => ("none", String::new(), ""),
+                },
+                None => refused_marker_reach(options, object),
+            };
+            let applies_to_nothing = enforcement_scope == "none";
             let (enforcement, consequence) = match action_value.map(Value::as_str) {
+                Some(Some("AUDIT")) => ("none", String::new()),
+                _ if applies_to_nothing => (
+                    "none",
+                    "; none of its targetRefs names a target that exists (or a waypoint class \
+                     Ferrum serves), so like Istio it applies to nothing and no fail-closed \
+                     marker is published. It is applied once one of its targets exists."
+                        .to_string(),
+                ),
                 None | Some(Some("ALLOW")) => (
                     "allow_nothing",
                     format!(
@@ -1008,7 +1052,6 @@ fn authorization_policy_status(
                          grant.{note}"
                     ),
                 ),
-                Some(Some("AUDIT")) => ("none", String::new()),
                 Some(_) => (
                     "deny_all",
                     format!(
