@@ -620,6 +620,14 @@ struct GrpcWebStreamingBody {
     /// is emitted. Decided once from the pristine backend response by
     /// `grpc_web::unframed_backend_error_entity` — never from these bytes.
     suppress_backend_entity: bool,
+    /// Frame boundaries of the native backend DATA relayed so far, as the
+    /// gRPC-Web client will parse them.
+    backend_frames: crate::plugins::grpc_web::BackendFrameBoundaryTracker,
+    /// The backend wrote a trailer frame into its message stream. Nothing from
+    /// that frame on is relayed; the next poll emits the gateway's `INTERNAL`
+    /// terminal instead, so the client never reads backend-authored trailers
+    /// in place of the governed trailer frame.
+    backend_trailer_frame_rejected: bool,
 }
 
 impl GrpcWebStreamingBody {
@@ -665,6 +673,24 @@ impl GrpcWebStreamingBody {
         self.terminal_emitted = true;
         Poll::Ready(Some(Ok(Frame::data(data))))
     }
+
+    /// Terminal for a backend that wrote a trailer frame into its message
+    /// stream: a fixed `INTERNAL` status that carries none of its metadata.
+    fn backend_trailer_frame_terminal(
+        &mut self,
+    ) -> Poll<Option<Result<Frame<Bytes>, ProxyBodyError>>> {
+        let trailers = std::collections::HashMap::from([
+            (
+                "grpc-status".to_string(),
+                crate::proxy::grpc_proxy::grpc_status::INTERNAL.to_string(),
+            ),
+            (
+                "grpc-message".to_string(),
+                crate::plugins::grpc_web::BACKEND_TRAILER_FRAME_REJECTED_MESSAGE.to_string(),
+            ),
+        ]);
+        self.terminal_data(trailers)
+    }
 }
 
 impl http_body::Body for GrpcWebStreamingBody {
@@ -678,6 +704,9 @@ impl http_body::Body for GrpcWebStreamingBody {
         let this = self.get_mut();
         if this.terminal_emitted || this.failed {
             return Poll::Ready(None);
+        }
+        if this.backend_trailer_frame_rejected {
+            return this.backend_trailer_frame_terminal();
         }
 
         loop {
@@ -719,6 +748,24 @@ impl http_body::Body for GrpcWebStreamingBody {
                     if this.suppress_backend_entity {
                         continue;
                     }
+                    // A frame the client would read as trailers never leaves
+                    // the gateway: relay the whole frames ahead of it, then end
+                    // with the gateway's own terminal (see
+                    // `BackendFrameBoundaryTracker`).
+                    let data = match this.backend_frames.find_trailer_frame(&data) {
+                        None => data,
+                        Some(offset) => {
+                            this.backend_trailer_frame_rejected = true;
+                            crate::warn_sampled!(
+                                "gRPC-Web translation ended the response: backend wrote a \
+                                 trailer frame into its message stream"
+                            );
+                            if offset == 0 {
+                                return this.backend_trailer_frame_terminal();
+                            }
+                            data.slice(..offset)
+                        }
+                    };
                     let encoded =
                         crate::plugins::grpc_web::encode_streaming_data(data, this.text_mode);
                     return this.release_data(encoded);
@@ -1066,6 +1113,8 @@ impl ProxyBody {
             max_response_body_size_bytes,
             emitted_bytes: 0,
             suppress_backend_entity,
+            backend_frames: crate::plugins::grpc_web::BackendFrameBoundaryTracker::default(),
+            backend_trailer_frame_rejected: false,
         };
         let mut body = Self::streaming(Box::pin(adapter));
         body._backend_admission_permits = backend_admission_permits;
