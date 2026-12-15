@@ -85,8 +85,15 @@ pub(crate) use istio::refused_sidecar;
 // EgressGateway allowlist and the Sidecar/Ambient STATIC-endpoint routes, issue
 // #3263) and by the status writer's deferred-field reporting is one predicate,
 // so a UDP ServiceEntry is never reported as fully accepted without its egress
-// conditions.
-pub(crate) use istio::service_entry_port_protocol_is_udp;
+// conditions. The status writer reaches it through the host-aware wrappers
+// below (issue #7805): exact UDP hosts carry the "conditional" note, wildcard
+// UDP hosts are reported as never materialized.
+pub(crate) use istio::{
+    service_entry_spec_has_udp_exact_host, service_entry_spec_has_udp_wildcard_host,
+};
+// HTTP-family wildcard host under `resolution: STATIC` with no usable endpoint
+// (issue #7805): the materializer has no dial target and refuses it.
+pub(crate) use istio::service_entry_spec_has_unresolvable_static_http_wildcard_host;
 // Same shared-predicate contract for the stream-family egress wildcard-host
 // refusal (issue #4535): a wildcard `spec.hosts[]` element with no declared
 // `endpoints[]` is skipped by the stream-family materialization branch (HTTP

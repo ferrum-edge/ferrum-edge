@@ -397,6 +397,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the external renewal until it has renewed each one. See
   [the upgrade guide](docs/upgrade_guide.md#acme-auto-renew-is-refused-on-a-build-without-the-acme-feature-7705).
 
+- **Mesh: wildcard ServiceEntry status reports the two refused shapes (#7805).**
+  A wildcard host on a UDP/DTLS port (any resolution) and an HTTP-family
+  wildcard host under `resolution: STATIC` with no usable endpoint are refused
+  by the egress materializers, but the ServiceEntry reported `Accepted` with no
+  matching deferred field. For UDP it even showed the "external UDP egress is
+  conditional" note, which implies the entry can work. Both shapes now carry a
+  `spec.hosts[]` entry in `status.ferrum.translation.deferred_fields`, and the
+  conditional UDP note appears only when the entry also has an exact host.
+
 - **An HBONE CONNECT naming the local service's FQDN on an unrouted port is a
   relay refusal, not a pre-plugin `502` (#7755).** On the Sidecar inbound
   listener such a CONNECT matched the local service's inbound route by host and
