@@ -710,6 +710,11 @@ pub async fn start_k8s_controller(
         mesh_overlay_authority: controller_config.watch_istio
             || controller_config.watch_gateway_api
             || controller_config.pod_discovery_enabled,
+        // The same gate as the name-scoped meshConfig watch below: a root
+        // `istio` ConfigMap seen only through another ConfigMap watch must not
+        // change egress enforcement (issue #7808).
+        mesh_config_outbound_policy_enabled: controller_config.watch_istio
+            && controller_config.watch_mesh_config,
     };
     let gateway_status_writer = controller_config
         .watch_gateway_api

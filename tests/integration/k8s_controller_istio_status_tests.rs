@@ -2477,3 +2477,122 @@ fn service_entry_refused_wildcard_shapes_are_reported_as_deferred() {
         "{mixed:?}"
     );
 }
+
+fn deferred_fields_of(updates: &[IstioStatusUpdate], name: &str) -> Vec<String> {
+    let update = update_for(updates, "DestinationRule", name);
+    update.ferrum_detail.as_ref().expect("translator detail")["translation"]["deferred_fields"]
+        .as_array()
+        .expect("deferred_fields array")
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::to_string)
+        .collect()
+}
+
+/// Issue #7815: `consistentHash.maglev`, `ringHash` and the deprecated
+/// `minimumRingSize` are accepted but not applied (Ferrum hashes onto its own
+/// ring). Each must be listed in `deferred_fields` at top-level,
+/// `portLevelSettings`, and subset scope instead of a silent `Accepted`.
+#[test]
+fn destination_rule_consistent_hash_ring_tuning_is_reported_as_deferred() {
+    let maglev = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-maglev",
+        json!({
+            "host": "h-maglev.default.svc.cluster.local",
+            "trafficPolicy": {"loadBalancer": {"consistentHash": {
+                "httpHeaderName": "x-user", "maglev": {"tableSize": 65537}
+            }}}
+        }),
+    );
+    let ring_hash = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-ringhash",
+        json!({
+            "host": "h-ring.default.svc.cluster.local",
+            "trafficPolicy": {"portLevelSettings": [{
+                "port": {"number": 8080},
+                "loadBalancer": {"consistentHash": {
+                    "httpHeaderName": "x-user", "ringHash": {"minimumRingSize": 1024}
+                }}
+            }]}
+        }),
+    );
+    let min_ring = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-minring",
+        json!({
+            "host": "h-minring.default.svc.cluster.local",
+            "subsets": [{
+                "name": "v1",
+                "labels": {"version": "v1"},
+                "trafficPolicy": {"loadBalancer": {"consistentHash": {
+                    "httpHeaderName": "x-user", "minimumRingSize": 1024
+                }}}
+            }]
+        }),
+    );
+    let plain = object(
+        "networking.istio.io/v1",
+        "DestinationRule",
+        "dr-plain-hash",
+        json!({
+            "host": "h-plain.default.svc.cluster.local",
+            "trafficPolicy": {"loadBalancer": {"consistentHash": {"httpHeaderName": "x-user"}}}
+        }),
+    );
+    let objects = [maglev, ring_hash, min_ring, plain];
+
+    // The translator logs the same gap, one warning per DestinationRule key.
+    let translation =
+        translate_k8s_objects(&objects, options()).expect("DestinationRules translate");
+    for (name, key) in [
+        ("dr-maglev", "consistentHash.maglev"),
+        ("dr-ringhash", "consistentHash.ringHash"),
+        ("dr-minring", "consistentHash.minimumRingSize"),
+    ] {
+        let matching: Vec<&String> = translation
+            .warnings
+            .iter()
+            .filter(|warning| warning.contains(name) && warning.contains("not applied"))
+            .collect();
+        assert_eq!(matching.len(), 1, "{name}: {:?}", translation.warnings);
+        assert!(matching[0].contains(key), "{name}: {matching:?}");
+    }
+    assert!(
+        !translation
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("dr-plain-hash")),
+        "a consistentHash without ring tuning warns about nothing: {:?}",
+        translation.warnings
+    );
+
+    let updates = plan_istio_status_updates(&objects, options());
+
+    for (name, key) in [
+        ("dr-maglev", "consistentHash.maglev"),
+        ("dr-ringhash", "consistentHash.ringHash"),
+        ("dr-minring", "consistentHash.minimumRingSize"),
+    ] {
+        let update = update_for(&updates, "DestinationRule", name);
+        let accepted = find_condition(
+            update.status["conditions"].as_array().expect("conditions"),
+            "FerrumAccepted",
+        );
+        assert_eq!(accepted["status"], "True", "{name} stays accepted");
+        let deferred = deferred_fields_of(&updates, name);
+        assert_eq!(deferred.len(), 1, "{name}: {deferred:?}");
+        assert!(
+            deferred[0].contains(key) && deferred[0].contains("not applied"),
+            "{name} must report {key} as deferred, got {deferred:?}"
+        );
+    }
+    assert!(
+        deferred_fields_of(&updates, "dr-plain-hash").is_empty(),
+        "a consistentHash without ring tuning has nothing deferred"
+    );
+}

@@ -1115,6 +1115,7 @@ fn destination_rule_status(
                 deferred.push(DEFERRED_SUBSET_PORT_LEVEL_SETTINGS);
             }
             deferred.extend(deferred_locality_lb_fields(&object.spec));
+            deferred.extend(deferred_consistent_hash_fields(&object.spec));
             let message = if deferred.is_empty() {
                 format!("Ferrum accepted this DestinationRule (host: {host})")
             } else {
@@ -1176,6 +1177,27 @@ const DEFERRED_CONNECTION_POOL_HTTP_FIELDS: &[(&str, &str)] = &[(
     "maxRequestsPerConnection",
     "connectionPool.http.maxRequestsPerConnection (not applied: backend close-after-N-requests is unsupported)",
 )];
+
+/// `loadBalancer.consistentHash` ring/table tuning keys that are accepted but
+/// not applied: Ferrum hashes onto its own consistent-hash ring, so the
+/// operator's choice of Maglev or ring hash and its sizing have no effect.
+/// Checked across top-level, `portLevelSettings`, and subset policies. Keep in
+/// sync with the warning in `translate_load_balancer`
+/// (`src/config_sources/k8s/istio.rs`).
+const DEFERRED_CONSISTENT_HASH_FIELDS: &[(&str, &str)] = &[
+    (
+        "maglev",
+        "loadBalancer.consistentHash.maglev (not applied: Ferrum's own consistent-hash ring is used; tableSize is ignored)",
+    ),
+    (
+        "ringHash",
+        "loadBalancer.consistentHash.ringHash (not applied: Ferrum's own consistent-hash ring is used; minimumRingSize is ignored)",
+    ),
+    (
+        "minimumRingSize",
+        "loadBalancer.consistentHash.minimumRingSize (not applied: Ferrum's own consistent-hash ring is used)",
+    ),
+];
 
 /// Subset-scoped `portLevelSettings` are never parsed or applied. Keep the
 /// label in sync with the warning in `translate_subset`.
@@ -1258,6 +1280,43 @@ fn has_failover_priority(locality: &Value) -> bool {
         .get("failoverPriority")
         .and_then(Value::as_array)
         .is_some_and(|entries| !entries.is_empty())
+}
+
+/// Collect the deferred `loadBalancer.consistentHash` ring/table labels
+/// ([`DEFERRED_CONSISTENT_HASH_FIELDS`]) present in the top-level,
+/// `portLevelSettings`, or subset policy (issue #7815).
+fn deferred_consistent_hash_fields(spec: &Value) -> Vec<&'static str> {
+    let top_level = spec.get("trafficPolicy");
+    let port_level_policies = top_level
+        .and_then(|policy| policy.get("portLevelSettings"))
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten();
+    let subset_scope_policies = spec
+        .get("subsets")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|subset| subset.get("trafficPolicy"));
+    let consistent_hashes: Vec<&Value> = top_level
+        .into_iter()
+        .chain(port_level_policies)
+        .chain(subset_scope_policies)
+        .filter_map(|policy| {
+            policy
+                .get("loadBalancer")
+                .and_then(|lb| lb.get("consistentHash"))
+        })
+        .collect();
+    DEFERRED_CONSISTENT_HASH_FIELDS
+        .iter()
+        .filter(|(field, _)| {
+            consistent_hashes
+                .iter()
+                .any(|consistent_hash| consistent_hash.get(field).is_some_and(|v| !v.is_null()))
+        })
+        .map(|(_, label)| *label)
+        .collect()
 }
 
 /// Collect the deferred `connectionPool.http.*` field labels.
