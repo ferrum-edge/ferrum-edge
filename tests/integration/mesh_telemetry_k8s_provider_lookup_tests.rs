@@ -1175,3 +1175,42 @@ fn k8s_telemetry_metric_upsert_counts_surrounding_whitespace_in_cel_limit() {
     assert!(error.contains("exceeds maximum length"), "{error}");
     assert!(!error.contains("request.host"));
 }
+
+#[test]
+fn k8s_telemetry_provider_survives_a_refused_sibling_provider() {
+    // Issue #7864: a lightstep entry without `accessTokenEnv` is refused. It
+    // must refuse only its own name, not every provider in the ConfigMap.
+    let (tracing, warnings) = translated_tracing(&[
+        istio_mesh_config(
+            r#"
+extensionProviders:
+- name: lightstep-broken
+  lightstep:
+    service: collector.lightstep.svc.cluster.local
+- name: zipkin-prod
+  zipkin:
+    service: zipkin.istio-system.svc.cluster.local
+    port: 9411
+"#,
+        ),
+        telemetry(json!({
+            "tracing": [{
+                "providers": [{ "name": "zipkin-prod" }, { "name": "lightstep-broken" }]
+            }]
+        })),
+    ]);
+
+    assert_eq!(
+        tracing.providers,
+        vec![TracingProvider::Zipkin {
+            url: "http://zipkin.istio-system.svc.cluster.local:9411/api/v2/spans".to_string()
+        }],
+        "the valid provider resolves; the refused one is skipped"
+    );
+    assert!(
+        warnings.iter().any(|warning| warning.contains("refused")
+            && warning.contains("accessTokenEnv")
+            && warning.contains("lightstep-broken")),
+        "the Telemetry warning names the refused entry and why: {warnings:?}"
+    );
+}
