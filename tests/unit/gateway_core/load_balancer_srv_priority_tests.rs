@@ -897,3 +897,40 @@ fn consistent_hash_ring_weights_each_srv_tier_separately() {
         "equal-weight primaries must split about evenly, p1 share {p1:.4} ({counts:?})"
     );
 }
+
+/// Unprioritized (static) targets stay eligible beside whichever SRV tier
+/// serves, so the ring sizes them together with the serving tier: a 90/10
+/// split between a primary-tier target and a static target holds even with
+/// an otherwise idle standby tier present.
+#[test]
+fn consistent_hash_ring_sizes_static_targets_with_the_serving_tier() {
+    let targets = vec![
+        tiered("primary.example.com", 90, "10"),
+        untiered("static.internal", 10),
+        tiered("standby.example.com", 50, "20"),
+    ];
+    let lb = LoadBalancer::new(
+        UPSTREAM,
+        LoadBalancerAlgorithm::ConsistentHashing,
+        &targets,
+        None,
+    );
+    assert_eq!(lb.consistent_hash_target_points_for_tests(0), 1_350);
+    assert_eq!(lb.consistent_hash_target_points_for_tests(1), 150);
+    assert_eq!(lb.consistent_hash_target_points_for_tests(2), 750);
+
+    let mut static_hits = 0u32;
+    for n in 0..20_000u32 {
+        let key = format!("10.{}.{}.{}", (n >> 16) & 255, (n >> 8) & 255, n & 255);
+        let sel = lb.select(&key, None).expect("a target must be selected");
+        assert_ne!(sel.target.host, "standby.example.com");
+        if sel.target.host == "static.internal" {
+            static_hits += 1;
+        }
+    }
+    let share = f64::from(static_hits) / 20_000.0;
+    assert!(
+        (0.06..=0.16).contains(&share),
+        "the weight-10 static target must keep about 10% beside the weight-90 primary, got {share:.4}"
+    );
+}

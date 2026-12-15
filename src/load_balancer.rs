@@ -152,6 +152,14 @@ fn consistent_hash_vnode_counts(weights: &[(usize, u32)]) -> Vec<(usize, u64)> {
         .collect()
 }
 
+/// Most ring positions one consistent-hash selection visits (skip-table hops
+/// included) before it stops walking and picks among the eligible candidates
+/// by the key's hash and their weights. A key whose own point's target is
+/// eligible resolves in one step; only keys of ineligible targets walk, and
+/// this bound keeps a large weighted ring whose heavy targets are all
+/// unhealthy from costing O(ring) per request (issue #8058).
+const CONSISTENT_HASH_MAX_WALK_STEPS: usize = 128;
+
 /// Precomputed consistent-hash ring: sorted `(point hash, target index)`
 /// pairs plus a skip table for the ring walk. Built at balancer construction
 /// (config reload), never per request.
@@ -216,9 +224,11 @@ impl HashRing {
     }
 
     /// Walk the ring clockwise from the point for `hash` and return the first
-    /// target index accepted by `eligible`, or `None` when no point's target
-    /// is accepted. Equivalent to visiting every position in order, but skips
-    /// runs of one rejected target via `next_other`.
+    /// target index accepted by `eligible`. Equivalent to visiting every
+    /// position in order, but skips runs of one rejected target via
+    /// `next_other`. Returns `None` when no point's target is accepted, or
+    /// after [`CONSISTENT_HASH_MAX_WALK_STEPS`] rejected positions; callers
+    /// then pick among the eligible candidates by hash and weight.
     #[inline]
     fn first_eligible(&self, hash: u64, mut eligible: impl FnMut(usize) -> bool) -> Option<usize> {
         let len = self.points.len();
@@ -230,7 +240,9 @@ impl HashRing {
             Err(p) => p % len,
         };
         let mut travelled = 0usize;
-        while travelled < len {
+        let mut steps = 0usize;
+        while travelled < len && steps < CONSISTENT_HASH_MAX_WALK_STEPS {
+            steps += 1;
             let target_idx = self.points[pos].1;
             if eligible(target_idx) {
                 return Some(target_idx);
@@ -252,10 +264,11 @@ impl HashRing {
 /// [`consistent_hash_vnode_counts`] over the weights of exactly these
 /// indices, so subset and per-port rings are weighted within their own
 /// target set. When the upstream has RFC 2782 SRV priority tiers
-/// (`srv_priorities` non-empty), counts are computed per tier (unprioritized
-/// targets form their own group): SRV weights are only comparable within a
-/// priority, and the balancer only ever serves one tier at a time, so an
-/// ineligible tier's weights must not shrink the serving tier's points.
+/// (`srv_priorities` non-empty), counts are computed per tier, each together
+/// with the unprioritized targets that stay eligible beside it: SRV weights
+/// are only comparable within a priority, and the balancer only ever serves
+/// one tier at a time, so an ineligible tier's weights must not shrink the
+/// serving tier's points.
 /// Built at config reload / balancer construction, never per request.
 fn build_hash_ring_for_indices<I>(
     host_port_keys: &[String],
@@ -273,26 +286,46 @@ where
         .filter(|&idx| idx < host_port_keys.len())
         .filter_map(|idx| targets.get(idx).map(|target| (idx, target.weight)))
         .collect();
-    let counts = if srv_priorities.is_empty() {
+    let tier_of = |idx: usize| {
+        srv_priorities
+            .get(idx)
+            .copied()
+            .unwrap_or(SRV_PRIORITY_NONE)
+    };
+    let mut tiers: Vec<u32> = weighted
+        .iter()
+        .map(|&(idx, _)| tier_of(idx))
+        .filter(|&tier| tier != SRV_PRIORITY_NONE)
+        .collect();
+    tiers.sort_unstable();
+    tiers.dedup();
+    let counts = if tiers.is_empty() {
         consistent_hash_vnode_counts(&weighted)
     } else {
-        let tier_of = |idx: usize| {
-            srv_priorities
-                .get(idx)
-                .copied()
-                .unwrap_or(SRV_PRIORITY_NONE)
-        };
-        let mut tiers: Vec<u32> = weighted.iter().map(|&(idx, _)| tier_of(idx)).collect();
-        tiers.sort_unstable();
-        tiers.dedup();
+        // Unprioritized targets are eligible alongside whichever tier serves,
+        // so each tier is sized together with them. The unprioritized
+        // targets keep the counts from the primary (lowest-numbered) tier's
+        // group, the one that serves while it has a healthy member; a lower
+        // tier's ratio to them is exact whenever both groups share the same
+        // lowest weight.
+        let unprioritized: Vec<(usize, u32)> = weighted
+            .iter()
+            .copied()
+            .filter(|&(idx, _)| tier_of(idx) == SRV_PRIORITY_NONE)
+            .collect();
         let mut counts = Vec::with_capacity(weighted.len());
-        for tier in tiers {
-            let group: Vec<(usize, u32)> = weighted
+        for (rank, tier) in tiers.into_iter().enumerate() {
+            let mut group: Vec<(usize, u32)> = weighted
                 .iter()
                 .copied()
                 .filter(|&(idx, _)| tier_of(idx) == tier)
                 .collect();
-            counts.extend(consistent_hash_vnode_counts(&group));
+            group.extend_from_slice(&unprioritized);
+            counts.extend(
+                consistent_hash_vnode_counts(&group)
+                    .into_iter()
+                    .filter(|&(idx, _)| rank == 0 || tier_of(idx) != SRV_PRIORITY_NONE),
+            );
         }
         // Back to target order so duplicate-endpoint numbering below is
         // stable regardless of tier grouping.
@@ -8785,13 +8818,42 @@ impl LoadBalancer {
             return Some(Arc::clone(&self.targets[target_idx]));
         }
 
-        // No eligible candidate owns a ring point. Weight-0 targets have no
-        // points (issue #8058), so this is reached when every positive-weight
-        // candidate is ineligible and only weight-0 ones remain: spread keys
-        // over them by the same hash (matching weighted round-robin's
-        // all-zero fallback) instead of sending every key to one target.
-        let target_idx = healthy.nth_set_bit(hash as usize);
+        // The walk found no eligible point within its step bound, or no
+        // eligible candidate owns a point (weight-0 targets have none, issue
+        // #8058). Pick among the eligible candidates by the key's hash in
+        // proportion to weight: deterministic per key and eligible set, and
+        // still no new keys for weight 0 while a positive weight is eligible.
+        let target_idx = self.consistent_hash_fallback_bitset(healthy, hash);
         Some(Arc::clone(&self.targets[target_idx]))
+    }
+
+    /// Weighted pick by `hash` over a non-empty eligible bitset: cursor
+    /// `hash % total_weight` over the set bits in index order, or a uniform
+    /// pick when every eligible weight is zero (matching weighted
+    /// round-robin's all-zero fallback). O(eligible), no allocation.
+    fn consistent_hash_fallback_bitset(&self, healthy: &HealthBitset, hash: u64) -> usize {
+        let mut total_weight = 0u64;
+        healthy.for_each_set_bit(|idx| {
+            total_weight = total_weight.saturating_add(u64::from(self.targets[idx].weight));
+        });
+        if total_weight == 0 {
+            return healthy.nth_set_bit(hash as usize);
+        }
+        let mut cursor = hash % total_weight;
+        let mut chosen = None;
+        healthy.for_each_set_bit(|idx| {
+            if chosen.is_some() {
+                return;
+            }
+            let weight = u64::from(self.targets[idx].weight);
+            if cursor < weight {
+                chosen = Some(idx);
+            } else {
+                cursor -= weight;
+            }
+        });
+        // cursor < total_weight, so some positive-weight bit is chosen.
+        chosen.unwrap_or_else(|| healthy.nth_set_bit(0))
     }
 
     // ─── Vec-based algorithm implementations (fallback for >128 targets) ─────
@@ -8955,10 +9017,25 @@ impl LoadBalancer {
             return Some(Arc::clone(target));
         }
 
-        // Only weight-0 candidates (no ring points) remain; see the bitset
-        // variant above.
-        let slot = (hash % candidates.len() as u64) as usize;
-        Some(Arc::clone(candidates[slot].1))
+        // Walk bound reached or no eligible candidate owns a point; same
+        // weighted-by-hash pick as the bitset variant above.
+        let total_weight: u64 = candidates
+            .iter()
+            .map(|(_, target)| u64::from(target.weight))
+            .fold(0u64, u64::saturating_add);
+        if total_weight == 0 {
+            let slot = (hash % candidates.len() as u64) as usize;
+            return Some(Arc::clone(candidates[slot].1));
+        }
+        let mut cursor = hash % total_weight;
+        for (_, target) in candidates {
+            let weight = u64::from(target.weight);
+            if cursor < weight {
+                return Some(Arc::clone(target));
+            }
+            cursor -= weight;
+        }
+        Some(Arc::clone(candidates[0].1))
     }
 }
 

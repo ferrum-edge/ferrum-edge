@@ -4590,3 +4590,37 @@ fn test_consistent_hash_duplicate_endpoints_get_distinct_ring_points() {
         "the second entry for a shared endpoint must get its weighted share, got {share:.4}"
     );
 }
+
+#[test]
+fn test_consistent_hash_bounded_walk_falls_back_to_weighted_eligible_pick() {
+    // Two interleaved heavy targets both unhealthy: the light targets hold
+    // one point each in a ~16k-point ring, so walking to them could take
+    // thousands of steps. The walk is bounded and then picks among the
+    // eligible candidates by the key's hash and weight: every key still lands
+    // on an eligible target, deterministically, and both light targets serve.
+    let lb = ch_lb(&[
+        ch_target("a", 65_535),
+        ch_target("b", 65_535),
+        ch_target("c", 1),
+        ch_target("d", 1),
+    ]);
+    let unhealthy = ActiveUnhealthyTargets::new();
+    unhealthy.insert(format!("{TEST_UPSTREAM}::a:8080"), 0);
+    unhealthy.insert(format!("{TEST_UPSTREAM}::b:8080"), 0);
+    let health = active_health_ctx(&unhealthy);
+    let counts = ch_counts(&lb, 2_000, Some(&health));
+    assert_eq!(counts.get("a"), None, "{counts:?}");
+    assert_eq!(counts.get("b"), None, "{counts:?}");
+    assert!(
+        counts.get("c").copied().unwrap_or(0) > 0 && counts.get("d").copied().unwrap_or(0) > 0,
+        "both eligible light targets must serve: {counts:?}"
+    );
+    for n in 0..200 {
+        let key = ch_client_key(n);
+        assert_eq!(
+            lb.select(&key, Some(&health)).unwrap().target.host,
+            lb.select(&key, Some(&health)).unwrap().target.host,
+            "the bounded-walk fallback must stay sticky per key"
+        );
+    }
+}
