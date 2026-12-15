@@ -441,8 +441,9 @@ fn test_body_rules_reject_operation_irrelevant_fields() {
 // ── rename array-index rejection ──────────────────────────────────────────
 // `rename` on array indices is ambiguous (move? swap? overwrite?) and the
 // forward path combined with `Vec::remove`'s leftward shift silently drops
-// data. These rules are rejected at parse time so users fall back to the
-// well-defined `remove` + `add` composition instead.
+// data. These rules are rejected at parse time. `remove` + `add` cannot move
+// an element either (see `remove_then_add_cannot_move_an_array_element`); a
+// known array is replaced whole with `update`.
 
 #[test]
 fn test_rename_rejects_array_index_in_key() {
@@ -476,6 +477,51 @@ fn test_rename_rejects_array_index_in_both() {
     let err = parse_body_rules(&config)
         .expect_err("expected rejection when both sides are array indices");
     assert!(err.contains("does not support array indices"), "got: {err}");
+}
+
+/// Issue #7734: the rename diagnostic must not recommend `remove` + `add` to
+/// move an array element. `add` never inserts into an array — an occupied
+/// index is skipped and a past-the-end index fails — so that composition drops
+/// the removed element. It points at a whole-array `update` instead.
+#[test]
+fn rename_array_index_diagnostic_does_not_recommend_remove_plus_add() {
+    let config = json!({
+        "rules": [
+            {"operation": "rename", "target": "body", "key": "items.0", "new_key": "items.1"}
+        ]
+    });
+    let err = parse_body_rules(&config).expect_err("array-index rename is rejected");
+    assert!(!err.contains("`remove` + `add`"), "got: {err}");
+    assert!(err.contains("`update`"), "got: {err}");
+}
+
+/// Issue #7734: pins the array semantics the docs now describe. `remove` then
+/// `add` loses the removed element whichever index the `add` names, while one
+/// `update` of the whole array produces the intended order.
+#[test]
+fn remove_then_add_cannot_move_an_array_element() {
+    let root = json!({"items": ["A", "B", "C"]});
+    for target in ["items.1", "items.2"] {
+        assert_eq!(
+            apply(
+                &root,
+                json!([
+                    {"target": "body", "operation": "remove", "key": "items.0"},
+                    {"target": "body", "operation": "add", "key": target, "value": "A"}
+                ]),
+            ),
+            Some(json!({"items": ["B", "C"]})),
+            "add {target}"
+        );
+    }
+    // `add` skips an occupied index and cannot append past the end.
+    assert_eq!(add(&root, "items.1", json!("X")), None);
+    assert_eq!(add(&root, "items.3", json!("X")), None);
+    // The documented alternative: replace the known array whole.
+    assert_eq!(
+        update(&root, "items", json!(["B", "A", "C"])),
+        Some(json!({"items": ["B", "A", "C"]}))
+    );
 }
 
 #[test]
