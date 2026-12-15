@@ -718,3 +718,103 @@ fn only_audited_sources_name_the_mesh_label_keys() {
         "unaudited typed mesh label users: {typed_offenders:?}"
     );
 }
+
+/// Issue #7768: a client's mesh-dispatch overlay reports the destination
+/// workload the selected target pins, resolved from that workload's labels
+/// exactly as the destination resolves its own, not the generated route the
+/// request matched. Both sides of one edge therefore carry the same
+/// `destination_workload` / `destination_app`.
+#[tokio::test]
+async fn the_client_reports_the_pinned_destination_workload_like_the_destination_does() {
+    let label_sets: [&[(&str, &str)]; 4] = [
+        &[("app", "frontend-app")],
+        &[
+            ("service.istio.io/canonical-name", "canonical-frontend"),
+            ("app", "frontend-app"),
+        ],
+        &[
+            ("app.kubernetes.io/name", "frontend-name"),
+            ("k8s-app", "ignored"),
+        ],
+        // No naming label: the pinned identity's service account.
+        &[],
+    ];
+    for labels in label_sets {
+        // What the destination workload stamps for itself on inbound.
+        let server = chain(&json!({
+            "namespace": "storefront",
+            "workload_spiffe_id": PEER_ID,
+            "labels": labels.iter().copied().collect::<HashMap<_, _>>(),
+        }));
+        let mut inbound = context(Shape::InboundPeer, false);
+        stamp(&server, &mut inbound).await;
+        let server_shadow = inbound.mesh_label_shadow().expect("server shadow");
+        let server_workload = server_shadow
+            .get(MeshLabel::DestinationWorkload)
+            .expect("server workload")
+            .to_string();
+        let server_app = server_shadow
+            .get(MeshLabel::DestinationApp)
+            .expect("server app")
+            .to_string();
+
+        // What a client reports after dispatching to that workload.
+        let mut tags = mesh_target_tags();
+        for (key, value) in labels {
+            tags.insert(key.to_string(), value.to_string());
+        }
+        let client = chain(&configs()[1]);
+        let mut eager = context(Shape::OutboundLocal, false);
+        let mut deferred = context(Shape::OutboundLocal, true);
+        for ctx in [&mut eager, &mut deferred] {
+            stamp(&client, ctx).await;
+            ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_for_test(ctx, tags.clone());
+        }
+        assert_eq!(shadow_projection(&eager), label_subset(&eager.metadata));
+        assert_eq!(eager.mesh_label_shadow(), deferred.mesh_label_shadow());
+        let key = mesh_request_key(&summary_for(&eager)).expect("mesh key");
+        assert_eq!(
+            (&*key.destination_workload, &*key.destination_app),
+            (server_workload.as_str(), server_app.as_str()),
+            "{labels:?}: client and destination agree"
+        );
+        assert_ne!(&*key.destination_workload, "orders", "{labels:?}");
+        assert_eq!(
+            mesh_request_key_for_request(&summary_for(&deferred), &deferred).as_ref(),
+            Some(&key),
+            "{labels:?}: deferred typed key"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_unpinned_dispatch_target_keeps_the_route_destination() {
+    let plugins = chain(&configs()[1]);
+    let mut ctx = context(Shape::OutboundLocal, false);
+    stamp(&plugins, &mut ctx).await;
+    let mut tags = mesh_target_tags();
+    tags.remove("mesh.spiffe_id");
+    tags.insert("app".to_string(), "frontend-app".to_string());
+    ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_for_test(&mut ctx, tags);
+    let key = mesh_request_key(&summary_for(&ctx)).expect("mesh key");
+    assert_eq!(&*key.destination_workload, "orders");
+    assert_eq!(&*key.destination_app, "orders");
+}
+
+/// A gateway-relayed target (source-side external UDP egress) pins the
+/// EgressGateway's identity, not the destination's, and carries no
+/// `mesh.trust_domain`: it names no destination workload, so the route
+/// destination stays instead of reporting the gateway for every external
+/// service.
+#[tokio::test]
+async fn a_gateway_relayed_target_keeps_the_route_destination() {
+    let plugins = chain(&configs()[1]);
+    let mut ctx = context(Shape::OutboundLocal, false);
+    stamp(&plugins, &mut ctx).await;
+    let mut tags = mesh_target_tags();
+    tags.remove("mesh.trust_domain");
+    ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_for_test(&mut ctx, tags);
+    let key = mesh_request_key(&summary_for(&ctx)).expect("mesh key");
+    assert_eq!(&*key.destination_workload, "orders");
+    assert_eq!(&*key.destination_app, "orders");
+}

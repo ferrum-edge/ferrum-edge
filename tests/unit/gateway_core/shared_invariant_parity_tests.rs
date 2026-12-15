@@ -3167,6 +3167,7 @@ const EXPECTED_OBJECT_ADMISSION_FIELDS: &[&str] = &[
     "src/config/types.rs:HealthCheckConfig.active",
     "src/config/types.rs:HealthCheckConfig.passive",
     "src/config/types.rs:PluginConfig.trigger",
+    "src/config/types.rs:PluginConfigWire.trigger",
     "src/config/types.rs:Proxy.circuit_breaker",
     "src/config/types.rs:Proxy.retry",
     "src/config/types.rs:Proxy.stream_match",
@@ -5608,11 +5609,12 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
         ("src/config/validation_pipeline.rs", (1, 1)),
         // File mode: reached only after the admission refusal (pinned below).
         ("src/config/file_loader.rs", (1, 0)),
-        // Database, CP and DP loads and the pre-swap guard keep #5454.
+        // Database and CP loads and the pre-swap guard keep #5454. The DP
+        // snapshot gate uses the node-independent variant (pinned below) and
+        // reaches the warning through the pre-swap guard (issue #7858).
         ("src/config/db_loader.rs", (1, 0)),
         ("src/config/mongo_store.rs", (1, 0)),
         ("src/modes/control_plane.rs", (1, 0)),
-        ("src/grpc/dp_client.rs", (1, 0)),
         ("src/proxy/mod.rs", (1, 0)),
     ]);
     // `validate_all_fields` delegates to the warning variant. No production
@@ -5677,6 +5679,60 @@ fn allowed_ws_origins_grandfathering_warning_never_precedes_an_admission_refusal
     assert!(
         refusal < pipeline,
         "file mode must refuse before the warning-emitting field validators run"
+    );
+}
+
+/// Issue #7858: the DP FULL_SNAPSHOT gate refuses only on field errors that are
+/// the same on every node. Backend TLS file reads, certificate dates and this
+/// node's egress policy are warn-only in the pre-swap guard for snapshots and
+/// deltas alike; a snapshot gate that refused on them would let a DP apply a
+/// proxy by DELTA and then refuse every later snapshot that carries it.
+#[test]
+fn dp_snapshot_gate_refuses_only_on_node_independent_field_errors() {
+    let dp_client = source("src/grpc/dp_client.rs");
+    assert_eq!(
+        dp_client
+            .matches(".validate_all_fields_without_node_local_checks()")
+            .count(),
+        1,
+        "the DP snapshot gate screens fields with the node-independent variant"
+    );
+    for node_local in [
+        ".validate_all_fields_with_ip_policy(",
+        ".validate_all_fields_for_admission_with_ip_policy(",
+        ".validate_all_fields(",
+    ] {
+        assert!(
+            !dp_client.contains(node_local),
+            "dp_client must not gate a snapshot on node-local field checks: {node_local}"
+        );
+    }
+
+    // The pre-swap guard still runs the full check, warn-only, before any
+    // refusing validator, for snapshots and deltas alike.
+    let proxy = source("src/proxy/mod.rs");
+    let guard = item_body(
+        &proxy,
+        "fn validate_full_config_with_mesh_ids(",
+        "\n    }\n",
+    );
+    let full = guard
+        .find(".validate_all_fields_with_ip_policy(")
+        .expect("the pre-swap guard runs the node-local field checks");
+    let warn = guard[full..]
+        .find("warn!(")
+        .expect("the pre-swap guard reports node-local field errors");
+    let first_reject = guard
+        .find("errors.extend(")
+        .expect("the pre-swap guard has refusing validators");
+    assert!(
+        full + warn < first_reject,
+        "node-local field errors are warned about before the refusing validators run"
+    );
+    let warn_block = &guard[full..first_reject];
+    assert!(
+        !warn_block.contains("errors.push(") && !warn_block.contains("return Err"),
+        "node-local field errors must never refuse the candidate"
     );
 }
 
