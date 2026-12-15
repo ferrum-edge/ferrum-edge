@@ -375,8 +375,11 @@ pub fn is_proxy_owned_forwarding_header(name: &str, add_forwarded_header: bool) 
         return true;
     }
     // Mixed-case plugin keys and underscore spellings bypass the
-    // lowercase-only XFF inventory above. Gate on those bytes first.
-    name.bytes().any(|b| b.is_ascii_uppercase() || b == b'_')
+    // lowercase-only XFF inventory above. Only names matching one of the
+    // three exact lengths (15, 16, or 17 bytes) can match, so gate on length
+    // first to avoid a per-header byte scan on ordinary headers.
+    matches!(name.len(), 15..=17)
+        && name.bytes().any(|b| b.is_ascii_uppercase() || b == b'_')
         && (field_names_equivalent_for_backends(name, "x-forwarded-for")
             || field_names_equivalent_for_backends(name, "x-forwarded-proto")
             || field_names_equivalent_for_backends(name, "x-forwarded-host"))

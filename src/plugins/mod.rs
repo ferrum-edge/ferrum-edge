@@ -2582,6 +2582,23 @@ impl std::fmt::Debug for QueryCredentialScans {
     }
 }
 
+/// Per-request `FERRUM_REAL_IP_HEADER` policy state, allocated only when a
+/// configured real-IP header is set or rejected (issue #7547). Keeping both
+/// names behind one `Option<Box<_>>` avoids adding 48 inline bytes to every
+/// `RequestContext` on the default path where `FERRUM_REAL_IP_HEADER` is
+/// unset.
+#[derive(Debug, Clone, Default)]
+struct RealIpHeaderPolicy {
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name (if any), stripped
+    /// from late request trailers on every protocol path.
+    configured: Option<String>,
+    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name when ingress rejected
+    /// it (untrusted peer, empty trust list, duplicate/non-UTF-8/malformed
+    /// lines). Preserved through final egress so a plugin (such as
+    /// `request_transformer`) cannot reintroduce it.
+    rejected: Option<String>,
+}
+
 /// Context passed through the plugin pipeline for a single request.
 ///
 /// Headers and query parameters are lazily materialized to avoid per-request
@@ -3099,14 +3116,11 @@ pub struct RequestContext {
     /// credential locations above plus every owned gateway-assertion header
     /// (`claim_headers` destinations), precomputed by the plugin cache.
     request_trailer_strip_headers: Option<Arc<Vec<String>>>,
-    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name (if any), stripped
-    /// from late request trailers on every protocol path (issue #7547).
-    configured_real_ip_header: Option<String>,
-    /// Lowercase configured `FERRUM_REAL_IP_HEADER` name when ingress rejected
-    /// it (untrusted peer, empty trust list, duplicate/non-UTF-8/malformed
-    /// lines). Preserved through final egress so a plugin (such as
-    /// `request_transformer`) cannot reintroduce it (issue #7547).
-    rejected_real_ip_header: Option<String>,
+    /// Per-request `FERRUM_REAL_IP_HEADER` policy state (configured and/or
+    /// rejected name, issue #7547). Boxed and `None` whenever
+    /// `FERRUM_REAL_IP_HEADER` is unset so ordinary requests carry one null
+    /// pointer instead of two inline `Option<String>` slots.
+    real_ip_header_policy: Option<Box<RealIpHeaderPolicy>>,
     /// Every gateway-assertion request header a plugin on the matched route
     /// owns, whatever any trigger decides (plugin cache view). `None` when the
     /// route owns none.
@@ -5075,8 +5089,7 @@ impl RequestContext {
             plugin_state: None,
             request_headers_to_redact: None,
             request_trailer_strip_headers: None,
-            configured_real_ip_header: None,
-            rejected_real_ip_header: None,
+            real_ip_header_policy: None,
             route_owned_request_assertion_headers: None,
             buffered_initial_response_header_policy_state: None,
             buffered_deadline_response_header_provenance: None,
@@ -6823,8 +6836,7 @@ impl RequestContext {
             cors_state: cors::CorsRequestState::default(),
             request_headers_to_redact: self.request_headers_to_redact.clone(),
             request_trailer_strip_headers: self.request_trailer_strip_headers.clone(),
-            configured_real_ip_header: self.configured_real_ip_header.clone(),
-            rejected_real_ip_header: self.rejected_real_ip_header.clone(),
+            real_ip_header_policy: self.real_ip_header_policy.clone(),
             route_owned_request_assertion_headers: self
                 .route_owned_request_assertion_headers
                 .clone(),
@@ -7204,12 +7216,16 @@ impl RequestContext {
     /// request cannot slip past ingress or passthrough (issue #7547).
     pub fn set_configured_real_ip_header(&mut self, name: &str) {
         self.remove_raw_header_backend_equivalent_aliases(name);
-        self.configured_real_ip_header = Some(name.to_ascii_lowercase());
+        self.real_ip_header_policy
+            .get_or_insert_with(Box::default)
+            .configured = Some(name.to_ascii_lowercase());
     }
 
     /// Lowercase configured `FERRUM_REAL_IP_HEADER` name, if any.
     pub fn configured_real_ip_header(&self) -> Option<&str> {
-        self.configured_real_ip_header.as_deref()
+        self.real_ip_header_policy
+            .as_deref()
+            .and_then(|policy| policy.configured.as_deref())
     }
 
     /// Record that ingress rejected the configured `FERRUM_REAL_IP_HEADER`
@@ -7218,26 +7234,34 @@ impl RequestContext {
     /// egress and secondary requests (issue #7547).
     pub fn mark_rejected_real_ip_header(&mut self, name: &str) {
         self.remove_raw_header(name);
-        self.rejected_real_ip_header = Some(name.to_ascii_lowercase());
+        self.real_ip_header_policy
+            .get_or_insert_with(Box::default)
+            .rejected = Some(name.to_ascii_lowercase());
     }
 
     /// Lowercase configured `FERRUM_REAL_IP_HEADER` name if ingress rejected
     /// it for this request.
     pub fn rejected_real_ip_header(&self) -> Option<&str> {
-        self.rejected_real_ip_header.as_deref()
+        self.real_ip_header_policy
+            .as_deref()
+            .and_then(|policy| policy.rejected.as_deref())
     }
 
     /// True when `name` must be stripped on outbound primary/secondary header
     /// boundaries because it is either a rejected `FERRUM_REAL_IP_HEADER` (exact
     /// or backend-equivalent alias) or a non-exact backend-equivalent alias
     /// (e.g. underscore spelling) of the configured `FERRUM_REAL_IP_HEADER`.
+    #[inline]
     pub fn should_strip_configured_real_ip_header(&self, name: &str) -> bool {
-        if let Some(rejected) = self.rejected_real_ip_header.as_deref()
+        let Some(policy) = self.real_ip_header_policy.as_deref() else {
+            return false;
+        };
+        if let Some(rejected) = policy.rejected.as_deref()
             && crate::proxy::headers::field_names_equivalent_for_backends(name, rejected)
         {
             return true;
         }
-        if let Some(configured) = self.configured_real_ip_header.as_deref()
+        if let Some(configured) = policy.configured.as_deref()
             && crate::proxy::headers::field_names_equivalent_for_backends(name, configured)
             && !name.eq_ignore_ascii_case(configured)
         {
@@ -7262,7 +7286,7 @@ impl RequestContext {
             .request_trailer_strip_headers
             .clone()
             .or_else(|| self.request_headers_to_redact.clone());
-        let Some(real_ip_header) = self.configured_real_ip_header.as_deref() else {
+        let Some(real_ip_header) = self.configured_real_ip_header() else {
             return base;
         };
         match base {
@@ -7294,8 +7318,7 @@ impl RequestContext {
         use crate::proxy::headers::field_names_equivalent_for_backends;
 
         if self
-            .configured_real_ip_header
-            .as_deref()
+            .configured_real_ip_header()
             .is_some_and(|header| field_names_equivalent_for_backends(name, header))
         {
             return true;

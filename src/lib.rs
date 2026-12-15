@@ -19483,6 +19483,114 @@ pub mod _test_support {
     /// Sorted wire `(lowercase-name, raw-bytes)` pairs used by header-parity tests.
     pub type WireHeaderList = Vec<(String, Vec<u8>)>;
 
+    /// Compare [`crate::proxy::build_direct_grpc_passthrough_headers`] over a
+    /// passthrough view against the materialized native-gRPC path
+    /// (`apply_effective_backend_scheme_headers` +
+    /// `merge_proxy_headers_and_strip_for_grpc`). Returns `None` when `raw` is
+    /// ineligible for request-header passthrough or a gateway assertion cannot
+    /// forward unchanged.
+    #[allow(clippy::too_many_arguments)]
+    pub fn direct_grpc_passthrough_headers_parity_for_test(
+        raw: http::HeaderMap,
+        authority: Option<&str>,
+        proxy_hops: Option<u8>,
+        stripped_headers: &[&str],
+        username: Option<&str>,
+        custom_id: Option<&str>,
+        identity: Option<&str>,
+        geo_country: Option<&str>,
+        client_ip: &str,
+        peer_ip: &str,
+        trusted_proxies: &crate::proxy::client_ip::TrustedProxies,
+        request_is_secure: bool,
+        add_forwarded_header: bool,
+    ) -> Option<(WireHeaderList, WireHeaderList)> {
+        fn sorted(map: &http::HeaderMap) -> WireHeaderList {
+            let mut out: WireHeaderList = map
+                .iter()
+                .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().to_vec()))
+                .collect();
+            out.sort();
+            out
+        }
+
+        // Materialized baseline path.
+        let mut eager_ctx = crate::plugins::RequestContext::new(
+            client_ip.to_string(),
+            "POST".to_string(),
+            "/pkg.Svc/Method".to_string(),
+        );
+        eager_ctx.set_raw_headers(raw.clone());
+        eager_ctx.materialize_headers();
+        let mut eager_map = std::mem::take(&mut eager_ctx.headers);
+        if !eager_map.contains_key("host")
+            && let Some(authority) = authority
+        {
+            eager_map.insert("host".to_string(), authority.to_string());
+        }
+        for name in stripped_headers {
+            eager_map.remove(*name);
+        }
+        if let Some(u) = username {
+            eager_map.insert("x-consumer-username".to_string(), u.to_string());
+            if let Some(cid) = custom_id {
+                eager_map.insert("x-consumer-custom-id".to_string(), cid.to_string());
+            }
+        }
+        if let Some(id) = identity {
+            eager_map.insert("x-authenticated-identity".to_string(), id.to_string());
+        }
+        if let Some(geo) = geo_country {
+            eager_map.insert("x-geo-country".to_string(), geo.to_string());
+        }
+        crate::proxy::hop_limit::reassert_outbound_proxy_hops_in_map(proxy_hops, &mut eager_map);
+        crate::proxy::apply_effective_backend_scheme_headers(
+            &mut eager_map,
+            client_ip,
+            peer_ip,
+            trusted_proxies,
+            request_is_secure,
+            add_forwarded_header,
+        );
+        let mut eager_wire = raw.clone();
+        crate::proxy::headers::merge_proxy_headers_and_strip_for_grpc(&mut eager_wire, &eager_map);
+
+        // Passthrough fast path.
+        let mut pt_ctx = crate::plugins::RequestContext::new(
+            client_ip.to_string(),
+            "POST".to_string(),
+            "/pkg.Svc/Method".to_string(),
+        );
+        pt_ctx.set_raw_headers(raw);
+        if !pt_ctx.try_begin_request_header_passthrough(authority) {
+            return None;
+        }
+        pt_ctx.set_request_header_passthrough_proxy_hops(proxy_hops);
+        if !stripped_headers.is_empty() {
+            pt_ctx.set_request_header_passthrough_stripped_headers(std::sync::Arc::new(
+                stripped_headers.iter().map(|s| (*s).to_string()).collect(),
+            ));
+        }
+        if !pt_ctx.try_set_request_header_passthrough_gateway_assertions(
+            username,
+            custom_id,
+            identity,
+            geo_country,
+        ) {
+            return None;
+        }
+        let view = pt_ctx.request_headers_view(None);
+        let passthrough_wire = crate::proxy::build_direct_grpc_passthrough_headers(
+            &view,
+            client_ip,
+            peer_ip,
+            trusted_proxies,
+            request_is_secure,
+            add_forwarded_header,
+        );
+        Some((sorted(&eager_wire), sorted(&passthrough_wire)))
+    }
+
     /// Compare the deferred `HeaderMap` streaming response-header lane against
     /// the materialized `HashMap` round-trip. Returns `None` when
     /// `response_headers_passthrough_eligible` rejects `raw`.

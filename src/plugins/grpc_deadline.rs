@@ -306,7 +306,12 @@ pub fn prepare_request_deadline(
     // correctness, but the transaction-log metadata belongs to the configured
     // grpc_deadline policy and is therefore omitted when this list is empty.
     if !ctx.grpc_deadline_initialized {
-        let deadline_ms = timeout_header(&ctx.headers)
+        let raw_timeout = if ctx.request_header_passthrough_active() {
+            ctx.raw_header_get("grpc-timeout")
+        } else {
+            timeout_header(&ctx.headers)
+        };
+        let deadline_ms = raw_timeout
             .and_then(parse_grpc_timeout)
             .and_then(duration_millis_ceil_saturating);
         if !plugins.is_empty()

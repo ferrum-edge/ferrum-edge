@@ -12822,7 +12822,7 @@ fn build_h3_backend_headers(
 
     // X-Forwarded-For — same trust-gated append (+ resolved-client
     // seeding) semantics as the H1/H2 paths; see `proxy::build_xff_value`.
-    let xff = crate::proxy::build_xff_value(
+    let xff = crate::proxy::build_xff_value_cow(
         headers.get("x-forwarded-for").map(String::as_str),
         client_ip,
         xff_append_ip,
