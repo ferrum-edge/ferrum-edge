@@ -7,8 +7,9 @@
 //! + retry, and native gRPC over HTTP/3) must classify that refusal as the
 //! typed client error `ErrorClass::RequestHeaderTooLarge`, answer HTTP `431`
 //! (or Trailers-Only gRPC `RESOURCE_EXHAUSTED` under HTTP `200`) with no
-//! `X-Gateway-Error`, skip retries, preserve cached HTTP/3 capability, and keep
-//! the backend circuit breaker closed.
+//! `X-Gateway-Error`, skip retries (never rotating to another target), preserve
+//! cached HTTP/3 capability, and stay neutral for backend circuit breakers and
+//! passive health.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -20,7 +21,8 @@ use ferrum_edge::config::db_backend::namespaced_runtime_key;
 use ferrum_edge::config::env_config::OperatingMode;
 use ferrum_edge::config::types::{
     BackendScheme, BackendTlsConfig, BackoffStrategy, CircuitBreakerConfig, DispatchKind,
-    GatewayConfig, PassiveHealthCheck, Proxy, RetryConfig, Upstream, UpstreamTarget,
+    GatewayConfig, HealthCheckConfig, LoadBalancerAlgorithm, PassiveHealthCheck, Proxy,
+    RetryConfig, Upstream, UpstreamTarget,
 };
 use ferrum_edge::config::{BackendEgressPolicy, EnvConfig};
 use ferrum_edge::dns::{DnsCache, DnsConfig};
@@ -43,10 +45,16 @@ use crate::scaffolding::clients::bind_quinn_client_endpoint;
 use crate::scaffolding::port_registry::TestSocket;
 use crate::scaffolding::ports::reserve_udp_port;
 
-/// Advertised backend `SETTINGS_MAX_FIELD_SECTION_SIZE` — well below the
-/// gateway's default 64 KiB frontend header ceiling so oversized requests pass
-/// the frontend and are refused at the backend H3 stream-open boundary.
+/// Advertised backend `SETTINGS_MAX_FIELD_SECTION_SIZE` for the small-limit
+/// origin — well below the gateway's default 64 KiB frontend header ceiling so
+/// oversized requests pass the frontend and are refused at the backend H3
+/// stream-open boundary.
 const ORIGIN_MAX_FIELD_SECTION_SIZE: u64 = 1024;
+
+/// Advertised backend `SETTINGS_MAX_FIELD_SECTION_SIZE` for the retry fallback
+/// origin — large enough to accept the oversized request with `200` if a retry
+/// ever rotated onto it.
+const FALLBACK_ORIGIN_MAX_FIELD_SECTION_SIZE: u64 = 64 * 1024;
 
 /// Header value size chosen to clear the frontend limit (8 KiB single-header
 /// default) while exceeding `ORIGIN_MAX_FIELD_SECTION_SIZE`.
@@ -65,7 +73,7 @@ impl Drop for CountingH3Origin {
     }
 }
 
-async fn start_counting_h3_origin() -> CountingH3Origin {
+async fn start_counting_h3_origin(max_field_section_size: u64) -> CountingH3Origin {
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let ca = TestCa::new("h3-header-section-too-large-origin").expect("test CA");
@@ -106,7 +114,7 @@ async fn start_counting_h3_origin() -> CountingH3Origin {
             let requests_conn = requests_task.clone();
             tokio::spawn(async move {
                 let Ok(mut h3) = h3::server::builder()
-                    .max_field_section_size(ORIGIN_MAX_FIELD_SECTION_SIZE)
+                    .max_field_section_size(max_field_section_size)
                     .build::<_, Bytes>(h3_quinn::Connection::new(connection))
                     .await
                 else {
@@ -212,36 +220,69 @@ fn make_passive_health_upstream(id: &str, origin_port: u16) -> Upstream {
         ]
     }))
     .expect("upstream config");
-    upstream.passive_health_check = Some(PassiveHealthCheck {
-        unhealthy_status_codes: vec![431, 500, 502, 503, 504],
-        unhealthy_threshold: 2,
-        unhealthy_window_seconds: 60,
-        healthy_after_seconds: 30,
-        max_ejection_percent: Some(100),
-        consecutive_error_mode: true,
-        ..PassiveHealthCheck::default()
+    upstream.health_checks = Some(HealthCheckConfig {
+        active: None,
+        passive: Some(PassiveHealthCheck {
+            unhealthy_status_codes: vec![431, 500, 502, 503, 504],
+            unhealthy_threshold: 2,
+            unhealthy_window_seconds: 60,
+            healthy_after_seconds: 30,
+            max_ejection_percent: Some(100),
+            consecutive_error_mode: true,
+            ..PassiveHealthCheck::default()
+        }),
     });
     upstream
 }
 
+fn make_retry_rotation_upstream(id: &str, small_port: u16, fallback_port: u16) -> Upstream {
+    let mut upstream: Upstream = serde_json::from_value(serde_json::json!({
+        "id": id,
+        "namespace": "default",
+        "backend_tls_verify_server_cert": false,
+        "targets": [
+            {
+                "host": "127.0.0.1",
+                "port": small_port,
+                "weight": 1
+            },
+            {
+                "host": "127.0.0.1",
+                "port": fallback_port,
+                "weight": 1
+            }
+        ]
+    }))
+    .expect("retry upstream config");
+    upstream.algorithm = LoadBalancerAlgorithm::ConsistentHashing;
+    upstream.hash_on = Some("header:x-shard".to_string());
+    upstream
+}
+
+/// Seed H3 support alongside proven TCP fallback (`h1` + `h2_tls`) so an
+/// erroneous `mark_h3_unsupported` call would actually downgrade `plain_http.h3`
+/// to `Unsupported` instead of being suppressed by the TCP-proof guard.
 fn seed_h3_supported(state: &ProxyState, proxy: &Proxy, target: Option<&UpstreamTarget>) {
     let mut record = BackendCapabilityRecord::default();
+    record.plain_http.h1 = ProtocolSupport::Supported;
+    record.plain_http.h2_tls = ProtocolSupport::Supported;
     record.plain_http.h3 = ProtocolSupport::Supported;
     state
         .backend_capabilities
         .upsert(capability_key_for_proxy_target(proxy, target), record);
 }
 
-fn seed_one_breaker_failure(
-    state: &ProxyState,
-    proxy: &Proxy,
-    target_key: Option<&str>,
-    context: &str,
-) {
+fn direct_breaker_key(origin_port: u16) -> String {
+    ferrum_edge::circuit_breaker::target_key("127.0.0.1", origin_port)
+}
+
+fn seed_one_breaker_failure(state: &ProxyState, proxy: &Proxy, target_key: &str, context: &str) {
     let cb = state
         .circuit_breaker_cache
-        .peek(&proxy.namespace, &proxy.id, target_key)
-        .unwrap_or_else(|| panic!("{context}: expected circuit breaker entry after warmup"));
+        .peek(&proxy.namespace, &proxy.id, Some(target_key))
+        .unwrap_or_else(|| {
+            panic!("{context}: expected circuit breaker entry for {target_key} after warmup")
+        });
     cb.record_failure(502, false, false);
     assert_eq!(
         cb.state_name(),
@@ -259,14 +300,14 @@ fn assert_breaker_neutral_and_h3_supported(
     state: &ProxyState,
     proxy: &Proxy,
     target: Option<&UpstreamTarget>,
-    target_key: Option<&str>,
+    target_key: &str,
     expected_failures: u32,
     context: &str,
 ) {
     let cb = state
         .circuit_breaker_cache
-        .peek(&proxy.namespace, &proxy.id, target_key)
-        .unwrap_or_else(|| panic!("{context}: expected circuit breaker entry"));
+        .peek(&proxy.namespace, &proxy.id, Some(target_key))
+        .unwrap_or_else(|| panic!("{context}: expected circuit breaker entry for {target_key}"));
     assert_eq!(
         cb.state_name(),
         "closed",
@@ -345,16 +386,28 @@ fn frontend_tls_policy() -> ferrum_edge::tls::TlsPolicy {
     }
 }
 
-/// Cross-protocol HTTP/1.1 → native HTTP/3 bridge (streaming and buffered +
-/// retry): repeated requests whose header section exceeds the H3 backend's
-/// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` return `431` with no
-/// `X-Gateway-Error`, do not retry, do not downgrade H3 capability, do not
-/// evict the pooled QUIC connection, and leave the circuit breaker closed.
+/// Cross-protocol HTTP/1.1 → native HTTP/3 bridge (streaming GET/POST,
+/// buffered + retry with a second target that would accept the request, and
+/// upstream passive health): repeated requests whose header section exceeds the
+/// H3 backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` return `431` with
+/// no `X-Gateway-Error`, never retry or rotate to the fallback target, never
+/// downgrade H3 capability, never evict the pooled QUIC connection, and stay
+/// strictly neutral for both the circuit breaker and passive health.
 #[tokio::test]
 async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_closed() {
-    let origin = start_counting_h3_origin().await;
+    let origin = start_counting_h3_origin(ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+    let fallback_origin = start_counting_h3_origin(FALLBACK_ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+    let origin_cb_key = direct_breaker_key(origin.port);
+
     let stream_proxy = make_h3_proxy("h1-h3-stream", "/stream", origin.port, false);
-    let retry_proxy = make_h3_proxy("h1-h3-retry", "/retry", origin.port, true);
+
+    let retry_upstream =
+        make_retry_rotation_upstream("h1-h3-retry-up", origin.port, fallback_origin.port);
+    let retry_small_target = retry_upstream.targets[0].clone();
+    let retry_fallback_target = retry_upstream.targets[1].clone();
+    let mut retry_proxy = make_h3_proxy("h1-h3-retry", "/retry", origin.port, true);
+    retry_proxy.upstream_id = Some(retry_upstream.id.clone());
+
     let passive_upstream = make_passive_health_upstream("h1-h3-passive-up", origin.port);
     let passive_target = passive_upstream.targets[0].clone();
     let passive_target_key =
@@ -369,7 +422,7 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
             retry_proxy.clone(),
             passive_proxy.clone(),
         ],
-        upstreams: vec![passive_upstream.clone()],
+        upstreams: vec![retry_upstream.clone(), passive_upstream.clone()],
         ..Default::default()
     };
     gateway_config.normalize_fields();
@@ -386,7 +439,8 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
     )
     .expect("proxy state");
     seed_h3_supported(&state, &stream_proxy, None);
-    seed_h3_supported(&state, &retry_proxy, None);
+    seed_h3_supported(&state, &retry_proxy, Some(&retry_small_target));
+    seed_h3_supported(&state, &retry_proxy, Some(&retry_fallback_target));
     seed_h3_supported(&state, &passive_proxy, Some(&passive_target));
 
     let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
@@ -422,10 +476,11 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         .expect("http client");
 
     let large_header = "h".repeat(OVERSIZED_HEADER_LEN);
-    for (label, path, use_post_body, proxy) in [
-        ("h1->h3 streaming GET", "/stream", false, &stream_proxy),
-        ("h1->h3 streaming POST", "/stream", true, &stream_proxy),
-        ("h1->h3 buffered+retry GET", "/retry", false, &retry_proxy),
+
+    // 1. Direct-backend streaming GET and streaming-incoming-body POST.
+    for (label, path, use_post_body) in [
+        ("h1->h3 streaming GET", "/stream", false),
+        ("h1->h3 streaming POST", "/stream", true),
     ] {
         let url = format!("http://{gateway_addr}{path}");
 
@@ -442,7 +497,7 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         // Seed 1 prior failure (one short of failure_threshold=2) so a Failure
         // outcome would open the breaker and a Success outcome would reset it
         // to 0; only a truly Neutral outcome leaves it closed at 1.
-        seed_one_breaker_failure(&state, proxy, None, label);
+        seed_one_breaker_failure(&state, &stream_proxy, &origin_cb_key, label);
         let requests_before_oversized = origin.requests.load(Ordering::SeqCst);
 
         // Exceed failure_threshold (2) with 4 consecutive oversized-header requests.
@@ -475,7 +530,14 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
             requests_before_oversized,
             "{label}: oversized header sections must never reach the backend"
         );
-        assert_breaker_neutral_and_h3_supported(&state, proxy, None, None, 1, label);
+        assert_breaker_neutral_and_h3_supported(
+            &state,
+            &stream_proxy,
+            None,
+            &origin_cb_key,
+            1,
+            label,
+        );
 
         // Normal traffic continues to succeed and resets the seeded failure count.
         let followup = if use_post_body {
@@ -485,13 +547,98 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         }
         .expect("followup request");
         assert_eq!(followup.status(), 200, "{label}: followup must succeed");
-        assert_breaker_neutral_and_h3_supported(&state, proxy, None, None, 0, label);
+        assert_breaker_neutral_and_h3_supported(
+            &state,
+            &stream_proxy,
+            None,
+            &origin_cb_key,
+            0,
+            label,
+        );
     }
 
-    // Upstream-backed passive health neutrality check: seed 1 consecutive
-    // failure (one short of unhealthy_threshold=2 with consecutive_error_mode),
-    // send 4 oversized-header requests (431), verify the target is neither
-    // ejected nor reset to 0 (so one subsequent real 502 immediately ejects).
+    // 2. Buffered + retry route with two H3 targets: pin `x-shard` to the small
+    //    origin; if a retry ever fired, rotation to `fallback_origin` (64 KiB
+    //    limit) would succeed with 200 and increment `fallback_origin.requests`.
+    let retry_url = format!("http://{gateway_addr}/retry");
+    let mut small_shard = None;
+    for candidate in 0..64 {
+        let key = format!("shard-{candidate}");
+        let origin_before = origin.requests.load(Ordering::SeqCst);
+        let resp = client
+            .get(&retry_url)
+            .header("x-shard", &key)
+            .send()
+            .await
+            .expect("shard probe");
+        assert_eq!(resp.status(), 200);
+        if origin.requests.load(Ordering::SeqCst) > origin_before {
+            small_shard = Some(key);
+            break;
+        }
+    }
+    let small_shard = small_shard.expect("must find a ConsistentHashing key hitting small origin");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    seed_one_breaker_failure(
+        &state,
+        &retry_proxy,
+        &origin_cb_key,
+        "h1->h3 buffered+retry",
+    );
+    let small_before = origin.requests.load(Ordering::SeqCst);
+    let fallback_before = fallback_origin.requests.load(Ordering::SeqCst);
+    for i in 0..4 {
+        let resp = client
+            .get(&retry_url)
+            .header("x-shard", &small_shard)
+            .header("x-large", &large_header)
+            .send()
+            .await
+            .unwrap_or_else(|e| panic!("h1->h3 retry oversized request {i} failed: {e}"));
+        assert_eq!(resp.status(), 431);
+        assert!(resp.headers().get("x-gateway-error").is_none());
+        let body = resp.text().await.expect("431 body");
+        assert_eq!(body, r#"{"error":"Request header fields too large"}"#);
+    }
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        small_before,
+        "h1->h3 buffered+retry: oversized request must never reach small origin"
+    );
+    assert_eq!(
+        fallback_origin.requests.load(Ordering::SeqCst),
+        fallback_before,
+        "h1->h3 buffered+retry: oversized request must never retry/rotate to fallback origin"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &retry_proxy,
+        Some(&retry_small_target),
+        &origin_cb_key,
+        1,
+        "h1->h3 buffered+retry",
+    );
+    let retry_followup = client
+        .get(&retry_url)
+        .header("x-shard", &small_shard)
+        .send()
+        .await
+        .expect("retry followup");
+    assert_eq!(retry_followup.status(), 200);
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &retry_proxy,
+        Some(&retry_small_target),
+        &origin_cb_key,
+        0,
+        "h1->h3 buffered+retry",
+    );
+
+    // 3. Upstream-backed passive health neutrality check: seed 1 consecutive
+    //    failure (one short of unhealthy_threshold=2 with consecutive_error_mode),
+    //    send 4 oversized-header requests (431), verify the target is neither
+    //    ejected nor reset to 0 (so one subsequent real 502 immediately ejects).
     let passive_url = format!("http://{gateway_addr}/passive");
     let passive_warm = client
         .get(&passive_url)
@@ -504,9 +651,13 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
     seed_one_breaker_failure(
         &state,
         &passive_proxy,
-        Some(passive_target_key.as_str()),
+        &passive_target_key,
         "h1->h3 passive health",
     );
+    let passive_cfg = passive_upstream
+        .health_checks
+        .as_ref()
+        .and_then(|hc| hc.passive.as_ref());
     state.health_checker.report_response(
         &passive_proxy.namespace,
         &passive_proxy.id,
@@ -514,7 +665,7 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         &passive_target,
         502,
         false,
-        passive_upstream.passive_health_check.as_ref(),
+        passive_cfg,
     );
     let runtime_key = namespaced_runtime_key(&passive_proxy.namespace, &passive_proxy.id);
     let is_ejected = || {
@@ -544,7 +695,7 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         &state,
         &passive_proxy,
         Some(&passive_target),
-        Some(passive_target_key.as_str()),
+        &passive_target_key,
         1,
         "h1->h3 passive health",
     );
@@ -557,7 +708,7 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
         &passive_target,
         502,
         false,
-        passive_upstream.passive_health_check.as_ref(),
+        passive_cfg,
     );
     assert!(
         is_ejected(),
@@ -597,16 +748,26 @@ async fn send_h3_client_request(
     response
 }
 
-/// Native HTTP/3 → HTTP/3 dispatch across streaming, buffered + retry, and
-/// native gRPC over HTTP/3: an oversized request header section yields HTTP
-/// `431` (or gRPC Trailers-Only `RESOURCE_EXHAUSTED` under HTTP `200`) with no
-/// `X-Gateway-Error`, no retries, no capability downgrade, and a closed circuit
-/// breaker.
+/// Native HTTP/3 → HTTP/3 dispatch across streaming, buffered + retry (with a
+/// second fallback target), and native gRPC over HTTP/3: an oversized request
+/// header section yields HTTP `431` (or gRPC Trailers-Only `RESOURCE_EXHAUSTED`
+/// under HTTP `200`) with no `X-Gateway-Error`, no retries or target rotation,
+/// no capability downgrade, and a neutral circuit breaker.
 #[tokio::test]
 async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_exhausted() {
-    let origin = start_counting_h3_origin().await;
+    let origin = start_counting_h3_origin(ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+    let fallback_origin = start_counting_h3_origin(FALLBACK_ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+    let origin_cb_key = direct_breaker_key(origin.port);
+
     let stream_proxy = make_h3_proxy("h3-h3-stream", "/h3-stream", origin.port, false);
-    let retry_proxy = make_h3_proxy("h3-h3-retry", "/h3-retry", origin.port, true);
+
+    let retry_upstream =
+        make_retry_rotation_upstream("h3-h3-retry-up", origin.port, fallback_origin.port);
+    let retry_small_target = retry_upstream.targets[0].clone();
+    let retry_fallback_target = retry_upstream.targets[1].clone();
+    let mut retry_proxy = make_h3_proxy("h3-h3-retry", "/h3-retry", origin.port, true);
+    retry_proxy.upstream_id = Some(retry_upstream.id.clone());
+
     let grpc_proxy = make_h3_proxy("h3-h3-grpc", "/h3-grpc", origin.port, false);
 
     let mut gateway_config = GatewayConfig {
@@ -616,9 +777,13 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
             retry_proxy.clone(),
             grpc_proxy.clone(),
         ],
+        upstreams: vec![retry_upstream.clone()],
         ..Default::default()
     };
     gateway_config.normalize_fields();
+    let stream_proxy = gateway_config.proxies[0].clone();
+    let retry_proxy = gateway_config.proxies[1].clone();
+    let grpc_proxy = gateway_config.proxies[2].clone();
 
     let (state, _handles) = ProxyState::new(
         gateway_config,
@@ -629,7 +794,8 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
     )
     .expect("proxy state");
     seed_h3_supported(&state, &stream_proxy, None);
-    seed_h3_supported(&state, &retry_proxy, None);
+    seed_h3_supported(&state, &retry_proxy, Some(&retry_small_target));
+    seed_h3_supported(&state, &retry_proxy, Some(&retry_fallback_target));
     seed_h3_supported(&state, &grpc_proxy, None);
 
     let frontend_ca = TestCa::new("h3-header-section-too-large-frontend").expect("frontend CA");
@@ -687,29 +853,19 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
 
     let large_header = "h".repeat(OVERSIZED_HEADER_LEN);
 
-    // 1. Plain H3 streaming (both bodyless GET and streaming-body POST) and
-    //    buffered + retry paths.
-    for (label, path, method, body, proxy) in [
+    // 1. Plain H3 streaming (both bodyless GET and streaming-body POST).
+    for (label, path, method, body) in [
         (
             "h3->h3 streaming GET",
             "/h3-stream",
             http::Method::GET,
             None,
-            &stream_proxy,
         ),
         (
             "h3->h3 streaming POST",
             "/h3-stream",
             http::Method::POST,
             Some(Bytes::from_static(b"ping")),
-            &stream_proxy,
-        ),
-        (
-            "h3->h3 buffered+retry GET",
-            "/h3-retry",
-            http::Method::GET,
-            None,
-            &retry_proxy,
         ),
     ] {
         let uri = format!("https://localhost:{frontend_port}{path}");
@@ -722,7 +878,7 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
         assert_eq!(warm.status(), 200, "{label}: warmup must succeed");
         tokio::time::sleep(Duration::from_millis(200)).await;
 
-        seed_one_breaker_failure(&state, proxy, None, label);
+        seed_one_breaker_failure(&state, &stream_proxy, &origin_cb_key, label);
         let requests_before = origin.requests.load(Ordering::SeqCst);
         for i in 0..4 {
             let req = http::Request::builder()
@@ -747,7 +903,14 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
             requests_before,
             "{label}: oversized header sections must never reach the backend"
         );
-        assert_breaker_neutral_and_h3_supported(&state, proxy, None, None, 1, label);
+        assert_breaker_neutral_and_h3_supported(
+            &state,
+            &stream_proxy,
+            None,
+            &origin_cb_key,
+            1,
+            label,
+        );
 
         let followup_req = http::Request::builder()
             .method(method)
@@ -756,10 +919,102 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
             .expect("followup request");
         let followup = send_h3_client_request(&mut send_request, followup_req, body).await;
         assert_eq!(followup.status(), 200, "{label}: followup must succeed");
-        assert_breaker_neutral_and_h3_supported(&state, proxy, None, None, 0, label);
+        assert_breaker_neutral_and_h3_supported(
+            &state,
+            &stream_proxy,
+            None,
+            &origin_cb_key,
+            0,
+            label,
+        );
     }
 
-    // 2. Native gRPC over H3: Trailers-Only RESOURCE_EXHAUSTED (8) under HTTP 200.
+    // 2. Plain H3 buffered + retry with two targets: verify zero retry rotation
+    //    onto `fallback_origin` (which would accept the oversized headers).
+    let retry_uri = format!("https://localhost:{frontend_port}/h3-retry");
+    let mut small_shard = None;
+    for candidate in 0..64 {
+        let key = format!("h3-shard-{candidate}");
+        let origin_before = origin.requests.load(Ordering::SeqCst);
+        let probe_req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&retry_uri)
+            .header("x-shard", &key)
+            .body(())
+            .expect("h3 shard probe");
+        let resp = send_h3_client_request(&mut send_request, probe_req, None).await;
+        assert_eq!(resp.status(), 200);
+        if origin.requests.load(Ordering::SeqCst) > origin_before {
+            small_shard = Some(key);
+            break;
+        }
+    }
+    let small_shard = small_shard.expect("must find an H3 shard key hitting small origin");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    seed_one_breaker_failure(
+        &state,
+        &retry_proxy,
+        &origin_cb_key,
+        "h3->h3 buffered+retry",
+    );
+    let small_before = origin.requests.load(Ordering::SeqCst);
+    let fallback_before = fallback_origin.requests.load(Ordering::SeqCst);
+    for i in 0..4 {
+        let req = http::Request::builder()
+            .method(http::Method::GET)
+            .uri(&retry_uri)
+            .header("x-shard", &small_shard)
+            .header("x-large", &large_header)
+            .body(())
+            .expect("oversized retry request");
+        let resp = send_h3_client_request(&mut send_request, req, None).await;
+        assert_eq!(
+            resp.status(),
+            431,
+            "h3->h3 buffered+retry oversized request {i} must return 431"
+        );
+        assert!(
+            resp.headers().get("x-gateway-error").is_none(),
+            "h3->h3 buffered+retry oversized request {i} must not carry X-Gateway-Error"
+        );
+    }
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        small_before,
+        "h3->h3 buffered+retry: oversized request must never reach small origin"
+    );
+    assert_eq!(
+        fallback_origin.requests.load(Ordering::SeqCst),
+        fallback_before,
+        "h3->h3 buffered+retry: oversized request must never retry/rotate to fallback origin"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &retry_proxy,
+        Some(&retry_small_target),
+        &origin_cb_key,
+        1,
+        "h3->h3 buffered+retry",
+    );
+    let retry_followup_req = http::Request::builder()
+        .method(http::Method::GET)
+        .uri(&retry_uri)
+        .header("x-shard", &small_shard)
+        .body(())
+        .expect("h3 retry followup");
+    let retry_followup = send_h3_client_request(&mut send_request, retry_followup_req, None).await;
+    assert_eq!(retry_followup.status(), 200);
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &retry_proxy,
+        Some(&retry_small_target),
+        &origin_cb_key,
+        0,
+        "h3->h3 buffered+retry",
+    );
+
+    // 3. Native gRPC over H3: Trailers-Only RESOURCE_EXHAUSTED (8) under HTTP 200.
     let grpc_uri = format!("https://localhost:{frontend_port}/h3-grpc");
     let grpc_warm_req = http::Request::builder()
         .method(http::Method::POST)
@@ -784,7 +1039,7 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
     );
     tokio::time::sleep(Duration::from_millis(200)).await;
 
-    seed_one_breaker_failure(&state, &grpc_proxy, None, "h3->h3 gRPC");
+    seed_one_breaker_failure(&state, &grpc_proxy, &origin_cb_key, "h3->h3 gRPC");
     let grpc_requests_before = origin.requests.load(Ordering::SeqCst);
     for i in 0..4 {
         let req = http::Request::builder()
@@ -821,7 +1076,14 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
         grpc_requests_before,
         "h3->h3 gRPC oversized header sections must never reach the backend"
     );
-    assert_breaker_neutral_and_h3_supported(&state, &grpc_proxy, None, None, 1, "h3->h3 gRPC");
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        None,
+        &origin_cb_key,
+        1,
+        "h3->h3 gRPC",
+    );
 
     let grpc_followup_req = http::Request::builder()
         .method(http::Method::POST)
@@ -839,7 +1101,14 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
             .and_then(|v| v.to_str().ok()),
         Some("0")
     );
-    assert_breaker_neutral_and_h3_supported(&state, &grpc_proxy, None, None, 0, "h3->h3 gRPC");
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        None,
+        &origin_cb_key,
+        0,
+        "h3->h3 gRPC",
+    );
 
     assert_eq!(
         origin.connections.load(Ordering::SeqCst),
