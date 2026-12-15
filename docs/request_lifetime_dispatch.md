@@ -194,7 +194,10 @@ already ended (a server-streaming call it no longer needs). A status that reache
 first stands: the backend's trailer or Trailers-Only status, or a gateway-selected terminal such
 as a client deadline (`DEADLINE_EXCEEDED`) or an authorization-lifetime expiry
 (`UNAUTHENTICATED`). A stream that ends without a terminal status while the client is still
-connected stays `UNKNOWN`. On the HTTP/3 to gRPC
+connected stays `UNKNOWN`, and so does one whose HTTP/3 connection the gateway itself closed
+(an idle-timeout expiry or a shutdown). After the request has ended, an HTTP/3 relay learns of
+the cancellation when its next response write fails; a client that cancels while the backend
+sends nothing is recorded when the backend next writes or a timeout ends the stream. On the HTTP/3 to gRPC
 bridge the relay has already reset the response when the backend body fails, so `CANCELLED` is
 recorded but cannot be written. A failed write of response headers the backend already produced
 keeps the backend's status, as nginx does.

@@ -8654,6 +8654,13 @@ where
     // stripped/forwarded, so the admission sample below reflects a backend
     // gRPC failure (e.g. 14 -> 503) instead of the HTTP 200 status line.
     let mut grpc_trailer_status: Option<u32> = None;
+    // The backend's terminal status when its trailers arrived but the relay
+    // could not finish delivering the body. Recorded in the log only; backend
+    // health keeps reading `grpc_trailer_status` exactly as before.
+    let undelivered_trailer_status = (!body_completed)
+        .then(|| trailers.as_ref()?.get("grpc-status")?.to_str().ok())
+        .flatten()
+        .map(crate::proxy::grpc_proxy::parse_grpc_status_value);
     if request_overflowed_late {
         // Suppress the (possibly successful) backend status on an oversized upload.
         crate::http3::stream_util::abort_response_stream(stream);
@@ -9034,14 +9041,20 @@ where
             .pre_header_terminal()
             .grpc_status
     } else {
-        // No terminal status reached the gateway. A client that went away
-        // after the response head (the request already half-closed, so no
-        // upload fault was relayed) cancelled the call (issue #7826).
+        // A backend trailer the relay received but could not deliver (the
+        // final DATA flush failed) still reached the gateway first. With no
+        // status at all, a client that went away after the response head (the
+        // request already half-closed, so no upload fault was relayed)
+        // cancelled the call (issue #7826).
         grpc_trailer_status
+            .or(undelivered_trailer_status)
             .or(client_header_grpc_status)
             .unwrap_or_else(|| {
                 crate::proxy::client_abort::missing_post_header_grpc_status(
-                    final_client_disconnected,
+                    crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
+                        final_client_disconnected,
+                        ctx.peer_connection.as_ref(),
+                    ),
                 )
             })
     };

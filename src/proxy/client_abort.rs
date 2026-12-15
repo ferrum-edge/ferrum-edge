@@ -104,6 +104,23 @@ pub const fn missing_post_header_grpc_status(client_disconnected: bool) -> u32 {
     }
 }
 
+/// Whether an HTTP/3 relay's failed response write after the head was the
+/// client's doing, for [`missing_post_header_grpc_status`].
+///
+/// The HTTP/3 relays mark `client_disconnected` on any failed write. A write
+/// on a connection that is still open failed on the stream itself, which only
+/// the client's `STOP_SENDING` or reset does; a connection the client closed
+/// is its cancellation too. A connection the gateway closed (an idle-timeout
+/// expiry, a shutdown teardown) is not, so its RPC keeps the `UNKNOWN`
+/// fallback rather than reading as `CANCELLED` (issue #7826).
+pub fn h3_post_header_disconnect_is_client_cancel(
+    client_disconnected: bool,
+    peer: Option<&crate::plugins::PeerConnectionSignal>,
+) -> bool {
+    client_disconnected
+        && !peer.is_some_and(|signal| signal.is_closed() && !signal.closed_by_peer())
+}
+
 /// Terminal for a request stream the GATEWAY ended before response headers:
 /// its own graceful or error close, a local QUIC failure, or a cause that is not
 /// observable. Not a client abort and not a backend fault, so backend health

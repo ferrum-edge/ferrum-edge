@@ -2205,6 +2205,28 @@ async fn deferred_grpc_backend_failure_without_status_stays_unknown() {
     );
 }
 
+/// An authorization lifetime that ended a gRPC stream hyper dropped before its
+/// terminal poll is the gateway's `UNAUTHENTICATED`, never the client's
+/// cancellation; on a non-gRPC stream it adds no gRPC status at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_authorization_expiry_without_status_is_unauthenticated_for_grpc_only() {
+    use ferrum_edge::proxy::auth_lifetime::StreamAuthTermination;
+    for (ctx, expected) in [(grpc_ctx(), Some("16")), (make_ctx(), None)] {
+        let (plugin, captured) = CapturingPlugin::new();
+        let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+        let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, ctx);
+        logger.fire(
+            BodyOutcome::client_disconnect(8)
+                .with_authorization_termination(Some(StreamAuthTermination::CredentialExpired)),
+        );
+        let captures = wait_for_captures(&captured, 1).await;
+        assert_eq!(
+            captures[0].metadata.get("grpc_status").map(String::as_str),
+            expected
+        );
+    }
+}
+
 /// The HTTP/1.1 and HTTP/2 path end to end (issue #7826): hyper drops the
 /// response body of a streaming RPC after it started sending it, which is how
 /// a client's `RST_STREAM(CANCEL)` reaches the gateway, with the request

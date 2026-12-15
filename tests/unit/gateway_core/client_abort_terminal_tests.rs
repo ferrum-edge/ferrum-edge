@@ -832,17 +832,51 @@ fn a_missing_post_header_status_is_cancelled_only_for_a_departed_client() {
     assert_eq!(missing_post_header_grpc_status(false), grpc_status::UNKNOWN);
 }
 
+/// The HTTP/3 relays mark `client_disconnected` on any failed write; only a
+/// write the client failed (connection still open, or closed by the client)
+/// is its cancellation. A connection the gateway closed is not.
+#[test]
+fn an_h3_write_failure_is_a_cancellation_only_when_the_client_caused_it() {
+    use ferrum_edge::proxy::client_abort::h3_post_header_disconnect_is_client_cancel as cancel;
+    assert!(cancel(true, None));
+    assert!(
+        cancel(true, Some(&peer(false, false))),
+        "STOP_SENDING / reset"
+    );
+    assert!(cancel(true, Some(&peer(true, true))), "client closed");
+    assert!(
+        !cancel(true, Some(&peer(true, false))),
+        "gateway close (idle timeout, shutdown) is not the client's cancellation"
+    );
+    assert!(!cancel(false, None));
+    assert!(!cancel(false, Some(&peer(true, true))));
+}
+
 /// Every terminal that records a native gRPC status after the response head
-/// falls back through the one shared rule, keyed on the record's own
-/// `client_disconnected`, never on a bare `UNKNOWN`: the H1/H2 deferred logger,
-/// the HTTP/3 to gRPC streaming bridge, and the native HTTP/3 gRPC relay.
+/// falls back through the one shared rule, keyed on the record's own client
+/// disconnect, never on a bare `UNKNOWN`: the H1/H2 deferred logger, the
+/// HTTP/3 to gRPC streaming bridge, and the native HTTP/3 gRPC relay.
 #[test]
 fn every_post_header_grpc_terminal_falls_back_through_the_shared_rule() {
     let deferred = compact(include_str!("../../../src/proxy/deferred_log.rs"));
     assert!(deferred.contains(
-        "crate::proxy::client_abort::missing_post_header_grpc_status(outcome.client_disconnected,)"
+        "ifoutcome.authorization_termination.is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(outcome.client_disconnected,)}"
     ));
     assert!(!deferred.contains("or_insert_with(||crate::proxy::grpc_proxy::grpc_status::UNKNOWN"));
+
+    // The native gRPC streaming arm seeds only a header-borne status, so the
+    // deferred logger's fallback is reachable (a provisional UNKNOWN would
+    // pre-empt the client's cancellation).
+    let seed = compact(region(
+        PROXY,
+        "// Seed deferred metadata from the final client-visible headers.",
+        "// Gateway API session persistence on the FULLY-STREAMING native",
+    ));
+    assert!(!seed.contains("refresh_grpc_status_metadata("));
+    assert!(seed.contains(
+        "ifletSome(grpc_status)=grpc_proxy::grpc_status_from_maps(&EMPTY_HEADERS,&response_headers)"
+    ));
+    assert!(seed.contains("ctx.metadata.remove(\"grpc_status\");"));
 
     let bridge = compact(region(
         CROSS_PROTOCOL,
@@ -850,25 +884,27 @@ fn every_post_header_grpc_terminal_falls_back_through_the_shared_rule() {
         "\nfn resolve_h3_grpc_transport<'a>(",
     ));
     assert!(bridge.contains(
-        "crate::proxy::client_abort::missing_post_header_grpc_status(final_client_disconnected,)"
+        "grpc_trailer_status.or(undelivered_trailer_status).or(client_header_grpc_status).unwrap_or_else(||{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(final_client_disconnected,ctx.peer_connection.as_ref(),),)})"
     ));
     assert!(!bridge.contains("unwrap_or(grpc_proxy::grpc_status::UNKNOWN)"));
 
     let server = compact(SERVER);
     assert!(server.contains(
-        "crate::proxy::client_abort::missing_post_header_grpc_status(client_disconnected&&ctx.authorization_termination().is_none(),)"
+        "ifctx.authorization_termination().is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(client_disconnected,ctx.peer_connection.as_ref(),),)}"
     ));
 
-    // A gateway-selected terminal hyper drops before polling keeps its own
-    // status instead of reading as the client's cancellation.
+    // A client gRPC deadline hyper drops before polling its terminal keeps
+    // DEADLINE_EXCEEDED instead of reading as the client's cancellation; an
+    // authorization terminal is left to the logger, which maps it for gRPC
+    // requests only.
     let drop_arm = compact(region(
         include_str!("../../../src/proxy/body.rs"),
-        "} else if !outcome.body_completed && client_deadline_fired {",
-        "}))",
+        "} else if !outcome.body_completed\n                && auth_deadline_termination.is_none()",
+        "} else {",
     ));
-    assert!(drop_arm.contains(
-        "outcome.with_grpc_status(Some(ifauth_deadline_termination.is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED"
-    ));
+    assert!(drop_arm.contains(".client_grpc_deadline"));
+    assert!(drop_arm.contains("grpc_status::DEADLINE_EXCEEDED"));
+    assert!(!drop_arm.contains("UNAUTHENTICATED"));
 }
 
 // ── HTTP/3 to HTTP bridge ──────────────────────────────────────────────────
