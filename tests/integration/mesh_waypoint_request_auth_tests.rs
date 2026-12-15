@@ -188,6 +188,40 @@ fn node_waypoint_applies_destination_selector_only_to_that_destination() {
     );
 }
 
+/// Translated RequestAuthentication providers keep Istio's semantics: a JWT
+/// is valid when its issuer, audience and key match, whatever its token type,
+/// so they opt out of `jwks_auth`'s default ID-token refusal and carry no
+/// token-type requirement.
+#[test]
+fn translated_request_authentication_providers_admit_id_tokens() {
+    let config = prepare_node_waypoint(vec![request_auth("api-jwt", selector("api"))]);
+    let route = service_route(&config, "api");
+    let association = route
+        .plugins
+        .iter()
+        .find(|association| {
+            association
+                .plugin_config_id
+                .starts_with(MESH_REQUEST_AUTH_DESTINATION_PLUGIN_ID_PREFIX)
+        })
+        .expect("the route to app=api carries a destination jwks_auth instance");
+    let plugin = config
+        .plugin_configs
+        .iter()
+        .find(|plugin| {
+            plugin.id == association.plugin_config_id && plugin.namespace == route.namespace
+        })
+        .expect("associated destination instance exists");
+    assert_eq!(plugin.plugin_name, "jwks_auth");
+    let providers = plugin.config["providers"].as_array().expect("providers");
+    assert!(!providers.is_empty());
+    for provider in providers {
+        assert_eq!(provider["allow_id_tokens"], true, "{provider}");
+        assert!(provider.get("required_token_types").is_none(), "{provider}");
+        assert!(provider.get("required_claims").is_none(), "{provider}");
+    }
+}
+
 #[test]
 fn node_waypoint_destination_instance_unions_namespace_and_selector_resources() {
     let namespace_wide = request_auth(

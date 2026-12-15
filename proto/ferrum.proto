@@ -122,6 +122,15 @@ message ConfigUpdate {
   // heartbeats. The DP terminates the stream and backs off unless it equals
   // its own identity exactly (see SubscribeRequest.config_sync_build).
   string config_sync_build = 9;
+  // Freshness of the CP's own configuration source (its database), stamped on
+  // every frame, heartbeats included, when the frame is sent (issue #7639).
+  // 0 means the CP's source is reachable (or the CP does not report it). A
+  // non-zero value means the CP's most recent load from its source failed and
+  // its last successful load completed this many milliseconds before the
+  // frame was sent: the CP is serving cached configuration. The DP measures
+  // its FERRUM_DP_CONFIG_MAX_STALE_SECONDS bound from that point and prefers
+  // a fallback CP whose source is reachable.
+  uint64 config_source_stale_ms = 10;
 }
 
 message MeshSubscribeRequest {
