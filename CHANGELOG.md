@@ -60,6 +60,41 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workloads of admitted services, as the slice does, and the dry-run preview
   shows the narrowing enforcement would apply.
 
+- **Security: `ai_request_guard`, `ai_prompt_shield` and `ai_semantic_firewall` judge
+  an untranslated gRPC-Web request body by its bytes.** On a route without the
+  `grpc_web` plugin, a request labelled `application/grpc-web`,
+  `application/grpc-web+json`, `application/grpc-web-text` or
+  `application/grpc-web-text+json` was treated as framed gRPC and skipped
+  without buffering. These labels are now buffered and judged by their bytes,
+  like any other non-JSON label: genuine gRPC-Web frames pass through
+  unchanged, and a JSON body under the label is evaluated. Routes with
+  `grpc_web` are unchanged. Under any sniffed label, `ai_prompt_shield` also
+  recognises a few more lenient encodings of a JSON document, so `reject` and
+  `redact` refuse such a body when it is not strict JSON.
+
+  Upgrade note: on a route that carries any of these plugins but not
+  `grpc_web`, untranslated gRPC-Web uploads change as follows.
+  - They are held in memory before dispatch instead of streaming, so they
+    count against the buffered-request limits
+    (`FERRUM_REQUEST_BUFFER_MAX_TOTAL_BYTES`, and
+    `FERRUM_REQUEST_BUFFER_FALLBACK_MAX_BYTES` when
+    `FERRUM_MAX_REQUEST_BODY_SIZE_BYTES` is `0`).
+  - `ai_semantic_firewall` in `mode: enforce` with `on_error: reject` and
+    `fail_on_uninspectable_body: true` refuses one above its 10 MiB collection
+    ceiling (about 7.5 MiB of payload in `-text` mode); such uploads used to
+    stream through.
+  - `ai_prompt_shield` with `action: reject` or `redact` refuses one whose
+    `Content-Encoding` the gateway cannot decode. It also judges one exactly
+    as under `text/plain` when the label declares a `charset` other than
+    UTF-8, and may refuse a genuine frame, or a body of several frames,
+    whose bytes can also be read as a JSON document.
+
+  To keep genuine gRPC-Web traffic out of these plugins' scope, add the
+  `grpc_web` plugin to the route: the backend then receives native gRPC,
+  which these plugins leave alone (`grpc_web` still buffers each request to
+  validate its frames). Otherwise keep large gRPC-Web uploads off routes that
+  carry these plugins.
+
 - **Redis configuration errors name the plugin that was configured (#7665).**
   `ai_semantic_cache`, `hmac_auth`, `jwks_auth`, `request_deduplication`,
   `soap_ws_security` and the rate-limit plugins share one Redis config parser,
@@ -241,6 +276,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   create/update with a message that names the problem; absolute paths and
   plain relative paths such as `spool` are unchanged.
 
+- **`openapi_validator` reports an unmatched request once (#7655).** In
+  `log_only` with `fail_on_unknown_operation`, a request matching no operation
+  was logged on the request side and then again on the response side, which
+  overwrote `openapi_validator.action` with `logged_response_mismatch` and added
+  a duplicate `response_error`. The response side now records
+  `skip_reason=no_match` when the request side already reported it.
+
 - **Rebuild the route table when a reload only reorders regex routes.**
   Regex listen paths match first-wins in configuration order, but a file-mode
   reload that only permuted proxies with fixed `updated_at` values produced an
@@ -256,6 +298,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
+  EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
+  unrecognized protocol, so the EgressGateway dialed such a port in plaintext
+  unless a DestinationRule `tls.mode` originated TLS. `HTTPS` now translates
+  like `TLS`, as Kubernetes Service `appProtocol: https` and Gateway API
+  `HTTPS` already did: the gateway always originates verified TLS to the
+  destination, and a DestinationRule still supplies its CA, client
+  certificate, SNI and SAN settings. See
+  [docs/mesh.md](docs/mesh.md#materialization-rules).
+  **Upgrade note:** an `HTTPS` ServiceEntry port with no DestinationRule, or
+  with `tls.mode: DISABLE`, now gets TLS to the destination instead of
+  plaintext. To send plaintext to a port, declare it `protocol: HTTP`.
+  Clients still send plain HTTP to the gateway inside the mesh mTLS hop: the
+  gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
+  workload that originates its own TLS is not relayed through it, as before.
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
@@ -306,6 +363,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `[REDACTED]`; the three `request_mirror` names only on the mirror's own
   summary. `ai_token_metrics` with a non-default `metadata_prefix` is
   documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
+
+- **Security: a client-offered WebSocket subprotocol the backend does not select no
+  longer fails the backend handshake.** When a client offered a
+  `Sec-WebSocket-Protocol` and a direct `ws://`/`wss://` (or Unix-socket)
+  backend accepted the upgrade without selecting one, as RFC 6455 allows, the
+  gateway refused the backend's valid `101`, answered `502`, and counted the
+  attempt as a backend failure, so a few such upgrades could open the route's
+  circuit breaker for all of its traffic. The same happened when the backend
+  selected a token the client offered on a second `Sec-WebSocket-Protocol`
+  field line. The gateway now relays the `101` without a subprotocol (or with
+  the selected one); a backend that selects a subprotocol the client did not
+  offer is still refused. Carried as vendored tungstenite patch 006.
+  The `ws_logging` collector connection uses the same client, so a collector
+  that selects none of the offered subprotocols is now accepted too.
 
 - **`tcp_logging` no longer loses the first batch after the collector restarts
   (#7644).** Nothing read from the cached collector connection, so after the
@@ -408,6 +479,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   matching builds).
 
 ### Security
+
+- **Namespace-bounded operators can no longer point a Redis-backed plugin at
+  another namespace's keys.** An `operator` token with an `ns` claim (or any
+  operator under `FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM=true`) may now only
+  introduce an explicit `redis_key_prefix` that is the addressed namespace or
+  starts with `<addressed namespace>:`, on every Redis-backed plugin
+  (`rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`,
+  `ws_rate_limiting`, `udp_rate_limiting`, `request_deduplication`,
+  `ai_semantic_cache`, and the `jwks_auth` / `hmac_auth` / `soap_ws_security`
+  replay stores). Previously such an operator could drain another tenant's
+  shared rate-limit budget, or read and poison its semantic cache, on a shared
+  Redis. Stored values stay admitted on unchanged updates, and `admin` tokens
+  are unaffected.
+  A prefix stored before this release that points outside its namespace is
+  not removed or reported: review the stored `redis_key_prefix` values of
+  namespace-scoped plugin configs after upgrading.
 
 - **Data planes no longer need, and are no longer told to hold, an admin JWT
   signing secret.** `dp` mode now starts without `FERRUM_ADMIN_JWT_SECRET`: its

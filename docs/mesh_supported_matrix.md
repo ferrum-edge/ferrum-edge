@@ -187,6 +187,7 @@ host, as Istio does (issue #7236). The effective `tls.mode` is a
 | `HTTP2` | Plaintext (HTTP/1.1 for ordinary requests; gRPC requests over h2c) | TLS origination |
 | `GRPC` | Plaintext h2c | TLS origination |
 | `TLS` | TLS origination (verified); `DISABLE` does not downgrade it | TLS origination |
+| `HTTPS` | Same as `TLS`: TLS origination (verified); `DISABLE` does not downgrade it | TLS origination |
 
 `ISTIO_MUTUAL` presents the file-based gateway SVID
 (`FERRUM_GATEWAY_SVID_CERT_PATH` / `FERRUM_GATEWAY_SVID_KEY_PATH`) as the
