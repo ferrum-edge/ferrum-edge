@@ -7859,6 +7859,17 @@ pub(crate) const GAMMA_NO_FORWARD_HOST: &str = "gamma-no-forward.ferrum.invalid.
 /// deduplicate to one authorization branch entry.
 pub(crate) const GAMMA_NO_FORWARD_PORT: u16 = 65535;
 
+/// Non-forwarding placeholder destination for redirect-only Istio
+/// `VirtualService` HTTP proxies whose `mesh_route_dispatch` rules short-
+/// circuit with a redirect and never dial `proxy.backend_host`. Uses the
+/// RFC 2606 `.invalid.` TLD so `Proxy::validate_fields` accepts the proxy on
+/// ConfigSync data planes while mesh egress / DestinationRule admission treats
+/// it as non-forwarding.
+pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST: &str = "ferrum-redirect-only.invalid.";
+
+/// Placeholder port paired with [`VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`].
+pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT: u16 = 65535;
+
 /// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
 /// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never
 /// contain `_`, so it never collides with a VirtualService binding.

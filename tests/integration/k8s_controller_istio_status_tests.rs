@@ -2221,10 +2221,13 @@ fn virtual_service_status_reports_service_waypoint_route_exclusions() {
     let route = |namespace: &str, name: &str, export_to: Option<&[&str]>| {
         let mut spec = json!({
             "hosts": ["orders.tenant.svc.cluster.local"],
-            "http": [{"route": [{"destination": {
-                "host": "echo.external.example",
-                "port": {"number": 8080}
-            }}]}]
+            "http": [{
+                "match": [{"uri": {"prefix": format!("/{name}")}}],
+                "route": [{"destination": {
+                    "host": "echo.external.example",
+                    "port": {"number": 8080}
+                }}]
+            }]
         });
         if let Some(export_to) = export_to {
             spec["exportTo"] = json!(export_to);
