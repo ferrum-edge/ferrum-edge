@@ -241,6 +241,7 @@ fn liveness_and_policy_outcomes_rotate_and_back_off() {
         MeshStreamAttempt::HeartbeatSilenceTimeout,
         MeshStreamAttempt::PolicyRejected,
         MeshStreamAttempt::AdmissionRefused,
+        MeshStreamAttempt::AuthRejected,
     ] {
         let disposition = attempt.disposition();
         assert!(disposition.advance_endpoint, "{:?}", attempt);
@@ -267,6 +268,7 @@ fn attempt_labels_are_a_closed_set() {
         MeshStreamAttempt::HeartbeatSilenceTimeout.as_metric_label(),
         MeshStreamAttempt::PolicyRejected.as_metric_label(),
         MeshStreamAttempt::AdmissionRefused.as_metric_label(),
+        MeshStreamAttempt::AuthRejected.as_metric_label(),
     ]);
     let mut sorted = labels.to_vec();
     sorted.sort_unstable();
@@ -2351,6 +2353,33 @@ fn mesh_runtime_config_parses_dns_proxy_enabled_canonical_forms() {
             .unwrap_or_else(|err| panic!("canonical form {:?} must parse: {err}", value));
         assert_eq!(runtime.dns_enabled, expected, "value {:?}", value);
     }
+}
+
+/// Issue #7760. A CP that answers `UNAUTHENTICATED` / `PERMISSION_DENIED` is
+/// alive and refusing this data plane's credential (wrong CP/DP JWT secret,
+/// expired token, namespace binding). Labelling that `transport_failure` made a
+/// wrong secret look like a network outage, so it is its own closed-set
+/// outcome; it is not a liveness failure, and it rotates and backs off like a
+/// no-progress transport failure.
+#[test]
+fn auth_rejection_is_its_own_outcome_and_not_a_liveness_failure() {
+    let rejected = MeshStreamAttempt::AuthRejected;
+    assert_eq!(rejected.as_metric_label(), "auth_rejected");
+    for other in [
+        transport_failure(false, false),
+        transport_failure(false, true),
+        MeshStreamAttempt::AdmissionRefused,
+        MeshStreamAttempt::PolicyRejected,
+    ] {
+        assert_ne!(rejected.as_metric_label(), other.as_metric_label());
+    }
+    assert!(!rejected.is_liveness_failure());
+    assert!(rejected.is_endpoint_failure());
+
+    let disposition = rejected.disposition();
+    assert_eq!(disposition, transport_failure(false, false).disposition());
+    assert!(disposition.advance_endpoint);
+    assert!(disposition.increase_backoff);
 }
 
 /// Issue #4531. A CP that answers `RESOURCE_EXHAUSTED` is demonstrably alive:

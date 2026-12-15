@@ -96,7 +96,11 @@ and operator-controlled `up` / `config` workflows.
   set one of `admin.allowedCidrs`, admin TLS (`tls.admin` or a complete
   `FERRUM_ADMIN_TLS_{CERT,KEY}_SOURCE` pair, with `ports.adminHttp=0`), or
   `admin.allowInsecureHttp=true` with `networkPolicy.enabled=true`; TLS on
-  9443 does not protect a still-live plaintext listener on 9000. Any allowlist that covers a whole address family
+  9443 does not protect a still-live plaintext listener on 9000.
+  `admin.allowInsecureHttp=true` alone fails render: pair it with
+  `networkPolicy.enabled=true`, or set `admin.externalNetworkPolicy=true` to
+  acknowledge a NetworkPolicy you manage outside the chart (the chart cannot
+  check that it exists). Any allowlist that covers a whole address family
   is rejected as ineffective protection, including `/0`, mapped IPv6 `/96`
   spellings that canonicalize to IPv4 `/0`, and full-coverage CIDR unions.
   Every entry is strictly validated so a typo fails at render instead of
@@ -431,7 +435,16 @@ TLS with a Secret or complete cert/key SOURCE pair, or `dp` mode, and a nonzero
 `valueFrom`-sourced `FERRUM_ENABLE_HTTP3` can't be read at render, so those
 installs must hand-add the UDP port.
 Raw TCP/UDP stream proxy listeners are declared under `streamPorts` and, when
-`service: true`, are published on the proxy Service:
+`service: true`, are published on the proxy Service. A `containerPort` must not
+reuse one of the chart's own ports (`ports.proxyHttp`, `ports.proxyHttps`,
+`ports.adminHttp`, `ports.adminHttps`, and `ports.cpGrpc` in `cp` mode) for
+either protocol, because the gateway reserves those numbers for its own
+listeners. The exception is a hand-added UDP entry on `ports.proxyHttps` for
+QUIC when `FERRUM_ENABLE_HTTP3` comes from a `valueFrom` `extraEnv` (the chart
+cannot see it and so renders no `proxy-h3-udp`). Each `(containerPort,
+protocol)` pair and each `name` may appear once, and a `name` must not repeat a
+built-in container port the chart renders. The chart fails render on a
+collision and names the entry:
 
 ```yaml
 streamPorts:

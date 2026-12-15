@@ -234,6 +234,14 @@ pub struct K8sTranslationOptions {
     /// flag exists to fix. Defaults to `false` so a caller that has not thought
     /// about ownership cannot widen Kubernetes authority by accident.
     pub mesh_overlay_authority: bool,
+    /// Whether the root-namespace `istio` ConfigMap is a configured meshConfig
+    /// source for the mesh-wide outbound traffic policy (issue #7808). The
+    /// controller sets it from `FERRUM_K8S_WATCH_ISTIO_CRDS &&
+    /// FERRUM_K8S_WATCH_MESH_CONFIG`: a ConfigMap that reaches the translator
+    /// only through another watch (Gateway API CA bundles) must not change
+    /// egress enforcement for an operator who opted out of meshConfig.
+    /// Defaults to `true` for direct translator callers.
+    pub mesh_config_outbound_policy_enabled: bool,
     /// Process-lifetime last Ready NodeWaypoint endpoint per node. Shared
     /// across reconciles so a same-node rolling restart does not publish a
     /// metadata-stripped mesh under an unchanged Kubernetes revision.
@@ -323,6 +331,7 @@ impl K8sTranslationOptions {
             allow_selectorless_external_endpoints: false,
             mesh_sidecar_ingress_enforced: false,
             mesh_overlay_authority: false,
+            mesh_config_outbound_policy_enabled: true,
             node_waypoint_inventory: NodeWaypointInventory::new(),
             pod_claim_inventory: PodClaimInventory::new(),
             excluded_namespaces: crate::ebpf::pod_watcher::excluded_namespaces_from_env(),
@@ -357,6 +366,14 @@ impl K8sTranslationOptions {
     /// See [`K8sTranslationOptions::mesh_overlay_authority`].
     pub fn with_mesh_overlay_authority(mut self, authoritative: bool) -> Self {
         self.mesh_overlay_authority = authoritative;
+        self
+    }
+
+    /// Declare whether the root `istio` ConfigMap's
+    /// `outboundTrafficPolicy` is consumed. See
+    /// [`K8sTranslationOptions::mesh_config_outbound_policy_enabled`].
+    pub fn with_mesh_config_outbound_policy_enabled(mut self, enabled: bool) -> Self {
+        self.mesh_config_outbound_policy_enabled = enabled;
         self
     }
 
@@ -2692,6 +2709,7 @@ fn carry_refused_security_resources(
     options: &K8sTranslationOptions,
     skipped: &std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
 ) {
+    carry_refused_mesh_config_outbound_policy(translation, objects, options, skipped);
     let mut request_authentications = Vec::new();
     let mut mesh_policies = Vec::new();
     let mut peer_authentications = Vec::new();
@@ -2754,6 +2772,47 @@ fn carry_refused_security_resources(
     mesh.mesh_policies.extend(mesh_policies);
     mesh.peer_authentications.extend(peer_authentications);
     mesh.sidecars.extend(sidecars);
+}
+
+/// Keep the mesh-wide outbound traffic policy of a refused root `istio`
+/// ConfigMap (issue #7808).
+///
+/// A ConfigMap that fails to translate (an invalid `extensionProviders` entry,
+/// say) is dropped from the retried translation, which would also drop its
+/// `outboundTrafficPolicy` and silently fall back to `ALLOW_ANY`. The policy is
+/// read from the refused object on its own, failing closed to
+/// `REGISTRY_ONLY` when the document cannot be read but mentions the field.
+fn carry_refused_mesh_config_outbound_policy(
+    translation: &mut K8sTranslation,
+    objects: &[K8sObject],
+    options: &K8sTranslationOptions,
+    skipped: &std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
+) {
+    if !options.mesh_config_outbound_policy_enabled {
+        return;
+    }
+    let Some(object) = objects.iter().find(|object| {
+        mesh_config::is_istio_mesh_config_map(options, object)
+            && skipped.keys().any(|key| {
+                key.kind == object.kind
+                    && key.namespace == object.metadata.namespace
+                    && key.name == object.metadata.name
+            })
+    }) else {
+        return;
+    };
+    let (policy, warnings) = mesh_config::refused_outbound_traffic_policy(object);
+    translation.warnings.extend(warnings);
+    let Some(policy) = policy else {
+        return;
+    };
+    let mesh = translation.config.mesh.get_or_insert_with(|| {
+        Box::new(MeshConfig {
+            istio_root_namespace: options.istio_root_namespace.clone(),
+            ..MeshConfig::default()
+        })
+    });
+    mesh.outbound_traffic_policy = Some(policy);
 }
 
 fn includes_object_namespace(options: &K8sTranslationOptions, object: &K8sObject) -> bool {

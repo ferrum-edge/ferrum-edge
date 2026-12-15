@@ -6,9 +6,10 @@ use crate::config::yaml_alias_budget::admit_yaml_alias_expansion;
 use crate::modes::mesh::config::{
     MAX_MESH_EXT_AUTHZ_PROVIDERS, MESH_EXT_AUTHZ_DEFAULT_TIMEOUT_MS,
     MESH_EXT_AUTHZ_MAX_REQUEST_BODY_BYTES, MESH_EXT_AUTHZ_MAX_TIMEOUT_MS, MeshExtAuthzBodyCheck,
-    MeshExtAuthzHeader, MeshExtAuthzProvider, TracingProvider, sanitize_mesh_ext_authz_diagnostic,
-    validate_mesh_ext_authz_downstream_allow_header, validate_mesh_ext_authz_forwarded_header,
-    validate_mesh_ext_authz_mutable_header, validate_mesh_ext_authz_upstream_allow_header,
+    MeshExtAuthzHeader, MeshExtAuthzProvider, OutboundTrafficPolicy, TracingProvider,
+    sanitize_mesh_ext_authz_diagnostic, validate_mesh_ext_authz_downstream_allow_header,
+    validate_mesh_ext_authz_forwarded_header, validate_mesh_ext_authz_mutable_header,
+    validate_mesh_ext_authz_upstream_allow_header,
 };
 
 use super::{
@@ -42,6 +43,15 @@ pub(crate) struct MeshConfigProviderRegistry {
     /// field-specific "declared but unsupported" diagnostic instead of the
     /// generic "not declared" one.
     unsupported_ext_authz_provider_names: HashSet<String>,
+    /// Names whose `meshConfig.extensionProviders[]` entry was refused, with
+    /// the field-shaped refusal reason (issue #7864).
+    ///
+    /// One invalid entry refuses only its own NAME: every other provider stays
+    /// admitted. The name itself is poisoned, never resolved to an earlier or
+    /// later definition, so a policy or Telemetry resource naming it fails
+    /// closed exactly as before and its status names the real cause instead
+    /// of "not declared".
+    refused_provider_reasons: HashMap<String, String>,
 }
 
 impl MeshConfigProviderRegistry {
@@ -68,11 +78,31 @@ impl MeshConfigProviderRegistry {
     pub(crate) fn is_unsupported_ext_authz_provider(&self, name: &str) -> bool {
         self.unsupported_ext_authz_provider_names.contains(name)
     }
+
+    /// The refusal reason when `name` was declared by an entry that failed
+    /// validation (issue #7864).
+    pub(crate) fn refused_provider_reason(&self, name: &str) -> Option<&str> {
+        self.refused_provider_reasons.get(name).map(String::as_str)
+    }
+
+    /// Withdraw every classification of `name` and record why its entry was
+    /// refused. Later entries with the same name stay refused.
+    fn refuse_provider(&mut self, name: String, reason: String) {
+        self.tracing_providers.remove(&name);
+        self.non_tracing_provider_names.remove(&name);
+        self.ext_authz_providers.remove(&name);
+        self.unsupported_ext_authz_provider_names.remove(&name);
+        self.refused_provider_reasons.entry(name).or_insert(reason);
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 struct ParsedMeshConfig {
     registry: MeshConfigProviderRegistry,
+    /// `outboundTrafficPolicy.mode` (issue #7808). `None` when the ConfigMap
+    /// does not declare a mode, so another source's mesh-wide value (or the
+    /// data plane's `FERRUM_MESH_OUTBOUND_TRAFFIC_POLICY`) still applies.
+    outbound_traffic_policy: Option<OutboundTrafficPolicy>,
     warnings: Vec<String>,
 }
 
@@ -104,13 +134,20 @@ pub(crate) fn collect(
     if raw_mesh_config.trim().is_empty() {
         return Ok(());
     }
-    let parsed =
-        parse_mesh_config(raw_mesh_config).map_err(|message| invalid_resource(object, message))?;
+    let parsed = parse_mesh_config_with(
+        raw_mesh_config,
+        acc.options.mesh_config_outbound_policy_enabled,
+    )
+    .map_err(|message| invalid_resource(object, message))?;
     // Only the root-namespace `istio` ConfigMap reaches here and Kubernetes
     // names are unique, so this is the whole registry: take it as parsed
     // (bounds such as `MAX_MESH_EXT_AUTHZ_PROVIDERS` were enforced by the
     // parser) rather than merging into an always-empty default.
     acc.mesh_config_registry = parsed.registry;
+    // The mesh-wide outbound traffic policy is a mesh-global block: it lands
+    // on the translated `MeshConfig`, and the CP overlay merge lets it
+    // override the base layer's value while the ConfigMap declares it.
+    acc.mesh.outbound_traffic_policy = parsed.outbound_traffic_policy;
     acc.warnings.extend(parsed.warnings);
     Ok(())
 }
@@ -123,7 +160,19 @@ fn mesh_config_yaml(object: &K8sObject) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
+#[cfg(test)]
 fn parse_mesh_config(raw: &str) -> Result<ParsedMeshConfig, String> {
+    parse_mesh_config_with(raw, true)
+}
+
+/// Parse `data.mesh`. `read_outbound_policy` is
+/// [`K8sTranslationOptions::mesh_config_outbound_policy_enabled`]: when the
+/// controller does not consume meshConfig, `outboundTrafficPolicy` is neither
+/// translated nor warned about (issue #7808).
+fn parse_mesh_config_with(
+    raw: &str,
+    read_outbound_policy: bool,
+) -> Result<ParsedMeshConfig, String> {
     // Bound alias expansion before serde_yaml materializes ConfigMap data.mesh.
     // A small Kubernetes API object can otherwise induce unbounded expansion.
     admit_yaml_alias_expansion(raw).map_err(|error| error.to_string())?;
@@ -132,7 +181,128 @@ fn parse_mesh_config(raw: &str) -> Result<ParsedMeshConfig, String> {
     let mut parsed = ParsedMeshConfig::default();
     collect_extension_providers(&value, &mut parsed)?;
     collect_default_providers(&value, &mut parsed)?;
+    if read_outbound_policy {
+        collect_outbound_traffic_policy(&value, &mut parsed);
+    }
     Ok(parsed)
+}
+
+/// The mesh-wide outbound traffic policy of a root `istio` ConfigMap whose
+/// translation was refused (issue #7808), so dropping the ConfigMap for an
+/// unrelated error cannot relax egress enforcement.
+///
+/// When `data.mesh` still decodes, the policy is read by the same rules as an
+/// accepted ConfigMap. When it does not decode but mentions
+/// `outboundTrafficPolicy`, the declared mode cannot be known, so the result
+/// fails closed to `REGISTRY_ONLY`. Otherwise there is no policy to keep.
+pub(crate) fn refused_outbound_traffic_policy(
+    object: &K8sObject,
+) -> (Option<OutboundTrafficPolicy>, Vec<String>) {
+    let Some(raw) = mesh_config_yaml(object) else {
+        return (None, Vec::new());
+    };
+    let decoded = admit_yaml_alias_expansion(raw)
+        .ok()
+        .and_then(|()| crate::util::deserialization::from_yaml_str::<Value>(raw).ok());
+    match decoded {
+        Some(value) => {
+            let mut parsed = ParsedMeshConfig::default();
+            collect_outbound_traffic_policy(&value, &mut parsed);
+            (parsed.outbound_traffic_policy, parsed.warnings)
+        }
+        None if raw.contains("outboundTrafficPolicy") => (
+            Some(OutboundTrafficPolicy::RegistryOnly),
+            vec![
+                "meshConfig.outboundTrafficPolicy could not be read from a ConfigMap that does \
+                 not decode; enforcing REGISTRY_ONLY (fail closed)"
+                    .to_string(),
+            ],
+        ),
+        None => (None, Vec::new()),
+    }
+}
+
+/// A top-level meshConfig field, following YAML merge keys (`<<`).
+///
+/// The YAML decoder keeps `<<` as a literal key instead of applying the
+/// merge, so a field supplied only through a merged mapping would otherwise
+/// be invisible (issue #7808). An explicit key wins over a merged one; within
+/// a merge sequence the first mapping that has the key wins, as YAML defines.
+/// Merge chains are followed to a small fixed depth.
+fn top_level_field<'a>(value: &'a Value, key: &str) -> Option<&'a Value> {
+    fn lookup<'a>(value: &'a Value, key: &str, depth: usize) -> Option<&'a Value> {
+        if let Some(found) = value.get(key) {
+            return Some(found);
+        }
+        if depth == 0 {
+            return None;
+        }
+        match value.get("<<")? {
+            merged @ Value::Object(_) => lookup(merged, key, depth - 1),
+            Value::Array(items) => items.iter().find_map(|item| lookup(item, key, depth - 1)),
+            _ => None,
+        }
+    }
+    lookup(value, key, 4)
+}
+
+/// Read `meshConfig.outboundTrafficPolicy.mode` (issue #7808).
+///
+/// `ALLOW_ANY` and `REGISTRY_ONLY` translate exactly. An omitted block, or a
+/// present object whose `mode` is omitted or null, declares no mode and leaves
+/// the mesh-wide tier to other sources. Every other present shape fails closed
+/// to `REGISTRY_ONLY` with a warning, matching the Sidecar-scoped field: an
+/// unrecognized or non-string `mode`, a block that is not an object, a key
+/// other than `mode` / `egressProxy` (including a literal YAML merge key), and
+/// a non-null `egressProxy` (Ferrum cannot route unmatched egress through a
+/// named destination, so the registry gate stays on). The raw value is never
+/// echoed into the warning.
+fn collect_outbound_traffic_policy(value: &Value, parsed: &mut ParsedMeshConfig) {
+    let Some(raw) = top_level_field(value, "outboundTrafficPolicy") else {
+        return;
+    };
+    if raw.is_null() {
+        return;
+    }
+    let outcome: Result<Option<OutboundTrafficPolicy>, &'static str> = match raw.as_object() {
+        None => Err("is not an object"),
+        // Istio's OutboundTrafficPolicy has only `mode` and `egressProxy`. Any
+        // other key (a typo, or a YAML merge key `<<` that the decoder keeps
+        // as a literal key) could hide the intended mode.
+        Some(block)
+            if block
+                .keys()
+                .any(|key| key != "mode" && key != "egressProxy") =>
+        {
+            Err("has an unrecognized key")
+        }
+        Some(block)
+            if block
+                .get("egressProxy")
+                .is_some_and(|proxy| !proxy.is_null()) =>
+        {
+            Err("egressProxy is not supported")
+        }
+        Some(block) => match block.get("mode") {
+            None | Some(Value::Null) => Ok(None),
+            Some(Value::String(mode)) if mode == "ALLOW_ANY" => {
+                Ok(Some(OutboundTrafficPolicy::AllowAny))
+            }
+            Some(Value::String(mode)) if mode == "REGISTRY_ONLY" => {
+                Ok(Some(OutboundTrafficPolicy::RegistryOnly))
+            }
+            Some(_) => Err("mode is not ALLOW_ANY or REGISTRY_ONLY"),
+        },
+    };
+    match outcome {
+        Ok(policy) => parsed.outbound_traffic_policy = policy,
+        Err(reason) => {
+            parsed.warnings.push(format!(
+                "meshConfig.outboundTrafficPolicy {reason}; enforcing REGISTRY_ONLY (fail closed)"
+            ));
+            parsed.outbound_traffic_policy = Some(OutboundTrafficPolicy::RegistryOnly);
+        }
+    }
 }
 
 fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> Result<(), String> {
@@ -150,7 +320,26 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
             );
             continue;
         };
-        match tracing_provider_from_extension(&name, entry)? {
+        if parsed.registry.refused_provider_reasons.contains_key(&name) {
+            parsed.warnings.push(format!(
+                "meshConfig.extensionProviders entry {:?} skipped: an earlier entry with that \
+                 name was refused, so the name stays refused",
+                sanitize_mesh_ext_authz_diagnostic(&name)
+            ));
+            continue;
+        }
+        // A per-entry error refuses this provider NAME only (issue #7864).
+        // Returning it would refuse the whole ConfigMap and empty the
+        // registry, turning every CUSTOM policy that names a valid provider
+        // into deny-all and dropping every meshConfig tracing provider.
+        let kind = match tracing_provider_from_extension(&name, entry) {
+            Ok(kind) => kind,
+            Err(reason) => {
+                refuse_extension_provider(parsed, name, reason);
+                continue;
+            }
+        };
+        match kind {
             ExtensionProviderKind::Tracing(provider) => {
                 parsed.registry.non_tracing_provider_names.remove(&name);
                 if parsed
@@ -188,21 +377,18 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
                 if let Some(existing) = parsed.registry.ext_authz_providers.get(&name)
                     && existing != provider.as_ref()
                 {
-                    return Err(format!(
+                    let reason = format!(
                         "meshConfig.extensionProviders declares external authorization provider \
                          {:?} more than once with different configuration",
                         sanitize_mesh_ext_authz_diagnostic(&name)
-                    ));
+                    );
+                    refuse_extension_provider(parsed, name, reason);
+                    continue;
                 }
                 parsed
                     .registry
                     .ext_authz_providers
                     .insert(name.clone(), *provider);
-                if parsed.registry.ext_authz_providers.len() > MAX_MESH_EXT_AUTHZ_PROVIDERS {
-                    return Err(format!(
-                        "meshConfig.extensionProviders declares more than {MAX_MESH_EXT_AUTHZ_PROVIDERS} external authorization providers"
-                    ));
-                }
             }
             ExtensionProviderKind::UnsupportedExtAuthz => {
                 if !parsed.registry.tracing_providers.contains_key(&name) {
@@ -225,7 +411,25 @@ fn collect_extension_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> 
             }
         }
     }
+    // The ceiling counts the providers that end up admitted, checked once
+    // every entry has been classified, so a later refused redefinition that
+    // withdraws a name is counted the same whatever its position (issue
+    // #7864). Exceeding it still refuses the whole document.
+    if parsed.registry.ext_authz_providers.len() > MAX_MESH_EXT_AUTHZ_PROVIDERS {
+        return Err(format!(
+            "meshConfig.extensionProviders declares more than {MAX_MESH_EXT_AUTHZ_PROVIDERS} external authorization providers"
+        ));
+    }
     Ok(())
+}
+
+fn refuse_extension_provider(parsed: &mut ParsedMeshConfig, name: String, reason: String) {
+    parsed.warnings.push(format!(
+        "meshConfig.extensionProviders entry {:?} refused; every other provider stays in force \
+         and resources naming this one fail closed: {reason}",
+        sanitize_mesh_ext_authz_diagnostic(&name)
+    ));
+    parsed.registry.refuse_provider(name, reason);
 }
 
 fn collect_default_providers(value: &Value, parsed: &mut ParsedMeshConfig) -> Result<(), String> {
