@@ -8688,10 +8688,13 @@ where
             // status), so this latch cannot change any existing classification —
             // the reserved fields are exempt by section, so the two always
             // agree, and the latch simply makes that independent of governance.
+            // The frame's own value checks decide what latches (#7811): a
+            // status the frame would refuse (a tab-prefixed `grpc-status`, for
+            // example) must not be recorded while the client receives another.
             pristine_trailer_status = trailers
                 .get("grpc-status")
                 .and_then(|value| value.to_str().ok())
-                .and_then(|value| value.trim().parse::<u32>().ok());
+                .and_then(crate::plugins::grpc_web::first_emittable_grpc_status);
             strip_response_hop_by_hop_trailers(&mut trailers);
             let removed = reconcile_streaming_backend_trailers(
                 &mut trailers,
@@ -10383,6 +10386,9 @@ where
                 &header_shadowed_trailer_keys,
                 buffered_initial_response_header_policy_state.as_deref(),
             );
+            // Status of the reframed translated gRPC-Web trailer frame,
+            // recorded over the map-based refresh below (#7811).
+            let mut translated_frame_grpc_status: Option<u32> = None;
             // Body-framed gRPC-Web trailers must match reconciled wire trailers.
             if !terminal_metadata_is_body_framed
                 && crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
@@ -10411,6 +10417,15 @@ where
                     initial_response_header_policy_plugins,
                 );
                 if let Some((synced_len, true)) = stored {
+                    // The body's trailer frame now is exactly the one built
+                    // from these trailers: record its status, not the looser
+                    // map parse, so the log matches the client (#7811).
+                    translated_frame_grpc_status = Some(
+                        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                            &response_trailers,
+                            http_status,
+                        ),
+                    );
                     plugin_response_headers
                         .insert("content-length".to_string(), synced_len.to_string());
                 } else if stored.is_none() {
@@ -10440,6 +10455,10 @@ where
                 &plugin_response_headers,
                 terminal_metadata_is_body_framed,
             );
+            if let Some(status) = translated_frame_grpc_status {
+                ctx.metadata
+                    .insert("grpc_status".to_string(), status.to_string());
+            }
             let mut response_headers = plugin_response_headers;
             let authoritative_terminal_metadata =
                 if response_body.is_empty() && response_trailers.is_empty() {

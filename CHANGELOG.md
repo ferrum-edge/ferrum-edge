@@ -372,6 +372,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `{"error":"HBONE relay destination not allowed"}` with
   `mesh.relay.denial_reason=unresolvable_authority` and a transaction record.
 
+- **The logged gRPC-Web status is the one the client receives (#7811).** The
+  gRPC-Web translation recorded the first backend `grpc-status` value that
+  parsed after trimming, while the trailer frame forwards only values that pass
+  its printable-ASCII check, so a `grpc-status: \t13` / `grpc-status: 0` pair
+  was logged as 13 while the client received 0. The recorded status now comes
+  from the same check as the frame on streamed responses (including the HTTP/3
+  relay's pristine latch) and on buffered ones (a route with retries,
+  `response_body_mode: buffer`, or a body plugin) on HTTP/1.1, HTTP/2 and the
+  HTTP/3 bridge. `CUSTOM_PLUGINS.md` also documents `gates_request_admission()` and
+  that an HTTP-only policy plugin is skipped for gRPC and WebSocket requests.
+
 - **`ai_federation` / `ai_stream_router` diagnostics name the rule that failed
   (#7664).** An invalid `model_patterns` glob was reported as "at most 128
   model globs" and an over-long `tool_calls[].id` / `tool_call_id` as
