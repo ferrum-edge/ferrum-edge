@@ -203,6 +203,38 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Security: NodeWaypoint UDP/DTLS sessions are now authorized against the
+  policies of their destination.** With
+  `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, `mesh_authz` judges
+  each NodeWaypoint UDP/DTLS listener session against the namespace- and
+  selector-scoped `AuthorizationPolicy` set of the Service workloads the
+  listener relays to on that node, the same rule the TCP capture relay and the
+  HTTP path apply. The attributed source pod supplies only the source
+  principal. When several same-node workloads back the Service, a refusal by
+  any one of them refuses the session, so a source must be allowed by every
+  backend's `ALLOW`-list. Ordinary NodeWaypoint TCP stream sessions are
+  unchanged. Operator-visible changes:
+  - A policy whose `selector` matches only the SOURCE pod no longer applies to
+    that pod's outbound NodeWaypoint UDP/DTLS sessions; it governs traffic to
+    that pod. Likewise a namespace-wide policy in the source's namespace no
+    longer applies to sessions whose destination is in another namespace. To
+    restrict what a pod may send over UDP/DTLS, write the policy on the
+    destination workload (a `selector` matching it), as a namespace-wide policy
+    in the destination's namespace, or as a mesh-wide rule.
+  - A listener whose destination workloads cannot be resolved refuses every
+    session (403, `mesh_authz.deny_policy=destination_scope_missing`) while any
+    enforcing namespace- or selector-scoped policy is loaded, and an unattributed source
+    is refused (`scope_missing`) while any such policy, including one carried
+    by the NodeWaypoint capture inventory, is loaded.
+  - An operator-configured `mesh_authz` with `per_pod_policy_scoping: true` and
+    a flat `mesh_policies` list (no `mesh_slice`) has no Service or workload
+    inventory, so it cannot resolve any destination: with an enforcing
+    namespace- or selector-scoped policy in that list it now refuses every NodeWaypoint
+    UDP/DTLS listener session (`destination_scope_missing`). Such an instance
+    must carry the destination inventory in a `mesh_slice` (its `services` and
+    `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
+    authorization to the mesh-injected `__mesh_authz`.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
@@ -346,6 +378,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A gRPC-Web trailer block naming one of these spellings is now refused like
   the exact names.
 
+- **Security: a Kubernetes `AuthorizationPolicy` `action: CUSTOM` now reaches
+  the data plane together with its external authorization provider.** The
+  control plane's Kubernetes overlay composition dropped the root-namespace
+  `meshConfig.extensionProviders` entries the translator had bound, so the
+  published mesh carried the CUSTOM policy without its provider, and every
+  data plane it selected refused that slice and kept its previous one. The
+  overlay now layers the bound providers keyed by provider name (a Kubernetes
+  provider replaces a same-named provider from another source) and withdraws
+  them with the policy.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the
@@ -424,6 +466,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   without a reload, connections of this pool are no longer reused, so each
   request dials until the CRL is refreshed.
 
+- **Security: a response-header timeout on a request whose upload the client
+  has not finished is no longer charged to the backend.** When
+  `backend_read_timeout_ms` expires before response headers while the backend
+  transport has taken everything the client sent and is waiting for the
+  client's next body frame, the HTTP/1.1 (direct pool and reqwest), direct
+  HTTP/2 (including the unlimited passthrough arm), native gRPC, sidecar
+  mesh-mTLS, HBONE, and Unix-socket dispatchers and the HTTP/3 streaming
+  bridges now answer `408` (gRPC: client-deadline `DEADLINE_EXCEEDED`) with the
+  `client_disconnect` class instead of `504` / `read_write_timeout`, with or
+  without `backend_write_timeout_ms` and with or without an authorization
+  lifetime on the request. Previously that wait was counted as a backend
+  failure by the circuit breaker, passive health checks, adaptive concurrency
+  and least-latency, although the backend was correctly waiting for the rest of
+  the request; it is now neutral to all four.
+  - **Routes with open request streams need active health checks.** The
+    gateway cannot tell a client that stopped mid-upload from a client that is
+    correctly waiting, request stream still open, on a backend that has hung.
+    Both are treated as the client's timeout. On routes carrying bidirectional
+    or client-streaming gRPC, or full-duplex HTTP uploads, a backend that
+    accepts streams and never answers is therefore no longer detected by the
+    circuit breaker, passive health, adaptive concurrency or least-latency;
+    configure active health checks for those routes. Requests whose body has
+    ended are still charged on a response-header timeout (ordinary requests,
+    unary and server-streaming gRPC), and so are connect failures, backend
+    resets, and backend write-timeout expiries.
+  - A backend that stops reading the upload is still charged (`504`) once it
+    has stopped the gateway from sending: its HTTP/2 flow-control window
+    (stream or connection) is exhausted, or, over HTTP/1.1, the gateway's
+    write buffer and the socket buffers are full. Until then the gateway's
+    sample at the bound shows a transport waiting on the client if the client
+    has also paused. See
+    `backend_read_timeout_ms` in `docs/configuration.md` for how the
+    attribution is sampled.
+  - Logging and tracing: the HTTP dispatchers and the HTTP/3-to-HTTP bridge
+    log this case at DEBUG instead of the WARN "watermark expired before
+    response headers" line, and the HTTP/3-to-HTTP bridge's `otel_tracing`
+    backend attempt span records it as `client_disconnect` instead of
+    `read_write_timeout`.
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
@@ -437,6 +518,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **Security: a hostless and a hostname Gateway API route on one path no
+  longer stop every data plane from taking new configuration.** An HTTPRoute
+  or GRPCRoute with no hostnames (a default site) and another with a hostname
+  on the same listen path and port of one Gateway namespace were both
+  published, but the data plane refuses a snapshot holding a catch-all and a
+  specific host on one path, so every data plane on the Gateway kept its last
+  configuration while status reported both routes programmed. The controller
+  now applies the data plane's overlap rule when it resolves route conflicts,
+  per serving namespace: the older route (oldest `creationTimestamp`, then
+  namespace/name) keeps the path, and the newer one is reported
+  `Conflicted=True` on that parent and not served there; its other claims keep
+  serving. A final check over the published route proxies also withdraws a
+  route proxy that overlaps an older one or an Istio `VirtualService` proxy on
+  the same path. Such a pair was never served before (the configuration froze), but
+  operators should know that a hostless default route and a hostname route on
+  the same path and port are not both served.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
@@ -489,6 +587,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the CP never disconnects its DPs for a database outage. Bumps
   `CONFIG_SYNC_PROTOCOL_REVISION` from `11` to `12` (CP and DP peers must run
   matching builds).
+
+### Security
+
+- **Namespace-bounded operators can no longer point a Redis-backed plugin at
+  another namespace's keys.** An `operator` token with an `ns` claim (or any
+  operator under `FERRUM_ADMIN_REQUIRE_NAMESPACE_CLAIM=true`) may now only
+  introduce an explicit `redis_key_prefix` that is the addressed namespace or
+  starts with `<addressed namespace>:`, on every Redis-backed plugin
+  (`rate_limiting`, `graphql`, `grpc_method_router`, `ai_rate_limiter`,
+  `ws_rate_limiting`, `udp_rate_limiting`, `request_deduplication`,
+  `ai_semantic_cache`, and the `jwks_auth` / `hmac_auth` / `soap_ws_security`
+  replay stores). Previously such an operator could drain another tenant's
+  shared rate-limit budget, or read and poison its semantic cache, on a shared
+  Redis. Stored values stay admitted on unchanged updates, and `admin` tokens
+  are unaffected.
+  A prefix stored before this release that points outside its namespace is
+  not removed or reported: review the stored `redis_key_prefix` values of
+  namespace-scoped plugin configs after upgrading.
 
 ## [1.1.1] - 2026-12-12
 

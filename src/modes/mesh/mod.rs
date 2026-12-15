@@ -3563,8 +3563,9 @@ fn node_waypoint_udp_listener_proxy(
         listen_port: Some(listen_port),
         // Frontend DTLS termination is the ONLY difference between the two
         // flavors; `passthrough` stays false so the listener runs the ordinary
-        // `on_stream_connect` chain (that is where `mesh_authz` evaluates the
-        // attributed source pod's scoped policies).
+        // `on_stream_connect` chain (that is where `mesh_authz` authorizes the
+        // session: the attributed source pod supplies the principal, and the
+        // scoped policies are the destination workloads').
         frontend_tls: terminates_dtls,
         passthrough: false,
         udp_idle_timeout_seconds: 60,
@@ -3641,10 +3642,11 @@ fn node_waypoint_udp_listener_upstream(
 /// Issue #3286 supplies that identity: the datapath attributes each datagram to
 /// exactly one enrolled pod from the kernel-reported ingress interface plus the
 /// node-agent-published source address, and stamps that pod's
-/// `PolicyScopeCache` before `mesh_authz` evaluates
+/// `PolicyScopeCache` and principal before `mesh_authz` evaluates
 /// ([`crate::proxy::node_waypoint_udp_identity`]). Where that channel is
-/// available the ports stay UP and scoped policy is ENFORCED per source
-/// workload — an unattributable session is denied individually instead of the
+/// available the ports stay UP: each session is attributed to its source pod
+/// and authorized against the scoped policy of the destination workloads it
+/// relays to — an unattributable session is denied individually instead of the
 /// whole surface being removed.
 ///
 /// The suppression remains, unchanged, wherever the channel cannot exist (a
@@ -22647,9 +22649,10 @@ async fn arm_mesh_runtime_startup(
                 registry_dir = %sanitize_startup_scalar(
                     env_config.mesh_node_waypoint_pod_registry_dir.as_str()
                 ),
-                "Node-waypoint UDP/DTLS source-identity attribution enabled; \
-                 namespace/selector-scoped AuthorizationPolicy is enforced per source pod \
-                 instead of disabling UDP/DTLS service ports"
+                "Node-waypoint UDP/DTLS source-identity attribution enabled; sessions are \
+                 attributed per source pod and authorized against the destination workloads' \
+                 namespace/selector-scoped AuthorizationPolicy instead of disabling UDP/DTLS \
+                 service ports"
             );
             owner.push_mesh_background(tokio::spawn(async move {
                 manager.run(manager_shutdown).await;
@@ -32337,7 +32340,7 @@ mod tests {
                 service_udp_stream_ports(dns).len(),
                 1,
                 "with per-datagram source attribution the UDP service port must stay routable; \
-                 scoped policy is enforced per source pod at the session boundary instead"
+                 sessions are attributed per source pod and authorized at the session boundary"
             );
         } else {
             assert!(
@@ -32919,7 +32922,7 @@ mod tests {
                 service_udp_stream_ports(dns).len(),
                 1,
                 "an operator authz override does not change the attribution channel: the UDP \
-                 service path stays routable and is enforced per source pod"
+                 service path stays routable and is authorized per session"
             );
         } else {
             assert!(
