@@ -219,11 +219,12 @@ pub const HBONE_ADMISSION_REVOKED_MESSAGE: &str =
 ///
 /// The variants are declared, indexed, and rendered in GATE ORDER — the order
 /// [`HboneAdmissionFence::reevaluate`] applies them, which is the order the
-/// CONNECT path applies them — with [`Self::ReuseWithdrawn`], the only reason
-/// that is not a refusal, after every gate that is, and the fail-closed arm
-/// last. The `reason` label is an operator's only attribution, so a tunnel
-/// failing two gates must carry the one its peer's next CONNECT would actually
-/// be refused with.
+/// CONNECT path applies them — with [`Self::ReuseWithdrawn`] and
+/// [`Self::AuthenticatedStreamMaxLifetime`], the only reasons that are not
+/// refusals, after every gate that is, and the fail-closed arm last. The
+/// `reason` label is an operator's only attribution, so a tunnel failing two
+/// gates must carry the one its peer's next CONNECT would actually be refused
+/// with.
 ///
 /// The three credential arms sit in the order the inbound handshake verifier
 /// itself would report them, derived from webpki's own path-building sequence
@@ -300,6 +301,22 @@ pub enum HboneRevocationReason {
     /// the advertisement already performs one CONNECT per operation, so there
     /// is nothing for a later chain to miss.
     ReuseWithdrawn,
+    /// The tunnel reached `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
+    /// before its peer credential expired (issue #7764).
+    ///
+    /// An SVID-authorized tunnel is an authenticated stream, and the finite
+    /// fallback maximum bounds every authenticated stream on the same
+    /// earliest-wins basis as the credential's own expiry: the tunnel ends at
+    /// the EARLIER of the admitted leaf's `notAfter` and the CONNECT's receipt
+    /// plus the maximum. Only the second case lands here — a leaf that expires
+    /// first (or at the same instant) is [`Self::PeerExpired`], exactly as the
+    /// stream proxies attribute a tie to the credential.
+    ///
+    /// Like [`Self::ReuseWithdrawn`] this is not a refusal: the peer's next
+    /// CONNECT is admitted with a fresh lifetime. Every gate that IS a refusal
+    /// therefore outranks it, so a tunnel that has also lost its policy carries
+    /// that reason instead.
+    AuthenticatedStreamMaxLifetime,
     /// Re-evaluation itself could not produce a verdict: an authorize plugin
     /// unwound, the retained peer leaf is not parseable (or not retained) at
     /// all, or the CRL authoritative for the chain has reached `nextUpdate` by
@@ -334,6 +351,7 @@ impl HboneRevocationReason {
             Self::PeerAuthTransport => "peer_auth_transport",
             Self::RelayDestination => "relay_destination",
             Self::ReuseWithdrawn => "reuse_withdrawn",
+            Self::AuthenticatedStreamMaxLifetime => "authenticated_stream_max_lifetime",
             Self::ReevaluationFailed => "reevaluation_failed",
         }
     }
@@ -343,7 +361,7 @@ impl HboneRevocationReason {
     /// length, and the contract tests assert the rendered order against THIS
     /// rather than against a handwritten copy of it — a copy would silently
     /// stop describing the enum the moment a reason was inserted.
-    pub const ALL: [Self; 9] = [
+    pub const ALL: [Self; 10] = [
         Self::ProxyWithdrawn,
         Self::PeerExpired,
         Self::PeerTrust,
@@ -352,6 +370,7 @@ impl HboneRevocationReason {
         Self::PeerAuthTransport,
         Self::RelayDestination,
         Self::ReuseWithdrawn,
+        Self::AuthenticatedStreamMaxLifetime,
         Self::ReevaluationFailed,
     ];
 
@@ -366,7 +385,8 @@ impl HboneRevocationReason {
             Self::PeerAuthTransport => 5,
             Self::RelayDestination => 6,
             Self::ReuseWithdrawn => 7,
-            Self::ReevaluationFailed => 8,
+            Self::AuthenticatedStreamMaxLifetime => 8,
+            Self::ReevaluationFailed => 9,
         }
     }
 
@@ -825,8 +845,76 @@ struct AdmittedHboneTunnelInner {
     /// what admission decided and must not be rewritten, while this records
     /// what the fence has since confirmed.
     verified_trust_revision: AtomicU64,
+    /// The instant `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` ends this
+    /// tunnel's authorization (issue #7764), set only when it is STRICTLY
+    /// earlier than the admitted leaf's own expiry — otherwise the credential
+    /// deadline already bounds the tunnel and keeps its `peer_expired`
+    /// attribution. `None` for a tunnel that admitted no authenticated
+    /// principal. Fixed at admission and never refreshed by relayed bytes.
+    lifetime_deadline: Option<tokio::time::Instant>,
     snapshot: HboneAdmissionSnapshot,
     fence: Weak<HboneAdmissionFence>,
+}
+
+impl AdmittedHboneTunnelInner {
+    /// The admitted leaf's own monotonic expiry, when it has a finite one.
+    fn leaf_deadline(&self) -> Option<tokio::time::Instant> {
+        match self.snapshot.peer_credential.as_ref()?.leaf_expiry {
+            AdmittedLeafExpiry::At(deadline) => Some(deadline),
+            AdmittedLeafExpiry::Unbounded | AdmittedLeafExpiry::Unparseable => None,
+        }
+    }
+
+    /// The earliest instant at which this tunnel's authorization ends on its
+    /// own — the leaf `notAfter` or the authenticated-stream maximum — which
+    /// is what the expiry watcher parks on.
+    fn authorization_deadline(&self) -> Option<tokio::time::Instant> {
+        match (self.leaf_deadline(), self.lifetime_deadline) {
+            (Some(leaf), Some(lifetime)) => Some(leaf.min(lifetime)),
+            (leaf, lifetime) => leaf.or(lifetime),
+        }
+    }
+
+    /// Whether the authenticated-stream maximum has elapsed.
+    fn lifetime_elapsed(&self) -> bool {
+        self.lifetime_deadline
+            .is_some_and(|deadline| tokio::time::Instant::now() >= deadline)
+    }
+}
+
+/// The authenticated-stream maximum for a tunnel about to be admitted (issue
+/// #7764), or `None` when it does not end the tunnel before its leaf does.
+///
+/// Uses the same shared contract every other authenticated stream uses
+/// (`auth_lifetime::effective_stream_auth_deadline` over
+/// `auth_lifetime::request_is_authenticated`), anchored at the CONNECT's
+/// monotonic receipt instant so a slow admission cannot buy extra lifetime.
+/// The credential side is the admitted LEAF, the same deadline the expiry half
+/// of the credential gate enforces, so the two can never disagree about which
+/// one ends the tunnel. A tunnel authenticated without a retained leaf (a
+/// mapped Consumer or external identity on a chain-less CONNECT) is bounded by
+/// the maximum alone.
+fn authenticated_stream_lifetime_deadline(
+    snapshot: &HboneAdmissionSnapshot,
+    max_lifetime_seconds: u64,
+) -> Option<tokio::time::Instant> {
+    let leaf =
+        snapshot
+            .peer_credential
+            .as_ref()
+            .and_then(|credential| match credential.leaf_expiry {
+                AdmittedLeafExpiry::At(deadline) => Some(deadline),
+                AdmittedLeafExpiry::Unbounded | AdmittedLeafExpiry::Unparseable => None,
+            });
+    let plan = crate::proxy::auth_lifetime::effective_stream_auth_deadline(
+        crate::proxy::auth_lifetime::request_is_authenticated(&snapshot.ctx),
+        leaf,
+        snapshot.ctx.grpc_deadline_received_at,
+        max_lifetime_seconds,
+    )?;
+    (plan.termination
+        == crate::proxy::auth_lifetime::StreamAuthTermination::AuthenticatedStreamMaxLifetime)
+        .then_some(plan.at)
 }
 
 /// The relay is still carrying bytes and no sweep has claimed the tunnel.
@@ -878,16 +966,14 @@ impl AdmittedHboneTunnel {
         self.inner.token.clone()
     }
 
-    /// The admitted credential's monotonic expiry, when this tunnel carries
-    /// one. `None` for a tunnel with no certificate-derived peer credential and
-    /// for a leaf whose `notAfter` is beyond the representable monotonic range
-    /// or could not be parsed (the latter is revoked by the next sweep as a
-    /// fence failure, so it needs no timer).
-    fn credential_deadline(&self) -> Option<tokio::time::Instant> {
-        match self.inner.snapshot.peer_credential.as_ref()?.leaf_expiry {
-            AdmittedLeafExpiry::At(deadline) => Some(deadline),
-            AdmittedLeafExpiry::Unbounded | AdmittedLeafExpiry::Unparseable => None,
-        }
+    /// The earliest instant this tunnel's authorization ends on its own: the
+    /// admitted leaf's monotonic expiry or the authenticated-stream maximum
+    /// (issue #7764). `None` for a tunnel with neither — no authenticated
+    /// principal, and no leaf whose `notAfter` is representable and parsed (an
+    /// unparseable one is revoked by the next sweep as a fence failure, so it
+    /// needs no timer).
+    fn authorization_deadline(&self) -> Option<tokio::time::Instant> {
+        self.inner.authorization_deadline()
     }
 
     /// Whether this tunnel is REGISTERED with a live fence right now: the
@@ -1030,10 +1116,11 @@ pub struct HboneAdmissionFence {
     /// republished on every slice apply must not print once per apply.
     trust_not_in_force_warned_at: AtomicU64,
     /// `true` while the bounded expiry watcher task is running. At most one
-    /// exists; it exits once no live tunnel carries a finite credential
-    /// deadline, so a mesh with no SVID-bearing tunnels runs no timer at all.
+    /// exists; it exits once no live tunnel carries a finite authorization
+    /// deadline (leaf `notAfter` or authenticated-stream maximum), so a mesh
+    /// with no authenticated tunnels runs no timer at all.
     expiry_watcher: AtomicBool,
-    /// The credential deadline the expiry watcher is currently parked on, as
+    /// The authorization deadline the expiry watcher is currently parked on, as
     /// monotonic nanoseconds since [`Self::clock_base`]; [`NO_DEADLINE`] when
     /// no watcher is parked.
     ///
@@ -1084,6 +1171,20 @@ pub struct HboneAdmissionFence {
     /// installs its inbound slot, so that is a startup interleaving rather than
     /// a misuse of a test helper.
     publish_lock: std::sync::Mutex<()>,
+    /// `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (issue #7764): the
+    /// finite fallback bound on every tunnel that admitted an authenticated
+    /// principal. Process-fixed, like the setting itself.
+    authenticated_stream_max_lifetime_seconds: u64,
+}
+
+/// Which live tunnels one sweep pass judges.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SweepScope {
+    /// Every live tunnel: a publication may have changed any verdict.
+    All,
+    /// Only tunnels whose own authorization deadline (leaf `notAfter` or the
+    /// authenticated-stream maximum) has elapsed: the expiry watcher's pass.
+    ElapsedDeadlines,
 }
 
 /// No expiry watcher is parked on any deadline.
@@ -1099,11 +1200,16 @@ impl HboneAdmissionFence {
     /// `shard_amount` sizes the live-tunnel map, which takes an insert, a
     /// lookup and a remove per HBONE CONNECT; pass the gateway's
     /// `crate::util::sharding::pool_shard_amount` value (a power of two >= 2).
+    ///
+    /// `authenticated_stream_max_lifetime_seconds` is the validated
+    /// `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (`1..=86400`); it
+    /// bounds every authenticated tunnel the fence admits (issue #7764).
     pub fn new(
         request_epoch: Arc<RequestEpochStore>,
         mesh_inbound_tls_policy: SharedMeshInboundTlsPolicy,
         mesh_inbound_admission: SharedInboundAdmissionArtifact,
         shard_amount: usize,
+        authenticated_stream_max_lifetime_seconds: u64,
     ) -> Self {
         Self {
             tunnels: DashMap::with_shard_amount(shard_amount),
@@ -1127,6 +1233,7 @@ impl HboneAdmissionFence {
             mesh_inbound_tls_policy,
             mesh_inbound_admission,
             publish_lock: std::sync::Mutex::new(()),
+            authenticated_stream_max_lifetime_seconds,
         }
     }
 
@@ -1723,11 +1830,16 @@ impl HboneAdmissionFence {
             .peer_credential
             .as_ref()
             .map_or(0, |credential| credential.admitted_trust_revision);
+        let lifetime_deadline = authenticated_stream_lifetime_deadline(
+            &snapshot,
+            self.authenticated_stream_max_lifetime_seconds,
+        );
         let inner = Arc::new(AdmittedHboneTunnelInner {
             id,
             token: CancellationToken::new(),
             state: AtomicU8::new(TUNNEL_LIVE),
             verified_trust_revision: AtomicU64::new(verified_trust_revision),
+            lifetime_deadline,
             snapshot,
             fence: Arc::downgrade(self),
         });
@@ -1736,7 +1848,7 @@ impl HboneAdmissionFence {
         if self.sweeps_requested.load(Ordering::SeqCst) != admission_sweep_epoch {
             self.request_sweep();
         }
-        if let Some(deadline) = tunnel.credential_deadline() {
+        if let Some(deadline) = tunnel.authorization_deadline() {
             self.arm_expiry_watcher(deadline);
         }
         tunnel
@@ -1842,7 +1954,9 @@ impl HboneAdmissionFence {
         }
     }
 
-    /// The earliest credential deadline across tunnels that are still LIVE.
+    /// The earliest authorization deadline (leaf `notAfter` or the
+    /// authenticated-stream maximum, issue #7764) across tunnels that are
+    /// still LIVE.
     ///
     /// A revoked or retired tunnel is excluded so an elapsed deadline stops
     /// being re-armed the moment a sweep claims it, without waiting for the
@@ -1859,12 +1973,7 @@ impl HboneAdmissionFence {
             .collect();
         live.into_iter()
             .filter(|inner| inner.state.load(Ordering::Acquire) == TUNNEL_LIVE)
-            .filter_map(
-                |inner| match inner.snapshot.peer_credential.as_ref()?.leaf_expiry {
-                    AdmittedLeafExpiry::At(deadline) => Some(deadline),
-                    AdmittedLeafExpiry::Unbounded | AdmittedLeafExpiry::Unparseable => None,
-                },
-            )
+            .filter_map(|inner| inner.authorization_deadline())
             .min()
     }
 
@@ -1878,14 +1987,18 @@ impl HboneAdmissionFence {
     /// and sweeping directly guarantees a pass whose `Instant::now()` is after
     /// the wake.
     ///
-    /// The completed counter still advances only to the request count read
-    /// BEFORE the pass, exactly as [`Self::run_pending_sweeps`] does, so a
-    /// publication that lands mid-pass is not falsely reported as swept.
+    /// The pass judges only the tunnels whose own authorization deadline has
+    /// elapsed ([`SweepScope::ElapsedDeadlines`]), through the full gate order
+    /// so attribution is unchanged. Nothing was published, so every other
+    /// tunnel's verdict cannot have moved; and since the authenticated-stream
+    /// maximum gives every authenticated tunnel its own deadline (issue
+    /// #7764), a full pass per wake would re-run the authorize chain over the
+    /// whole registry once per expiring tunnel. Because the pass is partial it
+    /// does NOT advance the completed counter: a publication request stays
+    /// owed to [`Self::run_pending_sweeps`].
     async fn sweep_and_settle(&self) {
         let _serial = self.sweep_serial.lock().await;
-        let requested = self.sweeps_requested.load(Ordering::Acquire);
-        self.sweep_once().await;
-        self.sweeps_completed.fetch_max(requested, Ordering::AcqRel);
+        self.sweep_once(SweepScope::ElapsedDeadlines).await;
     }
 
     /// The sweep-request counter as of this call.
@@ -2004,12 +2117,12 @@ impl HboneAdmissionFence {
             if self.sweeps_completed.load(Ordering::Acquire) >= requested {
                 return;
             }
-            self.sweep_once().await;
+            self.sweep_once(SweepScope::All).await;
             self.sweeps_completed.fetch_max(requested, Ordering::AcqRel);
         }
     }
 
-    async fn sweep_once(&self) {
+    async fn sweep_once(&self, scope: SweepScope) {
         let epoch = self.request_epoch.load();
         let policy = self.mesh_inbound_tls_policy.load_full();
         // One immutable cell: the anchors were compiled when this revision was
@@ -2017,12 +2130,25 @@ impl HboneAdmissionFence {
         // all and a tunnel whose last-verified revision already matches does no
         // path building either.
         let trust = self.inbound_trust_snapshot();
-        let live: Vec<AdmittedHboneTunnel> = self
+        let mut live: Vec<AdmittedHboneTunnel> = self
             .tunnels
             .iter()
             .filter_map(|entry| entry.value().upgrade())
             .map(|inner| AdmittedHboneTunnel { inner })
             .collect();
+        // Narrowed only AFTER the registry iterator is gone: a handle dropped
+        // here can be a tunnel's last strong reference, and its `Drop`
+        // deregisters through `tunnels.remove_if`, which would deadlock on a
+        // shard the iterator still held.
+        if scope == SweepScope::ElapsedDeadlines {
+            let now = tokio::time::Instant::now();
+            live.retain(|tunnel| {
+                tunnel
+                    .inner
+                    .authorization_deadline()
+                    .is_some_and(|deadline| now >= deadline)
+            });
+        }
         // Built once per sweep, from the generation being judged, and only when
         // some live tunnel was admitted as a mapped Consumer.
         let all_consumers = epoch.consumer_index.consumers();
@@ -2126,12 +2252,14 @@ impl HboneAdmissionFence {
     /// lifecycle check below is not one of those gates: a withdrawn proxy is
     /// never routed to at all, so it necessarily precedes every one of them.
     ///
-    /// One check follows all four and is not a CONNECT gate either: INNER REUSE
-    /// eligibility (issue #5583). A tunnel admitted with the capability
+    /// Two checks follow all four and are not CONNECT gates either: INNER REUSE
+    /// eligibility (issue #5583), then the authenticated-stream maximum
+    /// lifetime (issue #7764). A tunnel admitted with the capability
     /// advertised is carrying operations its source is not re-CONNECTing for,
-    /// so a chain that stops permitting reuse has to reach it — but that
-    /// tunnel's CONNECT would still be ADMITTED, so every gate above outranks
-    /// it and it is judged last.
+    /// so a chain that stops permitting reuse has to reach it; a tunnel whose
+    /// authenticated lifetime ran out must end however quiet the mesh is. But
+    /// in both cases the peer's next CONNECT would still be ADMITTED, so every
+    /// gate above outranks them and they are judged last.
     async fn reevaluate(
         &self,
         tunnel: &AdmittedHboneTunnelInner,
@@ -2191,6 +2319,9 @@ impl HboneAdmissionFence {
             };
             if !still_admitted {
                 return Some(HboneRevocationReason::RelayDestination);
+            }
+            if tunnel.lifetime_elapsed() {
+                return Some(HboneRevocationReason::AuthenticatedStreamMaxLifetime);
             }
             return None;
         }
@@ -2335,10 +2466,10 @@ impl HboneAdmissionFence {
             return Some(HboneRevocationReason::RelayDestination);
         }
 
-        // LAST of the gates, because it is the only one whose tunnel would
-        // still be ADMITTED: a tunnel that also fails one of the gates above
-        // must carry that gate's reason, which is the one its peer's next
-        // CONNECT would actually be refused with.
+        // After every refusal gate, because (like the lifetime check below) its
+        // tunnel would still be ADMITTED: a tunnel that also fails one of the
+        // gates above must carry that gate's reason, which is the one its
+        // peer's next CONNECT would actually be refused with.
         //
         // The CONNECT admission decision is re-issued for a reusable tunnel's
         // whole life by the sweep and the credential gate; what is NOT
@@ -2364,6 +2495,13 @@ impl HboneAdmissionFence {
             if !admitting_chain_allows_inner_reuse(&current_chain, &snapshot.reuse_context) {
                 return Some(HboneRevocationReason::ReuseWithdrawn);
             }
+        }
+
+        // The authenticated-stream maximum (issue #7764). Not a refusal — the
+        // peer's next CONNECT is admitted with a fresh lifetime — so it follows
+        // every gate that is one, like the reuse gate above.
+        if tunnel.lifetime_elapsed() {
+            return Some(HboneRevocationReason::AuthenticatedStreamMaxLifetime);
         }
 
         None

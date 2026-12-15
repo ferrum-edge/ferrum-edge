@@ -546,7 +546,20 @@ fn dual_gate_snapshot(proxy: Arc<Proxy>, admission_sweep_epoch: u64) -> HboneAdm
 }
 
 fn build_state(prepared: GatewayConfig) -> ProxyState {
+    build_state_with_max_lifetime(
+        prepared,
+        EnvConfig::default().authenticated_stream_max_lifetime_seconds,
+    )
+}
+
+/// [`build_state`] with an explicit
+/// `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (issue #7764).
+fn build_state_with_max_lifetime(
+    prepared: GatewayConfig,
+    authenticated_stream_max_lifetime_seconds: u64,
+) -> ProxyState {
     let env_config = EnvConfig {
+        authenticated_stream_max_lifetime_seconds,
         mode: OperatingMode::Mesh,
         log_level: "error".to_string(),
         proxy_http_port: 0,
@@ -801,13 +814,14 @@ async fn wait_for_revocation(tunnel: &AdmittedHboneTunnel) {
 /// reads the same way the sweep decides:
 /// `[proxy_withdrawn, peer_expired, peer_trust, peer_revoked,
 ///   authorization_denied, peer_auth_transport, relay_destination,
-///   reuse_withdrawn, reevaluation_failed]`.
+///   reuse_withdrawn, authenticated_stream_max_lifetime, reevaluation_failed]`.
 ///
 /// The three credential arms are ordered by webpki's own error precedence —
 /// `notAfter` before any anchor, `UnknownIssuer` before revocation — so this
 /// array is also the pin on that derivation (issue #5574). `reuse_withdrawn`
-/// (issue #5583) sits after every gate that is a refusal, because it is the
-/// only reason whose tunnel would still have been ADMITTED.
+/// (issue #5583) and `authenticated_stream_max_lifetime` (issue #7764) sit
+/// after every gate that is a refusal, because they are the only reasons whose
+/// tunnel would still have been ADMITTED.
 fn revocation_counts(state: &ProxyState) -> [u64; HboneRevocationReason::ALL.len()] {
     let fence = &state.hbone_admission_fence;
     [
@@ -819,6 +833,7 @@ fn revocation_counts(state: &ProxyState) -> [u64; HboneRevocationReason::ALL.len
         fence.revocations(HboneRevocationReason::PeerAuthTransport),
         fence.revocations(HboneRevocationReason::RelayDestination),
         fence.revocations(HboneRevocationReason::ReuseWithdrawn),
+        fence.revocations(HboneRevocationReason::AuthenticatedStreamMaxLifetime),
         fence.revocations(HboneRevocationReason::ReevaluationFailed),
     ]
 }
@@ -889,7 +904,7 @@ async fn admit_client_tunnel_with_inbound_trust(
         .expect("admitted CONNECT under the initial policy generation");
     echo_round_trip(&mut tunnel, b"before-publish").await;
     assert_eq!(state.hbone_admission_fence.live_tunnels(), 1);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     AdmittedFixture {
         state,
@@ -1008,7 +1023,7 @@ async fn tightened_authorization_policy_revokes_live_tunnel_and_denies_the_next_
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         "exactly one authorization_denied revocation"
     );
     assert!(
@@ -1026,7 +1041,7 @@ async fn tightened_authorization_policy_revokes_live_tunnel_and_denies_the_next_
     );
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         "a refused CONNECT is never a revocation"
     );
 
@@ -1052,7 +1067,7 @@ async fn unrelated_policy_publication_reevaluates_but_keeps_the_tunnel() {
         fx.state.hbone_admission_fence.reevaluations() > reevaluations_before,
         "the publication must re-judge the live tunnel, not skip it"
     );
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fx.state.hbone_admission_fence.live_tunnels(), 1);
     echo_round_trip(&mut fx.tunnel, b"after-unrelated-publish").await;
 
@@ -1073,7 +1088,7 @@ async fn withdrawing_the_admitting_proxy_revokes_live_tunnel() {
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [1, 0, 0, 0, 0, 0, 0, 0, 0],
+        [1, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "exactly one proxy_withdrawn revocation"
     );
 
@@ -1092,7 +1107,7 @@ async fn peer_authentication_swap_revokes_only_a_non_compliant_tunnel() {
             ..MeshInboundTlsPolicy::default()
         });
     wait_for_sweep_after(&fx.state, completed_before).await;
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     echo_round_trip(&mut fx.tunnel, b"still-admitted-under-strict").await;
 
     // DISABLE refuses TLS transport for the app port: the same tunnel is now
@@ -1106,7 +1121,7 @@ async fn peer_authentication_swap_revokes_only_a_non_compliant_tunnel() {
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
         "exactly one peer_auth_transport revocation"
     );
 
@@ -1157,7 +1172,7 @@ async fn peer_authentication_swap_revokes_a_live_datagram_tunnel() {
     wait_for_no_live_tunnels(&state).await;
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 0, 1, 0, 0, 0],
+        [0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
         "the datagram relay honors the same revocation as the byte-stream relay"
     );
 
@@ -1204,7 +1219,7 @@ async fn an_admission_that_raced_a_publication_is_reswept_when_it_registers() {
     // Read at the cancellation edge, deliberately: the accounting is published
     // before the token is cancelled, so anything woken by the cancellation
     // already sees the revocation counted.
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -1256,7 +1271,7 @@ async fn a_withdrawn_relay_destination_revokes_a_live_inbound_relay_tunnel() {
         Some(HboneRevocationReason::RelayDestination),
         "the synthesized inbound relay's ownership guard is what revoked it"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 /// [`relay_destination_config`] carrying the markers a materialized Sidecar
@@ -1304,7 +1319,7 @@ async fn a_reload_that_makes_the_relayed_port_an_http_application_port_revokes_t
         Some(HboneRevocationReason::RelayDestination),
         "the stream relay guard must re-apply the HTTP application port refusal"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 /// A live tunnel admitted through a configured HTTP route on the inbound
@@ -1344,7 +1359,7 @@ async fn a_reload_that_refuses_matched_http_connects_revokes_a_configured_route_
     );
     wait_for_settled_sweeps(&state).await;
     assert_eq!(outbound.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 /// Mesh synthesis builds the Sidecar `ingress[]` CONNECT remap under this
@@ -1487,7 +1502,7 @@ async fn a_reload_that_adds_an_http_ingress_listener_on_the_endpoint_port_revoke
     );
     wait_for_settled_sweeps(&state).await;
     assert_eq!(kept_tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 /// A reload that changes the Sidecar `ingress[]` block without touching a live
@@ -1538,7 +1553,7 @@ async fn an_ingress_reload_that_leaves_the_mapping_intact_keeps_a_live_remap() {
 
     assert_eq!(tunnel.revoked_reason(), None);
     assert_eq!(fence.live_tunnels(), 1);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         fence.reevaluations(),
         reevaluations_before,
@@ -1567,7 +1582,7 @@ async fn an_ingress_reload_that_leaves_the_mapping_intact_keeps_a_live_remap() {
     );
     wait_for_sweep_after(&state, completed_after_keep).await;
     wait_for_settled_sweeps(&state).await;
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
     assert_eq!(fence.reevaluations(), reevaluations_before);
 }
 
@@ -1655,7 +1670,7 @@ async fn a_grpc_classified_connect_is_refused_before_it_can_become_a_fenced_tunn
             "a refused CONNECT must not register a sweepable tunnel"
         );
     }
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     // The same peer's plain CONNECT IS admitted, on the plain-HTTP view, and
     // the fence judges it against exactly that view.
@@ -1678,7 +1693,7 @@ async fn a_grpc_classified_connect_is_refused_before_it_can_become_a_fenced_tunn
         state.hbone_admission_fence.reevaluations() > reevaluations_before,
         "the sweep must have resolved a non-empty authorize chain for the admitting view"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
 
     let _ = shutdown_tx.send(true);
     backend_handle.abort();
@@ -1721,7 +1736,7 @@ async fn a_side_effecting_operator_authorize_plugin_is_never_re_run_by_a_sweep()
 
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "a sweep must not revoke a compliant tunnel over a plugin it may not re-run"
     );
     assert_eq!(state.hbone_admission_fence.live_tunnels(), 1);
@@ -1785,7 +1800,7 @@ async fn close_publications_coalesce_and_revoke_every_live_tunnel_exactly_once()
 
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 3, 0, 0, 0, 0],
+        [0, 0, 0, 0, 3, 0, 0, 0, 0, 0],
         "each live tunnel is revoked exactly once"
     );
     let fence = &state.hbone_admission_fence;
@@ -1881,7 +1896,7 @@ async fn an_authorization_denial_outranks_a_transport_mismatch_in_one_sweep() {
 
     let tunnel = fence.admit(dual_gate_snapshot(proxy, fence.sweep_epoch()));
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     // STRICT arms the transport gate for this plaintext tunnel AND is what
     // schedules the single sweep that now sees both gates failing.
@@ -1899,7 +1914,7 @@ async fn an_authorization_denial_outranks_a_transport_mismatch_in_one_sweep() {
     );
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         "exactly one authorization_denied revocation, and no peer_auth_transport one"
     );
     assert!(
@@ -1961,7 +1976,7 @@ async fn a_reload_that_omits_admission_policy_from_the_admitting_view_revokes_th
     assert_eq!(outcome, ConfigApplyOutcome::Applied);
     wait_for_sweep_after(&state, completed_before).await;
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let outcome = state.update_config(prepared_config_with(
         Some(APP_PORT),
@@ -1976,7 +1991,7 @@ async fn a_reload_that_omits_admission_policy_from_the_admitting_view_revokes_th
         tunnel.revoked_reason(),
         Some(HboneRevocationReason::AuthorizationDenied)
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
 }
 
 /// Retirement and revocation are ONE compare-exchange against the same terminal
@@ -2018,7 +2033,7 @@ async fn a_tunnel_the_relay_retired_first_is_never_counted_or_classified_as_revo
     );
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "a retired tunnel must never be counted as a revocation"
     );
     assert!(
@@ -2056,7 +2071,7 @@ async fn a_revoked_tunnels_reason_survives_the_relays_retire() {
         Some(HboneRevocationReason::RelayDestination),
         "the reason must outlive the relay's retire(), or the datagram relay misreports it"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 1, 0, 0, 0]);
 }
 
 // ── Credential dimension (issue #5568) ────────────────────────────────────
@@ -2439,7 +2454,7 @@ async fn a_trust_rotation_that_keeps_the_peer_anchored_revokes_nothing() {
     wait_for_settled_sweeps(&state).await;
 
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fence.live_tunnels(), 1);
     assert_eq!(
         fence.trust_rechecks(),
@@ -2482,7 +2497,7 @@ async fn withdrawing_the_peers_trust_domain_revokes_its_live_tunnel() {
         Some(HboneRevocationReason::PeerTrust),
         "a retired trust domain is a credential withdrawal, not a policy denial"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// Withdrawing a FEDERATED trust domain is the same withdrawal as withdrawing
@@ -2529,7 +2544,7 @@ async fn withdrawing_a_federated_trust_domain_revokes_its_live_tunnel() {
         tunnel.revoked_reason(),
         Some(HboneRevocationReason::PeerTrust)
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -2566,7 +2581,7 @@ async fn rotating_away_the_issuing_authority_revokes_its_live_tunnel() {
         tunnel.revoked_reason(),
         Some(HboneRevocationReason::PeerTrust)
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// The regression the independent review of #5573 found, in its own words: a
@@ -2641,7 +2656,7 @@ async fn a_root_rotation_the_inbound_verifier_accepted_keeps_live_tunnels() {
         "a peer the inbound verifier still admits must not be revoked because the request \
          epoch's separately-built bundles never carried its root"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fence.live_tunnels(), 1);
 }
 
@@ -2688,7 +2703,7 @@ async fn an_unchanged_republish_revokes_nothing_and_builds_no_certificate_path()
     wait_for_settled_sweeps(&state).await;
 
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         inbound_trust_revision(&state),
         admitted_revision,
@@ -2757,7 +2772,7 @@ async fn an_expired_peer_svid_is_revoked_with_no_publication_at_all() {
         Some(HboneRevocationReason::PeerExpired),
         "an aged-out leaf is `peer_expired`, never folded into the trust verdict"
     );
-    assert_eq!(revocation_counts(&state), [0, 1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 1, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         fence.sweep_epoch(),
         sweep_epoch_before,
@@ -2787,7 +2802,7 @@ async fn an_unparseable_retained_leaf_fails_closed_as_a_reevaluation_failure() {
         Some(HboneRevocationReason::ReevaluationFailed),
         "an unparseable leaf must not be attributed to the peer's SVID lifetime"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
 /// A leaf whose `notAfter` outruns the representable monotonic range carries no
@@ -2807,7 +2822,7 @@ async fn an_unbounded_leaf_is_not_revoked_by_the_expiry_half() {
     wait_for_settled_sweeps(&state).await;
 
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// Parity with the inbound verifier, which is what "would still be admitted"
@@ -2883,7 +2898,7 @@ async fn a_trust_publication_that_does_not_compile_never_takes_force() {
         "the verifier is still admitting this peer under its last-known-good set, so the \
          fence must not cut its tunnel"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fence.trust_rechecks(), 0);
 
     // A withdrawal that DOES compile is still a withdrawal: the fence has not
@@ -2901,7 +2916,7 @@ async fn a_trust_publication_that_does_not_compile_never_takes_force() {
         Some(HboneRevocationReason::PeerTrust),
         "a trust set that IS in force and no longer anchors the peer still revokes"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     assert!(inbound_trust_revision(&state) > in_force);
 }
 
@@ -2939,7 +2954,7 @@ async fn a_peer_the_admitting_trust_never_anchored_is_not_revoked_for_trust() {
     wait_for_settled_sweeps(&state).await;
 
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fence.live_tunnels(), 1);
     assert_eq!(fence.trust_rechecks(), 0);
 }
@@ -3008,6 +3023,96 @@ async fn a_real_connect_with_no_inbound_trust_installed_is_never_anchored() {
     fx.teardown().await;
 }
 
+/// `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` bounds an SVID-authorized
+/// HBONE tunnel (issue #7764).
+///
+/// The fixture's client SVID is valid for far longer than the configured
+/// maximum, so before the fix nothing cut the tunnel until the SVID expired:
+/// the fence's expiry watcher parked only on the leaf `notAfter`. The tunnel
+/// must now be reset at the maximum, with its own revocation reason, and the
+/// peer's next CONNECT on the same pooled session is still admitted.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_authenticated_stream_max_lifetime_bounds_an_svid_authorized_tunnel() {
+    let certs = generate_hbone_mtls_certs(CLIENT_SPIFFE);
+    let (backend_addr, backend_handle) = start_interactive_echo_backend().await;
+    let state = build_state_with_max_lifetime(
+        prepared_config(Some(backend_addr.port()), vec![allow_client()]),
+        1,
+    );
+    let (gateway_addr, shutdown_tx) =
+        start_inbound_gateway(state.clone(), hbone_server_config(&certs)).await;
+    let (mut sender, conn_task) =
+        connect_hbone_h2_mtls(gateway_addr, hbone_client_config(&certs)).await;
+
+    let mut tunnel = open_tunnel(&mut sender)
+        .await
+        .expect("an SVID-authorized CONNECT is admitted");
+    echo_round_trip(&mut tunnel, b"inside-the-lifetime").await;
+    let leaf_outlives_the_maximum = state
+        .hbone_admission_fence
+        .inspect_live_tunnels(|snapshot| {
+            snapshot.peer_credential.as_ref().is_some_and(|credential| {
+                matches!(
+                    credential.leaf_expiry,
+                    AdmittedLeafExpiry::At(not_after)
+                        if not_after > tokio::time::Instant::now() + Duration::from_secs(60)
+                )
+            })
+        });
+    assert_eq!(
+        leaf_outlives_the_maximum,
+        vec![true],
+        "the fixture SVID must outlive the configured maximum, or this test proves nothing"
+    );
+
+    assert_tunnel_reset_with_connect_error(&mut tunnel.response_body).await;
+    wait_for_no_live_tunnels(&state).await;
+    assert_eq!(
+        revocation_counts(&state),
+        [0, 0, 0, 0, 0, 0, 0, 0, 1, 0],
+        "exactly one authenticated_stream_max_lifetime revocation, never peer_expired"
+    );
+
+    // The maximum ends one tunnel's authorization, not the peer's admission.
+    let mut next = open_tunnel(&mut sender)
+        .await
+        .expect("a fresh CONNECT after the maximum is admitted again");
+    echo_round_trip(&mut next, b"a-fresh-lifetime").await;
+
+    let _ = shutdown_tx.send(true);
+    backend_handle.abort();
+    conn_task.abort();
+}
+
+/// A credential that expires BEFORE the maximum keeps its own attribution: the
+/// earliest deadline wins, and a tie goes to the credential (issue #7764).
+#[tokio::test(flavor = "multi_thread")]
+async fn a_leaf_that_expires_before_the_maximum_is_still_peer_expired() {
+    let peer = mint_peer_chain(CLIENT_SPIFFE);
+    let state =
+        build_state_with_max_lifetime(relay_destination_config(Vec::new(), false, 9612), 3600);
+    let fence = &state.hbone_admission_fence;
+
+    let mut snapshot = credential_snapshot(
+        fence.sweep_epoch(),
+        peer_credential(
+            &peer,
+            AdmittedLeafExpiry::At(tokio::time::Instant::now()),
+            false,
+            0,
+        ),
+    );
+    // Authenticated, so the maximum applies and is the LATER of the two.
+    snapshot.ctx.authenticated_identity = Some("client".to_string());
+    let tunnel = fence.admit(snapshot);
+
+    wait_for_revocation(&tunnel).await;
+    assert_eq!(
+        tunnel.revoked_reason(),
+        Some(HboneRevocationReason::PeerExpired)
+    );
+}
+
 /// Scenario B of the independent review, end to end.
 ///
 /// The inbound slot's LOCAL domain is the gateway SVID's own — the peer's — and
@@ -3047,7 +3152,7 @@ async fn withdrawing_the_svids_own_trust_domain_revokes_a_real_tunnel() {
     .await
     .expect("withdrawing the peer's trust domain must revoke its live tunnel");
 
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 1, 0, 0, 0, 0, 0, 0, 0]);
     fx.teardown().await;
 }
 
@@ -3086,7 +3191,7 @@ async fn a_pooled_connect_after_a_trust_withdrawal_is_refused_not_reseeded() {
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
         "exactly one peer_trust revocation"
     );
 
@@ -3103,7 +3208,7 @@ async fn a_pooled_connect_after_a_trust_withdrawal_is_refused_not_reseeded() {
     assert_eq!(fx.state.hbone_admission_fence.connect_trust_refusals(), 1);
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 1, 0, 0, 0, 0, 0, 0],
+        [0, 0, 1, 0, 0, 0, 0, 0, 0, 0],
         "a refused CONNECT is never a revocation"
     );
     assert_eq!(
@@ -3138,7 +3243,7 @@ async fn a_chain_only_posture_still_admits_a_pooled_second_connect() {
     assert_eq!(fence.live_tunnels(), 2);
     assert_eq!(fence.connect_trust_refusals(), 0);
     assert_eq!(fence.trust_anchor_builds(), 0);
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     fx.teardown().await;
 }
@@ -3462,7 +3567,7 @@ async fn an_admitted_connect_advertises_the_fence_capability_on_its_200() {
     );
     // The advertisement is a capability flag, never an authorization: the
     // admission counters are untouched by it.
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let _ = shutdown_tx.send(true);
     backend_handle.abort();
@@ -3502,7 +3607,7 @@ async fn a_connect_with_per_request_rate_limiting_does_not_advertise_reuse() {
         1,
         "the classification withholds the capability, it does not refuse the tunnel"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let _ = shutdown_tx.send(true);
     backend_handle.abort();
@@ -3552,7 +3657,7 @@ async fn a_connect_whose_mesh_authz_binds_an_external_authorizer_does_not_advert
          a fresh external verdict, per operation"
     );
     assert_eq!(state.hbone_admission_fence.live_tunnels(), 1);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     let _ = shutdown_tx.send(true);
     backend_handle.abort();
@@ -3768,7 +3873,7 @@ async fn removing_the_admitting_consumers_acl_group_revokes_a_live_tunnel() {
     );
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 1, 0, 0, 0, 0],
+        [0, 0, 0, 0, 1, 0, 0, 0, 0, 0],
         "exactly one authorization_denied revocation"
     );
 }
@@ -3799,7 +3904,7 @@ async fn deleting_the_admitting_consumer_revokes_a_live_tunnel() {
         tunnel.revoked_reason(),
         Some(HboneRevocationReason::AuthorizationDenied)
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 1, 0, 0, 0, 0, 0]);
 }
 
 /// The datagram CONNECT path never advertises reuse, whatever its admitting
@@ -3939,7 +4044,7 @@ async fn admit_tunnel_with_plugins(plugin_configs: Vec<PluginConfig>) -> ReuseFi
     };
     echo_round_trip(&mut tunnel, b"before-publish").await;
     assert_eq!(state.hbone_admission_fence.live_tunnels(), 1);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 
     ReuseFixture {
         state,
@@ -3994,7 +4099,7 @@ async fn a_published_custom_authorization_policy_withdraws_reuse_from_a_live_tun
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 0, 0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
         "exactly one reuse_withdrawn revocation, and no authorization_denied one: the local \
          ALLOW tier still admits this principal, so nothing about the tunnel was REFUSED"
     );
@@ -4040,7 +4145,7 @@ async fn attaching_a_per_operation_charge_withdraws_reuse_from_a_live_tunnel() {
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 0, 0, 0, 0, 1, 0],
+        [0, 0, 0, 0, 0, 0, 0, 1, 0, 0],
         "exactly one reuse_withdrawn revocation; the sweep must not have RE-RUN the limiter, \
          which would have charged a real client's budget per live tunnel"
     );
@@ -4084,7 +4189,7 @@ async fn a_tunnel_that_never_advertised_survives_the_same_withdrawal_publication
         1,
         "a tunnel that was never granted the capability cannot lose it"
     );
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     // Still carrying bytes, not merely still registered.
     echo_round_trip(&mut fx.tunnel, b"after-publish").await;
 
@@ -4114,7 +4219,7 @@ async fn a_chain_that_becomes_reusable_leaves_live_tunnels_untouched() {
     wait_for_settled_sweeps(&fx.state).await;
 
     assert_eq!(fx.state.hbone_admission_fence.live_tunnels(), 1);
-    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&fx.state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     echo_round_trip(&mut fx.tunnel, b"after-publish").await;
 
     let (response, _request_body) = send_connect(&mut fx.sender, None).await;
@@ -4260,7 +4365,7 @@ async fn a_registry_only_publication_neither_revokes_nor_withholds_inbound_reuse
     );
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 0, 0, 0, 0, 0, 0],
+        [0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
         "no reuse_withdrawn, and no refusal either"
     );
     // Still carrying bytes, not merely still registered.
@@ -4354,7 +4459,10 @@ async fn a_colliding_registry_scope_skips_inbound_connects_and_advertises_reuse(
             response_body: response.into_body(),
         };
         echo_round_trip(&mut tunnel, b"inbound-with-colliding-registry-port").await;
-        assert_eq!(revocation_counts(&state), [0; 9]);
+        assert_eq!(
+            revocation_counts(&state),
+            [0; HboneRevocationReason::ALL.len()]
+        );
     }
 
     let _ = shutdown_tx.send(true);
@@ -4459,7 +4567,10 @@ async fn an_outbound_terminated_connect_decided_by_the_registry_never_advertises
     // This unadvertised tunnel may finish its original operation; the source
     // must make a fresh CONNECT for the next one, on the same outer H2 session.
     echo_round_trip(&mut tunnel, b"finish-original-operation").await;
-    assert_eq!(revocation_counts(&state), [0; 9]);
+    assert_eq!(
+        revocation_counts(&state),
+        [0; HboneRevocationReason::ALL.len()]
+    );
     let (response, _request_body) = send_connect(&mut sender, None).await;
     assert_eq!(
         response.status(),
@@ -4529,7 +4640,7 @@ async fn a_registry_scope_change_refolds_the_recorded_outbound_admission_facts()
     assert_eq!(state.update_config(config), ConfigApplyOutcome::Applied);
     assert_tunnel_closed(&mut tunnel.response_body).await;
     wait_for_no_live_tunnels(&state).await;
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 1, 0, 0]);
 
     let (response, _request_body) = send_connect(&mut sender, None).await;
     assert_eq!(
@@ -4902,7 +5013,7 @@ async fn a_crl_revoking_the_admitted_leaf_revokes_the_tunnel_and_refuses_the_nex
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
         "a chain that still anchors but whose leaf the enforced CRL lists is `peer_revoked`"
     );
 
@@ -4918,7 +5029,7 @@ async fn a_crl_revoking_the_admitted_leaf_revokes_the_tunnel_and_refuses_the_nex
     assert_eq!(fx.state.hbone_admission_fence.connect_trust_refusals(), 1);
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
         "a refused CONNECT is never a revocation"
     );
     assert_eq!(
@@ -4959,7 +5070,7 @@ async fn a_crl_revoking_a_different_serial_revokes_nothing() {
         None,
         "a CRL that does not list this leaf's serial must not revoke it"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(fence.live_tunnels(), 1);
     assert_eq!(
         fence.trust_rechecks(),
@@ -5119,7 +5230,7 @@ async fn an_unusable_crl_never_takes_force() {
         "a candidate that never took force must not revoke the tunnels it was never \
          judged against"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
     assert_eq!(
         fence.trust_rechecks(),
         0,
@@ -5177,10 +5288,10 @@ async fn a_published_crl_refuses_the_peers_next_handshake() {
 /// only inside the signed-chain check — i.e. only once a candidate anchor has
 /// matched. So expiry wins over anchoring, and anchoring wins over revocation.
 ///
-/// `reuse_withdrawn` (issue #5583) is the one reason that is NOT a refusal —
-/// that tunnel's CONNECT would still be admitted, only without the reuse
-/// capability — so it sits after every gate that is one, and before the
-/// fail-closed arm.
+/// `reuse_withdrawn` (issue #5583) and `authenticated_stream_max_lifetime`
+/// (issue #7764) are the two reasons that are NOT refusals — that tunnel's
+/// peer would be admitted again by a fresh CONNECT — so they sit after every
+/// gate that is one, and before the fail-closed arm.
 #[test]
 fn the_revocation_reason_order_is_pinned() {
     // Read out of `ALL` rather than a handwritten copy of it. A copy silently
@@ -5204,6 +5315,7 @@ fn the_revocation_reason_order_is_pinned() {
             "peer_auth_transport",
             "relay_destination",
             "reuse_withdrawn",
+            "authenticated_stream_max_lifetime",
             "reevaluation_failed",
         ],
         "the closed `reason` set and its gate order are pinned by docs/mesh.md, \
@@ -5654,7 +5766,7 @@ async fn a_rebind_to_an_uncompilable_slot_keeps_the_accepted_anchors_in_force() 
     wait_for_no_live_tunnels(&fx.state).await;
     assert_eq!(
         revocation_counts(&fx.state),
-        [0, 0, 0, 2, 0, 0, 0, 0, 0],
+        [0, 0, 0, 2, 0, 0, 0, 0, 0, 0],
         "both tunnels are cut as `peer_revoked`, judged by slot A's anchors"
     );
     let refused = open_tunnel(&mut fx.sender).await.err();
@@ -5743,7 +5855,7 @@ async fn removing_the_enforced_records_readmits_the_peer() {
     fence.request_sweep();
     wait_for_settled_sweeps(&state).await;
     assert_eq!(tunnel.revoked_reason(), None);
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
 }
 
 /// The shared CRL policy is FULL-CHAIN, so revoking the ISSUING INTERMEDIATE
@@ -5790,7 +5902,7 @@ async fn revoking_the_issuing_intermediate_revokes_the_tunnel_and_the_handshake(
         "a revoked issuing CA revokes the leaves it signed, and it is a revocation rather \
          than a trust withdrawal: the chain still anchors in the root"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     assert!(
         !handshake_admits_chain(&verifier, &chain),
         "and the same record refuses the peer's next handshake"
@@ -5901,7 +6013,7 @@ async fn a_crl_that_ages_out_after_taking_force_fails_closed_on_the_next_revisio
         "an in-force CRL past its nextUpdate makes the chain un-judgeable; the fence fails \
          closed and must NOT file it as peer_expired, which describes the peer's own SVID"
     );
-    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 1]);
 }
 
 /// The datagram relay shares the credential gate with the byte-stream relay, so
@@ -5953,7 +6065,7 @@ async fn a_crl_revoking_the_peer_cuts_a_live_datagram_tunnel_and_refuses_its_ret
     wait_for_no_live_tunnels(&state).await;
     assert_eq!(
         revocation_counts(&state),
-        [0, 0, 0, 1, 0, 0, 0, 0, 0],
+        [0, 0, 0, 1, 0, 0, 0, 0, 0, 0],
         "the datagram relay honors the revocation exactly as the byte-stream relay does"
     );
 
@@ -6087,7 +6199,7 @@ async fn either_publication_order_leaves_one_set_in_force_on_both_surfaces() {
              install that runs after a publication must not leave the fence judging by an \
              empty list"
         );
-        assert_eq!(revocation_counts(&state), [0, 0, 0, 1, 0, 0, 0, 0, 0]);
+        assert_eq!(revocation_counts(&state), [0, 0, 0, 1, 0, 0, 0, 0, 0, 0]);
     }
 }
 
