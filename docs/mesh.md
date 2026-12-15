@@ -2015,6 +2015,16 @@ vocabulary — see the two tables below. Every matched delegation is counted
 **exactly once**, including the outcomes decided without contacting a provider
 (`provider_unbound` when no executor or no binding, `provider_conflict`,
 `unexecutable` for an L4 session), so a fail-closed denial is never invisible.
+One refusal comes before that point and is not counted here: a body over the
+generation's shared pre-`authorize` ceiling (the largest `maxRequestBytes`; with
+one provider, any body over its cap) is refused by the proxy's body buffer while
+it is read, before `mesh_authz` runs, so no delegation has matched yet. It is in
+no `ferrum_mesh_ext_authz_checks_total` series. The client gets the generic
+request-body refusal: `413` `{"error":"Request body exceeds maximum size"}`, or
+for gRPC an HTTP `200` with `grpc-status: 8` (`RESOURCE_EXHAUSTED`). On HTTP/1.1
+and HTTP/2 the transaction record carries `rejection_phase =
+"request_body_refused_before_authorize"`; on HTTP/3 only the request-status
+counters record it (see **Request body** above).
 No request body, credential header value, provider secret, or resolved provider
 URL is ever logged.
 
@@ -2035,7 +2045,7 @@ one:
 | `transport_error` | `transport_error`, `request_build_failed` | The check could not be completed on the wire, or could not be built at all. |
 | `response_refused` | `response_too_large`, `response_read_failed` | An allow response larger than the 64 KiB read bound, or one that could not be read. |
 | `body_unavailable` | `body_unavailable` | A body-inspecting provider had no body to inspect. A failed check `failOpen` may admit. |
-| `body_too_large` | `body_too_large` | The body exceeded the SELECTED provider's `maxRequestBytes`. The unconditional over-cap refusal. |
+| `body_too_large` | `body_too_large` | The body exceeded the SELECTED provider's `maxRequestBytes` but not the generation's shared body ceiling (a larger cap on another provider let it reach the check). The unconditional over-cap refusal. A body over the shared ceiling is refused `413` before the check and is not counted (above). |
 | `concurrency_exhausted` | `concurrency_exhausted` | The process-wide in-flight budget was full; refused immediately, never queued. |
 
 `body_unavailable` and `body_too_large` stay separate series on purpose:
