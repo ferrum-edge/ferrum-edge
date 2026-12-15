@@ -1823,15 +1823,24 @@ fn a_record_expired_before_the_dial_does_not_bound_a_pooled_mesh_connection() {
     );
     assert_eq!(bound, bound_of(live));
 
-    // A record that expires AFTER the dial started still bounds it, even if
-    // it is already past `nextUpdate` by the time the bound is computed.
-    let soon = whole_second(TimeDuration::seconds(30));
+    // A record that expires AFTER the dial started still bounds it, even
+    // though it is already past `nextUpdate` when the bound is computed: the
+    // filter is the dial start, never the time the handshake completed.
+    let lapsed = whole_second(-TimeDuration::seconds(30));
     let bound = pool_crl_bound(
-        vec![crl_until(&pki.intermediate_a_issuer, soon)],
+        vec![crl_until(&pki.intermediate_a_issuer, lapsed)],
         &chain,
-        dial_started,
+        lapsed - TimeDuration::seconds(5),
     );
-    assert_eq!(bound, bound_of(soon));
+    assert_eq!(bound, bound_of(lapsed));
+    // Dial start exactly at `nextUpdate`: webpki already refuses then, so the
+    // record cannot have been enforced for a chain that verified.
+    let bound = pool_crl_bound(
+        vec![crl_until(&pki.intermediate_a_issuer, lapsed)],
+        &chain,
+        lapsed,
+    );
+    assert_eq!(bound, u64::MAX);
 }
 
 /// No CRL that could police the chain leaves the connection unbounded by
