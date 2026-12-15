@@ -6920,14 +6920,55 @@ async fn wait_for_backend_holding_stalled_stream(backend: &ScriptedH2Backend) {
     }
 }
 
-/// The named proxy's breaker entry. Fails the test when the admin metrics list
-/// no breaker for the proxy: every caller has already sent a request through
-/// it, which creates the breaker.
+/// A `/admin/metrics` snapshot built after this call started.
+///
+/// The gateway serves one cached metrics body for five seconds
+/// (`METRICS_CACHE_TTL` in `src/admin/mod.rs`, answered with `X-Cache: hit`),
+/// so a read shortly after an earlier one shows the breaker as it was at that
+/// earlier read: a "state unchanged" assertion would pass whatever the gateway
+/// did, and a "state changed" one would fail. Poll until the gateway builds a
+/// fresh snapshot (`X-Cache: miss`).
+async fn fresh_admin_metrics(harness: &GatewayHarness) -> Value {
+    let client = reqwest::Client::builder()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .expect("admin client");
+    let url = harness.admin_url("/admin/metrics");
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let response = client
+            .get(&url)
+            .header("Authorization", harness.admin_auth_header())
+            .send()
+            .await
+            .expect("admin metrics");
+        assert!(
+            response.status().is_success(),
+            "GET /admin/metrics answered {}",
+            response.status()
+        );
+        let fresh = response
+            .headers()
+            .get("x-cache")
+            .is_some_and(|value| value == "miss");
+        let metrics: Value = response.json().await.expect("admin metrics JSON");
+        if fresh {
+            return metrics;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/admin/metrics never served a fresh snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// The named proxy's breaker entry, from a fresh metrics snapshot (see
+/// [`fresh_admin_metrics`]). Fails the test when the admin metrics list no
+/// breaker for the proxy: every caller has already sent a request through it,
+/// which creates the breaker.
 async fn proxy_breaker_entry(harness: &GatewayHarness, proxy_id: &str) -> Value {
-    let metrics = harness
-        .get_admin_json("/admin/metrics")
-        .await
-        .expect("admin metrics");
+    let metrics = fresh_admin_metrics(harness).await;
     metrics["circuit_breakers"]
         .as_array()
         .expect("admin metrics must carry a circuit_breakers array")

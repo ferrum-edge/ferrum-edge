@@ -410,6 +410,42 @@ where
     }
 }
 
+/// Read one HTTP/1.1 response from a raw client socket: its head plus the
+/// `Content-Length` body (the head alone when it declares no length). Unlike
+/// `read_to_end`, it does not wait for the gateway to close the connection.
+/// Panics when the connection ends before a complete response.
+async fn read_one_http1_response(stream: &mut tokio::net::TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 1024];
+    loop {
+        if let Some(head_end) = buf.windows(4).position(|window| window == b"\r\n\r\n") {
+            let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("content-length") {
+                        value.trim().parse::<usize>().ok()
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(0);
+            let end = head_end + 4 + content_length;
+            if buf.len() >= end {
+                return String::from_utf8_lossy(&buf[..end]).into_owned();
+            }
+        }
+        let read = stream.read(&mut chunk).await.unwrap();
+        assert!(
+            read > 0,
+            "connection closed before a complete response: {:?}",
+            String::from_utf8_lossy(&buf)
+        );
+        buf.extend_from_slice(&chunk[..read]);
+    }
+}
+
 /// A healthy backend that, like most real servers, reads the complete request
 /// body (`Content-Length` or chunked) before it answers `200`. A request for
 /// `/fail` is answered `503` instead, after its body: the stall tests use it to
@@ -580,12 +616,17 @@ async fn stalled_streaming_upload_does_not_open_the_circuit_breaker() {
             )
             .await
             .unwrap();
-        let mut response = Vec::new();
-        tokio::time::timeout(Duration::from_secs(10), stalled.read_to_end(&mut response))
-            .await
-            .expect("stalled upload should receive a bounded response")
-            .unwrap();
-        let response = String::from_utf8_lossy(&response);
+        // Read the one response, not to EOF: without an upload pump the
+        // backend transport still owns the unfinished client body after the
+        // response is written, so the frontend connection can stay open until
+        // the client closes it (the same on main before this change).
+        let response = tokio::time::timeout(
+            Duration::from_secs(10),
+            read_one_http1_response(&mut stalled),
+        )
+        .await
+        .expect("stalled upload should receive a bounded response");
+        drop(stalled);
         assert!(
             response.starts_with("HTTP/1.1 408"),
             "direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}: a client-stalled upload is the client's timeout, got: {response}"
@@ -1134,22 +1175,48 @@ async fn drive_breaker_to_half_open(
 }
 
 /// The named proxy's breaker state and closed-state failure streak
-/// (`failure_count`) as the admin metrics report them. Fails when the metrics
-/// list no breaker for the proxy.
+/// (`failure_count`) as the admin metrics report them, from a snapshot built
+/// after this call started. Fails when the metrics list no breaker for the
+/// proxy.
+///
+/// The gateway serves one cached `/admin/metrics` body for five seconds
+/// (`METRICS_CACHE_TTL` in `src/admin/mod.rs`, answered with `X-Cache: hit`),
+/// so a read shortly after an earlier one would show the streak as it was at
+/// that earlier read and a "streak unchanged" assertion would pass whatever
+/// the gateway did. Poll until the gateway builds a fresh snapshot
+/// (`X-Cache: miss`).
 async fn breaker_streak(
     client: &reqwest::Client,
     gateway: &TestGateway,
     proxy_id: &str,
 ) -> (String, u64) {
-    let metrics: serde_json::Value = client
-        .get(gateway.admin_url("/admin/metrics"))
-        .header("Authorization", gateway.auth_header())
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let metrics: serde_json::Value = loop {
+        let response = client
+            .get(gateway.admin_url("/admin/metrics"))
+            .header("Authorization", gateway.auth_header())
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "GET /admin/metrics answered {}",
+            response.status()
+        );
+        let fresh = response
+            .headers()
+            .get("x-cache")
+            .is_some_and(|value| value == "miss");
+        let metrics: serde_json::Value = response.json().await.unwrap();
+        if fresh {
+            break metrics;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "/admin/metrics never served a fresh snapshot"
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    };
     let entry = metrics["circuit_breakers"]
         .as_array()
         .expect("admin metrics must carry a circuit_breakers array")
