@@ -4145,7 +4145,7 @@ async fn handle_h3_request(
                     grpc_web_response_content_type,
                     StatusCode::NOT_FOUND,
                     r#"{"error":"Not Found"}"#,
-                    crate::proxy::grpc_proxy::grpc_status::NOT_FOUND,
+                    H3_ROUTE_MISS_GRPC_STATUS,
                     "Not Found",
                 )
                 .await
@@ -20886,8 +20886,14 @@ async fn send_h3_error_flavor_aware_with_policy_and_recv_halt(
     write.await
 }
 
-/// The ordinary route-miss response with global correlation echoes. Preserve
-/// native gRPC's NOT_FOUND and gRPC-Web's body-framed error signalling.
+/// gRPC status of an H3 route miss: the shared gateway-authored `404` mapping,
+/// `UNIMPLEMENTED`, as on HTTP/1.1 and HTTP/2 (official HTTP to gRPC table and
+/// Gateway API `GRPCExactMethodMatching`; #7825).
+const H3_ROUTE_MISS_GRPC_STATUS: u32 = crate::proxy::grpc_proxy::grpc_status::UNIMPLEMENTED;
+
+/// The ordinary route-miss response with global correlation echoes. Keeps
+/// native gRPC's trailers-only `UNIMPLEMENTED` and gRPC-Web's body-framed
+/// error signalling.
 async fn send_h3_unrouted_response(
     stream: &mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
     flavor: HttpFlavor,
@@ -20897,7 +20903,7 @@ async fn send_h3_unrouted_response(
     if let Some(content_type) = grpc_web_response_content_type {
         let mut translated = crate::plugins::grpc_web::error_response_for_content_type(
             content_type,
-            crate::proxy::grpc_proxy::grpc_status::NOT_FOUND,
+            H3_ROUTE_MISS_GRPC_STATUS,
             "Not Found",
         );
         crate::proxy::finalize_grpc_web_error_response_headers(
@@ -20918,7 +20924,7 @@ async fn send_h3_unrouted_response(
     if matches!(flavor, HttpFlavor::Grpc) {
         crate::proxy::grpc_proxy::finalize_grpc_error_response_headers(
             &mut headers,
-            crate::proxy::grpc_proxy::grpc_status::NOT_FOUND,
+            H3_ROUTE_MISS_GRPC_STATUS,
             "Not Found",
             &[],
         );
