@@ -3031,6 +3031,26 @@ async fn response_rejection_replaces_a_recorded_grpc_status() {
         Some("7")
     );
 
+    // The gRPC-Web writer strips a `grpc-status` header, so the body trailer
+    // frame the client receives wins over a header claiming success.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    let frame = build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "7".to_string(),
+    )]));
+    let headers = HashMap::from([
+        (
+            "content-type".to_string(),
+            "application/grpc-web+proto".to_string(),
+        ),
+        ("grpc-status".to_string(), "0".to_string()),
+    ]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, frame, headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("7")
+    );
+
     // A trailers-only rejection carries the status in its headers.
     let mut ctx = create_grpc_web_context("application/grpc-web");
     ctx.metadata

@@ -29406,19 +29406,44 @@ fn rebuild_plugin_rejection_response_headers(
 /// A response-phase plugin rejection replaces a response whose gRPC status
 /// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
 /// trailer frame's status, #8060). That status describes a response the client
-/// no longer receives, so drop it and record the rejection's own: a
-/// trailers-only `grpc-status` header, else the final trailer frame of a
-/// gRPC-Web body. A rejection with neither leaves the status unrecorded for the
-/// later buffered recorders, never the replaced response's.
-fn record_response_rejection_grpc_status<MS: std::hash::BuildHasher>(
+/// no longer receives, so it is dropped as soon as the rejection is selected.
+fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
-    response_headers: &HashMap<String, String>,
-    body: &[u8],
 ) {
     metadata.remove("grpc_status");
     metadata.remove("grpc_message");
     metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
-    if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers) {
+}
+
+/// Record the gRPC status the FINAL rejection carries, after every reject-path
+/// hook has run, so logs and metrics follow what the client receives. A
+/// gRPC-Web body's final trailer frame is authoritative over a `grpc-status`
+/// header (the gRPC-Web writer strips that header); otherwise a trailers-only
+/// `grpc-status` header names it. A rejection that names neither keeps
+/// whatever the reject-path hooks recorded (none, unless a gateway terminal
+/// replaced it).
+fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    let already_recorded = |metadata: &HashMap<String, String, MS>, grpc_status: u32| {
+        metadata
+            .get("grpc_status")
+            .is_some_and(|recorded| recorded.parse::<u32>().ok() == Some(grpc_status))
+    };
+    if let Some(grpc_status) =
+        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
+            .and_then(crate::plugins::grpc_web::PassthroughGrpcStatus::status)
+    {
+        // A terminal that already recorded this status (with its message)
+        // keeps its record.
+        if !already_recorded(metadata, grpc_status) {
+            insert_grpc_error_metadata(metadata, grpc_status, "");
+        }
+    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers)
+        && !already_recorded(metadata, grpc_status)
+    {
         insert_grpc_error_metadata(
             metadata,
             grpc_status,
@@ -29427,10 +29452,6 @@ fn record_response_rejection_grpc_status<MS: std::hash::BuildHasher>(
                 .map(String::as_str)
                 .unwrap_or(""),
         );
-    } else if let Some(outcome) =
-        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
-    {
-        outcome.record(metadata);
     }
 }
 
@@ -29443,7 +29464,7 @@ pub(crate) async fn apply_plugin_rejection_response(
 ) -> Bytes {
     let mut body =
         rebuild_plugin_rejection_response_headers(ctx, response_status, response_headers, reject);
-    record_response_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
+    clear_replaced_response_grpc_status(&mut ctx.metadata);
     // Seed, then re-assert over the final map, the `WWW-Authenticate`
     // guarantee for a gateway `401` (issue #6774); see
     // `apply_reject_after_proxy_and_synthetic_body_hooks`.
@@ -29457,6 +29478,7 @@ pub(crate) async fn apply_plugin_rejection_response(
     )
     .await;
     ensure_unauthorized_response_challenge(plugins, ctx, *response_status, response_headers);
+    record_final_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
     body
 }
 
