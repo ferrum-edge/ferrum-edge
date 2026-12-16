@@ -363,7 +363,7 @@ fn root_store_for(gateway: &InjectorGateway) -> rustls::RootCertStore {
 }
 
 fn install_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 }
 
 /// Open a TLS connection offering exactly `alpn` and return the negotiated

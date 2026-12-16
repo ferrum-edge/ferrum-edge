@@ -119,7 +119,7 @@ async fn start_https_echo_on(
             .filter_map(|r| r.ok())
             .collect();
         let pk = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap();
@@ -131,7 +131,7 @@ async fn start_https_echo_on(
             roots.add_parsable_certificates(ca_certs);
             let v = rustls::server::WebPkiClientVerifier::builder_with_provider(
                 Arc::new(roots),
-                Arc::new(rustls::crypto::ring::default_provider()),
+                Arc::new(crate::ring_provider::provider()),
             )
             .build()
             .unwrap();
@@ -1094,7 +1094,7 @@ plugin_configs: []
         .filter_map(|r| r.ok())
         .collect();
     let key = PrivateKeyDer::from_pem_slice(cli.key_pem.as_bytes()).unwrap();
-    let prov = rustls::crypto::ring::default_provider();
+    let prov = crate::ring_provider::provider();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(prov))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -1175,7 +1175,7 @@ plugin_configs: []
     )
     .await;
     let pp = ports.proxy_https; // stream listen port
-    let prov = rustls::crypto::ring::default_provider();
+    let prov = crate::ring_provider::provider();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(prov))
         .with_safe_default_protocol_versions()
         .unwrap()

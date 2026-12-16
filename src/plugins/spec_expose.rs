@@ -52,7 +52,6 @@
 use arc_swap::ArcSwap;
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::header::HeaderValue;
 use serde_json::{Value, json};
 use std::borrow::Cow;
 use std::collections::HashMap;
@@ -315,7 +314,7 @@ impl SpecExpose {
                             .to_string(),
                     );
                 }
-                HeaderValue::from_str(trimmed).map_err(|_| {
+                crate::util::http_headers::header_value_from_text(trimmed).map_err(|_| {
                     "spec_expose: `content_type` contains characters not permitted in HTTP header values"
                         .to_string()
                 })?;

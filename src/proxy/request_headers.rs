@@ -10,7 +10,7 @@
 //! ("passthrough").
 //!
 //! [`raw_request_headers_passthrough_eligible`] defines that shape: every
-//! name occurs once, every value is UTF-8 that `HeaderValue::from_str`
+//! name occurs once, every value is UTF-8 that `header_value_from_text`
 //! accepts unchanged, and no name is a reserved gateway assertion. For such a
 //! block the materialized map is exactly `{name: value}` per wire field, plus
 //! the `:authority` → `Host` backfill and the re-asserted `X-Ferrum-Hops`
@@ -63,7 +63,7 @@ impl RequestHeaderLookup for RequestHeaders<'_> {
 /// that are not UTF-8 and reserved gateway-assertion names, the hop
 /// re-assertion drops backend-equivalent spellings of `X-Ferrum-Hops` such as
 /// `x_ferrum_hops`, and the outbound builders drop values
-/// `HeaderValue::from_str` refuses. A block needing any of that stays on the
+/// `header_value_from_text` refuses. A block needing any of that stays on the
 /// materialized path, so passthrough never has to reproduce those rules.
 pub(crate) fn raw_request_headers_passthrough_eligible(raw: &HeaderMap) -> bool {
     raw.len() == raw.keys_len()
@@ -77,7 +77,7 @@ pub(crate) fn raw_request_headers_passthrough_eligible(raw: &HeaderMap) -> bool 
 }
 
 /// `value` decodes as UTF-8 (so materialization keeps it) and every byte is
-/// one `HeaderValue::from_str` accepts (so the outbound rebuild keeps it
+/// one `header_value_from_text` accepts (so the outbound rebuild keeps it
 /// byte-for-byte).
 fn value_forwards_unchanged(value: &HeaderValue) -> bool {
     let bytes = value.as_bytes();
@@ -119,7 +119,7 @@ impl RequestHeaderPassthrough {
         }
         let host_backfill = match authority {
             Some(authority) if !raw.contains_key(http::header::HOST) => {
-                let value = HeaderValue::from_str(authority).ok()?;
+                let value = crate::util::http_headers::header_value_from_text(authority).ok()?;
                 if !value_forwards_unchanged(&value) {
                     return None;
                 }
@@ -167,7 +167,7 @@ impl RequestHeaderPassthrough {
         ];
         for (name, val) in pairs {
             if let Some(val) = val {
-                let Ok(header_val) = HeaderValue::from_str(val) else {
+                let Ok(header_val) = crate::util::http_headers::header_value_from_text(val) else {
                     return false;
                 };
                 if !value_forwards_unchanged(&header_val) {

@@ -26,7 +26,7 @@
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -2183,7 +2183,7 @@ fn parse_custom_headers(
                 "otel_tracing: `headers` key {key:?} must be a string value"
             ));
         };
-        if HeaderValue::from_str(value).is_err() {
+        if crate::util::http_headers::header_value_from_text(value).is_err() {
             return Err(format!(
                 "otel_tracing: `headers` key {key:?} contains characters not permitted in HTTP header values"
             ));
@@ -2597,11 +2597,11 @@ async fn deliver_trace_payload(
         }
 
         if let Some(auth) = &cfg.authorization {
-            req = req.header("Authorization", auth);
+            req = req.header("Authorization", auth.as_bytes());
         }
 
         for (key, value) in &cfg.custom_headers {
-            req = req.header(key.as_str(), value.as_str());
+            req = req.header(key.as_str(), value.as_bytes());
         }
 
         match cfg
@@ -3438,7 +3438,7 @@ fn parse_authorization(config: &Value) -> Result<Option<String>, String> {
     let Some(value) = optional_string_config(config, "authorization")? else {
         return Ok(None);
     };
-    if HeaderValue::from_str(&value).is_err() {
+    if crate::util::http_headers::header_value_from_text(&value).is_err() {
         return Err(INVALID_AUTHORIZATION_ERROR.to_string());
     }
     Ok(Some(value))

@@ -130,7 +130,7 @@ impl QuicRefuser {
         }
         let key = PrivateKeyDer::from_pem_slice(tls.key_pem.as_bytes())?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut server_tls_config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
             .with_no_client_auth()

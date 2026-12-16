@@ -335,7 +335,10 @@ interchangeable:
 Same-kind behavior is unchanged: two HTTPRoutes (or two GRPCRoutes) sharing a
 `(hostname, listen path, listen_port)` still collapse into one ordered
 dispatch-rule list, and only claim-for-claim collisions are resolved as
-conflicts.
+conflicts. A claim is identified by its resolved listener, hostname, path and
+match, not by the parentRef spelling: a whole-Gateway reference and a
+`sectionName` reference that make the same match on the same listener collide,
+and the older route keeps it (issue #7845).
 
 ### Fail-closed match shapes
 
@@ -413,6 +416,21 @@ distinguishable both in the route table and on the wire:
   sockets. Two same-protocol listeners such as `:80` and `:8080` therefore both
   serve, and each request matches only the route attached to the listener it
   arrived on.
+- A route attaches to every listener its parentRef selects, and each listener
+  materializes it with **that listener's own** effective hostnames (the route
+  hostnames intersected with the listener hostname). A hostless route on a
+  Gateway with a hostname-less `plain` listener and a hostnamed `https`
+  listener is served on both: any host on `plain`, the listener hostname on
+  `https`. Each of those per-listener claims is arbitrated like any other
+  route claim (next item), so a hostnamed claim that overlaps another route on
+  the same path and port loses or wins on its own, and never takes the rest of
+  the configuration down. Where the route's catch-all claim and a hostnamed
+  claim would share one port, the single catch-all proxy serves both listeners
+  on that socket. That hostnamed claim has no arbitration weight of its own: it
+  cannot take the listener, hostname or path from another route, nor lose
+  them while the catch-all proxy keeps answering for it. If the catch-all
+  claim is refused or loses arbitration, the hostnamed listener's claim on
+  that port goes with it and is reported `Conflicted` too (issue #7845).
 - Two routes that share `(hostname, listen path)` on **different** listeners
   validate and serve independently. Routes whose hosts overlap on the same
   listen path and port in one serving namespace (one data-plane route table)

@@ -27,8 +27,7 @@ fn test_tcp_logging_keeps_last_known_good_on_invalid_candidates() {
 /// #74), which requires an installed crypto provider — normally done in
 /// `main.rs` at startup.
 fn ensure_crypto_provider() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 /// Build a `PluginHttpClient` that advertises `ca_path` as its TLS CA bundle.
@@ -1176,14 +1175,13 @@ fn tls_collector() -> (tokio_rustls::TlsAcceptor, tempfile::TempDir, String) {
         .collect::<Result<Vec<_>, _>>()
         .expect("leaf chain");
     let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).expect("leaf key");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("server config");
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
     let acceptor = TlsAcceptor::from(Arc::new(server_config));
     let ca_path = ca_path.to_str().expect("utf-8 path").to_string();
     (acceptor, dir, ca_path)

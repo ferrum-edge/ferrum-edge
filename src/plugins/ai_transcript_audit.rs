@@ -8630,7 +8630,7 @@ fn bool_str(value: bool) -> String {
 
 /// Whether every byte of `text` is legal inside an HTTP header value
 /// (visible ASCII, space, or HTAB, plus obs-text). Rejects the CR/LF/NUL and
-/// other control bytes that would make `HeaderValue::from_str` fail, so a
+/// other control bytes that would make `header_value_from_text` fail, so a
 /// literal template segment can be validated at config parse independently of
 /// the (unknown) secret bytes.
 fn is_header_value_safe(text: &str) -> bool {
@@ -8774,7 +8774,7 @@ fn materialize_sink_headers(
                 spec.display_name
             ));
         }
-        let mut header_value = HeaderValue::from_str(&value).map_err(|_| {
+        let mut header_value = crate::util::http_headers::header_value_from_text(&value).map_err(|_| {
             format!(
                 "ai_transcript_audit: `sink.custom_headers` key {:?} materialized to a value that is \
                  not a valid HTTP header",

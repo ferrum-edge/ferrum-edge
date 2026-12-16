@@ -748,31 +748,37 @@ async fn a_grant_changes_only_the_routes_naming_its_target_on_a_node_waypoint() 
 
 /// Review F3 (round 5): the remote-cluster endpoints of the target Service,
 /// which share the destination workloads' identity, keep backing its ordinary
-/// Sidecar route through the east-west gateway when a grant adds the local
-/// destination workloads for the authorized route.
+/// Sidecar route through the east-west gateway when a grant is added, and the
+/// ordinary route's targets are exactly those it has without the grant (the
+/// local Pod comes from the Sidecar egress import, issue #7859).
 #[test]
 fn a_grant_keeps_the_remote_endpoints_of_the_ordinary_route() {
     for with_entry in [true, false] {
-        let granted = data_plane(&fixture(true, with_entry), &sidecar_runtime());
-        let ordinary = granted
-            .upstreams
-            .iter()
-            .find(|upstream| upstream.id == "__mesh-out-upstream-other-ratings-8080")
-            .expect("the ordinary Service upstream");
-        assert!(
-            ordinary
+        let ordinary_targets = |granted: bool| {
+            let prepared = data_plane(&fixture(granted, with_entry), &sidecar_runtime());
+            let mut targets: Vec<String> = prepared
+                .upstreams
+                .iter()
+                .find(|upstream| upstream.id == "__mesh-out-upstream-other-ratings-8080")
+                .expect("the ordinary Service upstream")
                 .targets
                 .iter()
-                .any(|target| target.host == "203.0.113.10"),
-            "entry={with_entry}: the remote failover target stays: {:?}",
-            ordinary.targets
+                .map(|target| format!("{}:{}", target.host, target.port))
+                .collect();
+            targets.sort_unstable();
+            targets
+        };
+        let granted = ordinary_targets(true);
+        assert!(
+            granted
+                .iter()
+                .any(|target| target.starts_with("203.0.113.10:")),
+            "entry={with_entry}: the remote failover target stays: {granted:?}"
         );
-        assert!(
-            !ordinary
-                .targets
-                .iter()
-                .any(|target| target.host == "10.0.1.12"),
-            "entry={with_entry}: the grant-only destination workload never backs it"
+        assert_eq!(
+            granted,
+            ordinary_targets(false),
+            "entry={with_entry}: the grant never changes the ordinary route's backends"
         );
     }
 }

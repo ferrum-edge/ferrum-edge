@@ -270,7 +270,7 @@ fn xff_raw_header_table_matches_downstream_walk_across_all_protocols() {
             case.label
         );
         assert!(
-            HeaderValue::from_str(&outbound_xff).is_ok(),
+            ferrum_edge::util::http_headers::header_value_from_text(&outbound_xff).is_ok(),
             "[{}] outbound XFF must always be a valid wire HeaderValue: {:?}",
             case.label,
             outbound_xff

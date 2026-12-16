@@ -259,6 +259,7 @@ fn capp_subscribe_request(namespace: &str) -> MeshSubscribeRequest {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     }
 }
 

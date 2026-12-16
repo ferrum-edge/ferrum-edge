@@ -35,7 +35,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
@@ -373,7 +373,7 @@ fn parse_header_trigger_value(value: &str) -> Result<String, String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    HeaderValue::from_str(value).map_err(|_| {
+    crate::util::http_headers::header_value_from_text(value).map_err(|_| {
         "request_termination: `trigger.header_value` contains characters not permitted in an \
          HTTP field value (control characters other than horizontal tab); the trigger could \
          never match"

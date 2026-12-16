@@ -2,6 +2,36 @@
 
 use std::collections::HashMap;
 
+/// Build a header value from text: the one way Ferrum turns a `str` into a
+/// [`http::HeaderValue`].
+///
+/// Accepts HTAB, SP through `~`, and obs-text (`0x80..=0xFF`, which is how a
+/// UTF-8 value such as `café` reaches the wire byte for byte). Refuses NUL, CR,
+/// LF, the other C0 controls, and DEL. That is the set RFC 9110 §5.5 allows in
+/// a field value, and the set `HeaderValue::from_str` accepted through http
+/// 1.5.
+///
+/// http 1.6 narrowed every string conversion (`HeaderValue::from_str`,
+/// `str::parse`, `TryFrom<&str>` / `TryFrom<String>`, and therefore
+/// `RequestBuilder::header(name, &str)` in reqwest and http) to visible ASCII,
+/// while the byte constructors kept the RFC set. Ferrum forwards client and
+/// backend field values it received, and admits operator-configured values,
+/// with obs-text intact, so every site builds through this function (or, for a
+/// `header(name, value)` builder, passes `value.as_bytes()`), and its
+/// validators and builders keep agreeing whatever a later http release does to
+/// the string conversions. Issue #8064; `tests/unit/util/http_header_value_tests.rs`
+/// pins both the accepted set and the absence of the string conversions under
+/// `src/`.
+///
+/// A value with obs-text has no `HeaderValue::to_str()` view; read such a value
+/// with `as_bytes()`.
+#[inline]
+pub fn header_value_from_text(
+    value: &str,
+) -> Result<http::HeaderValue, http::header::InvalidHeaderValue> {
+    http::HeaderValue::from_bytes(value.as_bytes())
+}
+
 /// Parse an explicit HTTP authority port using the RFC digit grammar.
 /// Return its numeric value so routing and policy use one decimal spelling.
 pub(crate) fn parse_authority_port(port: &str) -> Option<u16> {

@@ -52,7 +52,7 @@ use rustls::{ClientConfig, ClientConnection};
 
 /// Produce a real ClientHello for a client restricted to `versions`.
 fn client_hello_for(versions: &[&'static rustls::SupportedProtocolVersion]) -> Vec<u8> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let config = ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(versions)
         .expect("requested protocol versions are supported")
@@ -645,7 +645,7 @@ fn test_acceptor() -> tokio_rustls::TlsAcceptor {
     let private_key =
         PrivateKeyDer::from_pem_slice(key.serialize_pem().as_bytes()).expect("parse test leaf key");
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("test TLS protocol versions")

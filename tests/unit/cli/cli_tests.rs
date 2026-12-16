@@ -1632,14 +1632,13 @@ fn run_health_against_tls_response(response: &[u8]) -> Result<(), String> {
         .expect("parse certificate");
     let key_pem = key_pair.serialize_pem();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse private key");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("default protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certificate_chain, private_key)
-    .expect("configure TLS server certificate");
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("default protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certificate_chain, private_key)
+            .expect("configure TLS server certificate");
 
     let listener = TcpListener::bind(SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0))
         .expect("loopback should be available for CLI health TLS tests");

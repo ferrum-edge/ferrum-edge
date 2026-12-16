@@ -666,7 +666,7 @@ impl ApprovalConfig {
                 ApprovalHeaderValue::SecretEnv(env_name) => {
                     let secret = resolve_plugin_secret_env(APPROVAL_HEADERS_FIELD, env_name)?;
                     let mut value =
-                        reqwest::header::HeaderValue::from_str(&secret).map_err(|_| {
+                        crate::util::http_headers::header_value_from_text(&secret).map_err(|_| {
                             format!(
                                 "{APPROVAL_HEADERS_FIELD} secret for `{}` is not a valid HTTP header value",
                                 header.name
@@ -9087,7 +9087,7 @@ fn parse_approval_headers(
                 ApprovalHeaderValue::SecretEnv(env_name.to_string())
             }
             None => {
-                let mut value = reqwest::header::HeaderValue::from_str(raw).map_err(|_| {
+                let mut value = crate::util::http_headers::header_value_from_text(raw).map_err(|_| {
                     format!("{APPROVAL_HEADERS_FIELD} value for {key:?} is not a valid HTTP header value")
                 })?;
                 value.set_sensitive(true);

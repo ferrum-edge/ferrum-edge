@@ -1101,7 +1101,7 @@ async fn an_http_to_https_class_flip_retires_the_plaintext_accept_loops_first() 
     use ferrum_edge::proxy::ProxyState;
     use ferrum_edge::proxy::gateway_listener::{GatewayListenerManager, GatewayListenerTls};
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (backend, _b) = start_body_backend(b"listener-a").await;
 
     // Ports lost to a parallel test are never offered again: a retry on the
@@ -1232,7 +1232,7 @@ fn self_signed_server_config() -> std::sync::Arc<rustls::ServerConfig> {
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("read private key");
     std::sync::Arc::new(
         rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-            rustls::crypto::ring::default_provider(),
+            crate::ring_provider::provider(),
         ))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
@@ -1346,7 +1346,7 @@ async fn start_unreconciled_reload_harness(
     use ferrum_edge::proxy::gateway_listener::{GatewayListenerManager, GatewayListenerTls};
 
     if frontend_tls {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     }
     let mut used_ports: Vec<u16> = Vec::new();
     for attempt in 1..=GATEWAY_LISTENER_STARTUP_ATTEMPTS {
@@ -1623,7 +1623,7 @@ async fn class_flip_fails_closed_on_the_old_socket_before_reconcile() {
 /// `GET /api/x` over TLS with `Connection: close`, as `(status, body)`.
 async fn https_get(port: u16, path: &str) -> (u16, String) {
     let mut config = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::ring_provider::provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("protocol versions")

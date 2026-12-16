@@ -86,7 +86,7 @@ fn materialize_request(
     for &(name, value) in fields {
         raw.append(
             HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     ctx.set_raw_headers(raw);

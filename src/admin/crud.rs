@@ -3334,8 +3334,9 @@ pub(crate) async fn handle_get<R: AdminResource>(
                 if R::SUPPORTS_IF_MATCH
                     && key_tier == AdminKeyTier::Primary
                     && let Some(tag) = current_etag(state, &resource)
-                    && let Ok(value) =
-                        hyper::header::HeaderValue::from_str(&preconditions::quoted(&tag))
+                    && let Ok(value) = crate::util::http_headers::header_value_from_text(
+                        &preconditions::quoted(&tag),
+                    )
                 {
                     response.headers_mut().insert(hyper::header::ETAG, value);
                 }

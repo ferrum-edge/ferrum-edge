@@ -3657,7 +3657,10 @@ async fn test_terminate_forwards_safe_headers_and_preserves_repeated_cookies() {
                 .insert_header("x-function-internal", "must-strip")
                 .insert_header("x-amz-request-id", "provider-control")
                 .insert_header("x-api-key", "response-secret")
-                .insert_header("content-disposition", "attachment; filename=\"résumé.pdf\"")
+                .insert_header(
+                    "content-disposition",
+                    "attachment; filename=\"résumé.pdf\"".as_bytes(),
+                )
                 .append_header("set-cookie", "a=1; Path=/")
                 .append_header("set-cookie", "b=2; Path=/"),
         )

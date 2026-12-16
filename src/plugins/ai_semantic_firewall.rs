@@ -2052,7 +2052,7 @@ impl FirewallEngine {
                     })
                 })
                 .await?;
-            request = request.header(provider.auth_header.as_str(), authorization.as_str());
+            request = request.header(provider.auth_header.as_str(), authorization.as_bytes());
         }
         // An embedding endpoint that resolves back to the gateway is refused at
         // the proxy hop limit like a looping route (issue #6128). The shared

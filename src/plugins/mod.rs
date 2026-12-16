@@ -3278,6 +3278,13 @@ pub struct RequestContext {
     /// `WWW-Authenticate` challenge guarantee (issue #6774) — skip such a
     /// response. Kept private so request metadata cannot forge it.
     pub(crate) origin_rejection: std::sync::OnceLock<()>,
+    /// Set when a backend dispatcher released this request's unfinished
+    /// streaming upload because it left the attempt before the backend
+    /// answered (issue #8062). The gateway will not read the rest of the
+    /// body, so the HTTP/1.1 frontend marks its response `Connection: close`
+    /// (RFC 9112 §9.6) and the connection ends after it. Noted through
+    /// `&self` by the dispatcher.
+    pub(crate) client_upload_released: std::sync::OnceLock<()>,
     /// Set when gateway policy replaced the response this request was about
     /// to send — a body-policy, size, representation, header-policy, or
     /// `after_proxy` rejection — so an origin short-circuit that was replaced
@@ -4199,10 +4206,16 @@ pub(crate) struct PluginRequestState {
     /// backend-equivalence class to at most the one `wire_name: value` entry;
     /// a trigger-skipped owner never writes here.
     pub(crate) request_assertion_state: Vec<(String, Option<(String, String)>)>,
-    /// Set by the `grpc_web` translation owner's own `before_proxy` once it
-    /// rewrote this request to native gRPC. A request whose final outbound
-    /// `content-type` is gRPC-Web without this marker was not translated.
+    /// Set by the `grpc_web` translation owner once it claimed translation
+    /// ownership in `on_request_received` (and confirmed in `before_proxy`).
+    /// Typed request state, never metadata (#7811).
     pub(crate) grpc_web_translated: bool,
+    /// Process-unique instance id of the `grpc_web` plugin that claimed
+    /// translation ownership for this request in `on_request_received`. Kept in
+    /// typed request state so clearing plugin-writable `ctx.metadata` cannot
+    /// cause the owner's `before_proxy`, request decode, or final validation
+    /// hooks to skip while `grpc_web_translated` remains `true` (#7811).
+    pub(crate) grpc_web_owner_instance_id: Option<u64>,
     /// Digests of credential-bearing query parameters that were present before
     /// authentication and request transformation. Kept outside public metadata
     /// so neither reusable credentials nor correlatable digests enter logs.
@@ -4765,6 +4778,18 @@ impl RequestContext {
         let _ = self.origin_rejection.set(());
     }
 
+    /// Record that a backend dispatcher released this request's unfinished
+    /// streaming upload (issue #8062).
+    pub(crate) fn note_client_upload_released(&self) {
+        let _ = self.client_upload_released.set(());
+    }
+
+    /// Whether this request's client upload was released unread, so an
+    /// HTTP/1.1 connection must close after the response.
+    pub(crate) fn client_upload_released(&self) -> bool {
+        self.client_upload_released.get().is_some()
+    }
+
     /// Whether the response this request is about to send was authored by an
     /// origin (a replayed or relayed backend, provider, or function response)
     /// rather than by the gateway: an origin short-circuit that no gateway
@@ -5119,6 +5144,7 @@ impl RequestContext {
             response_presentation_policy_digest: None,
             serverless_terminate_response: false,
             origin_rejection: std::sync::OnceLock::new(),
+            client_upload_released: std::sync::OnceLock::new(),
             gateway_response_replacement: std::sync::OnceLock::new(),
             reauthentication_challenge: None,
             serverless_grpc_terminate_frame: None,
@@ -6909,6 +6935,7 @@ impl RequestContext {
             response_presentation_policy_digest: self.response_presentation_policy_digest,
             serverless_terminate_response: self.serverless_terminate_response,
             origin_rejection: self.origin_rejection.clone(),
+            client_upload_released: self.client_upload_released.clone(),
             gateway_response_replacement: self.gateway_response_replacement.clone(),
             reauthentication_challenge: self.reauthentication_challenge,
             serverless_grpc_terminate_frame: self.serverless_grpc_terminate_frame.clone(),
@@ -8304,7 +8331,7 @@ impl RequestContext {
     /// **Field values are decoded as UTF-8, not as visible ASCII.** RFC 9110
     /// §5.5 field values may carry obs-text (`0x80`–`0xFF`), and
     /// `HeaderValue::to_str()` refuses those bytes while
-    /// `HeaderValue::from_str()` accepts them — so decoding with `to_str()`
+    /// `header_value_from_text()` accepts them — so decoding with `to_str()`
     /// silently DELETED every obs-text field value from the backend request
     /// (issue #5010: an explicitly preserved non-ASCII `key_auth` API key never
     /// reached the upstream). A `String` holds those bytes losslessly and the

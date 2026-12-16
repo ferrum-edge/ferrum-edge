@@ -162,7 +162,7 @@ fn raw_header(name: &'static str, value: &str) -> HeaderMap {
     let mut raw = HeaderMap::new();
     raw.insert(
         http::HeaderName::from_static(name),
-        http::HeaderValue::from_str(value).expect("header value"),
+        http::HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
     );
     raw
 }

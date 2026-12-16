@@ -42,17 +42,16 @@ impl Peer {
         &self,
         version: &'static rustls::SupportedProtocolVersion,
     ) -> Arc<rustls::ServerConfig> {
-        let config = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("server protocol version")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![self.cert.clone()],
-            PrivatePkcs8KeyDer::from(self.key.clone()).into(),
-        )
-        .expect("server cert");
+        let config =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+                .with_protocol_versions(&[version])
+                .expect("server protocol version")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![self.cert.clone()],
+                    PrivatePkcs8KeyDer::from(self.key.clone()).into(),
+                )
+                .expect("server cert");
         Arc::new(config)
     }
 
@@ -62,13 +61,12 @@ impl Peer {
     fn client(&self, version: &'static rustls::SupportedProtocolVersion) -> rustls::ClientConfig {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(self.cert.clone()).expect("client root");
-        let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("client protocol version")
-        .with_root_certificates(roots)
-        .with_no_client_auth();
+        let mut config =
+            rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+                .with_protocol_versions(&[version])
+                .expect("client protocol version")
+                .with_root_certificates(roots)
+                .with_no_client_auth();
         config.resumption = rustls::client::Resumption::disabled();
         config
     }
@@ -125,7 +123,7 @@ fn reconnect_kind(
 fn policy(session_cache_size: usize) -> TlsPolicy {
     TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS12, &rustls::version::TLS13],
-        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        crypto_provider: Arc::new(crate::ring_provider::provider()),
         prefer_server_cipher_order: false,
         session_cache_size,
         early_data_max_size: 0,

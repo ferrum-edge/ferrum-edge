@@ -61,7 +61,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -1063,7 +1063,7 @@ fn applying_the_policy_to_an_empty_crl_list_is_a_no_op() {
     roots.add(pki.root_der.clone()).expect("add root");
     let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(crate::ring_provider::provider()),
     );
 
     apply_client_crl_policy(builder, &[])

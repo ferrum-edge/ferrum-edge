@@ -111,6 +111,7 @@ fn enforced_slice_request(
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     }
 }
 

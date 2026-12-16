@@ -7168,7 +7168,7 @@ pub(crate) fn collect_buffered_grpc_trailers(
 /// Append one buffered string-map trailer entry onto a native wire `HeaderMap`.
 ///
 /// [`collect_buffered_grpc_trailers`] joins duplicate metadata with LF.
-/// `HeaderValue::from_str` rejects embedded LF, so H2/H3 buffered emitters must
+/// `header_value_from_text` rejects embedded LF, so H2/H3 buffered emitters must
 /// split and [`HeaderMap::append`] each occurrence. A CR-bearing field is
 /// skipped entirely (matching gRPC-Web trailer-frame encoding) so injection
 /// cannot create an additional logical trailer line from a single map value.
@@ -7184,7 +7184,7 @@ pub(crate) fn append_buffered_grpc_trailer_entry(
         return;
     }
     for occurrence in joined_value.split('\n') {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(occurrence) {
+        if let Ok(value) = crate::util::http_headers::header_value_from_text(occurrence) {
             trailers.append(header_name.clone(), value);
         }
     }
@@ -7288,7 +7288,7 @@ pub(crate) fn remaining_grpc_timeout_header_value(
     // The shared formatter only emits ASCII digits plus one unit letter, all
     // accepted by HeaderValue. Avoid unwrap/expect on the request path anyway;
     // the minimum legal gRPC timeout is a safe fail-closed fallback.
-    hyper::header::HeaderValue::from_str(&timeout_val)
+    crate::util::http_headers::header_value_from_text(&timeout_val)
         .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("1m"))
 }
 
@@ -8109,7 +8109,7 @@ mod tests {
     #[test]
     fn buffered_native_emit_splits_lf_joined_duplicates_including_grpc_status() {
         // Native H2/H3 buffered emit must append each LF-separated occurrence;
-        // HeaderValue::from_str would otherwise drop the entire multi-value.
+        // header_value_from_text would otherwise drop the entire multi-value.
         let joined = HashMap::from([
             ("grpc-status".to_string(), "0\n14".to_string()),
             ("request-id".to_string(), "first\nsecond".to_string()),

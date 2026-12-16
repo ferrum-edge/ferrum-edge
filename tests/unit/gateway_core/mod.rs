@@ -86,6 +86,7 @@ mod frontend_tls_retry_tests;
 mod fuzz_target_schedule_parity_tests;
 mod gateway_admin_insecure_http_networkpolicy_helm_tests;
 mod gateway_admin_namespace_claim_helm_tests;
+mod gateway_api_secret_reader_helm_tests;
 mod gateway_api_status_scope_docs_tests;
 mod gateway_backend_lb_policy_tests;
 mod gateway_backend_ref_kinds_tests;
@@ -103,6 +104,7 @@ mod grpc_auth_iss_claim_tests;
 mod grpc_capability_probe_log_tests;
 mod grpc_proxy_tests;
 mod gso_batch_buf_tests;
+mod h1_closing_dispatcher_tests;
 #[cfg(feature = "bench-h1-profile")]
 mod h1_profile_tests;
 mod h1_send_release_tests;

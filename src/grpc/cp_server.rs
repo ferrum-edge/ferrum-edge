@@ -5307,6 +5307,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..MeshSliceRequest::default()
         };
 
@@ -5525,6 +5526,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..MeshSliceRequest::default()
         };
         let names = |policies: &[MeshPolicy]| {
@@ -5723,6 +5725,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             ..MeshSliceRequest::default()
         };
 

@@ -380,7 +380,7 @@ async fn fixture_with_peer_lifetime_and_crls(
     peer_lifetime: time::Duration,
     make_crls: impl FnOnce(&str, &str) -> Vec<CertificateRevocationListDer<'static>>,
 ) -> Fixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();

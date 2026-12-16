@@ -51,7 +51,7 @@ async fn one_stream_origin() -> OneStreamOrigin {
 }
 
 async fn limited_origin(max_streams: u32, receive_window: Option<u32>) -> OneStreamOrigin {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let ca = TestCa::new("h3-stream-credit").expect("test CA");
     let (cert, key) = ca.valid().expect("leaf cert");
@@ -128,13 +128,12 @@ async fn limited_origin(max_streams: u32, receive_window: Option<u32>) -> OneStr
     for cert_der in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert_der).expect("add CA cert");
     }
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut client_tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
     OneStreamOrigin {
