@@ -313,11 +313,12 @@ pub(crate) fn collect_forwardable_h3_headers(
     headers: &HashMap<String, String>,
     is_early_data: bool,
 ) -> Vec<(String, String)> {
-    /// H3-only names: never forwarded from the client.
+    /// H3-only names: never forwarded from the client. RFC 8470 §5.2
+    /// `early-data` is the other H3-only arm: clients do not set it, so the
+    /// gateway strips every inbound spelling a backend reads as it
+    /// (`headers::is_early_data_request_header`, issue #8053) and injects its
+    /// authoritative value below.
     const H3_ONLY: &[&str] = &[
-        // RFC 8470 §5.2: clients do not set this. The gateway strips any
-        // inbound value and injects its authoritative value below.
-        "early-data",
         // H3 pseudo-headers that may still be present in the
         // header map produced upstream — never forward.
         ":method",
@@ -333,6 +334,7 @@ pub(crate) fn collect_forwardable_h3_headers(
         .filter_map(|(name, value)| {
             let lower = name.to_ascii_lowercase();
             if crate::proxy::headers::is_websocket_backend_request_strip_header(&lower)
+                || crate::proxy::headers::is_early_data_request_header(&lower)
                 || H3_ONLY.contains(&lower.as_str())
             {
                 return None;

@@ -1290,7 +1290,19 @@ reject every other non-zero value; Ferrum's method allowlist is the
 application-layer admission control (there is no finite QUIC TLS byte cap). On
 accepted 0-RTT requests the gateway forwards `Early-Data: 1` to the backend
 (same shim as plain H3 / cross-protocol bridge) so origins can apply their own
-replay-safety policy.
+replay-safety policy. `Early-Data` is gateway-owned on every HTTP/3 backend
+path: at ingress the frontend drops every client copy, in every spelling a
+CGI-style backend reads as the same field (`early_data`, `Early_Data`, any
+case), and records `Early-Data: 1` for a 0-RTT request before any plugin runs.
+Native H3, the cross-protocol bridges, the WebSocket bridge, mesh (HBONE /
+Sidecar mTLS) dispatch, a retry rotated onto a non-H3 target, and
+`request_mirror` secondaries therefore all carry the gateway's value and
+never the client's (issue #8053). After the request-phase plugins (and after
+every deferred pass and egress header overlay) a 0-RTT request's marker is
+re-asserted as exactly one `Early-Data: 1`, so a header rule that removes it
+or adds a contradicting `early_data: 0` cannot reach the backend. A client
+cannot assert `Early-Data` on HTTP/3: a 1-RTT request is forwarded without it
+even when the client sent one.
 
 A request counts as early data only when the handshake was still pending
 when the accept loop checked it, right after accepting the request's stream.

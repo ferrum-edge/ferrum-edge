@@ -1580,8 +1580,10 @@ pub(crate) fn build_plain_request_builder(
             // — only the gateway is permitted to set it on a forwarded
             // request, and only when the inbound request actually arrived
             // over TLS 1.3 0-RTT. See the matching strip in
-            // `build_h3_backend_headers` (native H3 backend path).
-            _ if k.as_str() == "early-data" => {}
+            // `build_h3_backend_headers` (native H3 backend path). Every
+            // spelling a backend reads as `Early-Data` (`early_data`,
+            // `Early_Data`) goes too (issue #8053).
+            _ if crate::proxy::headers::is_early_data_request_header(k.as_str()) => {}
             _ if should_skip_cross_protocol_backend_header(k.as_str()) => {}
             _ if is_untrusted_real_ip_header(k.as_str(), peer_trusted) => {}
             "grpc-timeout" if remaining_grpc_timeout.is_some() => {}
@@ -8001,7 +8003,7 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
 /// is a `HashMap<String, String>` so we use `.get()` on the lowercase literal
 /// (single string compare, no alloc). Forwarding header *insertion* below uses
 /// the pre-interned constants to skip the name-parse on the hot path.
-fn build_h3_grpc_backend_headers(
+pub(crate) fn build_h3_grpc_backend_headers(
     state: &ProxyState,
     proxy_headers: &HashMap<String, String>,
     client_ip: &str,
@@ -8026,8 +8028,9 @@ fn build_h3_grpc_backend_headers(
         // RFC 8470 §5.2: `Early-Data` is set by the intermediary that
         // forwarded the request over 0-RTT, never by the originating
         // client. Strip any client-supplied value and let the
-        // `is_early_data` injection below produce the canonical form.
-        if k.as_str() == "early-data" {
+        // `is_early_data` injection below produce the canonical form. Every
+        // spelling a backend reads as `Early-Data` goes too (issue #8053).
+        if crate::proxy::headers::is_early_data_request_header(k.as_str()) {
             continue;
         }
         if let (Ok(name), Ok(val)) = (

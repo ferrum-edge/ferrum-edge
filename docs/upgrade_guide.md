@@ -532,6 +532,41 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
+
+**Behaviour change.** A request field whose name is a non-exact spelling of a
+field the gateway strips before the backend (`Content_Length`,
+`Transfer_Encoding`, `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`,
+`TE` in any case, `X_Grpc_Web_Mode`, `X_Ferrum_Original_Content_Encoding`,
+and the other hop-by-hop and framing names) is now removed too, on every
+protocol path, the request-trailer boundary and `request_mirror` /
+`load_testing` secondaries. On HTTP/3 every client `Early-Data` spelling
+(`early_data`, any case) is removed at ingress, and a 0-RTT request now carries
+`Early-Data: 1` on mesh dispatch, rotated retries and mirrors as well as the
+native and bridge paths. On every protocol, a plugin can no longer remove or
+contradict the `Early-Data: 1` marker of a request classified as early data. A
+backend WebSocket handshake drops `Sec_WebSocket_Key`-style spellings of the
+handshake fields.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses these spellings as it already refused the hyphenated names, so a
+configuration with, for example, a `proxy_authorization` or `TE` upstream
+header now fails plugin construction (the OpenAPI bridge already refused them).
+Headers that a `serverless_function` `pre_proxy` response asks to add to the
+backend request are dropped under such names, as the hyphenated names already
+were.
+
+**Who is affected.** Only a client or plugin that relied on sending such a
+field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
+spellings as the same variable as the hyphenated field, so before this change
+a client could put a value next to, or in place of, the one the gateway sent
+or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
+
+**How to fix:** for traffic, nothing to configure. Rename an `mcp_gateway`
+upstream header that uses one of these names to an application-specific name.
+If an application genuinely needs one of these values, send it under an
+application-specific name.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`

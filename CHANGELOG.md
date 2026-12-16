@@ -229,6 +229,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the wait for a Subscribe response is bounded by the 150 s stream-silence
   budget. A single-CP DP is unchanged.
 
+- **Underscore spellings of hop-by-hop and framing request headers no longer
+  reach backends (#8053).** The backend request strip list matched exact
+  lowercase names only, so `Content_Length`, `Transfer_Encoding`,
+  `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`, `X_Grpc_Web_Mode`
+  and `X_Ferrum_Original_Content_Encoding` were forwarded while their
+  hyphenated spellings were removed. CGI-style backends (Rack, WSGI, PHP-FPM)
+  read both spellings as the same variable, so the client's value could stand
+  in for, or sit next to, what the gateway framed or removed. The strip set and
+  the WebSocket handshake strip set now match ASCII case-insensitively with
+  `_` read as `-`, as the forwarding headers already did, on every protocol
+  path, request trailers, and `request_mirror` / `load_testing` secondaries.
+  HTTP/3 now owns `Early-Data` at ingress: every client spelling
+  (`early_data` included) is dropped and `Early-Data: 1` is recorded for a
+  0-RTT request, so mesh dispatch, retries rotated onto a non-H3 target and
+  `request_mirror` secondaries also carry the gateway's value (they previously
+  forwarded the client's copy and omitted the 0-RTT marker), and a plugin can
+  no longer remove or contradict the marker of a request classified as early
+  data. Lowercase
+  hyphenated names still take the exact match; the folded comparison runs only
+  for a name of a member's length that carries an uppercase byte or `_`.
+
 - **The HTTP/3 frontend refuses malformed requests instead of forwarding them
   (#7679).** RFC 9114 §4.1.2 forbids an intermediary from forwarding a
   malformed request, and the HTTP/2 frontend already refused these. A request

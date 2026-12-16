@@ -3636,6 +3636,8 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
+    // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
+    crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
     crate::proxy::stamp_original_request_metadata(&mut ctx);
 
@@ -6230,6 +6232,17 @@ async fn handle_h3_request(
         crate::proxy::hop_limit::effective_outbound_proxy_hops(&ctx),
         &mut owned_proxy_headers,
         &mut ctx.headers,
+    );
+    // `Early-Data` is gateway-owned on HTTP/3 (issue #8053): after the
+    // request-phase plugins, a 0-RTT request carries exactly one
+    // `early-data: 1` into mesh dispatch, rotated non-H3 retries and mirrors,
+    // whatever a plugin removed or added. The native and bridge builders
+    // re-write it themselves; the deferred passes re-assert it through
+    // `refresh_backend_gateway_assertion_headers`.
+    let is_early_data_request = ctx.is_early_data;
+    crate::proxy::headers::reassert_early_data_request_header_in_map(
+        is_early_data_request,
+        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
     );
     // RFC 9110 §7.6.2 `Max-Forwards` on OPTIONS (issue #4647): the same
     // single hop-budget decision the H1/H2 ladder takes in
@@ -12883,7 +12896,7 @@ fn build_h3_backend_url_for_flavor(
 /// `proxy.backend_host`/`proxy.backend_port` only when no upstream selection
 /// is available (single-target proxies).
 #[allow(clippy::too_many_arguments)]
-fn build_h3_backend_headers(
+pub(crate) fn build_h3_backend_headers(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     headers: &HashMap<String, String>,
@@ -12981,8 +12994,9 @@ fn build_h3_backend_headers(
             // own injection of `Early-Data: 1` below). Treated as a
             // hop-by-hop-style header on the request path: gateway
             // re-injects the correct value only when the request actually
-            // arrived as 0-RTT early data.
-            "early-data" => continue,
+            // arrived as 0-RTT early data. Every spelling a backend reads as
+            // `Early-Data` (`early_data`, `Early_Data`) goes too (issue #8053).
+            n if crate::proxy::headers::is_early_data_request_header(n) => continue,
             k if k.starts_with(':') => continue,
             _ => {
                 if let (Ok(name), Ok(val)) = (

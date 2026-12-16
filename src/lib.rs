@@ -10231,6 +10231,63 @@ pub mod _test_support {
         crate::http3::websocket::collect_forwardable_h3_headers(headers, is_early_data)
     }
 
+    /// The native HTTP/3 backend request headers
+    /// (`http3::server::build_h3_backend_headers`) for `headers` on a proxy
+    /// without an upstream, from an untrusted client `203.0.113.1` over TLS,
+    /// as `(lowercase name, value)` pairs.
+    pub fn h3_native_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::server::build_h3_backend_headers(
+            proxy,
+            None,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            state,
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+    }
+
+    /// The HTTP/3-to-gRPC bridge's backend request headers
+    /// (`http3::cross_protocol::build_h3_grpc_backend_headers`) for `headers`
+    /// from an untrusted client `203.0.113.1` over TLS, as
+    /// `(lowercase name, value)` pairs.
+    pub fn h3_grpc_bridge_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::cross_protocol::build_h3_grpc_backend_headers(
+            state,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+    }
+
     /// Forward a `permessage-deflate` offer the way a passthrough proxy does;
     /// returns whether an offer was forwarded (issue #5769).
     pub fn push_permessage_deflate_offer_for_test(
@@ -11376,6 +11433,26 @@ pub mod _test_support {
         backend_url: &str,
         grpc_deadline_at: Option<tokio::time::Instant>,
     ) -> Result<reqwest::Request, reqwest::Error> {
+        h3_plain_bridge_backend_request_with_early_data_for_test(
+            state,
+            proxy,
+            proxy_headers,
+            backend_url,
+            grpc_deadline_at,
+            false,
+        )
+    }
+
+    /// [`h3_plain_bridge_backend_request_for_test`] for a request that did
+    /// (`is_early_data == true`) or did not arrive in TLS 1.3 0-RTT.
+    pub fn h3_plain_bridge_backend_request_with_early_data_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        proxy_headers: &HashMap<String, String>,
+        backend_url: &str,
+        grpc_deadline_at: Option<tokio::time::Instant>,
+        is_early_data: bool,
+    ) -> Result<reqwest::Request, reqwest::Error> {
         let client = reqwest::Client::new();
         crate::http3::cross_protocol::build_plain_request_builder(
             &client,
@@ -11389,7 +11466,7 @@ pub mod _test_support {
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
-            /* is_early_data = */ false,
+            is_early_data,
             grpc_deadline_at,
         )
         .build()
