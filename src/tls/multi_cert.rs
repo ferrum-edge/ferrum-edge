@@ -380,6 +380,16 @@ impl AcceptedGatewayCertificates {
         self.entries.is_empty()
     }
 
+    /// How many listeners the build that produced this set withdrew: those
+    /// only a new snapshot can change, then those a retry reads again.
+    #[cfg(test)]
+    pub(crate) fn withdrawn_listener_counts(&self) -> (usize, usize) {
+        (
+            self.withdrawn_until_snapshot.len(),
+            self.withdrawn_retryable.len(),
+        )
+    }
+
     /// Build the set a previous accepted build would hold after serving the
     /// certificate parsed from PEM for `input`. As in a real build, it is
     /// recorded only when the material matches the digest `input` pins

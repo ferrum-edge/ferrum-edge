@@ -2245,6 +2245,23 @@ fn prepare_normalized_gateway_config_for_mesh(
             Some(records) => records,
             None => &[],
         };
+        // The bound-Service backing set, resolved once: it feeds both the
+        // ServiceWaypoint relay inventory and its NodeWaypoint next-hop index
+        // (issue #7780). Empty on every other topology.
+        let service_waypoint_backing = match runtime.topology {
+            MeshTopology::ServiceWaypoint => {
+                service_waypoint_backing_workloads(mesh_slice, runtime)
+            }
+            _ => Vec::new(),
+        };
+        // A NodeWaypoint-enrolled backing pod is reachable only through its
+        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
+        // to it over HBONE instead of dialing the pod (issue #7780). Built from
+        // the same backing set as the relay inventory; never admits anything.
+        let inbound_relay_node_waypoint_hops =
+            crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
+                service_waypoint_backing.iter().copied(),
+            );
         let (inbound_relay_destinations, admits_accepted_local_address) = match runtime.topology {
             // A `Sidecar` runs INSIDE the application pod's network namespace.
             // Every destination it may legitimately relay to is therefore the
@@ -2311,7 +2328,7 @@ fn prepare_normalized_gateway_config_for_mesh(
             // backing set from explicit binding evidence instead.
             MeshTopology::ServiceWaypoint => (
                 crate::modes::mesh::config::inbound_relay_destinations_from_workloads(
-                    service_waypoint_backing_workloads(mesh_slice, runtime),
+                    service_waypoint_backing.iter().copied(),
                 ),
                 false,
             ),
@@ -2375,6 +2392,7 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Default::default(),
         };
         mesh.inbound_relay_destinations = inbound_relay_destinations;
+        mesh.inbound_relay_node_waypoint_hops = inbound_relay_node_waypoint_hops;
         mesh.inbound_relay_admits_accepted_local_address = admits_accepted_local_address;
         mesh.inbound_relay_admits_loopback_namespace =
             matches!(runtime.topology, MeshTopology::Sidecar);
