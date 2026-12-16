@@ -1177,6 +1177,56 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
     let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
 }
 
+async fn send_h3_request_wait_origin_then_send_trailers(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    request: http::Request<()>,
+    body: Bytes,
+    trailers: http::HeaderMap,
+    origin_requests: &AtomicUsize,
+) -> H3ClientResponse {
+    let target_count = origin_requests.load(Ordering::SeqCst) + 1;
+    let mut stream = send_request
+        .send_request(request)
+        .await
+        .expect("send H3 request");
+    stream.send_data(body).await.expect("send initial H3 DATA");
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while origin_requests.load(Ordering::SeqCst) < target_count {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "origin did not resolve the open request stream before sending trailers"
+        );
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    let _ = stream.send_trailers(trailers).await;
+    let _ = stream.finish().await;
+    let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+        .await
+        .expect("H3 response timed out")
+        .expect("H3 response");
+    let mut data_ok = true;
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                data_ok = false;
+                break;
+            }
+        }
+    }
+    let trailers = if data_ok {
+        tokio::time::timeout(Duration::from_secs(10), stream.recv_trailers())
+            .await
+            .expect("H3 trailers timed out")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    H3ClientResponse { response, trailers }
+}
+
 /// Start a scripted HTTP/3 origin advertising `max_field_section_size` that
 /// strictly drains request DATA + trailers before answering (or, for bidi gRPC
 /// paths, sends response headers / one response DATA frame before waiting for
@@ -1463,11 +1513,12 @@ async fn h3_to_native_h3_streaming_oversized_request_trailers_return_431_health_
             .uri(&stream_uri)
             .body(())
             .expect("oversized trailer request");
-        let resp = send_h3_client_request_with_trailers(
+        let resp = send_h3_request_wait_origin_then_send_trailers(
             &mut send_request,
             req,
-            Some(Bytes::from_static(b"ping")),
-            Some(oversized_request_trailers()),
+            Bytes::from_static(b"ping"),
+            oversized_request_trailers(),
+            &origin.requests,
         )
         .await;
         assert_eq!(
@@ -1572,11 +1623,12 @@ async fn h3_to_native_h3_streaming_oversized_request_trailers_return_431_health_
             .uri(&passive_uri)
             .body(())
             .expect("passive oversized trailer request");
-        let resp = send_h3_client_request_with_trailers(
+        let resp = send_h3_request_wait_origin_then_send_trailers(
             &mut send_request,
             req,
-            Some(Bytes::from_static(b"ping")),
-            Some(oversized_request_trailers()),
+            Bytes::from_static(b"ping"),
+            oversized_request_trailers(),
+            &origin.requests,
         )
         .await;
         assert_eq!(
@@ -1784,11 +1836,12 @@ async fn h3_to_native_h3_grpc_oversized_request_trailers_pre_and_post_response_s
             .header("te", "trailers")
             .body(())
             .expect("pre-header oversized grpc trailer request");
-        let resp = send_h3_client_request_with_trailers(
+        let resp = send_h3_request_wait_origin_then_send_trailers(
             &mut send_request,
             req,
-            Some(grpc_payload.clone()),
-            Some(oversized_request_trailers()),
+            grpc_payload.clone(),
+            oversized_request_trailers(),
+            &origin.requests,
         )
         .await;
         assert_eq!(
