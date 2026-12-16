@@ -693,7 +693,13 @@ impl http_body::Body for GrpcBody {
                             {
                                 return Poll::Ready(Some(Err(msg.into())));
                             }
-                            if let Some(trailers) = state.trailers.take() {
+                            if let Some(trailers) = state.trailers.take()
+                                && let Some(trailers) =
+                                    crate::proxy::body::sanitize_peeked_request_trailers(
+                                        trailers,
+                                        trailer_credential_header_names,
+                                    )
+                            {
                                 return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
                             }
                         }
@@ -898,7 +904,7 @@ impl http_body::Body for GrpcBody {
             } => {
                 if native_prefix
                     .as_deref()
-                    .is_some_and(|state| state.prefix.is_some())
+                    .is_some_and(|state| state.prefix.is_some() || state.trailers.is_some())
                 {
                     http_body::SizeHint::default()
                 } else {

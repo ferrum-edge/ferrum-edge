@@ -9446,6 +9446,27 @@ where
     } else {
         body.len() as u64
     };
+    if ctx.native_grpc_incremental_framing_check() {
+        let mut validator = crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+            effective_max_grpc_recv_size_bytes,
+        );
+        if validator.push(&body).is_err() || validator.finish().is_err() {
+            drop(body);
+            drop(bridge_upload_charge);
+            cb_probe.release_neutral();
+            drop(preacquired_backend_admission.take_if_acquired());
+            return write_grpc_error_for_request(
+                stream,
+                ctx,
+                grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                "gRPC request body is not a valid sequence of gRPC frames",
+                backend_start,
+                bytes_sent,
+                initial_response_header_policy_plugins,
+            )
+            .await;
+        }
+    }
     // `body` is already the backend-visible native representation: a prebuffered
     // body went through `apply_request_body_plugins_with_context` in
     // `cross_protocol::run` (that is where gRPC-Web text base64 is decoded and
@@ -9561,6 +9582,12 @@ where
     let grpc_connection_proxy =
         crate::proxy::resolve_backend_connection_proxy_for_target(proxy, current_target.as_deref());
     let grpc_dispatch_proxy = grpc_connection_proxy.as_ref();
+    let peeked_native_trailers = ctx.take_native_grpc_peeked_prefix().1.and_then(|trailers| {
+        crate::proxy::body::sanitize_peeked_request_trailers(
+            trailers,
+            &ctx.request_trailer_credential_header_names(),
+        )
+    });
     // The attempt's `otel_tracing` CLIENT span (issue #5867).
     let attempt_span = ctx.begin_backend_attempt_span(&current_url, &merge_proxy_headers);
     let mut result = {
@@ -9568,7 +9595,8 @@ where
             hyper_method.clone(),
             initial_hmap,
             initial_body,
-            crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers),
+            crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers)
+                .or_else(|| peeked_native_trailers.clone()),
             grpc_dispatch_proxy,
             &current_url,
             &initial_grpc_transport,
@@ -9894,7 +9922,8 @@ where
                     // A retry replays the complete request, trailers included.
                     crate::plugins::grpc_web::staged_request_trailers(
                         &ctx.grpc_web_request_trailers,
-                    ),
+                    )
+                    .or_else(|| peeked_native_trailers.clone()),
                     grpc_retry_dispatch_proxy,
                     &current_url,
                     &grpc_retry_transport,
@@ -11452,7 +11481,7 @@ pub(crate) async fn dispatch_grpc_streaming(
     // stream instead of ending it.
     let mut pump_declared_length =
         crate::http3::stream_util::H3RequestBodyLength::new(ctx.h3_wire_request_content_length());
-    let (mut pump_peeked_prefix, _) = ctx.take_native_grpc_peeked_prefix();
+    let (mut pump_peeked_prefix, mut pump_peeked_trailers) = ctx.take_native_grpc_peeked_prefix();
     let mut pump_framing = ctx.native_grpc_incremental_framing_check().then(|| {
         crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
             effective_max_grpc_recv_size_bytes,
@@ -11524,17 +11553,26 @@ pub(crate) async fn dispatch_grpc_streaming(
                                         break;
                                     }
                                     // Waiting on the client for its trailers or
-                                    // the end of the stream.
-                                    pump_reader_waiting.store(true, Ordering::Release);
-                                    let trailer_result = tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                            break;
-                                        },
-                                        result = recv_half.recv_trailers() => result,
+                                    // the end of the stream (unless an empty
+                                    // pre-dispatch prefix peek already read and
+                                    // verified the trailers before EOF).
+                                    let trailer_result = if let Some(trailers) =
+                                        pump_peeked_trailers.take()
+                                    {
+                                        Ok(Some(trailers))
+                                    } else {
+                                        pump_reader_waiting.store(true, Ordering::Release);
+                                        let result = tokio::select! {
+                                            biased;
+                                            _ = pump_shutdown_signal.notified() => {
+                                                cancelled_before_eof = true;
+                                                break;
+                                            },
+                                            result = recv_half.recv_trailers() => result,
+                                        };
+                                        pump_reader_waiting.store(false, Ordering::Release);
+                                        result
                                     };
-                                    pump_reader_waiting.store(false, Ordering::Release);
                                     match trailer_result {
                                         Ok(Some(mut trailers)) if !trailers.is_empty() => {
                                             sanitize_backend_request_trailers(&mut trailers);
@@ -17277,7 +17315,8 @@ mod tests {
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20hyper_method.clone(),\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20initial_hmap,\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20initial_body,\n\
-                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers),\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers)\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.or_else(|| peeked_native_trailers.clone()),\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20grpc_dispatch_proxy,"
             ),
             "initial gRPC dispatch must move the prepared headers/body and use the \

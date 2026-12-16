@@ -681,7 +681,7 @@ fn every_request_body_publication_fails_closed() {
     let proxy = include_str!("../../../src/proxy/mod.rs");
     assert_eq!(
         proxy.matches("permit.into_charged_bytes(").count(),
-        8,
+        9,
         "a new request-body publication must be added to this guard"
     );
     for publication in proxy.split("permit.into_charged_bytes(").skip(1) {
@@ -690,6 +690,7 @@ fn every_request_body_publication_fails_closed() {
             handling.contains("request_buffer_capacity_backend_response(")
                 || handling.contains("RequestBodyReadRefusal::BufferCapacity")
                 || handling.contains("RequestBodyBufferError::BufferCapacityExceeded")
+                || handling.contains("GrpcRequestBodyCollectError::BufferCapacityExceeded")
                 || handling.contains("boxed_finalize_request_buffer_capacity_rejection("),
             "a request-body publication must answer the capacity terminal when the budget \
              cannot cover the body"

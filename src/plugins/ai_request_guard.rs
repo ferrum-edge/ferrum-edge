@@ -63,14 +63,24 @@
 //!     check runs on the bounded first frame (UTF-8 after leading NULs or strict
 //!     RFC 4627 UTF-16/UTF-32 decoding accepted by `serde_json`), never
 //!     heuristic container checks — genuine protobuf frames pass untouched.
+//!   - If no request-body byte arrives within the fixed first-byte grace
+//!     ([`json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE`], 200 ms),
+//!     the proxy stops waiting and dispatches on the streaming path with
+//!     incremental framing validation active from byte 0 so server-first
+//!     bidirectional RPCs proceed without stalling; later non-framed bytes are
+//!     refused with gRPC `INVALID_ARGUMENT` before being forwarded, and frames
+//!     sent after the grace are validated for framing and EOF alignment only.
 //!   - HTTP `Content-Encoding` on a native gRPC request fails closed as
 //!     `compressed_body` under `fail_on_uninspectable_body`.
 //! - **gRPC-Web bodies** (`application/grpc-web`, `application/grpc-web+json`,
 //!   `application/grpc-web-text+json`, …): these are also length-prefixed (and,
 //!   for the `-text` variants, base64) gRPC frames, not a bare JSON document.
-//!   Normally the `grpc_web` plugin rewrites the content-type to native
-//!   gRPC in `on_request_received` before this runs, so the guard sees a
-//!   native label (above). On a proxy that has `ai_request_guard` but no
+//!   When `grpc_web` is configured on the route, it rewrites the content-type
+//!   to the matching native gRPC label in `on_request_received`; the guard
+//!   never runs the native wire-prefix peek on translated gRPC-Web requests
+//!   (whose text-mode wire bytes are still base64 before
+//!   `transform_request_body`) and instead checks the decoded body in
+//!   `on_final_request_body`. On a proxy that has `ai_request_guard` but no
 //!   `grpc_web` plugin the body is buffered and judged by its bytes like any
 //!   other non-JSON label: genuine frames are left alone
 //!   ([`json_sniff::is_opaque_grpc_web_framing`]), while a bare JSON body under
@@ -2862,6 +2872,10 @@ impl Plugin for AiRequestGuard {
         //   gRPC-Web labels) are buffered and sniffed in `before_proxy`.
         // - Native gRPC `+json` (`application/grpc+json`) is buffered and
         //   evaluated message by message in `on_final_request_body`.
+        // - Translated gRPC-Web requests (`grpc_web::on_request_received`
+        //   relabelled them to `application/grpc*`, while text-mode wire bytes
+        //   are still base64 until `transform_request_body`) stay on the
+        //   buffered final-hook path rather than running the native prefix peek.
         // - Other native gRPC labels (`application/grpc`, `application/grpc+proto`)
         //   stay unbuffered here so genuine protobuf streams (including bidi
         //   and client-streaming RPCs) do not stall; the proxy inspects a
@@ -2872,10 +2886,11 @@ impl Plugin for AiRequestGuard {
         // though they cannot be inspected in `before_proxy`, the guard re-runs
         // inspection in `on_final_request_body` (after any `compression`
         // decompression), and failing closed there requires the buffered body.
-        !matches!(
-            request_body_scope(ctx.headers.get("content-type").map(String::as_str)),
-            BodyScope::OutOfScope | BodyScope::GrpcFramed
-        )
+        match request_body_scope(ctx.headers.get("content-type").map(String::as_str)) {
+            BodyScope::OutOfScope => false,
+            BodyScope::GrpcFramed => is_grpc_web_request(ctx),
+            BodyScope::DeclaredJson | BodyScope::Sniffed | BodyScope::GrpcJson => true,
+        }
     }
 
     fn supports_native_grpc_prefix_sniff(&self) -> bool {
@@ -2885,6 +2900,7 @@ impl Plugin for AiRequestGuard {
     fn sniffs_native_grpc_request_prefix(&self, ctx: &RequestContext) -> bool {
         self.requires_request_body
             && ctx.method == "POST"
+            && !is_grpc_web_request(ctx)
             && request_body_scope(ctx.headers.get("content-type").map(String::as_str))
                 == BodyScope::GrpcFramed
     }
@@ -2925,53 +2941,75 @@ impl Plugin for AiRequestGuard {
                 );
                 return PluginResult::Continue;
             }
-            BodyScope::GrpcFramed => match ctx.native_grpc_prefix_outcome() {
-                Some(super::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8 }) => {
-                    if has_non_identity_content_encoding(headers) {
-                        return self.handle_uninspectable_body(ctx, "compressed_body", 400, || {
-                            "gRPC request body is compressed and cannot be inspected".to_string()
-                        });
-                    }
-                    let (reason, detail) = if is_utf8 {
-                        (
-                            "malformed_json",
-                            "gRPC request body is a JSON document and cannot be inspected",
-                        )
-                    } else {
-                        (
-                            "non_utf8_body",
-                            "gRPC request body is a non-UTF-8 JSON document and cannot be inspected",
-                        )
-                    };
-                    return self.handle_uninspectable_body(ctx, reason, 400, || detail.to_string());
+            BodyScope::GrpcFramed => {
+                if is_grpc_web_request(ctx) {
+                    ctx.metadata.insert(
+                        self.final_inspection_marker.clone(),
+                        MARKER_GRPC_FRAMED.to_string(),
+                    );
+                    return PluginResult::Continue;
                 }
-                Some(super::NativeGrpcPrefixOutcome::UnframedBuffered) => {
-                    if has_non_identity_content_encoding(headers) {
-                        ctx.metadata.insert(
-                            self.final_inspection_marker.clone(),
-                            MARKER_GRPC_FRAMED.to_string(),
-                        );
-                        return PluginResult::Continue;
+                match ctx.native_grpc_prefix_outcome() {
+                    Some(super::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8 }) => {
+                        if has_non_identity_content_encoding(headers) {
+                            return self.handle_uninspectable_body(
+                                ctx,
+                                "compressed_body",
+                                400,
+                                || {
+                                    "gRPC request body is compressed and cannot be inspected"
+                                        .to_string()
+                                },
+                            );
+                        }
+                        let (reason, detail) = if is_utf8 {
+                            (
+                                "malformed_json",
+                                "gRPC request body is a JSON document and cannot be inspected",
+                            )
+                        } else {
+                            (
+                                "non_utf8_body",
+                                "gRPC request body is a non-UTF-8 JSON document and cannot be inspected",
+                            )
+                        };
+                        return self
+                            .handle_uninspectable_body(ctx, reason, 400, || detail.to_string());
                     }
-                    unframed_native_grpc = true;
-                    false
-                }
-                None => {
-                    if has_non_identity_content_encoding(headers) {
-                        if ctx.metadata.contains_key("request_body_size_bytes") {
+                    Some(super::NativeGrpcPrefixOutcome::UnframedBuffered) => {
+                        if has_non_identity_content_encoding(headers) {
                             ctx.metadata.insert(
                                 self.final_inspection_marker.clone(),
                                 MARKER_GRPC_FRAMED.to_string(),
                             );
                             return PluginResult::Continue;
                         }
-                        return self.handle_uninspectable_body(ctx, "compressed_body", 400, || {
-                            "gRPC request body is compressed and cannot be inspected".to_string()
-                        });
+                        unframed_native_grpc = true;
+                        false
                     }
-                    return PluginResult::Continue;
+                    None => {
+                        if has_non_identity_content_encoding(headers) {
+                            if ctx.metadata.contains_key("request_body_size_bytes") {
+                                ctx.metadata.insert(
+                                    self.final_inspection_marker.clone(),
+                                    MARKER_GRPC_FRAMED.to_string(),
+                                );
+                                return PluginResult::Continue;
+                            }
+                            return self.handle_uninspectable_body(
+                                ctx,
+                                "compressed_body",
+                                400,
+                                || {
+                                    "gRPC request body is compressed and cannot be inspected"
+                                        .to_string()
+                                },
+                            );
+                        }
+                        return PluginResult::Continue;
+                    }
                 }
-            },
+            }
             BodyScope::DeclaredJson => true,
             BodyScope::Sniffed => false,
         };
@@ -3312,6 +3350,11 @@ impl Plugin for AiRequestGuard {
         // unsupported context-free paths must leave the body unchanged.
         None
     }
+}
+
+#[inline]
+fn is_grpc_web_request(ctx: &RequestContext) -> bool {
+    super::grpc_web::request_is_grpc_web_translated(ctx) || ctx.request_is_grpc_web()
 }
 
 fn request_guard_body_digest(path: &str, body: &[u8]) -> [u8; 32] {

@@ -3025,6 +3025,25 @@ pub(crate) fn trailer_credential_names(names: &Option<Arc<Vec<String>>>) -> &[St
     }
 }
 
+/// Sanitize a request trailer block observed during pre-dispatch native-gRPC
+/// prefix inspection using the exact same static hop-by-hop / reserved-header
+/// and configured-credential strip that [`UploadSource`] applies on the
+/// streaming path. Returns `None` if nothing remains after sanitization.
+pub(crate) fn sanitize_peeked_request_trailers(
+    mut trailers: hyper::HeaderMap,
+    credential_header_names: &Option<Arc<Vec<String>>>,
+) -> Option<hyper::HeaderMap> {
+    crate::proxy::headers::sanitize_backend_request_trailers(&mut trailers);
+    let credential_names = trailer_credential_names(credential_header_names);
+    if !credential_names.is_empty() {
+        crate::proxy::headers::strip_configured_credential_request_trailers(
+            &mut trailers,
+            credential_names,
+        );
+    }
+    (!trailers.is_empty()).then_some(trailers)
+}
+
 // -- Gateway-owned upload source ----------------------------------------------
 
 /// Where a streaming client request-body adapter reads its frames from.

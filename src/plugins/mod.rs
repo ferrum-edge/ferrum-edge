@@ -5302,8 +5302,9 @@ impl RequestContext {
             .and_then(|state| state.native_grpc_prefix_outcome)
     }
 
-    /// Stage peeked native-gRPC prefix bytes to be replayed ahead of the live
-    /// request stream at dispatch time.
+    /// Stage peeked native-gRPC prefix bytes (and/or request trailers observed
+    /// during the peek) to be replayed ahead of the live request stream at
+    /// dispatch time.
     #[inline]
     pub(crate) fn set_native_grpc_peeked_prefix(
         &mut self,
@@ -5311,8 +5312,8 @@ impl RequestContext {
         trailers: Option<hyper::HeaderMap>,
     ) {
         let state = self.plugin_state_mut();
-        state.native_grpc_peeked_prefix = Some(prefix);
-        state.native_grpc_peeked_trailers = trailers;
+        state.native_grpc_peeked_prefix = (!prefix.is_empty()).then_some(prefix);
+        state.native_grpc_peeked_trailers = trailers.filter(|t| !t.is_empty());
     }
 
     /// Take any peeked native-gRPC prefix bytes (and trailers, if observed
@@ -5330,12 +5331,29 @@ impl RequestContext {
         }
     }
 
+    /// Take only peeked native-gRPC prefix bytes, preserving any staged
+    /// request trailers observed during the peek.
+    #[inline]
+    pub(crate) fn take_native_grpc_peeked_prefix_bytes(&mut self) -> Option<bytes::Bytes> {
+        self.plugin_state_opt_mut()
+            .and_then(|state| state.native_grpc_peeked_prefix.take())
+    }
+
     /// Whether peeked native-gRPC prefix bytes are currently staged on this
     /// request.
     #[inline]
     pub(crate) fn has_native_grpc_peeked_prefix(&self) -> bool {
         self.plugin_state()
             .is_some_and(|state| state.native_grpc_peeked_prefix.is_some())
+    }
+
+    /// Whether peeked native-gRPC prefix bytes or request trailers are
+    /// currently staged on this request.
+    #[inline]
+    pub(crate) fn has_native_grpc_peeked_state(&self) -> bool {
+        self.plugin_state().is_some_and(|state| {
+            state.native_grpc_peeked_prefix.is_some() || state.native_grpc_peeked_trailers.is_some()
+        })
     }
 
     /// Enable or disable incremental native-gRPC framing validation on the

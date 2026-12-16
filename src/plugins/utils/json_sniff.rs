@@ -705,6 +705,14 @@ pub const NATIVE_GRPC_FRAME_HEADER_LEN: usize = 5;
 /// streaming frames.
 pub const NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP: usize = 64 * 1024 + NATIVE_GRPC_FRAME_HEADER_LEN;
 
+/// Fixed maximum duration the pre-dispatch native-gRPC prefix peek waits for
+/// the client's first request-body byte before dispatching on the streaming
+/// path with incremental framing validation active from byte 0. Allows
+/// server-first bidirectional RPCs (where the client sends no bytes until the
+/// server responds) to proceed without stalling on the peek.
+pub const NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE: std::time::Duration =
+    std::time::Duration::from_millis(200);
+
 /// Validate a 5-byte native gRPC DATA frame header.
 ///
 /// Returns `Some((compressed, declared_len))` when the flag byte is `0x00`
@@ -877,6 +885,13 @@ impl NativeGrpcStreamFrameValidator {
             self.header[filled..filled + take].copy_from_slice(&chunk[..take]);
             self.header_len += take as u8;
             chunk = &chunk[take..];
+            // Reject an invalid gRPC DATA compression flag immediately on byte
+            // 0 of any frame header so non-framed bytes are never forwarded
+            // while waiting for the remaining header bytes.
+            if self.header_len >= 1 && !matches!(self.header[0], 0x00 | 0x01) {
+                self.invalid = true;
+                return Err("gRPC request frame header is invalid");
+            }
             if usize::from(self.header_len) == NATIVE_GRPC_FRAME_HEADER_LEN {
                 match parse_native_grpc_frame_header(self.header, self.max_frame_bytes) {
                     Some((_compressed, declared_len)) => {

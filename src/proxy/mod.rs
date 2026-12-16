@@ -4795,8 +4795,20 @@ pub(crate) async fn buffer_request_body_for_before_proxy(
 /// Outcome of inspecting a bounded prefix of a native non-`+json` gRPC `POST`
 /// request before `before_proxy`.
 enum NativeGrpcPrefixPeek {
-    /// The stream ended with zero DATA bytes (valid empty native gRPC body).
-    Empty(Box<Request<Incoming>>),
+    /// The stream ended with zero DATA bytes (valid empty native gRPC body),
+    /// preserving any request trailers observed before EOF.
+    Empty {
+        request: Box<Request<Incoming>>,
+        trailers: Option<hyper::HeaderMap>,
+    },
+    /// No request-body byte arrived within
+    /// [`crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE`]:
+    /// dispatch on the streaming path with incremental framing validation
+    /// active from byte 0 so server-first bidirectional RPCs do not stall.
+    GraceExpired {
+        request: Box<Request<Incoming>>,
+        trailers: Option<hyper::HeaderMap>,
+    },
     /// The body did not open with a valid native gRPC DATA frame header (or
     /// ended mid-frame before the first frame completed), so the entire body
     /// was collected under the request-buffer budget for normal JSON inspection.
@@ -4836,7 +4848,10 @@ async fn peek_native_grpc_prefix_for_before_proxy(
     route_deadline_at: Option<tokio::time::Instant>,
 ) -> Result<NativeGrpcPrefixPeek, RequestBodyBufferError> {
     if hyper::body::Body::is_end_stream(request.body()) {
-        return Ok(NativeGrpcPrefixPeek::Empty(Box::new(request)));
+        return Ok(NativeGrpcPrefixPeek::Empty {
+            request: Box::new(request),
+            trailers: None,
+        });
     }
     if max_grpc_recv_size_bytes > 0
         && declared_request_content_length_over_limit(headers, max_grpc_recv_size_bytes)
@@ -4858,6 +4873,9 @@ async fn peek_native_grpc_prefix_for_before_proxy(
         let mut trailers: Option<hyper::HeaderMap> = None;
         let mut is_not_grpc = false;
         let mut hit_eof = false;
+        let mut grace_expired = false;
+        let first_byte_grace_deadline = tokio::time::Instant::now()
+            + crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE;
 
         loop {
             if !is_not_grpc
@@ -4866,7 +4884,19 @@ async fn peek_native_grpc_prefix_for_before_proxy(
             {
                 break;
             }
-            match http_body_util::BodyExt::frame(&mut body).await {
+            let next_frame = if collector.is_empty() {
+                tokio::select! {
+                    biased;
+                    frame = http_body_util::BodyExt::frame(&mut body) => frame,
+                    _ = tokio::time::sleep_until(first_byte_grace_deadline) => {
+                        grace_expired = true;
+                        break;
+                    }
+                }
+            } else {
+                http_body_util::BodyExt::frame(&mut body).await
+            };
+            match next_frame {
                 Some(Ok(frame)) => {
                     if let Some(data) = frame.data_ref() {
                         if data.is_empty() {
@@ -4922,8 +4952,17 @@ async fn peek_native_grpc_prefix_for_before_proxy(
 
         let incoming = body.into_inner();
         let request = Request::from_parts(parts, incoming);
+        if grace_expired {
+            return Ok(NativeGrpcPrefixPeek::GraceExpired {
+                request: Box::new(request),
+                trailers,
+            });
+        }
         if hit_eof && collector.is_empty() {
-            return Ok(NativeGrpcPrefixPeek::Empty(Box::new(request)));
+            return Ok(NativeGrpcPrefixPeek::Empty {
+                request: Box::new(request),
+                trailers,
+            });
         }
         let truncated_first_frame =
             hit_eof && declared_first_frame_total.is_none_or(|total| collector.len() < total);
@@ -4985,19 +5024,31 @@ async fn peek_native_grpc_prefix_for_before_proxy(
 /// Prepend peeked native-gRPC prefix bytes (and preserve any peeked trailers)
 /// onto a `ClientRequestBody` collected after the prefix peek.
 fn prepend_native_grpc_prefix_to_client_body(
-    mut body: ClientRequestBody,
+    body: ClientRequestBody,
     prefix: Option<Bytes>,
     prefix_trailers: Option<hyper::HeaderMap>,
     limit: usize,
 ) -> Result<ClientRequestBody, RequestBodyBufferError> {
     let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
-        if let (ClientRequestBody::Buffered(buffered), Some(trailers)) =
-            (&mut body, prefix_trailers)
-            && buffered.trailers.is_none()
-        {
-            buffered.trailers = Some(trailers);
-        }
-        return Ok(body);
+        return Ok(match (body, prefix_trailers) {
+            (ClientRequestBody::Buffered(mut buffered), Some(trailers)) => {
+                if buffered.trailers.is_none() {
+                    buffered.trailers = Some(trailers);
+                }
+                ClientRequestBody::Buffered(buffered)
+            }
+            (ClientRequestBody::Streaming(request), Some(trailers)) => {
+                let (parts, _) = request.into_parts();
+                ClientRequestBody::Buffered(Box::new(BufferedClientRequestBody {
+                    method: parts.method,
+                    headers: parts.headers,
+                    body: Vec::new(),
+                    trailers: Some(trailers),
+                    budget: None,
+                }))
+            }
+            (other, _) => other,
+        });
     };
     match body {
         ClientRequestBody::Buffered(mut buffered) => {
@@ -5005,9 +5056,7 @@ fn prepend_native_grpc_prefix_to_client_body(
             if limit > 0 && total > limit {
                 return Err(RequestBodyBufferError::TooLarge);
             }
-            if let Some(permit) = buffered.budget.as_mut()
-                && !permit.cover(total)
-            {
+            if !charge_covers(buffered.budget.as_mut(), total) {
                 return Err(RequestBodyBufferError::BufferCapacityExceeded);
             }
             let mut combined = Vec::with_capacity(total);
@@ -5020,14 +5069,27 @@ fn prepend_native_grpc_prefix_to_client_body(
             Ok(ClientRequestBody::Buffered(buffered))
         }
         ClientRequestBody::Streaming(request) => {
+            let ceiling = response_buffer_budget::buffered_request_body_ceiling(limit);
+            let mut collector = response_buffer_budget::ChargedRequestCollector::new(ceiling);
+            if let Err(rejection) = collector.append(&prefix) {
+                return Err(match rejection {
+                    response_buffer_budget::RetainRejection::TooLarge => {
+                        RequestBodyBufferError::TooLarge
+                    }
+                    response_buffer_budget::RetainRejection::BudgetExhausted => {
+                        RequestBodyBufferError::BufferCapacityExceeded
+                    }
+                });
+            }
+            let (data, permit) = collector.finish();
             let (parts, _) = request.into_parts();
             Ok(ClientRequestBody::Buffered(Box::new(
                 BufferedClientRequestBody {
                     method: parts.method,
                     headers: parts.headers,
-                    body: prefix.to_vec(),
+                    body: data,
                     trailers: prefix_trailers,
-                    budget: None,
+                    budget: Some(permit),
                 },
             )))
         }
@@ -5050,9 +5112,7 @@ fn prepend_native_grpc_prefix_to_grpc_vec(
             format!("gRPC request payload size exceeds maximum of {limit} bytes"),
         ));
     }
-    if let Some(permit) = charge.as_mut()
-        && !permit.cover(total)
-    {
+    if !charge_covers(charge.as_mut(), total) {
         return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
     }
     let mut combined = Vec::with_capacity(total);
@@ -5061,28 +5121,46 @@ fn prepend_native_grpc_prefix_to_grpc_vec(
     Ok(combined)
 }
 
-/// Prepend peeked native-gRPC prefix bytes onto a published gRPC `Bytes` body.
+/// Prepend peeked native-gRPC prefix bytes onto a collected gRPC `Vec<u8>` and
+/// publish the result as charged [`Bytes`] covered by the shared request-buffer
+/// budget.
 fn prepend_native_grpc_prefix_to_grpc_bytes(
-    body: Bytes,
+    body: Vec<u8>,
+    mut permit: response_buffer_budget::RequestBufferPermit,
     prefix: Option<Bytes>,
     limit: usize,
 ) -> Result<Bytes, grpc_proxy::GrpcRequestBodyCollectError> {
-    let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
-        return Ok(body);
+    let body = match prefix.filter(|p| !p.is_empty()) {
+        None => body,
+        Some(prefix) if body.is_empty() => {
+            // `prefix` already carries its own charged `Bytes` owner from the
+            // pre-before_proxy peek; drop the empty collect permit and reuse it
+            // directly without copying.
+            drop(permit);
+            return Ok(prefix);
+        }
+        Some(prefix) => {
+            let total = prefix.len().saturating_add(body.len());
+            if limit > 0 && total > limit {
+                return Err(grpc_proxy::GrpcRequestBodyCollectError::ResourceExhausted(
+                    format!("gRPC request payload size exceeds maximum of {limit} bytes"),
+                ));
+            }
+            if !charge_covers(Some(&mut permit), total) {
+                return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
+            }
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&body);
+            drop(body);
+            drop(prefix);
+            combined
+        }
     };
-    if body.is_empty() {
-        return Ok(prefix);
-    }
-    let total = prefix.len().saturating_add(body.len());
-    if limit > 0 && total > limit {
-        return Err(grpc_proxy::GrpcRequestBodyCollectError::ResourceExhausted(
-            format!("gRPC request payload size exceeds maximum of {limit} bytes"),
-        ));
-    }
-    let mut combined = Vec::with_capacity(total);
-    combined.extend_from_slice(&prefix);
-    combined.extend_from_slice(&body);
-    Ok(Bytes::from(combined))
+    let Some(published) = permit.into_charged_bytes(body) else {
+        return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
+    };
+    Ok(published)
 }
 
 /// Finalize a request body for HBONE or sidecar mTLS dispatch.
@@ -42261,6 +42339,8 @@ async fn handle_proxy_request_inner(
     } else if !is_hbone_connect_any
         && allows_request_body_buffering
         && is_grpc_request
+        && !grpc_web_request
+        && !crate::plugins::grpc_web::request_is_grpc_web_translated(&ctx)
         && matches!(client_request_body, ClientRequestBody::Streaming(_))
         && capabilities.has(PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX)
         && plugins
@@ -42287,7 +42367,17 @@ async fn handle_proxy_request_inner(
         )
         .await
         {
-            Ok(NativeGrpcPrefixPeek::Empty(request)) => {
+            Ok(NativeGrpcPrefixPeek::Empty { request, trailers }) => {
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+                client_request_body = ClientRequestBody::Streaming(request);
+            }
+            Ok(NativeGrpcPrefixPeek::GraceExpired { request, trailers }) => {
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+                ctx.set_native_grpc_incremental_framing_check(true);
                 client_request_body = ClientRequestBody::Streaming(request);
             }
             Ok(NativeGrpcPrefixPeek::NotGrpcBuffered(buffered)) => {
@@ -44495,8 +44585,9 @@ async fn handle_proxy_request_inner(
     // collect the remainder and prepend the peeked prefix so no bytes are lost.
     if !grpc_uses_native_dispatch
         && matches!(client_request_body, ClientRequestBody::Streaming(_))
-        && let (Some(grpc_prefix), grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix()
+        && ctx.has_native_grpc_peeked_state()
     {
+        let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
         let request = match client_request_body {
             ClientRequestBody::Streaming(request) => request,
             ClientRequestBody::Buffered(_) => unreachable!(),
@@ -44515,7 +44606,7 @@ async fn handle_proxy_request_inner(
         .and_then(|body| {
             prepend_native_grpc_prefix_to_client_body(
                 body,
-                Some(grpc_prefix),
+                grpc_prefix,
                 grpc_prefix_trailers,
                 effective_max_grpc_recv_size_bytes,
             )
@@ -45042,13 +45133,14 @@ async fn handle_proxy_request_inner(
             Some(&*ctx),
             state.env_config.authenticated_stream_max_lifetime_seconds,
         );
+        let mut grpc_native_request_trailers: Option<hyper::HeaderMap> = None;
         let (mut grpc_result, grpc_body_bytes) = if grpc_needs_request_body_hooks {
             // Split path: collect body → run plugin hooks → dispatch
             // The body keeps its buffered-request charge through the transform
             // below and is published with it afterwards.
             let grpc_upload = match client_request_body {
                 ClientRequestBody::Streaming(request) => {
-                    let (grpc_prefix, _) = ctx.take_native_grpc_peeked_prefix();
+                    let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
                     match grpc_proxy::collect_grpc_request_body(
                         *request,
                         effective_max_grpc_recv_size_bytes,
@@ -45065,7 +45157,13 @@ async fn handle_proxy_request_inner(
                             grpc_prefix,
                             effective_max_grpc_recv_size_bytes,
                         )?;
-                        Ok((collected.method, collected.headers, body, charge))
+                        Ok((
+                            collected.method,
+                            collected.headers,
+                            body,
+                            charge,
+                            grpc_prefix_trailers,
+                        ))
                     }) {
                         Ok(upload) => upload,
                         Err(grpc_proxy::GrpcRequestBodyCollectError::TimedOut) => {
@@ -45205,10 +45303,26 @@ async fn handle_proxy_request_inner(
                         buffered.headers,
                         buffered.body,
                         buffered.budget,
+                        ctx.native_grpc_prefix_outcome()
+                            .is_some()
+                            .then_some(buffered.trailers)
+                            .flatten(),
                     )
                 }
             };
-            let (grpc_method, grpc_headers, grpc_req_body, mut grpc_body_charge) = grpc_upload;
+            let (
+                grpc_method,
+                grpc_headers,
+                grpc_req_body,
+                mut grpc_body_charge,
+                raw_native_trailers,
+            ) = grpc_upload;
+            grpc_native_request_trailers = raw_native_trailers.and_then(|trailers| {
+                body::sanitize_peeked_request_trailers(
+                    trailers,
+                    &ctx.request_trailer_credential_header_names(),
+                )
+            });
 
             // Store body metadata for plugins that read via ctx.metadata
             let request_body_size_bytes = grpc_req_body.len().to_string();
@@ -45457,7 +45571,8 @@ async fn handle_proxy_request_inner(
                         grpc_req_body.clone(),
                         crate::plugins::grpc_web::staged_request_trailers(
                             &ctx.grpc_web_request_trailers,
-                        ),
+                        )
+                        .or_else(|| grpc_native_request_trailers.clone()),
                         grpc_dispatch_proxy,
                         &grpc_backend_url,
                         // The transport materialized for THIS target before any dial:
@@ -45748,8 +45863,9 @@ async fn handle_proxy_request_inner(
                 // trailers reach the client immediately when safe.
                 let collected = match client_request_body {
                     ClientRequestBody::Streaming(request) => {
-                        let (grpc_prefix, _) = ctx.take_native_grpc_peeked_prefix();
-                        grpc_proxy::collect_grpc_request_body_published(
+                        let (grpc_prefix, grpc_prefix_trailers) =
+                            ctx.take_native_grpc_peeked_prefix();
+                        grpc_proxy::collect_grpc_request_body(
                             *request,
                             effective_max_grpc_recv_size_bytes,
                             proxy.backend_read_timeout_ms,
@@ -45757,13 +45873,19 @@ async fn handle_proxy_request_inner(
                             grpc_buffered_upload_auth_deadline.as_ref(),
                         )
                         .await
-                        .and_then(|(method, headers, body)| {
+                        .and_then(|collected| {
                             let body = prepend_native_grpc_prefix_to_grpc_bytes(
-                                body,
+                                collected.body,
+                                collected.charge,
                                 grpc_prefix,
                                 effective_max_grpc_recv_size_bytes,
                             )?;
-                            Ok((method, headers, body))
+                            Ok((
+                                collected.method,
+                                collected.headers,
+                                body,
+                                grpc_prefix_trailers,
+                            ))
                         })
                     }
                     ClientRequestBody::Buffered(buffered) => {
@@ -45799,12 +45921,28 @@ async fn handle_proxy_request_inner(
                                 )
                                 .await);
                             };
-                            Ok((buffered.method, buffered.headers, grpc_req_body))
+                            let raw_trailers = ctx
+                                .native_grpc_prefix_outcome()
+                                .is_some()
+                                .then_some(buffered.trailers)
+                                .flatten();
+                            Ok((
+                                buffered.method,
+                                buffered.headers,
+                                grpc_req_body,
+                                raw_trailers,
+                            ))
                         }
                     }
                 };
                 match collected {
-                    Ok((grpc_method, grpc_headers, grpc_req_body)) => {
+                    Ok((grpc_method, grpc_headers, grpc_req_body, raw_native_trailers)) => {
+                        grpc_native_request_trailers = raw_native_trailers.and_then(|trailers| {
+                            body::sanitize_peeked_request_trailers(
+                                trailers,
+                                &ctx.request_trailer_credential_header_names(),
+                            )
+                        });
                         if ctx.native_grpc_incremental_framing_check() {
                             let mut validator =
                                 crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
@@ -45902,7 +46040,8 @@ async fn handle_proxy_request_inner(
                                     grpc_req_body.clone(),
                                     crate::plugins::grpc_web::staged_request_trailers(
                                         &ctx.grpc_web_request_trailers,
-                                    ),
+                                    )
+                                    .or_else(|| grpc_native_request_trailers.clone()),
                                     grpc_dispatch_proxy,
                                     &grpc_backend_url,
                                     // The same materialized transport as the split-path
@@ -46553,7 +46692,8 @@ async fn handle_proxy_request_inner(
                             // A retry replays the complete request, trailers included.
                             crate::plugins::grpc_web::staged_request_trailers(
                                 &ctx.grpc_web_request_trailers,
-                            ),
+                            )
+                            .or_else(|| grpc_native_request_trailers.clone()),
                             grpc_retry_effective_proxy.as_ref(),
                             &grpc_backend_url,
                             // The transport re-materialized for THIS attempt's target:

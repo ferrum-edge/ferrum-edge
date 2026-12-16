@@ -6729,3 +6729,110 @@ async fn final_grpc_json_label_overrides_the_staged_scope() {
         "Model not allowed",
     );
 }
+
+/// Translated gRPC-Web requests (both text and binary modes) must skip the
+/// native wire-prefix peek and stay on the buffered final-hook marker path so
+/// `grpc_web` decodes base64 text envelopes before `ai_request_guard` inspects
+/// the decoded body.
+#[tokio::test]
+async fn translated_grpc_web_skips_native_prefix_peek_and_uses_final_hook() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ferrum_edge::plugins::grpc_web::GrpcWebPlugin;
+
+    let grpc_web = GrpcWebPlugin::new(&json!({})).unwrap();
+    let guard = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+
+    // 128-byte valid gRPC frame whose bytes (after leading NULs) strictly
+    // decode as a complete JSON object: `00 00 00 00 7b` (`{`, len=123) + 123
+    // bytes closing the object.
+    let mut framed_json = vec![0x00, 0x00, 0x00, 0x00, b'{'];
+    let json_tail_prefix = br#""model":"evil","pad":""#;
+    framed_json.extend_from_slice(json_tail_prefix);
+    while framed_json.len() < 5 + 123 - 2 {
+        framed_json.push(b'a');
+    }
+    framed_json.extend_from_slice(br#""}"#);
+    assert_eq!(framed_json.len(), 5 + 123);
+
+    let benign_proto = b"\x00\x00\x00\x00\x05hello".to_vec();
+
+    for (content_type, is_text) in [
+        ("application/grpc-web-text", true),
+        ("application/grpc-web-text+proto", true),
+        ("application/grpc-web", false),
+        ("application/grpc-web+proto", false),
+    ] {
+        for (label, raw_native, expect_reject) in [
+            ("benign protobuf", benign_proto.as_slice(), false),
+            ("framed strict JSON", framed_json.as_slice(), true),
+        ] {
+            let wire = if is_text {
+                BASE64.encode(raw_native).into_bytes()
+            } else {
+                raw_native.to_vec()
+            };
+
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.headers
+                .insert("content-type".to_string(), content_type.to_string());
+
+            // 1. `grpc_web::on_request_received` relabels to `application/grpc*`.
+            assert_continue(grpc_web.on_request_received(&mut ctx).await);
+            assert!(
+                !guard.sniffs_native_grpc_request_prefix(&ctx),
+                "{content_type} ({label}): translated gRPC-Web must never trigger native prefix peek"
+            );
+            assert!(
+                guard.should_buffer_request_body(&ctx),
+                "{content_type} ({label}): translated gRPC-Web must stay buffered for final hook"
+            );
+
+            // 2. `before_proxy`: `grpc_web` marks translation; `ai_request_guard`
+            // stages its final-hook marker without rejecting base64 text bytes.
+            let mut outgoing = ctx.headers.clone();
+            assert_continue(grpc_web.before_proxy(&mut ctx, &mut outgoing).await);
+            assert_continue(guard.before_proxy(&mut ctx, &mut outgoing).await);
+            assert!(
+                ctx.metadata
+                    .contains_key(guard.final_inspection_marker_key()),
+                "{content_type} ({label}): before_proxy must stage final-hook marker"
+            );
+
+            // 3. `transform_request_body_with_context`: `grpc_web` decodes text mode.
+            let decoded = grpc_web
+                .transform_request_body_with_context(
+                    &mut ctx,
+                    &wire,
+                    outgoing.get("content-type").map(String::as_str),
+                    &outgoing,
+                )
+                .await
+                .unwrap_or_else(|| wire.clone());
+
+            // 4. `on_final_request_body_with_context`: `grpc_web` validates the
+            // decoded frame sequence, then `ai_request_guard` inspects it.
+            assert_continue(
+                grpc_web
+                    .on_final_request_body_with_context(&mut ctx, &outgoing, &decoded)
+                    .await,
+            );
+            let result = guard
+                .on_final_request_body_with_context(&mut ctx, &outgoing, &decoded)
+                .await;
+            if expect_reject {
+                assert_reject(result, Some(400));
+                assert_eq!(
+                    ctx.metadata
+                        .get("ai_request_guard.uninspectable_body_reason")
+                        .map(String::as_str),
+                    Some("malformed_json"),
+                    "{content_type} ({label})"
+                );
+            } else {
+                assert_continue(result);
+            }
+        }
+    }
+}

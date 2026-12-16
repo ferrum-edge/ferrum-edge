@@ -422,4 +422,15 @@ fn incremental_native_grpc_frame_validator_checks_headers_and_eof() {
             .is_ok()
     );
     assert!(mid_payload.finish().is_err());
+
+    // Invalid gRPC compression flag fails immediately on byte 0 (even a single
+    // non-framed byte like `{` or base64 `A`), before waiting for bytes 1..4.
+    for bad_first_byte in [b'{', b'[', b' ', b'A', 0x02, 0x80] {
+        let mut single_byte = NativeGrpcStreamFrameValidator::new(4_194_304);
+        assert!(
+            single_byte.push(&[bad_first_byte]).is_err(),
+            "byte 0x{bad_first_byte:02x} must fail immediately on byte 0"
+        );
+        assert!(single_byte.finish().is_err());
+    }
 }
