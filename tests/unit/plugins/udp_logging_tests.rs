@@ -78,8 +78,7 @@ async fn spawn_dtls_server() -> (Arc<ferrum_edge::dtls::DtlsServer>, SocketAddr)
 }
 
 fn ensure_crypto_provider() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn mint_cert_key_pair(
@@ -2011,8 +2010,7 @@ fn startup_diagnostics_preserve_dtls_dependency_host_context() {
 
 #[test]
 fn startup_diagnostics_name_only_supported_dtls_verification_host() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     for host in [
         "-DiagnosticHost5594.example.com",
         "'DiagnosticHost5594.example.com",
@@ -2117,4 +2115,60 @@ fn dtls_diagnostics_keep_source_class_material_field_and_pem_record() {
             assert!(!rendered.contains(hidden), "{rendered}");
         }
     }
+}
+
+/// Issue #7646: the DTLS collector client must not offer `use_srtp`
+/// (RFC 5764). Non-WebRTC DTLS servers without SRTP profiles abort on it
+/// (pion/dtls) or drop the hello (wolfSSL).
+#[tokio::test]
+async fn test_udp_logging_dtls_client_hello_does_not_offer_use_srtp() {
+    ensure_crypto_provider();
+    // Plain UDP listener standing in for the collector: it only records the
+    // ClientHello, so the handshake never completes.
+    let collector = UdpSocket::bind("127.0.0.1:0").await.expect("collector");
+    let collector_addr = collector.local_addr().expect("collector addr");
+
+    let plugin = UdpLogging::new(
+        &json!({
+            "host": "127.0.0.1",
+            "port": collector_addr.port(),
+            "dtls": true,
+            "dtls_no_verify": true,
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0,
+            "buffer_capacity": 16
+        }),
+        test_client(),
+    )
+    .expect("construct dtls logger");
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+    plugin.set_dtls_connect_timeout_ms_for_test(500);
+    plugin.set_next_resolve_addr_for_test(collector_addr);
+    plugin.log(&create_test_transaction_summary()).await;
+
+    let mut buf = vec![0u8; 4096];
+    let len = tokio::time::timeout(Duration::from_secs(5), collector.recv(&mut buf))
+        .await
+        .expect("ClientHello within 5s")
+        .expect("recv ClientHello");
+    let packet = &buf[..len];
+    assert!(packet.len() > 25 && packet[0] == 22 && packet[13] == 1);
+    let body = &packet[25..];
+    let be16 = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+    let session_id_end = 35 + body[34] as usize;
+    let cookie_end = session_id_end + 1 + body[session_id_end] as usize;
+    let compression = cookie_end + 2 + be16(cookie_end);
+    let mut at = compression + 1 + body[compression] as usize + 2;
+    let mut extensions = Vec::new();
+    while at + 4 <= body.len() {
+        extensions.push(be16(at));
+        at += 4 + be16(at + 2);
+    }
+    assert!(!extensions.is_empty(), "parsed ClientHello extensions");
+    assert!(
+        !extensions.contains(&0x000E),
+        "udp_logging DTLS ClientHello must not offer use_srtp: {extensions:04x?}"
+    );
 }

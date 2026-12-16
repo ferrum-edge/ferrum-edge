@@ -32,7 +32,7 @@ struct H3DedupGateway {
 
 impl H3DedupGateway {
     async fn start(config: GatewayConfig) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let (https, udp) = reserve_colocated_tcp_udp()
             .await
             .expect("HTTPS/H3 reservation");

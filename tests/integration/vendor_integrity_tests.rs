@@ -278,7 +278,7 @@ fn incidental_vendor_lockfiles_are_not_hashed() {
     // locally; they must not enter the drift set unless intentionally committed
     // and added to GOVERNED_VENDOR_LOCKFILES.
     for path in [
-        "vendor/h3-0.0.8-ferrum-patched/Cargo.lock",
+        "vendor/h3-0.0.9-ferrum-patched/Cargo.lock",
         "vendor/reqwest-0.13.4-ferrum-patched/Cargo.lock",
         "vendor/tungstenite-0.29.0-ferrum-patched/Cargo.lock",
         "vendor/tokio-tungstenite-0.29.0-ferrum-patched/Cargo.lock",
@@ -296,7 +296,7 @@ fn non_lockfile_vendor_paths_remain_hashed() {
         "vendor/dimpl-0.6.1-ferrum-patched/Cargo.toml"
     ));
     assert!(should_hash_vendor_file(
-        "vendor/h3-0.0.8-ferrum-patched/src/lib.rs"
+        "vendor/h3-0.0.9-ferrum-patched/src/lib.rs"
     ));
 }
 
@@ -309,7 +309,7 @@ fn known_text_vendor_paths_use_lf_normalization() {
         "vendor/dimpl-0.6.1-ferrum-patched/Cargo.lock",
         "vendor/dimpl-0.6.1-ferrum-patched/.gitignore",
         "vendor/dimpl-0.6.1-ferrum-patched/.cargo-ok",
-        "vendor/h3-0.0.8-ferrum-patched/LICENSE",
+        "vendor/h3-0.0.9-ferrum-patched/LICENSE",
         "vendor/reqwest-0.13.4-ferrum-patched/LICENSE-MIT",
         "vendor/reqwest-0.13.4-ferrum-patched/LICENSE-APACHE",
         "vendor/dimpl-0.6.1-ferrum-patched/.cargo_vcs_info.json",

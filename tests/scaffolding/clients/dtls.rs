@@ -56,9 +56,7 @@ impl DtlsClient {
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
         // Ensure rustls crypto provider is installed before generating
         // the ephemeral client cert.
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
         let socket = UdpSocket::bind_test("127.0.0.1:0").await?;
         let peer = peer.into();
         socket.connect(peer).await?;

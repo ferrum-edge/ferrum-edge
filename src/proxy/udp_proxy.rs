@@ -7371,9 +7371,9 @@ pub(crate) fn dtls_disconnect_direction(
         | ErrorClass::PortExhaustion
         | ErrorClass::ConnectionPoolError
         | ErrorClass::ProtocolError => Direction::BackendToClient,
-        ErrorClass::ClientDisconnect | ErrorClass::RequestBodyTooLarge => {
-            Direction::ClientToBackend
-        }
+        ErrorClass::ClientDisconnect
+        | ErrorClass::RequestBodyTooLarge
+        | ErrorClass::RequestHeaderTooLarge => Direction::ClientToBackend,
         _ => Direction::Unknown,
     }
 }

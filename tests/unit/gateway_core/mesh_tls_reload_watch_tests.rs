@@ -228,16 +228,19 @@ async fn client_loop_observes_one_revision_once_then_reconnects() {
 fn native_and_xds_clients_wait_against_the_accepted_tls_revision() {
     let unmarked_clone_wait =
         "wait_optional_tls_reload(tls_reload.as_ref().map(|reload| reload.revision_rx.clone()))";
-    for (label, source) in [
-        ("native MeshSubscribe", NATIVE_CLIENT),
-        ("xDS ADS", XDS_CLIENT),
-        ("stock xDS ADS", STOCK_XDS_CLIENT),
-        ("ConfigSync DP", DP_CLIENT),
+    // The ConfigSync DP waits in two places: on its stream, and in the one
+    // pause between connection attempts, which also runs withdrawn Gateway
+    // listener retries (issue #8061).
+    for (label, source, min_waits) in [
+        ("native MeshSubscribe", NATIVE_CLIENT, 3),
+        ("xDS ADS", XDS_CLIENT, 3),
+        ("stock xDS ADS", STOCK_XDS_CLIENT, 3),
+        ("ConfigSync DP", DP_CLIENT, 2),
     ] {
         let waits = source.matches("wait_optional_tls_reload(").count()
             - source.matches("fn wait_optional_tls_reload(").count();
         assert!(
-            waits >= 3,
+            waits >= min_waits,
             "{label} must arm TLS reload waits on the reconnect loop"
         );
         assert!(

@@ -801,7 +801,7 @@ fn context_with_real_ip_lines(values: &[&str]) -> RequestContext {
     for value in values {
         headers.append(
             hyper::header::HeaderName::from_static("x-real-ip"),
-            hyper::header::HeaderValue::from_str(value).expect("valid header value"),
+            hyper::header::HeaderValue::from_bytes(value.as_bytes()).expect("valid header value"),
         );
     }
     let mut ctx = RequestContext::new("10.0.0.1".to_string(), "GET".to_string(), "/".to_string());

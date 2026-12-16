@@ -336,6 +336,50 @@ is not seeing the new material.
 **Escalation.** Page the PKI/CRL-issuing owner immediately when the remaining
 lifetime is under 24 hours, or when the issuer has stopped publishing.
 
+## FerrumGatewayListenerCertificateWithdrawn
+
+**Symptom.** `ferrum_frontend_tls_withdrawn_listeners > 0` for 10 minutes on a
+data plane serving Kubernetes Gateway API listeners. That data plane refuses
+TLS handshakes for each withdrawn listener's hostname (and, when the withdrawn
+listener is the fallback, for ClientHellos with no or an unmatched SNI). Every
+other listener keeps serving. Gateway and listener status, which the control
+plane writes, still report the listener `Programmed=True`: this metric and the
+data plane's log are the signal.
+
+**First checks.**
+
+1. The `reason` label. `retrying`: the data plane could not read the
+   certificate (most often a forbidden Secret `get`), skipped the read because
+   failed reads spent the snapshot's budget, or the certificate is not valid
+   yet. It retries in the background, connected to a control plane or not,
+   from about 2 seconds up to once a minute. `invalid`: the material was read
+   but cannot be served (malformed, expired, key does not pair, or a stapled
+   OCSP response reports it revoked); only a new snapshot changes it.
+2. The data plane's warning log, which names each withdrawn listener
+   (`<namespace>/<gateway>/<listener>`) and the load error.
+3. For `retrying`, whether the data plane's ServiceAccount may read the
+   Secret:
+   `kubectl auth can-i get secret/<name> -n <secret-namespace> --as=system:serviceaccount:<dp-namespace>:<dp-serviceaccount>`.
+
+**Likely causes.** Missing RBAC: the `ferrum-gateway` chart renders the grant
+only with `gatewayApi.secretReaderRbac.enabled=true`, and a Secret another
+namespace lends through a `ReferenceGrant` needs its own entry there. The
+Kubernetes API unreachable from the data plane. A certificate renewed with a
+`notBefore` ahead of the data plane's clock. For `invalid`, a bad or expired
+certificate in the Secret.
+
+**Remediation.** Grant `get` on the listener Secrets (enable
+`gatewayApi.secretReaderRbac` with the Secret names in `resourceNames`, or add
+an equivalent Role and RoleBinding), or fix the Kubernetes API path. The next
+background retry restores the listener within about a minute, with no restart
+and no control plane needed, and the gauge returns to `0`. For `invalid`, fix
+the certificate in the Secret; the Secret update changes its digest, the
+control plane sends a new snapshot, and the data plane loads it.
+
+**Escalation.** Page the gateway on-call when a withdrawn listener serves
+production hostnames: clients of that hostname are failing their TLS
+handshakes.
+
 ## FerrumGatewayDatabaseUnavailable
 
 **Symptom.** `ferrum_database_config_source_connected == 0` for 5 minutes in

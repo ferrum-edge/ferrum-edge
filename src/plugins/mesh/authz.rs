@@ -5276,13 +5276,6 @@ impl Plugin for MeshAuthz {
             );
         }
         let (mut source_principal, baggage_outcome) = self.resolve_source_principal(ctx);
-        // ServiceWaypoint L7 (issue #7501): the honored caller of the outer
-        // tunnel is what source-based routing and the outbound HBONE asserted
-        // source act as (`RequestContext::mesh_source_principal`), never the
-        // asserting transport peer.
-        if service_waypoint_l7_request && baggage_outcome == BaggageOutcome::Honored {
-            ctx.mesh_asserted_source_principal = source_principal.clone();
-        }
         let ambient_udp_source_scope =
             if ambient_udp_source_scope_request && baggage_outcome == BaggageOutcome::Honored {
                 match self.ambient_udp_source_scope(ctx, source_principal.as_ref()) {
@@ -5303,6 +5296,20 @@ impl Plugin for MeshAuthz {
             } else {
                 None
             };
+        // ServiceWaypoint L7 (issue #7501) and L4 byte-stream relay (issue
+        // #7780): record the honored caller in one audited place so
+        // source-based routing (`match.sourceNamespace`) and outbound HBONE
+        // assertions (including the L4 relay's NodeWaypoint hop) act as the
+        // caller this waypoint honored and authorized via
+        // `RequestContext::mesh_source_principal`, never the asserting
+        // transport peer.
+        let service_waypoint_stream_relay_request =
+            service_waypoint_destination_scope_request && !ambient_udp_source_scope_request;
+        if baggage_outcome == BaggageOutcome::Honored
+            && (service_waypoint_l7_request || service_waypoint_stream_relay_request)
+        {
+            ctx.mesh_asserted_source_principal = source_principal.clone();
+        }
         // Capture the final authz principal up front so the
         // /mesh/policy-denies/recent drilldown records the identity the rule
         // actually saw, including the HBONE baggage rewrite for trusted

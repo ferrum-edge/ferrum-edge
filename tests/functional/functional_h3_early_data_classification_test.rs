@@ -293,7 +293,7 @@ fn early_data_client(ca_pem: &str) -> quinn::Endpoint {
     let ca = CertificateDer::from_pem_slice(ca_pem.as_bytes()).expect("parse CA PEM");
     let mut roots = rustls::RootCertStore::empty();
     roots.add(ca).expect("trust CA");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut client_tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3 only")

@@ -3326,7 +3326,7 @@ impl OidcRelyingParty {
         // with no controls, but verify it is a header value anyway so a
         // `Location` can never be silently dropped downstream.
         let canonical = String::from(parsed);
-        let header_safe = http::HeaderValue::from_str(&canonical).is_ok();
+        let header_safe = crate::util::http_headers::header_value_from_text(&canonical).is_ok();
         header_safe.then_some(canonical)
     }
 

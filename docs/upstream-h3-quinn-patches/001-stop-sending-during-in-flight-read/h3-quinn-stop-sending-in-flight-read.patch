@@ -1,3 +1,5 @@
+diff --git a/src/lib.rs b/src/lib.rs
+index 4e0f926..67380b6 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -6,7 +6,9 @@
@@ -5,42 +7,47 @@
      convert::TryInto,
      future::Future,
 -    pin::Pin,
-+    // FERRUM PATCH: `pin!` stack-pins the per-poll `read_chunk` future so
++    // FERRUM PATCH 001: `pin!` stack-pins the per-poll `read_chunk` future so
 +    // `RecvStream` can keep owning its `quinn::RecvStream` inline.
-+    pin::{Pin, pin},
++    pin::{pin, Pin},
      sync::Arc,
-     task::{self, Poll},
+     task::{self, ready, Poll},
  };
-@@ -26,7 +28,10 @@
+@@ -25,7 +27,10 @@ use h3::{
      error::Code,
      quic::{self, ConnectionErrorIncoming, StreamErrorIncoming, StreamId, WriteBuf},
  };
 -use tokio_util::sync::ReusableBoxFuture;
-+// FERRUM PATCH: `tokio_util::sync::ReusableBoxFuture` is no longer used —
++// FERRUM PATCH 001: `tokio_util::sync::ReusableBoxFuture` is no longer used:
 +// `RecvStream` owns its `quinn::RecvStream` inline. The `tokio-util` dependency
 +// is intentionally left in Cargo.toml so the resolved dependency graph (and
-+// therefore Cargo.lock) is byte-identical to the published crate's.
++// therefore Cargo.lock) matches the published crate's.
  
  #[cfg(feature = "tracing")]
  use tracing::instrument;
-@@ -342,26 +347,23 @@
+@@ -375,22 +380,24 @@ where
  /// Quinn-backed receive stream
  ///
  /// Implements a [`quic::RecvStream`] backed by a [`quinn::RecvStream`].
 +///
-+/// FERRUM PATCH (see `docs/upstream-h3-quinn-patches/`): the `quinn::RecvStream`
-+/// is owned INLINE instead of being moved into a `ReusableBoxFuture` for the
-+/// duration of a pending read. Upstream's shape leaves the field as `None`
-+/// whenever `poll_data` has returned `Pending`, which makes `stop_sending`
-+/// unreachable exactly when an HTTP/3 server most needs it — cancelling a
-+/// request-body read to send `STOP_SENDING(H3_NO_ERROR)` once the response is
-+/// complete. `quinn::RecvStream::read_chunk` is documented cancel-safe and its
-+/// future holds no state beyond the `&mut` borrow, so constructing it per poll
-+/// is equivalent to the boxed form (and allocates nothing).
++/// FERRUM PATCH 001 (see `docs/upstream-h3-quinn-patches/`): the
++/// `quinn::RecvStream` is owned INLINE instead of being moved into a
++/// `ReusableBoxFuture` for the duration of a pending read. Upstream 0.0.12 no
++/// longer panics when `stop_sending` is called mid-read, but it only records the
++/// code and applies it when a later `poll_data` resolves the read. A server that
++/// cancels a request-body read and then drops the stream never polls again, so
++/// the boxed future drops the `quinn::RecvStream`, whose `Drop` sends
++/// `STOP_SENDING(0)` instead of the requested `H3_NO_ERROR`.
++/// `quinn::RecvStream::read_chunk` is documented cancel-safe and its future
++/// holds no state beyond the `&mut` borrow, so constructing it per poll is
++/// equivalent to the boxed form (and allocates nothing).
  pub struct RecvStream {
 -    stream: Option<quinn::RecvStream>,
 -    read_chunk_fut: ReadChunkFuture,
 +    stream: quinn::RecvStream,
+     id: StreamId,
+     is_0rtt: bool,
+-    pending_stop: Option<VarInt>,
  }
  
 -type ReadChunkFuture = ReusableBoxFuture<
@@ -53,16 +60,22 @@
 -
  impl RecvStream {
      fn new(stream: quinn::RecvStream) -> Self {
--        Self {
+         let id = u64::from(stream.id())
+@@ -398,12 +405,9 @@ impl RecvStream {
+             .expect("invalid stream id");
+         let is_0rtt = stream.is_0rtt();
+         Self {
 -            stream: Some(stream),
 -            // Should only allocate once the first time it's used
 -            read_chunk_fut: ReusableBoxFuture::new(async { unreachable!() }),
--        }
-+        Self { stream }
++            stream,
+             id,
+             is_0rtt,
+-            pending_stop: None,
+         }
      }
  }
- 
-@@ -373,15 +375,12 @@
+@@ -416,18 +420,12 @@ impl quic::RecvStream for RecvStream {
          &mut self,
          cx: &mut task::Context<'_>,
      ) -> Poll<Result<Option<Self::Buf>, StreamErrorIncoming>> {
@@ -71,35 +84,34 @@
 -                let chunk = stream.read_chunk(usize::MAX, true).await;
 -                (stream, chunk)
 -            })
-+        // FERRUM PATCH: poll a stack-pinned `read_chunk` future that BORROWS the
-+        // stream, so the stream stays reachable while the read is in flight.
++        // FERRUM PATCH 001: poll a stack-pinned `read_chunk` future that BORROWS
++        // the stream, so the stream stays reachable while the read is in flight.
 +        let chunk = {
 +            let mut read_chunk_fut = pin!(self.stream.read_chunk(usize::MAX, true));
 +            ready!(read_chunk_fut.as_mut().poll(cx))
          };
 -
--        let (stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
+-        let (mut stream, chunk) = ready!(self.read_chunk_fut.poll(cx));
+-        if let Some(error_code) = self.pending_stop.take() {
+-            let _ = stream.stop(error_code);
+-        }
 -        self.stream = Some(stream);
          Poll::Ready(Ok(chunk
-             .map_err(|e| convert_read_error_to_stream_error(e))?
+             .map_err(convert_read_error_to_stream_error)?
              .map(|c| c.bytes)))
-@@ -389,16 +388,16 @@
+@@ -435,12 +433,10 @@ impl quic::RecvStream for RecvStream {
  
      #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
      fn stop_sending(&mut self, error_code: u64) {
-+        // FERRUM PATCH: no `Option::unwrap` — this is now correct whether or not
-+        // a `poll_data` is outstanding.
-         self.stream
--            .as_mut()
--            .unwrap()
-             .stop(VarInt::from_u64(error_code).expect("invalid error_code"))
-             .ok();
++        // FERRUM PATCH 001: the stream is always reachable, so the code is
++        // sent now whether or not a `poll_data` is outstanding.
+         let error_code = VarInt::from_u64(error_code).expect("invalid error_code");
+-        if let Some(stream) = self.stream.as_mut() {
+-            let _ = stream.stop(error_code);
+-        } else {
+-            self.pending_stop = Some(error_code);
+-        }
++        let _ = self.stream.stop(error_code);
      }
  
      #[cfg_attr(feature = "tracing", instrument(skip_all, level = "trace"))]
-     fn recv_id(&self) -> StreamId {
--        let num: u64 = self.stream.as_ref().unwrap().id().into();
-+        let num: u64 = self.stream.id().into();
- 
-         num.try_into().expect("invalid stream id")
-     }

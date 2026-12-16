@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::config::types::{
     BackendScheme, FrontendTlsCertificateSource, MAX_BACKOFF_MS,
-    MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_RETRIES, MAX_TARGET_WEIGHT,
-    RetryConfig,
+    MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig,
 };
 use crate::modes::mesh::config::{
     AppProtocol, MeshService, MeshWaypointBinding, MeshWaypointServiceRef, ServicePort,
@@ -15,17 +15,19 @@ use crate::modes::mesh::config::{
 use crate::plugins::utils::route_header_transform::route_header_transform_rules_to_json;
 
 use super::{
-    FERRUM_GATEWAY_CONTROLLER_NAME, GatewayApiAllowedRoutesNamespaces, GatewayApiListenerConflict,
-    GatewayApiListenerKey, GatewayApiListenerParentKind, GatewayApiListenerPolicy,
-    GatewayApiListenerValidationError, GatewayApiNamespaceSelector,
+    DispatchProxyContribution, FERRUM_GATEWAY_CONTROLLER_NAME, GatewayApiAllowedRoutesNamespaces,
+    GatewayApiListenerConflict, GatewayApiListenerKey, GatewayApiListenerParentKind,
+    GatewayApiListenerPolicy, GatewayApiListenerValidationError, GatewayApiNamespaceSelector,
     GatewayApiNamespaceSelectorExpression, GatewayApiNamespaceSelectorOperator,
     GatewayApiRouteConflict, GatewayApiRouteConflictKey, GatewayApiRouteSlot,
     GatewaySessionPersistence, INCOMPATIBLE_FILTERS_MARKER, K8sAccumulator, K8sObject,
     K8sResourceKey, K8sTranslateError, K8sTranslationOptions, MeshRouteDispatchDestination,
     RouteBackend, RouteProxySpec, SourceKind, UNSUPPORTED_SHAPE_MARKER,
     attach_route_plugins_to_proxy, exact_path_listen_path, invalid_resource,
-    mesh_route_dispatch_plugin_from_rules, namespaced_resource_key, optional_port_field,
-    port_from_u64, proxy_for_route, resource_id, route_backends_require_node_waypoint_authz,
+    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules,
+    mesh_route_dispatch_published_config_bytes, namespaced_resource_key, optional_port_field,
+    port_from_u64, proxy_for_route, published_dispatch_rule_json_bytes, resource_id,
+    route_backends_require_node_waypoint_authz, route_listen_path_admission_errors,
     route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
     service_dns_name, string_array, string_field, upstream_for_route,
     upstream_for_route_with_session,
@@ -115,6 +117,13 @@ struct RouteHostScope {
     /// own policy, never inferred from any other listener sharing the port.
     requires_tls: bool,
     suffix: Option<String>,
+    /// `(parentRef, listener)` claims of this route that this catch-all scope
+    /// also serves: hostnamed listeners sharing its `(namespace, port)` slot,
+    /// whose own claims [`without_catch_all_slot_listeners`] drops. Credited
+    /// to the proxy alongside the scope's own claim, so withdrawing the
+    /// catch-all proxy reports those listeners refused too. Empty for every
+    /// other scope.
+    covered: Vec<(String, GatewayApiListenerKey)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -369,7 +378,7 @@ pub(super) fn translate(
                 }
             }
             let (proxies, plugins) = http_route_resources(object, acc)?;
-            upsert_http_route_resources(acc, proxies, plugins, &object.kind);
+            upsert_http_route_resources(acc, object, proxies, plugins, &object.kind);
             Ok(true)
         }
         "TCPRoute" => {
@@ -886,9 +895,10 @@ fn parse_gateway_api_duration_secs(
 /// binds a Pod rather than the Service VIP.
 ///
 /// A traffic split (several non-zero-weight backendRefs) is left as it is: the
-/// consistent-hash ring places a fixed number of virtual nodes per target and
-/// does not weight them, so expanding Services with different Pod counts would
-/// skew the split by Pod count. Zero-weight backendRefs never take part.
+/// consistent-hash ring weights each target (issue #8058), but expanding
+/// Services with different Pod counts would also need each backendRef's weight
+/// divided across its Pods, which translation does not do, so the split would
+/// skew by Pod count. Zero-weight backendRefs never take part.
 fn rule_requests_session_persistence(
     object: &K8sObject,
     rule: &Value,
@@ -2962,12 +2972,16 @@ pub(crate) fn route_conflicts<'a>(
     options: &K8sTranslationOptions,
     acc: Option<&K8sAccumulator>,
 ) -> Vec<GatewayApiRouteConflict> {
+    // Same-kind arbitration groups claims by their arbitration identity
+    // ([`same_kind_arbitration_key`]), keeping each candidate's own key so a
+    // loser is reported on the claim it actually made.
     let mut candidates_by_key: HashMap<
         GatewayApiRouteConflictKey,
-        Vec<GatewayApiRouteConflictCandidate>,
+        Vec<(GatewayApiRouteConflictCandidate, GatewayApiRouteConflictKey)>,
     > = HashMap::new();
     let mut route_entries: Vec<CrossKindRouteEntry> = Vec::new();
     let mut udp_entries: Vec<UdpRouteConflictEntry> = Vec::new();
+    let mut tcp_entries: Vec<UdpRouteConflictEntry> = Vec::new();
     let mut tls_entries: Vec<TlsRouteConflictEntry> = Vec::new();
 
     for object in objects
@@ -2976,24 +2990,35 @@ pub(crate) fn route_conflicts<'a>(
         .filter(|object| {
             matches!(
                 object.kind.as_str(),
-                "HTTPRoute" | "GRPCRoute" | "UDPRoute" | "TLSRoute"
+                "HTTPRoute" | "GRPCRoute" | "UDPRoute" | "TCPRoute" | "TLSRoute"
             )
         })
     {
-        let resource = K8sResourceKey::from_object(object);
         let creation_timestamp = object
             .metadata
             .creation_timestamp
             .as_deref()
             .and_then(parse_k8s_timestamp);
         let candidate = GatewayApiRouteConflictCandidate {
-            resource: resource.clone(),
+            resource: K8sResourceKey::from_object(object),
             creation_timestamp,
         };
         if object.kind == "UDPRoute" {
             // UDPRoute arbitration is listener-identity scoped (below), not
             // keyed by the literal parentRef selector spelling.
             udp_entries.push(UdpRouteConflictEntry {
+                candidate,
+                claims: udp_route_conflict_claims(object, acc),
+            });
+            continue;
+        }
+        if object.kind == "TCPRoute" {
+            // A TCPRoute has no hostname, SNI, or match: the listener is the
+            // whole match, exactly as for UDPRoute. Two TCPRoutes on one
+            // listener become two plain TCP proxies on one port, which the
+            // data plane's `validate_stream_proxies()` refuses as a whole
+            // snapshot (issue #8052), so they are arbitrated the same way.
+            tcp_entries.push(UdpRouteConflictEntry {
                 candidate,
                 claims: udp_route_conflict_claims(object, acc),
             });
@@ -3010,14 +3035,6 @@ pub(crate) fn route_conflicts<'a>(
             continue;
         }
         let key_set = route_conflict_key_set(object, acc);
-        for key in &key_set.keys {
-            candidates_by_key.entry(key.clone()).or_default().push(
-                GatewayApiRouteConflictCandidate {
-                    resource: resource.clone(),
-                    creation_timestamp,
-                },
-            );
-        }
         route_entries.push(CrossKindRouteEntry {
             candidate,
             keys: key_set.keys,
@@ -3026,30 +3043,56 @@ pub(crate) fn route_conflicts<'a>(
         });
     }
 
+    // Covered claims take no part in arbitration; they share the fate of the
+    // catch-all claims covering them (`covered_claim_conflicts` below).
+    let covered_claims: Vec<CoveredRouteClaims> = route_entries
+        .iter_mut()
+        .filter_map(|entry| strip_covered_route_claims(acc, entry))
+        .collect();
+
     let mut conflicts = cross_kind_route_conflicts(&route_entries);
     let cross_kind_losses: HashSet<(&K8sResourceKey, &GatewayApiRouteConflictKey)> = conflicts
         .iter()
         .map(|conflict| (&conflict.loser, &conflict.key))
         .collect();
+    // A claim that lost its listener to the other route kind is not on that
+    // listener at all, so it cannot keep a same-kind claim off it.
+    for entry in &route_entries {
+        for key in &entry.keys {
+            if cross_kind_losses.contains(&(&entry.candidate.resource, key)) {
+                continue;
+            }
+            candidates_by_key
+                .entry(same_kind_arbitration_key(key))
+                .or_default()
+                .push((entry.candidate.clone(), key.clone()));
+        }
+    }
     let host_overlap_conflicts =
         host_overlap_route_conflicts(acc, &route_entries, &cross_kind_losses);
     conflicts.extend(host_overlap_conflicts);
     conflicts.extend(udp_route_conflicts(&udp_entries));
+    conflicts.extend(udp_route_conflicts(&tcp_entries));
     conflicts.extend(tls_route_conflicts(&tls_entries));
-    for (key, mut candidates) in candidates_by_key {
-        candidates.sort_by(compare_conflict_candidates);
-        candidates.dedup_by(|left, right| left.resource == right.resource);
-        let Some(winner) = candidates.first().cloned() else {
+    for (_, mut candidates) in candidates_by_key {
+        candidates.sort_by(|left, right| compare_conflict_candidates(&left.0, &right.0));
+        let Some(winner) = candidates
+            .first()
+            .map(|(candidate, _)| candidate.resource.clone())
+        else {
             continue;
         };
-        for loser in candidates.into_iter().skip(1) {
-            conflicts.push(GatewayApiRouteConflict {
-                key: key.clone(),
-                winner: winner.resource.clone(),
-                loser: loser.resource,
-            });
+        for (loser, key) in candidates {
+            if loser.resource != winner {
+                conflicts.push(GatewayApiRouteConflict {
+                    key,
+                    winner: winner.clone(),
+                    loser: loser.resource,
+                });
+            }
         }
     }
+    conflicts.extend(covered_claim_conflicts(&covered_claims, &conflicts));
     conflicts.sort_by(|left, right| {
         (&left.loser, &left.key, &left.winner).cmp(&(&right.loser, &right.key, &right.winner))
     });
@@ -3207,6 +3250,149 @@ fn route_publishing_matches(object: &K8sObject) -> HashMap<String, HashSet<Strin
 /// resolved a listener, or it is the parentless legacy shape or another
 /// Gateway-family parent. A GAMMA `Service` parent compiles into that
 /// Service's own mesh dispatch proxy instead.
+/// The identity same-kind arbitration groups a claim under.
+///
+/// A parentRef is a selector, so two spellings (`{name: edge}` and
+/// `{name: edge, sectionName: http}`) can resolve the same listener. Where the
+/// listener is known it is the identity and the literal parentRef is dropped:
+/// two same-kind routes with the same hostname and match on one listener
+/// compete for it whichever way they reference it, and the older one keeps
+/// it. Otherwise the two would both materialize, and either merge (letting
+/// the younger route's rules take over the older route's traffic) or publish
+/// an identical host+path pair. Listener-less claims (the parentless legacy
+/// shape, context-free helpers) keep the literal parentRef.
+fn same_kind_arbitration_key(key: &GatewayApiRouteConflictKey) -> GatewayApiRouteConflictKey {
+    let mut identity = key.clone();
+    if identity.listener.is_some() {
+        identity.parent_ref.clear();
+    }
+    identity
+}
+
+/// The hostnamed claims of one route that its own catch-all claim serves
+/// (issue #7845), each with the catch-all claims covering it.
+struct CoveredRouteClaims {
+    route: K8sResourceKey,
+    claims: Vec<(GatewayApiRouteConflictKey, Vec<GatewayApiRouteConflictKey>)>,
+}
+
+/// Take a route's covered claims out of its arbitration entry.
+///
+/// A hostless route attaches to every listener of its parent and claims each
+/// with that listener's effective hostname: `*` on a hostname-less listener,
+/// the listener hostname on a hostnamed one. When a hostname-less and a
+/// hostnamed listener share one route table (`(namespace, port, path)`), the
+/// route's single catch-all proxy answers the hostnamed listener's hostname on
+/// that socket, and materialization emits no proxy of its own for the
+/// hostnamed claim ([`without_catch_all_slot_listeners`]). Such a covered
+/// claim therefore carries no arbitration weight of its own: it can neither
+/// win a listener, path or hostname from another route (it would block a
+/// route that could serve while the catch-all claim itself loses) nor lose
+/// one on its own (the catch-all proxy would keep serving it anyway). It is
+/// removed from same-kind, cross-kind and host-overlap arbitration, listener
+/// included, and [`covered_claim_conflicts`] reports it lost exactly when
+/// every catch-all claim covering it lost. Coverage is decided per
+/// `(route table, match)`, the same `(namespace, port)` slot materialization
+/// suppresses.
+fn strip_covered_route_claims(
+    acc: Option<&K8sAccumulator>,
+    entry: &mut CrossKindRouteEntry,
+) -> Option<CoveredRouteClaims> {
+    let route = &entry.candidate.resource;
+    let mut catch_all: HashMap<(RouteTableSlotDomain, &str), Vec<&GatewayApiRouteConflictKey>> =
+        HashMap::new();
+    for key in &entry.keys {
+        if key.hostname == "*" && key.listener.is_some() {
+            catch_all
+                .entry((
+                    RouteTableSlotDomain::of(acc, route, key),
+                    key.match_signature.as_str(),
+                ))
+                .or_default()
+                .push(key);
+        }
+    }
+    if catch_all.is_empty() {
+        return None;
+    }
+    let claims: Vec<(GatewayApiRouteConflictKey, Vec<GatewayApiRouteConflictKey>)> = entry
+        .keys
+        .iter()
+        .filter(|key| key.hostname != "*" && key.listener.is_some())
+        .filter_map(|key| {
+            catch_all
+                .get(&(
+                    RouteTableSlotDomain::of(acc, route, key),
+                    key.match_signature.as_str(),
+                ))
+                .map(|covering| {
+                    (
+                        key.clone(),
+                        covering.iter().map(|key| (*key).clone()).collect(),
+                    )
+                })
+        })
+        .collect();
+    if claims.is_empty() {
+        return None;
+    }
+    let covered: HashSet<&GatewayApiRouteConflictKey> = claims.iter().map(|(key, _)| key).collect();
+    entry.keys.retain(|key| !covered.contains(key));
+    // Cross-kind arbitration reads the listeners behind each remaining
+    // `(parentRef, hostname)` pair; a covered listener must not ride in on a
+    // sibling claim with the same pair.
+    for (key, _) in &claims {
+        if let Some(listener) = &key.listener
+            && let Some(listeners) = entry
+                .listeners
+                .get_mut(&key.parent_ref)
+                .and_then(|by_hostname| by_hostname.get_mut(&key.hostname))
+        {
+            listeners.remove(listener);
+        }
+    }
+    Some(CoveredRouteClaims {
+        route: route.clone(),
+        claims,
+    })
+}
+
+/// Report each covered claim (see [`strip_covered_route_claims`]) lost when
+/// every catch-all claim covering it lost: the proxy that would have served it
+/// is not published, so status must not keep reporting that listener served.
+fn covered_claim_conflicts(
+    covered_claims: &[CoveredRouteClaims],
+    conflicts: &[GatewayApiRouteConflict],
+) -> Vec<GatewayApiRouteConflict> {
+    if covered_claims.is_empty() {
+        return Vec::new();
+    }
+    let losses: HashMap<(&K8sResourceKey, &GatewayApiRouteConflictKey), &K8sResourceKey> =
+        conflicts
+            .iter()
+            .map(|conflict| ((&conflict.loser, &conflict.key), &conflict.winner))
+            .collect();
+    let mut covered_conflicts = Vec::new();
+    for covered in covered_claims {
+        for (key, covering) in &covered.claims {
+            let winners: Vec<&K8sResourceKey> = covering
+                .iter()
+                .filter_map(|covering_key| losses.get(&(&covered.route, covering_key)).copied())
+                .collect();
+            if winners.len() == covering.len()
+                && let Some(winner) = winners.first()
+            {
+                covered_conflicts.push(GatewayApiRouteConflict {
+                    key: key.clone(),
+                    winner: (*winner).clone(),
+                    loser: covered.route.clone(),
+                });
+            }
+        }
+    }
+    covered_conflicts
+}
+
 fn claims_gateway_route_table(key: &GatewayApiRouteConflictKey) -> bool {
     key.listener.is_some()
         || matches!(
@@ -3254,18 +3440,21 @@ fn host_overlap_route_conflicts(
         })
     });
 
-    // Claims that can materialize, in arbitration order. Identical keys are
+    // Claims that can materialize, in arbitration order. Identical claims are
     // arbitrated (oldest wins) by the per-key pass in `route_conflicts`, which
-    // also counts claims that lost cross-kind arbitration, so ownership is
-    // recorded before those losers are skipped; neither kind of loser ever
+    // skips claims that lost cross-kind arbitration, so those losers are
+    // skipped before ownership is recorded; neither kind of loser ever
     // materializes, so it can neither win nor lose a slot here.
-    let mut key_owners: HashMap<&GatewayApiRouteConflictKey, &K8sResourceKey> = HashMap::new();
+    let mut key_owners: HashMap<GatewayApiRouteConflictKey, &K8sResourceKey> = HashMap::new();
     let mut claims = Vec::new();
     for entry in ordered {
         let route = &entry.candidate.resource;
         for key in &entry.keys {
-            if *key_owners.entry(key).or_insert(route) != route
-                || cross_kind_losses.contains(&(route, key))
+            if cross_kind_losses.contains(&(route, key))
+                || *key_owners
+                    .entry(same_kind_arbitration_key(key))
+                    .or_insert(route)
+                    != route
                 || !claims_gateway_route_table(key)
                 || !entry
                     .publishing_matches
@@ -3468,8 +3657,14 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
         }
     }
 
-    let mut refused: Vec<NamespacedResourceId> = Vec::new();
-    for proxies in tables.values_mut() {
+    struct RefusedTableProxy {
+        key: NamespacedResourceId,
+        slot: GatewayApiRouteSlot,
+        overlapping_kept_route_proxies: Vec<NamespacedResourceId>,
+    }
+
+    let mut refused: Vec<RefusedTableProxy> = Vec::new();
+    for ((namespace, listen_port, listen_path), proxies) in tables.iter_mut() {
         proxies.sort_by(|(left_key, _, left_route), (right_key, _, right_route)| {
             // Other sources first (`false < true`), then route proxies in
             // the Gateway API conflict order.
@@ -3483,32 +3678,452 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
                 (&left_key.namespace, &left_key.id).cmp(&(&right_key.namespace, &right_key.id))
             })
         });
-        let mut kept: Vec<&Vec<String>> = Vec::new();
+        let mut kept: Vec<(&NamespacedResourceId, &Vec<String>, bool)> = Vec::new();
         for (key, hosts, route_proxy) in proxies.iter() {
             if *route_proxy
-                && kept.iter().any(|kept_hosts| {
+                && kept.iter().any(|(_, kept_hosts, _)| {
                     crate::config::types::ambiguous_path_host_overlap(kept_hosts, hosts)
                 })
             {
-                refused.push(key.clone());
+                let overlapping_kept_route_proxies: Vec<NamespacedResourceId> = kept
+                    .iter()
+                    .filter(|(_, kept_hosts, kept_route_proxy)| {
+                        *kept_route_proxy
+                            && crate::config::types::ambiguous_path_host_overlap(kept_hosts, hosts)
+                    })
+                    .map(|(kept_key, _, _)| (*kept_key).clone())
+                    .collect();
+                refused.push(RefusedTableProxy {
+                    key: key.clone(),
+                    slot: GatewayApiRouteSlot {
+                        namespace: namespace.clone(),
+                        hosts: hosts.clone(),
+                        listen_path: Some(listen_path.clone()),
+                        listen_port: *listen_port,
+                    },
+                    overlapping_kept_route_proxies,
+                });
             } else {
-                kept.push(hosts);
+                kept.push((key, hosts, *route_proxy));
             }
         }
     }
 
-    refused.sort_by(|left, right| (&left.namespace, &left.id).cmp(&(&right.namespace, &right.id)));
-    for key in refused {
+    refused.sort_by(|left, right| {
+        (&left.key.namespace, &left.key.id).cmp(&(&right.key.namespace, &right.key.id))
+    });
+    for entry in refused {
+        let key = entry.key;
         acc.warnings.push(format!(
             "Gateway API route proxy {:?}/{:?} is refused: its hosts overlap an older or \
              non-Gateway API proxy on the same listen path and port, which a data plane refuses \
              as a whole snapshot (Conflicted)",
             key.namespace, key.id
         ));
+        for kept_proxy in &entry.overlapping_kept_route_proxies {
+            for attachment in acc.gateway_api_route_attachments_materialized_by(kept_proxy) {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route)
+                    .or_default()
+                    .push(entry.slot.clone());
+            }
+        }
         let withdrawn = acc.gateway_api_route_attachments_materialized_by(&key);
         acc.withdraw_proxy(&key.namespace, &key.id);
         acc.record_gateway_api_refused_route_attachments(withdrawn);
     }
+}
+
+/// Refuse the newer Gateway API route(s) whose contribution pushes a merged
+/// `mesh_route_dispatch` plugin config over [`MAX_PLUGIN_CONFIG_SIZE`].
+///
+/// Admits contributing routes in ONE global Gateway API conflict order
+/// (oldest `creationTimestamp`, then `{namespace}/{name}`, then `kind`) across
+/// all overflowing proxies, so an older route is never displaced by a newer
+/// one regardless of object iteration order, and every other tenant on a
+/// shared Gateway keeps updating.
+///
+/// Contributions on each proxy are purely additive per route (`rule_bytes` and
+/// `rule_count` strictly add, and `has_default` only flips `false -> true`,
+/// increasing the JSON envelope from 36 to 37 bytes). Multiple overflowing
+/// routes therefore batch in one pass even when unrelated slot/overlap refusals
+/// exist elsewhere or when a refused route won a same-kind duplicate-match
+/// conflict on the same proxy: freezing that proxy's admitted lower bound keeps
+/// guaranteed-overflowing later routes batched while preventing tentative
+/// intermediate routes from inflating the budget. Only overflowing proxies
+/// where removing a refused route could unblock a cross-kind, host-overlap,
+/// slot-ambiguity, backstop-overlap, or transport-incompatible sibling that
+/// withdraws later routes from that proxy are deferred to the next pass.
+pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
+    acc: &K8sAccumulator,
+    objects: &[&K8sObject],
+) -> Vec<K8sTranslateError> {
+    let mut overflowing_proxies: Vec<NamespacedResourceId> = Vec::new();
+    for plugin in &acc.config.plugin_configs {
+        if plugin.plugin_name != "mesh_route_dispatch" {
+            continue;
+        }
+        let Some(proxy_id) = plugin.proxy_id.as_deref() else {
+            continue;
+        };
+        let Some(proxy_key) = namespaced_resource_key(&plugin.namespace, proxy_id) else {
+            continue;
+        };
+        let rules = plugin
+            .config
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let reject_unmatched = plugin
+            .config
+            .get("reject_unmatched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if mesh_route_dispatch_published_config_bytes(rules, reject_unmatched)
+            > MAX_PLUGIN_CONFIG_SIZE
+            && acc
+                .gateway_api_dispatch_proxy_contributions
+                .contains_key(&proxy_key)
+        {
+            overflowing_proxies.push(proxy_key);
+        }
+    }
+    if overflowing_proxies.is_empty() {
+        return Vec::new();
+    }
+    overflowing_proxies
+        .sort_by(|left, right| (&left.namespace, &left.id).cmp(&(&right.namespace, &right.id)));
+    overflowing_proxies.dedup();
+
+    let objects_by_key: HashMap<K8sResourceKey, &K8sObject> = objects
+        .iter()
+        .map(|object| (K8sResourceKey::from_object(object), *object))
+        .collect();
+
+    struct CandidateDispatchOwner<'a, 'b> {
+        object: &'a K8sObject,
+        candidate: GatewayApiRouteConflictCandidate,
+        proxies: Vec<(NamespacedResourceId, &'b DispatchProxyContribution)>,
+    }
+
+    struct OverflowingProxyInfo {
+        domain: Option<RouteTableSlotDomain>,
+        hosts: Vec<String>,
+        listener: Option<GatewayApiListenerKey>,
+        kind: Option<String>,
+    }
+
+    #[derive(Default)]
+    struct ProxyDispatchBudget {
+        rule_bytes: usize,
+        rule_count: usize,
+        has_default: bool,
+        has_backend_dialer: bool,
+    }
+
+    impl ProxyDispatchBudget {
+        fn projected_bytes(&self, added: &DispatchProxyContribution) -> usize {
+            let next_rule_count = self.rule_count.saturating_add(added.rule_json_bytes.len());
+            if next_rule_count == 0 {
+                return 0;
+            }
+            let added_bytes: usize = added.rule_json_bytes.iter().copied().sum();
+            let next_rule_bytes = self.rule_bytes.saturating_add(added_bytes);
+            let next_reject_unmatched = !(self.has_default || added.has_default);
+            mesh_route_dispatch_envelope_bytes(next_reject_unmatched)
+                .saturating_add(next_rule_bytes)
+                .saturating_add(next_rule_count.saturating_sub(1))
+        }
+
+        fn admit(&mut self, added: &DispatchProxyContribution) {
+            let added_bytes: usize = added.rule_json_bytes.iter().copied().sum();
+            self.rule_bytes = self.rule_bytes.saturating_add(added_bytes);
+            self.rule_count = self.rule_count.saturating_add(added.rule_json_bytes.len());
+            self.has_default |= added.has_default;
+            self.has_backend_dialer |= added.dials_backend;
+        }
+    }
+
+    let overflowing_proxy_set: HashSet<&NamespacedResourceId> =
+        overflowing_proxies.iter().collect();
+    let mut overflowing_proxy_info: HashMap<NamespacedResourceId, OverflowingProxyInfo> =
+        HashMap::new();
+    for proxy in &acc.config.proxies {
+        let Some(proxy_key) = namespaced_resource_key(&proxy.namespace, &proxy.id) else {
+            continue;
+        };
+        if !overflowing_proxy_set.contains(&proxy_key) {
+            continue;
+        }
+        let domain = proxy
+            .listen_path
+            .as_ref()
+            .map(|listen_path| RouteTableSlotDomain {
+                namespace: proxy.namespace.clone(),
+                listen_port: proxy.listen_port,
+                listen_path: listen_path.clone(),
+            });
+        let hosts = proxy
+            .hosts
+            .iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect();
+        let listener = acc
+            .gateway_api_route_proxy_listeners
+            .get(&proxy_key)
+            .and_then(Option::as_ref)
+            .cloned();
+        let kind = acc.gateway_api_route_proxy_kinds.get(&proxy_key).cloned();
+        overflowing_proxy_info.insert(
+            proxy_key,
+            OverflowingProxyInfo {
+                domain,
+                hosts,
+                listener,
+                kind,
+            },
+        );
+    }
+
+    let mut overflowing_by_domain: HashMap<&RouteTableSlotDomain, Vec<&NamespacedResourceId>> =
+        HashMap::new();
+    let mut overflowing_by_listener: HashMap<
+        Option<&GatewayApiListenerKey>,
+        Vec<&NamespacedResourceId>,
+    > = HashMap::new();
+    for (proxy_key, info) in &overflowing_proxy_info {
+        if let Some(domain) = &info.domain {
+            overflowing_by_domain
+                .entry(domain)
+                .or_default()
+                .push(proxy_key);
+        }
+        overflowing_by_listener
+            .entry(info.listener.as_ref())
+            .or_default()
+            .push(proxy_key);
+    }
+
+    let mut owners_by_key: HashMap<K8sResourceKey, CandidateDispatchOwner<'_, '_>> = HashMap::new();
+    let mut budgets: HashMap<NamespacedResourceId, ProxyDispatchBudget> = HashMap::new();
+    for proxy_key in &overflowing_proxies {
+        budgets.insert(proxy_key.clone(), ProxyDispatchBudget::default());
+        let Some(contributions) = acc.gateway_api_dispatch_proxy_contributions.get(proxy_key)
+        else {
+            continue;
+        };
+        for (route_key, contribution) in contributions {
+            let Some(&object) = objects_by_key.get(route_key) else {
+                continue;
+            };
+            owners_by_key
+                .entry(route_key.clone())
+                .or_insert_with(|| CandidateDispatchOwner {
+                    object,
+                    candidate: GatewayApiRouteConflictCandidate {
+                        resource: route_key.clone(),
+                        creation_timestamp: object
+                            .metadata
+                            .creation_timestamp
+                            .as_deref()
+                            .and_then(parse_k8s_timestamp),
+                    },
+                    proxies: Vec::new(),
+                })
+                .proxies
+                .push((proxy_key.clone(), contribution));
+        }
+    }
+
+    let mut owners: Vec<CandidateDispatchOwner<'_, '_>> = owners_by_key.into_values().collect();
+    owners.sort_by(|left, right| {
+        compare_conflict_candidates(&left.candidate, &right.candidate).then_with(|| {
+            left.candidate
+                .resource
+                .kind
+                .cmp(&right.candidate.resource.kind)
+        })
+    });
+
+    let mut conflicts_by_winner: HashMap<&K8sResourceKey, Vec<&GatewayApiRouteConflict>> =
+        HashMap::new();
+    for conflict in &acc.gateway_api_route_conflicts {
+        conflicts_by_winner
+            .entry(&conflict.winner)
+            .or_default()
+            .push(conflict);
+    }
+
+    let mut frozen_budgets: HashSet<NamespacedResourceId> = HashSet::new();
+    let mut deferred_proxies: HashSet<NamespacedResourceId> = HashSet::new();
+    let mut refusals = Vec::new();
+    for owner in owners {
+        let overflow = owner.proxies.iter().find_map(|(proxy_key, contribution)| {
+            if deferred_proxies.contains(proxy_key) {
+                return None;
+            }
+            let budget = budgets.get(proxy_key)?;
+            let projected = budget.projected_bytes(contribution);
+            (projected > MAX_PLUGIN_CONFIG_SIZE).then_some((proxy_key, projected))
+        });
+        if let Some((proxy_key, projected)) = overflow {
+            refusals.push(invalid_resource(
+                owner.object,
+                format!(
+                    "{} merged mesh_route_dispatch configuration in namespace {:?} \
+                     {UNSUPPORTED_SHAPE_MARKER}: adding this route would bring the plugin \
+                     config to {projected} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte \
+                     limit",
+                    owner.object.kind, proxy_key.namespace
+                ),
+            ));
+
+            if let Some(won_conflicts) = conflicts_by_winner.get(&owner.candidate.resource) {
+                for conflict in won_conflicts {
+                    if conflict.loser.kind != owner.candidate.resource.kind {
+                        // Cross-kind conflict: unblocking the opposite-kind
+                        // loser can withdraw routes of `owner`'s kind on the
+                        // same listener with overlapping hostnames.
+                        let listener_key = conflict.key.listener.as_ref();
+                        if let Some(proxies) = overflowing_by_listener.get(&listener_key) {
+                            let loser_host = conflict.key.hostname.to_ascii_lowercase();
+                            for &affected_proxy in proxies {
+                                if deferred_proxies.contains(affected_proxy) {
+                                    continue;
+                                }
+                                let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                    continue;
+                                };
+                                if listener_key.is_none()
+                                    && affected_proxy.namespace
+                                        != owner.candidate.resource.namespace
+                                {
+                                    continue;
+                                }
+                                if info.kind.as_deref()
+                                    != Some(owner.candidate.resource.kind.as_str())
+                                {
+                                    continue;
+                                }
+                                let hosts_overlap = loser_host == "*"
+                                    || info.hosts.is_empty()
+                                    || info.hosts.iter().any(|host| {
+                                        intersect_hostnames(host, &loser_host).is_some()
+                                    });
+                                if hosts_overlap {
+                                    deferred_proxies.insert(affected_proxy.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        // Same-kind conflict: host-overlap conflicts can
+                        // withdraw proxies with different overlapping hosts in
+                        // the same route-table domain; identical-host
+                        // duplicate-match conflicts only unblock additive rules
+                        // on the same proxy, so freeze its budget lower bound
+                        // instead of stopping batching.
+                        let loser_domain =
+                            RouteTableSlotDomain::of(Some(acc), &conflict.loser, &conflict.key);
+                        let loser_hosts: Vec<String> =
+                            conflict_hostname_proxy_hosts(&conflict.key.hostname)
+                                .into_iter()
+                                .map(|host| host.to_ascii_lowercase())
+                                .collect();
+                        if let Some(proxies) = overflowing_by_domain.get(&loser_domain) {
+                            for &affected_proxy in proxies {
+                                if deferred_proxies.contains(affected_proxy) {
+                                    continue;
+                                }
+                                let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                    continue;
+                                };
+                                if info.hosts != loser_hosts
+                                    && crate::config::types::ambiguous_path_host_overlap(
+                                        &info.hosts,
+                                        &loser_hosts,
+                                    )
+                                {
+                                    deferred_proxies.insert(affected_proxy.clone());
+                                } else if info.hosts == loser_hosts
+                                    && info.listener == conflict.key.listener
+                                    && info.kind.as_deref()
+                                        == Some(owner.candidate.resource.kind.as_str())
+                                {
+                                    frozen_budgets.insert(affected_proxy.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(refused_slots) = acc
+                .gateway_api_refused_route_slots_by_route
+                .get(&owner.candidate.resource)
+            {
+                for slot in refused_slots {
+                    let Some(listen_path) = slot.listen_path.as_ref() else {
+                        continue;
+                    };
+                    let slot_domain = RouteTableSlotDomain {
+                        namespace: slot.namespace.clone(),
+                        listen_port: slot.listen_port,
+                        listen_path: listen_path.clone(),
+                    };
+                    let slot_hosts: Vec<String> = slot
+                        .hosts
+                        .iter()
+                        .map(|host| host.to_ascii_lowercase())
+                        .collect();
+                    if let Some(proxies) = overflowing_by_domain.get(&slot_domain) {
+                        for &affected_proxy in proxies {
+                            if deferred_proxies.contains(affected_proxy) {
+                                continue;
+                            }
+                            let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                continue;
+                            };
+                            if crate::config::types::ambiguous_path_host_overlap(
+                                &info.hosts,
+                                &slot_hosts,
+                            ) {
+                                deferred_proxies.insert(affected_proxy.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (contributed_proxy, _) in &owner.proxies {
+                if acc
+                    .gateway_api_transport_refusal_targets
+                    .contains(contributed_proxy)
+                    && budgets
+                        .get(contributed_proxy)
+                        .is_some_and(|budget| !budget.has_backend_dialer)
+                {
+                    deferred_proxies.insert(contributed_proxy.clone());
+                }
+            }
+        } else {
+            let touches_uncertain_proxy = owner.proxies.iter().any(|(proxy_key, _)| {
+                frozen_budgets.contains(proxy_key) || deferred_proxies.contains(proxy_key)
+            });
+            if touches_uncertain_proxy {
+                for (proxy_key, _) in &owner.proxies {
+                    frozen_budgets.insert(proxy_key.clone());
+                }
+            } else {
+                for (proxy_key, contribution) in &owner.proxies {
+                    if let Some(budget) = budgets.get_mut(proxy_key) {
+                        budget.admit(contribution);
+                    }
+                }
+            }
+        }
+    }
+    refusals
 }
 
 /// The domain cross-kind arbitration runs in.
@@ -3782,7 +4397,7 @@ fn udp_route_conflict_claims(
                     listener: parent_ref.clone(),
                 };
                 (
-                    udp_route_conflict_key(&parent_ref, &listener, None),
+                    udp_route_conflict_key(&object.kind, &parent_ref, &listener, None),
                     listener,
                 )
             })
@@ -3792,7 +4407,12 @@ fn udp_route_conflict_claims(
     let mut claims = Vec::new();
     for claim in udp_route_listener_claims(object, acc) {
         claims.push((
-            udp_route_conflict_key(&claim.parent_ref, &claim.listener, Some(claim.port)),
+            udp_route_conflict_key(
+                &object.kind,
+                &claim.parent_ref,
+                &claim.listener,
+                Some(claim.port),
+            ),
             claim.listener,
         ));
     }
@@ -3801,17 +4421,26 @@ fn udp_route_conflict_claims(
     claims
 }
 
+/// Listener-exclusive conflict key for a `UDPRoute` (`udproute`,
+/// `udp-listener:…`) or a `TCPRoute` (`tcproute`, `tcp-listener:…`): neither
+/// kind carries a predicate, so the listener identity is the whole claim.
 fn udp_route_conflict_key(
+    route_kind: &str,
     parent_ref: &str,
     listener: &GatewayApiListenerKey,
     listen_port: Option<u16>,
 ) -> GatewayApiRouteConflictKey {
+    let route_family = route_kind.to_ascii_lowercase();
+    let transport = route_family
+        .strip_suffix("route")
+        .unwrap_or(route_family.as_str())
+        .to_string();
     GatewayApiRouteConflictKey {
-        route_family: "udproute".to_string(),
+        route_family,
         parent_ref: parent_ref.to_string(),
         hostname: "*".to_string(),
         listen_path: format!(
-            "udp-listener:{}/{}/{}/{}",
+            "{transport}-listener:{}/{}/{}/{}",
             listener.parent_kind.as_str(),
             listener.namespace,
             listener.gateway,
@@ -4149,7 +4778,7 @@ struct RouteConflictKeySet {
 }
 
 fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> RouteConflictKeySet {
-    if object.kind == "UDPRoute" {
+    if matches!(object.kind.as_str(), "UDPRoute" | "TCPRoute") {
         let claims = udp_route_conflict_claims(object, acc);
         let mut keys = Vec::new();
         let mut listeners: BTreeMap<String, BTreeMap<String, BTreeSet<GatewayApiListenerKey>>> =
@@ -4354,12 +4983,56 @@ fn listener_policy_requires_tls(acc: &K8sAccumulator, key: &GatewayApiListenerKe
         .is_some_and(|policy| policy.requires_frontend_tls)
 }
 
+fn dispatch_proxy_contribution(
+    route_plugins: &[PluginConfig],
+    dials_backend: bool,
+) -> DispatchProxyContribution {
+    let dispatch = route_plugins
+        .iter()
+        .find(|plugin| plugin.plugin_name == "mesh_route_dispatch");
+    let has_default = dispatch_reject_unmatched(dispatch) == Some(false)
+        || (dispatch.is_none() && route_plugins.is_empty());
+    let rule_json_bytes = dispatch
+        .and_then(|plugin| plugin.config.get("rules").and_then(Value::as_array))
+        .map(|rules| {
+            rules
+                .iter()
+                .map(published_dispatch_rule_json_bytes)
+                .collect()
+        })
+        .unwrap_or_default();
+    DispatchProxyContribution {
+        rule_json_bytes,
+        has_default,
+        dials_backend,
+    }
+}
+
+fn record_dispatch_proxy_contribution(
+    acc: &mut K8sAccumulator,
+    proxy_key: &NamespacedResourceId,
+    route_key: &K8sResourceKey,
+    contribution: DispatchProxyContribution,
+) {
+    let entry = acc
+        .gateway_api_dispatch_proxy_contributions
+        .entry(proxy_key.clone())
+        .or_default()
+        .entry(route_key.clone())
+        .or_default();
+    entry.rule_json_bytes.extend(contribution.rule_json_bytes);
+    entry.has_default |= contribution.has_default;
+    entry.dials_backend |= contribution.dials_backend;
+}
+
 fn upsert_http_route_resources(
     acc: &mut K8sAccumulator,
+    object: &K8sObject,
     proxies: Vec<Proxy>,
     plugins: Vec<PluginConfig>,
     route_kind: &str,
 ) {
+    let route_key = K8sResourceKey::from_object(object);
     let mut plugins_by_proxy: HashMap<NamespacedResourceId, Vec<PluginConfig>> = HashMap::new();
     for plugin in plugins {
         if let Some(proxy_id) = plugin.proxy_id.clone() {
@@ -4380,6 +5053,8 @@ fn upsert_http_route_resources(
         let route_plugins = namespaced_resource_key(&proxy.namespace, &proxy.id)
             .and_then(|key| plugins_by_proxy.remove(&key))
             .unwrap_or_default();
+        let contribution =
+            dispatch_proxy_contribution(&route_plugins, route_proxy_dials_backend(&proxy));
         let proxy_key = namespaced_resource_key(&proxy.namespace, &proxy.id);
         // The exact `(route, parentRef, listener)` claims this proxy carries.
         // Both the refusal and the materialization branches below report
@@ -4402,6 +5077,12 @@ fn upsert_http_route_resources(
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
             }
+            for attachment in &attachments {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route.clone())
+                    .or_default()
+                    .push(slot.clone());
+            }
             acc.record_gateway_api_refused_route_attachments(attachments);
             continue;
         }
@@ -4417,6 +5098,10 @@ fn upsert_http_route_resources(
                  cannot represent",
                 proxy.namespace, proxy.id, sibling.0, sibling.1
             ));
+            if let Some(sibling_key) = namespaced_resource_key(&sibling.0, &sibling.1) {
+                acc.gateway_api_transport_refusal_targets
+                    .insert(sibling_key);
+            }
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
             }
@@ -4427,6 +5112,7 @@ fn upsert_http_route_resources(
             // The claim materializes through the proxy it collapsed into, so
             // credit that proxy: withdrawing the survivor must take the merged
             // claim's status down with it.
+            record_dispatch_proxy_contribution(acc, &merged_into, &route_key, contribution);
             acc.record_gateway_api_materialized_route_attachments(&merged_into, &attachments);
             continue;
         }
@@ -4456,6 +5142,12 @@ fn upsert_http_route_resources(
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
             }
+            for attachment in withdrawn.iter().chain(&attachments) {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route.clone())
+                    .or_default()
+                    .push(slot.clone());
+            }
             acc.record_gateway_api_refused_route_attachments(withdrawn);
             acc.record_gateway_api_refused_route_attachments(attachments);
             acc.gateway_api_refused_route_slots.insert(slot);
@@ -4466,6 +5158,7 @@ fn upsert_http_route_resources(
         if let Some(key) = proxy_key {
             acc.gateway_api_route_proxy_kinds
                 .insert(key.clone(), route_kind.to_string());
+            record_dispatch_proxy_contribution(acc, &key, &route_key, contribution);
             acc.record_gateway_api_materialized_route_attachments(&key, &attachments);
         }
     }
@@ -5710,6 +6403,82 @@ fn route_allowed_parent_listeners_for_hostname(
     refs
 }
 
+/// The `(materialization namespace, port)` slots on which a route attaches to
+/// a hostname-less listener, i.e. where its effective hostname is the
+/// catch-all `*` (only a hostless route can intersect to `*`).
+///
+/// A hostless route attaches to EVERY listener of its parent, and each
+/// listener materializes it with that listener's own effective hostname: the
+/// catch-all on a hostname-less listener, the listener hostname on a hostnamed
+/// one (issue #7845). On a slot that already carries the route's catch-all
+/// claim, a hostnamed claim for the same route is redundant — the catch-all
+/// proxy answers that hostname on the shared socket — and emitting both would
+/// be an ambiguous catch-all/specific claim on one `(port, path)` slot that
+/// config validation refuses. Materialization drops the hostnamed claims on
+/// these slots through [`without_catch_all_slot_listeners`] and credits them to
+/// the catch-all proxy; arbitration treats the same claims as covered
+/// ([`strip_covered_route_claims`]), so they carry no arbitration weight of
+/// their own and lose with the catch-all claim. The slots are recorded from attachment, before
+/// conflict survival, so a port that had a catch-all attachment keeps exactly
+/// that one claim.
+fn route_catch_all_listener_slots(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+    requested_hostnames: &[String],
+    namespace_filter: Option<&str>,
+) -> HashSet<(String, u16)> {
+    route_allowed_parent_listeners_for_hostname(
+        object,
+        acc,
+        requested_hostnames,
+        namespace_filter,
+        "*",
+    )
+    .into_values()
+    .flatten()
+    .filter_map(|key| listener_catch_all_slot(object, acc, &key))
+    .collect()
+}
+
+/// `(materialization namespace, port)` of one listener claim: the namespace
+/// the route's proxy for this listener lands in (the same
+/// [`route_effective_serving_namespace`] mapping `route_materialization_namespaces`
+/// uses; the listener key carries its parent's namespace) and the listener
+/// port. Two claims collide in config validation only within one namespace.
+fn listener_catch_all_slot(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+    key: &GatewayApiListenerKey,
+) -> Option<(String, u16)> {
+    let policy = acc.gateway_api_listener_policies.get(key)?;
+    let port = u16::try_from(policy.port?).ok()?;
+    Some((
+        route_effective_serving_namespace(object, key, policy, &key.namespace).to_string(),
+        port,
+    ))
+}
+
+/// Drop the hostnamed listener claims that share a slot with the route's own
+/// catch-all claim (see [`route_catch_all_listener_slots`]).
+fn without_catch_all_slot_listeners(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+    conflict_hostname: &str,
+    listener_keys: BTreeSet<GatewayApiListenerKey>,
+    catch_all_slots: &HashSet<(String, u16)>,
+) -> BTreeSet<GatewayApiListenerKey> {
+    if conflict_hostname == "*" || catch_all_slots.is_empty() {
+        return listener_keys;
+    }
+    listener_keys
+        .into_iter()
+        .filter(|key| {
+            listener_catch_all_slot(object, acc, key)
+                .is_none_or(|slot| !catch_all_slots.contains(&slot))
+        })
+        .collect()
+}
+
 fn route_parent_ref_key_for_parent(object: &K8sObject, parent_ref: &Value) -> String {
     let group = string_field(parent_ref, "group").unwrap_or("gateway.networking.k8s.io");
     let kind = string_field(parent_ref, "kind").unwrap_or("Gateway");
@@ -5819,6 +6588,25 @@ fn route_materialized_parent_ref_keys_for_namespace(
     refs
 }
 
+/// The listeners a `TCPRoute` lost to an older `TCPRoute` in listener
+/// arbitration (`route_conflicts`). Empty for every other kind: UDPRoute and
+/// TLSRoute filter their own claims before they reach the binding resolver.
+fn l4_route_lost_listeners(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+) -> HashSet<GatewayApiListenerKey> {
+    if object.kind != "TCPRoute" {
+        return HashSet::new();
+    }
+    acc.gateway_api_conflict_losers
+        .get(&K8sResourceKey::from_object(object))
+        .into_iter()
+        .flatten()
+        .filter(|conflict| conflict.key.route_family == "tcproute")
+        .filter_map(|conflict| conflict.key.listener.clone())
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct L4ListenerBinding {
     port: u16,
@@ -5836,6 +6624,10 @@ fn l4_route_listener_bindings_for_namespace(
         .map(|hostname| normalize_gateway_hostname(&hostname))
         .collect();
     let route_hostnames = hostnames_for_listener_intersection(&requested_hostnames);
+    // Listeners this route lost to an older route of its own kind
+    // (TCPRoute same-listener arbitration in `route_conflicts`): it opens
+    // nothing there.
+    let lost_listeners = l4_route_lost_listeners(object, acc);
     let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
     for parent_ref in object
         .spec
@@ -5850,7 +6642,8 @@ fn l4_route_listener_bindings_for_namespace(
         let parent_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
         for (key, policy) in &acc.gateway_api_listener_policies {
-            if listener_key_matches_parent_ref(key, parent_namespace, parent_ref)
+            if !lost_listeners.contains(key)
+                && listener_key_matches_parent_ref(key, parent_namespace, parent_ref)
                 && parent_ref_matches_listener_policy(parent_ref, key, policy)
                 && route_listener_policy_materializes_route(acc, object, parent_namespace, policy)
                 && namespace_filter.is_none_or(|filter| {
@@ -6370,11 +7163,17 @@ fn route_effective_hostnames(
     if !saw_matching_listener {
         return Some(requested_hostnames.to_vec());
     }
-    if effective.iter().any(|hostname| hostname == "*") {
-        return Some(Vec::new());
-    }
     effective.sort();
     effective.dedup();
+    // A hostless route on a hostname-less listener intersects to `*`
+    // (catch-all). Keep it NEXT TO the hostnamed intersections instead of
+    // collapsing the whole set to catch-all: the route also attaches to every
+    // hostnamed listener of the parent, and each of those listeners must be
+    // materialized with its own effective hostname (issue #7845). A set that
+    // is exactly `[*]` stays the empty catch-all form callers already expect.
+    if effective.len() == 1 && effective[0] == "*" {
+        return Some(Vec::new());
+    }
     if effective.is_empty() {
         None
     } else {
@@ -6704,22 +7503,28 @@ fn http_route_resource_id(
     reserved_len: usize,
 ) -> String {
     if config_namespace == object.metadata.namespace {
-        resource_id(
+        let id = resource_id(
             readable_prefix,
             &object.metadata.namespace,
             &object.metadata.name,
             suffix,
-        )
-    } else {
-        gateway_api_source_bound_id(
-            readable_prefix,
-            &object.kind,
-            &object.metadata.namespace,
-            &object.metadata.name,
-            suffix,
-            reserved_len,
-        )
+        );
+        // A long route name plus a per-listener or per-host suffix can pass
+        // `MAX_ID_LENGTH`, and a data plane refuses the whole snapshot over
+        // one such id. Past the budget, fall back to the length-bounded,
+        // digest-bound form (it contains `__`, which a plain id never does).
+        if id.len().saturating_add(reserved_len) <= MAX_ID_LENGTH {
+            return id;
+        }
     }
+    gateway_api_source_bound_id(
+        readable_prefix,
+        &object.kind,
+        &object.metadata.namespace,
+        &object.metadata.name,
+        suffix,
+        reserved_len,
+    )
 }
 
 fn route_scoped_suffix(
@@ -6983,13 +7788,7 @@ fn ensure_route_listen_path_admissible(
     match_index: usize,
     listen_path: &str,
 ) -> Result<(), K8sTranslateError> {
-    let mut reasons = crate::config::types::listen_path_field_errors(
-        listen_path,
-        crate::config::types::listen_path_requires_path_parameters(listen_path),
-    );
-    if let Some(reason) = crate::config::types::regex_listen_path_error(listen_path) {
-        reasons.push(reason.to_string());
-    }
+    let reasons = route_listen_path_admission_errors(listen_path);
     if reasons.is_empty() {
         return Ok(());
     }
@@ -6999,6 +7798,23 @@ fn ensure_route_listen_path_admissible(
             "rules[{rule_index}].matches[{match_index}] path {UNSUPPORTED_SHAPE_MARKER}: \
              the data plane would refuse its listen path ({})",
             reasons.join("; ")
+        ),
+    ))
+}
+
+fn ensure_upstream_target_count_admissible(
+    object: &K8sObject,
+    location: &str,
+    target_count: usize,
+) -> Result<(), K8sTranslateError> {
+    if target_count <= MAX_TARGETS_PER_UPSTREAM {
+        return Ok(());
+    }
+    Err(invalid_resource(
+        object,
+        format!(
+            "{location} expands to {target_count} targets, which {UNSUPPORTED_SHAPE_MARKER}: \
+             Ferrum accepts at most {MAX_TARGETS_PER_UPSTREAM} targets per upstream"
         ),
     ))
 }
@@ -7296,7 +8112,7 @@ fn ensure_header_modifier_filter(
             };
             ensure_valid_header_name(object, &where_, name)?;
             if value.bytes().any(|byte| byte == b'\r' || byte == b'\n')
-                || http::HeaderValue::from_str(value).is_err()
+                || crate::util::http_headers::header_value_from_text(value).is_err()
             {
                 return Err(invalid_resource(
                     object,
@@ -7780,7 +8596,7 @@ fn http_route_resources(
             let rewrite = gateway_url_rewrite_value(rule);
             let timeouts = gateway_route_rule_timeouts(rule);
             let retry = gateway_route_rule_retry(rule);
-            let mut backend_resolution = route_backends(object, rule, acc)?;
+            let mut backend_resolution = route_backends(object, rule, rule_index, acc)?;
             let backend_tls_policy = super::backend_tls_policy::resolve_backends_tls_policy(
                 acc,
                 &backend_resolution.backends,
@@ -7897,6 +8713,11 @@ fn http_route_resources(
                 // persistence use an Upstream so SNI/SAN/CA and sticky cookies
                 // can be projected (direct proxies have no serialized
                 // backend_tls_sni field).
+                ensure_upstream_target_count_admissible(
+                    object,
+                    &format!("rules[{rule_index}].backendRefs"),
+                    backend_resolution.backends.len(),
+                )?;
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backend_resolution.backends);
                 let route_suffix = route_scoped_suffix(
@@ -7965,7 +8786,6 @@ fn http_route_resources(
                 let host_scopes = route_host_scopes_for_path(RouteHostScopeInputs {
                     object,
                     acc,
-                    spec_hostnames: &hostnames,
                     conflict_hostnames: &conflict_hostnames,
                     requested_hostnames: &requested_hostnames,
                     config_namespace,
@@ -8017,6 +8837,13 @@ fn http_route_resources(
                             &host_scope.parent_refs,
                             host_scope.listener.as_ref(),
                         );
+                        for (parent_ref, listener) in &host_scope.covered {
+                            acc.record_gateway_api_refused_route_claims(
+                                object,
+                                std::slice::from_ref(parent_ref),
+                                Some(listener),
+                            );
+                        }
                         continue;
                     }
                     // TLS class comes from *this* scope's own listener policy.
@@ -8043,10 +8870,15 @@ fn http_route_resources(
                         // withdraw exactly the `(route, parentRef, listener)`
                         // claims it takes down — and no sibling claim.
                         acc.record_gateway_api_route_proxy_attachments(
-                            key,
+                            key.clone(),
                             object,
                             &host_scope.parent_refs,
                             host_scope.listener.as_ref(),
+                        );
+                        acc.record_gateway_api_covered_route_proxy_attachments(
+                            &key,
+                            object,
+                            &host_scope.covered,
                         );
                     }
                     // This claim owns its proxy id and is about to be built:
@@ -8083,21 +8915,18 @@ fn http_route_resources(
                         &descriptors_for_path,
                         &losing_conflict_keys,
                     );
-                    // A `RequestRedirect` without a port redirects to the
-                    // port of the listener that received the request. Each
-                    // listener-scoped proxy knows that port; the route-wide
-                    // default only resolves when every attached listener in
-                    // this namespace shares one port (a route on a Gateway
-                    // listener and a ListenerSet listener of another port, for
-                    // one, has none).
-                    let scope_redirect = match host_scope.listen_port {
-                        Some(port) if redirect.is_some() && default_redirect_port != Some(port) => {
+                    // A redirect with no port and no scheme keeps the port of
+                    // the listener the request arrived on. One route can serve
+                    // listeners on several ports (issues #7845, #7847), so
+                    // derive it from this proxy's own listener.
+                    let scope_redirect = match (redirect.as_ref(), host_scope.listen_port) {
+                        (Some(_), Some(port)) => {
                             gateway_request_redirect_value(object, rule, Some(port))?
                         }
                         _ => None,
                     };
                     let scope_rule_actions = RouteRuleActions {
-                        redirect: scope_redirect.as_ref().or(redirect.as_ref()),
+                        redirect: scope_redirect.as_ref().or(rule_actions.redirect),
                         ..rule_actions
                     };
                     let (rules, has_path_only_match) = http_route_dispatch_rules_for_proxy(
@@ -8119,6 +8948,23 @@ fn http_route_resources(
                         dispatch_rules_carry_field(&rules, "request_transform");
                     let rules_have_response_transform =
                         dispatch_rules_carry_field(&rules, "response_transform");
+                    if !rules.is_empty() {
+                        let config_bytes = mesh_route_dispatch_published_config_bytes(
+                            &rules,
+                            !has_path_only_match,
+                        );
+                        if config_bytes > MAX_PLUGIN_CONFIG_SIZE {
+                            return Err(invalid_resource(
+                                object,
+                                format!(
+                                    "rules[{rule_index}] dispatch configuration \
+                                     {UNSUPPORTED_SHAPE_MARKER}: its mesh_route_dispatch plugin \
+                                     config is {config_bytes} bytes, exceeding the \
+                                     {MAX_PLUGIN_CONFIG_SIZE}-byte limit"
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(mut plugin) = mesh_route_dispatch_plugin_from_rules(
                         &proxy_id,
                         config_namespace,
@@ -8169,7 +9015,6 @@ fn http_route_resources(
 struct RouteHostScopeInputs<'a> {
     object: &'a K8sObject,
     acc: &'a K8sAccumulator,
-    spec_hostnames: &'a [String],
     conflict_hostnames: &'a [String],
     requested_hostnames: &'a [String],
     config_namespace: &'a str,
@@ -8182,7 +9027,6 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
     let RouteHostScopeInputs {
         object,
         acc,
-        spec_hostnames,
         conflict_hostnames,
         requested_hostnames,
         config_namespace,
@@ -8191,6 +9035,12 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
         losing_conflict_keys,
     } = inputs;
     let mut scopes = Vec::new();
+    let catch_all_slots =
+        route_catch_all_listener_slots(object, acc, requested_hostnames, Some(config_namespace));
+    // Hostnamed claims dropped because the route's catch-all claim already
+    // serves their slot, keyed by that slot.
+    let mut covered_by_slot: HashMap<(String, u16), BTreeSet<(String, GatewayApiListenerKey)>> =
+        HashMap::new();
     for (host_index, hostname) in conflict_hostnames.iter().enumerate() {
         // Keep only references that actually resolved a concrete listener.
         // An entry with an EMPTY listener set is not a materializable claim:
@@ -8206,6 +9056,24 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
                 hostname,
             )
             .into_iter()
+            .map(|(parent_ref, listener_keys)| {
+                let kept = without_catch_all_slot_listeners(
+                    object,
+                    acc,
+                    hostname,
+                    listener_keys.clone(),
+                    &catch_all_slots,
+                );
+                for dropped in listener_keys.difference(&kept) {
+                    if let Some(slot) = listener_catch_all_slot(object, acc, dropped) {
+                        covered_by_slot
+                            .entry(slot)
+                            .or_default()
+                            .insert((parent_ref.clone(), dropped.clone()));
+                    }
+                }
+                (parent_ref, kept)
+            })
             .filter(|(_, listener_keys)| !listener_keys.is_empty())
             .collect();
         if resolved.is_empty() {
@@ -8247,13 +9115,14 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
                 continue;
             }
             scopes.push(RouteHostScope {
-                proxy_hosts: proxy_hosts_for_conflict_hostname(spec_hostnames, hostname),
+                proxy_hosts: conflict_hostname_proxy_hosts(hostname),
                 conflict_hostname: hostname.clone(),
                 parent_refs,
                 listener: None,
                 listen_port: None,
                 requires_tls: false,
                 suffix: Some(format!("host{host_index}")),
+                covered: Vec::new(),
             });
             continue;
         }
@@ -8301,13 +9170,14 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
             // a port-only suffix would collide their proxy IDs.
             let listener_suffix = listener_id_suffix(&listener_key);
             scopes.push(RouteHostScope {
-                proxy_hosts: proxy_hosts_for_conflict_hostname(spec_hostnames, hostname),
+                proxy_hosts: conflict_hostname_proxy_hosts(hostname),
                 conflict_hostname: hostname.clone(),
                 parent_refs,
                 listen_port: listener_policy_port(acc, &listener_key),
                 requires_tls: listener_policy_requires_tls(acc, &listener_key),
                 listener: Some(listener_key),
                 suffix: Some(format!("host{host_index}-{listener_suffix}")),
+                covered: Vec::new(),
             });
         }
     }
@@ -8334,6 +9204,22 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
             && left.conflict_hostname == right.conflict_hostname
     });
 
+    if !covered_by_slot.is_empty() {
+        for scope in &mut scopes {
+            if scope.conflict_hostname != "*" {
+                continue;
+            }
+            if let Some(covered) = scope
+                .listener
+                .as_ref()
+                .and_then(|listener| listener_catch_all_slot(object, acc, listener))
+                .and_then(|slot| covered_by_slot.get(&slot))
+            {
+                scope.covered = covered.iter().cloned().collect();
+            }
+        }
+    }
+
     // Single-scope routes omit the host/listener suffix for stable proxy IDs.
     if scopes.len() == 1 {
         scopes[0].suffix = None;
@@ -8346,20 +9232,26 @@ fn route_host_scopes_for_path(inputs: RouteHostScopeInputs<'_>) -> Vec<RouteHost
 ///
 /// A sanitized name is not sufficient: valid Gateway names `edge.a` and
 /// `edge-a` both become `edge-a` when projected into Ferrum resource IDs. Bind
-/// the token to the full namespace/Gateway/listener identity instead.
+/// the token to the full namespace/Gateway/listener identity instead. A
+/// ListenerSet may share its namespace, name and listener names with a
+/// Gateway, so its identity also carries the parent kind; a Gateway's keeps
+/// the original three fields, so existing Gateway listener ids do not change.
 fn listener_id_suffix(key: &GatewayApiListenerKey) -> String {
-    let identity = format!("{}|{}|{}", key.namespace, key.gateway, key.listener);
+    let identity = match key.parent_kind {
+        GatewayApiListenerParentKind::Gateway => {
+            format!("{}|{}|{}", key.namespace, key.gateway, key.listener)
+        }
+        GatewayApiListenerParentKind::ListenerSet => format!(
+            "{}|{}|{}|{}",
+            key.namespace,
+            key.parent_kind.as_str(),
+            key.gateway,
+            key.listener
+        ),
+    };
     let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
     const LISTENER_SUFFIX_LEN: usize = 16;
     format!("listener-{}", &digest[..LISTENER_SUFFIX_LEN])
-}
-
-fn proxy_hosts_for_conflict_hostname(spec_hostnames: &[String], hostname: &str) -> Vec<String> {
-    if spec_hostnames.is_empty() && hostname == "*" {
-        Vec::new()
-    } else {
-        vec![hostname.to_string()]
-    }
 }
 
 fn skipped_descriptors_for_host(
@@ -9424,6 +10316,7 @@ fn gateway_match_type_is_exact(value: &Value) -> bool {
 fn route_backends(
     object: &K8sObject,
     rule: &Value,
+    rule_index: usize,
     acc: &mut K8sAccumulator,
 ) -> Result<RouteBackendResolution, K8sTranslateError> {
     let mut backend_groups = Vec::new();
@@ -9506,7 +10399,23 @@ fn route_backends(
             backend_port,
             weight,
             pin_session_endpoints,
-        );
+        )
+        .map_err(|too_many| {
+            let kind_label = match too_many.kind {
+                super::backend_ref::BackendKind::Service => "Service",
+                super::backend_ref::BackendKind::ServiceImport => "ServiceImport",
+            };
+            invalid_resource(
+                object,
+                format!(
+                    "rules[{rule_index}].backendRefs {kind_label} {:?}/{:?} expands to more than \
+                     {MAX_TARGETS_PER_UPSTREAM} unique (address, port) endpoints, which \
+                     {UNSUPPORTED_SHAPE_MARKER}: Ferrum accepts at most \
+                     {MAX_TARGETS_PER_UPSTREAM} targets per upstream",
+                    too_many.namespace, too_many.name
+                ),
+            )
+        })?;
         if pin_session_endpoints
             && backend_kind == super::backend_ref::BackendKind::Service
             && endpoint_backends
@@ -9540,6 +10449,11 @@ fn route_backends(
         });
     }
     let backends = flatten_route_backend_groups(backend_groups);
+    ensure_upstream_target_count_admissible(
+        object,
+        &format!("rules[{rule_index}].backendRefs"),
+        backends.len(),
+    )?;
     if skipped_zero > 0 {
         if has_only_zero_weight_backend_refs(rule) {
             if object.kind == "HTTPRoute" {
@@ -9762,6 +10676,7 @@ fn l4_route_proxies_for_namespace(
 ) -> Result<Vec<crate::config::types::Proxy>, K8sTranslateError> {
     let fallback_hosts = l4_route_hosts(object, scheme)?;
     ensure_udp_route_rule_shape(object, scheme)?;
+    ensure_tcp_route_rule_shape(object)?;
     // A `UDPRoute` never carries hostnames (`l4_route_hosts` rejects the field
     // fail closed), so its surviving listeners bind with an empty host set.
     // `TCPRoute`/`TLSRoute` keep the shared binding resolver, which is where
@@ -9823,6 +10738,12 @@ fn l4_route_proxies_for_namespace(
         {
             acc.warnings.push(format!(
                 "{} {:?}/{:?} lost every claimed UDP listener to an older competing UDPRoute; \
+                 no listener was opened",
+                object.kind, object.metadata.namespace, object.metadata.name
+            ));
+        } else if object.kind == "TCPRoute" && !l4_route_lost_listeners(object, acc).is_empty() {
+            acc.warnings.push(format!(
+                "{} {:?}/{:?} lost every claimed TCP listener to an older competing TCPRoute; \
                  no listener was opened",
                 object.kind, object.metadata.namespace, object.metadata.name
             ));
@@ -9894,6 +10815,11 @@ fn l4_route_proxies_for_namespace(
             // The upstream lives beside the proxies that reference it: in the
             // parent Gateway's namespace, under the same source-bound id rule
             // as the proxy when that is not the route's own namespace.
+            ensure_upstream_target_count_admissible(
+                object,
+                &format!("rules[{rule_index}].backendRefs"),
+                resolved.backends.len(),
+            )?;
             let upstream_id = if config_namespace == object.metadata.namespace {
                 resource_id(
                     "gwapi-l4-upstream",
@@ -10053,7 +10979,8 @@ fn gateway_api_l4_proxy_id(
     gateway_api_source_bound_id("gwapi-l4", route_kind, namespace, route_name, suffix, 0)
 }
 
-/// Resource id for a route object materialized OUTSIDE its own namespace.
+/// Resource id for a route object materialized OUTSIDE its own namespace, or
+/// whose plain same-namespace id would exceed `MAX_ID_LENGTH`.
 ///
 /// Cross-namespace routes are materialized in their parent Gateway's
 /// namespace, so distinct route owners share that namespace's proxy, upstream,
@@ -10121,7 +11048,12 @@ pub(crate) fn udp_route_surviving_listener_claims(
     udp_route_listener_claims(object, acc)
         .into_iter()
         .filter(|claim| {
-            let key = udp_route_conflict_key(&claim.parent_ref, &claim.listener, Some(claim.port));
+            let key = udp_route_conflict_key(
+                &object.kind,
+                &claim.parent_ref,
+                &claim.listener,
+                Some(claim.port),
+            );
             !losing_conflict_keys.contains(&key)
         })
         .collect()
@@ -10373,6 +11305,44 @@ fn ensure_udp_route_rule_shape(
                 object.kind,
                 rules.len(),
                 rules.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ferrum's supported `TCPRoute.spec.rules` cardinality on a Gateway listener.
+const MAX_SUPPORTED_TCP_ROUTE_RULES: usize = 1;
+
+/// Refuse a `TCPRoute` that attaches to Gateway listeners with more than one
+/// rule.
+///
+/// A `TCPRouteRule` carries only `name` and `backendRefs`, so every rule binds
+/// to every listener the route attaches to. Two rules therefore become two
+/// plain TCP proxies on one listen port, which the data plane's
+/// `validate_stream_proxies()` refuses as a whole snapshot (issue #8052). The
+/// CRD-valid shape is declined as [`UNSUPPORTED_SHAPE_MARKER`] /
+/// `UnsupportedValue`, as for a multi-rule `UDPRoute`. The parentless legacy
+/// shape keeps its per-rule backend-port fallback, where each rule listens on
+/// its own backend port.
+fn ensure_tcp_route_rule_shape(object: &K8sObject) -> Result<(), K8sTranslateError> {
+    if object.kind != "TCPRoute" || !l4_route_declares_parent_ref(object) {
+        return Ok(());
+    }
+    let rules = object
+        .spec
+        .get("rules")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if rules > MAX_SUPPORTED_TCP_ROUTE_RULES {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "{} spec.rules holds \"{rules}\" rules, which {UNSUPPORTED_SHAPE_MARKER}: a \
+                 TCPRouteRule has no match predicate, so every rule would claim the same \
+                 listener port with no standards-defined precedence; Ferrum serves exactly \
+                 {MAX_SUPPORTED_TCP_ROUTE_RULES} rule per TCPRoute on a Gateway listener",
+                object.kind
             ),
         ));
     }

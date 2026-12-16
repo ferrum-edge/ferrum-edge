@@ -292,7 +292,7 @@ fn builtin_challenges_are_header_valid_and_name_the_applicable_scheme() {
             "{challenge}"
         );
         assert!(
-            http::HeaderValue::from_str(challenge).is_ok(),
+            http::HeaderValue::from_bytes(challenge.as_bytes()).is_ok(),
             "{challenge}"
         );
         assert_eq!(challenge.split([' ', ',']).next(), Some(scheme));
@@ -386,7 +386,7 @@ fn every_challenge_in_a_supplied_list_is_kept() {
     );
     for challenge in &challenges {
         assert!(
-            http::HeaderValue::from_str(challenge).is_ok(),
+            http::HeaderValue::from_bytes(challenge.as_bytes()).is_ok(),
             "{challenge}"
         );
     }
@@ -953,7 +953,7 @@ async fn a_plugin_401_with_a_malformed_challenge_is_repaired() {
             auth_flow::API_KEY_AUTHENTICATION_CHALLENGE,
             "{malformed:?}"
         );
-        assert!(http::HeaderValue::from_str(emitted).is_ok());
+        assert!(http::HeaderValue::from_bytes(emitted.as_bytes()).is_ok());
     }
 }
 

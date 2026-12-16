@@ -90,12 +90,15 @@ const H3_BUFFERED_FRAME_LEN_HEADROOM: u64 = 2;
 /// `24_577` -> raw `32_769` -> `65_536` (refused). The ceiling is 24,576
 /// entries, NOT the 32,768 `MAX_SIZE` constant it is derived from.
 ///
-/// The vendored h3 builds every request and response head with
-/// `HeaderMap::with_capacity(headers.len())` on the RAW decoded field vector
-/// (`vendor/h3-0.0.8-ferrum-patched/src/proto/headers.rs`, `impl
+/// h3 sizes every request and response head from the RAW decoded field vector
+/// (`vendor/h3-0.0.9-ferrum-patched/src/proto/headers.rs`, `impl
 /// TryFrom<Vec<HeaderField>> for Header`), before any per-field validation and
-/// before Ferrum's own 431 check. A decoded field count above this ceiling
-/// therefore aborts the whole gateway process under `panic = "abort"`.
+/// before Ferrum's own 431 check. Through h3 0.0.8 that was
+/// `HeaderMap::with_capacity`, so a decoded field count above this ceiling
+/// aborted the whole gateway process under `panic = "abort"`. h3 0.0.9 uses
+/// `try_with_capacity` and refuses the section as malformed instead; the
+/// ceiling stays so the operator's field-section policy, not a library error,
+/// decides the limit.
 pub const H3_HEADER_MAP_MAX_FIELDS: u64 = 24_576;
 
 /// Margin, in fields, held below [`H3_HEADER_MAP_MAX_FIELDS`].
@@ -107,7 +110,7 @@ pub const H3_HEADER_MAP_MAX_FIELDS: u64 = 24_576;
 const H3_FIELD_COUNT_MARGIN: u64 = 576;
 
 /// QPACK `ESTIMATED_OVERHEAD_BYTES` — the RFC 9204 per-field accounting floor
-/// (`vendor/h3-0.0.8-ferrum-patched/src/qpack/field.rs`). The QPACK decoder
+/// (`vendor/h3-0.0.9-ferrum-patched/src/qpack/field.rs`). The QPACK decoder
 /// bounds only the accumulated `mem_size`, never the field count, and each
 /// field accounts `name.len() + value.len() + 32`, so the number of fields
 /// handed to `Header::try_from` is exactly bounded by `floor(max_size / 32)`.
@@ -147,8 +150,9 @@ const _: () = assert!(H3_MIN_FIELD_SECTION_SIZE as u64 <= H3_FIELD_SECTION_SIZE_
 /// so an unrepresentable one could not be advertised at all. Also capped at
 /// [`H3_FIELD_SECTION_SIZE_CAP`] so the decoded field count stays below
 /// [`H3_HEADER_MAP_MAX_FIELDS`] (issue #4538) — without that cap an
-/// unauthenticated client could drive the vendored h3 into
-/// `HeaderMap::with_capacity`'s `expect`, which is a process abort.
+/// unauthenticated client could drive h3 0.0.8 into
+/// `HeaderMap::with_capacity`'s `expect`, which is a process abort (0.0.9
+/// refuses the section instead, so the cap is now defence in depth).
 ///
 /// Both clamps only ever NARROW, never widen;
 /// [`validate_h3_field_section_limits`] refuses a configuration where either
@@ -166,10 +170,13 @@ pub fn h3_max_field_section_size(max_header_size_bytes: usize) -> u64 {
 ///
 /// Handed to the vendored h3 `server::builder().max_buffered_frame_len(...)`
 /// and to every production pooled H3 backend-client builder.
-/// A HEADERS, SETTINGS, GOAWAY, PUSH_PROMISE, or unknown frame declaring more
-/// than this is refused with `H3_EXCESSIVE_LOAD` as soon as its length varint
-/// is decoded, before any payload byte is buffered. `DATA` frames are never
-/// bounded by it — request bodies stream and keep their existing body policy.
+/// A HEADERS, PUSH_PROMISE, or SETTINGS frame declaring more than this is
+/// refused with `H3_EXCESSIVE_LOAD` as soon as its length varint is decoded,
+/// before any payload byte is buffered. It narrows h3's own fixed limits (1 MiB
+/// for HEADERS/PUSH_PROMISE, 64 KiB for SETTINGS) and never widens them.
+/// `DATA` frames are never bounded by it (request bodies stream and keep their
+/// existing body policy), and unknown frames are skipped without buffering
+/// under h3's per-connection ignored-frame budget.
 pub fn h3_max_buffered_frame_len(max_header_size_bytes: usize) -> u64 {
     h3_max_field_section_size(max_header_size_bytes)
         .saturating_mul(H3_BUFFERED_FRAME_LEN_HEADROOM)
@@ -502,7 +509,26 @@ pub struct H3BackendTransportParams {
     /// negotiates the MINIMUM of the two endpoints' values — no larger
     /// configured timeout could ever take effect.
     pub max_idle_timeout: Option<quinn::IdleTimeout>,
+    /// QUIC keep-alive (PING) interval for backend connections (issue #7856).
+    ///
+    /// QUIC's idle timer runs on packets, not on open streams (RFC 9000
+    /// §10.1): a connection whose only stream is waiting for a slow response
+    /// head or for the next SSE event sends nothing, so without PINGs both
+    /// ends close it as idle after `min(gateway, backend)` idle timeout,
+    /// whatever `backend_read_timeout_ms` allows. A third of the configured
+    /// idle timeout, capped at [`H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL`] so a
+    /// backend that negotiates a shorter idle timeout is still kept alive;
+    /// the cap alone when the idle timer is disabled (`0`), since the backend
+    /// may still run its own. quinn does not expose the negotiated idle
+    /// timeout per connection, so a backend that advertises one at or below
+    /// the cap can still close a silent connection between PINGs. Unused
+    /// pooled connections are retired by the pool's own idle eviction
+    /// (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`).
+    pub keep_alive_interval: Duration,
 }
+
+/// Upper bound of the backend QUIC keep-alive interval (issue #7856).
+pub const H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL: Duration = Duration::from_secs(5);
 
 impl H3BackendTransportParams {
     /// Derive the backend transport parameters from the H3 configuration.
@@ -533,6 +559,11 @@ impl H3BackendTransportParams {
             ),
             send_window: cfg.backend_send_window,
             max_idle_timeout,
+            keep_alive_interval: if cfg.idle_timeout.is_zero() {
+                H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL
+            } else {
+                (cfg.idle_timeout / 3).min(H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL)
+            },
         })
     }
 
@@ -543,6 +574,7 @@ impl H3BackendTransportParams {
         transport_config.receive_window(self.receive_window);
         transport_config.send_window(self.send_window);
         transport_config.max_idle_timeout(self.max_idle_timeout);
+        transport_config.keep_alive_interval(Some(self.keep_alive_interval));
         disable_quic_datagrams(transport_config);
     }
 }

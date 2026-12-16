@@ -27,8 +27,8 @@ use ferrum_edge::_test_support::{
     RequestBufferBudgetProbe, ResponseBufferRetainRejection,
     buffered_request_body_ceiling_for_test, collect_charged_request_body_for_test,
     effective_request_body_limit_for_test, error_class_is_backend_failure_for_test,
-    error_class_is_health_neutral_for_test, normalize_reject_response,
-    request_buffer_capacity_backend_response_for_test,
+    error_class_is_health_neutral_for_test, mark_request_grpc_web_translated_for_test,
+    normalize_reject_response, request_buffer_capacity_backend_response_for_test,
     request_buffer_capacity_reject_headers_for_test, set_request_grpc_web_upload_for_test,
     set_request_http_flavor_for_test,
 };
@@ -366,8 +366,7 @@ fn backend_seam_refusal_frames_translated_grpc_web_too() {
     let mut ctx = RequestContext::new("127.0.0.1".into(), "POST".into(), "/rpc".into());
     set_request_http_flavor_for_test(&mut ctx, HttpFlavor::Plain);
     set_request_grpc_web_upload_for_test(&mut ctx, false);
-    ctx.metadata
-        .insert("grpc_web_mode".to_string(), "binary".to_string());
+    mark_request_grpc_web_translated_for_test(&mut ctx);
     ctx.metadata.insert(
         "grpc_web_original_ct".to_string(),
         "application/grpc-web+proto".to_string(),
@@ -681,7 +680,7 @@ fn every_request_body_publication_fails_closed() {
     let proxy = include_str!("../../../src/proxy/mod.rs");
     assert_eq!(
         proxy.matches("permit.into_charged_bytes(").count(),
-        7,
+        9,
         "a new request-body publication must be added to this guard"
     );
     for publication in proxy.split("permit.into_charged_bytes(").skip(1) {
@@ -689,6 +688,8 @@ fn every_request_body_publication_fails_closed() {
         assert!(
             handling.contains("request_buffer_capacity_backend_response(")
                 || handling.contains("RequestBodyReadRefusal::BufferCapacity")
+                || handling.contains("RequestBodyBufferError::BufferCapacityExceeded")
+                || handling.contains("GrpcRequestBodyCollectError::BufferCapacityExceeded")
                 || handling.contains("boxed_finalize_request_buffer_capacity_rejection("),
             "a request-body publication must answer the capacity terminal when the budget \
              cannot cover the body"

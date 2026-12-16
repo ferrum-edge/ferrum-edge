@@ -508,10 +508,11 @@ pub(crate) struct AuthorizedStreamingHeadersCommit {
 /// request-upload pump is routinely cancelled while a `recv_data` /
 /// `recv_trailers` future is `Pending` — that is the ordinary shape of a
 /// bidirectional RPC whose backend answers before the client half-closes. Stock
-/// `h3-quinn` 0.0.10 moves its `quinn::RecvStream` into a `ReusableBoxFuture`
-/// for the duration of such a read and leaves its own `Option` as `None`, so
-/// `stop_sending` would `unwrap`-abort the process under `panic = "abort"`;
-/// avoiding the call instead would silently downgrade the wire signal to
+/// `h3-quinn` moves its `quinn::RecvStream` into a `ReusableBoxFuture` for the
+/// duration of such a read and leaves its own `Option` as `None`: 0.0.10's
+/// `stop_sending` would `unwrap`-abort the process under `panic = "abort"`, and
+/// 0.0.12 only defers the code to a later `poll_data` that a halted-then-dropped
+/// receive half never runs. Avoiding the call instead would silently downgrade the wire signal to
 /// `quinn::RecvStream::drop`'s `STOP_SENDING(0)`, which is not an HTTP/3 error
 /// code and makes clients log a spurious "Remote reset" on a *successful* RPC.
 /// The vendored `h3-quinn` patch keeps the stream owned inline so this call is
@@ -712,7 +713,8 @@ fn classify_undefined_connection_error(
 /// Classify the QUIC connection error h3 surfaced for a request-stream read.
 ///
 /// A peer `CONNECTION_CLOSE` arrives as `ApplicationClose` with the code the
-/// client chose (`0x0`, `H3_NO_ERROR` `0x100`, or any other): the client closed
+/// client chose (`0x0`, `H3_NO_ERROR` `0x100`, or any other), or as
+/// `ConnectionClosed` with a QUIC transport code: either way the client closed
 /// its connection, a client abort. An idle-timeout expiry and an internal
 /// failure are the gateway's own; Quinn's other errors are sorted by
 /// [`classify_undefined_connection_error`].
@@ -722,6 +724,11 @@ pub(crate) fn classify_connection_error_incoming(
     use h3::quic::ConnectionErrorIncoming;
     match incoming {
         ConnectionErrorIncoming::ApplicationClose { .. } => H3RequestReadFailure::ClientAbort,
+        // A peer's QUIC transport-level CONNECTION_CLOSE (any transport code).
+        // h3-quinn 0.0.12 reports it as this typed variant; earlier releases
+        // folded it into `Undefined`, where the downcast below sorted it the
+        // same way.
+        ConnectionErrorIncoming::ConnectionClosed { .. } => H3RequestReadFailure::ClientAbort,
         // An idle-timeout expiry is local and unproven (see
         // `GatewayTerminated`), like an internal failure.
         ConnectionErrorIncoming::Timeout | ConnectionErrorIncoming::InternalError(_) => {
@@ -765,6 +772,19 @@ pub(crate) fn classify_h3_request_read_error(
 
 /// Whether a failed request-stream read is the client's own abort (see
 /// [`classify_h3_request_read_error`]).
+/// Whether a failed trailer write was refused by the gateway's own h3
+/// encoder (a field section over the client's `SETTINGS_MAX_FIELD_SECTION_SIZE`)
+/// rather than failed by the client. Nothing reached the client, so it is never
+/// the client's cancellation (issue #7826).
+pub(crate) fn h3_trailer_write_refused_locally(
+    error: &H3ResponseWriteError<h3::error::StreamError>,
+) -> bool {
+    matches!(
+        error,
+        H3ResponseWriteError::Write(h3::error::StreamError::HeaderTooBig { .. })
+    )
+}
+
 pub(crate) fn h3_request_read_error_is_client_abort(error: &h3::error::StreamError) -> bool {
     classify_h3_request_read_error(error) == H3RequestReadFailure::ClientAbort
 }

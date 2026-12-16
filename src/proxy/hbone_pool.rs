@@ -397,32 +397,149 @@ impl MeshH2Transport {
     }
 }
 
-/// Last wall-clock Unix second at which every CRL in `crls` is still usable
-/// (`nextUpdate - 1`: webpki refuses at `now >= nextUpdate`), `u64::MAX` for
-/// an empty set. Parsing a large CRL set on every dial would be wasted work,
-/// so the result for the most recent set (by `Arc` identity) is cached; dials
-/// are the cold path and the lock is held only for the comparison.
-pub(crate) fn crl_list_not_after(crls: &crate::tls::CrlList) -> u64 {
-    static CACHE: std::sync::Mutex<Option<(crate::tls::CrlList, u64)>> =
-        std::sync::Mutex::new(None);
+/// The shared CRL list reduced to what can bound a pooled mesh connection:
+/// each record's raw issuer `Name` and its `nextUpdate` (Unix seconds). Built
+/// once per list (see [`crl_deadline_index`]) and consulted after each
+/// handshake by [`CrlDeadlineIndex::not_after_for_peer_chain`].
+pub(crate) struct CrlDeadlineIndex {
+    records: Vec<(Box<[u8]>, i64)>,
+}
+
+impl CrlDeadlineIndex {
+    fn build(crls: &[rustls::pki_types::CertificateRevocationListDer<'static>]) -> Self {
+        use x509_parser::prelude::FromDer;
+        use x509_parser::revocation_list::CertificateRevocationList;
+
+        // A record without a parseable issuer or `nextUpdate` never passed
+        // admission; if one appears anyway it bounds nothing here and the
+        // verifier refuses any chain it would police.
+        let records = crls
+            .iter()
+            .filter_map(|crl| {
+                let (rest, parsed) = CertificateRevocationList::from_der(crl.as_ref()).ok()?;
+                if !rest.is_empty() {
+                    return None;
+                }
+                let next_update = parsed.next_update()?.timestamp();
+                Some((Box::<[u8]>::from(parsed.issuer().as_raw()), next_update))
+            })
+            .collect();
+        Self { records }
+    }
+
+    /// Last wall-clock Unix second at which a connection to the peer that
+    /// presented `peer_chain` still holds against every CRL the verifier could
+    /// have enforced for it (`nextUpdate - 1`: webpki refuses at
+    /// `now >= nextUpdate`), `u64::MAX` when there is none.
+    ///
+    /// webpki enforces a record's `nextUpdate` only for a record that is
+    /// authoritative for a certificate on the verified path, and authority
+    /// first requires the record's issuer to equal that certificate's issuer
+    /// (there are no indirect CRLs). The path is built from the certificates
+    /// the peer presented, so only a record whose issuer is the issuer of a
+    /// presented certificate can bound this connection (issue #8054). A record
+    /// already past its `nextUpdate` when the dial began cannot have been
+    /// authoritative for a chain that then verified (the handshake would have
+    /// been refused), so it is left out too; that covers a same-issuer record
+    /// scoped away by its distribution point. Both rules only drop records the
+    /// verifier did not enforce, so every record it did enforce still bounds
+    /// the connection. A presented certificate that cannot be read here makes
+    /// every record that was live at dial start count instead.
+    pub(crate) fn not_after_for_peer_chain(
+        &self,
+        peer_chain: &[rustls::pki_types::CertificateDer<'_>],
+        dial_started_unix_secs: u64,
+    ) -> u64 {
+        use x509_parser::prelude::{FromDer, X509Certificate};
+
+        if self.records.is_empty() {
+            return u64::MAX;
+        }
+        let dial_started = i64::try_from(dial_started_unix_secs).unwrap_or(i64::MAX);
+        let parsed: Vec<Option<X509Certificate<'_>>> = peer_chain
+            .iter()
+            .map(|certificate| {
+                X509Certificate::from_der(certificate.as_ref())
+                    .ok()
+                    .filter(|(rest, _)| rest.is_empty())
+                    .map(|(_, parsed)| parsed)
+            })
+            .collect();
+        let presented_issuers: Option<Vec<&[u8]>> = parsed
+            .iter()
+            .map(|certificate| certificate.as_ref().map(|parsed| parsed.issuer().as_raw()))
+            .collect();
+        self.records
+            .iter()
+            .filter(|(_, next_update)| *next_update > dial_started)
+            .filter(|(issuer, _)| {
+                presented_issuers
+                    .as_ref()
+                    .is_none_or(|issuers| issuers.iter().any(|presented| *presented == &issuer[..]))
+            })
+            .map(|(_, next_update)| u64::try_from(next_update.saturating_sub(1)).unwrap_or(0))
+            .min()
+            .unwrap_or(u64::MAX)
+    }
+}
+
+/// The [`CrlDeadlineIndex`] of `crls`. Parsing a large CRL set on every dial
+/// would be wasted work, so the index for the most recent set (by `Arc`
+/// identity) is cached; dials are the cold path and the lock is held only for
+/// the comparison.
+pub(crate) fn crl_deadline_index(crls: &crate::tls::CrlList) -> Arc<CrlDeadlineIndex> {
+    type Cached = Option<(crate::tls::CrlList, Arc<CrlDeadlineIndex>)>;
+    static CACHE: std::sync::Mutex<Cached> = std::sync::Mutex::new(None);
     if crls.is_empty() {
-        return u64::MAX;
+        return Arc::new(CrlDeadlineIndex {
+            records: Vec::new(),
+        });
     }
     if let Ok(cache) = CACHE.lock()
-        && let Some((cached, not_after)) = cache.as_ref()
+        && let Some((cached, index)) = cache.as_ref()
         && Arc::ptr_eq(cached, crls)
     {
-        return *not_after;
+        return Arc::clone(index);
     }
-    // A record without a parseable `nextUpdate` never passed admission; if one
-    // appears anyway it bounds nothing here and the verifier refuses it.
-    let not_after = crate::tls::crl_policy::earliest_next_update_unix(crls)
-        .map(|next_update| u64::try_from(next_update.saturating_sub(1)).unwrap_or(0))
-        .unwrap_or(u64::MAX);
+    let index = Arc::new(CrlDeadlineIndex::build(crls));
     if let Ok(mut cache) = CACHE.lock() {
-        *cache = Some((Arc::clone(crls), not_after));
+        *cache = Some((Arc::clone(crls), Arc::clone(&index)));
     }
-    not_after
+    index
+}
+
+/// The pooled-connection deadline: the verified peer leaf's `notAfter`, the
+/// gateway's own, and the CRLs that could have been enforced for the peer
+/// chain. Shared by the HBONE / CONNECT-tunnel and the Sidecar HTTP pools.
+///
+/// A connection that would be born past its deadline is never reused, so
+/// every request pays a fresh handshake; that is logged (sampled) because it
+/// means some credential or CRL in force is already stale.
+pub(crate) fn pooled_credential_not_after(
+    peer_chain: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+    gateway_not_after: u64,
+    crl_index: &CrlDeadlineIndex,
+    dial_started_unix_secs: u64,
+) -> u64 {
+    let peer_chain = peer_chain.unwrap_or(&[]);
+    let peer_not_after = peer_chain
+        .first()
+        .map(|leaf| leaf_not_after_unix_secs(leaf.as_ref()))
+        .unwrap_or(0);
+    let crl_not_after = crl_index.not_after_for_peer_chain(peer_chain, dial_started_unix_secs);
+    let credential_not_after = peer_not_after.min(gateway_not_after).min(crl_not_after);
+    let now = unix_secs();
+    if now > credential_not_after {
+        crate::warn_sampled!(
+            peer_bound_expired = now > peer_not_after,
+            gateway_bound_expired = now > gateway_not_after,
+            crl_bound_expired = now > crl_not_after,
+            "mesh mTLS connection is past its credential deadline at handshake and will not be \
+             reused; every request pays a new handshake until the stale credential or CRL is \
+             refreshed"
+        );
+    }
+    credential_not_after
 }
 
 /// `notAfter` of a DER leaf as wall-clock Unix seconds, `0` when the leaf
@@ -477,7 +594,17 @@ pub enum HbonePoolError {
     #[error("gateway SVID bundle has no leaf certificate")]
     NoLeafCert,
     #[error("DNS resolution failed for {host}: {message}")]
-    DnsLookup { host: String, message: String },
+    DnsLookup {
+        host: String,
+        message: String,
+        /// The shared DNS cache refused the address under the backend egress
+        /// policy (`dns::EgressPolicyDenied`). Set from the typed marker, never
+        /// from `message`, so `error_class()` reports `DispatchPolicyRejected`
+        /// (no dial, non-retryable, backend-health neutral) on every mesh path
+        /// that classifies this error, and the native-gRPC mesh mapping
+        /// rebuilds the marker from it (#7811).
+        egress_policy_denied: bool,
+    },
     #[error("connect timeout after {timeout_ms}ms to {addr}")]
     ConnectTimeout { addr: String, timeout_ms: u64 },
     #[error("TCP connect failed to {addr}: {source}")]
@@ -612,6 +739,13 @@ impl HbonePoolError {
             // every mesh destination the gateway was talking to at the instant
             // of the revocation (issue #3859).
             Self::TrustWithdrawn => ErrorClass::TrustWithdrawn,
+            // Gateway policy refused the resolved address: nothing was dialed
+            // and the destination said nothing, exactly as on the direct
+            // pools (#7811).
+            Self::DnsLookup {
+                egress_policy_denied: true,
+                ..
+            } => ErrorClass::DispatchPolicyRejected,
             Self::DnsLookup { .. } | Self::InvalidServerName { .. } => ErrorClass::DnsLookupError,
             Self::ConnectTimeout { .. } => ErrorClass::ConnectionTimeout,
             Self::Connect { source, .. } => {
@@ -751,9 +885,14 @@ impl HbonePoolError {
         match self {
             Self::NoSvid => Self::NoSvid,
             Self::NoLeafCert => Self::NoLeafCert,
-            Self::DnsLookup { host, message } => Self::DnsLookup {
+            Self::DnsLookup {
+                host,
+                message,
+                egress_policy_denied,
+            } => Self::DnsLookup {
                 host: host.clone(),
                 message: message.clone(),
+                egress_policy_denied: *egress_policy_denied,
             },
             Self::ConnectTimeout { addr, timeout_ms } => Self::ConnectTimeout {
                 addr: addr.clone(),
@@ -3068,6 +3207,7 @@ pub(crate) async fn dial_h2_connect_sender(
         .map_err(|e| HbonePoolError::DnsLookup {
             host: target_host.to_string(),
             message: e.to_string(),
+            egress_policy_denied: crate::dns::is_egress_policy_denial(&e),
         })?;
     let effective_connect_timeout_ms = connect_timeout_override
         .map(|d| d.as_millis().min(u64::MAX as u128) as u64)
@@ -3084,8 +3224,10 @@ pub(crate) async fn dial_h2_connect_sender(
     // unchanged.
     // The verifier also refuses a chain once an enforced CRL passes its
     // `nextUpdate` (issue #7537): a pooled session must stop serving new
-    // streams then too, so the CRL set's earliest expiry bounds the carrier.
-    let crl_not_after = crl_list_not_after(&crls);
+    // streams then too, so the expiry of every CRL that could be enforced for
+    // the peer chain bounds the carrier (issue #8054).
+    let crl_index = crl_deadline_index(&crls);
+    let dial_started_unix_secs = unix_secs();
     let tls_config = build_spiffe_outbound_config(
         gateway_svid.clone(),
         expected_peer.cloned(),
@@ -3126,6 +3268,7 @@ pub(crate) async fn dial_h2_connect_sender(
         let conn_slot = conn_slot.clone();
         let trust_registry = trust_registry.clone();
         let keepalive_pool = keepalive_pool.clone();
+        let crl_index = Arc::clone(&crl_index);
         async move {
             let tcp = crate::socket_opts::connect_with_socket_opts(sock_addr)
                 .await
@@ -3159,15 +3302,14 @@ pub(crate) async fn dial_h2_connect_sender(
                 });
             }
             // The verified peer leaf's `notAfter`, folded with the gateway's
-            // own: past it the pools never hand this connection out again.
-            let peer_not_after = tls_stream
-                .get_ref()
-                .1
-                .peer_certificates()
-                .and_then(|chain| chain.first())
-                .map(|leaf| leaf_not_after_unix_secs(leaf.as_ref()))
-                .unwrap_or(0);
-            let credential_not_after = peer_not_after.min(gateway_not_after).min(crl_not_after);
+            // own and the peer chain's CRLs: past it the pools never hand this
+            // connection out again.
+            let credential_not_after = pooled_credential_not_after(
+                tls_stream.get_ref().1.peer_certificates(),
+                gateway_not_after,
+                &crl_index,
+                dial_started_unix_secs,
+            );
 
             let (stream_window_size, connection_window_size) = h2_window_sizes(pool_config);
             let mut builder = h2::client::Builder::new();
@@ -3380,7 +3522,7 @@ async fn open_h2_connect_stream_with_lease(
     if let Some(baggage) = baggage {
         request.headers_mut().insert(
             BAGGAGE_HEADER,
-            http::HeaderValue::from_str(baggage).map_err(|e| {
+            crate::util::http_headers::header_value_from_text(baggage).map_err(|e| {
                 HbonePoolError::InvalidConnectRequest {
                     authority: authority.clone(),
                     message: e.to_string(),
@@ -3856,7 +3998,7 @@ fn build_h2_ws_connect_request(
     if let Some(baggage) = baggage {
         request.headers_mut().insert(
             BAGGAGE_HEADER,
-            http::HeaderValue::from_str(baggage).map_err(|e| {
+            crate::util::http_headers::header_value_from_text(baggage).map_err(|e| {
                 HbonePoolError::InvalidConnectRequest {
                     authority: authority.to_string(),
                     message: e.to_string(),
@@ -3876,7 +4018,7 @@ fn build_h2_ws_connect_request(
         }
         if let (Ok(header_name), Ok(header_value)) = (
             http::HeaderName::from_bytes(name.as_bytes()),
-            http::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             request.headers_mut().append(header_name, header_value);
         }
@@ -4035,7 +4177,7 @@ fn validate_ws_connect_subprotocol(
     if selected.len() == raw.len() {
         Ok(Some(first.clone()))
     } else {
-        http::HeaderValue::from_str(selected)
+        crate::util::http_headers::header_value_from_text(selected)
             .map(Some)
             .map_err(|_| "backend returned invalid Sec-WebSocket-Protocol")
     }
@@ -6194,6 +6336,7 @@ mod tests {
         let dns_failure = HbonePoolError::DnsLookup {
             host: "orders.default.svc.cluster.local".to_string(),
             message: "temporary resolver failure".to_string(),
+            egress_policy_denied: false,
         };
         assert!(
             !dns_failure.is_capability_failure(),

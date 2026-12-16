@@ -840,12 +840,14 @@ fn assert_h3_arm_health_neutral(arm: &str, min_paths: usize, what: &str) {
         "{what}: every terminating path must classify the outcome \
          (found {assignments} assignments, expected at least {min_paths})"
     );
-    let neutral_class = "Some(crate::retry::ErrorClass::ClientDisconnect)";
-    let neutral = arm.matches(neutral_class).count();
+    let neutral = arm
+        .matches("Some(crate::retry::ErrorClass::ClientDisconnect)")
+        .count()
+        + arm.matches("Some(fault.post_header_error_class())").count();
     assert_eq!(
         neutral, assignments,
         "{what}: a client-owned termination must never be charged to backend \
-         health — every classification in this arm must be ClientDisconnect"
+         health — every classification in this arm must be health-neutral"
     );
     assert!(
         !arm.contains("ErrorClass::ReadWriteTimeout"),
@@ -908,6 +910,31 @@ fn native_h3_client_deadlines_remain_health_neutral() {
         "chunk_result = backend_recv.recv_data(), if !stream_done =>",
     );
     assert_h3_arm_health_neutral(fault_arm, 1, "native H3 gRPC upload-fault arm");
+    // Every class returned by `post_header_error_class` must itself be
+    // health-neutral (`ClientDisconnect` or `RequestHeaderTooLarge`).
+    let post_header_class_fn = source
+        .split("fn post_header_error_class(self) -> crate::retry::ErrorClass {")
+        .nth(1)
+        .expect("post_header_error_class helper")
+        .split("\n    }\n")
+        .next()
+        .expect("bounded post_header_error_class helper");
+    assert!(
+        post_header_class_fn.contains("crate::retry::ErrorClass::ClientDisconnect")
+            && post_header_class_fn.contains("crate::retry::ErrorClass::RequestHeaderTooLarge")
+            && !post_header_class_fn.contains("ReadWriteTimeout")
+            && !post_header_class_fn.contains("ProtocolError")
+            && !post_header_class_fn.contains("RequestError"),
+        "post_header_error_class must return only health-neutral classes"
+    );
+    assert!(
+        ferrum_edge::_test_support::error_class_is_health_neutral_for_test(
+            ferrum_edge::retry::ErrorClass::ClientDisconnect
+        ) && ferrum_edge::_test_support::error_class_is_health_neutral_for_test(
+            ferrum_edge::retry::ErrorClass::RequestHeaderTooLarge
+        ),
+        "both post_header_error_class return values must be health-neutral"
+    );
     assert!(
         !fault_arm.contains("grpc_trailer_status ="),
         "a gateway-authored fault status must not be latched as the backend's \
@@ -2315,8 +2342,8 @@ fn h3_buffered_upload_deadlines_run_rejection_cleanup_and_logging() {
         source
             .matches("finalize_h3_upload_deadline_rejection(")
             .count(),
-        8,
-        "the helper definition plus all seven native H3 buffered upload exits must remain finalized"
+        9,
+        "the helper definition plus all seven native H3 buffered upload exits and the bounded native-gRPC prefix peek must remain finalized"
     );
 }
 
@@ -3333,7 +3360,7 @@ fn h3_plain_header_wait_races_per_stream_stop_sending_not_only_connection_close(
 /// would conflict with a concurrent recv-half poll on an unsplit bidi stream).
 #[test]
 fn h3_quinn_vendored_send_stream_stopped_is_shared_and_static() {
-    let quic = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/quic.rs");
+    let quic = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/quic.rs");
     let trait_src = quic
         .split("pub trait SendStreamStopped {")
         .nth(1)
@@ -3358,7 +3385,7 @@ fn h3_quinn_vendored_send_stream_stopped_is_shared_and_static() {
         "stopped must not return a boxed trait-object future: {trait_src}"
     );
 
-    let h3_quinn = include_str!("../../../vendor/h3-quinn-0.0.10-ferrum-patched/src/lib.rs");
+    let h3_quinn = include_str!("../../../vendor/h3-quinn-0.0.12-ferrum-patched/src/lib.rs");
     let send = h3_quinn
         .split("impl<B> h3::quic::SendStreamStopped for SendStream<B>")
         .nth(1)
@@ -3693,7 +3720,8 @@ fn h3_native_grpc_relay_retires_its_upload_pump_on_every_exit() {
 ///
 /// Reaching the parked `quinn::RecvStream` for that call is what the vendored
 /// `h3-quinn` patch provides; stock 0.0.10 would `unwrap` a `None` and abort the
-/// process under `panic = "abort"`. See
+/// process under `panic = "abort"`, and stock 0.0.12 defers the code to a
+/// `poll_data` that never runs once the halted half is dropped. See
 /// `docs/upstream-h3-quinn-patches/001-stop-sending-during-in-flight-read/`.
 ///
 /// Cancellation is NOT weakened and the request body stays bounded: every await
@@ -3748,15 +3776,17 @@ fn h3_cross_protocol_grpc_upload_pump_halts_the_frontend_receive_half_gracefully
 
 /// The vendored `h3-quinn` shape both request-upload pumps depend on.
 ///
-/// Stock 0.0.10 moves its `quinn::RecvStream` into a `ReusableBoxFuture` while a
-/// read is pending and leaves its own field as `None`, so `stop_sending` unwraps
-/// that `None`. Every graceful `STOP_SENDING(H3_NO_ERROR)` after a cancelled
-/// frontend receive rests on the vendored crate keeping the stream reachable, so
-/// pin the shape here: a silent revert to the upstream form would turn the
-/// headline bidi path into a process abort.
+/// Stock h3-quinn moves its `quinn::RecvStream` into a `ReusableBoxFuture` while
+/// a read is pending. 0.0.10 then unwrapped the empty field in `stop_sending` (a
+/// process abort); 0.0.12 records the code as `pending_stop` and applies it only
+/// when a later `poll_data` resolves the read. The pumps cancel the read, halt,
+/// and drop the stream without polling again, so the deferred code is lost and
+/// `quinn::RecvStream::drop` sends `STOP_SENDING(0)`. Every graceful
+/// `STOP_SENDING(H3_NO_ERROR)` after a cancelled frontend receive rests on the
+/// vendored crate keeping the stream reachable, so pin the shape here.
 #[test]
 fn h3_quinn_vendored_recv_stream_can_stop_sending_during_an_in_flight_read() {
-    let src = include_str!("../../../vendor/h3-quinn-0.0.10-ferrum-patched/src/lib.rs");
+    let src = include_str!("../../../vendor/h3-quinn-0.0.12-ferrum-patched/src/lib.rs");
     let recv_stream = src
         .split("pub struct RecvStream {")
         .nth(1)
@@ -3765,16 +3795,26 @@ fn h3_quinn_vendored_recv_stream_can_stop_sending_during_an_in_flight_read() {
         .next()
         .expect("bounded vendored h3-quinn RecvStream");
 
+    let fields = recv_stream
+        .split("\n}")
+        .next()
+        .expect("bounded vendored h3-quinn RecvStream fields");
     assert!(
-        recv_stream.starts_with("\n    stream: quinn::RecvStream,\n}"),
+        fields.starts_with("\n    stream: quinn::RecvStream,\n"),
         "the quinn::RecvStream must be owned INLINE, not behind an Option that \
-         a pending read empties: {}",
-        &recv_stream[..recv_stream.len().min(120)]
+         a pending read empties: {fields}"
     );
     assert!(
-        !recv_stream.contains("ReusableBoxFuture"),
+        // The per-poll stack-pinned local is also named `read_chunk_fut`, so
+        // only a FIELD of that name is the parked-stream shape.
+        !recv_stream.contains("ReusableBoxFuture") && !fields.contains("read_chunk_fut"),
         "regression: parking the stream inside a reusable boxed future is what \
          makes stop_sending unreachable mid-read"
+    );
+    assert!(
+        !recv_stream.contains("pending_stop"),
+        "regression: deferring the code until a later poll loses it when the \
+         stream is dropped mid-read, which downgrades it to STOP_SENDING(0)"
     );
     let stop_sending = recv_stream
         .split("fn stop_sending(&mut self, error_code: u64) {")
@@ -4316,6 +4356,11 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
         "undecodable trailing metadata is INVALID_ARGUMENT, not a server outage"
     );
     assert_eq!(
+        h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::RequestTrailersTooLarge),
+        Some((8, "Request header fields too large")),
+        "oversized client request trailers are RESOURCE_EXHAUSTED, not a server outage"
+    );
+    assert_eq!(
         h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::MalformedBody),
         Some((3, "Malformed request body")),
         "a request DATA read the gateway refused is INVALID_ARGUMENT, not a client abort"
@@ -4341,6 +4386,7 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
     for terminating in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::MalformedBody,
         H3GrpcUploadFaultKind::GatewayTerminated,
         H3GrpcUploadFaultKind::Oversize,
@@ -4418,6 +4464,14 @@ async fn h3_native_grpc_terminating_upload_fault_wakes_the_relay() {
     );
     assert!(
         h3_grpc_upload_fault_wakes_relay_for_test(
+            H3GrpcUploadFaultKind::RequestTrailersTooLarge,
+            true
+        )
+        .await,
+        "an oversized request-trailer upload fault must wake the response relay"
+    );
+    assert!(
+        h3_grpc_upload_fault_wakes_relay_for_test(
             H3GrpcUploadFaultKind::AuthorizationExpired,
             true
         )
@@ -4489,6 +4543,7 @@ fn h3_native_grpc_header_wait_expiry_blames_the_party_it_waited_on() {
     for client_fault in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::Oversize,
         H3GrpcUploadFaultKind::AuthorizationExpired,
     ] {
@@ -5622,6 +5677,12 @@ fn h3_backend_client_builder_binds_frame_ceiling_without_response_policy_drift()
             "{fn_name} must use the distinct bounded response field-section policy: {body}"
         );
         assert!(
+            collapsed.contains(".send_grease(false)"),
+            "{fn_name} must disable per-request GREASE: every request clones the \
+             pooled SendRequest, and an h3 >= 0.0.9 backend closes a connection \
+             that sends more than 4096 ignored frames per second: {body}"
+        );
+        assert!(
             !collapsed.contains("h3::client::new("),
             "{fn_name} must not regress to unbounded h3::client::new: {body}"
         );
@@ -5631,13 +5692,13 @@ fn h3_backend_client_builder_binds_frame_ceiling_without_response_policy_drift()
 /// The vendored refusal must fire on the DECLARED length, before any payload
 /// byte is buffered and before an accumulation target is armed.
 ///
-/// This is the load-bearing half of the fix: stock h3 0.0.8 returns
-/// `Incomplete(declared_len)` and `FrameStream` then pulls QUIC chunks into an
-/// unbounded `BufList` until that target is met. QUIC flow control caps bytes
-/// in flight, not cumulative accumulation, because every read re-grants credit.
+/// Stock h3 0.0.9 already refuses HEADERS/PUSH_PROMISE above 1 MiB and SETTINGS
+/// above 64 KiB this way; vendored patch 005 narrows both to the operator's
+/// header policy. QUIC flow control caps bytes in flight, not cumulative
+/// accumulation, because every read re-grants credit.
 #[test]
 fn h3_vendored_frame_decoder_refuses_oversized_declared_non_data_length() {
-    let proto = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/proto/frame.rs");
+    let proto = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/proto/frame.rs");
     let decode = proto
         .split("pub fn decode_bounded<T: Buf>(")
         .nth(1)
@@ -5646,52 +5707,46 @@ fn h3_vendored_frame_decoder_refuses_oversized_declared_non_data_length() {
         .next()
         .expect("bounded vendored frame decoder");
 
-    // The ceiling is compared against the raw u64 varint. A `usize` conversion
-    // first would let a 2^32+n declaration truncate to a short frame on a
-    // 32-bit target and slip under the cap.
-    let cap_check = decode
-        .find("if len > max {")
+    // Both buffered field/settings frame families compare the RAW u64 varint
+    // against the configured ceiling, alongside upstream's fixed limit.
+    assert!(
+        decode.contains("if len > MAX_ENCODED_FIELD_FRAME || len > max_buffered_frame_len {")
+            && decode.contains("if len > MAX_RECEIVED_SETTINGS || len > max_buffered_frame_len {"),
+        "HEADERS/PUSH_PROMISE and SETTINGS must be refused above the configured \
+         ceiling as well as upstream's limit: {decode}"
+    );
+    let last_cap_check = decode
+        .rfind("len > max_buffered_frame_len")
         .expect("the declared length must be compared against the ceiling");
+    let usize_cast = decode
+        .find("let len = len as usize;")
+        .expect("the checked usize narrowing must remain present");
     let take = decode
         .find("buf.take(len)")
         .expect("the payload take must remain present");
     assert!(
-        cap_check < take,
-        "the declared length must be refused before any payload byte is taken"
-    );
-    let usize_cast = decode
-        .find("let len = len as usize;")
-        .expect("the checked usize narrowing must remain present");
-    assert!(
-        cap_check < usize_cast,
-        "the u64 comparison must precede the usize conversion so truncation \
-         cannot bypass the ceiling"
+        last_cap_check < usize_cast && usize_cast < take,
+        "the u64 comparison must precede the usize conversion and any payload take"
     );
     assert!(
-        decode.contains("let addressable_max = usize::MAX as u64;")
-            && decode.contains("let max = max_buffered_frame_len.min(addressable_max);"),
-        "a declared length this platform cannot address must fail closed too: {decode}"
-    );
-    assert!(
-        decode.contains("FrameError::Incomplete(len.saturating_add(2))"),
-        "the accumulation target must use checked arithmetic"
+        decode.contains("return Err(FrameError::ExcessiveLoad);"),
+        "the refusal must be upstream's excessive-load error"
     );
 
     // DATA frames stream to the caller and must NOT be capped by the header
     // ceiling: request bodies legitimately exceed it.
-    let data_arm = decode
-        .split("if ty == FrameType::DATA {")
-        .nth(1)
-        .expect("the DATA arm must remain present")
-        .split("let max = max_buffered_frame_len")
-        .next()
-        .expect("bounded DATA arm");
     assert!(
-        !data_arm.contains("max_buffered_frame_len"),
-        "DATA payload length must not be bounded by the buffered-frame ceiling: {data_arm}"
+        decode.contains("FrameType::DATA => return Ok(Frame::Data(PayloadLen(len))),"),
+        "DATA payload length must not be bounded by the buffered-frame ceiling: {decode}"
+    );
+    // Unknown frames are skipped without buffering, under h3's per-connection
+    // ignored-frame budget, so the ceiling deliberately does not apply.
+    assert!(
+        decode.contains("_ => return Err(FrameError::UnknownFrame { ty: ty.0, len }),"),
+        "unknown frames must keep upstream's streaming skip: {decode}"
     );
 
-    let frame = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/frame.rs");
+    let frame = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/frame.rs");
     let decoder = frame
         .split("pub struct FrameDecoder {")
         .nth(1)
@@ -5709,31 +5764,30 @@ fn h3_vendored_frame_decoder_refuses_oversized_declared_non_data_length() {
     );
     // The refusal arm must not fall through to `self.expected = Some(min)`.
     let refusal = decoder
-        .split("Err(frame::FrameError::ExceedsMaxBufferedLen { ty, len, max }) => {")
+        .split("Err(frame::FrameError::ExcessiveLoad) => {")
         .nth(1)
         .expect("the decoder must map the over-ceiling refusal")
         .split("\n                }")
         .next()
         .expect("bounded refusal arm");
     assert!(
-        refusal.contains("FrameProtocolError::ExceedsMaxBufferedFrameLen")
-            && !refusal.contains("self.expected"),
+        refusal.contains("FrameProtocolError::ExcessiveLoad") && !refusal.contains("self.expected"),
         "the refusal must surface a protocol error without arming accumulation: {refusal}"
     );
 }
 
 /// The refusal is a connection error of type `H3_EXCESSIVE_LOAD`, and it is
-/// wired through every decoder the server owns: request streams AND the peer's
-/// unidirectional control/push streams.
+/// wired through every decoder the gateway owns: server request streams,
+/// client response streams, AND the peer's unidirectional control/push streams.
 #[test]
 fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
     let internal =
-        include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/error/internal_error.rs");
+        include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/error/internal_error.rs");
     let mapping = internal
-        .split("FrameProtocolError::ExceedsMaxBufferedFrameLen { ty, len, max } =>")
+        .split("FrameProtocolError::ExcessiveLoad => InternalConnectionError {")
         .nth(1)
         .expect("the over-ceiling refusal must map to a connection error")
-        .split("\n            FrameProtocolError::InvalidFrameValue")
+        .split("\n            },")
         .next()
         .expect("bounded mapping");
     assert!(
@@ -5742,7 +5796,7 @@ fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
          frame: {mapping}"
     );
 
-    let builder = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/server/builder.rs");
+    let builder = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/server/builder.rs");
     assert!(
         builder.contains("pub fn max_buffered_frame_len(&mut self, value: u64) -> &mut Self {")
             && builder.contains("self.config.max_buffered_frame_len = value;"),
@@ -5750,16 +5804,18 @@ fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
     );
 
     let client_builder =
-        include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/client/builder.rs");
+        include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/client/builder.rs");
     assert!(
         client_builder
             .contains("pub fn max_buffered_frame_len(&mut self, value: u64) -> &mut Self {")
-            && client_builder.contains("self.config.max_buffered_frame_len = value;"),
-        "client::builder() must expose the receive-side ceiling setter so pooled \
-         backend connections can fail closed too"
+            && client_builder.contains("self.config.max_buffered_frame_len = value;")
+            && client_builder
+                .contains("max_buffered_frame_len: self.config.max_buffered_frame_len,"),
+        "client::builder() must expose the receive-side ceiling setter and hand it \
+         to SendRequest so pooled backend connections fail closed too"
     );
 
-    let config = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/config.rs");
+    let config = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/config.rs");
     assert!(
         config.contains("pub(crate) max_buffered_frame_len: u64,")
             && config.contains(
@@ -5768,9 +5824,9 @@ fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
         "the ceiling must live on Config and default to stock upstream behaviour"
     );
 
-    // Request streams.
+    // Server request streams.
     let server_conn =
-        include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/server/connection.rs");
+        include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/server/connection.rs");
     let accept = server_conn
         .split("pub async fn accept(&mut self)")
         .nth(1)
@@ -5785,13 +5841,24 @@ fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
         "accepted request streams must decode under the connection's ceiling: {accept}"
     );
 
-    // Unidirectional control / push streams.
-    let conn = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/connection.rs");
+    // Client response streams.
+    let client_conn =
+        include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/client/connection.rs");
     assert!(
-        conn.contains("AcceptRecvStream::new(stream, self.config.max_buffered_frame_len)"),
+        client_conn
+            .contains("frame_stream.set_max_buffered_frame_len(self.max_buffered_frame_len);"),
+        "response streams opened by SendRequest must decode under the ceiling"
+    );
+
+    // Unidirectional control / push streams.
+    let conn = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/connection.rs");
+    let collapsed_conn: String = conn.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(
+        collapsed_conn
+            .contains("AcceptRecvStream::new( stream, self.config.max_buffered_frame_len, )"),
         "unidirectional streams must inherit the connection's ceiling"
     );
-    let stream = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/stream.rs");
+    let stream = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/stream.rs");
     let into_stream = stream
         .split("pub fn into_stream(self) -> AcceptedRecvStream<S, B> {")
         .nth(1)
@@ -5818,22 +5885,23 @@ fn h3_vendored_frame_ceiling_maps_to_excessive_load_on_every_decoder() {
 /// repository-owned contract, not a silent vendor-directory deletion.
 #[test]
 fn h3_vendored_frame_ceiling_behavioural_regressions_are_present() {
-    let frame = include_str!("../../../vendor/h3-0.0.8-ferrum-patched/src/frame.rs");
+    let frame = include_str!("../../../vendor/h3-0.0.9-ferrum-patched/src/frame.rs");
     for name in [
-        "fn oversized_declared_headers_frame_is_refused_without_buffering()",
-        "fn oversized_declared_settings_frame_is_refused_without_buffering()",
-        "fn oversized_declared_unknown_frame_is_refused_rather_than_buffered_to_skip()",
-        "fn headers_frame_at_the_max_buffered_frame_len_is_accepted()",
-        "fn headers_frame_one_byte_over_the_max_buffered_frame_len_is_refused()",
-        "fn data_frame_length_is_not_bounded_by_max_buffered_frame_len()",
-        "fn default_frame_decoder_keeps_unbounded_upstream_behaviour()",
-        "fn frame_stream_refuses_oversized_declared_frame_before_accumulating()",
+        "fn ferrum_max_buffered_frame_len_refuses_declared_headers_before_buffering()",
+        "fn ferrum_default_frame_decoder_keeps_upstream_limits_only()",
+        "fn ferrum_max_buffered_frame_len_refuses_declared_settings_before_buffering()",
+        "fn ferrum_max_buffered_frame_len_never_widens_the_upstream_limit()",
+        "fn ferrum_headers_frame_at_the_max_buffered_frame_len_is_accepted()",
+        "fn ferrum_headers_frame_one_byte_over_the_max_buffered_frame_len_is_refused()",
+        "fn ferrum_data_frame_length_is_not_bounded_by_max_buffered_frame_len()",
+        "fn ferrum_unknown_frame_is_skipped_not_bounded_by_max_buffered_frame_len()",
+        "fn ferrum_frame_stream_refuses_declared_frame_above_the_ceiling()",
     ] {
         assert!(
             frame.contains(name),
             "vendored behavioural regression {name} must survive (issue #4261); \
              CI runs it via `cargo test --manifest-path \
-             vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame`"
+             vendor/h3-0.0.9-ferrum-patched/Cargo.toml --lib frame`"
         );
     }
 }
@@ -5953,6 +6021,7 @@ fn h3_request_handler_boxes_its_largest_dispatch_relays() {
 
     for name in [
         "boxed_dispatch_grpc_native_h3",
+        "boxed_proxy_to_backend_h3_refined_response",
         "boxed_proxy_to_backend_h3_streaming",
         "boxed_run_authentication_phase_with_envelope",
     ] {
@@ -6019,6 +6088,33 @@ fn h3_request_handler_boxes_its_largest_dispatch_relays() {
     assert!(
         streaming_factory.contains("Box::pin(async move {"),
         "boxed_dispatch_grpc_streaming must box an async trampoline"
+    );
+
+    // The H3 WebSocket bridge is awaited from `handle_h3_request` as well; its
+    // factory lives beside the handler in `websocket.rs`.
+    let websocket = include_str!("../../../src/http3/websocket.rs");
+    assert!(
+        handler.contains("crate::http3::websocket::boxed_handle_h3_websocket("),
+        "the H3 WebSocket bridge must be entered through its boxing factory"
+    );
+    assert!(
+        !handler.contains("crate::http3::websocket::handle_h3_websocket("),
+        "handle_h3_websocket must not be awaited inline in handle_h3_request"
+    );
+    assert!(
+        websocket.contains("#[inline(never)]\npub(crate) fn boxed_handle_h3_websocket("),
+        "boxed_handle_h3_websocket must stay an out-of-line boxing factory"
+    );
+    let websocket_factory = websocket
+        .split("fn boxed_handle_h3_websocket(")
+        .nth(1)
+        .expect("H3 WebSocket boxing factory must exist")
+        .split("\n}\n")
+        .next()
+        .expect("H3 WebSocket boxing factory must be bounded");
+    assert!(
+        websocket_factory.contains("Box::pin(async move {"),
+        "boxed_handle_h3_websocket must box an async trampoline"
     );
 
     // The charged request-body phases (the normalizer chain and the transform
@@ -6486,9 +6582,11 @@ fn h3_stream_credit_bound_never_cancels_an_opened_request_stream() {
 
 /// Issue #7866: a stream-credit timeout means the cached connection is healthy
 /// and only at the backend's concurrent-stream limit. The streaming-body entry
-/// points evict a cached connection on other failures; they must keep this
-/// one, or a `maxConnections`-capped destination loses its only shard while
-/// the streams holding it stay open.
+/// points must keep it, or a `maxConnections`-capped destination loses its
+/// only shard while the streams holding it stay open. They decide every cached
+/// failure through `evict_after_cached_failure`, whose predicate treats a
+/// credit timeout as request-scoped (pinned with the rest of that predicate in
+/// `shared_invariant_parity_tests.rs`).
 #[test]
 fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
     let client = include_str!("../../../src/http3/client.rs");
@@ -6499,17 +6597,24 @@ fn h3_streaming_body_entry_points_keep_a_connection_after_a_credit_timeout() {
         "pub(crate) async fn request_with_target_streaming_incoming_body_under_authorization<TlsFut>(",
     ] {
         let body = compact_code(source_region(client, entry, "\n    }\n"));
-        let kept = body
-            .find("e.lifetime_expired()||e.is_stream_credit_timeout()")
-            .unwrap_or_else(|| panic!("{entry} must return a credit timeout unevicted"));
-        let evicted = body
-            .find("self.pool.invalidate(&key);")
-            .unwrap_or_else(|| panic!("{entry} evicts other cached failures"));
         assert!(
-            kept < evicted,
-            "{entry}: the credit-timeout return must precede the eviction"
+            body.contains("self.evict_after_cached_failure(&key,&e,&pooled.connection);"),
+            "{entry} must decide a cached failure through the connection-level predicate"
+        );
+        assert!(
+            !body.contains("self.pool.invalidate("),
+            "{entry} must not evict a cached connection unconditionally"
         );
     }
+    let request_scoped = compact_code(source_region(
+        client,
+        "fn cached_h3_failure_is_request_scoped(",
+        "\n}\n",
+    ));
+    assert!(
+        request_scoped.contains("error.is_stream_credit_timeout()"),
+        "a stream-credit timeout must keep the cached connection"
+    );
 }
 
 /// Issue #7744: every H3 request-body `413` refused before dispatch (the
@@ -6560,7 +6665,7 @@ fn h3_pre_dispatch_request_body_413s_are_logged_and_decorated() {
     for (phase, expected) in [
         ("\"request_body_refused_before_authenticate\"", 1),
         ("\"request_body_refused_before_authorize\"", 2),
-        ("\"request_body_refused_before_before_proxy\"", 2),
+        ("\"request_body_refused_before_before_proxy\"", 3),
     ] {
         assert_eq!(
             server.matches(phase).count(),

@@ -169,7 +169,7 @@ impl H3Origin {
     async fn start(server: &(String, String), ca: &str) -> Self {
         let mut roots = RootCertStore::empty();
         roots.add(first_cert(ca)).unwrap();
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ring_provider::provider());
         let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
             Arc::new(roots),
             provider.clone(),
@@ -348,7 +348,7 @@ async fn h3_direct_handshake_control(origin: &H3Origin, ca: &TestCa, client: &(S
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(client.1.as_bytes()).unwrap();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut tls = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -459,7 +459,7 @@ async fn h3_stream_ownership_retirement_matrix() {
 
 async fn run_retirement_matrix() {
     assert!(HOLD.set(Notify::new()).is_ok(), "hold installs once");
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let work = tempfile::tempdir().unwrap();
     let ra = work.path().join("tenant-a");
     let rb = work.path().join("tenant-b");

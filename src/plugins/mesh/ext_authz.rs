@@ -737,7 +737,7 @@ impl PreparedProvider {
                 .map(|header| {
                     let name = HeaderName::from_bytes(header.name.as_bytes())
                         .map_err(|_| "invalid additional check header name".to_string())?;
-                    let value = HeaderValue::from_str(&header.value)
+                    let value = crate::util::http_headers::header_value_from_text(&header.value)
                         .map_err(|_| "invalid additional check header value".to_string())?;
                     Ok((name, value))
                 })
@@ -1103,7 +1103,7 @@ impl MeshExtAuthzExecutor {
         );
         for name in &provider.include_request_headers {
             if let Some(value) = request.headers.get(name.as_str())
-                && let Ok(header_value) = HeaderValue::from_str(value)
+                && let Ok(header_value) = crate::util::http_headers::header_value_from_text(value)
             {
                 check_headers.insert(name.clone(), header_value);
             }
@@ -1118,7 +1118,7 @@ impl MeshExtAuthzExecutor {
         // unrepresentable authority is dropped rather than forwarded.
         if let Some(authority) = request.authority
             && let Ok(authority) = authority.parse::<http::uri::Authority>()
-            && let Ok(value) = HeaderValue::from_str(authority.as_str())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(authority.as_str())
         {
             check_headers.insert(http::header::HOST, value);
         }
@@ -1401,7 +1401,7 @@ fn stamp_identity_check_headers(
         check_headers.remove(name);
     }
     let mut stamp = |name: &'static str, value: &str| {
-        if let Ok(value) = HeaderValue::from_str(value) {
+        if let Ok(value) = crate::util::http_headers::header_value_from_text(value) {
             check_headers.insert(HeaderName::from_static(name), value);
         }
     };

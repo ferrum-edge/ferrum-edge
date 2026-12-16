@@ -217,6 +217,10 @@ pub struct XdsClientConfig {
     /// ServiceWaypoint L7 termination and cross-namespace grant payload
     /// capability (issue #7501).
     pub service_waypoint_l7_termination: bool,
+    /// Sidecar/Ambient import of the workloads behind Services the Sidecar
+    /// egress admits from other namespaces (issue #7859); advertised in
+    /// `Node.metadata`.
+    pub egress_admitted_workload_import: bool,
     pub stream_channel_capacity: usize,
     pub primary_retry_secs: u64,
     /// Client connection timeout. `0` disables tonic's explicit connect timeout.
@@ -1124,6 +1128,7 @@ async fn run_ads_stream_with_auth(
             sidecar_http_routes: config.sidecar_http_routes,
             service_waypoint_http_routes: config.service_waypoint_http_routes,
             service_waypoint_l7_termination: config.service_waypoint_l7_termination,
+            egress_admitted_workload_import: config.egress_admitted_workload_import,
         },
     ) {
         send_ads_request(&tx, request, timings.outbound).await?;
@@ -2968,6 +2973,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             stream_channel_capacity: 32,
             primary_retry_secs: 300,
             connect_timeout_seconds: 10,

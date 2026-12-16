@@ -60,13 +60,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::types::{BackendScheme, Proxy, Upstream};
+use crate::config::types::{
+    BackendScheme, MAX_PLUGIN_CONFIG_SIZE, MAX_TARGETS_PER_UPSTREAM, Proxy, Upstream,
+};
 use crate::config_sources::k8s::backend_ref::{BackendKind, backend_target_missing};
 use crate::config_sources::k8s::{
     GammaParentKey, GammaParentOutcome, K8sAccumulator, K8sObject, K8sResourceKey,
     K8sTranslateError, MeshRouteDispatchDestination, ProxyUpsert, RouteBackend, RouteProxySpec,
     SourceKind, attach_route_plugins_to_proxy, invalid_resource,
-    mesh_route_dispatch_plugin_from_rules, optional_port_field, proxy_for_route,
+    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules, optional_port_field,
+    proxy_for_route, published_dispatch_rule_json_bytes,
     route_backends_require_node_waypoint_authz, route_request_transformer_plugin_for_proxy,
     route_response_transformer_plugin_for_proxy, service_dns_name, string_field,
     upstream_for_route,
@@ -397,7 +400,7 @@ pub(super) fn stage_service_parent_routes(
             parents,
             blocked: None,
         };
-        let resources = build_route_resources(acc, &staged)?;
+        let resources = build_route_resources(acc, &staged, staged.ports.as_ref())?;
         staged.blocked = resources.blocked;
         acc.gamma_staged_routes.push(staged);
     }
@@ -467,6 +470,7 @@ fn rewrite_authority_is_carriable(
 fn build_route_resources(
     acc: &mut K8sAccumulator,
     staged: &GammaStagedRoute,
+    scoped_ports: Option<&BTreeSet<u16>>,
 ) -> Result<GammaRouteResources, K8sTranslateError> {
     let object = &staged.object;
     let route_namespace = object.metadata.namespace.clone();
@@ -481,7 +485,7 @@ fn build_route_resources(
     // A redirect that changes neither scheme nor port keeps the port the client
     // addressed: the scoped Service port, or the Service's only HTTP port.
     let http_ports = service_http_ports(acc, &staged.service_namespace, &staged.service_name);
-    let redirect_default_port = match staged.ports.as_ref() {
+    let redirect_default_port = match scoped_ports {
         Some(ports) if ports.len() == 1 => ports.iter().next().copied(),
         _ if http_ports.len() == 1 => http_ports.iter().next().copied(),
         _ => None,
@@ -612,6 +616,18 @@ fn build_route_resources(
                     requires_node_waypoint_authz,
                 )
             } else {
+                if backend_resolution.backends.len() > MAX_TARGETS_PER_UPSTREAM {
+                    if resources.blocked.is_none() {
+                        resources.blocked = Some(GammaParentOutcome::UnsupportedValue {
+                            message: format!(
+                                "rules[{rule_index}].backendRefs expands to {} targets, exceeding \
+                                 the {MAX_TARGETS_PER_UPSTREAM}-target per-upstream limit",
+                                backend_resolution.backends.len()
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backend_resolution.backends);
                 // `.` never appears in a namespace or Service name, so this
@@ -694,7 +710,7 @@ fn build_route_resources(
                     json!({"class": path_class, "length": path_length}),
                 );
             }
-            match staged.ports.as_ref() {
+            match scoped_ports {
                 None => resources.rules.push(dispatch_rule),
                 Some(ports) => {
                     for port in ports {
@@ -1127,7 +1143,12 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) {
     for (group, mut routes) in groups {
         routes.sort_by(|left, right| {
             compare_creation_timestamps(&left.creation_timestamp, &right.creation_timestamp)
-                .then_with(|| left.route.cmp(&right.route))
+                .then_with(|| {
+                    (&left.route.namespace, &left.route.name)
+                        .cmp(&(&right.route.namespace, &right.route.name))
+                })
+                .then_with(|| left.route.kind.cmp(&right.route.kind))
+                .then_with(|| left.route.api_version.cmp(&right.route.api_version))
         });
         let virtual_service = claims.unconditional.get(&group).cloned();
         let scoped_conflict = if group.0 == group.1 {
@@ -1201,9 +1222,89 @@ fn finalize_group(
     }
 
     let http_ports = service_http_ports(acc, service_namespace, service_name);
-    // GEP-1294: on one Service port, GRPCRoute wins over HTTPRoute.
+    let producer = route_namespace == service_namespace;
+    let grpc_conflict = GammaParentOutcome::Conflicted {
+        message: format!(
+            "a GRPCRoute attached to this port of Service {service_namespace:?}/{service_name:?} \
+             takes precedence over this HTTPRoute (GEP-1294 route type specificity)"
+        ),
+    };
+    let pass_through_host =
+        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
+
+    // Phase 1: pre-screen GRPCRoutes for intrinsic failures (translation
+    // error, no rules, or exceeding MAX_PLUGIN_CONFIG_SIZE on their own).
+    // Intrinsically unservable GRPCRoutes never claim Service ports against
+    // HTTPRoutes and never distort merged-budget accounting for healthy routes.
+    let mut surviving_eligible = Vec::with_capacity(eligible.len());
+    for route in eligible {
+        if route.object.kind != "GRPCRoute" {
+            surviving_eligible.push(route);
+            continue;
+        }
+        let warnings_before = acc.warnings.len();
+        let built = build_route_resources(acc, &route, route.ports.as_ref());
+        acc.warnings.truncate(warnings_before);
+        let resources = match built {
+            Ok(resources) => resources,
+            Err(error) => {
+                let outcome = GammaParentOutcome::UnsupportedValue {
+                    message: format!("Ferrum could not translate this route: {error}"),
+                };
+                record_outcome(acc, &route, &outcome);
+                continue;
+            }
+        };
+        if resources.rules.is_empty() {
+            record_outcome(acc, &route, &GammaParentOutcome::NoRules);
+            continue;
+        }
+        let own_uncovered_ports: Vec<u16> = match route.ports.as_ref() {
+            Some(ports) => http_ports.difference(ports).copied().collect(),
+            None => Vec::new(),
+        };
+        let own_uncovered_bytes: usize = own_uncovered_ports
+            .iter()
+            .map(|port| {
+                published_dispatch_rule_json_bytes(&pass_through_rule(&pass_through_host, *port))
+            })
+            .sum();
+        let own_rule_bytes: usize = resources
+            .rules
+            .iter()
+            .map(published_dispatch_rule_json_bytes)
+            .sum();
+        let own_rule_count = resources
+            .rules
+            .len()
+            .saturating_add(own_uncovered_ports.len());
+        let own_bytes = mesh_route_dispatch_envelope_bytes(true)
+            .saturating_add(own_rule_bytes)
+            .saturating_add(own_uncovered_bytes)
+            .saturating_add(own_rule_count.saturating_sub(1));
+        if own_bytes > MAX_PLUGIN_CONFIG_SIZE {
+            let outcome = GammaParentOutcome::UnsupportedValue {
+                message: format!(
+                    "merged mesh_route_dispatch configuration for Service {:?}/{:?} would be \
+                     {own_bytes} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte limit",
+                    service_namespace, service_name
+                ),
+            };
+            record_outcome(acc, &route, &outcome);
+            continue;
+        }
+        surviving_eligible.push(route);
+    }
+
+    // Phase 2: resolve GEP-1294 GRPCRoute port precedence together with the
+    // merged MAX_PLUGIN_CONFIG_SIZE budget. Every GRPCRoute remaining in
+    // `surviving_eligible` fits on its own; we iterate until the set of ports
+    // claimed by admitted GRPCRoutes matches the ports used to narrow
+    // HTTPRoutes, without permanently discarding a healthy GRPCRoute whose
+    // budget was temporarily crowded by an HTTPRoute that later expands and
+    // overflows once another GRPCRoute is not admitted.
     let mut grpc_ports: BTreeSet<u16> = BTreeSet::new();
-    for route in eligible
+    for route in surviving_eligible
         .iter()
         .filter(|route| route.object.kind == "GRPCRoute")
     {
@@ -1212,87 +1313,238 @@ fn finalize_group(
             None => grpc_ports.extend(http_ports.iter().copied()),
         }
     }
+    let mut seen_grpc_port_sets: HashSet<BTreeSet<u16>> = HashSet::from([grpc_ports.clone()]);
+    let max_unrestricted_passes = grpc_ports.len().saturating_add(1);
+    let mut unrestricted_passes: usize = 0;
+    // Once a port-precedence / budget cycle is detected in the unrestricted
+    // phase (either a repeated port set or reaching `max_unrestricted_passes`
+    // non-converged passes), switch to monotonic restriction: GRPCRoutes may
+    // only be admitted when all of their ports belong to `grpc_ports`. Because
+    // `admitted_grpc_ports` is then a subset of `grpc_ports` and
+    // `admitted_http_ports` is disjoint from `grpc_ports`, any non-converged
+    // pass strictly shrinks `grpc_ports`, so the loop is guaranteed to
+    // converge deterministically in bounded passes with zero stale port
+    // conflicts and zero GEP-1294 overlaps.
+    let mut restrict_grpc_to_ports = false;
+    let (mut rules, upstreams, mut cross_namespace_targets, programmed, covered, deferred_outcomes) = loop {
+        let mut rules: Vec<Value> = Vec::new();
+        let mut upstreams: Vec<Upstream> = Vec::new();
+        let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut programmed: Vec<GammaParentKey> = Vec::new();
+        let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
+        let mut admitted_rule_bytes: usize = 0;
+        let mut admitted_rule_count: usize = 0;
+        let mut pass_outcomes: Vec<(GammaParentKey, GammaParentOutcome)> = Vec::new();
+        let mut admitted_grpc_ports: BTreeSet<u16> = BTreeSet::new();
+        let mut admitted_http_ports: BTreeSet<u16> = BTreeSet::new();
+        let mut conflicted_http_ports: BTreeSet<u16> = BTreeSet::new();
 
-    let producer = route_namespace == service_namespace;
-    let grpc_conflict = GammaParentOutcome::Conflicted {
-        message: format!(
-            "a GRPCRoute attached to this port of Service {service_namespace:?}/{service_name:?} \
-             takes precedence over this HTTPRoute (GEP-1294 route type specificity)"
-        ),
-    };
-    let mut rules: Vec<Value> = Vec::new();
-    let mut upstreams: Vec<Upstream> = Vec::new();
-    let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
-    let mut programmed: Vec<(GammaStagedRoute, Vec<GammaParent>)> = Vec::new();
-    let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
-    for mut route in eligible {
-        let mut serving_parents = route.parents.clone();
-        if route.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
-            let attached = route.ports.clone().unwrap_or_else(|| http_ports.clone());
-            let kept: BTreeSet<u16> = attached.difference(&grpc_ports).copied().collect();
-            serving_parents.retain(|parent| match parent.port {
-                Some(port) => !grpc_ports.contains(&port),
-                None => !kept.is_empty(),
-            });
-            for parent in &route.parents {
-                if !serving_parents.iter().any(|kept| kept.key == parent.key) {
-                    record_parent(acc, &route, parent, &grpc_conflict);
+        for staged in &surviving_eligible {
+            let mut effective_ports = staged.ports.clone();
+            let mut serving_parents: Vec<&GammaParent> = staged.parents.iter().collect();
+            if staged.object.kind == "GRPCRoute" && restrict_grpc_to_ports {
+                let route_ports = staged.ports.as_ref().unwrap_or(&http_ports);
+                if !route_ports.is_subset(&grpc_ports) {
+                    let outcome = GammaParentOutcome::UnsupportedValue {
+                        message: format!(
+                            "GEP-1294 port precedence cycle with HTTPRoutes on the same Service \
+                             port of {:?}/{:?} under the {MAX_PLUGIN_CONFIG_SIZE}-byte \
+                             mesh_route_dispatch limit; resolved by refusing this GRPCRoute",
+                            service_namespace, service_name
+                        ),
+                    };
+                    for parent in &serving_parents {
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            outcome.clone(),
+                        ));
+                    }
+                    continue;
                 }
             }
-            if kept.is_empty() || serving_parents.is_empty() {
+            if staged.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
+                let attached = staged.ports.as_ref().unwrap_or(&http_ports);
+                let kept: BTreeSet<u16> = attached.difference(&grpc_ports).copied().collect();
+                conflicted_http_ports.extend(attached.intersection(&grpc_ports).copied());
+                serving_parents.retain(|parent| match parent.port {
+                    Some(port) => !grpc_ports.contains(&port),
+                    None => !kept.is_empty(),
+                });
+                for parent in &staged.parents {
+                    if !serving_parents.iter().any(|kept| kept.key == parent.key) {
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            grpc_conflict.clone(),
+                        ));
+                    }
+                }
+                if kept.is_empty() || serving_parents.is_empty() {
+                    continue;
+                }
+                effective_ports = (!http_ports.is_subset(&kept)).then_some(kept);
+            }
+            // Built once already in the per-object pass; this build only applies
+            // the final port scope, so its warnings would be duplicates.
+            let warnings_before = acc.warnings.len();
+            let built = build_route_resources(acc, staged, effective_ports.as_ref());
+            acc.warnings.truncate(warnings_before);
+            let resources = match built {
+                Ok(resources) => resources,
+                Err(error) => {
+                    let outcome = GammaParentOutcome::UnsupportedValue {
+                        message: format!("Ferrum could not translate this route: {error}"),
+                    };
+                    for parent in &serving_parents {
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            outcome.clone(),
+                        ));
+                    }
+                    continue;
+                }
+            };
+            if resources.rules.is_empty() {
+                for parent in &serving_parents {
+                    pass_outcomes.push((
+                        GammaParentKey {
+                            route: staged.route.clone(),
+                            parent_ref: parent.key.clone(),
+                        },
+                        GammaParentOutcome::NoRules,
+                    ));
+                }
                 continue;
             }
-            route.ports = (!http_ports.is_subset(&kept)).then_some(kept);
-        }
-        // Built once already in the per-object pass; this build only applies
-        // the final port scope, so its warnings would be duplicates.
-        let warnings_before = acc.warnings.len();
-        let built = build_route_resources(acc, &route);
-        acc.warnings.truncate(warnings_before);
-        let resources = match built {
-            Ok(resources) => resources,
-            Err(error) => {
+            let next_covered = match (&covered, effective_ports.as_ref()) {
+                (Some(current), Some(ports)) => {
+                    let mut merged = current.clone();
+                    merged.extend(ports.iter().copied());
+                    Some(merged)
+                }
+                _ => None,
+            };
+            let next_uncovered_ports: Vec<u16> = match next_covered.as_ref() {
+                Some(ports) => http_ports.difference(ports).copied().collect(),
+                None => Vec::new(),
+            };
+            let next_uncovered_bytes: usize = next_uncovered_ports
+                .iter()
+                .map(|port| {
+                    published_dispatch_rule_json_bytes(&pass_through_rule(
+                        &pass_through_host,
+                        *port,
+                    ))
+                })
+                .sum();
+            let route_rule_bytes: usize = resources
+                .rules
+                .iter()
+                .map(published_dispatch_rule_json_bytes)
+                .sum();
+            let next_rule_count = admitted_rule_count
+                .saturating_add(resources.rules.len())
+                .saturating_add(next_uncovered_ports.len());
+            let projected_bytes = mesh_route_dispatch_envelope_bytes(true)
+                .saturating_add(admitted_rule_bytes)
+                .saturating_add(route_rule_bytes)
+                .saturating_add(next_uncovered_bytes)
+                .saturating_add(next_rule_count.saturating_sub(1));
+            if projected_bytes > MAX_PLUGIN_CONFIG_SIZE {
                 let outcome = GammaParentOutcome::UnsupportedValue {
-                    message: format!("Ferrum could not translate this route: {error}"),
+                    message: format!(
+                        "merged mesh_route_dispatch configuration for Service {:?}/{:?} would \
+                             be {projected_bytes} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-\
+                             byte limit",
+                        service_namespace, service_name
+                    ),
                 };
                 for parent in &serving_parents {
-                    record_parent(acc, &route, parent, &outcome);
+                    pass_outcomes.push((
+                        GammaParentKey {
+                            route: staged.route.clone(),
+                            parent_ref: parent.key.clone(),
+                        },
+                        outcome.clone(),
+                    ));
                 }
                 continue;
             }
-        };
-        if resources.rules.is_empty() {
-            for parent in &serving_parents {
-                record_parent(acc, &route, parent, &GammaParentOutcome::NoRules);
+            if staged.object.kind == "GRPCRoute" {
+                match effective_ports.as_ref() {
+                    Some(ports) => admitted_grpc_ports.extend(ports.iter().copied()),
+                    None => admitted_grpc_ports.extend(http_ports.iter().copied()),
+                }
+            } else {
+                match effective_ports.as_ref() {
+                    Some(ports) => admitted_http_ports.extend(ports.iter().copied()),
+                    None => admitted_http_ports.extend(http_ports.iter().copied()),
+                }
             }
-            continue;
+            admitted_rule_bytes = admitted_rule_bytes.saturating_add(route_rule_bytes);
+            admitted_rule_count = admitted_rule_count.saturating_add(resources.rules.len());
+            covered = next_covered;
+            rules.extend(resources.rules);
+            upstreams.extend(resources.upstreams);
+            cross_namespace_targets.extend(resources.cross_namespace_targets);
+            for parent in serving_parents {
+                programmed.push(GammaParentKey {
+                    route: staged.route.clone(),
+                    parent_ref: parent.key.clone(),
+                });
+            }
         }
-        covered = match (covered, route.ports.as_ref()) {
-            (Some(mut covered), Some(ports)) => {
-                covered.extend(ports.iter().copied());
-                Some(covered)
+
+        let disjoint = admitted_http_ports.is_disjoint(&admitted_grpc_ports);
+        let converged = disjoint && conflicted_http_ports.is_subset(&admitted_grpc_ports);
+        if converged {
+            break (
+                rules,
+                upstreams,
+                cross_namespace_targets,
+                programmed,
+                covered,
+                pass_outcomes,
+            );
+        }
+        if !restrict_grpc_to_ports {
+            unrestricted_passes = unrestricted_passes.saturating_add(1);
+            if !seen_grpc_port_sets.insert(admitted_grpc_ports.clone())
+                || unrestricted_passes >= max_unrestricted_passes
+            {
+                restrict_grpc_to_ports = true;
+                grpc_ports = grpc_ports
+                    .intersection(&admitted_grpc_ports)
+                    .copied()
+                    .collect();
+                continue;
             }
-            _ => None,
-        };
-        rules.extend(resources.rules);
-        upstreams.extend(resources.upstreams);
-        cross_namespace_targets.extend(resources.cross_namespace_targets);
-        programmed.push((route, serving_parents));
+        }
+        grpc_ports = admitted_grpc_ports;
+    };
+    for (parent_key, outcome) in deferred_outcomes {
+        acc.gamma_route_parents.insert(parent_key, outcome);
     }
     if programmed.is_empty() {
         return;
     }
 
     let hosts = service_frontend_hosts(acc, service_namespace, service_name);
-    let record_serving_parents = |acc: &mut K8sAccumulator,
-                                  programmed: &[(GammaStagedRoute, Vec<GammaParent>)],
-                                  outcome: GammaParentOutcome| {
-        for (route, parents) in programmed {
-            for parent in parents {
-                record_parent(acc, route, parent, &outcome);
+    let record_serving_parents =
+        |acc: &mut K8sAccumulator, programmed: &[GammaParentKey], outcome: GammaParentOutcome| {
+            for parent_key in programmed {
+                acc.gamma_route_parents
+                    .insert(parent_key.clone(), outcome.clone());
             }
-        }
-    };
+        };
 
     // HTTP-family ports no attached route covers keep plain Service routing:
     // they pass through to the Service on that port. For a port-scoped
@@ -1313,8 +1565,6 @@ fn finalize_group(
     // Service FQDN (which stays local while this producer GAMMA proxy serves
     // importing namespaces and DP fallback, issue #7538). VIP-only overlap is
     // NOT exempted because the data plane resolves precedence by Service name.
-    let pass_through_host =
-        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
     let canonical_pass_through = canonical_host(&pass_through_host);
     let canonical_hosts: HashSet<String> = hosts.iter().map(|h| canonical_host(h)).collect();
@@ -1458,16 +1708,9 @@ fn finalize_group(
         GammaParentOutcome::Programmed { producer },
     );
     if producer && let Some(conflict_messages) = scoped_conflict {
-        for (route, parents) in &programmed {
-            for parent in parents {
-                acc.gamma_route_scoped_conflicts.insert(
-                    GammaParentKey {
-                        route: route.route.clone(),
-                        parent_ref: parent.key.clone(),
-                    },
-                    conflict_messages.clone(),
-                );
-            }
+        for parent_key in &programmed {
+            acc.gamma_route_scoped_conflicts
+                .insert(parent_key.clone(), conflict_messages.clone());
         }
     }
 }

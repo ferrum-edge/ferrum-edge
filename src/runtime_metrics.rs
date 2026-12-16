@@ -1595,6 +1595,7 @@ mod tests {
             ErrorClass::ResponseBodyTooLarge,
             ErrorClass::GatewayBufferCapacity,
             ErrorClass::RequestBodyTooLarge,
+            ErrorClass::RequestHeaderTooLarge,
             ErrorClass::ConnectionPoolError,
             ErrorClass::PortExhaustion,
             ErrorClass::GracefulRemoteClose,

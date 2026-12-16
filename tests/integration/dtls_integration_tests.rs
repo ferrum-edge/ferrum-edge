@@ -296,8 +296,7 @@ async fn strict_dtls13_round_trip(
 /// This validates that dimpl itself works before testing our async wrappers.
 #[tokio::test]
 async fn test_dimpl_raw_handshake() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -520,8 +519,7 @@ async fn test_dimpl_raw_handshake() {
 /// Test the async DtlsConnection + DtlsServer wrappers.
 #[tokio::test]
 async fn test_dtls_client_server_handshake_and_echo() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -617,8 +615,7 @@ async fn test_dtls_client_server_handshake_and_echo() {
 /// This catches issues with `build_frontend_dtls_config` and PEM parsing.
 #[tokio::test]
 async fn test_dtls_pem_cert_handshake() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     // Generate ECDSA P-256 cert via rcgen and write to temp PEM files
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -712,8 +709,7 @@ async fn test_dtls_pem_cert_handshake() {
 
 #[test]
 fn test_dtls_loader_preserves_leaf_first_chain_and_validates_leaf_key() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS root");
     let intermediate = generate_intermediate_ca(&root, "DTLS intermediate");
@@ -754,8 +750,7 @@ fn test_dtls_loader_preserves_leaf_first_chain_and_validates_leaf_key() {
 fn test_dtls_loader_zeroizes_ferrum_managed_key_der_on_success_and_mismatch() {
     use std::sync::{Arc, Mutex};
 
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS zeroize root");
     let leaf = generate_signed_cert(&root, "localhost", &["localhost"]);
@@ -853,8 +848,7 @@ fn test_dtls_loader_zeroizes_ferrum_managed_key_der_on_success_and_mismatch() {
 
 #[tokio::test]
 async fn test_dtls_server_transmits_intermediate_to_root_only_client() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS root");
     let intermediate = generate_intermediate_ca(&root, "DTLS intermediate");
@@ -926,8 +920,7 @@ async fn test_dtls_server_transmits_intermediate_to_root_only_client() {
 
 #[tokio::test]
 async fn test_frontend_dtls_config_disables_client_auth_without_ca() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -960,8 +953,7 @@ async fn test_frontend_dtls_config_disables_client_auth_without_ca() {
 
 #[tokio::test]
 async fn test_dtls_server_accepts_strict_dtls13_client() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -1079,8 +1071,7 @@ async fn pump_dtls_client_until(
 /// dropped, not end the session. Covers DTLS 1.2 and DTLS 1.3.
 #[tokio::test]
 async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let frontend_config = ferrum_edge::dtls::FrontendDtlsConfig {
         dimpl_config: Arc::new(
@@ -1199,8 +1190,7 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
 
 #[tokio::test]
 async fn test_backend_dtls_verification_rejects_hostname_mismatch() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let ca = generate_ca("Ferrum Test DTLS CA");
@@ -1251,8 +1241,7 @@ async fn test_backend_dtls_verification_rejects_hostname_mismatch() {
 
 #[tokio::test]
 async fn test_dtls_server_close_releases_socket() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -1504,8 +1493,7 @@ async fn test_frontend_dtls_refuses_untrusted_client_without_completing_the_hand
         .with_test_writer()
         .try_init();
 
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let accepted_ca = generate_ca("DTLS accepted client CA");
@@ -1898,8 +1886,7 @@ async fn assert_strict_dtls13_peer_refused(
 /// refuse it), must never be delivered through `accept()` or relayed.
 #[tokio::test]
 async fn test_frontend_dtls13_client_auth_interoperates_with_strict_certificate_request_parser() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let accepted_ca = generate_ca("DTLS 1.3 accepted client CA");
     let foreign_ca = generate_ca("DTLS 1.3 foreign client CA");
@@ -2028,4 +2015,140 @@ async fn test_frontend_dtls13_client_auth_interoperates_with_strict_certificate_
     server.close().await;
     accept_task.abort();
     let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
+}
+
+/// The offer fields of one DTLS ClientHello record (issue #7646).
+struct ObservedClientHello {
+    random: Vec<u8>,
+    cookie: Vec<u8>,
+    cipher_suites: Vec<u16>,
+    extensions: Vec<u16>,
+}
+
+const EXT_USE_SRTP: u16 = 0x000E;
+
+/// Parse an unfragmented DTLS ClientHello record into its offer fields.
+fn parse_client_hello_record(packet: &[u8]) -> ObservedClientHello {
+    assert!(packet.len() > 25, "record too short for a ClientHello");
+    assert_eq!(packet[0], 22, "handshake record");
+    assert_eq!(packet[13], 1, "ClientHello message");
+    let body = &packet[25..];
+    let be16 = |at: usize| u16::from_be_bytes([body[at], body[at + 1]]) as usize;
+    let session_id_end = 35 + body[34] as usize;
+    let cookie_end = session_id_end + 1 + body[session_id_end] as usize;
+    let suites_end = cookie_end + 2 + be16(cookie_end);
+    let compression = suites_end;
+    let extensions_start = compression + 1 + body[compression] as usize + 2;
+    let mut extensions = Vec::new();
+    let mut at = extensions_start;
+    while at + 4 <= body.len() {
+        extensions.push(be16(at) as u16);
+        at += 4 + be16(at + 2);
+    }
+    ObservedClientHello {
+        random: body[2..34].to_vec(),
+        cookie: body[session_id_end + 1..cookie_end].to_vec(),
+        cipher_suites: body[cookie_end + 2..suites_end]
+            .chunks(2)
+            .map(|pair| u16::from_be_bytes([pair[0], pair[1]]))
+            .collect(),
+        extensions,
+    }
+}
+
+/// A DTLS 1.2 HelloVerifyRequest record carrying `cookie`.
+fn hello_verify_request_record(cookie: &[u8]) -> Vec<u8> {
+    let mut body = vec![0xFE, 0xFF, cookie.len() as u8];
+    body.extend_from_slice(cookie);
+    let mut packet = vec![22, 0xFE, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0];
+    packet.extend_from_slice(&((body.len() + 12) as u16).to_be_bytes());
+    packet.push(3); // hello_verify_request
+    packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    packet.extend_from_slice(&[0; 5]); // message_seq and fragment_offset
+    packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
+    packet.extend_from_slice(&body);
+    packet
+}
+
+/// Issue #7646: the backend DTLS client must not offer `use_srtp` (pion/dtls
+/// aborts on it, wolfSSL drops the hello), and its ClientHello after a
+/// HelloVerifyRequest must re-offer the first hello's cipher suites
+/// (RFC 6347 §4.2.1; pion/dtls v3.1.13+ rejects a changed retry).
+#[tokio::test]
+async fn test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request()
+{
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let server_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+    let server_addr = server_socket.local_addr().unwrap();
+    let client_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
+    client_socket.connect(server_addr).await.unwrap();
+
+    let proxy = build_dtls_proxy("localhost", server_addr.port(), None);
+    let mut params = ferrum_edge::dtls::build_backend_dtls_config(
+        &proxy,
+        &proxy.backend_host,
+        true,
+        &std::sync::Arc::new(Vec::new()),
+        None,
+        None,
+    )
+    .expect("build backend DTLS config");
+    assert!(!params.config.offer_srtp());
+    params.connect_timeout_ms = 10_000;
+    let connect = tokio::spawn(ferrum_edge::dtls::DtlsConnection::connect(
+        client_socket,
+        params,
+    ));
+
+    let mut buf = vec![0u8; 4096];
+    let (len, client_addr) =
+        tokio::time::timeout(Duration::from_secs(5), server_socket.recv_from(&mut buf))
+            .await
+            .expect("first ClientHello within 5s")
+            .unwrap();
+    let first = parse_client_hello_record(&buf[..len]);
+    assert!(first.cookie.is_empty());
+    assert!(
+        first.cipher_suites.iter().any(|suite| *suite >> 8 == 0x13),
+        "the auto-sense hello offers DTLS 1.3 suites: {:04x?}",
+        first.cipher_suites
+    );
+    assert!(
+        !first.extensions.contains(&EXT_USE_SRTP),
+        "first ClientHello must not offer use_srtp: {:04x?}",
+        first.extensions
+    );
+
+    let cookie = [0xC0u8; 20];
+    server_socket
+        .send_to(&hello_verify_request_record(&cookie), client_addr)
+        .await
+        .unwrap();
+
+    // Skip any retransmission of the cookieless hello.
+    let retry = loop {
+        let (len, _) =
+            tokio::time::timeout(Duration::from_secs(5), server_socket.recv_from(&mut buf))
+                .await
+                .expect("cookie ClientHello within 5s")
+                .unwrap();
+        let hello = parse_client_hello_record(&buf[..len]);
+        if !hello.cookie.is_empty() {
+            break hello;
+        }
+    };
+    connect.abort();
+
+    assert_eq!(retry.cookie, cookie);
+    assert_eq!(retry.random, first.random, "RFC 6347 §4.2.1: same random");
+    assert_eq!(
+        retry.cipher_suites, first.cipher_suites,
+        "RFC 6347 §4.2.1: same cipher_suites"
+    );
+    assert!(
+        !retry.extensions.contains(&EXT_USE_SRTP),
+        "cookie ClientHello must not offer use_srtp: {:04x?}",
+        retry.extensions
+    );
 }
