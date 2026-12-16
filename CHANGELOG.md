@@ -56,18 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway terminal replaces that response (the gateway deadline, the final
   authorization gate, or a response-phase plugin rejection), logs and metrics
   now record the replacement's status instead of the replaced response's.
-- **rustls 0.23.48 no longer changes the TLS key-exchange order (#8063).**
-  rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider` and
-  reorders both providers' default groups: `ring` now lists `secp384r1`
-  before `X25519`, and AWS-LC lists `X25519MLKEM768` first. Ferrum stays on
-  `ring` for the ordinary build (the CPU-selected record-layer backend swaps
-  only that provider's cipher suites) and on the AWS-LC FIPS module for the
-  `fips` build, and now pins each base provider's group order to the one it
-  shipped with: `X25519, secp256r1, secp384r1` on the ordinary build and
-  `secp256r1, secp384r1, X25519MLKEM768` on the `fips` build. TLS policy
-  defaults and `FERRUM_TLS_KEY_EXCHANGE_GROUPS` are unchanged. The one
-  deprecated call lives in `fips::ring_provider()`; rustls is bumped to
-  0.23.48.
+- **CP: a multi-namespace full reload that refreshes no namespace now marks the
+  namespaces that failed to load as stale (#8059).** When one namespace was
+  rejected by validation and the others failed to load (or their change
+  boundary could not be read), the reload returned a validation rejection and
+  dropped the failed list, so their DPs kept reporting a fresh control-plane
+  source while serving cached configuration. Every full-reload rejection path
+  (scheduled, fallback, failover, rejected-delta escalation) now records those
+  namespaces in `config_source_stale_ms`, as a partially successful reload
+  already did (#7639).
 - **Mesh `federation_endpoint` and `control_plane_url` screens now refuse
   the whole dangerous-range baseline (#8055).** The slice-apply SSRF screen
   for `multi_cluster.remote_clusters[].federation_endpoint` and
@@ -91,7 +88,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
   the mark. Dual-stack targets whose TCP side answers still move to TCP as
   before.
+- **rustls 0.23.48 no longer changes the TLS key-exchange order (#8063).**
+  rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider` and
+  reorders both providers' default groups: `ring` now lists `secp384r1`
+  before `X25519`, and AWS-LC lists `X25519MLKEM768` first. Ferrum stays on
+  `ring` for the ordinary build (the CPU-selected record-layer backend swaps
+  only that provider's cipher suites) and on the AWS-LC FIPS module for the
+  `fips` build, and now pins each base provider's group order to the one it
+  shipped with: `X25519, secp256r1, secp384r1` on the ordinary build and
+  `secp256r1, secp384r1, X25519MLKEM768` on the `fips` build. TLS policy
+  defaults and `FERRUM_TLS_KEY_EXCHANGE_GROUPS` are unchanged. The one
+  deprecated call lives in `fips::ring_provider()`; rustls is bumped to
+  0.23.48.
+- **Gateway API listeners withdrawn over an unreadable certificate are
+  visible, retried while disconnected, and avoidable with chart RBAC (#8061).**
+  A data plane that cannot read a listener's certificate Secret withdraws that
+  listener. The `ferrum-gateway` chart rendered no grant for that read, the
+  withdrawal showed only in a warning log (Gateway status still reports
+  `Programmed=True`), and its background retries stopped whenever the data
+  plane lost its control plane. The chart now renders an opt-in, namespaced,
+  `get`-only Role and RoleBinding (`gatewayApi.secretReaderRbac`, mode `dp`);
+  data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
+  chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
+  keep their schedule while the data plane is disconnected, between connection
+  attempts. Establishing a ConfigSync connection is now bounded end to end
+  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
+  longer hold a data plane in one attempt forever.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
+
+- **A request-scoped failure no longer evicts a pooled HTTP/3 backend
+  connection.** The streaming-upload paths to a native HTTP/3 backend dropped
+  the shared pooled QUIC connection on any failed request, including a fault
+  in the client's own upload (an aborted, malformed or oversized body), and
+  every pool entry point did the same when a request's header section was
+  larger than the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`. The
+  next request then had to dial a new QUIC and TLS connection. Only a
+  connection-level failure (the connection closed, a `GOAWAY`, or a request
+  stream that could not be opened) now evicts; see `docs/http3.md`, "Which
+  request failures evict a pooled backend connection".
 
 - **Docs: a mesh DP's admin port is closed until its first slice (#7848).**
   `docs/mesh.md` described a pre-first-slice admin surface (`/mesh/config-drift`
@@ -100,6 +134,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DP). A mesh DP binds its admin listeners only after it accepts its first
   slice, so none of that is observable. The docs now say so and give a
   log-based way to diagnose a DP that has not converged.
+
+- **HTTP/1.1: a stalled upload no longer holds the client connection open
+  after the gateway's response (#8062).** With `backend_write_timeout_ms: 0`
+  and no authorization lifetime, a streaming upload is forwarded without the
+  gateway-owned upload pump, so the backend transport's connection task owns
+  the client body. When the client stopped sending mid-body, the gateway
+  answered at `backend_read_timeout_ms`, but that task never let go of the
+  client body: the client connection and the backend connection stayed open,
+  even with `Connection: close`. A dispatcher that leaves the attempt before
+  the backend answered now releases the upload and wakes that task, the
+  vendored hyper HTTP/1.1 client then finishes the canceled connection and
+  drops the body (new hyper patch 012, a backport of hyperium/hyper#4086),
+  the response carries `Connection: close`, and the connection closes after
+  it (RFC 9112 §9.6). An upload the client finished, and a backend that
+  answered first, are unchanged.
 
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
@@ -448,6 +497,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
+  L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
+  guard drops non-relay traffic to an enrolled pod, so the client got `504`
+  (`hbone_connect_timeout`) after the connect timeout while the L7 path to the same pod worked.
+  The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
+  address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
+  original client is asserted as the source. There is no direct-dial fallback, and the
+  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
+  remains unsupported.
+
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
 - **BREAKING: `FERRUM_ACME_AUTO_RENEW_ENABLED=true` is refused on a build
@@ -541,6 +600,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration keeps serving. To fix it, give the sidecar a TLS server
   identity or client CA and restart it, or make the client CA bundle readable
   and valid, which the next slice picks up.
+
+- **Mesh: `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` now bounds
+  inbound HBONE tunnels (#7764).** An SVID-authorized HBONE CONNECT tunnel was
+  cut only when the peer SVID expired, so with a long-lived SVID it outlived the
+  configured maximum (default `3600`). The HBONE admission fence now ends every
+  tunnel that admitted an authenticated principal at the earlier of the peer
+  leaf's `notAfter` and CONNECT receipt plus the maximum, as the TCP/UDP stream
+  proxies do. A tunnel cut by the maximum is reset with
+  `RST_STREAM(CONNECT_ERROR)` and counted on
+  `ferrum_mesh_hbone_tunnel_revocations_total` under the new `reason`
+  `authenticated_stream_max_lifetime`; an SVID that expires first stays
+  `peer_expired`. The peer's next CONNECT is admitted as before.
 
 - **BREAKING: a `backend_path` or upstream target `path` containing `?`, `#`
   or whitespace is refused on operator entry points (issue #7678).** The proxy joins
@@ -702,6 +773,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **A backend can no longer make its own failures look like an egress-policy
+  denial (#7811).** The HTTP/1.1 (reqwest), direct HTTP/2, HTTP/3, gRPC and
+  WebSocket error classifiers chose `dispatch_policy_rejected` (not retried,
+  not charged to the circuit breaker or passive health) whenever the formatted
+  error contained "egress policy". That text includes the backend's HTTP/2
+  GOAWAY debug data, so a backend, or an on-path peer on h2c, could close with
+  that phrase and keep its failures out of retries and health accounting. The
+  DNS cache now returns a typed `EgressPolicyDenied` error, every wrapper keeps
+  it, and the classifiers and the gRPC retry and circuit-breaker guards read
+  only that type. The HTTP/3-to-gRPC bridge no longer retries an egress denial
+  under `retry_on_connect_failure`, matching the HTTP/1.1 and HTTP/2 gRPC paths.
+
 - **Native HTTP/3 backend requests carry `:authority` (#7827).** Requests
   the gateway sends to an HTTP/3 backend had `host` and no `:authority`
   pseudo-header, which Envoy and aioquic / hypercorn origins reject: every
@@ -1357,6 +1440,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   two hex digits (`%ZZ`, `%`, `a%2`) was decoded leniently and silently matched
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
+
+- **A streaming gRPC call the client cancels after the response headers is
+  logged `CANCELLED` (1), not `UNKNOWN` (2) (#7826).** On HTTP/1.1 and HTTP/2,
+  and on HTTP/3 once the request had ended, a client that cancelled a
+  server-streaming or bidirectional call mid-response (a closed watch or
+  subscription) was recorded with `grpc_status: 2` beside
+  `client_disconnected: true`, so `ferrum_requests_total{grpc_status="2"}`,
+  StatsD, `proxy_alerts` and chargeback counted ordinary client cancellations
+  as server failures. Such a terminal is now `CANCELLED`, as the HTTP/3 upload
+  abort already was and as the client-abort convention documents. A status
+  that reached the gateway first is kept (backend trailers, a Trailers-Only
+  status, a client deadline, an authorization expiry), and a stream that ends
+  without a status while the client is still connected stays `UNKNOWN`.
 
 - **eBPF: `ferrum_mesh_bpf_srtt_microseconds` records correct samples on every supported kernel.** The SOCK_OPS program read the smoothed RTT from the `RTT_CB` callback's second argument. Kernels before 6.10 (for example 6.8), inside the documented >= 5.7 range, pass 0 there, so every sample was dropped and the histogram stayed empty. On 6.10+ that argument is in the kernel's `<< 3` scale and was recorded unshifted, 8x too large. The program now uses the argument when the kernel passes it and otherwise the `bpf_sock_ops.srtt_us` field, shifted to microseconds in both cases. (#7821)
 

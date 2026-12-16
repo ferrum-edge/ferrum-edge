@@ -65,6 +65,20 @@ DATA-PLANE MODE (read-only admin + proxy, config from CP)
 {{- end }}
 - The pod becomes Ready once its admin listener is up; routes appear after the
   CP pushes config. Proxy Service: {{ include "ferrum-gateway.fullname" . }}.
+{{- $secretReader := (.Values.gatewayApi | default dict).secretReaderRbac | default dict }}
+{{- if $secretReader.enabled }}
+- Gateway API listener Secrets: ServiceAccount {{ include "ferrum-gateway.serviceAccountName" . }} may `get`
+{{- range $grant := $secretReader.secrets }}
+  {{ if $grant.resourceNames }}{{ join ", " $grant.resourceNames }}{{ else }}EVERY Secret{{ end }} in namespace {{ include "ferrum-gateway.gatewayApiSecretNamespace" (dict "root" $ "grant" $grant) }}
+{{- end }}
+{{- else }}
+- Gateway API listener Secrets: no RBAC rendered (gatewayApi.secretReaderRbac.enabled=false).
+  If this data plane serves Gateway API TLS listeners from a Kubernetes-controller
+  CP, it reads each listener Secret with ServiceAccount {{ include "ferrum-gateway.serviceAccountName" . }};
+  without `get` on it the listener is withdrawn (handshakes for its hostname are
+  refused) and ferrum_frontend_tls_withdrawn_listeners is above 0. Enable
+  gatewayApi.secretReaderRbac or grant that RBAC yourself.
+{{- end }}
 {{- end }}
 
 {{- if .Values.admin.service.enabled }}

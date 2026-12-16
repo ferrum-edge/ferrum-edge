@@ -91,6 +91,15 @@ spec:
             summary: Ferrum gateway TLS revocation material is expiring soon
             description: "Revocation material {{ "{{ $labels.material_id }}" }} (kind {{ "{{ $labels.kind }}" }}) reaches nextUpdate in {{ "{{ $value }}" }} seconds. Ferrum refuses expired revocation material at reload AND at startup, so a pod that restarts after nextUpdate will not come back."
             runbook_url: {{ printf "%s#ferrumgatewayrevocationmaterialexpiringsoon" $runbook | quote }}
+        - alert: FerrumGatewayListenerCertificateWithdrawn
+          expr: max by (reason, namespace) (ferrum_frontend_tls_withdrawn_listeners) > 0
+          for: 10m
+          labels:
+            severity: warning
+          annotations:
+            summary: Ferrum gateway data plane withdrew Gateway API TLS listeners
+            description: "A data plane in namespace {{ "{{ $labels.namespace }}" }} has withdrawn {{ "{{ $value }}" }} Gateway API listener(s) (reason {{ "{{ $labels.reason }}" }}): it refuses TLS handshakes for their hostnames because it cannot serve their certificate. Gateway status still reports them Programmed. The data plane's warning log names each listener."
+            runbook_url: {{ printf "%s#ferrumgatewaylistenercertificatewithdrawn" $runbook | quote }}
     - name: ferrum.gateway.config
       rules:
 {{- if or (eq .Values.mode "database") (eq .Values.mode "cp") }}

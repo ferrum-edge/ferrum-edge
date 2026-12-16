@@ -405,19 +405,22 @@ impl StreamSetupError {
 ///
 /// A resolve refused by the backend egress policy is a **gateway-side dispatch
 /// decision**, not a name-resolution outcome: no query was answered and no
-/// backend was consulted. It already classifies as
+/// backend was consulted. It classifies as
 /// [`crate::retry::ErrorClass::DispatchPolicyRejected`] — non-retryable and
-/// neutral to backend health — via the `"egress policy"` anchor in the
-/// substring fallback. Typing it as [`StreamSetupKind::DnsLookup`] would take
-/// precedence over that anchor in the typed walk and silently reclassify it as
+/// neutral to backend health — through its typed
+/// [`crate::dns::EgressPolicyDenied`] marker. Typing it as
+/// [`StreamSetupKind::DnsLookup`] would silently reclassify it as
 /// `dns_lookup_error`, changing both its retryability and its backend-health
 /// attribution.
 ///
-/// So the denial keeps its untyped wording (byte-identical to the pre-typed
-/// emit) and only genuine resolver failures become typed DNS setup errors.
+/// So the denial keeps its wording (byte-identical to the pre-typed emit) and
+/// its egress marker, and only genuine resolver failures become typed DNS setup
+/// errors.
 pub(crate) fn stream_dns_setup_error(host: &str, source: anyhow::Error) -> anyhow::Error {
     if crate::dns::is_egress_policy_denial(&source) {
-        return anyhow::anyhow!("DNS resolution failed for {host}: {source}");
+        return anyhow::Error::new(crate::dns::EgressPolicyDenied::new(format!(
+            "DNS resolution failed for {host}: {source}"
+        )));
     }
     StreamSetupError::dns_lookup(host, source).into()
 }

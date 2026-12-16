@@ -35,6 +35,7 @@ SERIES = (
     "009-h2-client-conn-task-box/hyper-h2-client-conn-task-box.patch",
     "010-h2-connect-content-length-stream-reset/hyper-h2-connect-content-length-stream-reset.patch",
     "011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch",
+    "012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch",
 )
 ROOT_FILES = {"Cargo.toml", "LICENSE", "README.md"}
 
@@ -52,7 +53,7 @@ def source_hash(path: Path) -> str:
 
 def validate_series(lines: list[str], available: set[str]) -> None:
     if tuple(lines) != SERIES or available != set(SERIES):
-        raise ValueError("Hyper patches must be exactly the complete ordered 001-011 series")
+        raise ValueError("Hyper patches must be exactly the complete ordered 001-012 series")
 
 
 def validate_member(member: tarfile.TarInfo) -> None:

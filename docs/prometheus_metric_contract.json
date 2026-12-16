@@ -2133,6 +2133,19 @@
     "emission": "always"
   },
   {
+    "name": "ferrum_frontend_tls_withdrawn_listeners",
+    "type": "gauge",
+    "help": "Gateway API listeners whose certificate this data plane does not serve, by bounded reason.",
+    "labels": [
+      "reason",
+      "namespace"
+    ],
+    "subsystem": "tls",
+    "export_surface": "/metrics",
+    "bundled": "alert",
+    "emission": "conditional"
+  },
+  {
     "name": "ferrum_gateway_listener_failed_ports",
     "type": "gauge",
     "help": "Distinct dynamic Gateway API listener ports with at least one active failure.",
@@ -3216,7 +3229,7 @@
   {
     "name": "ferrum_mesh_hbone_tunnel_revocations_total",
     "type": "counter",
-    "help": "Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations.",
+    "help": "Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations, or because the tunnel reached its authenticated-stream maximum lifetime.",
     "labels": [
       "proxy_id",
       "reason",
