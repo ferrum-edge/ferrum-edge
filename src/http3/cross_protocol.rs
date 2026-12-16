@@ -9588,8 +9588,11 @@ where
             // predicate here cannot drift from the unified wire boundary in
             // [`crate::retry::request_reached_wire`].
             let is_connection_error = match &result {
-                Err(grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
-                    kind.is_connect_class()
+                // A gateway-side egress denial dialed no backend, so it is not a
+                // connect-class failure even though its kind is (issue #7811;
+                // the H1/H2 native-gRPC loops apply the same exclusion).
+                Err(e @ grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                    kind.is_connect_class() && !crate::retry::grpc_error_is_egress_policy_denial(e)
                 }
                 Err(grpc_proxy::GrpcProxyError::BackendTimeout {
                     kind: grpc_proxy::GrpcTimeoutKind::Connect,

@@ -690,6 +690,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   egress screen and gateway CRLs; the shared outbound client is unchanged. When the file is
   absent the previous trust store is used. Poll failures now log the transport
   cause chain without the request URL.
+- **A backend can no longer make its own failures look like an egress-policy
+  denial (#7811).** The HTTP/1.1 (reqwest), direct HTTP/2, HTTP/3, gRPC and
+  WebSocket error classifiers chose `dispatch_policy_rejected` (not retried,
+  not charged to the circuit breaker or passive health) whenever the formatted
+  error contained "egress policy". That text includes the backend's HTTP/2
+  GOAWAY debug data, so a backend, or an on-path peer on h2c, could close with
+  that phrase and keep its failures out of retries and health accounting. The
+  DNS cache now returns a typed `EgressPolicyDenied` error, every wrapper keeps
+  it, and the classifiers and the gRPC retry and circuit-breaker guards read
+  only that type. The HTTP/3-to-gRPC bridge no longer retries an egress denial
+  under `retry_on_connect_failure`, matching the HTTP/1.1 and HTTP/2 gRPC paths.
+
 - **Native HTTP/3 backend requests carry `:authority` (#7827).** Requests
   the gateway sends to an HTTP/3 backend had `host` and no `:authority`
   pseudo-header, which Envoy and aioquic / hypercorn origins reject: every
