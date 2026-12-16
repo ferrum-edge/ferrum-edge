@@ -47,10 +47,21 @@ use crate::plugins::{
 use crate::request_epoch::RequestEpoch;
 use crate::retry;
 
+/// The relay's backend byte stream: a direct TCP dial, or (issue #7780) an
+/// HBONE tunnel through the destination's NodeWaypoint for a
+/// NodeWaypoint-enrolled pod a ServiceWaypoint relays to.
+type HboneBackendStream = tokio_util::either::Either<TcpStream, super::hbone_pool::H2ConnectTunnel>;
+
 struct HboneBackendConnection {
-    stream: TcpStream,
+    stream: HboneBackendStream,
     target_url: String,
     resolved_ip: Option<String>,
+    /// Whether the next hop permits the source to reuse this tunnel for more
+    /// than one inner operation. A direct dial has no further admission to
+    /// skip; a NodeWaypoint hop (issue #7780) answers for itself through its
+    /// own `x-ferrum-mesh-tunnel-reuse` advertisement, and this relay must not
+    /// promise reuse that the hop withheld.
+    next_hop_allows_inner_reuse: bool,
 }
 
 struct HboneConnectError {
@@ -789,9 +800,37 @@ async fn connect_backend(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     mesh: Option<&MeshConfig>,
+    asserted_source_identity: Option<&crate::identity::SpiffeId>,
 ) -> Result<HboneBackendConnection, HboneConnectFailure> {
     let (host, port) = effective_hbone_backend_target(proxy, upstream_target);
     let target_url = format!("tcp://{host}:{port}");
+
+    // Issue #7780: a ServiceWaypoint relaying to a NodeWaypoint-enrolled pod
+    // must reach it through that pod's NodeWaypoint, as its L7 dispatch does;
+    // the node-agent's direct-pod guard drops a direct dial. The ownership
+    // guard has already admitted this destination (synthesis and the
+    // post-plugin re-check); this only selects the transport.
+    if proxy.id == MESH_INBOUND_HBONE_RELAY_PROXY_ID
+        && let Some(mesh) = mesh
+    {
+        match mesh.inbound_relay_node_waypoint_next_hop(host) {
+            Ok(None) => {}
+            Ok(Some(node_waypoint)) => {
+                return connect_backend_via_node_waypoint(
+                    state,
+                    proxy,
+                    upstream_target,
+                    host,
+                    port,
+                    node_waypoint,
+                    asserted_source_identity,
+                    target_url,
+                )
+                .await;
+            }
+            Err(denial) => return Err(HboneConnectFailure::RelayDenied(denial.as_str())),
+        }
+    }
 
     // Honor DestinationRule per-port `connect_timeout_ms` overrides on the
     // HBONE (ambient mesh) path. Single field read from the precomputed map.
@@ -892,10 +931,122 @@ async fn connect_backend(
     let _ = stream.set_nodelay(true);
 
     Ok(HboneBackendConnection {
-        stream,
+        stream: HboneBackendStream::Left(stream),
         target_url,
         resolved_ip: Some(addr.ip().to_string()),
+        next_hop_allows_inner_reuse: true,
     })
+}
+
+/// Open the relay's backend leg as an HBONE tunnel through the destination
+/// pod's NodeWaypoint (issue #7780).
+///
+/// The same secured transport the ServiceWaypoint L7 dispatch uses for a
+/// NodeWaypoint-enrolled backend: mTLS to the NodeWaypoint's HBONE listener
+/// with its SVID pinned (`NodeWaypointEndpoint::spiffe_id`), the admitted
+/// `host:port` as the CONNECT authority, and the original peer asserted as the
+/// HBONE source. The NodeWaypoint then applies its own relay guard and the
+/// destination's AuthorizationPolicy before it relays to the pod with the
+/// relay mark. Failures keep the direct dial's status and phase contract
+/// (`hbone_connect_timeout` / `hbone_connect`): `504` only when the pool
+/// classifies the failure as a connect timeout (the TCP dial to the
+/// NodeWaypoint), `502` for everything else — including a NodeWaypoint that
+/// accepts the connection and then never answers the CONNECT, which the
+/// shared HBONE pool classifies as a protocol error exactly as for Ambient
+/// egress. Bodies are fixed and carry no peer detail.
+#[allow(clippy::too_many_arguments)]
+async fn connect_backend_via_node_waypoint(
+    state: &ProxyState,
+    proxy: &Proxy,
+    upstream_target: Option<&UpstreamTarget>,
+    host: &str,
+    port: u16,
+    node_waypoint: &crate::modes::mesh::config::NodeWaypointEndpoint,
+    asserted_source_identity: Option<&crate::identity::SpiffeId>,
+    target_url: String,
+) -> Result<HboneBackendConnection, HboneConnectFailure> {
+    let policy_port = upstream_target
+        .map(UpstreamTarget::dispatch_policy_port)
+        .unwrap_or(port);
+    // An IP-literal authority is the destination address; a declared name is
+    // resolved by the NodeWaypoint, which screens it itself.
+    let resolved_ip = host
+        .strip_prefix('[')
+        .and_then(|inner| inner.strip_suffix(']'))
+        .unwrap_or(host)
+        .parse::<IpAddr>()
+        .ok()
+        .map(|ip| ip.to_canonical().to_string());
+    // The ADMITTED generation's gateway trust gates the hop, not the live
+    // SVID slot: during an accepted trust rotation or revocation the slot can
+    // still hold material the accepted generation withdrew (issue #3727, the
+    // same gate as raw-TCP mesh egress). A fenced generation refuses the hop
+    // as the pool's own health-neutral `TrustWithdrawn`.
+    let dial = if state.admits_gateway_mesh_identity() {
+        state
+            .hbone_pool
+            .get_tunnel_via(
+                proxy,
+                &node_waypoint.address,
+                host,
+                port,
+                policy_port,
+                node_waypoint.hbone_port,
+                Some(&node_waypoint.spiffe_id),
+                None,
+                None,
+                asserted_source_identity,
+            )
+            .await
+    } else {
+        Err(super::hbone_pool::HbonePoolError::TrustWithdrawn)
+    };
+    match dial {
+        Ok(tunnel) => Ok(HboneBackendConnection {
+            next_hop_allows_inner_reuse: tunnel.peer_advertises_inner_reuse(),
+            stream: HboneBackendStream::Right(tunnel),
+            target_url,
+            resolved_ip,
+        }),
+        Err(err) => {
+            let class = err.error_class();
+            if class == retry::ErrorClass::PortExhaustion {
+                state.overload.record_port_exhaustion();
+            }
+            let (status, body, phase): (StatusCode, &'static [u8], &'static str) =
+                if class == retry::ErrorClass::ConnectionTimeout {
+                    (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        br#"{"error":"Backend HBONE connection timed out"}"#,
+                        "hbone_connect_timeout",
+                    )
+                } else {
+                    (
+                        StatusCode::BAD_GATEWAY,
+                        br#"{"error":"Backend HBONE connection failed"}"#,
+                        "hbone_connect",
+                    )
+                };
+            Err(HboneConnectFailure::Backend(HboneConnectError {
+                status,
+                body,
+                phase,
+                class,
+                // Fixed, redaction-safe reason plus the peer's CONNECT status
+                // only (issue #3927): never `Display`, which can carry the
+                // peer address, SPIFFE ID, or verifier text.
+                message: match err.public_status() {
+                    Some(peer_status) => format!(
+                        "node waypoint {} with status {peer_status}",
+                        err.public_reason()
+                    ),
+                    None => format!("node waypoint {}", err.public_reason()),
+                },
+                target_url: Some(target_url),
+                resolved_ip,
+            }))
+        }
+    }
 }
 
 fn effective_hbone_backend_target<'a>(
@@ -1435,6 +1586,7 @@ pub(super) async fn handle_hbone_request(
         proxy,
         upstream_target.as_deref(),
         epoch.config.mesh.as_deref(),
+        ctx.mesh_source_principal(),
     )
     .await
     {
@@ -1564,6 +1716,11 @@ pub(super) async fn handle_hbone_request(
     // receives and the obligation the fence takes on cannot disagree.
     let reuse_context = HboneReuseContext::from(&*ctx);
     let chain_allows_inner_reuse = admitting_chain_allows_inner_reuse(plugins, &reuse_context);
+    // A NodeWaypoint hop (issue #7780) that withheld reuse keeps the whole
+    // path per-operation: its own admission must see every inner operation.
+    // Recorded with the fold, so a withheld grant is never advertised and the
+    // fence never takes on an obligation for it.
+    let chain_allows_inner_reuse = chain_allows_inner_reuse && backend.next_hop_allows_inner_reuse;
     // Register the admitted tunnel with the receiver-side admission fence
     // (issue #5042 step 1). The snapshot is what the gates above judged; a
     // later policy generation that would refuse this CONNECT revokes the

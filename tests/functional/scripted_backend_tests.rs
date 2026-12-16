@@ -2311,6 +2311,262 @@ async fn h1_kernel_absorb_write_timeout_maps_to_504_backend_timeout() {
     );
 }
 
+// #8062: with `backend_write_timeout_ms: 0` and no authorization lifetime an
+// HTTP/1.1 upload is unpumped: the backend transport's own connection task
+// owns the client body. A client that stops sending mid-body gets the
+// gateway's response at `backend_read_timeout_ms`, and the gateway will not
+// read the rest of that body, so the client connection must close right after
+// the response (RFC 9112 §9.6) and say so with `Connection: close`. Before the
+// fix the transport task stayed parked on the client body after the
+// dispatcher gave up, so both the client connection and the backend connection
+// stayed open until the client hung up.
+async fn serve_upload_holding_origin(
+    listener: tokio::net::TcpListener,
+    request_connection_closed: tokio::sync::mpsc::UnboundedSender<()>,
+) {
+    use tokio::io::AsyncReadExt;
+
+    while let Ok((mut stream, _)) = listener.accept().await {
+        let closed = request_connection_closed.clone();
+        tokio::spawn(async move {
+            // Read the head, then keep reading whatever body arrives and never
+            // answer. Only a proxied request counts: file mode's capability
+            // refresh also dials this port with the h2c preface.
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 4096];
+            loop {
+                match stream.read(&mut buf).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            if seen.starts_with(b"POST /upload ") {
+                let _ = closed.send(());
+            }
+        });
+    }
+}
+
+/// Send an upload that declares far more body than it sends, then stall.
+/// Returns the response bytes and how long after the first response byte the
+/// gateway closed the connection (`None`: still open after `wait`).
+async fn stalled_upload_exchange(
+    proxy_addr: &str,
+    client_requests_close: bool,
+    wait: Duration,
+) -> (Vec<u8>, Option<Duration>) {
+    use tokio::io::AsyncReadExt;
+
+    let mut stream = tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect to the gateway");
+    let connection = if client_requests_close {
+        "Connection: close\r\n"
+    } else {
+        ""
+    };
+    let head = format!(
+        "POST /api/upload HTTP/1.1\r\nHost: upload.test\r\nContent-Type: application/octet-stream\r\n\
+         Content-Length: 1000000\r\n{connection}\r\n"
+    );
+    stream
+        .write_all(head.as_bytes())
+        .await
+        .expect("write request head");
+    stream
+        .write_all(b"0123456789")
+        .await
+        .expect("write the first body bytes");
+    // The client keeps its write side open and sends nothing more.
+
+    let mut response = Vec::new();
+    let mut first_byte_at = None;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Err(_) => return (response, None),
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                let closed_after = first_byte_at
+                    .map(|at: Instant| at.elapsed())
+                    .unwrap_or_default();
+                return (response, Some(closed_after));
+            }
+            Ok(Ok(n)) => {
+                first_byte_at.get_or_insert_with(Instant::now);
+                response.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_unpumped_stalled_upload_closes_the_client_connection_after_the_response() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let (closed_tx, mut closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _backend = tokio::spawn(serve_upload_holding_origin(
+        reservation.into_listener(),
+        closed_tx,
+    ));
+
+    let read_timeout_ms: u64 = 1_000;
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": read_timeout_ms,
+            "backend_write_timeout_ms": 0,
+        }),
+    );
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(false)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let proxy_addr = harness
+        .proxy_base_url()
+        .trim_start_matches("http://")
+        .to_owned();
+
+    // Both with and without the client's own `Connection: close`: the
+    // issue's reproduction sent it, and a keep-alive client must not be left
+    // holding a connection the gateway will never read again either.
+    for client_requests_close in [true, false] {
+        let (response, closed_after) =
+            stalled_upload_exchange(&proxy_addr, client_requests_close, Duration::from_secs(15))
+                .await;
+        let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+        assert!(
+            text.starts_with("http/1.1 408 "),
+            "a client that stalls its own upload gets the neutral 408 \
+             (client_requests_close={client_requests_close}): {text}"
+        );
+        let head = text.split("\r\n\r\n").next().unwrap_or_default();
+        assert!(
+            head.lines().any(|line| line == "connection: close"),
+            "the response must announce the close (client_requests_close={client_requests_close}): {head}"
+        );
+        let closed_after = closed_after.unwrap_or_else(|| {
+            panic!(
+                "the gateway kept the client connection open after its response \
+                 (client_requests_close={client_requests_close})"
+            )
+        });
+        assert!(
+            closed_after <= Duration::from_secs(5),
+            "the client connection must close promptly after the response, took {closed_after:?} \
+             (client_requests_close={client_requests_close})"
+        );
+        // The backend request ends too: nothing keeps the released upload.
+        tokio::time::timeout(Duration::from_secs(5), closed_rx.recv())
+            .await
+            .unwrap_or_else(|_| {
+                panic!(
+                    "the backend connection carrying the released upload stayed open \
+                     (client_requests_close={client_requests_close})"
+                )
+            })
+            .expect("backend still running");
+    }
+}
+
+/// Read one HTTP/1.1 response with a `Content-Length` body. Returns the
+/// lower-cased head and body, or `None` if the connection closed or `wait`
+/// passed first.
+async fn read_one_content_length_response(
+    stream: &mut tokio::net::TcpStream,
+    wait: Duration,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut seen = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&seen).to_ascii_lowercase();
+        if let Some(head_end) = text.find("\r\n\r\n") {
+            let body_len = text[..head_end]
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            if seen.len() >= head_end + 4 + body_len {
+                return Some(text);
+            }
+        }
+        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
+            Err(_) | Ok(Ok(0)) | Ok(Err(_)) => return None,
+            Ok(Ok(n)) => seen.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+// #8062 counterpart: an upload the client finished is not released. The
+// backend timing out afterwards is the backend's fault, the gateway read the
+// whole request, and the keep-alive connection must carry the next request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_unpumped_complete_upload_keeps_the_connection_after_a_backend_timeout() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let (closed_tx, _closed_rx) = tokio::sync::mpsc::unbounded_channel();
+    let _backend = tokio::spawn(serve_upload_holding_origin(
+        reservation.into_listener(),
+        closed_tx,
+    ));
+
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_read_timeout_ms": 1_000,
+            "backend_write_timeout_ms": 0,
+        }),
+    );
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(false)
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let proxy_addr = harness
+        .proxy_base_url()
+        .trim_start_matches("http://")
+        .to_owned();
+
+    let mut stream = tokio::net::TcpStream::connect(&proxy_addr)
+        .await
+        .expect("connect to the gateway");
+    for attempt in 1..=2 {
+        stream
+            .write_all(
+                b"POST /api/upload HTTP/1.1\r\nHost: upload.test\r\n\
+                  Content-Type: application/octet-stream\r\nContent-Length: 10\r\n\r\n\
+                  0123456789",
+            )
+            .await
+            .unwrap_or_else(|err| {
+                panic!("request {attempt}: the connection must still accept a request: {err}")
+            });
+        let text = read_one_content_length_response(&mut stream, Duration::from_secs(15))
+            .await
+            .unwrap_or_else(|| {
+                panic!("request {attempt}: expected a complete response on the same connection")
+            });
+        assert!(
+            text.starts_with("http/1.1 504 "),
+            "request {attempt}: a backend that never answers a finished upload is the backend's \
+             timeout: {text}"
+        );
+        let head = text.split("\r\n\r\n").next().unwrap_or_default();
+        assert!(
+            !head.lines().any(|line| line == "connection: close"),
+            "request {attempt}: a fully read request keeps its connection: {head}"
+        );
+    }
+}
+
 // #4057: SSE headers + one event + stall. Headers are already committed, so
 // the client sees 200 then an abort near the idle read watermark. Access log
 // must be `body_error_class=read_write_timeout`, not `request_error`.

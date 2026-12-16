@@ -12067,6 +12067,7 @@ impl ProxyState {
             Arc::clone(&mesh_inbound_tls_policy),
             Arc::clone(&mesh_inbound_admission),
             pool_shard_amount,
+            env_config_arc.authenticated_stream_max_lifetime_seconds,
         ));
 
         let state = Self {
@@ -20873,10 +20874,9 @@ pub(crate) fn websocket_backend_dial_refusal(
         if let Some(ip) = literal_ip
             && let Some(reason) = env_config.backend_allow_ips.deny_reason(&ip)
         {
-            return Some(
-                format!("backend egress policy denied literal-IP WebSocket backend {ip}: {reason}")
-                    .into(),
-            );
+            return Some(Box::new(crate::dns::EgressPolicyDenied::new(format!(
+                "backend egress policy denied literal-IP WebSocket backend {ip}: {reason}"
+            ))));
         }
     }
 
@@ -21012,7 +21012,14 @@ pub(crate) async fn connect_websocket_backend(
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("WebSocket backend resolution failed for {dial_host}: {e}").into()
+                let message = format!("WebSocket backend resolution failed for {dial_host}: {e}");
+                // An egress-policy denial stays typed so it classifies as
+                // `DispatchPolicyRejected` (issue #7811).
+                if crate::dns::is_egress_policy_denial(&e) {
+                    Box::new(crate::dns::EgressPolicyDenied::new(message))
+                } else {
+                    message.into()
+                }
             })?;
         crate::dns::connect_candidates(&candidates, dial_port, connect_timeout, |addr| {
             let request = ws_request.clone();
@@ -28636,6 +28643,15 @@ fn replace_rejection_with_gateway_deadline(
         &[],
     );
     ctx.sync_deadline_response_terminal_headers(response_headers);
+    // The replaced response may already have recorded the backend's own
+    // status (a buffered gRPC-Web reframe records the trailer frame's status,
+    // #8060). Logs and metrics follow the terminal the client receives, as the
+    // authorization terminal above records its own.
+    insert_grpc_error_metadata(
+        &mut ctx.metadata,
+        grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+        GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
+    );
 }
 
 pub(crate) const DETACHED_REJECTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29416,6 +29432,58 @@ fn rebuild_plugin_rejection_response_headers(
     reject.body
 }
 
+/// A response-phase plugin rejection replaces a response whose gRPC status
+/// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
+/// trailer frame's status, #8060). That status describes a response the client
+/// no longer receives, so it is dropped as soon as the rejection is selected.
+fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+) {
+    metadata.remove("grpc_status");
+    metadata.remove("grpc_message");
+    metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
+}
+
+/// Record the gRPC status the FINAL rejection carries, after every reject-path
+/// hook has run, so logs and metrics follow what the client receives. A
+/// gRPC-Web body's final trailer frame is authoritative over a `grpc-status`
+/// header (the gRPC-Web writer strips that header); otherwise a trailers-only
+/// `grpc-status` header names it. A rejection that names neither keeps
+/// whatever the reject-path hooks recorded (none, unless a gateway terminal
+/// replaced it).
+fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    let already_recorded = |metadata: &HashMap<String, String, MS>, grpc_status: u32| {
+        metadata
+            .get("grpc_status")
+            .is_some_and(|recorded| recorded.parse::<u32>().ok() == Some(grpc_status))
+    };
+    if let Some(grpc_status) =
+        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
+            .and_then(crate::plugins::grpc_web::PassthroughGrpcStatus::status)
+    {
+        // A terminal that already recorded this status (with its message)
+        // keeps its record.
+        if !already_recorded(metadata, grpc_status) {
+            insert_grpc_error_metadata(metadata, grpc_status, "");
+        }
+    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers)
+        && !already_recorded(metadata, grpc_status)
+    {
+        insert_grpc_error_metadata(
+            metadata,
+            grpc_status,
+            response_headers
+                .get("grpc-message")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+    }
+}
+
 pub(crate) async fn apply_plugin_rejection_response(
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
@@ -29425,6 +29493,7 @@ pub(crate) async fn apply_plugin_rejection_response(
 ) -> Bytes {
     let mut body =
         rebuild_plugin_rejection_response_headers(ctx, response_status, response_headers, reject);
+    clear_replaced_response_grpc_status(&mut ctx.metadata);
     // Seed, then re-assert over the final map, the `WWW-Authenticate`
     // guarantee for a gateway `401` (issue #6774); see
     // `apply_reject_after_proxy_and_synthetic_body_hooks`.
@@ -29438,6 +29507,7 @@ pub(crate) async fn apply_plugin_rejection_response(
     )
     .await;
     ensure_unauthorized_response_challenge(plugins, ctx, *response_status, response_headers);
+    record_final_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
     body
 }
 
@@ -38825,7 +38895,11 @@ fn boxed_handle_proxy_request_inner(
 ) -> impl std::future::Future<Output = Result<Response<ProxyBody>, hyper::Error>> + Send {
     Box::pin(async move {
         let mut client_abort = client_abort_scope::ClientAbortScope::new();
-        let response = handle_proxy_request_inner(
+        let http1 = matches!(
+            req.version(),
+            hyper::Version::HTTP_10 | hyper::Version::HTTP_11
+        );
+        let mut response = handle_proxy_request_inner(
             req,
             state,
             remote_addr,
@@ -38837,9 +38911,36 @@ fn boxed_handle_proxy_request_inner(
             &mut client_abort,
         )
         .await;
+        if http1
+            && client_abort
+                .context()
+                .is_some_and(RequestContext::client_upload_released)
+        {
+            apply_released_upload_connection_close(&mut response);
+        }
         client_abort.complete();
         response
     })
+}
+
+/// An HTTP/1.1 request whose unfinished upload a backend dispatcher released
+/// (issue #8062): the gateway answered without reading the rest of the body,
+/// so the connection cannot carry another request. Saying so in the response
+/// (RFC 9112 §9.6) makes the close deterministic for the client; the
+/// connection itself ends once the released body is dropped, because hyper's
+/// server then stops reading it. Out of line: only a released upload reaches
+/// it.
+#[cold]
+#[inline(never)]
+fn apply_released_upload_connection_close(
+    response: &mut Result<Response<ProxyBody>, hyper::Error>,
+) {
+    if let Ok(response) = response {
+        response.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
 }
 
 /// Inner implementation of [`handle_proxy_request`] — separated so the outer
@@ -45294,10 +45395,10 @@ async fn handle_proxy_request_inner(
                 // previously here let post-wire errors bypass
                 // `retry_on_methods`.
                 let is_connection_error = match &grpc_result {
-                    // A gateway-side egress denial (DnsResolution kind whose message
-                    // carries "egress policy") dialed no backend → not connect-class.
-                    Err(GrpcProxyError::BackendUnavailable { kind, message, .. }) => {
-                        kind.is_connect_class() && !message.contains("egress policy")
+                    // A gateway-side egress denial (DnsResolution kind with the typed
+                    // egress marker) dialed no backend → not connect-class.
+                    Err(e @ GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                        kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     }
                     Err(GrpcProxyError::BackendTimeout {
                         kind: grpc_proxy::GrpcTimeoutKind::Connect,
@@ -45910,11 +46011,11 @@ async fn handle_proxy_request_inner(
                     let grpc_final_probe_slot = cb_probe.take_slot();
                     let connection_error = matches!(
                         e,
-                        GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                        GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     ) || matches!(
                         e,
                         GrpcProxyError::BackendTimeout {
@@ -46257,17 +46358,13 @@ async fn handle_proxy_request_inner(
                 // Seed deferred metadata from the final client-visible headers.
                 // The snapshot restore above protects a true Trailers-Only status;
                 // a later real trailer on an open stream remains authoritative.
-                // A pass-through gRPC-Web status rides the body's own trailer
-                // frame, read when the body ends, so only a header-borne status
-                // is seeded for it: a provisional UNKNOWN would outlive a final
-                // frame that is present but unreadable.
-                if grpc_web_passthrough_framing.is_none() {
-                    grpc_proxy::refresh_grpc_status_metadata(
-                        &mut ctx.metadata,
-                        &EMPTY_HEADERS,
-                        &response_headers,
-                    );
-                } else if let Some(grpc_status) =
+                // Only a header-borne status is seeded. Without one the deferred
+                // logger decides the missing status at the body's terminal:
+                // `CANCELLED` for a client that cancelled the call, `UNKNOWN`
+                // otherwise (issue #7826). A provisional UNKNOWN seeded here
+                // would outlive both that client cancellation and a pass-through
+                // gRPC-Web final frame that is present but unreadable.
+                if let Some(grpc_status) =
                     grpc_proxy::grpc_status_from_maps(&EMPTY_HEADERS, &response_headers)
                 {
                     ctx.metadata
@@ -47858,11 +47955,11 @@ async fn handle_proxy_request_inner(
                 );
                 let grpc_backend_connection_error = matches!(
                     &e,
-                    GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                    GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(&e)
                 ) || matches!(
                     &e,
                     GrpcProxyError::BackendTimeout {
@@ -50385,57 +50482,15 @@ async fn handle_proxy_request_inner(
         response_body_rejected |= response_replaced;
         // Mesh translated gRPC-Web: reconcile bridged trailers with policy state
         // and rewrite the body trailer frame so it matches native H2/H3 semantics.
-        if let Some(crate::plugins::grpc_web::BridgedTrailerSplit {
-            mut trailers,
-            initial_headers,
-            shadowed_keys,
-        }) = mesh_grpc_web_trailer_reconcile.take()
-        {
-            ctx.record_buffered_initial_response_header_later_mutations(&mut response_headers);
-            let policy_state = ctx.take_buffered_initial_response_header_policy();
-            grpc_proxy::reconcile_grpc_trailers_from_view(
-                &mut trailers,
-                &response_headers,
-                &initial_headers,
-                &shadowed_keys,
-                policy_state.as_deref(),
-            );
-            let http_status = ctx
-                .metadata
-                .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
-                .and_then(|value| value.parse::<u16>().ok());
-            // Owned: the reframe runs inside a call that also takes
-            // `&mut response_headers`, so the content type cannot stay borrowed
-            // from that map.
-            let content_type = response_headers.get("content-type").cloned();
-            // Keep the charged original body alive while the covering window
-            // builds any replacement through a bounded sink; a refusal fails
-            // closed with the neutral gRPC capacity terminal
-            // (GHSA-pwcm-6rh8-f2gh).
-            let retained_ceiling = ctx.retained_response_body_ceiling();
-            let stored = store_charged_grpc_web_reframed_body(
+        if let Some(split) = mesh_grpc_web_trailer_reconcile.take() {
+            if reconcile_mesh_translated_grpc_web_body(
                 &mut ctx,
                 &mut response_status,
                 data,
                 &mut response_headers,
-                retained_ceiling,
-                content_type.as_deref(),
-                &trailers,
-                http_status,
+                split,
                 initial_response_header_policy_plugins,
-            );
-            if let Some((synced_len, true)) = stored {
-                response_headers.insert("content-length".to_string(), synced_len.to_string());
-                // Mirror H1/H2/H3: after body-framing trailers, retire
-                // trailer-only application metadata from initial headers while
-                // preserving shadowed collisions and reserved terminal keys.
-                grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
-                    &mut response_headers,
-                    &mut trailers,
-                    &shadowed_keys,
-                );
-            }
-            if stored.is_none() {
+            ) {
                 // The shared gRPC-Web body-framed capacity terminal replaced
                 // the body, so no later final-body validator may overwrite it.
                 response_body_rejected = true;
@@ -57669,6 +57724,10 @@ async fn proxy_to_backend(
     let mut write_watermark_expired = false;
     let header_deadline_at = absolute_response_header_read_bound(proxy.backend_read_timeout_ms);
     let send_bound_at = send_bound.at;
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let bounded = send_buffered_upload_with_protocol_nack_replay(
         req_builder,
         buffered_replay.take(),
@@ -57791,6 +57850,7 @@ async fn proxy_to_backend(
     drop(conn_lane_lease);
     let response = match send_result {
         Ok(response) => {
+            unpumped_upload_release.defuse();
             // A streaming request body that overran `max_request_body_size_bytes`
             // is authoritative regardless of how the send/receive race resolved.
             // `SizeLimitedIncoming` forwards bytes up to the limit before it
@@ -59132,6 +59192,13 @@ async fn proxy_to_backend_direct_h1(
     *backend_admission_started_at = Instant::now();
     backend_attempt_handoff.mark_handed_to_backend(retained_body.as_ref());
 
+    // From the checkout on, every exit that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062): a checkout that
+    // times out or fails abandons the upload as surely as a backend that never
+    // answers. Admission refusals above stay outside it, like every other
+    // pre-dispatch rejection.
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
     let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
     let conn_proxy = conn_effective_proxy.as_ref();
@@ -59362,7 +59429,10 @@ async fn proxy_to_backend_direct_h1(
             }
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded
                     .as_ref()
@@ -62407,6 +62477,81 @@ pub(crate) fn store_charged_grpc_web_reframed_body(
     }
 }
 
+/// Mesh-mTLS translated gRPC-Web (`transform_response_body` phase): reconcile
+/// the bridged backend trailers with response-header policy state, rewrite the
+/// body trailer frame so it matches native H2/H3 semantics, and record the
+/// frame's `grpc-status` for logs and metrics (issue #8060).
+///
+/// Returns `true` when the reframe was refused and the shared gRPC-Web
+/// body-framed capacity terminal replaced the body (it records its own status).
+pub(crate) fn reconcile_mesh_translated_grpc_web_body(
+    ctx: &mut RequestContext,
+    response_status: &mut u16,
+    data: &mut Bytes,
+    response_headers: &mut HashMap<String, String>,
+    split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> bool {
+    let crate::plugins::grpc_web::BridgedTrailerSplit {
+        mut trailers,
+        initial_headers,
+        shadowed_keys,
+    } = split;
+    ctx.record_buffered_initial_response_header_later_mutations(response_headers);
+    let policy_state = ctx.take_buffered_initial_response_header_policy();
+    grpc_proxy::reconcile_grpc_trailers_from_view(
+        &mut trailers,
+        response_headers,
+        &initial_headers,
+        &shadowed_keys,
+        policy_state.as_deref(),
+    );
+    let http_status = ctx
+        .metadata
+        .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
+        .and_then(|value| value.parse::<u16>().ok());
+    // Owned: the reframe runs inside a call that also takes
+    // `&mut response_headers`, so the content type cannot stay borrowed
+    // from that map.
+    let content_type = response_headers.get("content-type").cloned();
+    // Keep the charged original body alive while the covering window
+    // builds any replacement through a bounded sink; a refusal fails
+    // closed with the neutral gRPC capacity terminal
+    // (GHSA-pwcm-6rh8-f2gh).
+    let retained_ceiling = ctx.retained_response_body_ceiling();
+    let stored = store_charged_grpc_web_reframed_body(
+        ctx,
+        response_status,
+        data,
+        response_headers,
+        retained_ceiling,
+        content_type.as_deref(),
+        &trailers,
+        http_status,
+        initial_response_header_policy_plugins,
+    );
+    if let Some((synced_len, true)) = stored {
+        // The body's trailer frame now is exactly the one built from these
+        // trailers: record its status for logs and metrics, as the direct
+        // gRPC and H3 bridge buffered reframes do (#7811, #8060).
+        ctx.metadata.insert(
+            "grpc_status".to_string(),
+            crate::plugins::grpc_web::translated_trailer_frame_grpc_status(&trailers, http_status)
+                .to_string(),
+        );
+        response_headers.insert("content-length".to_string(), synced_len.to_string());
+        // Mirror H1/H2/H3: after body-framing trailers, retire
+        // trailer-only application metadata from initial headers while
+        // preserving shadowed collisions and reserved terminal keys.
+        grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
+            response_headers,
+            &mut trailers,
+            &shadowed_keys,
+        );
+    }
+    stored.is_none()
+}
+
 /// Install the shared, protocol-aware capacity terminal for a refused reframe.
 ///
 /// The warning and client body are fixed and redaction-safe. The shared builder
@@ -64687,6 +64832,17 @@ pub(crate) fn apply_precommit_authorization_terminal(
     *response_status = terminal_status;
     *response_headers = terminal_headers;
     *response_body = terminal_body;
+    // Every gRPC-family terminal rides HTTP 200 with UNAUTHENTICATED; the
+    // plain-HTTP terminal is the `401`. The replaced response may already have
+    // recorded its own gRPC status (a buffered gRPC-Web reframe does, #8060),
+    // so logs and metrics take the terminal's, as the buffered builder does.
+    if terminal_status != StatusCode::UNAUTHORIZED.as_u16() {
+        insert_grpc_error_metadata(
+            &mut ctx.metadata,
+            grpc_proxy::grpc_status::UNAUTHENTICATED,
+            termination.grpc_message(),
+        );
+    }
     // Bounded class into the transaction summary through the ordinary latch.
     // First writer wins, so a relay that already classified this request keeps
     // its classification.
@@ -66056,6 +66212,10 @@ async fn proxy_to_backend_hbone_after_ready(
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
     let authorization_at = send_auth_deadline.as_ref().map(|(plan, _, _)| plan.at);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -66219,7 +66379,10 @@ async fn proxy_to_backend_hbone_after_ready(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -67213,6 +67376,10 @@ async fn proxy_to_backend_unix(
     };
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -67373,7 +67540,10 @@ async fn proxy_to_backend_unix(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -68982,6 +69152,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         response.request_on_wire = false;
         return (response, None, None);
     }
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => fut,
         Err(err) => {
@@ -69171,7 +69345,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         );
     };
     let response = match send_result {
-        Ok(response) => response,
+        Ok(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         Err(err) => {
             if body_size_exceeded.load(Ordering::Acquire) {
                 return (
@@ -69917,6 +70094,11 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
+            if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -70145,6 +70327,14 @@ async fn proxy_to_backend_http2(
             None,
         );
     }
+    // Every exit below that is not the backend's own response records the
+    // released upload (issue #8062). The cancel channel already resets it;
+    // the guard makes the HTTP/1.1 frontend close the connection.
+    let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
+        unpumped_upload_wait.as_ref(),
+        passthrough_upload_latch.as_ref(),
+        ctx,
+    );
     // Send to backend with read timeout (0 = no timeout)
     let h2_send_fut = sender.send_request(backend_req);
     let request_body_too_large = || {
@@ -70396,7 +70586,10 @@ async fn proxy_to_backend_http2(
     // downstream, and the authoritative 413 still wins over a transport
     // classification.
     let response = match response {
-        Some(response) => response,
+        Some(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         None => {
             debug_assert!(header_write_watermark_expired);
             if let Some(cancel_tx) = body_cancel_tx.take() {
@@ -72268,12 +72461,14 @@ fn classify_h3_pool_error(
     e: &crate::http3::client::H3PoolError,
 ) -> (&'static str, retry::ErrorClass) {
     // A DnsCacheResolver egress-policy denial (hostname resolving/rebinding to a
-    // blocked IP) surfaces in the pool error message as "...denied by backend
-    // egress policy...". Classify it as the non-retryable, health-neutral
+    // blocked IP) carries the typed `dns::EgressPolicyDenied` marker in the pool
+    // error's chain. Classify it as the non-retryable, health-neutral
     // DispatchPolicyRejected — the dispatch sites pair this with a
     // `request_on_wire`-based `is_conn_error` override so it is neither retried
-    // nor charged to backend health (no backend was dialed).
-    if format!("{e:?}").contains("egress policy") {
+    // nor charged to backend health (no backend was dialed). The marker is a
+    // type: the error's text can carry a backend's QUIC CONNECTION_CLOSE reason
+    // and must not be able to claim this class (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(e.as_ref()) {
         let class = retry::ErrorClass::DispatchPolicyRejected;
         return (retry::error_class_log_kind(class), class);
     }

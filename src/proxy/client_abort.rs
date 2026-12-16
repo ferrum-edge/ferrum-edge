@@ -22,7 +22,8 @@
 //! After response headers are committed, the committed status stands. A later
 //! client abort only marks the transaction `client_disconnected` and
 //! incomplete. A gRPC status is not committed until the trailers, so a native
-//! gRPC RPC whose client aborts its upload mid-response still ends `CANCELLED`.
+//! gRPC RPC whose client aborts its upload or cancels the call mid-response
+//! still ends `CANCELLED` ([`missing_post_header_grpc_status`]).
 //!
 //! The terminal is reached through a [`ProvenClientAbort`], never through
 //! `ErrorClass::ClientDisconnect` alone. That class also marks health-neutral
@@ -83,6 +84,42 @@ pub const PRE_HEADER_CLIENT_ABORT_TERMINAL: ClientAbortTerminal = ClientAbortTer
     error_class: ErrorClass::ClientDisconnect,
     client_disconnected: true,
 };
+
+/// The gRPC status a native gRPC RPC records when its response headers were
+/// committed but no terminal status reached the log: no backend trailer, no
+/// Trailers-Only header status, and no gateway-selected terminal (client
+/// deadline, authorization lifetime, oversized upload, upload fault), which
+/// every caller records ahead of this fallback.
+///
+/// A stream the client disconnected from is `CANCELLED`, the status a gRPC
+/// client reports for a call it cancelled, so the same client action is
+/// recorded alike on HTTP/1.1, HTTP/2, and HTTP/3, with the upload still open
+/// or already half-closed (issue #7826). Any other stream that ended without a
+/// terminal status is `UNKNOWN`.
+pub const fn missing_post_header_grpc_status(client_disconnected: bool) -> u32 {
+    if client_disconnected {
+        CLIENT_ABORT_GRPC_STATUS
+    } else {
+        crate::proxy::grpc_proxy::grpc_status::UNKNOWN
+    }
+}
+
+/// Whether an HTTP/3 relay's failed response write after the head was the
+/// client's doing, for [`missing_post_header_grpc_status`].
+///
+/// The HTTP/3 relays mark `client_disconnected` on any failed write. A write
+/// on a connection that is still open failed on the stream itself, which only
+/// the client's `STOP_SENDING` or reset does; a connection the client closed
+/// is its cancellation too. A connection the gateway closed (an idle-timeout
+/// expiry, a shutdown teardown) is not, so its RPC keeps the `UNKNOWN`
+/// fallback rather than reading as `CANCELLED` (issue #7826).
+pub fn h3_post_header_disconnect_is_client_cancel(
+    client_disconnected: bool,
+    peer: Option<&crate::plugins::PeerConnectionSignal>,
+) -> bool {
+    client_disconnected
+        && !peer.is_some_and(|signal| signal.is_closed() && !signal.closed_by_peer())
+}
 
 /// Terminal for a request stream the GATEWAY ended before response headers:
 /// its own graceful or error close, a local QUIC failure, or a cause that is not
