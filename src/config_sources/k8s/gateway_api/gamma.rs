@@ -60,13 +60,16 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 
-use crate::config::types::{BackendScheme, Proxy, Upstream};
+use crate::config::types::{
+    BackendScheme, MAX_PLUGIN_CONFIG_SIZE, MAX_TARGETS_PER_UPSTREAM, Proxy, Upstream,
+};
 use crate::config_sources::k8s::backend_ref::{BackendKind, backend_target_missing};
 use crate::config_sources::k8s::{
     GammaParentKey, GammaParentOutcome, K8sAccumulator, K8sObject, K8sResourceKey,
     K8sTranslateError, MeshRouteDispatchDestination, ProxyUpsert, RouteBackend, RouteProxySpec,
     SourceKind, attach_route_plugins_to_proxy, invalid_resource,
-    mesh_route_dispatch_plugin_from_rules, optional_port_field, proxy_for_route,
+    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules, optional_port_field,
+    proxy_for_route, published_dispatch_rule_json_bytes,
     route_backends_require_node_waypoint_authz, route_request_transformer_plugin_for_proxy,
     route_response_transformer_plugin_for_proxy, service_dns_name, string_field,
     upstream_for_route,
@@ -612,6 +615,18 @@ fn build_route_resources(
                     requires_node_waypoint_authz,
                 )
             } else {
+                if backend_resolution.backends.len() > MAX_TARGETS_PER_UPSTREAM {
+                    if resources.blocked.is_none() {
+                        resources.blocked = Some(GammaParentOutcome::UnsupportedValue {
+                            message: format!(
+                                "rules[{rule_index}].backendRefs expands to {} targets, exceeding \
+                                 the {MAX_TARGETS_PER_UPSTREAM}-target per-upstream limit",
+                                backend_resolution.backends.len()
+                            ),
+                        });
+                    }
+                    continue;
+                }
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backend_resolution.backends);
                 // `.` never appears in a namespace or Service name, so this
@@ -1220,11 +1235,15 @@ fn finalize_group(
              takes precedence over this HTTPRoute (GEP-1294 route type specificity)"
         ),
     };
+    let pass_through_host =
+        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     let mut rules: Vec<Value> = Vec::new();
     let mut upstreams: Vec<Upstream> = Vec::new();
     let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
     let mut programmed: Vec<(GammaStagedRoute, Vec<GammaParent>)> = Vec::new();
     let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
+    let mut admitted_rule_bytes: usize = 0;
+    let mut admitted_rule_count: usize = 0;
     for mut route in eligible {
         let mut serving_parents = route.parents.clone();
         if route.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
@@ -1267,13 +1286,53 @@ fn finalize_group(
             }
             continue;
         }
-        covered = match (covered, route.ports.as_ref()) {
-            (Some(mut covered), Some(ports)) => {
-                covered.extend(ports.iter().copied());
-                Some(covered)
+        let next_covered = match (&covered, route.ports.as_ref()) {
+            (Some(current), Some(ports)) => {
+                let mut merged = current.clone();
+                merged.extend(ports.iter().copied());
+                Some(merged)
             }
             _ => None,
         };
+        let next_uncovered_ports: Vec<u16> = match next_covered.as_ref() {
+            Some(ports) => http_ports.difference(ports).copied().collect(),
+            None => Vec::new(),
+        };
+        let next_uncovered_bytes: usize = next_uncovered_ports
+            .iter()
+            .map(|port| {
+                published_dispatch_rule_json_bytes(&pass_through_rule(&pass_through_host, *port))
+            })
+            .sum();
+        let route_rule_bytes: usize = resources
+            .rules
+            .iter()
+            .map(published_dispatch_rule_json_bytes)
+            .sum();
+        let next_rule_count = admitted_rule_count
+            .saturating_add(resources.rules.len())
+            .saturating_add(next_uncovered_ports.len());
+        let projected_bytes = mesh_route_dispatch_envelope_bytes(true)
+            .saturating_add(admitted_rule_bytes)
+            .saturating_add(route_rule_bytes)
+            .saturating_add(next_uncovered_bytes)
+            .saturating_add(next_rule_count.saturating_sub(1));
+        if projected_bytes > MAX_PLUGIN_CONFIG_SIZE {
+            let outcome = GammaParentOutcome::UnsupportedValue {
+                message: format!(
+                    "merged mesh_route_dispatch configuration for Service {:?}/{:?} would be \
+                     {projected_bytes} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte limit",
+                    service_namespace, service_name
+                ),
+            };
+            for parent in &serving_parents {
+                record_parent(acc, &route, parent, &outcome);
+            }
+            continue;
+        }
+        admitted_rule_bytes = admitted_rule_bytes.saturating_add(route_rule_bytes);
+        admitted_rule_count = admitted_rule_count.saturating_add(resources.rules.len());
+        covered = next_covered;
         rules.extend(resources.rules);
         upstreams.extend(resources.upstreams);
         cross_namespace_targets.extend(resources.cross_namespace_targets);
@@ -1313,8 +1372,6 @@ fn finalize_group(
     // Service FQDN (which stays local while this producer GAMMA proxy serves
     // importing namespaces and DP fallback, issue #7538). VIP-only overlap is
     // NOT exempted because the data plane resolves precedence by Service name.
-    let pass_through_host =
-        service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
     let canonical_host = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
     let canonical_pass_through = canonical_host(&pass_through_host);
     let canonical_hosts: HashSet<String> = hosts.iter().map(|h| canonical_host(h)).collect();

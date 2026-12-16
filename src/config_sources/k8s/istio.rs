@@ -30,18 +30,20 @@ use super::{
     RouteProxySpec, SourceKind, attach_route_plugins_to_proxy, exact_path_listen_path,
     invalid_resource, is_vs_authority_header, mesh_route_dispatch_can_emit_rule,
     mesh_route_dispatch_has_unsupported_predicate, mesh_route_dispatch_plugin_from_rules,
-    mesh_route_dispatch_rules_for_proxy, namespaced_resource_key, optional_port_field,
-    optional_target_weight_field, parse_istio_duration_ms, port_from_u64, proxy_for_route,
-    request_termination_plugin_for_proxy, resolve_workload_entry_service_attachment, resource_id,
-    route_backends_require_node_waypoint_authz, route_local_fault_delay_for_rule,
-    route_local_fault_value_for_rule, route_request_transformer_plugin_for_proxy,
-    route_response_transformer_plugin_for_proxy, sidecar_selector_from_istio, string_array,
-    string_field, string_map, upstream_for_route, workload_selector_from_istio,
+    mesh_route_dispatch_published_config_bytes, mesh_route_dispatch_rules_for_proxy,
+    namespaced_resource_key, optional_port_field, optional_target_weight_field,
+    parse_istio_duration_ms, port_from_u64, proxy_for_route, request_termination_plugin_for_proxy,
+    resolve_workload_entry_service_attachment, resource_id,
+    route_backends_require_node_waypoint_authz, route_listen_path_admission_errors,
+    route_local_fault_delay_for_rule, route_local_fault_value_for_rule,
+    route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
+    sidecar_selector_from_istio, string_array, string_field, string_map, upstream_for_route,
+    workload_selector_from_istio,
 };
 use crate::config::types::{
     BackendScheme, MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRIES,
-    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_RETRIES, MAX_TARGET_WEIGHT,
-    MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig,
+    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig,
     validate_backend_tls_san_allow_list_entry, validate_backend_tls_sni,
     validate_system_trust_roots_skip_verify_pairing, validate_tls_material_source_field,
 };
@@ -4086,20 +4088,41 @@ fn validate_vs_header_name(
         })
 }
 
+fn ensure_virtual_service_listen_path_admissible(
+    object: &K8sObject,
+    route_index: usize,
+    match_index: usize,
+    listen_path: &str,
+) -> Result<(), K8sTranslateError> {
+    let reasons = route_listen_path_admission_errors(listen_path);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(invalid_resource(
+        object,
+        format!(
+            "VirtualService http[{route_index}].match[{match_index}] URI yields a listen_path \
+             the data plane would refuse ({})",
+            reasons.join("; ")
+        ),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_route_candidate(
+    object: &K8sObject,
     proxies: &mut Vec<Proxy>,
     plugins: &mut Vec<PluginConfig>,
     deferred_uri_less_proxies: &mut Vec<Proxy>,
     deferred_uri_less_plugins: &mut Vec<PluginConfig>,
-    namespace: &str,
     mut proxy: Proxy,
     mut route_plugins: Vec<PluginConfig>,
     dispatch_rules: Vec<Value>,
     reject_unmatched: bool,
     is_uri_less_catch_all: bool,
     force_terminate: bool,
-) {
+) -> Result<(), K8sTranslateError> {
+    let namespace = object.metadata.namespace.as_str();
     let terminate_unconditionally = force_terminate && dispatch_rules.is_empty();
     if terminate_unconditionally {
         route_plugins.push(request_termination_plugin_for_proxy(
@@ -4145,6 +4168,19 @@ fn materialize_route_candidate(
     }
 
     let reject_unmatched = reject_unmatched || force_terminate;
+    if !dispatch_rules.is_empty() {
+        let config_bytes =
+            mesh_route_dispatch_published_config_bytes(&dispatch_rules, reject_unmatched);
+        if config_bytes > MAX_PLUGIN_CONFIG_SIZE {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "VirtualService HTTP route mesh_route_dispatch configuration is {config_bytes} \
+                     bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte plugin config size limit"
+                ),
+            ));
+        }
+    }
     if let Some(plugin) = mesh_route_dispatch_plugin_from_rules(
         &proxy.id,
         namespace,
@@ -4162,6 +4198,7 @@ fn materialize_route_candidate(
         plugins.extend(route_plugins);
         proxies.push(proxy);
     }
+    Ok(())
 }
 
 /// Returns `true` if any rule in `dispatch_rules` carries a non-empty array
@@ -5955,6 +5992,9 @@ fn virtual_service_routes(
         for (match_index, (listen_path, force_terminate_current)) in
             route_candidates.into_iter().enumerate()
         {
+            if let Some(path) = listen_path.as_deref() {
+                ensure_virtual_service_listen_path_admissible(object, index, match_index, path)?;
+            }
             let is_uri_less_catch_all = listen_path.as_deref() == Some(URI_LESS_MATCH_LISTEN_PATH);
             let mut route_plugins = Vec::new();
             let suffix = if match_count == 1 {
@@ -6054,6 +6094,11 @@ fn virtual_service_routes(
             } else {
                 listen_path.clone()
             };
+            if dispatch_listen_path != listen_path
+                && let Some(path) = dispatch_listen_path.as_deref()
+            {
+                ensure_virtual_service_listen_path_admissible(object, index, match_index, path)?;
+            }
             let consumes_pending_scoped = pending_scoped_routes
                 .iter()
                 .any(|(key, _)| can_collapse_listen_path_into(key, &dispatch_listen_path));
@@ -6225,18 +6270,18 @@ fn virtual_service_routes(
             let reject_unmatched = guarded_route && !force_terminate;
 
             materialize_route_candidate(
+                object,
                 &mut proxies,
                 &mut plugins,
                 &mut deferred_uri_less_proxies,
                 &mut deferred_uri_less_plugins,
-                &object.metadata.namespace,
                 proxy,
                 route_plugins,
                 dispatch_rules,
                 reject_unmatched,
                 is_uri_less_catch_all,
                 force_terminate,
-            );
+            )?;
             if !reject_unmatched {
                 materialized_unconditional_paths.insert(dispatch_listen_path);
             }
@@ -6245,33 +6290,33 @@ fn virtual_service_routes(
 
     for (_, bucket) in pending_scoped_routes {
         materialize_route_candidate(
+            object,
             &mut proxies,
             &mut plugins,
             &mut deferred_uri_less_proxies,
             &mut deferred_uri_less_plugins,
-            &object.metadata.namespace,
             bucket.proxy,
             bucket.route_plugins,
             bucket.rules,
             true,
             bucket.is_uri_less_catch_all,
             bucket.force_terminate,
-        );
+        )?;
     }
     if let Some(bucket) = pending_uri_less_route {
         materialize_route_candidate(
+            object,
             &mut proxies,
             &mut plugins,
             &mut deferred_uri_less_proxies,
             &mut deferred_uri_less_plugins,
-            &object.metadata.namespace,
             bucket.proxy,
             bucket.route_plugins,
             bucket.rules,
             true,
             true,
             bucket.force_terminate,
-        );
+        )?;
     }
 
     plugins.extend(deferred_uri_less_plugins);
@@ -6433,6 +6478,16 @@ fn route_backends(
         .into_iter()
         .flatten()
         .collect();
+    if routes.len() > MAX_TARGETS_PER_UPSTREAM {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "VirtualService http[{route_index}].route has {} destinations; at most \
+                 {MAX_TARGETS_PER_UPSTREAM} targets per upstream are allowed",
+                routes.len()
+            ),
+        ));
+    }
     let preserve_single_destination = routes.len() == 1;
     let mut skipped_zero = 0usize;
     for route in routes {

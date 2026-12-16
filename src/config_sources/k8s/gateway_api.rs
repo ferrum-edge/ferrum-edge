@@ -6,8 +6,8 @@ use serde_json::{Value, json};
 
 use crate::config::types::{
     BackendScheme, FrontendTlsCertificateSource, MAX_BACKOFF_MS,
-    MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_RETRIES, MAX_TARGET_WEIGHT,
-    RetryConfig,
+    MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig,
 };
 use crate::modes::mesh::config::{
     AppProtocol, MeshService, MeshWaypointBinding, MeshWaypointServiceRef, ServicePort,
@@ -15,17 +15,19 @@ use crate::modes::mesh::config::{
 use crate::plugins::utils::route_header_transform::route_header_transform_rules_to_json;
 
 use super::{
-    FERRUM_GATEWAY_CONTROLLER_NAME, GatewayApiAllowedRoutesNamespaces, GatewayApiListenerConflict,
-    GatewayApiListenerKey, GatewayApiListenerParentKind, GatewayApiListenerPolicy,
-    GatewayApiListenerValidationError, GatewayApiNamespaceSelector,
+    DispatchProxyContribution, FERRUM_GATEWAY_CONTROLLER_NAME, GatewayApiAllowedRoutesNamespaces,
+    GatewayApiListenerConflict, GatewayApiListenerKey, GatewayApiListenerParentKind,
+    GatewayApiListenerPolicy, GatewayApiListenerValidationError, GatewayApiNamespaceSelector,
     GatewayApiNamespaceSelectorExpression, GatewayApiNamespaceSelectorOperator,
     GatewayApiRouteConflict, GatewayApiRouteConflictKey, GatewayApiRouteSlot,
     GatewaySessionPersistence, INCOMPATIBLE_FILTERS_MARKER, K8sAccumulator, K8sObject,
     K8sResourceKey, K8sTranslateError, K8sTranslationOptions, MeshRouteDispatchDestination,
     RouteBackend, RouteProxySpec, SourceKind, UNSUPPORTED_SHAPE_MARKER,
     attach_route_plugins_to_proxy, exact_path_listen_path, invalid_resource,
-    mesh_route_dispatch_plugin_from_rules, namespaced_resource_key, optional_port_field,
-    port_from_u64, proxy_for_route, resource_id, route_backends_require_node_waypoint_authz,
+    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_plugin_from_rules,
+    mesh_route_dispatch_published_config_bytes, namespaced_resource_key, optional_port_field,
+    port_from_u64, proxy_for_route, published_dispatch_rule_json_bytes, resource_id,
+    route_backends_require_node_waypoint_authz, route_listen_path_admission_errors,
     route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
     service_dns_name, string_array, string_field, upstream_for_route,
     upstream_for_route_with_session,
@@ -376,7 +378,7 @@ pub(super) fn translate(
                 }
             }
             let (proxies, plugins) = http_route_resources(object, acc)?;
-            upsert_http_route_resources(acc, proxies, plugins, &object.kind);
+            upsert_http_route_resources(acc, object, proxies, plugins, &object.kind);
             Ok(true)
         }
         "TCPRoute" => {
@@ -3679,6 +3681,166 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
     }
 }
 
+/// Refuse the newer Gateway API route(s) whose contribution pushes a merged
+/// `mesh_route_dispatch` plugin config over [`MAX_PLUGIN_CONFIG_SIZE`].
+///
+/// Admits contributing routes in ONE global Gateway API conflict order
+/// (oldest `creationTimestamp`, then `{namespace}/{name}`, then `kind`) across
+/// all overflowing proxies, so an older route is never displaced by a newer
+/// one regardless of object iteration order, and every other tenant on a
+/// shared Gateway keeps updating.
+pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
+    acc: &K8sAccumulator,
+    objects: &[&K8sObject],
+) -> Vec<K8sTranslateError> {
+    let mut overflowing_proxies: Vec<NamespacedResourceId> = Vec::new();
+    for plugin in &acc.config.plugin_configs {
+        if plugin.plugin_name != "mesh_route_dispatch" {
+            continue;
+        }
+        let Some(proxy_id) = plugin.proxy_id.as_deref() else {
+            continue;
+        };
+        let Some(proxy_key) = namespaced_resource_key(&plugin.namespace, proxy_id) else {
+            continue;
+        };
+        let rules = plugin
+            .config
+            .get("rules")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let reject_unmatched = plugin
+            .config
+            .get("reject_unmatched")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if mesh_route_dispatch_published_config_bytes(rules, reject_unmatched)
+            > MAX_PLUGIN_CONFIG_SIZE
+            && acc
+                .gateway_api_dispatch_proxy_contributions
+                .contains_key(&proxy_key)
+        {
+            overflowing_proxies.push(proxy_key);
+        }
+    }
+    if overflowing_proxies.is_empty() {
+        return Vec::new();
+    }
+    overflowing_proxies
+        .sort_by(|left, right| (&left.namespace, &left.id).cmp(&(&right.namespace, &right.id)));
+    overflowing_proxies.dedup();
+
+    let objects_by_key: HashMap<K8sResourceKey, &K8sObject> = objects
+        .iter()
+        .map(|object| (K8sResourceKey::from_object(object), *object))
+        .collect();
+
+    struct CandidateDispatchOwner<'a, 'b> {
+        object: &'a K8sObject,
+        candidate: GatewayApiRouteConflictCandidate,
+        proxies: Vec<(NamespacedResourceId, &'b DispatchProxyContribution)>,
+    }
+
+    #[derive(Default)]
+    struct ProxyDispatchBudget {
+        rule_bytes: usize,
+        rule_count: usize,
+        has_default: bool,
+    }
+
+    impl ProxyDispatchBudget {
+        fn projected_bytes(&self, added: &DispatchProxyContribution) -> usize {
+            let next_rule_count = self.rule_count.saturating_add(added.rule_json_bytes.len());
+            if next_rule_count == 0 {
+                return 0;
+            }
+            let added_bytes: usize = added.rule_json_bytes.iter().copied().sum();
+            let next_rule_bytes = self.rule_bytes.saturating_add(added_bytes);
+            let next_reject_unmatched = !(self.has_default || added.has_default);
+            mesh_route_dispatch_envelope_bytes(next_reject_unmatched)
+                .saturating_add(next_rule_bytes)
+                .saturating_add(next_rule_count.saturating_sub(1))
+        }
+
+        fn admit(&mut self, added: &DispatchProxyContribution) {
+            let added_bytes: usize = added.rule_json_bytes.iter().copied().sum();
+            self.rule_bytes = self.rule_bytes.saturating_add(added_bytes);
+            self.rule_count = self.rule_count.saturating_add(added.rule_json_bytes.len());
+            self.has_default |= added.has_default;
+        }
+    }
+
+    let mut owners_by_key: HashMap<K8sResourceKey, CandidateDispatchOwner<'_, '_>> = HashMap::new();
+    let mut budgets: HashMap<NamespacedResourceId, ProxyDispatchBudget> = HashMap::new();
+    for proxy_key in &overflowing_proxies {
+        budgets.insert(proxy_key.clone(), ProxyDispatchBudget::default());
+        let Some(contributions) = acc.gateway_api_dispatch_proxy_contributions.get(proxy_key)
+        else {
+            continue;
+        };
+        for (route_key, contribution) in contributions {
+            let Some(&object) = objects_by_key.get(route_key) else {
+                continue;
+            };
+            owners_by_key
+                .entry(route_key.clone())
+                .or_insert_with(|| CandidateDispatchOwner {
+                    object,
+                    candidate: GatewayApiRouteConflictCandidate {
+                        resource: route_key.clone(),
+                        creation_timestamp: object
+                            .metadata
+                            .creation_timestamp
+                            .as_deref()
+                            .and_then(parse_k8s_timestamp),
+                    },
+                    proxies: Vec::new(),
+                })
+                .proxies
+                .push((proxy_key.clone(), contribution));
+        }
+    }
+
+    let mut owners: Vec<CandidateDispatchOwner<'_, '_>> = owners_by_key.into_values().collect();
+    owners.sort_by(|left, right| {
+        compare_conflict_candidates(&left.candidate, &right.candidate).then_with(|| {
+            left.candidate
+                .resource
+                .kind
+                .cmp(&right.candidate.resource.kind)
+        })
+    });
+
+    let mut refusals = Vec::new();
+    for owner in owners {
+        let overflow = owner.proxies.iter().find_map(|(proxy_key, contribution)| {
+            let budget = budgets.get(proxy_key)?;
+            let projected = budget.projected_bytes(contribution);
+            (projected > MAX_PLUGIN_CONFIG_SIZE).then_some((proxy_key, projected))
+        });
+        if let Some((proxy_key, projected)) = overflow {
+            refusals.push(invalid_resource(
+                owner.object,
+                format!(
+                    "{} merged mesh_route_dispatch configuration in namespace {:?} \
+                     {UNSUPPORTED_SHAPE_MARKER}: adding this route would bring the plugin \
+                     config to {projected} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte \
+                     limit",
+                    owner.object.kind, proxy_key.namespace
+                ),
+            ));
+        } else {
+            for (proxy_key, contribution) in &owner.proxies {
+                if let Some(budget) = budgets.get_mut(proxy_key) {
+                    budget.admit(contribution);
+                }
+            }
+        }
+    }
+    refusals
+}
+
 /// The domain cross-kind arbitration runs in.
 ///
 /// A route parentRef is a *selector*, not an identity: a wildcard reference
@@ -4524,12 +4686,51 @@ fn listener_policy_requires_tls(acc: &K8sAccumulator, key: &GatewayApiListenerKe
         .is_some_and(|policy| policy.requires_frontend_tls)
 }
 
+fn dispatch_proxy_contribution(route_plugins: &[PluginConfig]) -> DispatchProxyContribution {
+    let dispatch = route_plugins
+        .iter()
+        .find(|plugin| plugin.plugin_name == "mesh_route_dispatch");
+    let has_default = dispatch_reject_unmatched(dispatch) == Some(false)
+        || (dispatch.is_none() && route_plugins.is_empty());
+    let rule_json_bytes = dispatch
+        .and_then(|plugin| plugin.config.get("rules").and_then(Value::as_array))
+        .map(|rules| {
+            rules
+                .iter()
+                .map(published_dispatch_rule_json_bytes)
+                .collect()
+        })
+        .unwrap_or_default();
+    DispatchProxyContribution {
+        rule_json_bytes,
+        has_default,
+    }
+}
+
+fn record_dispatch_proxy_contribution(
+    acc: &mut K8sAccumulator,
+    proxy_key: &NamespacedResourceId,
+    route_key: &K8sResourceKey,
+    contribution: DispatchProxyContribution,
+) {
+    let entry = acc
+        .gateway_api_dispatch_proxy_contributions
+        .entry(proxy_key.clone())
+        .or_default()
+        .entry(route_key.clone())
+        .or_default();
+    entry.rule_json_bytes.extend(contribution.rule_json_bytes);
+    entry.has_default |= contribution.has_default;
+}
+
 fn upsert_http_route_resources(
     acc: &mut K8sAccumulator,
+    object: &K8sObject,
     proxies: Vec<Proxy>,
     plugins: Vec<PluginConfig>,
     route_kind: &str,
 ) {
+    let route_key = K8sResourceKey::from_object(object);
     let mut plugins_by_proxy: HashMap<NamespacedResourceId, Vec<PluginConfig>> = HashMap::new();
     for plugin in plugins {
         if let Some(proxy_id) = plugin.proxy_id.clone() {
@@ -4550,6 +4751,7 @@ fn upsert_http_route_resources(
         let route_plugins = namespaced_resource_key(&proxy.namespace, &proxy.id)
             .and_then(|key| plugins_by_proxy.remove(&key))
             .unwrap_or_default();
+        let contribution = dispatch_proxy_contribution(&route_plugins);
         let proxy_key = namespaced_resource_key(&proxy.namespace, &proxy.id);
         // The exact `(route, parentRef, listener)` claims this proxy carries.
         // Both the refusal and the materialization branches below report
@@ -4597,6 +4799,7 @@ fn upsert_http_route_resources(
             // The claim materializes through the proxy it collapsed into, so
             // credit that proxy: withdrawing the survivor must take the merged
             // claim's status down with it.
+            record_dispatch_proxy_contribution(acc, &merged_into, &route_key, contribution);
             acc.record_gateway_api_materialized_route_attachments(&merged_into, &attachments);
             continue;
         }
@@ -4636,6 +4839,7 @@ fn upsert_http_route_resources(
         if let Some(key) = proxy_key {
             acc.gateway_api_route_proxy_kinds
                 .insert(key.clone(), route_kind.to_string());
+            record_dispatch_proxy_contribution(acc, &key, &route_key, contribution);
             acc.record_gateway_api_materialized_route_attachments(&key, &attachments);
         }
     }
@@ -7224,13 +7428,7 @@ fn ensure_route_listen_path_admissible(
     match_index: usize,
     listen_path: &str,
 ) -> Result<(), K8sTranslateError> {
-    let mut reasons = crate::config::types::listen_path_field_errors(
-        listen_path,
-        crate::config::types::listen_path_requires_path_parameters(listen_path),
-    );
-    if let Some(reason) = crate::config::types::regex_listen_path_error(listen_path) {
-        reasons.push(reason.to_string());
-    }
+    let reasons = route_listen_path_admission_errors(listen_path);
     if reasons.is_empty() {
         return Ok(());
     }
@@ -7240,6 +7438,23 @@ fn ensure_route_listen_path_admissible(
             "rules[{rule_index}].matches[{match_index}] path {UNSUPPORTED_SHAPE_MARKER}: \
              the data plane would refuse its listen path ({})",
             reasons.join("; ")
+        ),
+    ))
+}
+
+fn ensure_upstream_target_count_admissible(
+    object: &K8sObject,
+    location: &str,
+    target_count: usize,
+) -> Result<(), K8sTranslateError> {
+    if target_count <= MAX_TARGETS_PER_UPSTREAM {
+        return Ok(());
+    }
+    Err(invalid_resource(
+        object,
+        format!(
+            "{location} expands to {target_count} targets, which {UNSUPPORTED_SHAPE_MARKER}: \
+             Ferrum accepts at most {MAX_TARGETS_PER_UPSTREAM} targets per upstream"
         ),
     ))
 }
@@ -8021,7 +8236,7 @@ fn http_route_resources(
             let rewrite = gateway_url_rewrite_value(rule);
             let timeouts = gateway_route_rule_timeouts(rule);
             let retry = gateway_route_rule_retry(rule);
-            let mut backend_resolution = route_backends(object, rule, acc)?;
+            let mut backend_resolution = route_backends(object, rule, rule_index, acc)?;
             let backend_tls_policy = super::backend_tls_policy::resolve_backends_tls_policy(
                 acc,
                 &backend_resolution.backends,
@@ -8138,6 +8353,11 @@ fn http_route_resources(
                 // persistence use an Upstream so SNI/SAN/CA and sticky cookies
                 // can be projected (direct proxies have no serialized
                 // backend_tls_sni field).
+                ensure_upstream_target_count_admissible(
+                    object,
+                    &format!("rules[{rule_index}].backendRefs"),
+                    backend_resolution.backends.len(),
+                )?;
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backend_resolution.backends);
                 let route_suffix = route_scoped_suffix(
@@ -8368,6 +8588,23 @@ fn http_route_resources(
                         dispatch_rules_carry_field(&rules, "request_transform");
                     let rules_have_response_transform =
                         dispatch_rules_carry_field(&rules, "response_transform");
+                    if !rules.is_empty() {
+                        let config_bytes = mesh_route_dispatch_published_config_bytes(
+                            &rules,
+                            !has_path_only_match,
+                        );
+                        if config_bytes > MAX_PLUGIN_CONFIG_SIZE {
+                            return Err(invalid_resource(
+                                object,
+                                format!(
+                                    "rules[{rule_index}] dispatch configuration \
+                                     {UNSUPPORTED_SHAPE_MARKER}: its mesh_route_dispatch plugin \
+                                     config is {config_bytes} bytes, exceeding the \
+                                     {MAX_PLUGIN_CONFIG_SIZE}-byte limit"
+                                ),
+                            ));
+                        }
+                    }
                     if let Some(mut plugin) = mesh_route_dispatch_plugin_from_rules(
                         &proxy_id,
                         config_namespace,
@@ -9719,6 +9956,7 @@ fn gateway_match_type_is_exact(value: &Value) -> bool {
 fn route_backends(
     object: &K8sObject,
     rule: &Value,
+    rule_index: usize,
     acc: &mut K8sAccumulator,
 ) -> Result<RouteBackendResolution, K8sTranslateError> {
     let mut backend_groups = Vec::new();
@@ -9801,7 +10039,23 @@ fn route_backends(
             backend_port,
             weight,
             pin_session_endpoints,
-        );
+        )
+        .map_err(|too_many| {
+            let kind_label = match too_many.kind {
+                super::backend_ref::BackendKind::Service => "Service",
+                super::backend_ref::BackendKind::ServiceImport => "ServiceImport",
+            };
+            invalid_resource(
+                object,
+                format!(
+                    "rules[{rule_index}].backendRefs {kind_label} {:?}/{:?} expands to more than \
+                     {MAX_TARGETS_PER_UPSTREAM} unique (address, port) endpoints, which \
+                     {UNSUPPORTED_SHAPE_MARKER}: Ferrum accepts at most \
+                     {MAX_TARGETS_PER_UPSTREAM} targets per upstream",
+                    too_many.namespace, too_many.name
+                ),
+            )
+        })?;
         if pin_session_endpoints
             && backend_kind == super::backend_ref::BackendKind::Service
             && endpoint_backends
@@ -9835,6 +10089,11 @@ fn route_backends(
         });
     }
     let backends = flatten_route_backend_groups(backend_groups);
+    ensure_upstream_target_count_admissible(
+        object,
+        &format!("rules[{rule_index}].backendRefs"),
+        backends.len(),
+    )?;
     if skipped_zero > 0 {
         if has_only_zero_weight_backend_refs(rule) {
             if object.kind == "HTTPRoute" {
@@ -10196,6 +10455,11 @@ fn l4_route_proxies_for_namespace(
             // The upstream lives beside the proxies that reference it: in the
             // parent Gateway's namespace, under the same source-bound id rule
             // as the proxy when that is not the route's own namespace.
+            ensure_upstream_target_count_admissible(
+                object,
+                &format!("rules[{rule_index}].backendRefs"),
+                resolved.backends.len(),
+            )?;
             let upstream_id = if config_namespace == object.metadata.namespace {
                 resource_id(
                     "gwapi-l4-upstream",

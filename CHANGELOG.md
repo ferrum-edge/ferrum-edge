@@ -39,6 +39,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Kubernetes route translation now refuses oversized upstream expansions,
+  oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
+  listen paths per route.** Istio `VirtualService` HTTP routes now run the
+  shared listen-path admission check at translation time (before path collapse
+  or route-table admission), and refuse `http[].route[]` lists exceeding
+  `MAX_TARGETS_PER_UPSTREAM` (1000). Gateway API `HTTPRoute`, `GRPCRoute`, L4,
+  and GAMMA routes now enforce `MAX_TARGETS_PER_UPSTREAM` (counting unique
+  `(address, port)` targets across slices for headless Services, selector-less
+  Services, and `ServiceImport`s, as well as summed rule `backendRefs`),
+  refusing only the offending route (`Accepted=False` / `UnsupportedValue`)
+  while keeping the existing Service DNS fallback for session-pinned
+  selector-backed ClusterIP Services. Single and merged `mesh_route_dispatch`
+  plugin configurations are now bounded to `MAX_PLUGIN_CONFIG_SIZE` (1 MiB,
+  1,048,576 bytes): when routes merge onto a shared Gateway listener or GAMMA
+  Service proxy, older routes in Gateway API conflict order stay programmed and
+  only newer overflowing routes are refused. Other tenants on a shared Gateway
+  keep receiving updates without namespace containment; the publish-time gate
+  remains as the backstop. See the [upgrade guide](docs/upgrade_guide.md).
 - **gRPC-Web translation checks now use typed plugin state, buffered framing
   records its emitted `grpc_status`, and HTTP-only custom request plugins warn
   at cache build (#7811).** `grpc_web::request_is_grpc_web_translated`,
