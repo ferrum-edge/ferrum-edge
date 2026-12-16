@@ -206,6 +206,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   therefore reported a different `ai_model` and a different `model_pricing`
   cost depending only on buffering. The buffered parser now selects the first
   publishable model too.
+
+- **One expired CRL for an unrelated CA no longer stops mesh connection
+  reuse (#8054).** The Sidecar mesh-mTLS and HBONE pools bounded every pooled
+  connection by the earliest `nextUpdate` across the whole shared CRL list,
+  while the verifier enforces only the CRLs that police the peer chain. One
+  stale CRL for another CA made every new connection already expired, so each
+  request paid a fresh handshake. The pools now bound a connection only by the
+  CRLs whose issuer is the issuer of a certificate the peer presented and that
+  were current when the dial began, and log a sampled warning when a fresh
+  connection is already past its deadline.
 - **A multi-CP data plane no longer fails closed while a healthy fallback CP
   is still untried (#7829).** The DP always tries the primary CP first, and
   its first failed connect marked CP authority `lost`. With the applied

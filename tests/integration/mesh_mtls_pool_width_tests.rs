@@ -41,9 +41,12 @@ use http_body_util::{BodyExt, Full};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use rcgen::{
-    BasicConstraints, CertificateParams, DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa,
-    Issuer, KeyPair, KeyUsagePurpose, PKCS_ECDSA_P256_SHA256,
+    BasicConstraints, CertificateParams, CertificateRevocationListParams, DistinguishedName,
+    DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair, KeyUsagePurpose,
+    PKCS_ECDSA_P256_SHA256, SerialNumber,
 };
+use rustls::pki_types::CertificateRevocationListDer;
+use rustls::pki_types::pem::PemObject;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -363,6 +366,20 @@ async fn fixture_with_peer_lifetime(
     max_connections: Option<u32>,
     peer_lifetime: time::Duration,
 ) -> Fixture {
+    fixture_with_peer_lifetime_and_crls(pool_config, max_connections, peer_lifetime, |_, _| {
+        Vec::new()
+    })
+    .await
+}
+
+/// [`fixture_with_peer_lifetime`] whose pool enforces the CRL list
+/// `make_crls` builds from the mesh root's PEM certificate and key.
+async fn fixture_with_peer_lifetime_and_crls(
+    pool_config: PoolConfig,
+    max_connections: Option<u32>,
+    peer_lifetime: time::Duration,
+    make_crls: impl FnOnce(&str, &str) -> Vec<CertificateRevocationListDer<'static>>,
+) -> Fixture {
     let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
@@ -379,12 +396,15 @@ async fn fixture_with_peer_lifetime(
     ));
     let peer_slot = svid_slot(bundle_for(peer_id.clone(), peer_leaf, peer_key, root_der));
     let peer = start_holding_peer(peer_slot).await;
+    let crls = make_crls(&root_pem, &root_key_pem);
 
-    let pool = MeshMtlsConnectionPool::new(
+    let pool = MeshMtlsConnectionPool::new_with_svid_generation_and_crls(
         pool_config,
         DnsCache::new(DnsConfig::default()),
         gateway_slot,
+        Arc::new(crls),
         4,
+        Arc::new(std::sync::atomic::AtomicU64::new(0)),
     );
     let limiter = Arc::new(BackendConnectionLimiter::new());
     pool.attach_backend_conn_limit(Arc::clone(&limiter));
@@ -839,6 +859,68 @@ async fn a_peer_that_stops_reading_trips_the_h2_pipe_write_timeout() {
         "the reset must be attributed to the HTTP/2 pipe write bound"
     );
     fixture.peer.release_all();
+}
+
+/// A CRL signed by the CA in `issuer_pem` / `issuer_key_pem` revoking nothing,
+/// whose `nextUpdate` is `next_update_in` from now (negative: already expired).
+fn empty_crl_signed_by(
+    issuer_pem: &str,
+    issuer_key_pem: &str,
+    next_update_in: time::Duration,
+) -> CertificateRevocationListDer<'static> {
+    let issuer_key = KeyPair::from_pem(issuer_key_pem).expect("issuer key");
+    let issuer = Issuer::from_ca_cert_pem(issuer_pem, issuer_key).expect("issuer");
+    let next_update = time::OffsetDateTime::now_utc() + next_update_in;
+    let pem = CertificateRevocationListParams {
+        this_update: next_update - time::Duration::days(2),
+        next_update,
+        crl_number: SerialNumber::from(1_u64),
+        issuing_distribution_point: None,
+        revoked_certs: Vec::new(),
+        key_identifier_method: rcgen::KeyIdMethod::Sha256,
+    }
+    .signed_by(&issuer)
+    .expect("sign crl")
+    .pem()
+    .expect("crl pem");
+    CertificateRevocationListDer::from_pem_slice(pem.as_bytes()).expect("parse crl")
+}
+
+/// Issue #8054: one expired CRL from a CA that does not issue the peer's chain
+/// made every pooled connection born expired, so every request paid a fresh
+/// handshake although the verifier accepted the peer. Only the CRLs the
+/// verifier could enforce for the peer chain bound the connection now: the
+/// mesh root's own fresh CRL applies, the unrelated expired one does not, and
+/// the second request reuses the first connection.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_expired_unrelated_crl_does_not_stop_pooled_http_connection_reuse() {
+    let fixture = fixture_with_peer_lifetime_and_crls(
+        PoolConfig::default(),
+        None,
+        time::Duration::hours(1),
+        |root_pem, root_key_pem| {
+            let other_td = TrustDomain::new("other.example").unwrap();
+            let (_, other_pem, other_key_pem) = synthetic_root(&other_td);
+            vec![
+                empty_crl_signed_by(&other_pem, &other_key_pem, -time::Duration::hours(1)),
+                empty_crl_signed_by(root_pem, root_key_pem, time::Duration::days(7)),
+            ]
+        },
+    )
+    .await;
+    let (_sender, future) = dispatch(&fixture).await;
+    expect_ok(future).await;
+    assert_eq!(fixture.peer.accepted(), 1);
+    assert_eq!(fixture.pool.pool_size(), 1);
+
+    let (_sender, future) = dispatch(&fixture).await;
+    expect_ok(future).await;
+    assert_eq!(
+        fixture.peer.accepted(),
+        1,
+        "the second request must reuse the pooled connection, not dial again"
+    );
+    assert_eq!(fixture.pool.pool_size(), 1);
 }
 
 /// A pooled connection is never handed to a new request once the peer's SVID
