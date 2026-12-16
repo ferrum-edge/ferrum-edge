@@ -1497,6 +1497,16 @@ proxies it has three roles:
   whatever `backend_write_timeout_ms` is and whether or not the request
   carries an authorization lifetime.
 
+  **Unfinished uploads end the connection.** Whenever the gateway answers a
+  request itself before the backend answered (this `408`, a `504`, a `502`,
+  a route deadline) while the client's upload is still unfinished, the
+  gateway stops reading that upload and releases the backend connection
+  carrying it. An HTTP/1.1 client connection is closed after that response,
+  because the unread rest of the body cannot be told apart from a next
+  request. With `backend_write_timeout_ms: 0`, where no upload timer runs,
+  the response also carries `Connection: close` (issue #8062). On HTTP/2
+  and HTTP/3 only the request stream ends; the connection stays open.
+
   **Open request streams.** The rule looks only at whether the request body
   is still open and the transport is waiting on the client. It cannot tell a
   client that stopped mid-upload from a client correctly waiting on a backend

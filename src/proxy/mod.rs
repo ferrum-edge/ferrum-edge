@@ -38895,7 +38895,11 @@ fn boxed_handle_proxy_request_inner(
 ) -> impl std::future::Future<Output = Result<Response<ProxyBody>, hyper::Error>> + Send {
     Box::pin(async move {
         let mut client_abort = client_abort_scope::ClientAbortScope::new();
-        let response = handle_proxy_request_inner(
+        let http1 = matches!(
+            req.version(),
+            hyper::Version::HTTP_10 | hyper::Version::HTTP_11
+        );
+        let mut response = handle_proxy_request_inner(
             req,
             state,
             remote_addr,
@@ -38907,9 +38911,36 @@ fn boxed_handle_proxy_request_inner(
             &mut client_abort,
         )
         .await;
+        if http1
+            && client_abort
+                .context()
+                .is_some_and(RequestContext::client_upload_released)
+        {
+            apply_released_upload_connection_close(&mut response);
+        }
         client_abort.complete();
         response
     })
+}
+
+/// An HTTP/1.1 request whose unfinished upload a backend dispatcher released
+/// (issue #8062): the gateway answered without reading the rest of the body,
+/// so the connection cannot carry another request. Saying so in the response
+/// (RFC 9112 §9.6) makes the close deterministic for the client; the
+/// connection itself ends once the released body is dropped, because hyper's
+/// server then stops reading it. Out of line: only a released upload reaches
+/// it.
+#[cold]
+#[inline(never)]
+fn apply_released_upload_connection_close(
+    response: &mut Result<Response<ProxyBody>, hyper::Error>,
+) {
+    if let Ok(response) = response {
+        response.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
 }
 
 /// Inner implementation of [`handle_proxy_request`] — separated so the outer
@@ -57693,6 +57724,10 @@ async fn proxy_to_backend(
     let mut write_watermark_expired = false;
     let header_deadline_at = absolute_response_header_read_bound(proxy.backend_read_timeout_ms);
     let send_bound_at = send_bound.at;
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let bounded = send_buffered_upload_with_protocol_nack_replay(
         req_builder,
         buffered_replay.take(),
@@ -57815,6 +57850,7 @@ async fn proxy_to_backend(
     drop(conn_lane_lease);
     let response = match send_result {
         Ok(response) => {
+            unpumped_upload_release.defuse();
             // A streaming request body that overran `max_request_body_size_bytes`
             // is authoritative regardless of how the send/receive race resolved.
             // `SizeLimitedIncoming` forwards bytes up to the limit before it
@@ -59156,6 +59192,13 @@ async fn proxy_to_backend_direct_h1(
     *backend_admission_started_at = Instant::now();
     backend_attempt_handoff.mark_handed_to_backend(retained_body.as_ref());
 
+    // From the checkout on, every exit that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062): a checkout that
+    // times out or fails abandons the upload as surely as a backend that never
+    // answers. Admission refusals above stay outside it, like every other
+    // pre-dispatch rejection.
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
     let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
     let conn_proxy = conn_effective_proxy.as_ref();
@@ -59386,7 +59429,10 @@ async fn proxy_to_backend_direct_h1(
             }
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded
                     .as_ref()
@@ -66166,6 +66212,10 @@ async fn proxy_to_backend_hbone_after_ready(
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
     let authorization_at = send_auth_deadline.as_ref().map(|(plan, _, _)| plan.at);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -66329,7 +66379,10 @@ async fn proxy_to_backend_hbone_after_ready(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -67323,6 +67376,10 @@ async fn proxy_to_backend_unix(
     };
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -67483,7 +67540,10 @@ async fn proxy_to_backend_unix(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -69092,6 +69152,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         response.request_on_wire = false;
         return (response, None, None);
     }
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => fut,
         Err(err) => {
@@ -69281,7 +69345,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         );
     };
     let response = match send_result {
-        Ok(response) => response,
+        Ok(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         Err(err) => {
             if body_size_exceeded.load(Ordering::Acquire) {
                 return (
@@ -70027,6 +70094,11 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
+            if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -70255,6 +70327,14 @@ async fn proxy_to_backend_http2(
             None,
         );
     }
+    // Every exit below that is not the backend's own response records the
+    // released upload (issue #8062). The cancel channel already resets it;
+    // the guard makes the HTTP/1.1 frontend close the connection.
+    let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
+        unpumped_upload_wait.as_ref(),
+        passthrough_upload_latch.as_ref(),
+        ctx,
+    );
     // Send to backend with read timeout (0 = no timeout)
     let h2_send_fut = sender.send_request(backend_req);
     let request_body_too_large = || {
@@ -70506,7 +70586,10 @@ async fn proxy_to_backend_http2(
     // downstream, and the authoritative 413 still wins over a transport
     // classification.
     let response = match response {
-        Some(response) => response,
+        Some(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         None => {
             debug_assert!(header_write_watermark_expired);
             if let Some(cancel_tx) = body_cancel_tx.take() {

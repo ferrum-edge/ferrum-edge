@@ -100,6 +100,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   slice, so none of that is observable. The docs now say so and give a
   log-based way to diagnose a DP that has not converged.
 
+- **HTTP/1.1: a stalled upload no longer holds the client connection open
+  after the gateway's response (#8062).** With `backend_write_timeout_ms: 0`
+  and no authorization lifetime, a streaming upload is forwarded without the
+  gateway-owned upload pump, so the backend transport's connection task owns
+  the client body. When the client stopped sending mid-body, the gateway
+  answered at `backend_read_timeout_ms`, but that task never let go of the
+  client body: the client connection and the backend connection stayed open,
+  even with `Connection: close`. A dispatcher that leaves the attempt before
+  the backend answered now releases the upload and wakes that task, the
+  vendored hyper HTTP/1.1 client then finishes the canceled connection and
+  drops the body (new hyper patch 012, a backport of hyperium/hyper#4086),
+  the response carries `Connection: close`, and the connection closes after
+  it (RFC 9112 §9.6). An upload the client finished, and a backend that
+  answered first, are unchanged.
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the

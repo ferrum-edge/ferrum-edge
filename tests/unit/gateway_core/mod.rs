@@ -103,6 +103,7 @@ mod grpc_auth_iss_claim_tests;
 mod grpc_capability_probe_log_tests;
 mod grpc_proxy_tests;
 mod gso_batch_buf_tests;
+mod h1_closing_dispatcher_tests;
 #[cfg(feature = "bench-h1-profile")]
 mod h1_profile_tests;
 mod h1_send_release_tests;
