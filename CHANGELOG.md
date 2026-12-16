@@ -436,6 +436,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
+  L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
+  guard drops non-relay traffic to an enrolled pod, so the client got `504`
+  (`hbone_connect_timeout`) after the connect timeout while the L7 path to the same pod worked.
+  The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
+  address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
+  original client is asserted as the source. There is no direct-dial fallback, and the
+  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
+  remains unsupported.
+
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
 - **BREAKING: `FERRUM_ACME_AUTO_RENEW_ENABLED=true` is refused on a build
