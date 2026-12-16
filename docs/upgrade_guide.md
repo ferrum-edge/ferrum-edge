@@ -663,6 +663,59 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### Per-route admission for oversized Kubernetes route expansions and dispatch configs
+
+The Kubernetes translator now refuses individual routes that exceed Ferrum's
+data-plane size and path bounds at translation time, instead of letting them
+reach the publish-time namespace containment gate or data-plane snapshot
+validation:
+
+- **Istio `VirtualService` HTTP `match[].uri` paths.** VirtualService HTTP
+  routes now run the same listen-path admission check as Gateway API routes at
+  translation time (maximum 500 bytes, no control characters, canonical policy
+  path, compilable regex), including on guarded routes that collapse onto a
+  broader `listen_path`. An inadmissible VirtualService is refused per object
+  with `FerrumAccepted=False` / `Invalid` naming the failing match and limit.
+- **Per-upstream target limit (`MAX_TARGETS_PER_UPSTREAM`, 1000).** A route
+  whose headless Service, selector-less Service (counting unique `(address,
+  port)` endpoints across slices), `ServiceImport`, combined rule
+  `backendRefs`, or VirtualService `http[].route[]` expands to more than 1000
+  targets is refused per object (`Accepted=False` / `UnsupportedValue` on
+  Gateway API routes; `FerrumAccepted=False` / `Invalid` on VirtualServices)
+  rather than being silently truncated or containing a shared Gateway's entire
+  namespace. Selector-backed ClusterIP Services with session persistence keep
+  their existing Service DNS fallback and warning.
+- **`mesh_route_dispatch` plugin config size limit (`MAX_PLUGIN_CONFIG_SIZE`,
+  1 MiB).** A single route (`HTTPRoute`, `GRPCRoute`, or `VirtualService`)
+  whose generated `mesh_route_dispatch` plugin config exceeds 1,048,576 bytes
+  is refused at translation time. When multiple `HTTPRoute`, `GRPCRoute`, or
+  GAMMA routes merge onto one shared proxy whose combined
+  `mesh_route_dispatch` config exceeds 1 MiB, routes are admitted in Gateway API
+  conflict order (by `metadata.creationTimestamp`, then `{namespace}/{name}`,
+  then kind) so older routes stay programmed and newer overflowing route(s) are
+  refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
+  GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
+  cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
+  those ports.
+
+**What changed.** Previously, oversized upstreams and merged
+`mesh_route_dispatch` configs bypassed per-route translation admission and
+either caused data planes to refuse the snapshot or triggered namespace-wide
+containment on a shared Gateway's namespace, stopping updates for other tenants
+on that Gateway. Now only the offending route is refused and every other route
+keeps updating.
+
+**How to check.** Inspect route status conditions for `Accepted=False`
+(`UnsupportedValue`) or `FerrumAccepted=False` (`Invalid`) messages naming the
+500-byte listen-path limit, the 1000-target per-upstream limit, or the
+1,048,576-byte plugin config size limit.
+
+**How to fix.** Shorten or canonicalize the VirtualService URI match, route to
+a ClusterIP Service (or split large endpoint sets across Services/routes so
+each upstream has at most 1000 targets), or split large merged rule sets across
+distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
+stays within 1 MiB.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

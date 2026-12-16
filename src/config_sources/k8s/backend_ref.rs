@@ -641,18 +641,33 @@ pub(crate) fn message_is_unsupported_backend_protocol(message: &str) -> bool {
                 || message.contains("does not expose a supported TCP port")))
 }
 
+/// A backendRef whose direct EndpointSlice expansion exceeds Ferrum's
+/// per-upstream target limit (`MAX_TARGETS_PER_UPSTREAM`) after deduplicating
+/// on `(address, port)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct TooManyBackendTargets {
+    pub(crate) kind: BackendKind,
+    pub(crate) namespace: String,
+    pub(crate) name: String,
+}
+
 /// Materialize one authorized, port-resolved backend into route backends.
 ///
 /// Service targets may expand onto ready EndpointSlice addresses when pod
 /// discovery is enabled; a selector-backed ClusterIP Service expands only with
 /// `pin_cluster_ip_endpoints` (session persistence, see
-/// `core::endpoint_route_backends_for_service`). When expansion is empty,
+/// `core::service_endpoint_expansion`). When expansion is empty,
 /// ClusterIP Services fall back to Service DNS on `backendRefs[].port`
 /// (kube-proxy maps it), while
 /// headless Services fall back to Service DNS on `targetPort` because CoreDNS
 /// returns pod IPs that listen on the container port. ServiceImport targets
 /// expand onto MCS-labeled EndpointSlices when present; otherwise they use
 /// ClusterSet DNS.
+///
+/// When a headless/selector-less Service or ServiceImport expands to more than
+/// `MAX_TARGETS_PER_UPSTREAM` distinct `(address, port)` targets, this returns
+/// `Err(TooManyBackendTargets)` so the caller refuses that route rather than
+/// silently truncating or publishing an Upstream every data plane would reject.
 pub(crate) fn materialize_backend(
     acc: &K8sAccumulator,
     kind: BackendKind,
@@ -661,48 +676,65 @@ pub(crate) fn materialize_backend(
     port: u16,
     weight: u32,
     pin_cluster_ip_endpoints: bool,
-) -> Vec<RouteBackend> {
+) -> Result<Vec<RouteBackend>, TooManyBackendTargets> {
     match kind {
         BackendKind::Service => {
-            let endpoint_backends = acc.endpoint_route_backends_for_service(
+            match acc.service_endpoint_expansion(
                 namespace,
                 name,
                 port,
                 weight,
                 pin_cluster_ip_endpoints,
-            );
-            if !endpoint_backends.is_empty() {
-                return endpoint_backends;
+            ) {
+                Ok(endpoint_backends) if !endpoint_backends.is_empty() => {
+                    return Ok(endpoint_backends);
+                }
+                Err(super::core::ServiceEndpointFallback::TooManyDirectEndpoints) => {
+                    return Err(TooManyBackendTargets {
+                        kind,
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                    });
+                }
+                Ok(_) | Err(_) => {}
             }
             // Headless Services resolve to pod IPs via DNS; dial targetPort.
             // ClusterIP Services keep `port` so kube-proxy can DNAT it.
             let dial_port = acc.service_dns_fallback_dial_port(namespace, name, port);
-            vec![RouteBackend {
+            Ok(vec![RouteBackend {
                 host: backend_dns_name(kind, name, namespace, &acc.options.cluster_domain),
                 port: dial_port,
                 weight,
                 service_namespace: Some(namespace.to_string()),
                 service_name: Some(name.to_string()),
                 service_port: Some(port),
-            }]
+            }])
         }
         BackendKind::ServiceImport => {
-            let endpoint_backends =
-                acc.endpoint_route_backends_for_service_import(namespace, name, port, weight);
-            if !endpoint_backends.is_empty() {
-                return endpoint_backends;
+            match acc.endpoint_route_backends_for_service_import(namespace, name, port, weight) {
+                Ok(endpoint_backends) if !endpoint_backends.is_empty() => {
+                    return Ok(endpoint_backends);
+                }
+                Err(super::core::ServiceEndpointFallback::TooManyDirectEndpoints) => {
+                    return Err(TooManyBackendTargets {
+                        kind,
+                        namespace: namespace.to_string(),
+                        name: name.to_string(),
+                    });
+                }
+                Ok(_) | Err(_) => {}
             }
             // Do not stamp Service identity tags: BackendTLSPolicy /
             // BackendLBPolicy attach to core Services only, and a same-named
             // local Service must not inherit policy from an Import backend.
-            vec![RouteBackend {
+            Ok(vec![RouteBackend {
                 host: backend_dns_name(kind, name, namespace, &acc.options.cluster_domain),
                 port,
                 weight,
                 service_namespace: None,
                 service_name: None,
                 service_port: None,
-            }]
+            }])
         }
     }
 }
