@@ -7908,17 +7908,29 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
     let owned_grpc_web_response_content_type =
         crate::plugins::grpc_web::retained_response_content_type(ctx).map(str::to_owned);
     let grpc_web_response_content_type = owned_grpc_web_response_content_type.as_deref();
-    let (response_replaced, _) = crate::proxy::transform_buffered_response_body_with_deadline(
-        plugins,
-        ctx,
-        crate::proxy::buffered_response_representation_origin(response_body_rejected),
-        response_status,
-        response_headers,
-        response_body,
-        grpc_web_response_content_type,
-        initial_response_header_policy_plugins,
-    )
-    .await;
+    let (response_replaced, body_transformed) =
+        crate::proxy::transform_buffered_response_body_with_deadline(
+            plugins,
+            ctx,
+            crate::proxy::buffered_response_representation_origin(response_body_rejected),
+            response_status,
+            response_headers,
+            response_body,
+            grpc_web_response_content_type,
+            initial_response_header_policy_plugins,
+        )
+        .await;
+    if response_body_rejected && !response_replaced && body_transformed {
+        // A response-body transform rewrote an earlier `on_response_body`
+        // rejection without installing a gateway terminal: re-derive the
+        // logged `grpc_status` from the final transformed rejection (#7811).
+        crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
+        crate::proxy::record_final_rejection_grpc_status(
+            &mut ctx.metadata,
+            response_headers,
+            response_body,
+        );
+    }
     response_body_rejected |= response_replaced;
 
     if !response_body_rejected && !charged_backend_deadline_terminal {
