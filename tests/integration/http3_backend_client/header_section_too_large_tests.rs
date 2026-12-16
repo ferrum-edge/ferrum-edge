@@ -4,7 +4,7 @@
 //! `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), h3 refuses to open the
 //! request stream before any bytes reach the backend. Every native-H3 dispatch
 //! path (HTTP/1.1–HTTP/2-to-HTTP/3 bridge, HTTP/3-to-HTTP/3 streaming, buffered
-//! + retry, and native gRPC over HTTP/3) must classify that refusal as the
+//! and retry, and native gRPC over HTTP/3) must classify that refusal as the
 //! typed client error `ErrorClass::RequestHeaderTooLarge`, answer HTTP `431`
 //! (or Trailers-Only gRPC `RESOURCE_EXHAUSTED` under HTTP `200`) with no
 //! `X-Gateway-Error`, skip retries (never rotating to another target), preserve
@@ -724,11 +724,34 @@ async fn h1_to_native_h3_oversized_header_section_returns_431_and_keeps_breaker_
     server_task.abort();
 }
 
+struct H3ClientResponse {
+    response: http::Response<()>,
+    trailers: Option<http::HeaderMap>,
+}
+
+impl H3ClientResponse {
+    fn status(&self) -> http::StatusCode {
+        self.response.status()
+    }
+
+    fn headers(&self) -> &http::HeaderMap {
+        self.response.headers()
+    }
+
+    fn grpc_status(&self) -> Option<&str> {
+        self.trailers
+            .as_ref()
+            .and_then(|t| t.get("grpc-status"))
+            .or_else(|| self.response.headers().get("grpc-status"))
+            .and_then(|v| v.to_str().ok())
+    }
+}
+
 async fn send_h3_client_request(
     send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
     request: http::Request<()>,
     body: Option<Bytes>,
-) -> http::Response<()> {
+) -> H3ClientResponse {
     let mut stream = send_request
         .send_request(request)
         .await
@@ -744,8 +767,27 @@ async fn send_h3_client_request(
         .await
         .expect("H3 response timed out")
         .expect("H3 response");
-    while let Ok(Some(_)) = stream.recv_data().await {}
-    response
+    let mut data_ok = true;
+    loop {
+        match stream.recv_data().await {
+            Ok(Some(_)) => {}
+            Ok(None) => break,
+            Err(_) => {
+                data_ok = false;
+                break;
+            }
+        }
+    }
+    let trailers = if data_ok {
+        tokio::time::timeout(Duration::from_secs(10), stream.recv_trailers())
+            .await
+            .expect("H3 trailers timed out")
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    H3ClientResponse { response, trailers }
 }
 
 /// Native HTTP/3 → HTTP/3 dispatch across streaming, buffered + retry (with a
@@ -1030,10 +1072,7 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
         "h3->h3 gRPC warmup must return 200"
     );
     assert_eq!(
-        grpc_warm
-            .headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
+        grpc_warm.grpc_status(),
         Some("0"),
         "h3->h3 gRPC warmup must return grpc-status: 0"
     );
@@ -1068,7 +1107,15 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
                 .get("grpc-status")
                 .and_then(|v| v.to_str().ok()),
             Some("8"),
-            "h3->h3 gRPC oversized request {i} must return RESOURCE_EXHAUSTED (8)"
+            "h3->h3 gRPC oversized request {i} must return Trailers-Only RESOURCE_EXHAUSTED (8)"
+        );
+        assert!(
+            resp.headers().get("x-gateway-error").is_none(),
+            "h3->h3 gRPC oversized request {i} must not carry X-Gateway-Error"
+        );
+        assert!(
+            resp.trailers.is_none(),
+            "h3->h3 gRPC oversized request {i} must be Trailers-Only with no trailing frame"
         );
     }
     assert_eq!(
@@ -1095,11 +1142,9 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
     let grpc_followup = send_h3_client_request(&mut send_request, grpc_followup_req, None).await;
     assert_eq!(grpc_followup.status(), 200);
     assert_eq!(
-        grpc_followup
-            .headers()
-            .get("grpc-status")
-            .and_then(|v| v.to_str().ok()),
-        Some("0")
+        grpc_followup.grpc_status(),
+        Some("0"),
+        "h3->h3 gRPC followup must return grpc-status: 0"
     );
     assert_breaker_neutral_and_h3_supported(
         &state,
