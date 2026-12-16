@@ -817,12 +817,6 @@ impl http_body::Body for GrpcBody {
                             {
                                 scanner.push(data, messages);
                             }
-                        } else if frame.trailers_ref().is_some()
-                            && let Some(guard) = framing_guard.as_mut()
-                            && let Err(msg) = guard.finish()
-                        {
-                            publish_grpc_upload_bytes(request_bytes, *bytes_seen);
-                            return Poll::Ready(Some(Err(msg.into())));
                         }
                         Poll::Ready(Some(Ok(frame)))
                     }

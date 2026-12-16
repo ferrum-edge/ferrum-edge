@@ -5971,7 +5971,7 @@ async fn handle_h3_request(
             Ok(Ok(H3NativeGrpcPrefixPeek::NotGrpcBuffered(body_data))) => {
                 crate::proxy::store_request_body_metadata(&mut ctx, &body_data, true, false, false);
                 ctx.bytes_sent_observed
-                    .fetch_max(body_data.len() as u64, Ordering::Release);
+                    .fetch_max(body_data.len() as u64, std::sync::atomic::Ordering::Release);
                 ctx.set_native_grpc_prefix_outcome(
                     crate::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
                 );
@@ -6086,6 +6086,8 @@ async fn handle_h3_request(
             .has(crate::plugin_cache::PluginCapabilities::NORMALIZES_BUFFERED_REQUEST_BODY_BEFORE_BEFORE_PROXY)
         {
             let mut tmp_headers = std::mem::take(&mut ctx.headers);
+            let normalize_needs_text = before_proxy_body_requirements.needs_text
+                || ctx.native_grpc_prefix_outcome().is_some();
             // Boxed out of line: the normalizer chain must not widen this
             // handler's frame (see `h3_request_handler_boxes_its_largest_dispatch_relays`).
             let normalize_result =
@@ -6095,8 +6097,7 @@ async fn handle_h3_request(
                     &mut tmp_headers,
                     body_data,
                     retained_request_charge.as_mut(),
-                    before_proxy_body_requirements.needs_text
-                        || ctx.native_grpc_prefix_outcome().is_some(),
+                    normalize_needs_text,
                     before_proxy_body_requirements.needs_bytes,
                 )
                 .await;

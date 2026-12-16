@@ -42452,6 +42452,8 @@ async fn handle_proxy_request_inner(
                 .has(PluginCapabilities::NORMALIZES_BUFFERED_REQUEST_BODY_BEFORE_BEFORE_PROXY)
             {
                 let mut tmp_headers = std::mem::take(&mut ctx.headers);
+                let normalize_needs_text = before_proxy_body_requirements.needs_text
+                    || ctx.native_grpc_prefix_outcome().is_some();
                 let normalize_result =
                     apply_buffered_request_body_normalization_before_before_proxy(
                         &plugins,
@@ -42459,8 +42461,7 @@ async fn handle_proxy_request_inner(
                         &mut tmp_headers,
                         &mut buffered.body,
                         buffered.budget.as_mut(),
-                        before_proxy_body_requirements.needs_text
-                            || ctx.native_grpc_prefix_outcome().is_some(),
+                        normalize_needs_text,
                         before_proxy_body_requirements.needs_bytes,
                     )
                     .await;
@@ -45674,6 +45675,12 @@ async fn handle_proxy_request_inner(
                         owned_proxy_headers.as_ref().unwrap_or(&ctx.headers),
                     )
                 };
+                let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
+                let grpc_prefix_options = grpc_proxy::GrpcStreamingPrefixOptions {
+                    prefix: grpc_prefix,
+                    trailers: grpc_prefix_trailers,
+                    enforce_framing: ctx.native_grpc_incremental_framing_check(),
+                };
                 let result = {
                     let streaming_headers = match prebuilt_grpc_headers {
                         Some(prebuilt) => {
@@ -45695,12 +45702,6 @@ async fn handle_proxy_request_inner(
                                     .headers(owned_proxy_headers.as_ref().unwrap_or(&ctx.headers)),
                             )
                         }
-                    };
-                    let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
-                    let grpc_prefix_options = grpc_proxy::GrpcStreamingPrefixOptions {
-                        prefix: grpc_prefix,
-                        trailers: grpc_prefix_trailers,
-                        enforce_framing: ctx.native_grpc_incremental_framing_check(),
                     };
                     let attempt = boxed_proxy_future(|| {
                         grpc_proxy::proxy_grpc_request_streaming(
