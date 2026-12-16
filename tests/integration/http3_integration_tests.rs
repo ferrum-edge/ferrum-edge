@@ -169,6 +169,13 @@ fn create_http3_test_gateway_config() -> GatewayConfig {
 #[path = "http3_backend_client/stream_credit_tests.rs"]
 mod backend_stream_credit;
 
+// A request-scoped failure (a client upload fault, an oversized request header
+// section) on a pooled native-H3 backend connection keeps that connection
+// pooled. A submodule so the existing `http3_integration_tests` shard filter
+// runs it.
+#[path = "http3_backend_client/request_fault_pool_retention_tests.rs"]
+mod backend_request_fault_pool_retention;
+
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {
