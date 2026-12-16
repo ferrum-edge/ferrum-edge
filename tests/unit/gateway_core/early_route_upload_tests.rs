@@ -1570,23 +1570,23 @@ fn every_early_collector_takes_the_previewed_route_total() {
         proxy
             .matches("plugin_cache_view.early_route_total_at(&ctx,")
             .count(),
-        3,
-        "the H1/H2 pre-authenticate, authorize and pre-before_proxy collectors"
+        4,
+        "the H1/H2 pre-authenticate, authorize, pre-before_proxy collectors and bounded native-gRPC prefix peek"
     );
     assert_eq!(
         proxy
             .matches("Err(RequestBodyBufferError::RouteDeadlineExceeded) => {")
             .count(),
-        3
+        4
     );
     assert_eq!(
         server
             .matches("let upload_bound = h3_early_upload_bound(")
             .count(),
-        3,
-        "the native-H3 pre-authenticate, authorize and pre-before_proxy drains"
+        4,
+        "the native-H3 pre-authenticate, authorize, pre-before_proxy drains and bounded native-gRPC prefix peek"
     );
-    assert_eq!(server.matches("upload_bound.route_wins(),").count(), 3);
+    assert_eq!(server.matches("upload_bound.route_wins(),").count(), 4);
 }
 
 #[test]

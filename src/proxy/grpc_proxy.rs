@@ -244,6 +244,15 @@ pub struct GrpcStreamingPrefixOptions {
     pub enforce_framing: bool,
 }
 
+/// Boxed state attached to [`GrpcBody::Streaming`] only when pre-dispatch
+/// native-gRPC prefix inspection or incremental framing validation is active,
+/// keeping the `GrpcBody` enum compact on the common path.
+pub struct GrpcStreamingNativePrefix {
+    prefix: Option<Bytes>,
+    trailers: Option<hyper::HeaderMap>,
+    framing_guard: Option<GrpcStreamingFrameGuard>,
+}
+
 /// Sum type for gRPC request bodies: either pre-buffered or streaming from the
 /// client. This allows a single pool type (`SendRequest<GrpcBody>`) to handle
 /// both buffered (retries, plugins) and streaming (zero-copy fast path) bodies.
@@ -317,16 +326,9 @@ pub enum GrpcBody {
         /// RST_STREAM — never a clean END_STREAM the backend could mistake for
         /// a complete request stream.
         incoming: crate::proxy::body::UploadSource,
-        /// Bounded prefix bytes already read during pre-dispatch native-gRPC
-        /// prefix inspection, yielded ahead of `incoming`.
-        prefix: Option<Bytes>,
-        /// Request trailers observed during pre-dispatch native-gRPC prefix
-        /// inspection, yielded after `incoming` reaches DATA EOF.
-        prefix_trailers: Option<hyper::HeaderMap>,
-        /// Incremental native-gRPC framing validator (checks each frame header
-        /// and EOF alignment as DATA passes). `None` when no plugin requested
-        /// incremental framing validation.
-        framing_guard: Option<GrpcStreamingFrameGuard>,
+        /// Optional boxed state for pre-dispatch native-gRPC prefix replay and
+        /// incremental framing validation (`None` on the common path).
+        native_prefix: Option<Box<GrpcStreamingNativePrefix>>,
         /// Transport-side deadline guard. The pump owns the inbound body when
         /// hyper stops polling, while this guard prevents a frame already in
         /// the bounded bridge from crossing the authorization deadline.
@@ -536,9 +538,7 @@ impl http_body::Body for GrpcBody {
             GrpcBody::Streaming {
                 require_end_stream,
                 incoming,
-                prefix,
-                prefix_trailers,
-                framing_guard,
+                native_prefix,
                 bytes_seen,
                 max_bytes,
                 exceeded,
@@ -572,7 +572,8 @@ impl http_body::Body for GrpcBody {
                     }
                     return Poll::Ready(Some(Err(GRPC_UPLOAD_RPC_DEADLINE_MESSAGE.into())));
                 }
-                if let Some(data) = prefix.take()
+                if let Some(state) = native_prefix.as_deref_mut()
+                    && let Some(data) = state.prefix.take()
                     && !data.is_empty()
                 {
                     *bytes_seen = bytes_seen.saturating_add(data.len());
@@ -585,7 +586,7 @@ impl http_body::Body for GrpcBody {
                         )
                         .into())));
                     }
-                    if let Some(guard) = framing_guard.as_mut()
+                    if let Some(guard) = state.framing_guard.as_mut()
                         && let Err(msg) = guard.push(&data)
                     {
                         publish_grpc_upload_bytes(request_bytes, *bytes_seen);
@@ -644,7 +645,8 @@ impl http_body::Body for GrpcBody {
                                 )
                                 .into())));
                             }
-                            if let Some(guard) = framing_guard.as_mut()
+                            if let Some(state) = native_prefix.as_deref_mut()
+                                && let Some(guard) = state.framing_guard.as_mut()
                                 && let Err(msg) = guard.push(data)
                             {
                                 publish_grpc_upload_bytes(request_bytes, *bytes_seen);
@@ -656,7 +658,8 @@ impl http_body::Body for GrpcBody {
                                 scanner.push(data, messages);
                             }
                         } else if frame.trailers_ref().is_some()
-                            && let Some(guard) = framing_guard.as_mut()
+                            && let Some(state) = native_prefix.as_deref_mut()
+                            && let Some(guard) = state.framing_guard.as_mut()
                             && let Err(msg) = guard.finish()
                         {
                             publish_grpc_upload_bytes(request_bytes, *bytes_seen);
@@ -684,13 +687,15 @@ impl http_body::Body for GrpcBody {
                             let reset = crate::proxy::body::h2_upload_reset_error();
                             return Poll::Ready(Some(Err(reset)));
                         }
-                        if let Some(guard) = framing_guard.as_mut()
-                            && let Err(msg) = guard.finish()
-                        {
-                            return Poll::Ready(Some(Err(msg.into())));
-                        }
-                        if let Some(trailers) = prefix_trailers.take() {
-                            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                        if let Some(state) = native_prefix.as_deref_mut() {
+                            if let Some(guard) = state.framing_guard.as_mut()
+                                && let Err(msg) = guard.finish()
+                            {
+                                return Poll::Ready(Some(Err(msg.into())));
+                            }
+                            if let Some(trailers) = state.trailers.take() {
+                                return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                            }
                         }
                         // Clean source EOF: h2 may still hold queued upload DATA.
                         Poll::Ready(None)
@@ -847,18 +852,19 @@ impl http_body::Body for GrpcBody {
             GrpcBody::Pumped(source) => source.is_end_stream(),
             GrpcBody::Streaming {
                 incoming,
-                prefix,
-                prefix_trailers,
-                framing_guard,
+                native_prefix,
                 exceeded,
                 ..
             } => {
-                prefix.is_none()
-                    && prefix_trailers.is_none()
-                    && framing_guard
-                        .as_ref()
-                        .is_none_or(GrpcStreamingFrameGuard::is_clean_boundary)
-                    && (incoming.is_end_stream() || exceeded.load(Ordering::Relaxed))
+                let prefix_clear = native_prefix.as_deref().is_none_or(|state| {
+                    state.prefix.is_none()
+                        && state.trailers.is_none()
+                        && state
+                            .framing_guard
+                            .as_ref()
+                            .is_none_or(GrpcStreamingFrameGuard::is_clean_boundary)
+                });
+                prefix_clear && (incoming.is_end_stream() || exceeded.load(Ordering::Relaxed))
             }
             // No cheap "channel closed" probe without polling; `false` is always
             // safe (hyper polls once more to observe `None`/overflow). The
@@ -886,9 +892,14 @@ impl http_body::Body for GrpcBody {
             // moved across the bridge, so `Content-Length` framing is unchanged.
             GrpcBody::Pumped(source) => source.size_hint(),
             GrpcBody::Streaming {
-                incoming, prefix, ..
+                incoming,
+                native_prefix,
+                ..
             } => {
-                if prefix.is_some() {
+                if native_prefix
+                    .as_deref()
+                    .is_some_and(|state| state.prefix.is_some())
+                {
                     http_body::SizeHint::default()
                 } else {
                     incoming.size_hint()
@@ -5693,10 +5704,10 @@ pub async fn proxy_grpc_request_streaming(
     grpc_request_messages: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
     request_bytes: Option<GrpcUploadByteAccounting>,
     auth: Option<&crate::proxy::RequestAuthLifetimePlan>,
+    prefix_options: GrpcStreamingPrefixOptions,
     // The route's configured credential header locations, stripped from the
     // client's request trailers (`RequestContext::request_trailer_credential_header_names`).
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
-    prefix_options: GrpcStreamingPrefixOptions,
 ) -> Result<GrpcResponseKind, GrpcProxyError> {
     let (parts, body) = req.into_parts();
     // The tap's scanner reads the upload's own framing (a pass-through
@@ -5743,12 +5754,22 @@ pub async fn proxy_grpc_request_streaming(
     let auth_deadline = auth.map(|(deadline, family, latch)| {
         crate::proxy::body::UploadAuthDeadline::new(*deadline, *family, latch.clone())
     });
+    let native_prefix = if prefix_options.prefix.is_some()
+        || prefix_options.trailers.is_some()
+        || framing_guard.is_some()
+    {
+        Some(Box::new(GrpcStreamingNativePrefix {
+            prefix: prefix_options.prefix,
+            trailers: prefix_options.trailers,
+            framing_guard,
+        }))
+    } else {
+        None
+    };
     let grpc_body = GrpcBody::Streaming {
         require_end_stream,
         incoming: body,
-        prefix: prefix_options.prefix,
-        prefix_trailers: prefix_options.trailers,
-        framing_guard,
+        native_prefix,
         auth_deadline,
         rpc_deadline: streaming_upload_rpc_deadline(grpc_deadline_at),
         bytes_seen: 0,

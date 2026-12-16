@@ -16187,9 +16187,7 @@ pub mod _test_support {
         let mut body = Box::pin(crate::proxy::grpc_proxy::GrpcBody::Streaming {
             require_end_stream: false,
             incoming: crate::proxy::body::UploadSource::Pumped(source),
-            prefix: None,
-            prefix_trailers: None,
-            framing_guard: None,
+            native_prefix: None,
             auth_deadline: None,
             rpc_deadline: crate::proxy::grpc_proxy::streaming_upload_rpc_deadline(deadline),
             bytes_seen: 0,

@@ -11469,13 +11469,141 @@ pub(crate) async fn dispatch_grpc_streaming(
     let pump = tokio::spawn(async move {
         let mut cancelled_before_eof = false;
         let upload = async {
-            if let Some(prefix) = pump_peeked_prefix.take()
-                && !prefix.is_empty()
-            {
-                if pump_declared_length.on_data(prefix.len()).is_err()
+            loop {
+                let body_bytes = if let Some(prefix) =
+                    pump_peeked_prefix.take().filter(|p| !p.is_empty())
+                {
+                    prefix
+                } else {
+                    pump_reader_waiting.store(true, Ordering::Release);
+                    tokio::select! {
+                        biased;
+                        _ = pump_shutdown_signal.notified() => {
+                            cancelled_before_eof = true;
+                            break;
+                        },
+                        recv = recv_half.recv_data() => {
+                            pump_reader_waiting.store(false, Ordering::Release);
+                            match recv {
+                                Ok(Some(mut chunk)) => {
+                                    let len = chunk.remaining();
+                                    if len == 0 {
+                                        continue;
+                                    }
+                                    // `Buf::copy_to_bytes` is zero-copy when the buffer is
+                                    // already `bytes::Bytes` (always true with h3-quinn).
+                                    chunk.copy_to_bytes(len)
+                                }
+                                // DATA EOF may be followed by one trailers HEADERS block.
+                                // Preserve it as an H2 trailers frame so client-streaming
+                                // gRPC metadata is not silently dropped at the protocol
+                                // bridge. Malformed trailers fail the upload closed.
+                                // `recv_trailers` reads on to the stream's own end, so a
+                                // reset or lost connection after the trailers fails the
+                                // upload as a client abort (issue #6022), never as a
+                                // clean END_STREAM to the backend.
+                                Ok(None) => {
+                                    // The DATA frames have ended: a body short of its
+                                    // declared length is malformed too.
+                                    if pump_declared_length.on_end().is_err()
+                                        || pump_framing
+                                            .as_mut()
+                                            .is_some_and(|validator| validator.finish().is_err())
+                                    {
+                                        pump_frontend_content_length_fault(
+                                            &mut recv_half,
+                                            &pump_frontend_fault,
+                                        );
+                                        tokio::select! {
+                                            biased;
+                                            _ = pump_shutdown_signal.notified() => {
+                                                cancelled_before_eof = true;
+                                            }
+                                            _ = tx.send(Err(())) => {}
+                                        }
+                                        break;
+                                    }
+                                    // Waiting on the client for its trailers or
+                                    // the end of the stream.
+                                    pump_reader_waiting.store(true, Ordering::Release);
+                                    let trailer_result = tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                            break;
+                                        },
+                                        result = recv_half.recv_trailers() => result,
+                                    };
+                                    pump_reader_waiting.store(false, Ordering::Release);
+                                    match trailer_result {
+                                        Ok(Some(mut trailers)) if !trailers.is_empty() => {
+                                            sanitize_backend_request_trailers(&mut trailers);
+                                            crate::proxy::headers::strip_configured_credential_request_trailers(
+                                                &mut trailers,
+                                                crate::proxy::body::trailer_credential_names(
+                                                    &pump_trailer_credential_header_names,
+                                                ),
+                                            );
+                                            if !trailers.is_empty() {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = pump_shutdown_signal.notified() => {
+                                                        cancelled_before_eof = true;
+                                                    }
+                                                    _ = tx.send(Ok(http_body::Frame::trailers(
+                                                        trailers,
+                                                    ))) => {}
+                                                }
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            pump_frontend_fault.store(
+                                                grpc_bridge_upload_fault(&e, true),
+                                                Ordering::Release,
+                                            );
+                                            tokio::select! {
+                                                biased;
+                                                _ = pump_shutdown_signal.notified() => {
+                                                    cancelled_before_eof = true;
+                                                }
+                                                _ = tx.send(Err(())) => {}
+                                            }
+                                        }
+                                    }
+                                    break;
+                                }
+                                Err(e) => {
+                                    // Frontend upload failure: flag it (so the dispatch Err
+                                    // arm records a client abort, not a backend fault) and
+                                    // best-effort signal the channel body to RST the backend
+                                    // instead of sending a clean END_STREAM. The send stays
+                                    // cancellable for the same reason as the data send above.
+                                    // The cause is classified positively (issue #6772).
+                                    pump_frontend_fault.store(
+                                        grpc_bridge_upload_fault(&e, false),
+                                        Ordering::Release,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                };
+                let len = body_bytes.len();
+                // Before the chunk is handed on: an overrun of the declared
+                // length or a malformed native-gRPC frame header is a malformed body.
+                if pump_declared_length.on_data(len).is_err()
                     || pump_framing
                         .as_mut()
-                        .is_some_and(|validator| validator.push(&prefix).is_err())
+                        .is_some_and(|validator| validator.push(&body_bytes).is_err())
                 {
                     pump_frontend_content_length_fault(&mut recv_half, &pump_frontend_fault);
                     tokio::select! {
@@ -11485,194 +11613,26 @@ pub(crate) async fn dispatch_grpc_streaming(
                         }
                         _ = tx.send(Err(())) => {}
                     }
-                    return;
+                    break;
                 }
+                // The send MUST stay cancellable (codex P1): on bounded-channel
+                // backpressure, a bidi backend that finished its response and
+                // stopped polling the request body would otherwise park us
+                // forever inside `tx.send(...).await`, and the post-response
+                // `pump_shutdown.notify_one()` (observed only by this select)
+                // could never unblock the awaited `pump`.
                 let send_result = tokio::select! {
-                    biased;
-                    _ = pump_shutdown_signal.notified() => {
-                        cancelled_before_eof = true;
-                        return;
-                    },
-                    res = tx.send(Ok(http_body::Frame::data(prefix))) => res,
-                };
-                if send_result.is_err() {
-                    return;
-                }
-            }
-            loop {
-                pump_reader_waiting.store(true, Ordering::Release);
-                tokio::select! {
                     biased;
                     _ = pump_shutdown_signal.notified() => {
                         cancelled_before_eof = true;
                         break;
                     },
-                    recv = recv_half.recv_data() => {
-                        pump_reader_waiting.store(false, Ordering::Release);
-                        match recv {
-                            Ok(Some(mut chunk)) => {
-                                let len = chunk.remaining();
-                                // Before the chunk is handed on: an overrun of the
-                                // declared length is a malformed body.
-                                if pump_declared_length.on_data(len).is_err() {
-                                    pump_frontend_content_length_fault(
-                                        &mut recv_half,
-                                        &pump_frontend_fault,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                        }
-                                        _ = tx.send(Err(())) => {}
-                                    }
-                                    break;
-                                }
-                                if len == 0 {
-                                    continue;
-                                }
-                                // `Buf::copy_to_bytes` is zero-copy when the buffer is
-                                // already `bytes::Bytes` (always true with h3-quinn).
-                                let body_bytes = chunk.copy_to_bytes(len);
-                                if pump_framing
-                                    .as_mut()
-                                    .is_some_and(|validator| validator.push(&body_bytes).is_err())
-                                {
-                                    pump_frontend_content_length_fault(
-                                        &mut recv_half,
-                                        &pump_frontend_fault,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                        }
-                                        _ = tx.send(Err(())) => {}
-                                    }
-                                    break;
-                                }
-                                // The send MUST stay cancellable (codex P1): on
-                                // bounded-channel backpressure, a bidi backend that
-                                // finished its response and stopped polling the request
-                                // body would otherwise park us forever inside
-                                // `tx.send(...).await`, and the post-response
-                                // `pump_shutdown.notify_one()` (observed only by this
-                                // select) could never unblock the awaited `pump`.
-                                let send_result = tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
-                                        break;
-                                    },
-                                    res = tx.send(Ok(http_body::Frame::data(body_bytes))) => res,
-                                };
-                                if send_result.is_err() {
-                                    // Backend dropped the request body (RPC done / RST):
-                                    // nothing left to feed.
-                                    break;
-                                }
-                            }
-                            // DATA EOF may be followed by one trailers HEADERS block.
-                            // Preserve it as an H2 trailers frame so client-streaming
-                            // gRPC metadata is not silently dropped at the protocol
-                            // bridge. Malformed trailers fail the upload closed.
-                            // `recv_trailers` reads on to the stream's own end, so a
-                            // reset or lost connection after the trailers fails the
-                            // upload as a client abort (issue #6022), never as a
-                            // clean END_STREAM to the backend.
-                            Ok(None) => {
-                                // The DATA frames have ended: a body short of its
-                                // declared length is malformed too.
-                                if pump_declared_length.on_end().is_err()
-                                    || pump_framing
-                                        .as_mut()
-                                        .is_some_and(|validator| validator.finish().is_err())
-                                {
-                                    pump_frontend_content_length_fault(
-                                        &mut recv_half,
-                                        &pump_frontend_fault,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                        }
-                                        _ = tx.send(Err(())) => {}
-                                    }
-                                    break;
-                                }
-                                // Waiting on the client for its trailers or
-                                // the end of the stream.
-                                pump_reader_waiting.store(true, Ordering::Release);
-                                let trailer_result = tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
-                                        break;
-                                    },
-                                    result = recv_half.recv_trailers() => result,
-                                };
-                                pump_reader_waiting.store(false, Ordering::Release);
-                                match trailer_result {
-                                    Ok(Some(mut trailers)) if !trailers.is_empty() => {
-                                        sanitize_backend_request_trailers(&mut trailers);
-                                        crate::proxy::headers::strip_configured_credential_request_trailers(
-                                            &mut trailers,
-                                            crate::proxy::body::trailer_credential_names(
-                                                &pump_trailer_credential_header_names,
-                                            ),
-                                        );
-                                        if !trailers.is_empty() {
-                                            tokio::select! {
-                                                biased;
-                                                _ = pump_shutdown_signal.notified() => {
-                                                    cancelled_before_eof = true;
-                                                }
-                                                _ = tx.send(Ok(http_body::Frame::trailers(
-                                                    trailers,
-                                                ))) => {}
-                                            }
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        pump_frontend_fault.store(
-                                            grpc_bridge_upload_fault(&e, true),
-                                            Ordering::Release,
-                                        );
-                                        tokio::select! {
-                                            biased;
-                                            _ = pump_shutdown_signal.notified() => {
-                                                cancelled_before_eof = true;
-                                            }
-                                            _ = tx.send(Err(())) => {}
-                                        }
-                                    }
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                // Frontend upload failure: flag it (so the dispatch Err
-                                // arm records a client abort, not a backend fault) and
-                                // best-effort signal the channel body to RST the backend
-                                // instead of sending a clean END_STREAM. The send stays
-                                // cancellable for the same reason as the data send above.
-                                // The cause is classified positively (issue #6772).
-                                pump_frontend_fault.store(
-                                    grpc_bridge_upload_fault(&e, false),
-                                    Ordering::Release,
-                                );
-                                tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
-                                    }
-                                    _ = tx.send(Err(())) => {}
-                                }
-                                break;
-                            }
-                        }
-                    }
+                    res = tx.send(Ok(http_body::Frame::data(body_bytes))) => res,
+                };
+                if send_result.is_err() {
+                    // Backend dropped the request body (RPC done / RST):
+                    // nothing left to feed.
+                    break;
                 }
             }
         };

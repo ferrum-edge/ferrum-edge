@@ -603,6 +603,27 @@ const PLUGIN_STATE_MUT_CALL_SITES: &[(&str, Option<&str>, &str)] = &[
          the live context has no state and all four adopted families are empty",
     ),
     (
+        "set_native_grpc_prefix_outcome",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
+    ),
+    (
+        "set_native_grpc_peeked_prefix",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
+    ),
+    (
+        "set_native_grpc_incremental_framing_check",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
+    ),
+    (
         "stage_published_rate_limit_header",
         None,
         "reached only from `rate_limiting`'s `store_metadata`, which returns \

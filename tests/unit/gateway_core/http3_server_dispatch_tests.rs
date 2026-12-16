@@ -2315,8 +2315,8 @@ fn h3_buffered_upload_deadlines_run_rejection_cleanup_and_logging() {
         source
             .matches("finalize_h3_upload_deadline_rejection(")
             .count(),
-        8,
-        "the helper definition plus all seven native H3 buffered upload exits must remain finalized"
+        9,
+        "the helper definition plus all seven native H3 buffered upload exits and the bounded native-gRPC prefix peek must remain finalized"
     );
 }
 
@@ -6569,7 +6569,7 @@ fn h3_pre_dispatch_request_body_413s_are_logged_and_decorated() {
     for (phase, expected) in [
         ("\"request_body_refused_before_authenticate\"", 1),
         ("\"request_body_refused_before_authorize\"", 2),
-        ("\"request_body_refused_before_before_proxy\"", 2),
+        ("\"request_body_refused_before_before_proxy\"", 3),
     ] {
         assert_eq!(
             server.matches(phase).count(),

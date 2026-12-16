@@ -804,11 +804,11 @@ fn decode_rfc4627_wide_json_strict(bytes: &[u8]) -> Option<String> {
             }
             let big_endian = matches!(encoding, WideEncoding::Utf32Be);
             let mut out = String::with_capacity(payload.len() / 4);
-            for chunk in payload.chunks_exact(4) {
+            for chunk in payload.as_chunks::<4>().0 {
                 let unit = if big_endian {
-                    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                    u32::from_be_bytes(*chunk)
                 } else {
-                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                    u32::from_le_bytes(*chunk)
                 };
                 out.push(char::from_u32(unit)?);
             }
@@ -819,11 +819,11 @@ fn decode_rfc4627_wide_json_strict(bytes: &[u8]) -> Option<String> {
                 return None;
             }
             let big_endian = matches!(encoding, WideEncoding::Utf16Be);
-            let units = payload.chunks_exact(2).map(|chunk| {
+            let units = payload.as_chunks::<2>().0.iter().map(|chunk| {
                 if big_endian {
-                    u16::from_be_bytes([chunk[0], chunk[1]])
+                    u16::from_be_bytes(*chunk)
                 } else {
-                    u16::from_le_bytes([chunk[0], chunk[1]])
+                    u16::from_le_bytes(*chunk)
                 }
             });
             char::decode_utf16(units)

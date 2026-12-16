@@ -44600,7 +44600,10 @@ async fn handle_proxy_request_inner(
                 )
                 .await);
             }
-            Err(RequestBodyBufferError::DeadlineExceeded) => {
+            Err(
+                RequestBodyBufferError::DeadlineExceeded
+                | RequestBodyBufferError::RouteDeadlineExceeded,
+            ) => {
                 cb_probe.release_neutral();
                 drop(preacquired_backend_admission.take_if_acquired());
                 return Ok(boxed_finalize_upload_deadline_rejection(
@@ -44612,19 +44615,6 @@ async fn handle_proxy_request_inner(
                     plugin_execution_ns,
                     Some(&original_request_path),
                     grpc_web_response_content_type,
-                )
-                .await);
-            }
-            Err(RequestBodyBufferError::RouteDeadlineExceeded) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_early_route_upload_timeout(
-                    &plugins,
-                    &mut ctx,
-                    &state,
-                    start_time,
-                    plugin_execution_ns,
-                    Some(&original_request_path),
                 )
                 .await);
             }
@@ -45743,8 +45733,8 @@ async fn handle_proxy_request_inner(
                             // the fully-streamed upload gets the gateway-owned pump
                             // instead of a bounded collect.
                             grpc_buffered_upload_auth_deadline.as_ref(),
-                            ctx.request_trailer_credential_header_names(),
                             grpc_prefix_options,
+                            ctx.request_trailer_credential_header_names(),
                         )
                     });
                     tokio::pin!(attempt);
