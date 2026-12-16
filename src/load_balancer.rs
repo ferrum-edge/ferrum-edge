@@ -153,12 +153,138 @@ fn consistent_hash_vnode_counts(weights: &[(usize, u32)]) -> Vec<(usize, u64)> {
 }
 
 /// Most ring positions one consistent-hash selection visits (skip-table hops
-/// included) before it stops walking and picks among the eligible candidates
-/// by the key's hash and their weights. A key whose own point's target is
-/// eligible resolves in one step; only keys of ineligible targets walk, and
-/// this bound keeps a large weighted ring whose heavy targets are all
-/// unhealthy from costing O(ring) per request (issue #8058).
+/// included) before it stops walking and falls back to weighted rendezvous
+/// (highest-random-weight) hashing over the eligible candidates. A key whose
+/// own point's target is eligible resolves in one step; only keys of
+/// ineligible targets walk, and this bound keeps a large ring whose eligible
+/// targets hold a small share from costing O(ring) per request while keeping
+/// minimal remapping across eligible-set changes (issue #8058).
 const CONSISTENT_HASH_MAX_WALK_STEPS: usize = 128;
+
+/// SplitMix64 avalanche finalizer used to turn `(key_hash, target_seed)` into
+/// an independent, uniform 64-bit hash for the weighted rendezvous (HRW)
+/// fallback.
+#[inline]
+fn splitmix64_mix(mut x: u64) -> u64 {
+    x ^= x >> 30;
+    x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x ^= x >> 27;
+    x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^= x >> 31;
+    x
+}
+
+/// Mix a request key hash with a precomputed target seed into a uniform 64-bit
+/// HRW hash. Bijective in `key_hash` and `target_seed` independently so
+/// distinct targets always hash distinctly for a given key.
+#[inline]
+fn hrw_pair_hash(key_hash: u64, target_seed: u64) -> u64 {
+    splitmix64_mix((key_hash ^ target_seed).wrapping_add(0x9e37_79b9_7f4a_7c15))
+}
+
+/// Precompute one stable HRW identity seed per target, index-aligned with
+/// `host_port_keys`. Uses the same `"{host:port}"` / `"{host:port}#{n}"`
+/// disambiguation as [`build_hash_ring_for_indices`], so seeds do not depend
+/// on target indices shifting across rebuilds and duplicate `host:port`
+/// entries stay distinct.
+fn build_consistent_hash_target_seeds(host_port_keys: &[String]) -> Vec<u64> {
+    use std::fmt::Write as _;
+
+    let mut seeds = Vec::with_capacity(host_port_keys.len());
+    let mut occurrences: HashMap<&str, u32> = HashMap::with_capacity(host_port_keys.len());
+    let mut disambiguated = String::new();
+    for key in host_port_keys {
+        let occurrence = occurrences.entry(key.as_str()).or_insert(0);
+        let duplicate = *occurrence;
+        *occurrence = occurrence.saturating_add(1);
+        let raw = if duplicate == 0 {
+            fx_hash_str(key)
+        } else {
+            disambiguated.clear();
+            let _ = write!(disambiguated, "{key}#{duplicate}");
+            fx_hash_str(&disambiguated)
+        };
+        seeds.push(splitmix64_mix(raw));
+    }
+    seeds
+}
+
+/// Weighted rendezvous (HRW) score for one positive-weight candidate:
+/// `weight / -ln(1 - x)` where `x` is the candidate's uniform `(key_hash,
+/// target_seed)` hash mapped onto 52-bit midpoints in `(0, 1)`. Maximizing
+/// this score is equivalent to minimizing `-ln(u) / weight`, which selects
+/// each eligible candidate with probability `weight / sum(weights)` and
+/// preserves minimal remapping when eligible targets are added or removed.
+///
+/// Using 52-bit midpoints `(k + 0.5) * 2^-52` guarantees `x` is exact in
+/// `f64` and strictly inside `[2^-53, 1 - 2^-53]`, so `-(-x).ln_1p()` is
+/// always strictly positive and finite (never `0.0`, `Inf`, or `NaN`).
+#[inline]
+fn weighted_hrw_score(key_hash: u64, target_seed: u64, weight: u32) -> f64 {
+    // 2^-52, exact in IEEE 754 f64.
+    const INV_TWO_POW_52: f64 = 1.0 / 4_503_599_627_370_496.0;
+    let pair_hash = hrw_pair_hash(key_hash, target_seed);
+    let x = ((pair_hash >> 12) as f64 + 0.5) * INV_TWO_POW_52;
+    let neg_ln = -(-x).ln_1p();
+    f64::from(weight) / neg_ln
+}
+
+/// Allocation-free weighted rendezvous (HRW) selector over eligible targets.
+///
+/// Positive-weight targets compete by [`weighted_hrw_score`]. Weight-0
+/// targets are ignored whenever any positive-weight target is eligible; when
+/// every eligible target has weight 0, they compete by unweighted HRW
+/// ([`hrw_pair_hash`]). Ties break by `target_seed` so selection never
+/// depends on candidate iteration order or target indices.
+struct WeightedHrwPicker {
+    key_hash: u64,
+    best_pos: Option<(usize, f64, u64)>,
+    best_zero: Option<(usize, u64, u64)>,
+}
+
+impl WeightedHrwPicker {
+    #[inline]
+    fn new(key_hash: u64) -> Self {
+        Self {
+            key_hash,
+            best_pos: None,
+            best_zero: None,
+        }
+    }
+
+    #[inline]
+    fn consider(&mut self, slot: usize, target_seed: u64, weight: u32) {
+        if weight > 0 {
+            let score = weighted_hrw_score(self.key_hash, target_seed, weight);
+            let better = match self.best_pos {
+                None => true,
+                Some((_, best_score, best_seed)) => score
+                    .total_cmp(&best_score)
+                    .then_with(|| target_seed.cmp(&best_seed))
+                    .is_gt(),
+            };
+            if better {
+                self.best_pos = Some((slot, score, target_seed));
+            }
+        } else if self.best_pos.is_none() {
+            let score = hrw_pair_hash(self.key_hash, target_seed);
+            let better = match self.best_zero {
+                None => true,
+                Some((_, best_score, best_seed)) => (score, target_seed) > (best_score, best_seed),
+            };
+            if better {
+                self.best_zero = Some((slot, score, target_seed));
+            }
+        }
+    }
+
+    #[inline]
+    fn finish(self) -> Option<usize> {
+        self.best_pos
+            .map(|(slot, _, _)| slot)
+            .or_else(|| self.best_zero.map(|(slot, _, _)| slot))
+    }
+}
 
 /// Precomputed consistent-hash ring: sorted `(point hash, target index)`
 /// pairs plus a skip table for the ring walk. Built at balancer construction
@@ -228,7 +354,8 @@ impl HashRing {
     /// position in order, but skips runs of one rejected target via
     /// `next_other`. Returns `None` when no point's target is accepted, or
     /// after [`CONSISTENT_HASH_MAX_WALK_STEPS`] rejected positions; callers
-    /// then pick among the eligible candidates by hash and weight.
+    /// then fall back to weighted rendezvous (HRW) hashing over the eligible
+    /// candidates.
     #[inline]
     fn first_eligible(&self, hash: u64, mut eligible: impl FnMut(usize) -> bool) -> Option<usize> {
         let len = self.points.len();
@@ -3729,6 +3856,12 @@ pub struct LoadBalancer {
     /// Consistent hash ring (sorted hash values -> target index). Virtual
     /// nodes are weighted per [`consistent_hash_vnode_counts`].
     hash_ring: HashRing,
+    /// Precomputed stable HRW identity seeds, index-aligned with `targets`
+    /// (empty when no upstream, subset, or port lane uses consistent hashing).
+    /// Used by the weighted rendezvous (HRW) fallback when the bounded ring
+    /// walk hits [`CONSISTENT_HASH_MAX_WALK_STEPS`] or only weight-0
+    /// candidates remain.
+    consistent_hash_target_seeds: Vec<u64>,
     /// Pre-parsed hash-on strategy for consistent hashing key resolution.
     pub hash_on_strategy: HashOnStrategy,
     /// Pre-computed subset → target indices mapping for O(1) subset lookup.
@@ -4264,6 +4397,17 @@ impl LoadBalancer {
             Vec::new()
         };
 
+        let consistent_hash_target_seeds = if !hash_ring.is_empty()
+            || subset_hash_rings.values().any(|ring| !ring.is_empty())
+            || port_states
+                .values()
+                .any(|state| !state.hash_ring.is_empty())
+        {
+            build_consistent_hash_target_seeds(&host_port_keys)
+        } else {
+            Vec::new()
+        };
+
         Self {
             targets: targets.iter().cloned().map(Arc::new).collect(),
             target_keys,
@@ -4285,6 +4429,7 @@ impl LoadBalancer {
                 WrrLaneState::inactive()
             },
             hash_ring,
+            consistent_hash_target_seeds,
             hash_on_strategy,
             subset_indices,
             subset_algorithms,
@@ -4303,8 +4448,6 @@ impl LoadBalancer {
         }
     }
 
-    /// The runtime-state slot this balancer holds for the `host:port` `key`,
-    /// shared with a replacement balancer built over this one.
     /// Number of points on the upstream-level consistent-hash ring (`0` when
     /// the upstream does not use consistent hashing). Read-only test
     /// introspection; never called on the request path.
@@ -4323,6 +4466,8 @@ impl LoadBalancer {
             .count()
     }
 
+    /// The runtime-state slot this balancer holds for the `host:port` `key`,
+    /// shared with a replacement balancer built over this one.
     fn runtime_state_slot(&self, key: &str) -> Option<TargetStateSlot> {
         let &idx = self.target_index.get(key)?;
         Some(Arc::clone(&self.target_state[idx]))
@@ -8820,40 +8965,39 @@ impl LoadBalancer {
 
         // The walk found no eligible point within its step bound, or no
         // eligible candidate owns a point (weight-0 targets have none, issue
-        // #8058). Pick among the eligible candidates by the key's hash in
-        // proportion to weight: deterministic per key and eligible set, and
-        // still no new keys for weight 0 while a positive weight is eligible.
-        let target_idx = self.consistent_hash_fallback_bitset(healthy, hash);
-        Some(Arc::clone(&self.targets[target_idx]))
+        // #8058). Fall back to weighted rendezvous (HRW) hashing over the
+        // eligible candidates: proportional to weight, deterministic, and
+        // minimal-remapping when eligible targets are added or removed, while
+        // still giving no new keys to weight 0 while a positive weight is
+        // eligible.
+        self.consistent_hash_fallback_bitset(healthy, hash)
+            .and_then(|target_idx| self.targets.get(target_idx))
+            .map(Arc::clone)
     }
 
-    /// Weighted pick by `hash` over a non-empty eligible bitset: cursor
-    /// `hash % total_weight` over the set bits in index order, or a uniform
-    /// pick when every eligible weight is zero (matching weighted
-    /// round-robin's all-zero fallback). O(eligible), no allocation.
-    fn consistent_hash_fallback_bitset(&self, healthy: &HealthBitset, hash: u64) -> usize {
-        let mut total_weight = 0u64;
+    /// Precomputed stable HRW identity seed for `target_idx`. Always populated
+    /// whenever any consistent-hash ring on this balancer is non-empty.
+    #[inline]
+    fn consistent_hash_target_seed(&self, target_idx: usize) -> u64 {
+        self.consistent_hash_target_seeds
+            .get(target_idx)
+            .copied()
+            .unwrap_or_else(|| splitmix64_mix(target_idx as u64))
+    }
+
+    /// Weighted rendezvous (HRW) fallback over a non-empty eligible bitset:
+    /// picks the positive-weight eligible target with the highest
+    /// `weight / -ln(u)` score, or unweighted HRW when every eligible weight
+    /// is zero (matching weighted round-robin's all-zero fallback).
+    /// O(eligible), no allocation.
+    fn consistent_hash_fallback_bitset(&self, healthy: &HealthBitset, hash: u64) -> Option<usize> {
+        let mut picker = WeightedHrwPicker::new(hash);
         healthy.for_each_set_bit(|idx| {
-            total_weight = total_weight.saturating_add(u64::from(self.targets[idx].weight));
-        });
-        if total_weight == 0 {
-            return healthy.nth_set_bit(hash as usize);
-        }
-        let mut cursor = hash % total_weight;
-        let mut chosen = None;
-        healthy.for_each_set_bit(|idx| {
-            if chosen.is_some() {
-                return;
-            }
-            let weight = u64::from(self.targets[idx].weight);
-            if cursor < weight {
-                chosen = Some(idx);
-            } else {
-                cursor -= weight;
+            if let Some(target) = self.targets.get(idx) {
+                picker.consider(idx, self.consistent_hash_target_seed(idx), target.weight);
             }
         });
-        // cursor < total_weight, so some positive-weight bit is chosen.
-        chosen.unwrap_or_else(|| healthy.nth_set_bit(0))
+        picker.finish()
     }
 
     // ─── Vec-based algorithm implementations (fallback for >128 targets) ─────
@@ -9018,24 +9162,27 @@ impl LoadBalancer {
         }
 
         // Walk bound reached or no eligible candidate owns a point; same
-        // weighted-by-hash pick as the bitset variant above.
-        let total_weight: u64 = candidates
-            .iter()
-            .map(|(_, target)| u64::from(target.weight))
-            .fold(0u64, u64::saturating_add);
-        if total_weight == 0 {
-            let slot = (hash % candidates.len() as u64) as usize;
-            return Some(Arc::clone(candidates[slot].1));
+        // weighted rendezvous (HRW) fallback as the bitset variant above.
+        self.consistent_hash_fallback_vec(candidates, hash)
+            .map(Arc::clone)
+    }
+
+    /// Weighted rendezvous (HRW) fallback over a non-empty Vec candidate slice
+    /// (`> MAX_BITSET_TARGETS`). Uses the same scoring and tie-breaking as
+    /// [`Self::consistent_hash_fallback_bitset`]. O(eligible), no allocation.
+    fn consistent_hash_fallback_vec<'a>(
+        &self,
+        candidates: &[(usize, &'a Arc<UpstreamTarget>)],
+        hash: u64,
+    ) -> Option<&'a Arc<UpstreamTarget>> {
+        let mut picker = WeightedHrwPicker::new(hash);
+        for (pos, &(idx, target)) in candidates.iter().enumerate() {
+            picker.consider(pos, self.consistent_hash_target_seed(idx), target.weight);
         }
-        let mut cursor = hash % total_weight;
-        for (_, target) in candidates {
-            let weight = u64::from(target.weight);
-            if cursor < weight {
-                return Some(Arc::clone(target));
-            }
-            cursor -= weight;
-        }
-        Some(Arc::clone(candidates[0].1))
+        picker
+            .finish()
+            .and_then(|pos| candidates.get(pos))
+            .map(|(_, target)| *target)
     }
 }
 

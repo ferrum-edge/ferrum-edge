@@ -4624,3 +4624,321 @@ fn test_consistent_hash_bounded_walk_falls_back_to_weighted_eligible_pick() {
         );
     }
 }
+
+#[test]
+fn test_consistent_hash_fallback_minimal_remapping_bitset() {
+    // Eligible targets hold 4 points out of ~16k (~0.024% of the ring), so
+    // ~94% of keys hit the 128-step bound and take the bitset HRW fallback.
+    // Removing one eligible target must move ONLY the keys that were on it,
+    // and adding one must move ONLY keys to the new target.
+    let lb = ch_lb(&[
+        ch_target("heavy-a", 65_535),
+        ch_target("heavy-b", 65_535),
+        ch_target("light-0", 1),
+        ch_target("light-1", 1),
+        ch_target("light-2", 1),
+        ch_target("light-3", 1),
+        ch_target("light-4", 1),
+    ]);
+    for idx in 2..7 {
+        assert_eq!(
+            lb.consistent_hash_target_points_for_tests(idx),
+            1,
+            "each light target holds 1 point on the capped ring, forcing fallback"
+        );
+    }
+
+    let unhealthy = ActiveUnhealthyTargets::new();
+    unhealthy.insert(format!("{TEST_UPSTREAM}::heavy-a:8080"), 0);
+    unhealthy.insert(format!("{TEST_UPSTREAM}::heavy-b:8080"), 0);
+    unhealthy.insert(format!("{TEST_UPSTREAM}::light-4:8080"), 0);
+    let health = active_health_ctx(&unhealthy);
+
+    let keys = 4_000u32;
+    let before: Vec<String> = (0..keys)
+        .map(|n| {
+            lb.select(&ch_client_key(n), Some(&health))
+                .expect("eligible light target")
+                .target
+                .host
+                .clone()
+        })
+        .collect();
+    let light1_before = before.iter().filter(|h| *h == "light-1").count();
+    assert!(
+        light1_before > 0,
+        "light-1 must serve keys before removal so removal is exercised"
+    );
+
+    // Removing light-1 must not remap any key that was on light-0/2/3.
+    unhealthy.insert(format!("{TEST_UPSTREAM}::light-1:8080"), 0);
+    for (n, old) in before.iter().enumerate() {
+        let after = lb
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("remaining light target")
+            .target
+            .host
+            .clone();
+        assert_ne!(after, "light-1");
+        if old != "light-1" {
+            assert_eq!(
+                &after, old,
+                "removing light-1 must not remap key {n} away from {old} to {after}"
+            );
+        }
+    }
+
+    // Restoring light-1 and adding light-4 must move keys only to light-4.
+    unhealthy.remove(&format!("{TEST_UPSTREAM}::light-1:8080"));
+    unhealthy.remove(&format!("{TEST_UPSTREAM}::light-4:8080"));
+    let mut moved_to_new = 0usize;
+    for (n, old) in before.iter().enumerate() {
+        let after = lb
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("expanded light target set")
+            .target
+            .host
+            .clone();
+        if after == "light-4" {
+            moved_to_new += 1;
+        } else {
+            assert_eq!(
+                &after, old,
+                "adding light-4 must not remap key {n} from {old} to {after}"
+            );
+        }
+    }
+    assert!(
+        moved_to_new > 0,
+        "newly eligible target light-4 must attract keys"
+    );
+}
+
+#[test]
+fn test_consistent_hash_fallback_minimal_remapping_vec_and_rebuild_index_shift() {
+    // 250 equal-weight targets (> MAX_BITSET_TARGETS -> Vec path) with 4
+    // eligible targets (1.6% of the ring), so ~13% of keys hit the 128-step
+    // walk bound and take the Vec HRW fallback. Rebuilding with target 0
+    // removed or a new target prepended shifts every surviving target's index,
+    // verifying that HRW seeds follow target identity rather than index.
+    let mut base_targets: Vec<UpstreamTarget> = (0..4)
+        .map(|i| ch_target(&format!("local-{i}"), 1))
+        .collect();
+    base_targets.extend((0..246).map(|i| ch_target(&format!("remote-{i}"), 1)));
+    assert_eq!(base_targets.len(), 250);
+
+    let unhealthy = ActiveUnhealthyTargets::new();
+    for i in 0..246 {
+        unhealthy.insert(format!("{TEST_UPSTREAM}::remote-{i}:8080"), 0);
+    }
+    let health = active_health_ctx(&unhealthy);
+
+    let lb_base = ch_lb(&base_targets);
+    let keys = 4_000u32;
+    let before: Vec<String> = (0..keys)
+        .map(|n| {
+            lb_base
+                .select(&ch_client_key(n), Some(&health))
+                .expect("local target")
+                .target
+                .host
+                .clone()
+        })
+        .collect();
+    assert!(
+        before.iter().any(|h| h == "local-0"),
+        "local-0 must own keys before removal"
+    );
+
+    // Drop local-0 from the front (shifts every remaining index by -1).
+    let lb_removed = ch_lb(&base_targets[1..]);
+    for (n, old) in before.iter().enumerate() {
+        let after = lb_removed
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("surviving local target")
+            .target
+            .host
+            .clone();
+        assert_ne!(after, "local-0");
+        if old != "local-0" {
+            assert_eq!(
+                &after, old,
+                "removing local-0 on Vec rebuild must not move key {n} from {old} to {after}"
+            );
+        }
+    }
+
+    // Prepend local-new at index 0 (shifts every existing index by +1).
+    let mut added_targets = Vec::with_capacity(base_targets.len() + 1);
+    added_targets.push(ch_target("local-new", 1));
+    added_targets.extend_from_slice(&base_targets);
+    let lb_added = ch_lb(&added_targets);
+    let mut moved_to_new = 0usize;
+    for (n, old) in before.iter().enumerate() {
+        let after = lb_added
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("expanded local targets")
+            .target
+            .host
+            .clone();
+        if after == "local-new" {
+            moved_to_new += 1;
+        } else {
+            assert_eq!(
+                &after, old,
+                "adding local-new on Vec rebuild must not move key {n} from {old} to {after}"
+            );
+        }
+    }
+    assert!(
+        moved_to_new > 0,
+        "newly added target local-new must attract keys"
+    );
+}
+
+#[test]
+fn test_consistent_hash_fallback_respects_weights_bitset_and_vec() {
+    // Bitset path: 4 heavy targets (all unhealthy) plus two light targets
+    // weighted 9:1 that each own only 1 point on the ~16k ring. The ring
+    // itself gives them a 1:1 point ratio and resolves only ~2% of keys; ~98%
+    // take the weighted HRW fallback, which must produce a ~90/10 split.
+    let lb_bitset = ch_lb(&[
+        ch_target("heavy-0", 65_535),
+        ch_target("heavy-1", 65_535),
+        ch_target("heavy-2", 65_535),
+        ch_target("heavy-3", 65_535),
+        ch_target("light-major", 9),
+        ch_target("light-minor", 1),
+    ]);
+    assert_eq!(lb_bitset.consistent_hash_target_points_for_tests(4), 1);
+    assert_eq!(lb_bitset.consistent_hash_target_points_for_tests(5), 1);
+
+    let unhealthy_bitset = ActiveUnhealthyTargets::new();
+    for i in 0..4 {
+        unhealthy_bitset.insert(format!("{TEST_UPSTREAM}::heavy-{i}:8080"), 0);
+    }
+    let health_bitset = active_health_ctx(&unhealthy_bitset);
+    let counts = ch_counts(&lb_bitset, 20_000, Some(&health_bitset));
+    for i in 0..4 {
+        assert_eq!(counts.get(&format!("heavy-{i}")), None, "{counts:?}");
+    }
+    let minor_share = f64::from(counts.get("light-minor").copied().unwrap_or(0)) / 20_000.0;
+    assert!(
+        (0.07..=0.15).contains(&minor_share),
+        "bitset HRW fallback must follow 9:1 weights (minor ~10%), got {minor_share:.4} ({counts:?})"
+    );
+
+    // Vec path (> MAX_BITSET_TARGETS): 128 unhealthy heavy targets plus three
+    // light targets weighted 9:4:1 (1 point each on the ~19.6k ring -> >98%
+    // take the Vec weighted HRW fallback).
+    let mut vec_targets: Vec<UpstreamTarget> = (0..128)
+        .map(|i| ch_target(&format!("heavy-{i}"), 65_535))
+        .collect();
+    vec_targets.push(ch_target("light-major", 9));
+    vec_targets.push(ch_target("light-mid", 4));
+    vec_targets.push(ch_target("light-minor", 1));
+    let lb_vec = ch_lb(&vec_targets);
+    assert_eq!(lb_vec.consistent_hash_target_points_for_tests(128), 1);
+    assert_eq!(lb_vec.consistent_hash_target_points_for_tests(129), 1);
+    assert_eq!(lb_vec.consistent_hash_target_points_for_tests(130), 1);
+
+    let unhealthy_vec = ActiveUnhealthyTargets::new();
+    for i in 0..128 {
+        unhealthy_vec.insert(format!("{TEST_UPSTREAM}::heavy-{i}:8080"), 0);
+    }
+    let health_vec = active_health_ctx(&unhealthy_vec);
+    let counts = ch_counts(&lb_vec, 20_000, Some(&health_vec));
+    let major = f64::from(counts.get("light-major").copied().unwrap_or(0)) / 20_000.0;
+    let mid = f64::from(counts.get("light-mid").copied().unwrap_or(0)) / 20_000.0;
+    let minor = f64::from(counts.get("light-minor").copied().unwrap_or(0)) / 20_000.0;
+    assert!(
+        (0.58..=0.70).contains(&major)
+            && (0.23..=0.34).contains(&mid)
+            && (0.04..=0.11).contains(&minor),
+        "Vec HRW fallback must follow 9:4:1 weights, got major={major:.4} mid={mid:.4} minor={minor:.4} ({counts:?})"
+    );
+}
+
+#[test]
+fn test_consistent_hash_zero_weight_fallback_minimal_remapping() {
+    // When every positive-weight target is unhealthy, 100% of keys hit the
+    // all-zero unweighted HRW fallback. Removing or prepending a weight-0
+    // target across a balancer rebuild must still preserve minimal remapping.
+    let base = vec![
+        ch_target("pos-a", 1),
+        ch_target("pos-b", 1),
+        ch_target("drain-0", 0),
+        ch_target("drain-1", 0),
+        ch_target("drain-2", 0),
+        ch_target("drain-3", 0),
+    ];
+    let unhealthy = ActiveUnhealthyTargets::new();
+    unhealthy.insert(format!("{TEST_UPSTREAM}::pos-a:8080"), 0);
+    unhealthy.insert(format!("{TEST_UPSTREAM}::pos-b:8080"), 0);
+    let health = active_health_ctx(&unhealthy);
+
+    let lb_base = ch_lb(&base);
+    let keys = 4_000u32;
+    let before: Vec<String> = (0..keys)
+        .map(|n| {
+            lb_base
+                .select(&ch_client_key(n), Some(&health))
+                .expect("weight-0 fallback target")
+                .target
+                .host
+                .clone()
+        })
+        .collect();
+    assert!(before.iter().any(|h| h == "drain-0"));
+
+    // Remove drain-0 (shifts drain-1..3 indices down by 1).
+    let removed = vec![
+        ch_target("pos-a", 1),
+        ch_target("pos-b", 1),
+        ch_target("drain-1", 0),
+        ch_target("drain-2", 0),
+        ch_target("drain-3", 0),
+    ];
+    let lb_removed = ch_lb(&removed);
+    for (n, old) in before.iter().enumerate() {
+        let after = lb_removed
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("surviving weight-0 target")
+            .target
+            .host
+            .clone();
+        assert_ne!(after, "drain-0");
+        if old != "drain-0" {
+            assert_eq!(
+                &after, old,
+                "removing drain-0 must not move key {n} from {old} to {after}"
+            );
+        }
+    }
+
+    // Prepend drain-new at index 0 (shifts every existing target index by +1).
+    let mut added = vec![ch_target("drain-new", 0)];
+    added.extend_from_slice(&base);
+    let lb_added = ch_lb(&added);
+    let mut moved_to_new = 0usize;
+    for (n, old) in before.iter().enumerate() {
+        let after = lb_added
+            .select(&ch_client_key(n as u32), Some(&health))
+            .expect("expanded weight-0 targets")
+            .target
+            .host
+            .clone();
+        if after == "drain-new" {
+            moved_to_new += 1;
+        } else {
+            assert_eq!(
+                &after, old,
+                "adding drain-new must not move key {n} from {old} to {after}"
+            );
+        }
+    }
+    assert!(
+        moved_to_new > 0,
+        "newly added weight-0 target drain-new must attract keys"
+    );
+}

@@ -288,7 +288,10 @@ algorithm is `consistent_hashing` and whose targets do not all have the same
 weight. That includes Gateway API routes with `sessionPersistence` and a
 weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
 target with `weight: 0`. Upstreams whose targets all share one weight build
-the same ring as 1.1.1 and see no change.
+the same 150-point-per-target ring as 1.1.1; selection only differs for keys
+that cross the 128-position walk bound when eligible targets hold a small
+share of the ring (for example during wide outages or narrow locality
+groups), which now fall back to weighted rendezvous (HRW) hashing.
 
 **What changes on upgrade.**
 

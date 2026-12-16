@@ -189,10 +189,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   all-zero ring keeps equal shares. Rings are capped at 16,384 points (or 150
   per positive-weight target, if larger), so extreme ratios are approximate.
   SRV-discovered upstreams size each priority tier separately, and a key
-  whose target is unhealthy walks at most 128 ring positions before picking
-  among eligible targets by hash and weight. Equal-weight rings are
-  unchanged. Targets that share one `host:port` now
-  get distinct ring points (before, the first such entry received every
+  whose target is ineligible walks at most 128 ring positions before falling
+  back to weighted rendezvous (HRW) hashing over the eligible targets.
+  Equal-weight rings keep the same 150-point placement (only keys that cross
+  the 128-position walk bound when eligible targets hold a small share of
+  the ring take the rendezvous fallback). Targets that share one `host:port`
+  now get distinct ring points (before, the first such entry received every
   key). Existing cookie sessions stay on their bound target. See the upgrade
   guide: keys on unequal-weight upstreams remap once on upgrade.
 
