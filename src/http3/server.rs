@@ -11728,8 +11728,8 @@ async fn handle_h3_request(
             sticky_dispatch_refused = true;
         }
         if h3_error_class == Some(crate::retry::ErrorClass::RequestHeaderTooLarge) {
-            // Refused locally against the backend's advertised header limit
-            // before any request bytes reached the target, so it must not mint
+            // Refused locally against the backend's advertised field-section
+            // limit (initial headers or request trailers), so it must not mint
             // or rebind session affinity.
             sticky_dispatch_refused = true;
         }
@@ -13282,10 +13282,10 @@ fn classify_h3_error(e: &crate::http3::client::H3PoolError) -> crate::retry::Err
     if e.authorization_expiry().is_some() || e.client_deadline_expired() {
         return crate::retry::ErrorClass::ClientDisconnect;
     }
-    // Request header section exceeded the backend's advertised
-    // `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): h3 refused to open
-    // the stream before sending request bytes. Client-caused, health-neutral,
-    // non-retryable, and excluded from `is_h3_transport_error_class`.
+    // Request header or trailer section exceeded the backend's advertised
+    // `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2): h3 refused to send
+    // it. Client-caused, health-neutral, non-retryable, and excluded from
+    // `is_h3_transport_error_class`.
     if e.is_request_header_section_too_large() {
         return crate::retry::ErrorClass::RequestHeaderTooLarge;
     }
@@ -14898,7 +14898,7 @@ async fn stream_h3_open_response_to_client(
 
 /// Terminal fault raised by the native-H3 gRPC request-upload pump.
 ///
-/// Latched once per RPC. Six of the seven are CLIENT- or gateway-caused
+/// Latched once per RPC. Seven of the eight are CLIENT- or gateway-caused
 /// and end the RPC with a specific gRPC status; `BackendUploadHalted` does NOT,
 /// because a gRPC server that has read everything it needs may legitimately
 /// STOP_SENDING / reset the request direction while it keeps streaming its
@@ -14911,6 +14911,10 @@ pub(crate) enum H3GrpcUploadFault {
     ClientAbort,
     /// The client's trailing-metadata HEADERS block could not be decoded.
     MalformedTrailers,
+    /// The client's trailing-metadata HEADERS block exceeded the backend's
+    /// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), so h3
+    /// refused to send it on the open backend stream.
+    RequestTrailersTooLarge,
     /// A request DATA read failed on an HTTP/3 framing violation.
     MalformedBody,
     /// The gateway ended the client's request stream or connection itself, or
@@ -14935,6 +14939,7 @@ impl H3GrpcUploadFault {
     const AUTHORIZATION_MAX_LIFETIME: u8 = 6;
     const MALFORMED_BODY: u8 = 7;
     const GATEWAY_TERMINATED: u8 = 8;
+    const REQUEST_TRAILERS_TOO_LARGE: u8 = 9;
 
     /// Classify a failed read of the client's upload with the shared H3
     /// predicate (issue #6772). `malformed` is the variant for the read that
@@ -14953,6 +14958,7 @@ impl H3GrpcUploadFault {
         match self {
             Self::ClientAbort => Self::CLIENT_ABORT,
             Self::MalformedTrailers => Self::MALFORMED_TRAILERS,
+            Self::RequestTrailersTooLarge => Self::REQUEST_TRAILERS_TOO_LARGE,
             Self::MalformedBody => Self::MALFORMED_BODY,
             Self::GatewayTerminated => Self::GATEWAY_TERMINATED,
             Self::Oversize => Self::OVERSIZE,
@@ -14970,6 +14976,7 @@ impl H3GrpcUploadFault {
         match code {
             Self::CLIENT_ABORT => Some(Self::ClientAbort),
             Self::MALFORMED_TRAILERS => Some(Self::MalformedTrailers),
+            Self::REQUEST_TRAILERS_TOO_LARGE => Some(Self::RequestTrailersTooLarge),
             Self::MALFORMED_BODY => Some(Self::MalformedBody),
             Self::GATEWAY_TERMINATED => Some(Self::GatewayTerminated),
             Self::OVERSIZE => Some(Self::Oversize),
@@ -14995,6 +15002,9 @@ impl H3GrpcUploadFault {
         match self {
             Self::ClientAbort => Some(H3GrpcTerminatingUploadFault::ClientAbort),
             Self::MalformedTrailers => Some(H3GrpcTerminatingUploadFault::MalformedTrailers),
+            Self::RequestTrailersTooLarge => {
+                Some(H3GrpcTerminatingUploadFault::RequestTrailersTooLarge)
+            }
             Self::MalformedBody => Some(H3GrpcTerminatingUploadFault::MalformedBody),
             Self::GatewayTerminated => Some(H3GrpcTerminatingUploadFault::GatewayTerminated),
             Self::Oversize => Some(H3GrpcTerminatingUploadFault::Oversize),
@@ -15007,6 +15017,17 @@ impl H3GrpcUploadFault {
             // response direction rather than signalled.
             Self::BackendUploadHalted => None,
         }
+    }
+}
+
+/// Classify a failed `backend_send.send_trailers` write in
+/// [`run_h3_grpc_upload_pump`]: a typed `HeaderTooBig` means the client's own
+/// trailers exceeded the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`
+/// and ends the RPC neutrally; any other send failure is a backend halt.
+fn h3_grpc_upload_trailers_send_fault(error: &h3::error::StreamError) -> H3GrpcUploadFault {
+    match error {
+        h3::error::StreamError::HeaderTooBig { .. } => H3GrpcUploadFault::RequestTrailersTooLarge,
+        _ => H3GrpcUploadFault::BackendUploadHalted,
     }
 }
 
@@ -15023,6 +15044,9 @@ pub(crate) enum H3GrpcTerminatingUploadFault {
     ClientAbort,
     /// The client's trailing-metadata HEADERS block could not be decoded.
     MalformedTrailers,
+    /// The client's trailing-metadata HEADERS block exceeded the backend's
+    /// advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+    RequestTrailersTooLarge,
     /// A request DATA read failed on an HTTP/3 framing violation.
     MalformedBody,
     /// The gateway ended the client's request stream or connection itself.
@@ -15036,16 +15060,21 @@ pub(crate) enum H3GrpcTerminatingUploadFault {
 
 impl H3GrpcTerminatingUploadFault {
     /// Client-visible gRPC signalling. Mirrors the pre-headers dispatch-failure
-    /// mapping: oversized upload -> RESOURCE_EXHAUSTED, malformed trailing
-    /// metadata or request DATA -> INVALID_ARGUMENT, and a client that reset or
-    /// lost its upload -> CANCELLED, the shared client-abort terminal (issue
-    /// #6772), never UNAVAILABLE: the client cancelled, the service did not fail.
-    /// A stream the gateway ended itself is the gateway-closed UNAVAILABLE.
+    /// mapping: oversized upload or oversized request trailers ->
+    /// RESOURCE_EXHAUSTED, malformed trailing metadata or request DATA ->
+    /// INVALID_ARGUMENT, and a client that reset or lost its upload ->
+    /// CANCELLED, the shared client-abort terminal (issue #6772), never
+    /// UNAVAILABLE: the client cancelled, the service did not fail. A stream
+    /// the gateway ended itself is the gateway-closed UNAVAILABLE.
     pub(crate) fn grpc_signal(self) -> (u32, &'static str) {
         match self {
             Self::Oversize => (
                 crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                 "Request body exceeds maximum size",
+            ),
+            Self::RequestTrailersTooLarge => (
+                crate::proxy::grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
+                "Request header fields too large",
             ),
             Self::MalformedTrailers => (
                 crate::proxy::grpc_proxy::grpc_status::INVALID_ARGUMENT,
@@ -15070,6 +15099,21 @@ impl H3GrpcTerminatingUploadFault {
         }
     }
 
+    /// Health-neutral [`ErrorClass`](crate::retry::ErrorClass) recorded when
+    /// this upload fault terminates an RPC whose response headers were already
+    /// committed.
+    fn post_header_error_class(self) -> crate::retry::ErrorClass {
+        match self {
+            Self::RequestTrailersTooLarge => crate::retry::ErrorClass::RequestHeaderTooLarge,
+            Self::ClientAbort
+            | Self::MalformedTrailers
+            | Self::MalformedBody
+            | Self::GatewayTerminated
+            | Self::Oversize
+            | Self::AuthorizationExpired(_) => crate::retry::ErrorClass::ClientDisconnect,
+        }
+    }
+
     /// The pre-headers `H3PoolError` this fault is equivalent to, so the
     /// (audited) dispatch-failure classification — wire status, health status,
     /// error class, capability-downgrade gate — is applied from ONE place
@@ -15078,6 +15122,12 @@ impl H3GrpcTerminatingUploadFault {
     fn as_pool_error(self) -> crate::http3::client::H3PoolError {
         match self {
             Self::Oversize => crate::http3::client::h3_request_body_too_large_error(),
+            Self::RequestTrailersTooLarge => {
+                crate::http3::client::h3_request_trailers_too_large_error(
+                    "send request trailers failed: request trailer section exceeds backend limit"
+                        .to_string(),
+                )
+            }
             Self::MalformedTrailers => crate::http3::client::H3PoolError::client_request(
                 crate::http3::client::H3ClientRequestFault::MalformedTrailers,
                 anyhow::anyhow!("malformed client request trailers"),
@@ -15588,8 +15638,8 @@ async fn run_h3_grpc_upload_pump(
                         H3GrpcUploadAwaitOutcome::Ready(result) => Some(result),
                     };
                     upload.set_blocked_on_backend(false);
-                    if matches!(sent, Some(Err(_))) {
-                        upload.publish_fault(H3GrpcUploadFault::BackendUploadHalted);
+                    if let Some(Err(error)) = sent {
+                        upload.publish_fault(h3_grpc_upload_trailers_send_fault(&error));
                     }
                 }
             }
@@ -16820,6 +16870,15 @@ async fn dispatch_grpc_native_h3(
             }),
             head = crate::http3::client::recv_h3_backend_response_head(&mut backend_recv) => {
                 if head.is_err()
+                    && let Some(fault) = upload.fault().and_then(H3GrpcUploadFault::terminating)
+                {
+                    Some(match fault {
+                        H3GrpcTerminatingUploadFault::AuthorizationExpired(termination) => {
+                            Err(termination)
+                        }
+                        other => Ok(Err(other.as_pool_error())),
+                    })
+                } else if head.is_err()
                     && dispatch_deadline_at.is_some_and(|at| tokio::time::Instant::now() >= at)
                 {
                     None
@@ -18018,7 +18077,7 @@ async fn dispatch_grpc_native_h3(
                     client_disconnected = true;
                 }
                 gateway_grpc_terminal = Some(fault_status);
-                body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+                body_error_class = Some(fault.post_header_error_class());
                 break 'outer;
             }
             chunk_result = backend_recv.recv_data(), if !stream_done => {
@@ -18097,6 +18156,13 @@ async fn dispatch_grpc_native_h3(
                             // a capability-downgrade signal (issue #6022).
                             settle_client_grpc_deadline!();
                             break 'outer;
+                        } else if upload.fault().and_then(H3GrpcUploadFault::terminating).is_some()
+                        {
+                            // The upload pump already latched a terminating client-side fault
+                            // (and reset the backend request direction); defer to the biased
+                            // `upload_fault_wait` arm so the backend's reaction reset is never
+                            // charged as a backend transport failure.
+                            continue 'outer;
                         } else {
                             error!("Error reading backend h3 gRPC response during streaming: {}", error);
                             coalesce_buf.clear();
@@ -18205,7 +18271,15 @@ async fn dispatch_grpc_native_h3(
                 tokio::select! {
                     biased;
                     fault = &mut upload_fault_wait => Err(fault),
-                    result = backend_recv.recv_trailers() => Ok(result),
+                    result = backend_recv.recv_trailers() => {
+                        if result.is_err()
+                            && let Some(fault) = upload.fault().and_then(H3GrpcUploadFault::terminating)
+                        {
+                            Err(fault)
+                        } else {
+                            Ok(result)
+                        }
+                    }
                 }
             };
             let trailer_waited =
@@ -18404,7 +18478,7 @@ async fn dispatch_grpc_native_h3(
                         client_disconnected = true;
                     }
                     gateway_grpc_terminal = Some(fault_status);
-                    body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+                    body_error_class = Some(fault.post_header_error_class());
                     break;
                 }
             };
@@ -18637,7 +18711,11 @@ async fn dispatch_grpc_native_h3(
             ?fault,
             "native H3 gRPC request upload ended early; recording a neutral client-side class"
         );
-        body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
+        body_error_class = Some(if fault == H3GrpcUploadFault::RequestTrailersTooLarge {
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        } else {
+            crate::retry::ErrorClass::ClientDisconnect
+        });
     }
 
     // Record outcome. CB / passive-health key off the HTTP transport status:
@@ -18666,7 +18744,10 @@ async fn dispatch_grpc_native_h3(
             .as_ref()
             .is_some_and(|cb| cb.failure_status_codes.contains(&response_status));
     let body_outcome_error_class = match body_error_class {
-        Some(crate::retry::ErrorClass::ClientDisconnect) if backend_failure_status => None,
+        Some(
+            crate::retry::ErrorClass::ClientDisconnect
+            | crate::retry::ErrorClass::RequestHeaderTooLarge,
+        ) if backend_failure_status => None,
         other => other,
     };
     crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
@@ -22548,6 +22629,55 @@ mod h3_streaming_outcome_tests {
         );
         assert!(!outcome_conn_err);
         assert_eq!(outcome_class, Some(ErrorClass::RequestHeaderTooLarge));
+    }
+
+    #[test]
+    fn request_trailers_too_large_maps_to_431_post_wire_without_connection_error() {
+        for e in [
+            crate::http3::client::H3PoolError::request_trailers_too_large_for_test(),
+            super::H3GrpcTerminatingUploadFault::RequestTrailersTooLarge.as_pool_error(),
+        ] {
+            assert!(e.is_request_header_section_too_large());
+            assert!(e.request_on_wire());
+            assert!(!e.connection_error());
+            let class = super::classify_h3_error(&e);
+            assert_eq!(class, ErrorClass::RequestHeaderTooLarge);
+            assert!(!crate::proxy::is_h3_transport_error_class(class));
+            assert!(!super::is_h3_client_request_body_disconnect(&e));
+            assert!(!super::h3_connection_error(
+                e.request_on_wire(),
+                Some(class)
+            ));
+            assert_eq!(
+                super::h3_backend_failure_status_body(&e),
+                (
+                    http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+                    crate::proxy::REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY,
+                )
+            );
+            let headers = super::h3_backend_failure_headers(
+                e.connection_error(),
+                http::StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE.as_u16(),
+            );
+            assert!(
+                !headers
+                    .keys()
+                    .any(|name| name.eq_ignore_ascii_case("x-gateway-error")),
+                "post-wire 431 trailer refusal must not stamp X-Gateway-Error: {headers:?}"
+            );
+            let (outcome_conn_err, outcome_class) = super::h3_streaming_body_failure_outcome(
+                false,
+                e.is_read_timeout(),
+                class,
+                e.request_on_wire(),
+            );
+            assert!(!outcome_conn_err);
+            assert_eq!(outcome_class, Some(ErrorClass::RequestHeaderTooLarge));
+        }
+        assert_eq!(
+            super::H3GrpcTerminatingUploadFault::RequestTrailersTooLarge.post_header_error_class(),
+            ErrorClass::RequestHeaderTooLarge
+        );
     }
 
     #[test]

@@ -49621,8 +49621,8 @@ async fn handle_proxy_request_inner(
         sticky_dispatch_refused = true;
     }
     if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge) {
-        // Refused locally against the backend's advertised header limit before
-        // any request bytes reached the target, so it must not mint or rebind
+        // Refused locally against the backend's advertised field-section limit
+        // (initial headers or request trailers), so it must not mint or rebind
         // session affinity.
         sticky_dispatch_refused = true;
     }
@@ -80621,6 +80621,34 @@ mod tests {
         assert_eq!(resp.status_code, 431);
         assert!(!resp.connection_error);
         assert!(!resp.request_on_wire);
+        assert_eq!(
+            resp.error_class,
+            Some(retry::ErrorClass::RequestHeaderTooLarge)
+        );
+    }
+
+    #[test]
+    fn classify_h3_pool_error_short_circuits_on_request_trailers_too_large() {
+        let e = crate::http3::client::H3PoolError::request_trailers_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(e.request_on_wire());
+        assert!(!e.connection_error());
+        let (kind, class) = super::classify_h3_pool_error(&e);
+        assert_eq!(class, retry::ErrorClass::RequestHeaderTooLarge);
+        assert_eq!(kind, "request_header_too_large");
+        assert!(
+            !super::is_h3_transport_error_class(class),
+            "oversized request trailers must not trigger mark_h3_unsupported"
+        );
+        let resp = super::h3_pool_failure_backend_response(
+            class,
+            e.connection_error(),
+            e.request_on_wire(),
+            None,
+        );
+        assert_eq!(resp.status_code, 431);
+        assert!(!resp.connection_error);
+        assert!(resp.request_on_wire);
         assert_eq!(
             resp.error_class,
             Some(retry::ErrorClass::RequestHeaderTooLarge)

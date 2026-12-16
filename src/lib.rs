@@ -11007,6 +11007,7 @@ pub mod _test_support {
     pub enum H3GrpcUploadFaultKind {
         ClientAbort,
         MalformedTrailers,
+        RequestTrailersTooLarge,
         MalformedBody,
         GatewayTerminated,
         Oversize,
@@ -11023,6 +11024,9 @@ pub mod _test_support {
             }
             H3GrpcUploadFaultKind::MalformedTrailers => {
                 crate::http3::server::H3GrpcUploadFault::MalformedTrailers
+            }
+            H3GrpcUploadFaultKind::RequestTrailersTooLarge => {
+                crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge
             }
             H3GrpcUploadFaultKind::MalformedBody => {
                 crate::http3::server::H3GrpcUploadFault::MalformedBody
@@ -11102,6 +11106,9 @@ pub mod _test_support {
             Some(crate::http3::server::H3GrpcUploadFault::MalformedTrailers) => {
                 H3GrpcUploadFaultKind::MalformedTrailers
             }
+            Some(crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge) => {
+                H3GrpcUploadFaultKind::RequestTrailersTooLarge
+            }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedBody) => {
                 H3GrpcUploadFaultKind::MalformedBody
             }
@@ -11137,6 +11144,9 @@ pub mod _test_support {
             }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedTrailers) => {
                 H3GrpcUploadFaultKind::MalformedTrailers
+            }
+            Some(crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge) => {
+                H3GrpcUploadFaultKind::RequestTrailersTooLarge
             }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedBody) => {
                 H3GrpcUploadFaultKind::MalformedBody

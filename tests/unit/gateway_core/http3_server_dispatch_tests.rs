@@ -4316,6 +4316,11 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
         "undecodable trailing metadata is INVALID_ARGUMENT, not a server outage"
     );
     assert_eq!(
+        h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::RequestTrailersTooLarge),
+        Some((8, "Request header fields too large")),
+        "oversized client request trailers are RESOURCE_EXHAUSTED, not a server outage"
+    );
+    assert_eq!(
         h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::MalformedBody),
         Some((3, "Malformed request body")),
         "a request DATA read the gateway refused is INVALID_ARGUMENT, not a client abort"
@@ -4341,6 +4346,7 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
     for terminating in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::MalformedBody,
         H3GrpcUploadFaultKind::GatewayTerminated,
         H3GrpcUploadFaultKind::Oversize,
@@ -4418,6 +4424,14 @@ async fn h3_native_grpc_terminating_upload_fault_wakes_the_relay() {
     );
     assert!(
         h3_grpc_upload_fault_wakes_relay_for_test(
+            H3GrpcUploadFaultKind::RequestTrailersTooLarge,
+            true
+        )
+        .await,
+        "an oversized request-trailer upload fault must wake the response relay"
+    );
+    assert!(
+        h3_grpc_upload_fault_wakes_relay_for_test(
             H3GrpcUploadFaultKind::AuthorizationExpired,
             true
         )
@@ -4489,6 +4503,7 @@ fn h3_native_grpc_header_wait_expiry_blames_the_party_it_waited_on() {
     for client_fault in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::Oversize,
         H3GrpcUploadFaultKind::AuthorizationExpired,
     ] {

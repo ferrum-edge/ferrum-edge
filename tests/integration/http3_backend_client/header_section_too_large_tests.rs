@@ -752,6 +752,15 @@ async fn send_h3_client_request(
     request: http::Request<()>,
     body: Option<Bytes>,
 ) -> H3ClientResponse {
+    send_h3_client_request_with_trailers(send_request, request, body, None).await
+}
+
+async fn send_h3_client_request_with_trailers(
+    send_request: &mut h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
+    request: http::Request<()>,
+    body: Option<Bytes>,
+    trailers: Option<http::HeaderMap>,
+) -> H3ClientResponse {
     let mut stream = send_request
         .send_request(request)
         .await
@@ -761,6 +770,9 @@ async fn send_h3_client_request(
     // halt so we always observe the gateway's response head.
     if let Some(bytes) = body {
         let _ = stream.send_data(bytes).await;
+    }
+    if let Some(trailer_map) = trailers {
+        let _ = stream.send_trailers(trailer_map).await;
     }
     let _ = stream.finish().await;
     let response = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
@@ -1159,6 +1171,861 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
         origin.connections.load(Ordering::SeqCst),
         1,
         "oversized header sections across plain and gRPC H3 routes must keep the pooled connection"
+    );
+
+    driver_task.abort();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
+}
+
+/// Start a scripted HTTP/3 origin advertising `max_field_section_size` that
+/// strictly drains request DATA + trailers before answering (or, for bidi gRPC
+/// paths, sends response headers / one response DATA frame before waiting for
+/// request EOF), aborting instead of answering if the request stream is reset.
+async fn start_trailer_aware_h3_origin(max_field_section_size: u64) -> CountingH3Origin {
+    let _ = rustls::crypto::ring::default_provider().install_default();
+
+    let ca = TestCa::new("h3-request-trailers-too-large-origin").expect("test CA");
+    let (cert, key) = ca.valid().expect("leaf cert");
+    let tls = H3TlsConfig::new(&cert, &key)
+        .build_server_config()
+        .expect("server TLS config");
+    let quic_tls = quinn::crypto::rustls::QuicServerConfig::try_from(tls).expect("QUIC TLS");
+    let mut server_config = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
+    let mut transport = quinn::TransportConfig::default();
+    transport.max_idle_timeout(Some(
+        Duration::from_secs(30).try_into().expect("idle timeout"),
+    ));
+    server_config.transport_config(Arc::new(transport));
+
+    let udp = reserve_udp_port().await.expect("reserve udp port");
+    let port = udp.port;
+    let std_udp = udp.into_socket().into_std().expect("std udp socket");
+    std_udp.set_nonblocking(true).expect("nonblocking");
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server_config),
+        std_udp,
+        quinn::default_runtime().expect("quinn runtime"),
+    )
+    .expect("quinn endpoint");
+
+    let connections = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let connections_task = connections.clone();
+    let requests_task = requests.clone();
+    let task = tokio::spawn(async move {
+        while let Some(incoming) = endpoint.accept().await {
+            let Ok(connection) = incoming.await else {
+                continue;
+            };
+            connections_task.fetch_add(1, Ordering::SeqCst);
+            let requests_conn = requests_task.clone();
+            tokio::spawn(async move {
+                let Ok(mut h3) = h3::server::builder()
+                    .max_field_section_size(max_field_section_size)
+                    .build::<_, Bytes>(h3_quinn::Connection::new(connection))
+                    .await
+                else {
+                    return;
+                };
+                while let Ok(Some(resolver)) = h3.accept().await {
+                    let Ok((request, mut stream)) = resolver.resolve_request().await else {
+                        continue;
+                    };
+                    requests_conn.fetch_add(1, Ordering::SeqCst);
+                    let path = request.uri().path().to_string();
+                    let is_grpc = request
+                        .headers()
+                        .get(http::header::CONTENT_TYPE)
+                        .and_then(|value| value.to_str().ok())
+                        .is_some_and(|ct| ct.starts_with("application/grpc"));
+                    tokio::spawn(async move {
+                        let early_headers = path.contains("bidi-headers-only");
+                        let early_data = path.contains("bidi-with-data");
+                        if early_headers || early_data {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .expect("bidi grpc response");
+                            if stream.send_response(response).await.is_err() {
+                                return;
+                            }
+                            if early_data {
+                                // Valid 9-byte gRPC message frame (`pong`).
+                                let frame =
+                                    Bytes::from_static(&[0, 0, 0, 0, 4, b'p', b'o', b'n', b'g']);
+                                if stream.send_data(frame).await.is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        loop {
+                            match stream.recv_data().await {
+                                Ok(Some(_)) => {}
+                                Ok(None) => break,
+                                Err(_) => {
+                                    stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                                    return;
+                                }
+                            }
+                        }
+                        if stream.recv_trailers().await.is_err() {
+                            stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                            return;
+                        }
+                        if early_headers || early_data {
+                            let mut trailers = http::HeaderMap::new();
+                            trailers.insert("grpc-status", http::HeaderValue::from_static("0"));
+                            let _ = stream.send_trailers(trailers).await;
+                            let _ = stream.finish().await;
+                        } else if is_grpc {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .header("grpc-status", "0")
+                                .body(())
+                                .expect("grpc response");
+                            let _ = stream.send_response(response).await;
+                            let _ = stream.finish().await;
+                        } else {
+                            let response = http::Response::builder()
+                                .status(200)
+                                .header("content-length", "2")
+                                .body(())
+                                .expect("plain response");
+                            let _ = stream.send_response(response).await;
+                            let _ = stream.send_data(Bytes::from_static(b"ok")).await;
+                            let _ = stream.finish().await;
+                        }
+                    });
+                }
+            });
+        }
+    });
+
+    CountingH3Origin {
+        port,
+        connections,
+        requests,
+        task,
+    }
+}
+
+fn oversized_request_trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert(
+        "x-large-trailer",
+        http::HeaderValue::from_str(&"t".repeat(OVERSIZED_HEADER_LEN))
+            .expect("valid oversized trailer value"),
+    );
+    trailers
+}
+
+fn small_request_trailers() -> http::HeaderMap {
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-small-trailer", http::HeaderValue::from_static("ok"));
+    trailers
+}
+
+/// Native HTTP/3 → HTTP/3 streaming body dispatch: client-supplied request
+/// trailers exceeding the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`
+/// fail `RequestStream::send_trailers` with `StreamError::HeaderTooBig` on an
+/// already-open stream. The gateway must answer HTTP `431` with no
+/// `X-Gateway-Error`, keep the pooled QUIC connection warm, preserve cached H3
+/// capability, and stay strictly neutral for both circuit breakers and upstream
+/// passive health.
+#[tokio::test]
+async fn h3_to_native_h3_streaming_oversized_request_trailers_return_431_health_neutral() {
+    let origin = start_trailer_aware_h3_origin(ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+    let origin_cb_key = direct_breaker_key(origin.port);
+
+    let stream_proxy = make_h3_proxy(
+        "h3-h3-trailer-stream",
+        "/h3-trailer-stream",
+        origin.port,
+        false,
+    );
+
+    let passive_upstream = make_passive_health_upstream("h3-h3-trailer-passive-up", origin.port);
+    let passive_target = passive_upstream.targets[0].clone();
+    let passive_target_key = passive_target.target_key();
+    let mut passive_proxy = make_h3_proxy(
+        "h3-h3-trailer-passive",
+        "/h3-trailer-passive",
+        origin.port,
+        false,
+    );
+    passive_proxy.upstream_id = Some(passive_upstream.id.clone());
+
+    let mut gateway_config = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![stream_proxy.clone(), passive_proxy.clone()],
+        upstreams: vec![passive_upstream.clone()],
+        ..Default::default()
+    };
+    gateway_config.normalize_fields();
+    let stream_proxy = gateway_config.proxies[0].clone();
+    let passive_proxy = gateway_config.proxies[1].clone();
+
+    let (state, _handles) = ProxyState::new(
+        gateway_config,
+        DnsCache::new(DnsConfig::default()),
+        test_env_config(),
+        None,
+        None,
+    )
+    .expect("proxy state");
+    seed_h3_supported(&state, &stream_proxy, None);
+    seed_h3_supported(&state, &passive_proxy, Some(&passive_target));
+
+    let frontend_ca = TestCa::new("h3-trailer-stream-frontend").expect("frontend CA");
+    let server_tls = frontend_server_tls_config(&frontend_ca);
+    let tls_policy = frontend_tls_policy();
+    let frontend_port = reserve_udp_port()
+        .await
+        .expect("reserve frontend udp port")
+        .drop_and_take_port();
+    let frontend_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, frontend_port));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let listener_state = state.clone();
+    let listener_task = tokio::spawn(async move {
+        let result = start_http3_listener_with_signal(
+            frontend_addr,
+            listener_state,
+            shutdown_rx,
+            server_tls,
+            Http3ServerConfig::default(),
+            &tls_policy,
+            Http3ListenerOptions {
+                started_tx: Some(started_tx),
+                ..Http3ListenerOptions::default()
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            panic!("HTTP/3 listener failed: {error}");
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("HTTP/3 listener did not start")
+        .expect("HTTP/3 listener exited before starting");
+
+    let client_tls = frontend_client_tls_config(&frontend_ca);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).expect("QUIC client TLS");
+    let mut client_endpoint =
+        bind_quinn_client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind client endpoint");
+    client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+    let connection = client_endpoint
+        .connect(frontend_addr, "localhost")
+        .expect("start QUIC connect")
+        .await
+        .expect("QUIC handshake");
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .expect("h3 client");
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    // 1. Direct H3->H3 streaming POST with oversized request trailers.
+    let stream_uri = format!("https://localhost:{frontend_port}/h3-trailer-stream");
+    let warm_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&stream_uri)
+        .body(())
+        .expect("warmup request");
+    let warm = send_h3_client_request_with_trailers(
+        &mut send_request,
+        warm_req,
+        Some(Bytes::from_static(b"ping")),
+        Some(small_request_trailers()),
+    )
+    .await;
+    assert_eq!(warm.status(), 200, "direct trailer warmup must succeed");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    seed_one_breaker_failure(
+        &state,
+        &stream_proxy,
+        &origin_cb_key,
+        "h3->h3 streaming trailers",
+    );
+    let requests_before = origin.requests.load(Ordering::SeqCst);
+    for i in 0..4 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&stream_uri)
+            .body(())
+            .expect("oversized trailer request");
+        let resp = send_h3_client_request_with_trailers(
+            &mut send_request,
+            req,
+            Some(Bytes::from_static(b"ping")),
+            Some(oversized_request_trailers()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            431,
+            "h3->h3 streaming oversized trailers {i} must return 431"
+        );
+        assert!(
+            resp.headers().get("x-gateway-error").is_none(),
+            "h3->h3 streaming oversized trailers {i} must not carry X-Gateway-Error"
+        );
+    }
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        requests_before + 4,
+        "h3->h3 streaming oversized trailers happen post-wire on an open backend stream (no retry)"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &stream_proxy,
+        None,
+        &origin_cb_key,
+        1,
+        "h3->h3 streaming trailers",
+    );
+
+    let followup_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&stream_uri)
+        .body(())
+        .expect("followup request");
+    let followup = send_h3_client_request_with_trailers(
+        &mut send_request,
+        followup_req,
+        Some(Bytes::from_static(b"ping")),
+        Some(small_request_trailers()),
+    )
+    .await;
+    assert_eq!(
+        followup.status(),
+        200,
+        "direct trailer followup must succeed"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &stream_proxy,
+        None,
+        &origin_cb_key,
+        0,
+        "h3->h3 streaming trailers",
+    );
+
+    // 2. Upstream-backed passive health + breaker neutrality on streaming trailers.
+    let passive_uri = format!("https://localhost:{frontend_port}/h3-trailer-passive");
+    let passive_warm_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&passive_uri)
+        .body(())
+        .expect("passive warmup request");
+    let passive_warm = send_h3_client_request_with_trailers(
+        &mut send_request,
+        passive_warm_req,
+        Some(Bytes::from_static(b"ping")),
+        Some(small_request_trailers()),
+    )
+    .await;
+    assert_eq!(passive_warm.status(), 200);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    seed_one_breaker_failure(
+        &state,
+        &passive_proxy,
+        &passive_target_key,
+        "h3->h3 passive trailer health",
+    );
+    let passive_cfg = passive_upstream
+        .health_checks
+        .as_ref()
+        .and_then(|hc| hc.passive.as_ref());
+    state.health_checker.report_response(
+        &passive_proxy.namespace,
+        &passive_proxy.id,
+        &passive_upstream.id,
+        &passive_target,
+        502,
+        false,
+        passive_cfg,
+    );
+    let runtime_key = namespaced_runtime_key(&passive_proxy.namespace, &passive_proxy.id);
+    let is_ejected = || {
+        state
+            .health_checker
+            .passive_health
+            .get(&runtime_key)
+            .is_some_and(|health| health.unhealthy.contains_key(&passive_target_key))
+    };
+    assert!(!is_ejected(), "1 seeded failure must not eject yet");
+
+    for i in 0..4 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&passive_uri)
+            .body(())
+            .expect("passive oversized trailer request");
+        let resp = send_h3_client_request_with_trailers(
+            &mut send_request,
+            req,
+            Some(Bytes::from_static(b"ping")),
+            Some(oversized_request_trailers()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            431,
+            "passive streaming oversized trailers {i} must return 431"
+        );
+        assert!(resp.headers().get("x-gateway-error").is_none());
+    }
+    assert!(
+        !is_ejected(),
+        "oversized request trailers must not passively eject the backend target"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &passive_proxy,
+        Some(&passive_target),
+        &passive_target_key,
+        1,
+        "h3->h3 passive trailer health",
+    );
+    // One more real 502 completes the 2-failure consecutive streak — proving
+    // the 4 oversized-trailer 431s did NOT reset the passive-health streak.
+    state.health_checker.report_response(
+        &passive_proxy.namespace,
+        &passive_proxy.id,
+        &passive_upstream.id,
+        &passive_target,
+        502,
+        false,
+        passive_cfg,
+    );
+    assert!(
+        is_ejected(),
+        "oversized request trailers must not reset prior passive-health failures"
+    );
+
+    assert_eq!(
+        origin.connections.load(Ordering::SeqCst),
+        1,
+        "oversized request trailers must keep the pooled QUIC connection intact"
+    );
+
+    driver_task.abort();
+    let _ = shutdown_tx.send(true);
+    let _ = tokio::time::timeout(Duration::from_secs(5), listener_task).await;
+}
+
+/// Native gRPC over HTTP/3: client-supplied request trailers exceeding the
+/// backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` fail
+/// `backend_send.send_trailers` inside `run_h3_grpc_upload_pump`.
+///
+/// Covers all three response-phase positions:
+/// 1. Before response headers: Trailers-Only `RESOURCE_EXHAUSTED` (8) under
+///    HTTP `200`, no `X-Gateway-Error`, no trailing frame.
+/// 2. After response headers committed, before any response DATA: terminal
+///    gRPC trailers carrying `RESOURCE_EXHAUSTED` (8).
+/// 3. After response headers and response DATA committed: stream reset
+///    (`H3_INTERNAL_ERROR`) so no potentially truncated message receives a
+///    clean terminal status.
+///
+/// Every case stays strictly neutral for circuit breakers and passive health,
+/// preserves cached HTTP/3 capability, and retains the pooled QUIC connection.
+#[tokio::test]
+async fn h3_to_native_h3_grpc_oversized_request_trailers_pre_and_post_response_stay_health_neutral()
+{
+    let origin = start_trailer_aware_h3_origin(ORIGIN_MAX_FIELD_SECTION_SIZE).await;
+
+    let passive_upstream = make_passive_health_upstream("h3-grpc-trailer-up", origin.port);
+    let passive_target = passive_upstream.targets[0].clone();
+    let passive_target_key = passive_target.target_key();
+    let mut grpc_proxy = make_h3_proxy("h3-grpc-trailer", "/h3-grpc-trailer", origin.port, false);
+    grpc_proxy.upstream_id = Some(passive_upstream.id.clone());
+
+    let mut gateway_config = GatewayConfig {
+        version: "1".to_string(),
+        proxies: vec![grpc_proxy.clone()],
+        upstreams: vec![passive_upstream.clone()],
+        ..Default::default()
+    };
+    gateway_config.normalize_fields();
+    let grpc_proxy = gateway_config.proxies[0].clone();
+
+    let (state, _handles) = ProxyState::new(
+        gateway_config,
+        DnsCache::new(DnsConfig::default()),
+        test_env_config(),
+        None,
+        None,
+    )
+    .expect("proxy state");
+    seed_h3_supported(&state, &grpc_proxy, Some(&passive_target));
+
+    let frontend_ca = TestCa::new("h3-grpc-trailer-frontend").expect("frontend CA");
+    let server_tls = frontend_server_tls_config(&frontend_ca);
+    let tls_policy = frontend_tls_policy();
+    let frontend_port = reserve_udp_port()
+        .await
+        .expect("reserve frontend udp port")
+        .drop_and_take_port();
+    let frontend_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, frontend_port));
+    let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let listener_state = state.clone();
+    let listener_task = tokio::spawn(async move {
+        let result = start_http3_listener_with_signal(
+            frontend_addr,
+            listener_state,
+            shutdown_rx,
+            server_tls,
+            Http3ServerConfig::default(),
+            &tls_policy,
+            Http3ListenerOptions {
+                started_tx: Some(started_tx),
+                ..Http3ListenerOptions::default()
+            },
+        )
+        .await;
+        if let Err(error) = result {
+            panic!("HTTP/3 listener failed: {error}");
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(10), started_rx)
+        .await
+        .expect("HTTP/3 listener did not start")
+        .expect("HTTP/3 listener exited before starting");
+
+    let client_tls = frontend_client_tls_config(&frontend_ca);
+    let quic_client =
+        quinn::crypto::rustls::QuicClientConfig::try_from(client_tls).expect("QUIC client TLS");
+    let mut client_endpoint =
+        bind_quinn_client_endpoint(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+            .expect("bind client endpoint");
+    client_endpoint.set_default_client_config(quinn::ClientConfig::new(Arc::new(quic_client)));
+    let connection = client_endpoint
+        .connect(frontend_addr, "localhost")
+        .expect("start QUIC connect")
+        .await
+        .expect("QUIC handshake");
+    let (mut driver, mut send_request) = h3::client::new(h3_quinn::Connection::new(connection))
+        .await
+        .expect("h3 client");
+    let driver_task = tokio::spawn(async move {
+        let _ = std::future::poll_fn(|cx| driver.poll_close(cx)).await;
+    });
+
+    let grpc_payload = Bytes::from_static(&[0, 0, 0, 0, 4, b'p', b'i', b'n', b'g']);
+    let unary_uri = format!("https://localhost:{frontend_port}/h3-grpc-trailer/unary");
+    let warm_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&unary_uri)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("grpc trailer warmup");
+    let warm = send_h3_client_request_with_trailers(
+        &mut send_request,
+        warm_req,
+        Some(grpc_payload.clone()),
+        Some(small_request_trailers()),
+    )
+    .await;
+    assert_eq!(warm.status(), 200);
+    assert_eq!(warm.grpc_status(), Some("0"));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    let passive_cfg = passive_upstream
+        .health_checks
+        .as_ref()
+        .and_then(|hc| hc.passive.as_ref());
+    let runtime_key = namespaced_runtime_key(&grpc_proxy.namespace, &grpc_proxy.id);
+    let is_ejected = || {
+        state
+            .health_checker
+            .passive_health
+            .get(&runtime_key)
+            .is_some_and(|health| health.unhealthy.contains_key(&passive_target_key))
+    };
+
+    seed_one_breaker_failure(
+        &state,
+        &grpc_proxy,
+        &passive_target_key,
+        "h3->h3 gRPC trailers",
+    );
+    state.health_checker.report_response(
+        &grpc_proxy.namespace,
+        &grpc_proxy.id,
+        &passive_upstream.id,
+        &passive_target,
+        502,
+        false,
+        passive_cfg,
+    );
+    assert!(!is_ejected(), "1 seeded passive failure must not eject yet");
+
+    // 1. Pre-response-headers: Trailers-Only RESOURCE_EXHAUSTED (8) under HTTP 200.
+    let requests_before = origin.requests.load(Ordering::SeqCst);
+    for i in 0..3 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&unary_uri)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("pre-header oversized grpc trailer request");
+        let resp = send_h3_client_request_with_trailers(
+            &mut send_request,
+            req,
+            Some(grpc_payload.clone()),
+            Some(oversized_request_trailers()),
+        )
+        .await;
+        assert_eq!(
+            resp.status(),
+            200,
+            "pre-header gRPC oversized trailers {i} must return HTTP 200"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok()),
+            Some("application/grpc"),
+            "pre-header gRPC oversized trailers {i} must carry content-type: application/grpc"
+        );
+        assert_eq!(
+            resp.headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok()),
+            Some("8"),
+            "pre-header gRPC oversized trailers {i} must return Trailers-Only RESOURCE_EXHAUSTED (8)"
+        );
+        assert!(
+            resp.headers().get("x-gateway-error").is_none(),
+            "pre-header gRPC oversized trailers {i} must not carry X-Gateway-Error"
+        );
+        assert!(
+            resp.trailers.is_none(),
+            "pre-header gRPC oversized trailers {i} must be Trailers-Only"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(
+        origin.requests.load(Ordering::SeqCst),
+        requests_before + 3,
+        "pre-header gRPC oversized trailers must occur post-wire with zero retries"
+    );
+    assert!(
+        !is_ejected(),
+        "pre-header gRPC oversized trailers must not passively eject the target"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        Some(&passive_target),
+        &passive_target_key,
+        1,
+        "h3->h3 gRPC pre-header trailers",
+    );
+
+    // 2. Post-response-headers, before response DATA (`bytes_offered == 0`):
+    //    terminal gRPC trailers with RESOURCE_EXHAUSTED (8).
+    let bidi_headers_uri =
+        format!("https://localhost:{frontend_port}/h3-grpc-trailer/bidi-headers-only");
+    for i in 0..2 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&bidi_headers_uri)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("post-header oversized grpc trailer request");
+        let mut stream = send_request
+            .send_request(req)
+            .await
+            .expect("send bidi-headers-only request");
+        stream
+            .send_data(grpc_payload.clone())
+            .await
+            .expect("send initial bidi DATA");
+        let resp = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+            .await
+            .expect("bidi response headers timed out")
+            .expect("bidi response headers");
+        assert_eq!(resp.status(), 200);
+        assert!(
+            resp.headers().get("grpc-status").is_none(),
+            "bidi-headers-only initial headers must not be Trailers-Only"
+        );
+        let _ = stream.send_trailers(oversized_request_trailers()).await;
+        let _ = stream.finish().await;
+
+        let next_data = tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+            .await
+            .expect("bidi-headers-only recv_data timed out")
+            .expect("bidi-headers-only recv_data must reach trailer frame cleanly");
+        assert!(
+            next_data.is_none(),
+            "bidi-headers-only iteration {i} must emit no response DATA before terminal trailers"
+        );
+        let trailers = tokio::time::timeout(Duration::from_secs(10), stream.recv_trailers())
+            .await
+            .expect("bidi-headers-only recv_trailers timed out")
+            .expect("bidi-headers-only recv_trailers must succeed")
+            .expect("bidi-headers-only must emit terminal gRPC trailers");
+        assert_eq!(
+            trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+            Some("8"),
+            "post-header (no DATA) gRPC oversized trailers {i} must emit RESOURCE_EXHAUSTED (8)"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        !is_ejected(),
+        "post-header (no DATA) gRPC oversized trailers must not passively eject the target"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        Some(&passive_target),
+        &passive_target_key,
+        1,
+        "h3->h3 gRPC post-header trailers (no DATA)",
+    );
+
+    // 3. Post-response-headers AND post-response-DATA (`bytes_offered > 0`):
+    //    stream reset (`H3_INTERNAL_ERROR`) so no potentially partial message is
+    //    capped with a clean terminal status, while keeping backend health neutral.
+    let bidi_data_uri = format!("https://localhost:{frontend_port}/h3-grpc-trailer/bidi-with-data");
+    for i in 0..2 {
+        let req = http::Request::builder()
+            .method(http::Method::POST)
+            .uri(&bidi_data_uri)
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(())
+            .expect("post-data oversized grpc trailer request");
+        let mut stream = send_request
+            .send_request(req)
+            .await
+            .expect("send bidi-with-data request");
+        stream
+            .send_data(grpc_payload.clone())
+            .await
+            .expect("send initial bidi DATA");
+        let resp = tokio::time::timeout(Duration::from_secs(10), stream.recv_response())
+            .await
+            .expect("bidi-with-data response headers timed out")
+            .expect("bidi-with-data response headers");
+        assert_eq!(resp.status(), 200);
+        let mut received = 0usize;
+        while received < 9 {
+            let chunk = tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+                .await
+                .expect("bidi-with-data initial DATA timed out")
+                .expect("bidi-with-data initial DATA read")
+                .expect("bidi-with-data must deliver the 9-byte gRPC frame");
+            received += bytes::Buf::remaining(&chunk);
+        }
+        let _ = stream.send_trailers(oversized_request_trailers()).await;
+        let _ = stream.finish().await;
+
+        let mut aborted = false;
+        loop {
+            match tokio::time::timeout(Duration::from_secs(10), stream.recv_data())
+                .await
+                .expect("bidi-with-data post-trailer recv_data timed out")
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => break,
+                Err(_) => {
+                    aborted = true;
+                    break;
+                }
+            }
+        }
+        if !aborted {
+            let trailer_res = tokio::time::timeout(Duration::from_secs(10), stream.recv_trailers())
+                .await
+                .expect("bidi-with-data post-trailer recv_trailers timed out");
+            aborted = trailer_res.is_err();
+        }
+        assert!(
+            aborted,
+            "post-DATA gRPC oversized trailers {i} must abort the committed response stream"
+        );
+    }
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert!(
+        !is_ejected(),
+        "post-DATA gRPC oversized trailers must not passively eject the target"
+    );
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        Some(&passive_target),
+        &passive_target_key,
+        1,
+        "h3->h3 gRPC post-DATA trailers",
+    );
+
+    // One more real 502 completes the 2-failure passive-health streak, proving
+    // none of the three gRPC oversized-trailer cases reset prior failures.
+    state.health_checker.report_response(
+        &grpc_proxy.namespace,
+        &grpc_proxy.id,
+        &passive_upstream.id,
+        &passive_target,
+        502,
+        false,
+        passive_cfg,
+    );
+    assert!(
+        is_ejected(),
+        "gRPC oversized request trailers must not reset prior passive-health failures"
+    );
+    // Clear the synthetic ejection from the streak check above so the follow-up
+    // request exercises the same pooled QUIC connection and resets the breaker.
+    state.health_checker.passive_health.remove(&runtime_key);
+
+    // Normal follow-up succeeds and resets the seeded circuit-breaker failure.
+    let followup_req = http::Request::builder()
+        .method(http::Method::POST)
+        .uri(&unary_uri)
+        .header("content-type", "application/grpc")
+        .header("te", "trailers")
+        .body(())
+        .expect("grpc trailer followup");
+    let followup = send_h3_client_request_with_trailers(
+        &mut send_request,
+        followup_req,
+        Some(grpc_payload),
+        Some(small_request_trailers()),
+    )
+    .await;
+    assert_eq!(followup.status(), 200);
+    assert_eq!(followup.grpc_status(), Some("0"));
+    assert_breaker_neutral_and_h3_supported(
+        &state,
+        &grpc_proxy,
+        Some(&passive_target),
+        &passive_target_key,
+        0,
+        "h3->h3 gRPC trailer followup",
+    );
+    assert_eq!(
+        origin.connections.load(Ordering::SeqCst),
+        1,
+        "gRPC oversized request trailers must keep the pooled QUIC connection intact"
     );
 
     driver_task.abort();

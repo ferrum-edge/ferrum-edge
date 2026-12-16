@@ -3115,15 +3115,16 @@ fn test_http_backend_dispatch_maps_request_header_too_large_to_431_health_neutra
     let body = r#"{"error":"Request header fields too large"}"#;
     assert_eq!(status_body(ErrorClass::RequestHeaderTooLarge), (431, body));
 
-    for resp in [
-        map(ErrorClass::RequestHeaderTooLarge, None),
-        h3(ErrorClass::RequestHeaderTooLarge, false, false),
+    for (resp, expected_on_wire) in [
+        (map(ErrorClass::RequestHeaderTooLarge, None), false),
+        (h3(ErrorClass::RequestHeaderTooLarge, false, false), false),
+        (h3(ErrorClass::RequestHeaderTooLarge, false, true), true),
     ] {
         assert_eq!(resp.status_code, 431);
         assert_eq!(resp.body_bytes(), body.as_bytes());
         assert_eq!(resp.error_class, Some(ErrorClass::RequestHeaderTooLarge));
         assert!(!resp.connection_error);
-        assert!(!resp.request_on_wire);
+        assert_eq!(resp.request_on_wire, expected_on_wire);
         assert_eq!(
             http_observability_error_class(resp.connection_error, resp.status_code),
             None,
@@ -3139,11 +3140,11 @@ fn test_http_backend_dispatch_maps_request_header_too_large_to_431_health_neutra
         };
         assert!(
             !should_retry(&retry_all, "GET", &resp, 0),
-            "RequestHeaderTooLarge must never retry on GET"
+            "RequestHeaderTooLarge must never retry on GET (request_on_wire={expected_on_wire})"
         );
         assert!(
             !should_retry(&retry_all, "POST", &resp, 0),
-            "RequestHeaderTooLarge must never retry on POST"
+            "RequestHeaderTooLarge must never retry on POST (request_on_wire={expected_on_wire})"
         );
     }
 

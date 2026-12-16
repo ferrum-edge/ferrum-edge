@@ -489,13 +489,17 @@ policy decides whether it is retried):
 - the request's authorization lifetime or client deadline, or a route
   deadline;
 - the wait for backend stream credit (`backend_read_timeout_ms`, issue #7866);
-- a request header section larger than the backend's advertised
-  `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), which the client refuses
-  before sending (classified as `RequestHeaderTooLarge`, answered `431` or
-  native gRPC Trailers-Only `RESOURCE_EXHAUSTED`, neutral for circuit breakers,
-  passive health, capability caching, and retries), or a backend that stops or
-  resets the new request stream (for example with `H3_REQUEST_REJECTED`) while
-  its HEADERS are written;
+- a request header or client-supplied trailer section larger than the
+  backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2),
+  which the client refuses to send (classified as `RequestHeaderTooLarge`,
+  answered `431` or native gRPC Trailers-Only `RESOURCE_EXHAUSTED` before the
+  response starts — or, on full-duplex native gRPC after response headers are
+  committed, terminal `RESOURCE_EXHAUSTED` trailers while zero response DATA
+  bytes have been offered and a stream reset `H3_INTERNAL_ERROR` once response
+  DATA bytes have been offered — neutral for circuit breakers, passive health,
+  capability caching, sticky-session rebinding, and retries), or a backend that
+  stops or resets the new request stream (for example with
+  `H3_REQUEST_REJECTED`) while its HEADERS are written;
 - a request the gateway could not build for the backend (for example a URI
   that does not parse);
 - a stream error after the request reached the backend (the backend reset that

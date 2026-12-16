@@ -128,6 +128,9 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
         {
             return ErrorClass::RequestHeaderTooLarge;
         }
+        if node.is::<H3RequestTrailersTooLarge>() {
+            return ErrorClass::RequestHeaderTooLarge;
+        }
         if let Some(ce) = node.downcast_ref::<quinn::ConnectionError>() {
             return match ce {
                 quinn::ConnectionError::TimedOut => ErrorClass::ConnectionTimeout,
@@ -1693,14 +1696,25 @@ impl H3PoolError {
         self.read_timeout && self.inner.downcast_ref::<H3StreamCreditTimeout>().is_some()
     }
 
-    /// The request's own header section exceeds the backend's advertised
+    /// The request's own header section — either the initial HEADERS frame or
+    /// a client-supplied trailer section — exceeds the backend's advertised
     /// `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), so h3 refused to
     /// send it. The connection is unaffected and any other connection to the
-    /// same backend refuses the same request, so the pool neither evicts the
-    /// connection nor reconnects for it.
+    /// same backend refuses the same field section, so the pool neither evicts
+    /// the connection nor reconnects for it.
     pub fn is_request_header_section_too_large(&self) -> bool {
         self.request_stream_open_failure()
             == Some(H3RequestStreamOpenFailure::HeaderSectionTooLarge)
+            || self.is_request_trailers_too_large()
+    }
+
+    /// Client-supplied request trailers on an open backend stream exceeded the
+    /// backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2),
+    /// so `RequestStream::send_trailers` refused to send them.
+    pub(crate) fn is_request_trailers_too_large(&self) -> bool {
+        self.inner
+            .downcast_ref::<H3RequestTrailersTooLarge>()
+            .is_some()
     }
 
     #[cfg(test)]
@@ -1708,6 +1722,14 @@ impl H3PoolError {
         h3_request_stream_open_error(
             H3RequestStreamOpenFailure::HeaderSectionTooLarge,
             "send_request failed: Header too big: actual size 4096 exceeds max size 1024"
+                .to_string(),
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn request_trailers_too_large_for_test() -> Self {
+        h3_request_trailers_too_large_error(
+            "send request trailers failed: Header too big: actual size 4096 exceeds max size 1024"
                 .to_string(),
         )
     }
@@ -1758,6 +1780,53 @@ impl std::fmt::Display for H3RequestStreamOpenFailed {
 }
 
 impl std::error::Error for H3RequestStreamOpenFailed {}
+
+/// Client-supplied request trailers on an open backend stream exceeded the
+/// backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2).
+///
+/// Distinct from [`H3RequestStreamOpenFailed`]: the request stream already
+/// opened (`request_on_wire() == true`, `connection_error() == false`), so it
+/// is post-wire and must never be replayed, while remaining request-scoped,
+/// non-retryable, and backend-health-neutral (`ErrorClass::RequestHeaderTooLarge`).
+#[derive(Debug)]
+struct H3RequestTrailersTooLarge {
+    message: String,
+}
+
+impl std::fmt::Display for H3RequestTrailersTooLarge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for H3RequestTrailersTooLarge {}
+
+/// Construct the typed post-wire [`H3PoolError`] for client-supplied request
+/// trailers that exceeded the backend's advertised
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`.
+pub(crate) fn h3_request_trailers_too_large_error(message: String) -> H3PoolError {
+    H3PoolError::post_wire(H3RequestTrailersTooLarge { message })
+}
+
+/// Map a backend request-stream write error (`send_data`, `send_trailers`,
+/// `finish`) onto [`H3PoolError`]. A typed `h3::error::StreamError::HeaderTooBig`
+/// from `send_trailers` becomes the health-neutral client refusal
+/// ([`h3_request_trailers_too_large_error`]); every other write error stays a
+/// generic post-wire failure.
+fn h3_write_stream_error<E>(op: &'static str, error: E) -> H3PoolError
+where
+    E: std::error::Error + 'static,
+{
+    let message = format!("{op} failed: {error}");
+    let err_ref: &(dyn std::error::Error + 'static) = &error;
+    if matches!(
+        err_ref.downcast_ref::<h3::error::StreamError>(),
+        Some(h3::error::StreamError::HeaderTooBig { .. })
+    ) {
+        return h3_request_trailers_too_large_error(message);
+    }
+    H3PoolError::post_wire(anyhow::anyhow!(message))
+}
 
 fn h3_request_stream_open_error(kind: H3RequestStreamOpenFailure, message: String) -> H3PoolError {
     let handoff = match kind {
@@ -1841,6 +1910,7 @@ fn cached_h3_failure_is_request_scoped(error: &H3PoolError) -> bool {
         || error.lifetime_expired()
         || error.is_stream_credit_timeout()
         || error.route_deadline_expiry().is_some()
+        || error.is_request_trailers_too_large()
         || matches!(
             error.request_stream_open_failure(),
             Some(
@@ -2233,7 +2303,7 @@ async fn await_h3_write_under_authorization<F, T, E>(
 ) -> H3PoolResult<T>
 where
     F: std::future::Future<Output = Result<T, E>>,
-    E: std::fmt::Display,
+    E: std::error::Error + 'static,
 {
     let protocol_at = if timeout_ms > 0 {
         tokio::time::Instant::now().checked_add(Duration::from_millis(timeout_ms))
@@ -2245,7 +2315,7 @@ where
     let work = async {
         write
             .await
-            .map_err(|error| H3PoolError::post_wire(anyhow::anyhow!("{op} failed: {error}")))
+            .map_err(|error| h3_write_stream_error(op, error))
     };
     match crate::proxy::await_backend_dispatch_bound(bound, work).await {
         // A write poll that began in time can still fail after the bound; that
@@ -6705,6 +6775,57 @@ mod h3_pool_error_tests {
         assert!(response_header_too_big.request_on_wire());
         assert_ne!(
             classify_http3_error(&response_header_too_big),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+    }
+
+    #[test]
+    fn h3_send_request_trailers_header_too_big_is_typed_post_wire_client_error() {
+        let e = H3PoolError::request_trailers_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(e.is_request_trailers_too_large());
+        assert!(
+            e.request_on_wire(),
+            "refused request trailers follow an open backend stream and are post-wire"
+        );
+        assert!(
+            !e.connection_error(),
+            "refused request trailers are not a backend connect failure"
+        );
+        assert!(
+            cached_h3_failure_is_request_scoped(&e),
+            "refused request trailers must leave a healthy pooled H3 connection intact"
+        );
+        assert!(
+            !should_reconnect_streaming_body_after_cached_failure(&e),
+            "post-wire refused request trailers must never reconnect or replay"
+        );
+        assert!(
+            incoming_body_for_reconnect(&e, Some(())).is_none(),
+            "post-wire refused request trailers must never hand back a body for reconnect"
+        );
+        assert_eq!(
+            classify_http3_error(&e),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+        assert_eq!(
+            classify_http3_error(e.as_ref()),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+        assert_eq!(
+            classify_http3_error(e.as_error().as_ref()),
+            crate::retry::ErrorClass::RequestHeaderTooLarge
+        );
+
+        // Plain text mentioning `send request trailers` and `Header too big`
+        // without the typed marker must NOT classify as `RequestHeaderTooLarge`.
+        let untyped_text = H3PoolError::post_wire(anyhow::anyhow!(
+            "send request trailers failed: Header too big: actual size 4096 exceeds max size 1024"
+        ));
+        assert!(!untyped_text.is_request_header_section_too_large());
+        assert!(!untyped_text.is_request_trailers_too_large());
+        assert_ne!(
+            classify_http3_error(&untyped_text),
             crate::retry::ErrorClass::RequestHeaderTooLarge
         );
     }
