@@ -7108,12 +7108,23 @@ fn unprotected_custom_request_plugin_omitted_protocols(
     let runs_in_request_phase = inner.is_authorize_plugin()
         || hooks.contains(crate::plugins::PluginHooks::ON_REQUEST_RECEIVED)
         || hooks.contains(crate::plugins::PluginHooks::BEFORE_PROXY)
+        || inner.requires_grpc_deadline_preflight()
         || inner.requires_request_body_buffering()
+        || inner.requires_request_body_before_authenticate()
+        || inner.requires_request_body_before_authorize()
         || inner.requires_request_body_before_before_proxy()
+        || inner.normalizes_buffered_request_body_before_before_proxy()
         || inner.validates_client_request_body_contract()
+        || inner.modifies_request_headers()
+        || inner.modifies_request_body()
         || inner.enforces_finalized_request_policy()
+        || inner.requires_final_request_body_before_backend_dispatch()
+        || inner.needs_final_request_body_context()
+        || inner.dispatches_finalized_request_egress()
+        || inner.enforces_final_backend_header_policy()
         || inner.requires_backend_path_resolution()
-        || inner.is_backend_admission_plugin();
+        || inner.is_backend_admission_plugin()
+        || inner.enforced_request_body_limit().is_some();
     if !runs_in_request_phase {
         return None;
     }

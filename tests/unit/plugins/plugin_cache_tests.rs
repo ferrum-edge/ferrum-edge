@@ -17706,6 +17706,27 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         hooks: PluginHooks,
         backend_path_resolution: bool,
         backend_admission: bool,
+        final_backend_header_policy: bool,
+        finalized_request_egress: bool,
+        request_body_limit: Option<u64>,
+    }
+
+    impl CustomProbe {
+        fn base(name: &'static str, protocols: &'static [ProxyProtocol]) -> Self {
+            Self {
+                name,
+                protocols,
+                is_auth: false,
+                gates_admission: false,
+                is_authorize: false,
+                hooks: PluginHooks::NONE,
+                backend_path_resolution: false,
+                backend_admission: false,
+                final_backend_header_policy: false,
+                finalized_request_egress: false,
+                request_body_limit: None,
+            }
+        }
     }
 
     #[async_trait::async_trait]
@@ -17741,137 +17762,93 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         fn is_backend_admission_plugin(&self) -> bool {
             self.backend_admission
         }
+
+        fn enforces_final_backend_header_policy(&self) -> bool {
+            self.final_backend_header_policy
+        }
+
+        fn dispatches_finalized_request_egress(&self) -> bool {
+            self.finalized_request_egress
+        }
+
+        fn enforced_request_body_limit(&self) -> Option<u64> {
+            self.request_body_limit
+        }
     }
 
     let http_only_default: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_acl_default",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_acl_default", HTTP_ONLY_PROTOCOLS)
     });
     let http_grpc_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_http_grpc_policy",
-        protocols: HTTP_GRPC_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
-        is_authorize: false,
         hooks: PluginHooks::BEFORE_PROXY,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_http_grpc_policy", HTTP_GRPC_PROTOCOLS)
     });
     let http_ws_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_http_ws_policy",
-        protocols: HTTP_WS_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
-        is_authorize: false,
         hooks: PluginHooks::ON_REQUEST_RECEIVED,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_http_ws_policy", HTTP_WS_PROTOCOLS)
     });
     let backend_path_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_backend_path_policy",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
-        is_authorize: false,
-        hooks: PluginHooks::NONE,
         backend_path_resolution: true,
-        backend_admission: false,
+        ..CustomProbe::base("custom_backend_path_policy", HTTP_ONLY_PROTOCOLS)
     });
     let backend_admission_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_backend_admission_policy",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
-        is_authorize: false,
-        hooks: PluginHooks::NONE,
-        backend_path_resolution: false,
         backend_admission: true,
+        ..CustomProbe::base("custom_backend_admission_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let final_header_policy_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        final_backend_header_policy: true,
+        ..CustomProbe::base("custom_final_header_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let finalized_egress_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        finalized_request_egress: true,
+        ..CustomProbe::base("custom_finalized_egress_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let request_limit_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        request_body_limit: Some(1024),
+        ..CustomProbe::base("custom_request_limit_policy", HTTP_ONLY_PROTOCOLS)
     });
     let hostile_name_plugin: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: DIAGNOSTIC_PLUGIN_ID,
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base(DIAGNOSTIC_PLUGIN_ID, HTTP_ONLY_PROTOCOLS)
     });
     let impostor_cors: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "cors",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("cors", HTTP_ONLY_PROTOCOLS)
     });
     let gated_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_gated_acl",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
         gates_admission: true,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_gated_acl", HTTP_ONLY_PROTOCOLS)
     });
     let auth_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_auth",
-        protocols: HTTP_ONLY_PROTOCOLS,
         is_auth: true,
         gates_admission: true,
-        is_authorize: false,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_auth", HTTP_ONLY_PROTOCOLS)
     });
     let full_http_family: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_http_family",
-        protocols: HTTP_FAMILY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_http_family", HTTP_FAMILY_PROTOCOLS)
     });
     let all_proto_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_all_proto",
-        protocols: ALL_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_all_proto", ALL_PROTOCOLS)
     });
     let response_and_log_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_response_observer",
-        protocols: HTTP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
-        is_authorize: false,
         hooks: PluginHooks::AFTER_PROXY | PluginHooks::LOG,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_response_observer", HTTP_ONLY_PROTOCOLS)
     });
     let stream_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
-        name: "custom_tcp_gate",
-        protocols: TCP_ONLY_PROTOCOLS,
-        is_auth: false,
-        gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
-        backend_path_resolution: false,
-        backend_admission: false,
+        ..CustomProbe::base("custom_tcp_gate", TCP_ONLY_PROTOCOLS)
     });
     let builtin_cors = create_plugin("cors", &json!({"allowed_origins": ["*"]}))
         .unwrap()
@@ -17889,6 +17866,7 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         Arc::clone(&http_only_default),
         Arc::clone(&http_grpc_only),
         Arc::clone(&backend_path_only),
+        Arc::clone(&final_header_policy_only),
         Arc::clone(&full_http_family),
         Arc::clone(&response_and_log_only),
     ];
@@ -17896,6 +17874,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         Arc::clone(&http_only_default),
         Arc::clone(&http_ws_only),
         Arc::clone(&backend_admission_only),
+        Arc::clone(&finalized_egress_only),
+        Arc::clone(&request_limit_only),
         Arc::clone(&hostile_name_plugin),
         Arc::clone(&impostor_cors),
         Arc::clone(&all_proto_custom),
@@ -17935,8 +17915,11 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
             ("custom_acl_default", "grpc,websocket"),
             ("custom_backend_admission_policy", "grpc,websocket"),
             ("custom_backend_path_policy", "grpc,websocket"),
+            ("custom_final_header_policy", "grpc,websocket"),
+            ("custom_finalized_egress_policy", "grpc,websocket"),
             ("custom_http_grpc_policy", "websocket"),
             ("custom_http_ws_policy", "grpc"),
+            ("custom_request_limit_policy", "grpc,websocket"),
         ],
         "expected exactly one warning per unprotected custom request-phase plugin: {warnings:?}"
     );
