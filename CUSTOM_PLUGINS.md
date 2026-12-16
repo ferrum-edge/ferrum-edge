@@ -572,7 +572,7 @@ Only plugins that read the body (GraphQL validation, body validation, AI request
 
 Use these constants in `supported_protocols()` to declare which proxy protocols your plugin supports:
 
-The default is `HTTP_ONLY_PROTOCOLS`. A plugin that enforces policy in `authenticate`, `authorize`, or `before_proxy` must either declare every HTTP-family flavor it handles or return `true` from `gates_request_admission()` (authentication plugins do by default). Otherwise a native gRPC or WebSocket request on the same route skips it without any refusal. [docs/plugin_execution_order.md](docs/plugin_execution_order.md) describes the refusal the gateway applies.
+The default is `HTTP_ONLY_PROTOCOLS`. A plugin that enforces policy in `authenticate`, `authorize`, or `before_proxy` must either declare every HTTP-family flavor it handles or return `true` from `gates_request_admission()` (authentication plugins do by default). Otherwise a native gRPC or WebSocket request on the same route skips it without any refusal, and the gateway emits a one-time structured `WARN` per custom plugin at plugin-cache build naming the plugin, omitted protocols, and how to opt in (or how to narrow `lifecycle_hooks()` / `is_authorize_plugin()` for response/logging-only plugins). [docs/plugin_execution_order.md](docs/plugin_execution_order.md) describes the refusal the gateway applies.
 
 | Constant | Protocols | Use Case |
 |----------|-----------|----------|

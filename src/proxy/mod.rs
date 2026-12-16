@@ -29435,7 +29435,7 @@ fn rebuild_plugin_rejection_response_headers(
 /// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
 /// trailer frame's status, #8060). That status describes a response the client
 /// no longer receives, so it is dropped as soon as the rejection is selected.
-fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
+pub(crate) fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
 ) {
     metadata.remove("grpc_status");
@@ -29450,7 +29450,7 @@ fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
 /// `grpc-status` header names it. A rejection that names neither keeps
 /// whatever the reject-path hooks recorded (none, unless a gateway terminal
 /// replaced it).
-fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
+pub(crate) fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
     response_headers: &HashMap<String, String>,
     body: &[u8],
@@ -36971,7 +36971,7 @@ fn check_service_waypoint_routed_path_parameters(
 fn refuse_untranslated_grpc_web_on_assertion_route(ctx: &RequestContext) -> Option<PluginResult> {
     if !ctx.request_is_grpc_web()
         || !ctx.route_owns_request_assertion_headers()
-        || crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
+        || crate::plugins::grpc_web::request_was_translated(ctx)
     {
         return None;
     }

@@ -799,26 +799,68 @@ async fn test_before_proxy_noop_for_non_grpc_web() {
 
 // ── should_buffer_request_body ──
 
-#[test]
-fn test_buffer_request_body_text_mode() {
+#[tokio::test]
+async fn test_buffer_request_body_text_mode() {
     let plugin = create_plugin_default();
     let mut ctx = create_grpc_web_context("application/grpc-web-text");
 
-    // Simulate on_request_received setting metadata
-    ctx.metadata
-        .insert("grpc_web_mode".to_string(), "text".to_string());
+    assert!(matches!(
+        plugin.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    assert!(plugin.should_buffer_request_body(&ctx));
+}
 
+#[tokio::test]
+async fn test_buffer_request_body_binary_mode_for_complete_validation() {
+    let plugin = create_plugin_default();
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+
+    assert!(matches!(
+        plugin.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
     assert!(plugin.should_buffer_request_body(&ctx));
 }
 
 #[test]
-fn test_buffer_request_body_binary_mode_for_complete_validation() {
+fn test_forged_grpc_web_mode_metadata_cannot_trigger_translation_or_buffering() {
+    use ferrum_edge::plugins::grpc_web::request_is_grpc_web_translated;
+
     let plugin = create_plugin_default();
-    let mut ctx = create_grpc_web_context("application/grpc-web");
+    for mode in ["binary", "text"] {
+        let mut ctx = create_grpc_web_context("application/grpc");
+        ctx.metadata
+            .insert("grpc_web_mode".to_string(), mode.to_string());
+        assert!(
+            !request_is_grpc_web_translated(&ctx),
+            "plugin-writable grpc_web_mode={mode:?} alone must not mark a request translated (#7811)"
+        );
+        assert!(
+            !plugin.should_buffer_request_body(&ctx),
+            "plugin-writable grpc_web_mode={mode:?} alone must not force request buffering (#7811)"
+        );
+    }
+}
 
-    ctx.metadata
-        .insert("grpc_web_mode".to_string(), "binary".to_string());
+#[tokio::test]
+async fn test_removing_informational_grpc_web_mode_metadata_keeps_typed_translation_state() {
+    use ferrum_edge::plugins::grpc_web::request_is_grpc_web_translated;
 
+    let plugin = create_plugin_default();
+    let mut ctx = create_grpc_web_context("application/grpc-web-text");
+    assert!(matches!(
+        plugin.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    // Metadata stays populated as an informational value for logging.
+    assert_eq!(
+        ctx.metadata.get("grpc_web_mode").map(String::as_str),
+        Some("text")
+    );
+    // Clearing that metadata does not clear the typed translation state.
+    ctx.metadata.remove("grpc_web_mode");
+    assert!(request_is_grpc_web_translated(&ctx));
     assert!(plugin.should_buffer_request_body(&ctx));
 }
 
@@ -6239,4 +6281,83 @@ async fn text_mode_request_decode_is_charged_and_refused_at_capacity() {
     }
     drop(held);
     assert_eq!(probe.available_bytes(), idle);
+}
+
+/// #7811: `GrpcWebPlugin::transform_response_body_with_context` records the
+/// exact validated `grpc_status` emitted by its `TrailerFramePlan`, on both
+/// binary and text buffered paths (including paths without a subsequent trailer
+/// reframe such as Trailers-Only mesh or native H3 buffered responses). A
+/// tab-prefixed `grpc-status` occurrence that fails `is_valid_trailer_value`
+/// must neither be emitted nor survive as a stale logged status.
+#[tokio::test]
+async fn transform_response_body_records_emitted_trailer_frame_grpc_status() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+
+    let plugin = create_plugin_default();
+    let data_frame: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, b'p', b'o', b'n', b'g'];
+
+    for request_ct in [
+        "application/grpc-web+proto",
+        "application/grpc-web-text+proto",
+    ] {
+        let is_text = request_ct.contains("-text");
+        for (raw_status, expected) in [("\t13\n0", "0"), ("\t13", "2"), ("0\n\t13", "0")] {
+            let mut ctx = create_grpc_web_context(request_ct);
+            assert!(matches!(
+                plugin.on_request_received(&mut ctx).await,
+                PluginResult::Continue
+            ));
+            let mut headers = ctx.headers.clone();
+            assert!(matches!(
+                plugin.before_proxy(&mut ctx, &mut headers).await,
+                PluginResult::Continue
+            ));
+
+            let mut response_headers = HashMap::from([
+                ("content-type".to_string(), "application/grpc".to_string()),
+                ("grpc-status".to_string(), raw_status.to_string()),
+            ]);
+            assert!(matches!(
+                plugin
+                    .after_proxy(&mut ctx, 200, &mut response_headers)
+                    .await,
+                PluginResult::Continue
+            ));
+            // Simulate a looser pre-existing parse having seeded the refused
+            // tab-prefixed status before body framing ran.
+            ctx.metadata
+                .insert("grpc_status".to_string(), "13".to_string());
+
+            let transformed = plugin
+                .transform_response_body_with_context(
+                    &mut ctx,
+                    data_frame,
+                    response_headers.get("content-type").map(String::as_str),
+                    &response_headers,
+                )
+                .await
+                .expect("translated gRPC-Web response body");
+            let binary = if is_text {
+                BASE64.decode(&transformed).expect("valid base64 body")
+            } else {
+                transformed
+            };
+            let payload = trailing_grpc_web_trailer_payload(&binary);
+            let emitted: Vec<&str> = payload
+                .split("\r\n")
+                .filter_map(|line| line.strip_prefix("grpc-status: "))
+                .collect();
+            assert_eq!(
+                emitted,
+                vec![expected],
+                "emitted status for {request_ct} / {raw_status:?}: {payload:?}"
+            );
+            assert_eq!(
+                ctx.metadata.get("grpc_status").map(String::as_str),
+                Some(expected),
+                "logged grpc_status must match emitted frame for {request_ct} / {raw_status:?}"
+            );
+        }
+    }
 }

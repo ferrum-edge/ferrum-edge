@@ -39,6 +39,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **gRPC-Web translation checks now use typed plugin state, buffered framing
+  records its emitted `grpc_status`, and HTTP-only custom request plugins warn
+  at cache build (#7811).** `grpc_web::request_is_grpc_web_translated`,
+  `GrpcWebPlugin::should_buffer_request_body`, and
+  `refuse_untranslated_grpc_web_on_assertion_route` now read the typed
+  `plugin_state.grpc_web_translated` flag (stamped when `on_request_received`
+  claims translation ownership) instead of plugin-writable
+  `ctx.metadata["grpc_web_mode"]`, which remains informational for logging.
+  `build_streaming_trailer_data` now builds a single `TrailerFramePlan` for
+  both the frame bytes and logged status, and
+  `GrpcWebPlugin::transform_response_body_with_context` records its emitted
+  `TrailerFramePlan` status onto `ctx.metadata["grpc_status"]` (with H3 plain
+  buffered rejections clearing and re-recording status on replacement), closing
+  remaining non-reframed buffered paths alongside #7986 and #8074. At
+  plugin-cache build, Ferrum now emits a one-time structured `WARN` per custom
+  request-phase plugin that is neither flagged auth/admission-gating nor
+  declares both gRPC and WebSocket support, naming the plugin, omitted
+  protocols, and how to opt in without changing which plugins run.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode

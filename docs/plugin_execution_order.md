@@ -2245,7 +2245,11 @@ trailers-only `PERMISSION_DENIED` for native gRPC, logged with rejection phase
 `is_auth_plugin()`, so every authentication plugin participates, including a
 custom one that keeps the HTTP-only default. A custom enforcement plugin that
 is not an authentication plugin must override `gates_request_admission()` or
-declare the flavors it supports; otherwise those flavors skip it. Among
+declare the flavors it supports; otherwise those flavors skip it. To make that
+gap visible without silently changing which plugins run, the gateway emits a
+one-time structured `WARN` per plugin-cache build for each custom request-phase
+plugin that is neither flagged auth/admission-gating nor declares both gRPC and
+WebSocket support (naming the plugin, omitted protocols, and how to opt in). Among
 built-ins the refusal applies on both flavors to `soap_ws_security` in every
 configuration (timestamp-only included), `openapi_validator` in `block` mode,
 `mcp_gateway`, `request_deduplication` with `enforce_required`,

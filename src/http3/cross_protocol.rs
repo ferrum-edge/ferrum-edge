@@ -12128,6 +12128,7 @@ async fn apply_buffered_plain_plugin_reject(
         return;
     };
     let mut headers = reject.headers;
+    crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
     crate::proxy::apply_replaceable_after_proxy_hooks_to_rejection(
         plugins,
         ctx,
@@ -12142,6 +12143,7 @@ async fn apply_buffered_plain_plugin_reject(
     {
         headers.insert("content-type".to_string(), "application/json".to_string());
     }
+    crate::proxy::record_final_rejection_grpc_status(&mut ctx.metadata, &headers, &reject.body);
     *response_status = reject.status_code;
     *response_headers = headers;
     *response_body = reject.body;
