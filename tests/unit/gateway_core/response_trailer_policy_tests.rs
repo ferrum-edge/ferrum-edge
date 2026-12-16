@@ -1947,8 +1947,9 @@ fn buffered_grpc_web_recorded_status_matches_the_synced_frame_status() {
         proxy
             .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
             .count(),
-        1,
-        "the direct gRPC buffered reframe records the frame status"
+        2,
+        "the direct gRPC buffered reframe and the mesh-mTLS translated reframe \
+         (#8060) record the frame status"
     );
     assert_eq!(
         bridge
