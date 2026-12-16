@@ -6,6 +6,10 @@
 //! path) — the back-compat path is intentionally re-exercised here under
 //! the new scope abstraction to prove the byte-identical guarantee.
 
+// The issue #8059 full-reload regressions live under this module so the
+// existing CI and coverage shard filters for it execute them.
+mod full_reload_namespace_failure;
+
 use crate::scaffolding::port_registry::TestSocket;
 
 use std::collections::{HashMap, HashSet};
