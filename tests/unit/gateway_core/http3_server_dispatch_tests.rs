@@ -840,12 +840,14 @@ fn assert_h3_arm_health_neutral(arm: &str, min_paths: usize, what: &str) {
         "{what}: every terminating path must classify the outcome \
          (found {assignments} assignments, expected at least {min_paths})"
     );
-    let neutral_class = "Some(crate::retry::ErrorClass::ClientDisconnect)";
-    let neutral = arm.matches(neutral_class).count();
+    let neutral = arm
+        .matches("Some(crate::retry::ErrorClass::ClientDisconnect)")
+        .count()
+        + arm.matches("Some(fault.post_header_error_class())").count();
     assert_eq!(
         neutral, assignments,
         "{what}: a client-owned termination must never be charged to backend \
-         health — every classification in this arm must be ClientDisconnect"
+         health — every classification in this arm must be health-neutral"
     );
     assert!(
         !arm.contains("ErrorClass::ReadWriteTimeout"),
@@ -908,6 +910,31 @@ fn native_h3_client_deadlines_remain_health_neutral() {
         "chunk_result = backend_recv.recv_data(), if !stream_done =>",
     );
     assert_h3_arm_health_neutral(fault_arm, 1, "native H3 gRPC upload-fault arm");
+    // Every class returned by `post_header_error_class` must itself be
+    // health-neutral (`ClientDisconnect` or `RequestHeaderTooLarge`).
+    let post_header_class_fn = source
+        .split("fn post_header_error_class(self) -> crate::retry::ErrorClass {")
+        .nth(1)
+        .expect("post_header_error_class helper")
+        .split("\n    }\n")
+        .next()
+        .expect("bounded post_header_error_class helper");
+    assert!(
+        post_header_class_fn.contains("crate::retry::ErrorClass::ClientDisconnect")
+            && post_header_class_fn.contains("crate::retry::ErrorClass::RequestHeaderTooLarge")
+            && !post_header_class_fn.contains("ReadWriteTimeout")
+            && !post_header_class_fn.contains("ProtocolError")
+            && !post_header_class_fn.contains("RequestError"),
+        "post_header_error_class must return only health-neutral classes"
+    );
+    assert!(
+        ferrum_edge::_test_support::error_class_is_health_neutral_for_test(
+            ferrum_edge::retry::ErrorClass::ClientDisconnect
+        ) && ferrum_edge::_test_support::error_class_is_health_neutral_for_test(
+            ferrum_edge::retry::ErrorClass::RequestHeaderTooLarge
+        ),
+        "both post_header_error_class return values must be health-neutral"
+    );
     assert!(
         !fault_arm.contains("grpc_trailer_status ="),
         "a gateway-authored fault status must not be latched as the backend's \
@@ -4329,6 +4356,11 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
         "undecodable trailing metadata is INVALID_ARGUMENT, not a server outage"
     );
     assert_eq!(
+        h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::RequestTrailersTooLarge),
+        Some((8, "Request header fields too large")),
+        "oversized client request trailers are RESOURCE_EXHAUSTED, not a server outage"
+    );
+    assert_eq!(
         h3_grpc_upload_fault_signal_for_test(H3GrpcUploadFaultKind::MalformedBody),
         Some((3, "Malformed request body")),
         "a request DATA read the gateway refused is INVALID_ARGUMENT, not a client abort"
@@ -4354,6 +4386,7 @@ fn h3_native_grpc_upload_fault_signalling_matches_the_h2_bridge() {
     for terminating in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::MalformedBody,
         H3GrpcUploadFaultKind::GatewayTerminated,
         H3GrpcUploadFaultKind::Oversize,
@@ -4431,6 +4464,14 @@ async fn h3_native_grpc_terminating_upload_fault_wakes_the_relay() {
     );
     assert!(
         h3_grpc_upload_fault_wakes_relay_for_test(
+            H3GrpcUploadFaultKind::RequestTrailersTooLarge,
+            true
+        )
+        .await,
+        "an oversized request-trailer upload fault must wake the response relay"
+    );
+    assert!(
+        h3_grpc_upload_fault_wakes_relay_for_test(
             H3GrpcUploadFaultKind::AuthorizationExpired,
             true
         )
@@ -4502,6 +4543,7 @@ fn h3_native_grpc_header_wait_expiry_blames_the_party_it_waited_on() {
     for client_fault in [
         H3GrpcUploadFaultKind::ClientAbort,
         H3GrpcUploadFaultKind::MalformedTrailers,
+        H3GrpcUploadFaultKind::RequestTrailersTooLarge,
         H3GrpcUploadFaultKind::Oversize,
         H3GrpcUploadFaultKind::AuthorizationExpired,
     ] {

@@ -23,6 +23,7 @@ Every classifier funnels its result into [`crate::retry::ErrorClass`](../src/ret
 | `ResponseBodyTooLarge` | Backend response exceeded the configured maximum size. | `true` (post-wire) |
 | `GatewayBufferCapacity` | The gateway's process-wide budget for *retained* (buffered) response bodies could not admit this response (`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES`). The backend answered correctly and within every per-response ceiling, so this is gateway-local transient capacity, not a backend fault: it is non-retryable and backend-health-neutral (`client_side_no_backend_signal`), and surfaces as HTTP `503` / gRPC `RESOURCE_EXHAUSTED`. | `true` (gateway-local terminal) |
 | `RequestBodyTooLarge` | Request body exceeded the configured maximum size. | `true` (post-wire) |
+| `RequestHeaderTooLarge` | Request header or trailer section exceeded the backend's advertised field-section limit (HTTP/3 `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2), so the client stack refused to send it — either pre-wire before opening the stream (`request_on_wire = false` for initial headers) or post-wire on an already-open stream (`request_on_wire = true` for client-supplied request trailers). When the response has not started, answered HTTP `431` (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`) with no `X-Gateway-Error`; on full-duplex native-H3 gRPC after response headers are committed, ended with terminal `RESOURCE_EXHAUSTED` trailers while no response DATA bytes have been offered or a stream reset (`H3_INTERNAL_ERROR`) once response DATA bytes have been offered. Always non-retryable, backend-health-neutral (`client_side_no_backend_signal`), excluded from HTTP/3 capability downgrades, and suppressed from sticky-session rebinding. | `true` (client refusal; non-retryable) |
 | `ConnectionPoolError` | Could not acquire or create an HTTP client from the pool. Also the reqwest/HTTP/1 mapping of hyper `is_canceled()` (the request was never dispatched — issue #3578). A backend that requires a client certificate can land here on the reqwest path when rustls is not in the request chain (issue #4406). | `false` (pre-wire) |
 | `PortExhaustion` | EADDRNOTAVAIL — all ephemeral ports in use. | `false` (pre-wire) |
 | `ClientDisconnect` | Client gave up before the gateway could complete the response. | `true` (post-wire) |
@@ -451,8 +452,8 @@ HTTP-family 5xx use **two** closed vocabularies across three surfaces:
 | Surface | Closed set | Cardinality |
 |---|---|---|
 | `X-Gateway-Error` (client header) | nine coarse tokens below | **9** |
-| Access-log `error_class` | [`ErrorClass::as_str`](../src/retry.rs) | **19** (omitted when unset) |
-| `ferrum_requests_total{error_class}` | `ErrorClass::as_str` plus six non-class tokens | **25** (omitted on 2xx/3xx/4xx; an unclassified backend 5xx carries `backend_error`) |
+| Access-log `error_class` | [`ErrorClass::as_str`](../src/retry.rs) | **20** (omitted when unset) |
+| `ferrum_requests_total{error_class}` | `ErrorClass::as_str` plus six non-class tokens | **26** (omitted on 2xx/3xx/4xx; an unclassified backend 5xx carries `backend_error`) |
 
 The header is the stable client-facing contract and must not change spelling.
 Metrics and logs keep the granular class so PromQL and log alerts can split
@@ -528,6 +529,7 @@ happened, following RFC 9110 and common reverse-proxy practice:
 | Backend refused / reset the connection, DNS or TLS failure, invalid upstream response | `502` | `UNAVAILABLE` (14) |
 | Backend connect timeout or backend read/write timeout, including an established HTTP/3 (QUIC) connection that times out while the gateway waits on the backend (the upstream did not answer in time) | `504` | `DEADLINE_EXCEEDED` (4) |
 | Local capacity refusal before any dial (DestinationRule `maxConnections`, `http1MaxPendingRequests`, retained-response budget, overload, open circuit breaker) | `503` | `UNAVAILABLE` (14) for a pool `maxConnections` refusal; `RESOURCE_EXHAUSTED` (8) for the retained-response budget; other capacity paths as documented with them |
+| Request header or trailer section exceeds the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (native HTTP/3) | `431` (no `X-Gateway-Error`, health-neutral, non-retryable) | `RESOURCE_EXHAUSTED` (8) Trailers-Only under HTTP `200` before response headers, terminal `RESOURCE_EXHAUSTED` trailers after headers with zero response DATA offered, or stream reset (`H3_INTERNAL_ERROR`) once response DATA bytes have been offered; always health-neutral |
 | Internal gateway failure | `500` for a response-builder failure; a backend client/TLS-config build failure is a dispatch failure answered `502` | `INTERNAL` (13) on every native-gRPC path — HTTP/1.1, HTTP/2, the HTTP/3 bridges and the native-HTTP/3 backend dispatch — when the backend TLS config or backend URL/authority could not be built (issue #6773); backend-health neutral |
 
 A response the gateway or the admin API builds but the HTTP response builder
@@ -577,6 +579,7 @@ including expiry while the initial TCP/TLS connection is still being established
 | `response_body_too_large` | `backend_error` |
 | `gateway_buffer_capacity` | `backend_error` |
 | `request_body_too_large` | `backend_error` |
+| `request_header_too_large` | `backend_error` (only if the public status is 5xx; a `431` carries no `X-Gateway-Error`) |
 | `graceful_remote_close` | `backend_error` |
 | `dispatch_policy_rejected` | `overload` for a response-transformer output-ceiling refusal; `request_timeout` for a route-deadline `504` no backend held; `connection_failure` for a refusal recorded before any backend dial (the backend egress policy denying the resolved or literal address of an HTTP/1.1, HTTP/2, HTTP/3, or WebSocket request, a DestinationRule `http1MaxPendingRequests` overflow, a backend-TLS-SNI reject), although `connection_error` stays `false` so `retry_on_connect_failure` and connect-class circuit-breaker accounting do not fire (issue #7645) |
 | `request_error` | `backend_error` |
@@ -593,7 +596,7 @@ there is no `ErrorClass`. The first five are named by a `rejection_phase`;
 classified and no fence rejected, so the metric never loses a 5xx to an
 empty label. They are omitted from the access log in that case;
 `metadata.rejection_phase` still names the fence where there is one. Stream disconnects keep
-the granular `ErrorClass::as_str` values (19 compiled-in variants) and add
+the granular `ErrorClass::as_str` values (20 compiled-in variants) and add
 that optional label on `ferrum_stream_disconnects_total`.
 
 ## Gateway diagnostic references

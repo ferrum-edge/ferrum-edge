@@ -65,6 +65,19 @@ pub enum ErrorClass {
     GatewayBufferCapacity,
     /// Request body exceeded the configured maximum size.
     RequestBodyTooLarge,
+    /// Request header section exceeded the backend's advertised field-section
+    /// limit (HTTP/3 `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2), so
+    /// the client stack refused to send the request before any bytes reached
+    /// the backend.
+    ///
+    /// Client-caused refusal: answered HTTP `431 Request Header Fields Too
+    /// Large` (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`), grouped with
+    /// the `client_side_no_backend_signal` classes so it trips no circuit
+    /// breaker, dings no passive health, penalizes no load-balancer sample,
+    /// shrinks no adaptive-concurrency permit, and never downgrades the cached
+    /// HTTP/3 capability. Non-retryable so a different target is never dialed
+    /// for a request the client oversized.
+    RequestHeaderTooLarge,
     /// Could not acquire or create an HTTP client from the connection pool.
     /// Also the reqwest/H1 mapping of hyper `is_canceled` (the request was
     /// never dispatched; issue #3578 / #4406).
@@ -161,6 +174,7 @@ impl ErrorClass {
             Self::ResponseBodyTooLarge => "response_body_too_large",
             Self::GatewayBufferCapacity => "gateway_buffer_capacity",
             Self::RequestBodyTooLarge => "request_body_too_large",
+            Self::RequestHeaderTooLarge => "request_header_too_large",
             Self::ConnectionPoolError => "connection_pool_error",
             Self::PortExhaustion => "port_exhaustion",
             Self::GracefulRemoteClose => "graceful_remote_close",
@@ -189,6 +203,7 @@ impl ErrorClass {
         Self::ResponseBodyTooLarge,
         Self::GatewayBufferCapacity,
         Self::RequestBodyTooLarge,
+        Self::RequestHeaderTooLarge,
         Self::ConnectionPoolError,
         Self::PortExhaustion,
         Self::GracefulRemoteClose,
@@ -266,14 +281,14 @@ pub const HTTP_METRICS_GATEWAY_ERROR_CLASSES: &[&str] = &[
 
 /// Closed `ferrum_requests_total{error_class}` vocabulary.
 ///
-/// Cardinality bound: **25** = [`ErrorClass::ALL`] (19) plus the six
+/// Cardinality bound: **26** = [`ErrorClass::ALL`] (20) plus the six
 /// tokens in [`HTTP_METRICS_GATEWAY_ERROR_CLASSES`].
 /// Values are compiled-in `&'static str` only — never an error message,
 /// never a client- or backend-influenced string. `X-Gateway-Error` stays
 /// on the coarser nine-token [`HTTP_OBSERVABILITY_ERROR_CLASSES`] set;
 /// map each granular class to its header token with
 /// [`x_gateway_error_token_for_class`].
-pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 25;
+pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 26;
 
 /// Map a backend-path HTTP status plus the pre-wire flag onto the closed
 /// `X-Gateway-Error` vocabulary. `None` for non-5xx without a connection
@@ -360,7 +375,7 @@ pub fn intern_http_metrics_error_class(value: &str) -> Option<&'static str> {
 /// HTTP `ferrum_requests_total{error_class}` label for one transaction.
 ///
 /// Closed set: [`ErrorClass::ALL`] (`as_str`) plus the six gateway-authored
-/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (25).
+/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (26).
 ///
 /// When an [`ErrorClass`] is present on a 5xx, the label is that class's
 /// `as_str` so `dns_lookup_error` stays distinguishable from
@@ -420,10 +435,10 @@ pub fn http_log_error_class(error_class: Option<ErrorClass>) -> Option<&'static 
 /// landed as `ProtocolError` with `connection_error=false`.
 ///
 /// Borderline classes:
-/// - `RequestBodyTooLarge` / `ResponseBodyTooLarge` — gateway-side policy
-///   rejections; not connect failures. Classified as "reached wire" so the
-///   connect-failure retry does NOT fire (the request can't be salvaged by
-///   replaying it on a different backend).
+/// - `RequestBodyTooLarge` / `RequestHeaderTooLarge` / `ResponseBodyTooLarge` —
+///   gateway-side or client-refusal size rejections; not connect failures.
+///   Classified as "reached wire" so the connect-failure retry does NOT fire
+///   (the request can't be salvaged by replaying it on a different backend).
 /// - `DispatchPolicyRejected` — gateway-side dispatch policy failed before a
 ///   backend dial. It did not literally reach the backend wire, but it is
 ///   intentionally grouped with post-wire/gateway-policy classes so retries
@@ -465,7 +480,11 @@ pub fn request_reached_wire(error_class: ErrorClass) -> bool {
 /// backend_error`, issue #7645).
 #[inline]
 pub fn transport_failure_reached_wire(error_class: ErrorClass) -> bool {
-    request_reached_wire(error_class) && !matches!(error_class, ErrorClass::DispatchPolicyRejected)
+    request_reached_wire(error_class)
+        && !matches!(
+            error_class,
+            ErrorClass::DispatchPolicyRejected | ErrorClass::RequestHeaderTooLarge
+        )
 }
 
 /// Stable short label for an `ErrorClass`, used as the `error_kind` field on
@@ -489,6 +508,7 @@ pub fn error_class_log_kind(class: ErrorClass) -> &'static str {
         ErrorClass::ConnectionPoolError => "pool_error",
         ErrorClass::ClientDisconnect => "client_disconnect",
         ErrorClass::RequestBodyTooLarge => "request_body_too_large",
+        ErrorClass::RequestHeaderTooLarge => "request_header_too_large",
         ErrorClass::ResponseBodyTooLarge => "response_body_too_large",
         ErrorClass::GatewayBufferCapacity => "gateway_buffer_capacity",
         ErrorClass::GracefulRemoteClose => "graceful_remote_close",
@@ -2045,6 +2065,7 @@ pub fn should_retry(
             ErrorClass::ClientDisconnect
                 | ErrorClass::DispatchPolicyRejected
                 | ErrorClass::RequestBodyTooLarge
+                | ErrorClass::RequestHeaderTooLarge
                 | ErrorClass::ResponseBodyTooLarge
                 // Retrying would contend for the same process-global retained
                 // -body budget on the next upstream, so a retry can only
@@ -2194,6 +2215,7 @@ mod tests {
             ErrorClass::ReadWriteTimeout,
             ErrorClass::ProtocolError,
             ErrorClass::RequestBodyTooLarge,
+            ErrorClass::RequestHeaderTooLarge,
             ErrorClass::ResponseBodyTooLarge,
             ErrorClass::GatewayBufferCapacity,
             ErrorClass::ClientDisconnect,

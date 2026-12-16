@@ -1286,6 +1286,7 @@ fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
                 | retry::ErrorClass::TrustWithdrawn
                 | retry::ErrorClass::RequestError
                 | retry::ErrorClass::RequestBodyTooLarge
+                | retry::ErrorClass::RequestHeaderTooLarge
         )
     )
 }
@@ -3810,9 +3811,9 @@ fn mark_hbone_unsupported_for_backend_target(
 /// True when an `ErrorClass` represents an H3 / QUIC transport-level
 /// failure that should downgrade the cached H3 capability to
 /// `Unsupported`. Excludes application-layer / client-side errors
-/// (`ClientDisconnect`, `RequestBodyTooLarge`, `ResponseBodyTooLarge`,
-/// `RequestError`) and backend response read timeouts, which do not prove
-/// the backend has lost H3 capability.
+/// (`ClientDisconnect`, `RequestBodyTooLarge`, `RequestHeaderTooLarge`,
+/// `ResponseBodyTooLarge`, `RequestError`) and backend response read timeouts,
+/// which do not prove the backend has lost H3 capability.
 pub(crate) fn is_h3_transport_error_class(class: retry::ErrorClass) -> bool {
     matches!(
         class,
@@ -49633,6 +49634,12 @@ async fn handle_proxy_request_inner(
         // is gateway-authored and must not mint session affinity.
         sticky_dispatch_refused = true;
     }
+    if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge) {
+        // Refused locally against the backend's advertised field-section limit
+        // (initial headers or request trailers), so it must not mint or rebind
+        // session affinity.
+        sticky_dispatch_refused = true;
+    }
     // Client end-to-end gRPC deadline for any gRPC-flavored request riding the
     // generic path (native gRPC or gRPC-Web). The typed instant was anchored at
     // receipt by policy preflight and survives representation/transport
@@ -54961,9 +54968,18 @@ pub(crate) fn http_backend_failure_status_and_body(
             (504, r#"{"error":"Backend timeout"}"#)
         }
         retry::ErrorClass::BackendConnectionLimit => (503, BACKEND_CONNECTION_LIMIT_ERROR_BODY),
+        retry::ErrorClass::RequestHeaderTooLarge => {
+            (431, REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY)
+        }
         _ => (502, r#"{"error":"Backend unavailable"}"#),
     }
 }
+
+/// Fixed client-visible body for a request whose header section exceeded the
+/// backend's advertised field-section limit (HTTP/3
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2).
+pub(crate) const REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY: &str =
+    r#"{"error":"Request header fields too large"}"#;
 
 /// Fixed client-visible body for a dispatch the gateway refused because the
 /// destination is at its DestinationRule `maxConnections` ceiling. Shared by
@@ -71657,22 +71673,34 @@ async fn proxy_to_backend_http3(
                             // `retry_on_connect_failure` for those cases.
                             // Trust the pool's typed signal.
                             let (error_kind, error_class) = classify_h3_pool_error(&e);
-                            // A gateway-side egress denial (DispatchPolicyRejected)
-                            // dialed no backend — override the pre-wire signal to
-                            // keep it non-retryable + backend-health-neutral.
-                            let is_conn_error = !e.request_on_wire()
+                            // A gateway-side egress denial (DispatchPolicyRejected) or an
+                            // oversized request header section (RequestHeaderTooLarge) is
+                            // not a backend connect failure — override the pre-wire signal
+                            // so it stays non-retryable and backend-health-neutral.
+                            let is_conn_error = e.connection_error()
                                 && !matches!(
                                     error_class,
                                     retry::ErrorClass::DispatchPolicyRejected
+                                        | retry::ErrorClass::RequestHeaderTooLarge
                                 );
                             record_port_exhaustion_if_class(&state.overload, error_class);
-                            error!(
-                                proxy_id = %proxy.id,
-                                backend_url = %strip_query_params(backend_url),
-                                error_kind = error_kind,
-                                error = %e,
-                                "HTTP/3 backend streaming request failed"
-                            );
+                            if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                                debug!(
+                                    proxy_id = %proxy.id,
+                                    backend_url = %strip_query_params(backend_url),
+                                    error_kind = error_kind,
+                                    error = %e,
+                                    "HTTP/3 backend streaming request refused: request header section too large"
+                                );
+                            } else {
+                                error!(
+                                    proxy_id = %proxy.id,
+                                    backend_url = %strip_query_params(backend_url),
+                                    error_kind = error_kind,
+                                    error = %e,
+                                    "HTTP/3 backend streaming request failed"
+                                );
+                            }
                             (
                                 h3_pool_failure_backend_response(
                                     error_class,
@@ -72019,21 +72047,34 @@ async fn proxy_to_backend_http3(
                 // streaming-incoming-body branch above for why we drop
                 // the error-class contribution here.
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend streaming request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming request failed"
+                    );
+                }
                 (
                     h3_pool_failure_backend_response(
                         error_class,
@@ -72177,21 +72218,34 @@ async fn proxy_to_backend_http3(
                 // Trust the pool's body-on-wire signal — see the streaming
                 // H3 branch above for why we drop the class contribution.
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend request failed"
+                    );
+                }
                 (
                     h3_pool_failure_backend_response(
                         error_class,
@@ -72489,6 +72543,10 @@ fn classify_h3_pool_error(
     // and must not be able to claim this class (issue #7811).
     if crate::dns::error_chain_is_egress_policy_denial(e.as_ref()) {
         let class = retry::ErrorClass::DispatchPolicyRejected;
+        return (retry::error_class_log_kind(class), class);
+    }
+    if e.is_request_header_section_too_large() {
+        let class = retry::ErrorClass::RequestHeaderTooLarge;
         return (retry::error_class_log_kind(class), class);
     }
     if e.is_graceful_close() {
@@ -72862,22 +72920,36 @@ pub(crate) async fn proxy_to_backend_http3_retry(
                     return h3_read_timeout_backend_response(resolved_ip);
                 }
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    target = %format!("{}:{}", effective_host, effective_port),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend streaming retry request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        target = %format!("{}:{}", effective_host, effective_port),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming retry request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        target = %format!("{}:{}", effective_host, effective_port),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming retry request failed"
+                    );
+                }
                 h3_pool_failure_backend_response(
                     error_class,
                     is_conn_error,
@@ -73018,20 +73090,36 @@ pub(crate) async fn proxy_to_backend_http3_retry(
             // Trust the pool's body-on-wire signal — see the streaming
             // H3 branch above for why we drop the class contribution.
             let (error_kind, error_class) = classify_h3_pool_error(&e);
-            // …except a gateway-side egress denial (DispatchPolicyRejected) dialed
-            // no backend, so keep it non-retryable + backend-health-neutral even
-            // on the retry path (matches the other H3 dispatch sites).
-            let is_conn_error = !e.request_on_wire()
-                && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+            // …except a gateway-side egress denial (DispatchPolicyRejected) or
+            // an oversized request header section (RequestHeaderTooLarge) is
+            // not a backend connect failure, so keep it non-retryable and
+            // backend-health-neutral even on the retry path.
+            let is_conn_error = e.connection_error()
+                && !matches!(
+                    error_class,
+                    retry::ErrorClass::DispatchPolicyRejected
+                        | retry::ErrorClass::RequestHeaderTooLarge
+                );
             record_port_exhaustion_if_class(&state.overload, error_class);
-            error!(
-                proxy_id = %proxy.id,
-                backend_url = %strip_query_params(backend_url),
-                target = %format!("{}:{}", effective_host, effective_port),
-                error_kind = error_kind,
-                error = %e,
-                "HTTP/3 backend retry request failed"
-            );
+            if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                debug!(
+                    proxy_id = %proxy.id,
+                    backend_url = %strip_query_params(backend_url),
+                    target = %format!("{}:{}", effective_host, effective_port),
+                    error_kind = error_kind,
+                    error = %e,
+                    "HTTP/3 backend retry request refused: request header section too large"
+                );
+            } else {
+                error!(
+                    proxy_id = %proxy.id,
+                    backend_url = %strip_query_params(backend_url),
+                    target = %format!("{}:{}", effective_host, effective_port),
+                    error_kind = error_kind,
+                    error = %e,
+                    "HTTP/3 backend retry request failed"
+                );
+            }
             h3_pool_failure_backend_response(
                 error_class,
                 is_conn_error,
@@ -80393,6 +80481,7 @@ mod tests {
         for class in [
             retry::ErrorClass::ClientDisconnect,
             retry::ErrorClass::RequestBodyTooLarge,
+            retry::ErrorClass::RequestHeaderTooLarge,
             retry::ErrorClass::ResponseBodyTooLarge,
             retry::ErrorClass::GracefulRemoteClose,
             retry::ErrorClass::ReadWriteTimeout,
@@ -80530,6 +80619,62 @@ mod tests {
     }
 
     #[test]
+    fn classify_h3_pool_error_short_circuits_on_request_header_section_too_large() {
+        let e = crate::http3::client::H3PoolError::request_header_section_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(!e.request_on_wire());
+        assert!(!e.connection_error());
+        let (kind, class) = super::classify_h3_pool_error(&e);
+        assert_eq!(class, retry::ErrorClass::RequestHeaderTooLarge);
+        assert_eq!(kind, "request_header_too_large");
+        assert!(
+            !super::is_h3_transport_error_class(class),
+            "oversized request header section must not trigger mark_h3_unsupported"
+        );
+        let resp = super::h3_pool_failure_backend_response(
+            class,
+            e.connection_error(),
+            e.request_on_wire(),
+            None,
+        );
+        assert_eq!(resp.status_code, 431);
+        assert!(!resp.connection_error);
+        assert!(!resp.request_on_wire);
+        assert_eq!(
+            resp.error_class,
+            Some(retry::ErrorClass::RequestHeaderTooLarge)
+        );
+    }
+
+    #[test]
+    fn classify_h3_pool_error_short_circuits_on_request_trailers_too_large() {
+        let e = crate::http3::client::H3PoolError::request_trailers_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(e.request_on_wire());
+        assert!(!e.connection_error());
+        let (kind, class) = super::classify_h3_pool_error(&e);
+        assert_eq!(class, retry::ErrorClass::RequestHeaderTooLarge);
+        assert_eq!(kind, "request_header_too_large");
+        assert!(
+            !super::is_h3_transport_error_class(class),
+            "oversized request trailers must not trigger mark_h3_unsupported"
+        );
+        let resp = super::h3_pool_failure_backend_response(
+            class,
+            e.connection_error(),
+            e.request_on_wire(),
+            None,
+        );
+        assert_eq!(resp.status_code, 431);
+        assert!(!resp.connection_error);
+        assert!(resp.request_on_wire);
+        assert_eq!(
+            resp.error_class,
+            Some(retry::ErrorClass::RequestHeaderTooLarge)
+        );
+    }
+
+    #[test]
     fn h3_read_timeout_backend_response_maps_to_504_backend_timeout() {
         // The H3 read-timeout arms must produce the same client-visible
         // outcome as the direct-H2 / HBONE / sidecar-mTLS read-timeout arms:
@@ -80626,6 +80771,7 @@ mod tests {
             retry::ErrorClass::ReadWriteTimeout,
             retry::ErrorClass::ClientDisconnect,
             retry::ErrorClass::RequestBodyTooLarge,
+            retry::ErrorClass::RequestHeaderTooLarge,
             retry::ErrorClass::ResponseBodyTooLarge,
             retry::ErrorClass::GracefulRemoteClose,
             retry::ErrorClass::DispatchPolicyRejected,
