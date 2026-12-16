@@ -6528,6 +6528,16 @@ fn bind_carried_http_routes_to_node_waypoint_transport(
                 // unmatched requests with 404), so a visible wildcard or
                 // TLS-originating DestinationRule must not drop the GAMMA proxy.
             }
+            None if backend_host
+                .eq_ignore_ascii_case(config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST)
+                && backend_port == config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT
+                && virtual_service_proxy_short_circuits_redirect(config, proxy) =>
+            {
+                // Redirect-only VirtualService proxy: `mesh_route_dispatch`
+                // redirects or rejects every request before backend dispatch,
+                // so the placeholder host is never dialed and must not trigger
+                // external DestinationRule checks.
+            }
             None if !backend_host.is_empty() && backend_port != 0 => {
                 match hosts.classify(&namespace, &backend_host) {
                     CarriedRouteHost::External => {
@@ -8408,6 +8418,42 @@ fn gamma_proxy_rejects_unmatched(config: &GatewayConfig, proxy: &Proxy) -> bool 
                     .and_then(serde_json::Value::as_bool)
                     == Some(true)
         })
+    })
+}
+
+/// Whether a redirect-only VirtualService proxy's `mesh_route_dispatch` plugin
+/// short-circuits every request (either rejecting unmatched requests or
+/// carrying an unconditional catch-all redirect rule), proving its placeholder
+/// [`config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`] is never dialed.
+fn virtual_service_proxy_short_circuits_redirect(config: &GatewayConfig, proxy: &Proxy) -> bool {
+    config.plugin_configs.iter().any(|plugin| {
+        plugin.plugin_name == "mesh_route_dispatch"
+            && plugin.namespace == proxy.namespace
+            && plugin.enabled
+            && (plugin.proxy_id.as_deref() == Some(proxy.id.as_str())
+                || proxy
+                    .plugins
+                    .iter()
+                    .any(|association| association.plugin_config_id == plugin.id))
+            && (plugin
+                .config
+                .get("reject_unmatched")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+                || plugin
+                    .config
+                    .get("rules")
+                    .and_then(serde_json::Value::as_array)
+                    .is_some_and(|rules| {
+                        rules.iter().any(|rule| {
+                            rule.get("match")
+                                .and_then(serde_json::Value::as_object)
+                                .is_some_and(serde_json::Map::is_empty)
+                                && rule
+                                    .get("redirect")
+                                    .is_some_and(serde_json::Value::is_object)
+                        })
+                    }))
     })
 }
 

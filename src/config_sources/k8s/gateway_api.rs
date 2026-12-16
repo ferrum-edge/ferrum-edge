@@ -2979,6 +2979,7 @@ pub(crate) fn route_conflicts<'a>(
     > = HashMap::new();
     let mut route_entries: Vec<CrossKindRouteEntry> = Vec::new();
     let mut udp_entries: Vec<UdpRouteConflictEntry> = Vec::new();
+    let mut tcp_entries: Vec<UdpRouteConflictEntry> = Vec::new();
     let mut tls_entries: Vec<TlsRouteConflictEntry> = Vec::new();
 
     for object in objects
@@ -2987,7 +2988,7 @@ pub(crate) fn route_conflicts<'a>(
         .filter(|object| {
             matches!(
                 object.kind.as_str(),
-                "HTTPRoute" | "GRPCRoute" | "UDPRoute" | "TLSRoute"
+                "HTTPRoute" | "GRPCRoute" | "UDPRoute" | "TCPRoute" | "TLSRoute"
             )
         })
     {
@@ -3004,6 +3005,18 @@ pub(crate) fn route_conflicts<'a>(
             // UDPRoute arbitration is listener-identity scoped (below), not
             // keyed by the literal parentRef selector spelling.
             udp_entries.push(UdpRouteConflictEntry {
+                candidate,
+                claims: udp_route_conflict_claims(object, acc),
+            });
+            continue;
+        }
+        if object.kind == "TCPRoute" {
+            // A TCPRoute has no hostname, SNI, or match: the listener is the
+            // whole match, exactly as for UDPRoute. Two TCPRoutes on one
+            // listener become two plain TCP proxies on one port, which the
+            // data plane's `validate_stream_proxies()` refuses as a whole
+            // snapshot (issue #8052), so they are arbitrated the same way.
+            tcp_entries.push(UdpRouteConflictEntry {
                 candidate,
                 claims: udp_route_conflict_claims(object, acc),
             });
@@ -3056,6 +3069,7 @@ pub(crate) fn route_conflicts<'a>(
     let host_overlap_conflicts = host_overlap_route_conflicts(&route_entries, &cross_kind_losses);
     conflicts.extend(host_overlap_conflicts);
     conflicts.extend(udp_route_conflicts(&udp_entries));
+    conflicts.extend(udp_route_conflicts(&tcp_entries));
     conflicts.extend(tls_route_conflicts(&tls_entries));
     for (_, mut candidates) in candidates_by_key {
         candidates.sort_by(|left, right| compare_conflict_candidates(&left.0, &right.0));
@@ -3936,7 +3950,7 @@ fn udp_route_conflict_claims(
                     listener: parent_ref.clone(),
                 };
                 (
-                    udp_route_conflict_key(&parent_ref, &listener, None),
+                    udp_route_conflict_key(&object.kind, &parent_ref, &listener, None),
                     listener,
                 )
             })
@@ -3946,7 +3960,12 @@ fn udp_route_conflict_claims(
     let mut claims = Vec::new();
     for claim in udp_route_listener_claims(object, acc) {
         claims.push((
-            udp_route_conflict_key(&claim.parent_ref, &claim.listener, Some(claim.port)),
+            udp_route_conflict_key(
+                &object.kind,
+                &claim.parent_ref,
+                &claim.listener,
+                Some(claim.port),
+            ),
             claim.listener,
         ));
     }
@@ -3955,17 +3974,26 @@ fn udp_route_conflict_claims(
     claims
 }
 
+/// Listener-exclusive conflict key for a `UDPRoute` (`udproute`,
+/// `udp-listener:…`) or a `TCPRoute` (`tcproute`, `tcp-listener:…`): neither
+/// kind carries a predicate, so the listener identity is the whole claim.
 fn udp_route_conflict_key(
+    route_kind: &str,
     parent_ref: &str,
     listener: &GatewayApiListenerKey,
     listen_port: Option<u16>,
 ) -> GatewayApiRouteConflictKey {
+    let route_family = route_kind.to_ascii_lowercase();
+    let transport = route_family
+        .strip_suffix("route")
+        .unwrap_or(route_family.as_str())
+        .to_string();
     GatewayApiRouteConflictKey {
-        route_family: "udproute".to_string(),
+        route_family,
         parent_ref: parent_ref.to_string(),
         hostname: "*".to_string(),
         listen_path: format!(
-            "udp-listener:{}/{}/{}/{}",
+            "{transport}-listener:{}/{}/{}/{}",
             listener.parent_kind.as_str(),
             listener.namespace,
             listener.gateway,
@@ -4292,7 +4320,7 @@ struct RouteConflictKeySet {
 }
 
 fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> RouteConflictKeySet {
-    if object.kind == "UDPRoute" {
+    if matches!(object.kind.as_str(), "UDPRoute" | "TCPRoute") {
         let claims = udp_route_conflict_claims(object, acc);
         let mut keys = Vec::new();
         let mut listeners: BTreeMap<String, BTreeMap<String, BTreeSet<GatewayApiListenerKey>>> =
@@ -6004,6 +6032,25 @@ fn route_materialized_parent_ref_keys_for_namespace(
     refs
 }
 
+/// The listeners a `TCPRoute` lost to an older `TCPRoute` in listener
+/// arbitration (`route_conflicts`). Empty for every other kind: UDPRoute and
+/// TLSRoute filter their own claims before they reach the binding resolver.
+fn l4_route_lost_listeners(
+    object: &K8sObject,
+    acc: &K8sAccumulator,
+) -> HashSet<GatewayApiListenerKey> {
+    if object.kind != "TCPRoute" {
+        return HashSet::new();
+    }
+    acc.gateway_api_conflict_losers
+        .get(&K8sResourceKey::from_object(object))
+        .into_iter()
+        .flatten()
+        .filter(|conflict| conflict.key.route_family == "tcproute")
+        .filter_map(|conflict| conflict.key.listener.clone())
+        .collect()
+}
+
 #[derive(Clone, Debug)]
 struct L4ListenerBinding {
     port: u16,
@@ -6021,6 +6068,10 @@ fn l4_route_listener_bindings_for_namespace(
         .map(|hostname| normalize_gateway_hostname(&hostname))
         .collect();
     let route_hostnames = hostnames_for_listener_intersection(&requested_hostnames);
+    // Listeners this route lost to an older route of its own kind
+    // (TCPRoute same-listener arbitration in `route_conflicts`): it opens
+    // nothing there.
+    let lost_listeners = l4_route_lost_listeners(object, acc);
     let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
     for parent_ref in object
         .spec
@@ -6035,7 +6086,8 @@ fn l4_route_listener_bindings_for_namespace(
         let parent_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
         for (key, policy) in &acc.gateway_api_listener_policies {
-            if listener_key_matches_parent_ref(key, parent_namespace, parent_ref)
+            if !lost_listeners.contains(key)
+                && listener_key_matches_parent_ref(key, parent_namespace, parent_ref)
                 && parent_ref_matches_listener_policy(parent_ref, key, policy)
                 && route_listener_policy_materializes_route(acc, object, parent_namespace, policy)
                 && namespace_filter.is_none_or(|filter| {
@@ -10005,6 +10057,7 @@ fn l4_route_proxies_for_namespace(
 ) -> Result<Vec<crate::config::types::Proxy>, K8sTranslateError> {
     let fallback_hosts = l4_route_hosts(object, scheme)?;
     ensure_udp_route_rule_shape(object, scheme)?;
+    ensure_tcp_route_rule_shape(object)?;
     // A `UDPRoute` never carries hostnames (`l4_route_hosts` rejects the field
     // fail closed), so its surviving listeners bind with an empty host set.
     // `TCPRoute`/`TLSRoute` keep the shared binding resolver, which is where
@@ -10066,6 +10119,12 @@ fn l4_route_proxies_for_namespace(
         {
             acc.warnings.push(format!(
                 "{} {:?}/{:?} lost every claimed UDP listener to an older competing UDPRoute; \
+                 no listener was opened",
+                object.kind, object.metadata.namespace, object.metadata.name
+            ));
+        } else if object.kind == "TCPRoute" && !l4_route_lost_listeners(object, acc).is_empty() {
+            acc.warnings.push(format!(
+                "{} {:?}/{:?} lost every claimed TCP listener to an older competing TCPRoute; \
                  no listener was opened",
                 object.kind, object.metadata.namespace, object.metadata.name
             ));
@@ -10365,7 +10424,12 @@ pub(crate) fn udp_route_surviving_listener_claims(
     udp_route_listener_claims(object, acc)
         .into_iter()
         .filter(|claim| {
-            let key = udp_route_conflict_key(&claim.parent_ref, &claim.listener, Some(claim.port));
+            let key = udp_route_conflict_key(
+                &object.kind,
+                &claim.parent_ref,
+                &claim.listener,
+                Some(claim.port),
+            );
             !losing_conflict_keys.contains(&key)
         })
         .collect()
@@ -10616,6 +10680,44 @@ fn ensure_udp_route_rule_shape(
                 object.kind,
                 rules.len(),
                 rules.len()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Ferrum's supported `TCPRoute.spec.rules` cardinality on a Gateway listener.
+const MAX_SUPPORTED_TCP_ROUTE_RULES: usize = 1;
+
+/// Refuse a `TCPRoute` that attaches to Gateway listeners with more than one
+/// rule.
+///
+/// A `TCPRouteRule` carries only `name` and `backendRefs`, so every rule binds
+/// to every listener the route attaches to. Two rules therefore become two
+/// plain TCP proxies on one listen port, which the data plane's
+/// `validate_stream_proxies()` refuses as a whole snapshot (issue #8052). The
+/// CRD-valid shape is declined as [`UNSUPPORTED_SHAPE_MARKER`] /
+/// `UnsupportedValue`, as for a multi-rule `UDPRoute`. The parentless legacy
+/// shape keeps its per-rule backend-port fallback, where each rule listens on
+/// its own backend port.
+fn ensure_tcp_route_rule_shape(object: &K8sObject) -> Result<(), K8sTranslateError> {
+    if object.kind != "TCPRoute" || !l4_route_declares_parent_ref(object) {
+        return Ok(());
+    }
+    let rules = object
+        .spec
+        .get("rules")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if rules > MAX_SUPPORTED_TCP_ROUTE_RULES {
+        return Err(invalid_resource(
+            object,
+            format!(
+                "{} spec.rules holds \"{rules}\" rules, which {UNSUPPORTED_SHAPE_MARKER}: a \
+                 TCPRouteRule has no match predicate, so every rule would claim the same \
+                 listener port with no standards-defined precedence; Ferrum serves exactly \
+                 {MAX_SUPPORTED_TCP_ROUTE_RULES} rule per TCPRoute on a Gateway listener",
+                object.kind
             ),
         ));
     }

@@ -179,6 +179,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (RFC 9112 §9.6). An upload the client finished, and a backend that
   answered first, are unchanged.
 
+- **The Kubernetes controller no longer publishes a route table that makes
+  data planes refuse a namespace (#8052).** A VirtualService with a host the
+  data plane rejects (a literal `*`, more than 100 hosts), two Istio
+  VirtualServices with overlapping hosts on one `http` path, two TCPRoutes on one TCP Gateway
+  listener, a TCPRoute with several rules on a listener, or a VirtualService
+  `tcp[]` route and a passthrough `tls[]` route on one port were all
+  published, and every data plane of the namespace then refused the snapshot
+  and stopped applying any change to it. The translator now runs the data
+  plane's own field, host, listen-path and stream-port checks per namespace: of two
+  conflicting route objects the older one keeps its routes and the newer one
+  is refused (`FerrumAccepted=False` / `Accepted=False`); a newer TCPRoute on
+  a taken listener stays attached but unprogrammed (`Conflicted`), as
+  UDPRoutes already did; a multi-rule TCPRoute on a listener is refused as
+  `UnsupportedValue`. The publish step also runs the CP's full rejecting
+  contract on each namespace the translation changes, and a namespace that
+  fails keeps its last accepted Kubernetes resources while the others
+  publish. See the [upgrade guide](docs/upgrade_guide.md).
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the

@@ -138,6 +138,7 @@ mod k8s_client_defaults_tests;
 mod k8s_consumer_assertion_route_filter_tests;
 mod k8s_controller_metrics_tests;
 mod k8s_controller_rbac_parity_tests;
+mod k8s_data_plane_route_table_admission_tests;
 mod k8s_discovery_auth_docs_tests;
 mod k8s_discovery_cluster_ca_tests;
 mod k8s_gamma_route_translation_tests;

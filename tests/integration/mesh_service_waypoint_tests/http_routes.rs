@@ -2044,16 +2044,14 @@ fn exported_external_owner_outside_bound_namespaces_keeps_tls_policy() {
 #[test]
 fn wildcard_rule_for_a_direct_external_backend_survives_to_the_data_plane() {
     let mut namespaces = default_virtual_services();
+    let mut partner_spec = direct_spec(
+        &host("orders", TENANT_NAMESPACE),
+        "api.partner.example.com",
+        None,
+    );
+    partner_spec["http"][0]["match"][0]["uri"]["prefix"] = json!("/partner");
     namespaces[1].1.extend([
-        virtual_service(
-            "orders-partner",
-            TENANT_NAMESPACE,
-            direct_spec(
-                &host("orders", TENANT_NAMESPACE),
-                "api.partner.example.com",
-                None,
-            ),
-        ),
+        virtual_service("orders-partner", TENANT_NAMESPACE, partner_spec),
         istio_object(
             "ServiceEntry",
             "example",

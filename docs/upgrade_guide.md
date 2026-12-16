@@ -589,6 +589,45 @@ TLS listeners from a Kubernetes-controller control plane:
   so a control plane that stalls a handshake makes the data plane fail over
   instead of waiting forever. No configuration change is needed.
 
+### Conflicting Kubernetes routes are refused instead of published (#8052)
+
+**Breaking.** The Kubernetes controller now refuses route objects whose
+routes a data plane would refuse, instead of publishing them:
+
+- A VirtualService whose own routes a data plane refuses, such as a literal
+  `*` in `hosts` or more than 100 hosts, is refused with
+  `FerrumAccepted=False`.
+- Of two Istio VirtualServices whose `http` routes share a host and listen
+  path in one namespace, the newer one is refused with
+  `FerrumAccepted=False`. The same applies to a VirtualService
+  `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
+  port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
+  TLSRoute on one port (a refused route reports `Accepted=False`).
+- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
+  but opens nothing there: `Programmed=False` / `Conflicted`.
+- A TCPRoute with more than one rule on a Gateway listener is refused with
+  `Accepted=False` / `UnsupportedValue`.
+
+"Newer" means a later `metadata.creationTimestamp`, then namespace/name.
+
+**What 1.1.1 did.** It published these routes, and every data plane of the
+namespace refused the snapshot: it kept serving its previous configuration and
+applied no later change to that namespace, Kubernetes or not, until the
+conflict was removed. A namespace affected today is frozen already.
+
+**Who is affected.** Clusters where such a pair or a multi-rule TCPRoute
+exists. After the upgrade the older resource keeps serving, the newer one
+reports the refusal in its status, and the namespace's data planes apply
+changes again.
+
+**How to check.** Look for VirtualServices and routes that report
+`FerrumAccepted=False` or `Accepted=False` after the upgrade, and for CP
+errors containing `Kubernetes configuration rejected for namespace`.
+
+**How to fix.** Give the newer resource a distinct host, path or port, merge
+the two resources, or give each rule of a multi-rule TCPRoute its own
+TCPRoute and listener.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
