@@ -1174,9 +1174,11 @@ struct TrailerFrameProvenance<'a> {
 }
 
 pub struct GrpcWebPlugin {
-    /// Process-unique id for this constructed instance. Folded into namespaced
-    /// metadata keys and the request-scoped translation owner marker so two
-    /// co-located instances never share staging or suppress each other.
+    /// Process-unique id for this constructed instance. Stored in typed request
+    /// state (`PluginRequestState::grpc_web_owner_instance_id`) for ownership
+    /// checks and folded into namespaced metadata keys so two co-located
+    /// instances never share staging or suppress each other.
+    instance_id: u64,
     instance_id_str: String,
     /// `grpc_web.instance.{id}.mode` — per-instance copy of the claimed mode.
     instance_mode_key: String,
@@ -1219,6 +1221,7 @@ impl GrpcWebPlugin {
         let instance_native_ct_key = format!("{INSTANCE_META_PREFIX}{instance_id}.native_ct");
 
         Ok(Self {
+            instance_id,
             instance_id_str,
             instance_mode_key,
             instance_native_ct_key,
@@ -1236,9 +1239,9 @@ impl GrpcWebPlugin {
     }
 
     fn is_translation_owner(&self, ctx: &RequestContext) -> bool {
-        ctx.metadata
-            .get(META_GRPC_WEB_OWNER)
-            .is_some_and(|owner| owner == &self.instance_id_str)
+        ctx.plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+            == Some(self.instance_id)
     }
 
     /// Mode for the owned translation. Both the namespaced owner value and the
@@ -1324,15 +1327,15 @@ impl GrpcWebPlugin {
         response_headers: &HashMap<String, String>,
         provenance: TrailerFrameProvenance,
         ceiling: usize,
-    ) -> crate::plugins::BoundedResponseBodyConstruction {
+    ) -> (crate::plugins::BoundedResponseBodyConstruction, Option<u32>) {
         use crate::plugins::BoundedResponseBodyConstruction;
 
         // Only transform if response content-type is gRPC-Web (set by after_proxy)
         let Some(ct) = response_headers.get("content-type") else {
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         };
         if !is_grpc_web_content_type(ct) {
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         }
 
         let is_text = is_grpc_web_text(ct);
@@ -1347,7 +1350,7 @@ impl GrpcWebPlugin {
                 instance = %self.instance_id_str,
                 "Refusing gRPC-Web translation: backend body carries a trailer frame"
             );
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         }
 
         // Build the gRPC-Web response:
@@ -1382,7 +1385,7 @@ impl GrpcWebPlugin {
             .checked_sub(body.len())
             .and_then(|room| room.checked_sub(GRPC_FRAME_HEADER_BYTES))
         else {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         };
         // Select, order, and resolve the trailer fields once; the counting and
         // writing passes both replay this plan, so they emit identical bytes
@@ -1394,13 +1397,14 @@ impl GrpcWebPlugin {
             provenance.shadowed_trailers,
             provenance.policy_state,
         );
+        let emitted_grpc_status = trailer_plan.emitted_grpc_status();
         let mut counted = CountingTrailerPayloadSink::with_ceiling(payload_ceiling);
         if !trailer_plan.write(&mut counted) {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         }
         let payload_len_usize = counted.len;
         let Some(payload_len) = u32::try_from(payload_len_usize).ok() else {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         };
         let mut frame_header = [0u8; GRPC_FRAME_HEADER_BYTES];
         frame_header[0] = GRPC_FRAME_TRAILER;
@@ -1418,26 +1422,26 @@ impl GrpcWebPlugin {
                 use std::io::Write;
                 let mut encoder = base64::write::EncoderWriter::new(&mut output, &engine);
                 if encoder.write_all(body).is_err() || encoder.write_all(&frame_header).is_err() {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
                 if !trailer_plan.write(&mut WriterTrailerPayloadSink(&mut encoder)) {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
                 if encoder.finish().is_err() {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
             }
             let Some(encoded) = output.finish() else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             // Padded standard base64 is a pure function of the preimage length,
             // so this proves the writing pass emitted exactly the payload the
             // counting pass declared in the frame header.
             let Some(expected_len) = binary_len.div_ceil(3).checked_mul(4) else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             if encoded.len() != expected_len {
-                return BoundedResponseBodyConstruction::Unchanged;
+                return (BoundedResponseBodyConstruction::Unchanged, None);
             }
             debug!(
                 plugin = "grpc_web",
@@ -1446,21 +1450,24 @@ impl GrpcWebPlugin {
                 encoded_len = encoded.len(),
                 "Base64-encoded gRPC-Web text response body"
             );
-            BoundedResponseBodyConstruction::Replaced(encoded)
+            (
+                BoundedResponseBodyConstruction::Replaced(encoded),
+                Some(emitted_grpc_status),
+            )
         } else {
             for segment in [body, &frame_header[..]] {
                 if !output.push(segment) {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
             }
             if !trailer_plan.write(&mut output) {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             }
             if output.len() != binary_len {
-                return BoundedResponseBodyConstruction::Unchanged;
+                return (BoundedResponseBodyConstruction::Unchanged, None);
             }
             let Some(framed) = output.finish() else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             debug!(
                 plugin = "grpc_web",
@@ -1468,7 +1475,10 @@ impl GrpcWebPlugin {
                 body_len = framed.len(),
                 "Built gRPC-Web binary response with trailer frame"
             );
-            BoundedResponseBodyConstruction::Replaced(framed)
+            (
+                BoundedResponseBodyConstruction::Replaced(framed),
+                Some(emitted_grpc_status),
+            )
         }
     }
 }
@@ -2234,25 +2244,29 @@ pub(crate) fn response_entity_is_unframed_backend_error(ctx: &RequestContext) ->
 }
 
 /// True when the `grpc_web` plugin translated this request from gRPC-Web to
-/// native gRPC framing. The marker is stamped only by `on_request_received`
-/// after verifying the ORIGINAL client content-type is `application/grpc-web*`
-/// (the spoofable inbound `x-grpc-web-mode` header is stripped there first),
-/// so a client cannot inject it.
+/// native gRPC framing.
+///
+/// Backed by the typed [`request_was_translated`] plugin-state flag stamped
+/// when `on_request_received` claims translation ownership (never the
+/// plugin-writable `ctx.metadata["grpc_web_mode"]` key, which is kept only as
+/// an informational value for logging; #7811).
 ///
 /// Dispatch paths use this to tell a translated gRPC-Web request apart from
 /// native gRPC: by dispatch time both carry `content-type: application/grpc`
-/// (rewritten in `before_proxy`), but a translated response must convert the
-/// backend's terminal trailers (`grpc-status` / `grpc-message`) into one
-/// gRPC-Web body frame while native gRPC relays them on the wire.
+/// (rewritten in `on_request_received` / `before_proxy`), but a translated
+/// response must convert the backend's terminal trailers (`grpc-status` /
+/// `grpc-message`) into one gRPC-Web body frame while native gRPC relays them
+/// on the wire.
 pub fn request_is_grpc_web_translated(ctx: &RequestContext) -> bool {
-    ctx.metadata.contains_key(META_GRPC_WEB_MODE)
+    request_was_translated(ctx)
 }
 
-/// Whether the translation owner's own `before_proxy` rewrote THIS request to
-/// native gRPC. Typed request state, never metadata: the gateway-assertion
-/// boundary (`proxy::enforce_route_owned_request_assertions`) and the
-/// relabel refusal trust only this, not the mere presence of a translator on
-/// the route.
+/// Whether the `grpc_web` translation owner claimed and translated THIS request
+/// to native gRPC. Typed request state, never metadata: stamped in
+/// `on_request_received` when translation ownership is claimed (and kept in
+/// `before_proxy`), so every runtime gate — assertion-route refusals, request
+/// buffering, trailer handling, and H3 flavor promotion — trusts only typed
+/// state rather than plugin-writable metadata (#7811).
 pub(crate) fn request_was_translated(ctx: &RequestContext) -> bool {
     ctx.plugin_state()
         .is_some_and(|state| state.grpc_web_translated)
@@ -2363,13 +2377,13 @@ pub(crate) fn client_uses_grpc_web(ctx: &RequestContext) -> bool {
 /// The ordering is load-bearing, and it is about WHEN the representation gate
 /// runs relative to this plugin's own re-encoding:
 ///
-/// * A **translated** gRPC-Web request (`META_GRPC_WEB_MODE` present) reached the
+/// * A **translated** gRPC-Web request ([`request_was_translated`] true) reached the
 ///   backend as `application/grpc`, so the backend answered in NATIVE framing.
 ///   This plugin appends the trailer frame and base64-encodes in
 ///   `transform_response_body` — plugin phase 9, AFTER the gate — so at gate time
 ///   the bytes are still native, in text mode exactly as in binary mode.
 /// * A **retained-only** gRPC-Web request (`META_GRPC_WEB_ORIGINAL_CT` without
-///   the mode marker) is the pass-through deployment that intentionally omits
+///   typed translation state) is the pass-through deployment that intentionally omits
 ///   this plugin's translation: the backend saw the client's own gRPC-Web type
 ///   and answered in that representation, so the retained type — text or binary
 ///   — is the grammar of the bytes the gate is looking at.
@@ -2870,13 +2884,13 @@ pub(crate) fn build_streaming_trailer_data(
     http_status: u16,
     text_mode: bool,
 ) -> (Bytes, u32) {
-    // The recorded status is the one the frame carries: the same plan, the
-    // same per-occurrence value checks (#7811). A looser parse here let a
-    // backend's `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13
-    // while the client received 0.
-    let grpc_status =
-        TrailerFramePlan::new(trailers, Some(http_status), None, None, None).emitted_grpc_status();
-    let frame = build_trailer_frame(trailers, Some(http_status));
+    // Derive both the emitted frame bytes and the recorded status from one
+    // `TrailerFramePlan` (#7811). A looser parse here let a backend's
+    // `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13 while the
+    // client received 0.
+    let plan = TrailerFramePlan::new(trailers, Some(http_status), None, None, None);
+    let grpc_status = plan.emitted_grpc_status();
+    let frame = encode_trailer_frame_from_plan(&plan);
     let data = if text_mode {
         Bytes::from(BASE64.encode(frame))
     } else {
@@ -4538,6 +4552,19 @@ impl<W: std::io::Write> TrailerPayloadSink for WriterTrailerPayloadSink<'_, W> {
 /// big-endian message length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
 
+fn encode_trailer_frame_from_plan(plan: &TrailerFramePlan<'_>) -> Vec<u8> {
+    let mut payload: Vec<u8> = Vec::new();
+    // A `Vec` sink never refuses, so this is total for the gateway-authored
+    // callers; the bounded producer paths build a `TrailerFramePlan` and
+    // replay it against a ceiling-bounded sink.
+    let _ = plan.write(&mut payload);
+    let mut frame = Vec::with_capacity(GRPC_FRAME_HEADER_BYTES + payload.len());
+    frame.push(GRPC_FRAME_TRAILER);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
 fn build_trailer_frame_with_full_provenance(
     response_headers: &HashMap<String, String>,
     http_status: Option<u16>,
@@ -4895,16 +4922,14 @@ impl Plugin for GrpcWebPlugin {
         // gRPC-Web does not support client/request streaming. Buffer both
         // owned modes so binary passthrough and decoded text traverse the same
         // complete-envelope validation boundary before backend dispatch.
-        // Native gRPC requests have no owner marker and remain streaming.
+        // Native gRPC requests have no translation state and remain streaming.
         //
-        // A request this instance claimed is buffered even when its shared mode
-        // staging no longer reads as a mode: the owner's final request-body hook
-        // must still run so corrupted staging fails closed rather than
-        // streaming an unvalidated (possibly still base64) envelope.
-        ctx.metadata
-            .get(META_GRPC_WEB_MODE)
-            .is_some_and(|mode| mode == "text" || mode == "binary")
-            || self.is_translation_owner(ctx)
+        // Keyed on typed plugin state (`request_was_translated`), never on
+        // plugin-writable `ctx.metadata["grpc_web_mode"]` (#7811): a custom
+        // plugin writing that metadata key cannot force buffering, and a
+        // claimed request whose metadata staging was later corrupted still
+        // buffers so the owner's final request-body hook can fail closed.
+        request_was_translated(ctx)
     }
 
     fn requires_response_body_buffering(&self) -> bool {
@@ -4958,11 +4983,14 @@ impl Plugin for GrpcWebPlugin {
         // First effective instance in configured order owns translation. A
         // later instance must not overwrite shared staging or re-claim when the
         // content-type is somehow still gRPC-Web (fail closed).
-        if let Some(owner) = ctx.metadata.get(META_GRPC_WEB_OWNER) {
+        if let Some(owner) = ctx
+            .plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+        {
             debug!(
                 plugin = "grpc_web",
                 instance = %self.instance_id_str,
-                owner = %owner,
+                owner,
                 "Skipping gRPC-Web claim; another instance already owns translation"
             );
             return PluginResult::Continue;
@@ -5018,6 +5046,17 @@ impl Plugin for GrpcWebPlugin {
             response_ct = %response_ct,
             "Detected gRPC-Web request; claiming translation ownership"
         );
+
+        // Typed translation state and ownership for every runtime gate
+        // (assertion-route refusal, request buffering, trailer handling, H3
+        // flavor promotion, and fail-closed owner hooks; #7811).
+        // `META_GRPC_WEB_OWNER` and `META_GRPC_WEB_MODE` below are retained as
+        // informational metadata for logging and staging consistency checks.
+        {
+            let state = ctx.plugin_state_mut();
+            state.grpc_web_translated = true;
+            state.grpc_web_owner_instance_id = Some(self.instance_id);
+        }
 
         // Canonical shared markers for proxy/H3 consumers, plus namespaced
         // per-instance staging so siblings cannot collide on mode state.
@@ -5346,7 +5385,7 @@ impl Plugin for GrpcWebPlugin {
         // types (H3 pass-through without this plugin's claim) must not be
         // rewritten by a co-located instance, and missing ownership is fail
         // closed rather than inferred from response content-type alone.
-        if !ctx.metadata.contains_key(META_GRPC_WEB_OWNER) {
+        if !request_was_translated(ctx) {
             return PluginResult::Continue;
         }
 
@@ -5493,7 +5532,7 @@ impl Plugin for GrpcWebPlugin {
         } else {
             body
         };
-        let translated = match self.transform_grpc_web_response_body(
+        let (translated, emitted_grpc_status) = match self.transform_grpc_web_response_body(
             body,
             content_type,
             response_headers,
@@ -5505,10 +5544,11 @@ impl Plugin for GrpcWebPlugin {
             },
             ctx.retained_response_body_ceiling(),
         ) {
-            crate::plugins::BoundedResponseBodyConstruction::Replaced(bytes) => bytes,
-            crate::plugins::BoundedResponseBodyConstruction::Unchanged
-            | crate::plugins::BoundedResponseBodyConstruction::CapacityRefused
-            | crate::plugins::BoundedResponseBodyConstruction::SizeLimitExceeded(_) => {
+            (
+                crate::plugins::BoundedResponseBodyConstruction::Replaced(bytes),
+                Some(emitted_grpc_status),
+            ) => (bytes, emitted_grpc_status),
+            _ => {
                 // Once this instance owns the translation, every construction
                 // failure is fail-closed. `after_proxy` has already relabelled
                 // the representation as gRPC-Web, so treating a missing live
@@ -5519,6 +5559,14 @@ impl Plugin for GrpcWebPlugin {
                 return None;
             }
         };
+        // Record the exact status emitted in the trailer frame built above
+        // (#7811), so buffered translated paths without a subsequent trailer
+        // reframe (Trailers-Only mesh, native H3, generic buffered) log the
+        // same status the client receives. Later reframes (`store_charged_*` /
+        // `reconcile_mesh_translated_grpc_web_body`) and replacement terminals
+        // update this key if they rewrite or replace the response.
+        ctx.metadata
+            .insert("grpc_status".to_string(), emitted_grpc_status.to_string());
         ctx.metadata.insert(
             META_GRPC_WEB_RESPONSE_TRANSLATED.to_string(),
             self.instance_id_str.clone(),

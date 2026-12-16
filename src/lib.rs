@@ -2575,6 +2575,15 @@ pub mod _test_support {
         crate::plugin_cache::grpc_web_view_omits_admission_policy_for_test(plugins)
     }
 
+    /// Invoke the cache-build warning helper for custom request-phase plugins
+    /// that omit gRPC and/or WebSocket support without gating admission (#7811).
+    pub fn log_unprotected_custom_request_plugins_for_test(
+        globals: &[Arc<dyn Plugin>],
+        proxy_chains: &[&[Arc<dyn Plugin>]],
+    ) {
+        crate::plugin_cache::log_unprotected_custom_request_plugins_for_test(globals, proxy_chains);
+    }
+
     /// The capability bits of the request view a dispatcher resolves for
     /// `(namespace, proxy_id, protocol)` — the same view the H1/H2 and H3
     /// entry paths read before any plugin runs (issue #6793).
@@ -16675,6 +16684,12 @@ pub mod _test_support {
     ) {
         ctx.set_request_wire_protocol(crate::config::types::HttpWireTransport::Http2, true);
         ctx.set_request_grpc_web_text(text_mode);
+    }
+
+    /// Stamp the typed `grpc_web` translation state (`plugin_state.grpc_web_translated`)
+    /// without invoking `GrpcWebPlugin::on_request_received` (#7811).
+    pub fn mark_request_grpc_web_translated_for_test(ctx: &mut crate::plugins::RequestContext) {
+        ctx.plugin_state_mut().grpc_web_translated = true;
     }
 
     /// The authoritative request message count a complete buffered

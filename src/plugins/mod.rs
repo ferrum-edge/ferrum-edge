@@ -4206,10 +4206,16 @@ pub(crate) struct PluginRequestState {
     /// backend-equivalence class to at most the one `wire_name: value` entry;
     /// a trigger-skipped owner never writes here.
     pub(crate) request_assertion_state: Vec<(String, Option<(String, String)>)>,
-    /// Set by the `grpc_web` translation owner's own `before_proxy` once it
-    /// rewrote this request to native gRPC. A request whose final outbound
-    /// `content-type` is gRPC-Web without this marker was not translated.
+    /// Set by the `grpc_web` translation owner once it claimed translation
+    /// ownership in `on_request_received` (and confirmed in `before_proxy`).
+    /// Typed request state, never metadata (#7811).
     pub(crate) grpc_web_translated: bool,
+    /// Process-unique instance id of the `grpc_web` plugin that claimed
+    /// translation ownership for this request in `on_request_received`. Kept in
+    /// typed request state so clearing plugin-writable `ctx.metadata` cannot
+    /// cause the owner's `before_proxy`, request decode, or final validation
+    /// hooks to skip while `grpc_web_translated` remains `true` (#7811).
+    pub(crate) grpc_web_owner_instance_id: Option<u64>,
     /// Digests of credential-bearing query parameters that were present before
     /// authentication and request transformation. Kept outside public metadata
     /// so neither reusable credentials nor correlatable digests enter logs.
