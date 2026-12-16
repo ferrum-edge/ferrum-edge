@@ -466,6 +466,58 @@ eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
 backend that drops a connection is still detected and the connection replaced.
 The frontend listener is unchanged.
 
+### Which request failures evict a pooled backend connection
+
+Many requests share each pooled backend QUIC connection, so a failed request
+drops the connection from the pool only when the failure is connection-level:
+
+- the QUIC connection has closed (the backend's `CONNECTION_CLOSE`, a QUIC
+  transport or HTTP/3 connection error, an idle timeout, or a local close);
+- the backend closed it gracefully (`GOAWAY` / `H3_NO_ERROR`), so it takes no
+  new streams;
+- a new request stream could not be opened on it because the connection failed
+  the open (a connection error, a `GOAWAY`, or a QUIC failure of the open).
+  Eviction needs this positive evidence: no other pre-wire failure evicts.
+
+A failure scoped to one request leaves the connection pooled, and the pool
+does not reopen that request on another connection itself (the gateway's retry
+policy decides whether it is retried):
+
+- a fault in the client's own upload (the client reset or closed its stream or
+  connection, a malformed body or trailers, a body over the request-body
+  limit);
+- the request's authorization lifetime or client deadline, or a route
+  deadline;
+- the wait for backend stream credit (`backend_read_timeout_ms`, issue #7866);
+- a request header section larger than the backend's advertised
+  `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2), which the client refuses
+  before sending, or a backend that stops or resets the new request stream
+  (for example with `H3_REQUEST_REJECTED`) while its HEADERS are written;
+- a request the gateway could not build for the backend (for example a URI
+  that does not parse);
+- a stream error after the request reached the backend (the backend reset that
+  one stream, or a read or write timeout) while the connection itself stays
+  open.
+
+A request-scoped cause wins even when the connection closes while the failure
+is reported: the request goes back to the gateway's retry policy rather than
+being reopened on another connection, and the next pool lookup drops the
+closed connection.
+
+One predicate, `cached_h3_failure_evicts_connection` in
+[src/http3/client.rs](../src/http3/client.rs), makes this decision for every
+pool entry point: buffered, streaming-response, both streaming-upload variants
+(HTTP/3 and HTTP/1.1 or HTTP/2 clients), and the full-duplex gRPC opener.
+A request-scoped failure says nothing about the connection, so evicting on
+one would only force the next request to dial a new QUIC and TLS connection
+while the old one kept serving its other streams (and, under a DestinationRule
+`connectionPool.tcp.maxConnections` cap, kept its slot). A connection that
+later dies is still evicted by the next request that finds it closed. An
+eviction removes only the connection the request failed on: if another request
+has already replaced it under the same pool key, the replacement stays. A pool
+lookup that finds a connection closed rechecks the entry before removing it for
+the same reason.
+
 ## Cross-protocol bridge
 
 Module: [src/http3/cross_protocol.rs](../src/http3/cross_protocol.rs).

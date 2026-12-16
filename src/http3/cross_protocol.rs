@@ -8638,6 +8638,9 @@ where
 
     let mut final_body_completed = body_completed;
     let mut final_client_disconnected = client_disconnected;
+    // The gateway's own h3 encoder refused the trailer section: the client
+    // did not cancel, whatever the disconnect accounting says.
+    let mut trailers_refused_locally = false;
     // Late client-upload overflow (codex P2): on a bidi/early-response RPC the
     // channel body can trip `max_grpc_recv_size_bytes` AFTER the response headers
     // were forwarded, so `proxy_grpc_request_streaming_channel` could not surface
@@ -8657,6 +8660,15 @@ where
     // stripped/forwarded, so the admission sample below reflects a backend
     // gRPC failure (e.g. 14 -> 503) instead of the HTTP 200 status line.
     let mut grpc_trailer_status: Option<u32> = None;
+    // The backend's terminal status when its trailers arrived but the client
+    // went away before the relay finished delivering the body. A gateway-ended
+    // relay (response size limit, read timeout) keeps its own terminal.
+    // Recorded in the log only; backend health keeps reading
+    // `grpc_trailer_status` exactly as before.
+    let undelivered_trailer_status = (!body_completed && client_disconnected)
+        .then(|| trailers.as_ref()?.get("grpc-status")?.to_str().ok())
+        .flatten()
+        .map(crate::proxy::grpc_proxy::parse_grpc_status_value);
     if request_overflowed_late {
         // Suppress the (possibly successful) backend status on an oversized upload.
         crate::http3::stream_util::abort_response_stream(stream);
@@ -8897,6 +8909,8 @@ where
                     crate::http3::stream_util::abort_response_stream(stream);
                 } else {
                     final_client_disconnected = true;
+                    trailers_refused_locally =
+                        crate::http3::stream_util::h3_trailer_write_refused_locally(&error);
                     warn!("H3 gRPC streaming send_trailers failed");
                 }
                 final_body_completed = false;
@@ -9037,9 +9051,22 @@ where
             .pre_header_terminal()
             .grpc_status
     } else {
+        // A backend trailer the relay received but could not deliver (the
+        // final DATA flush failed) still reached the gateway first. With no
+        // status at all, a client that went away after the response head (the
+        // request already half-closed, so no upload fault was relayed)
+        // cancelled the call (issue #7826).
         grpc_trailer_status
+            .or(undelivered_trailer_status)
             .or(client_header_grpc_status)
-            .unwrap_or(grpc_proxy::grpc_status::UNKNOWN)
+            .unwrap_or_else(|| {
+                crate::proxy::client_abort::missing_post_header_grpc_status(
+                    crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
+                        final_client_disconnected && !trailers_refused_locally,
+                        ctx.peer_connection.as_ref(),
+                    ),
+                )
+            })
     };
     ctx.metadata
         .insert("grpc_status".to_string(), terminal_grpc_status.to_string());
@@ -9591,8 +9618,11 @@ where
             // predicate here cannot drift from the unified wire boundary in
             // [`crate::retry::request_reached_wire`].
             let is_connection_error = match &result {
-                Err(grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
-                    kind.is_connect_class()
+                // A gateway-side egress denial dialed no backend, so it is not a
+                // connect-class failure even though its kind is (issue #7811;
+                // the H1/H2 native-gRPC loops apply the same exclusion).
+                Err(e @ grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                    kind.is_connect_class() && !crate::retry::grpc_error_is_egress_policy_denial(e)
                 }
                 Err(grpc_proxy::GrpcProxyError::BackendTimeout {
                     kind: grpc_proxy::GrpcTimeoutKind::Connect,

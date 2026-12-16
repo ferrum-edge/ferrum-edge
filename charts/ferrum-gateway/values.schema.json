@@ -302,6 +302,50 @@
         }
       }
     },
+    "gatewayApi": {
+      "type": "object",
+      "description": "Kubernetes Gateway API data-plane settings (mode=dp).",
+      "additionalProperties": false,
+      "properties": {
+        "secretReaderRbac": {
+          "type": "object",
+          "description": "Opt-in Role/RoleBinding granting this release's ServiceAccount get on Gateway listener certificate Secrets (issue #8061). Requires mode=dp and a release-owned ServiceAccount.",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "secrets": {
+              "type": "array",
+              "description": "One entry per namespace holding listener Secrets; each namespace at most once.",
+              "items": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "namespace": {
+                    "type": "string",
+                    "description": "Namespace of the Secrets. Empty means ferrumNamespace, the namespace this data plane serves (requires ferrumNamespace to be set).",
+                    "maxLength": 63,
+                    "pattern": "^([a-z0-9]([-a-z0-9]*[a-z0-9])?)?$"
+                  },
+                  "resourceNames": {
+                    "type": "array",
+                    "description": "Secret names to grant. Empty grants get on every Secret in the namespace.",
+                    "uniqueItems": true,
+                    "items": {
+                      "type": "string",
+                      "minLength": 1,
+                      "maxLength": 253,
+                      "pattern": "^[a-z0-9]([-a-z0-9.]*[a-z0-9])?$"
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "tls": {
       "type": "object",
       "description": "TLS Secret mounts. Equivalent complete cert/key SOURCE pairs supplied through env/extraEnv are also recognized for frontend, admin, and CP gRPC listener gating. cpGrpc applies only in cp mode; dpGrpc only in dp mode.",

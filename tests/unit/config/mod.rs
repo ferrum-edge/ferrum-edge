@@ -74,6 +74,7 @@ mod readme_license_tests;
 mod runtime_config_apply_tests;
 mod scheduled_scaling_tests;
 mod separate_listeners_tests;
+mod sidecar_cross_namespace_egress_workloads_tests;
 mod sidecar_egress_scope_identity_narrowing_tests;
 mod sidecar_inbound_same_pod_multi_service_tests;
 mod sidecar_ingress_bind_tests;

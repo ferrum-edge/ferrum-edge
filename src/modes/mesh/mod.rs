@@ -401,6 +401,17 @@ impl MeshTopology {
     fn requests_service_waypoint_l7_termination(self) -> bool {
         matches!(self, Self::ServiceWaypoint)
     }
+
+    /// Whether this topology routes to the Services its Sidecar egress admits
+    /// from other namespaces and so asks the control plane for their workloads
+    /// (`MeshSliceRequest::egress_admitted_workload_import`, issue #7859). Only
+    /// the two topologies that materialize outbound Service routes; their
+    /// imported routes claim only namespace-qualified hosts
+    /// (`mesh_outbound_service_hosts`).
+    #[inline]
+    fn requests_egress_admitted_workload_import(self) -> bool {
+        matches!(self, Self::Sidecar | Self::Ambient)
+    }
 }
 
 /// Control-protocol source for mesh runtime config.
@@ -1096,6 +1107,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
             labels: self.workload_labels.clone(),
             // Same `FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS` interval the xDS
             // client uses — the knob is protocol-agnostic failover/failback.
@@ -1153,6 +1167,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
             stream_channel_capacity: self.xds_stream_channel_capacity,
             primary_retry_secs: self.xds_primary_retry_secs,
             connect_timeout_seconds: self.xds_connect_timeout_seconds,
@@ -1623,6 +1640,9 @@ impl MeshRuntimeConfig {
             service_waypoint_l7_termination: self
                 .topology
                 .requests_service_waypoint_l7_termination(),
+            egress_admitted_workload_import: self
+                .topology
+                .requests_egress_admitted_workload_import(),
         }
     }
 
@@ -2245,6 +2265,23 @@ fn prepare_normalized_gateway_config_for_mesh(
             Some(records) => records,
             None => &[],
         };
+        // The bound-Service backing set, resolved once: it feeds both the
+        // ServiceWaypoint relay inventory and its NodeWaypoint next-hop index
+        // (issue #7780). Empty on every other topology.
+        let service_waypoint_backing = match runtime.topology {
+            MeshTopology::ServiceWaypoint => {
+                service_waypoint_backing_workloads(mesh_slice, runtime)
+            }
+            _ => Vec::new(),
+        };
+        // A NodeWaypoint-enrolled backing pod is reachable only through its
+        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
+        // to it over HBONE instead of dialing the pod (issue #7780). Built from
+        // the same backing set as the relay inventory; never admits anything.
+        let inbound_relay_node_waypoint_hops =
+            crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
+                service_waypoint_backing.iter().copied(),
+            );
         let (inbound_relay_destinations, admits_accepted_local_address) = match runtime.topology {
             // A `Sidecar` runs INSIDE the application pod's network namespace.
             // Every destination it may legitimately relay to is therefore the
@@ -2311,7 +2348,7 @@ fn prepare_normalized_gateway_config_for_mesh(
             // backing set from explicit binding evidence instead.
             MeshTopology::ServiceWaypoint => (
                 crate::modes::mesh::config::inbound_relay_destinations_from_workloads(
-                    service_waypoint_backing_workloads(mesh_slice, runtime),
+                    service_waypoint_backing.iter().copied(),
                 ),
                 false,
             ),
@@ -2375,6 +2412,7 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Default::default(),
         };
         mesh.inbound_relay_destinations = inbound_relay_destinations;
+        mesh.inbound_relay_node_waypoint_hops = inbound_relay_node_waypoint_hops;
         mesh.inbound_relay_admits_accepted_local_address = admits_accepted_local_address;
         mesh.inbound_relay_admits_loopback_namespace =
             matches!(runtime.topology, MeshTopology::Sidecar);
@@ -10684,6 +10722,23 @@ pub(crate) fn is_http_family_mesh_protocol(protocol: AppProtocol) -> bool {
     )
 }
 
+/// The hosts an outbound route to `service` claims on a slice of
+/// `slice_namespace`. The bare short name resolves to the client's own
+/// namespace (Kubernetes DNS search order), so a Service of another namespace
+/// (one a Sidecar egress import admits, issue #7859) claims only its
+/// namespace-qualified names and never captures a same-named local Service.
+fn mesh_outbound_service_hosts(
+    service: &crate::modes::mesh::config::MeshService,
+    slice_namespace: &str,
+    cluster_domain: &str,
+) -> Vec<String> {
+    let mut hosts = mesh_service_host_variants(&service.name, &service.namespace, cluster_domain);
+    if service.namespace != slice_namespace {
+        hosts.retain(|host| host != &service.name);
+    }
+    hosts
+}
+
 /// Host header variants a peer may use to reach a mesh service, in the form the
 /// router matches (the listener strips the port before routing): the bare
 /// service name (local-namespace short form) plus the `.ns`, `.ns.svc`, and
@@ -13270,9 +13325,9 @@ fn materialize_mesh_outbound_proxies(
                 mesh_outbound_upstream_id(&service.namespace, &service.name, service_port.port);
             let mut proxy = mesh_outbound_route_proxy(
                 &mesh_outbound_proxy_id(&service.namespace, &service.name, service_port.port),
-                mesh_service_host_variants(
-                    &service.name,
-                    &service.namespace,
+                mesh_outbound_service_hosts(
+                    service,
+                    &mesh_slice.namespace,
                     &runtime.cluster_domain,
                 ),
                 &service.namespace,

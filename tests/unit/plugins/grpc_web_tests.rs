@@ -2935,6 +2935,160 @@ fn final_trailer_reconciliation_is_bounded_for_binary_and_text() {
     assert!(live_payload.contains("request-id: mutated\r\n"));
 }
 
+/// #8060: the mesh-mTLS translated gRPC-Web reframe records the status its
+/// rebuilt trailer frame carries, as the direct gRPC and H3 bridge buffered
+/// reframes do (#7811). Before the fix the mesh path built the frame but
+/// recorded nothing, so logs and gRPC status metrics had no `grpc_status`.
+#[test]
+fn mesh_translated_reframe_records_the_trailer_frame_grpc_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, reconcile_mesh_translated_grpc_web_body_for_test,
+    };
+    use ferrum_edge::plugins::grpc_web::{
+        bridge_backend_trailer_provenance_for_frame, capture_bridged_trailer_split_for_policy,
+        promote_bridged_trailer_provenance,
+    };
+
+    let backend_trailers = HashMap::from([
+        ("grpc-status".to_string(), "5".to_string()),
+        ("grpc-message".to_string(), "missing".to_string()),
+    ]);
+    // What the sidecar mesh-mTLS dispatch hands back: trailer provenance on the
+    // internal bridge headers and the trailers folded into the header map.
+    let mut response_headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web".to_string(),
+    )]);
+    bridge_backend_trailer_provenance_for_frame(&mut response_headers, &backend_trailers);
+    response_headers.extend(backend_trailers.clone());
+    let split =
+        capture_bridged_trailer_split_for_policy(&response_headers).expect("bridged trailer split");
+
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    promote_bridged_trailer_provenance(&mut ctx.metadata, &mut response_headers);
+    assert!(!ctx.metadata.contains_key("grpc_status"));
+
+    // A body whose trailer frame does not match the reconciled trailers yet.
+    let mut body = vec![0x00, 0x00, 0x00, 0x00, 0x04];
+    body.extend_from_slice(b"pong");
+    body.extend(build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "0".to_string(),
+    )])));
+    let mut body = bytes::Bytes::from(body);
+    let mut response_status = 200u16;
+
+    let refused = reconcile_mesh_translated_grpc_web_body_for_test(
+        &mut ctx,
+        &mut response_status,
+        &mut body,
+        &mut response_headers,
+        split,
+    );
+    assert!(!refused, "an in-ceiling reframe is not a capacity terminal");
+    let payload = trailing_grpc_web_trailer_payload(&body);
+    assert!(
+        payload.contains("grpc-status: 5\r\n"),
+        "the client receives the backend status: {payload:?}"
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("5"),
+        "the recorded status must be the one in the client-visible trailer frame"
+    );
+    assert_eq!(
+        response_headers
+            .get("content-length")
+            .and_then(|value| value.parse::<usize>().ok()),
+        Some(body.len())
+    );
+}
+
+/// A response-phase plugin rejection replaces a response whose status the
+/// reframe already recorded (#8060): logs and metrics take the rejection's own
+/// status, never the replaced response's.
+#[tokio::test]
+async fn response_rejection_replaces_a_recorded_grpc_status() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, finalize_plugin_rejection_parts_for_test,
+    };
+
+    // A gRPC-Web error document: the status rides in the body's trailer frame.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    let frame = build_trailer_frame(&HashMap::from([
+        ("grpc-status".to_string(), "7".to_string()),
+        ("grpc-message".to_string(), "denied".to_string()),
+    ]));
+    let headers = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc-web+proto".to_string(),
+    )]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, frame, headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("7")
+    );
+
+    // The gRPC-Web writer strips a `grpc-status` header, so the body trailer
+    // frame the client receives wins over a header claiming success.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    let frame = build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "7".to_string(),
+    )]));
+    let headers = HashMap::from([
+        (
+            "content-type".to_string(),
+            "application/grpc-web+proto".to_string(),
+        ),
+        ("grpc-status".to_string(), "0".to_string()),
+    ]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, frame, headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("7")
+    );
+
+    // A trailers-only rejection carries the status in its headers.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    let headers = HashMap::from([
+        ("content-type".to_string(), "application/grpc".to_string()),
+        ("grpc-status".to_string(), "16".to_string()),
+        ("grpc-message".to_string(), "expired".to_string()),
+    ]);
+    finalize_plugin_rejection_parts_for_test(&[], &mut ctx, 200, Vec::new(), headers).await;
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("16")
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_message").map(String::as_str),
+        Some("expired")
+    );
+
+    // A rejection that names no gRPC status leaves none recorded rather than
+    // keeping the replaced response's success.
+    let mut ctx = create_grpc_web_context("application/grpc-web");
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    ctx.metadata
+        .insert("grpc_message".to_string(), "ok".to_string());
+    finalize_plugin_rejection_parts_for_test(
+        &[],
+        &mut ctx,
+        403,
+        br#"{"error":"blocked"}"#.to_vec(),
+        HashMap::new(),
+    )
+    .await;
+    assert!(!ctx.metadata.contains_key("grpc_status"));
+    assert!(!ctx.metadata.contains_key("grpc_message"));
+}
+
 /// Mesh-mTLS translated path must discard trailer-only names from initial
 /// headers after syncing the body trailer frame (H1/H2/H3 parity).
 #[test]

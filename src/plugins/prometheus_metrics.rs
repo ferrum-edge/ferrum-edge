@@ -3995,6 +3995,7 @@ impl MetricsRegistry {
         self.append_frontend_client_trust_prometheus(&mut output);
         self.append_gateway_trust_retirement_prometheus(&mut output);
         self.append_gateway_listener_status_prometheus(&mut output);
+        self.append_frontend_tls_withdrawn_listeners_prometheus(&mut output);
         self.append_k8s_controller_prometheus(&mut output);
         self.append_external_process_prometheus(&mut output);
         output
@@ -4138,6 +4139,23 @@ impl MetricsRegistry {
             output,
             &ns_label,
             crate::proxy::gateway_listener_status::global().map(|status| &**status),
+        );
+    }
+
+    /// Append the data plane's withdrawn Gateway listener gauge (issue #8061)
+    /// from live state. Kept off the render cache: a retry that restores a
+    /// listener must show on the next scrape, and the process-static atomics
+    /// it reads cannot invalidate the cache.
+    fn append_frontend_tls_withdrawn_listeners_prometheus(&self, output: &mut String) {
+        let ns_label = self
+            .namespace_label
+            .read()
+            .map(|label| label.clone())
+            .unwrap_or_default();
+        crate::grpc::frontend_tls_retry::render_withdrawn_listeners_prometheus(
+            output,
+            &ns_label,
+            crate::grpc::frontend_tls_retry::withdrawn_listener_gauge().snapshot(),
         );
     }
 
@@ -4426,7 +4444,7 @@ impl MetricsRegistry {
         // right after an admission-fence revocation.
         if !self.hbone_tunnel_revocation_counter.is_empty() {
             output.push_str(
-                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations.\n",
+                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations, or because the tunnel reached its authenticated-stream maximum lifetime.\n",
             );
             output.push_str("# TYPE ferrum_mesh_hbone_tunnel_revocations_total counter\n");
             for entry in self.hbone_tunnel_revocation_counter.iter() {
@@ -5174,6 +5192,7 @@ impl MetricsRegistry {
         self.append_frontend_client_trust_prometheus(&mut output);
         self.append_gateway_trust_retirement_prometheus(&mut output);
         self.append_gateway_listener_status_prometheus(&mut output);
+        self.append_frontend_tls_withdrawn_listeners_prometheus(&mut output);
         self.append_k8s_controller_prometheus(&mut output);
         self.append_external_process_prometheus(&mut output);
         output

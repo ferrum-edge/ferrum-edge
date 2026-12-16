@@ -9427,6 +9427,27 @@ pub mod _test_support {
         )
     }
 
+    /// The mesh-mTLS translated gRPC-Web buffered reconcile: syncs the body
+    /// trailer frame from the bridged backend trailers and records its
+    /// `grpc-status` (#8060). Returns `true` when a capacity terminal replaced
+    /// the body.
+    pub fn reconcile_mesh_translated_grpc_web_body_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        response_status: &mut u16,
+        response_body: &mut bytes::Bytes,
+        response_headers: &mut HashMap<String, String>,
+        split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    ) -> bool {
+        crate::proxy::reconcile_mesh_translated_grpc_web_body(
+            ctx,
+            response_status,
+            response_body,
+            response_headers,
+            split,
+            &[],
+        )
+    }
+
     /// Ceiling-bounded final trailer reconciliation (GHSA-pwcm-6rh8-f2gh).
     ///
     /// `Ok(None)` means the existing body already matched. `Ok(Some(bytes))` is a
@@ -14729,6 +14750,67 @@ pub mod _test_support {
             || tls_config,
         )
         .await
+    }
+
+    /// The native-H3 pool's streaming dispatch of an HTTP/1.1 or HTTP/2
+    /// client's `Incoming` upload, on the proxy's own backend or an explicit
+    /// `(host, port, policy_port)` target, with no lifetime bound: the
+    /// production entry points the H1/H2 frontend takes for a streamed upload
+    /// to a native-H3 backend.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn h3_pool_streaming_incoming_body_request_for_test<F>(
+        pool: &crate::http3::client::Http3ConnectionPool,
+        proxy: &crate::config::types::Proxy,
+        target: Option<(&str, u16, u16)>,
+        method: &str,
+        url: &str,
+        headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+        body: hyper::body::Incoming,
+        max_request_body_size: usize,
+        tls_config: F,
+    ) -> crate::http3::client::H3PoolResult<crate::http3::client::H3StreamingResponse>
+    where
+        F: std::future::Future<Output = Result<Arc<rustls::ClientConfig>, anyhow::Error>>,
+    {
+        let bytes_seen = Arc::new(AtomicU64::new(0));
+        let auth = crate::http3::client::H3Authorization::new(None, None);
+        match target {
+            Some((host, port, policy_port)) => {
+                pool.request_with_target_streaming_incoming_body_under_authorization(
+                    proxy,
+                    host,
+                    port,
+                    policy_port,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    false,
+                    max_request_body_size,
+                    bytes_seen,
+                    None,
+                    auth,
+                    || tls_config,
+                )
+                .await
+            }
+            None => {
+                pool.request_streaming_incoming_body_under_authorization(
+                    proxy,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    false,
+                    max_request_body_size,
+                    bytes_seen,
+                    None,
+                    auth,
+                    || tls_config,
+                )
+                .await
+            }
+        }
     }
 
     /// Open the production native-H3 backend's independently driven halves.
