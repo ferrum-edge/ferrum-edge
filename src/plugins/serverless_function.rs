@@ -1304,7 +1304,7 @@ impl ServerlessFunction {
                                 )
                             })?;
                     for (k, v) in &auth_headers {
-                        req_builder = req_builder.header(k.as_str(), v.as_str());
+                        req_builder = req_builder.header(k.as_str(), v.as_bytes());
                     }
                 }
             }
@@ -1778,7 +1778,7 @@ fn validate_aws_qualifier(qualifier: &str) -> Result<(), String> {
 /// credential, and the parsed value is marked sensitive so it is redacted
 /// anywhere a header map is rendered.
 fn credential_header_value(field: &str, value: &str) -> Result<HeaderValue, String> {
-    let mut header = HeaderValue::from_str(value)
+    let mut header = crate::util::http_headers::header_value_from_text(value)
         .map_err(|_| format!("serverless_function: `{field}` is not a valid HTTP header value"))?;
     header.set_sensitive(true);
     Ok(header)
@@ -2280,7 +2280,7 @@ impl ApiGatewayResponseHeaders {
                 "API Gateway response header name is not a valid HTTP field name",
             )
         })?;
-        let value = HeaderValue::from_str(value).map_err(|_| {
+        let value = crate::util::http_headers::header_value_from_text(value).map_err(|_| {
             invalid_api_gateway_response(
                 "API Gateway response header value is not a valid HTTP field value",
             )
@@ -3732,9 +3732,9 @@ fn build_native_grpc_terminate_response(
                 // already guarantees printable ASCII, so this cannot fire today
                 // — it is retained so a future change to the encoder fails
                 // closed here rather than silently dropping `grpc-message` at
-                // trailer construction, where `HeaderValue::from_str` errors are
+                // trailer construction, where `header_value_from_text` errors are
                 // discarded.
-                if HeaderValue::from_str(&encoded).is_err() {
+                if crate::util::http_headers::header_value_from_text(&encoded).is_err() {
                     return Err(invalid_grpc_terminate_response(
                         "gRPC terminate 'grpc_message' is not a valid HTTP field value",
                     ));
@@ -3889,7 +3889,7 @@ fn build_native_grpc_terminate_response(
                 )));
             }
             if !crate::plugins::grpc_web::is_valid_trailer_value(value)
-                || HeaderValue::from_str(value).is_err()
+                || crate::util::http_headers::header_value_from_text(value).is_err()
             {
                 return Err(invalid_grpc_terminate_response(format!(
                     "gRPC terminate trailer '{displayed_lower}' is not a valid gRPC ASCII value"
@@ -4451,7 +4451,7 @@ impl Plugin for ServerlessFunction {
                         let Ok(name) = HeaderName::from_bytes(key.as_bytes()) else {
                             continue;
                         };
-                        if HeaderValue::from_str(value).is_err() {
+                        if crate::util::http_headers::header_value_from_text(value).is_err() {
                             continue;
                         }
                         candidates.insert(name.as_str().to_string(), value.to_string());

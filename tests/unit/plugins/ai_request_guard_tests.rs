@@ -2806,11 +2806,12 @@ async fn test_required_metadata_fields_missing() {
 
 // ─── Framed gRPC bodies are skipped, not rejected ───────────────────────
 
-/// `application/grpc+json` matches `is_json_content_type` via its `+json`
-/// suffix, but the buffered body is gRPC wire framing (5-byte header + message),
-/// not a bare JSON document. The guard must Continue, not 400 it as malformed.
+/// `application/grpc+json` carries gRPC wire framing (5-byte header +
+/// message), not a bare JSON document. `before_proxy` does not parse it as one;
+/// it hands the request to the final hook, which validates the framing and
+/// evaluates every message.
 #[tokio::test]
-async fn grpc_plus_json_framed_body_skipped() {
+async fn grpc_plus_json_framed_body_is_deferred_to_frame_inspection() {
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4"]})).unwrap();
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
@@ -2818,30 +2819,32 @@ async fn grpc_plus_json_framed_body_skipped() {
         "content-type".to_string(),
         "application/grpc+json".to_string(),
     );
-    // 5-byte gRPC frame prefix (compression flag + 4-byte BE length) followed by
-    // a tiny JSON message. As a whole this is not parseable as a JSON document.
-    let mut framed = vec![0u8, 0, 0, 0, 2];
-    framed.extend_from_slice(b"{}");
-    // The frame happens to be valid UTF-8 here, so it would land in
-    // `request_body`; the old code would have parse-error 400'd it.
+    let framed = grpc_frames(&[br#"{"model":"gpt-4"}"#]);
     ctx.metadata.insert(
         "request_body".to_string(),
-        String::from_utf8_lossy(&framed).into_owned(),
+        String::from_utf8(framed.clone()).unwrap(),
     );
-    ctx.metadata
-        .insert("request_body_size_bytes".to_string(), "7".to_string());
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        framed.len().to_string(),
+    );
 
-    let mut headers = HashMap::new();
-    headers.insert(
-        "content-type".to_string(),
-        "application/grpc+json".to_string(),
-    );
-    let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+    let headers = grpc_json_headers();
+    let result = plugin.before_proxy(&mut ctx, &mut headers.clone()).await;
     assert_continue(result);
-    // No uninspectable-body bookkeeping should be recorded for skipped gRPC.
     assert!(
         !ctx.metadata
             .contains_key("ai_request_guard.uninspectable_body")
+    );
+    assert!(
+        ctx.metadata
+            .contains_key(plugin.final_inspection_marker_key()),
+        "a native gRPC +json request must reach the final-body frame inspection"
+    );
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, &framed)
+            .await,
     );
 }
 
@@ -2942,15 +2945,44 @@ async fn grpc_web_binary_content_type_skipped() {
 }
 
 #[tokio::test]
-async fn grpc_content_type_not_buffered() {
+async fn only_native_grpc_json_is_eagerly_buffered() {
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4"]})).unwrap();
+    for (content_type, buffered, prefix_sniffed) in [
+        ("application/grpc+json", true, false),
+        ("Application/GRPC+JSON; charset=utf-8", true, false),
+        ("application/grpc", false, true),
+        ("application/grpc+proto", false, true),
+        ("application/grpc; charset=utf-8", false, true),
+        ("multipart/form-data; boundary=x", false, false),
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert_eq!(
+            plugin.should_buffer_request_body(&ctx),
+            buffered,
+            "{content_type}: unexpected should_buffer_request_body"
+        );
+        assert_eq!(
+            plugin.sniffs_native_grpc_request_prefix(&ctx),
+            prefix_sniffed,
+            "{content_type}: unexpected sniffs_native_grpc_request_prefix"
+        );
+    }
+
+    // Once bounded prefix inspection proves a native gRPC body is not framed
+    // and buffers it, `should_buffer_request_body` returns true so the final
+    // hook runs over the buffered bytes.
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
-    ctx.headers.insert(
-        "content-type".to_string(),
-        "application/grpc+json".to_string(),
-    );
+    ctx.headers
+        .insert("content-type".to_string(), "application/grpc".to_string());
     assert!(!plugin.should_buffer_request_body(&ctx));
+    ctx.set_native_grpc_prefix_outcome(
+        ferrum_edge::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+    );
+    assert!(plugin.should_buffer_request_body(&ctx));
 }
 
 // ─── Compressed bodies are deferred in before_proxy, then fail closed ────
@@ -3375,8 +3407,10 @@ async fn compressed_body_buffered_for_final_inspection() {
 #[tokio::test]
 async fn untranslated_grpc_web_content_type_is_buffered() {
     // An untranslated gRPC-Web label is buffered and judged by its bytes (see
-    // `untranslated_grpc_web_label_body_is_judged_by_its_bytes`). Native gRPC,
-    // which a `grpc_web` translation stamps, stays unbuffered.
+    // `untranslated_grpc_web_label_body_is_judged_by_its_bytes`). Native
+    // protobuf gRPC (`application/grpc+proto`) stays unbuffered for streaming
+    // (bounded prefix inspection separates non-gRPC bodies without buffering
+    // genuine streams).
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4"]})).unwrap();
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
@@ -3387,7 +3421,13 @@ async fn untranslated_grpc_web_content_type_is_buffered() {
     assert!(plugin.should_buffer_request_body(&ctx));
     ctx.headers.insert(
         "content-type".to_string(),
-        "application/grpc+json".to_string(),
+        "application/grpc+proto".to_string(),
+    );
+    assert!(!plugin.should_buffer_request_body(&ctx));
+    assert!(plugin.sniffs_native_grpc_request_prefix(&ctx));
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/octet-stream".to_string(),
     );
     assert!(!plugin.should_buffer_request_body(&ctx));
 }
@@ -3452,11 +3492,26 @@ async fn final_hook_revalidates_after_grpc_content_type_relabel() {
         "content-type".to_string(),
         "application/grpc+json".to_string(),
     );
-    // The body is still JSON and violates policy; the relabeled header is not
-    // allowed to erase the original scope marker.
+    // The relabeled header cannot erase the scope: under the native gRPC
+    // `+json` label the backend reads frames, so a bare JSON body is refused
+    // as malformed framing.
     let body = json!({"model": "evil"}).to_string().into_bytes();
     let result = plugin
         .on_final_request_body_with_context(&mut ctx, &headers, &body)
+        .await;
+    assert_reject_error(result, 400, "Request body uninspectable");
+    assert_eq!(uninspectable_reason(&ctx), Some("malformed_grpc_frames"));
+
+    // Framed, the policy-violating message is still refused by policy.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.metadata.insert(
+        plugin.final_inspection_marker_key().to_string(),
+        "true".to_string(),
+    );
+    let framed = grpc_frames(&[&body]);
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, &framed)
         .await;
     assert_reject_error(result, 400, "Model not allowed");
     assert!(
@@ -5215,7 +5270,7 @@ async fn json_bodies_under_non_json_content_types_are_still_evaluated() {
 #[tokio::test]
 async fn non_json_bodies_under_non_json_content_types_pass_through() {
     let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4o-mini"]})).unwrap();
-    for raw in ["hello world", "model=o3&prompt=hi", "[\"o3\"]", ""] {
+    for raw in ["hello world", "model=o3&prompt=hi", "2024 report", ""] {
         let (mut ctx, mut headers) = make_raw_post_ctx(raw, Some("text/plain"));
         assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
         assert!(
@@ -5225,7 +5280,8 @@ async fn non_json_bodies_under_non_json_content_types_pass_through() {
         );
     }
 
-    // A non-UTF-8 sniffed body (no `request_body` view) is not claimed.
+    // A non-UTF-8 sniffed body (no `request_body` view) is judged by the final
+    // hook over its exact bytes; a binary upload passes there.
     let mut ctx = create_test_context();
     ctx.method = "POST".to_string();
     ctx.metadata
@@ -5233,6 +5289,12 @@ async fn non_json_bodies_under_non_json_content_types_pass_through() {
     let mut headers = HashMap::new();
     headers.insert("content-type".to_string(), "text/plain".to_string());
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, b"\xFF\xD8\xFF\xE0")
+            .await,
+    );
+    assert_eq!(uninspectable_reason(&ctx), None);
 
     // Opaque uploads and compressed non-JSON-labelled bodies are the documented
     // residual and pass through.
@@ -5786,5 +5848,991 @@ async fn zero_max_choices_refuses_implicit_and_explicit_single_completions() {
         let mut ctx = make_post_ctx(&body);
         let mut headers = make_post_headers();
         assert_continue(one.before_proxy(&mut ctx, &mut headers).await);
+    }
+}
+
+// ─── Shared JSON sniff and native gRPC `+json` frames ────────────────────
+
+/// Native gRPC length-prefixed frames, one uncompressed DATA frame per message.
+fn grpc_frames(messages: &[&[u8]]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for message in messages {
+        body.push(0x00);
+        body.extend_from_slice(&u32::try_from(message.len()).unwrap().to_be_bytes());
+        body.extend_from_slice(message);
+    }
+    body
+}
+
+fn grpc_json_headers() -> HashMap<String, String> {
+    HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
+    )])
+}
+
+/// Drive a native gRPC `+json` body through `before_proxy` and the final hook,
+/// returning the final-hook verdict and the context.
+async fn grpc_json_final_decision(
+    plugin: &AiRequestGuard,
+    body: &[u8],
+) -> (PluginResult, ferrum_edge::plugins::RequestContext) {
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = grpc_json_headers();
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        body.len().to_string(),
+    );
+    if let Ok(text) = std::str::from_utf8(body) {
+        ctx.metadata
+            .insert("request_body".to_string(), text.to_string());
+    }
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, body)
+        .await;
+    (result, ctx)
+}
+
+fn utf16le(text: &str) -> Vec<u8> {
+    text.encode_utf16().flat_map(u16::to_le_bytes).collect()
+}
+
+/// A body that may be a JSON document to a lenient decoder (NUL bytes or
+/// Unicode whitespace ahead of it, a comment, UTF-16 code units, a non-strict
+/// literal) is judged exactly like a declared JSON body under every non-JSON
+/// label: the strict parse refuses it, so it fails closed.
+#[tokio::test]
+async fn lenient_json_shapes_under_non_json_labels_fail_closed() {
+    let plugin = AiRequestGuard::new(&json!({"allowed_models": ["gpt-4o-mini"]})).unwrap();
+    let document = r#"{"model":"o3","messages":[{"role":"user","content":"hi"}]}"#;
+    let mut bodies: Vec<String> = vec![
+        format!("\u{0}{document}"),
+        format!("\u{0}\u{0}\u{0}\u{0} {document}"),
+        format!("\u{0}\u{a0}{document}"),
+        format!("\u{a0}{document}"),
+        format!("\u{3000}{document}"),
+        format!("/* note */{document}"),
+        r#"{"model":"o3","temperature":NaN}"#.to_string(),
+        format!("[{document},]"),
+    ];
+    // UTF-16LE of an ASCII document is valid UTF-8 (ASCII bytes and NULs), as
+    // is the same document led by U+3000 (`00 30 7B 00 ...`) or U+2028.
+    for lead in ["", "\u{3000}", "\u{2028}", "\u{205f}"] {
+        bodies.push(String::from_utf8(utf16le(&format!("{lead}{document}"))).unwrap());
+    }
+    for content_type in [None, Some("text/plain"), Some("application/grpc-web+json")] {
+        for body in &bodies {
+            let (mut ctx, mut headers) = make_raw_post_ctx(body, content_type);
+            assert_reject_error(
+                plugin.before_proxy(&mut ctx, &mut headers).await,
+                400,
+                "Request body uninspectable",
+            );
+            assert_eq!(
+                uninspectable_reason(&ctx),
+                Some("malformed_json"),
+                "{content_type:?} {body:?}"
+            );
+        }
+    }
+
+    // A sniffed root array is a JSON document too, and is evaluated like one.
+    let (mut ctx, mut headers) = make_raw_post_ctx("[\"o3\"]", Some("text/plain"));
+    let sniffed = plugin.before_proxy(&mut ctx, &mut headers).await;
+    let (mut declared_ctx, mut declared_headers) =
+        make_raw_post_ctx("[\"o3\"]", Some("application/json"));
+    let declared = plugin
+        .before_proxy(&mut declared_ctx, &mut declared_headers)
+        .await;
+    assert_eq!(format!("{sniffed:?}"), format!("{declared:?}"));
+}
+
+/// A sniffed body that is not UTF-8 has no text view in `before_proxy`. The
+/// final hook judges its exact bytes: a possible JSON document (UTF-16 with a
+/// BOM, UTF-16 led by U+00A0 / U+0085) fails closed as `non_utf8_body`, while
+/// a binary upload passes.
+#[tokio::test]
+async fn non_utf8_sniffed_json_fails_closed_in_the_final_hook() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["o3"]})).unwrap();
+    let document = r#"{"model":"o3","messages":[]}"#;
+    let mut with_bom = vec![0xFF, 0xFE];
+    with_bom.extend(utf16le(document));
+    let wide_bodies = [
+        with_bom,
+        utf16le(&format!("\u{a0}{document}")),
+        utf16le(&format!("\u{85}{document}")),
+        utf16le(&format!("\u{1680}{document}")),
+    ];
+    for content_type in [None, Some("text/plain")] {
+        for body in &wide_bodies {
+            assert!(std::str::from_utf8(body).is_err());
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                body.len().to_string(),
+            );
+            let mut headers = HashMap::new();
+            if let Some(content_type) = content_type {
+                headers.insert("content-type".to_string(), content_type.to_string());
+            }
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_reject_error(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, body)
+                    .await,
+                400,
+                "Request body uninspectable",
+            );
+            assert_eq!(uninspectable_reason(&ctx), Some("non_utf8_body"));
+        }
+    }
+
+    // A binary upload under a non-JSON label still passes.
+    for body in [
+        &b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR\xff"[..],
+        b"\xFF\xD8\xFF\xE0\x00\x10JFIF\x00\xff",
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body_size_bytes".to_string(),
+            body.len().to_string(),
+        );
+        let mut headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_continue(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, body)
+                .await,
+        );
+        assert_eq!(uninspectable_reason(&ctx), None);
+    }
+
+    // The compatibility opt-out records the reason and forwards.
+    let lenient = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        wide_bodies[0].len().to_string(),
+    );
+    let mut headers = HashMap::new();
+    assert_continue(lenient.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        lenient
+            .on_final_request_body_with_context(&mut ctx, &headers, &wide_bodies[0])
+            .await,
+    );
+    assert_eq!(uninspectable_reason(&ctx), Some("non_utf8_body"));
+}
+
+/// Under a native `+json` gRPC label the body must be a complete sequence of
+/// uncompressed gRPC DATA frames. A bare JSON document under the label (which
+/// an `application/*+json` backend would read as the prompt), truncated or
+/// padded framing, and a trailer flag are refused as malformed framing; a
+/// compressed message cannot be inspected and is refused too.
+#[tokio::test]
+async fn native_grpc_json_requires_complete_uncompressed_frames() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+    let mut padded = grpc_frames(&[allowed]);
+    padded.push(b' ');
+    let mut trailer = grpc_frames(&[allowed]);
+    trailer[0] = 0x80;
+    let mut compressed = grpc_frames(&[allowed]);
+    compressed[0] = 0x01;
+    let mut overlong = grpc_frames(&[allowed]);
+    overlong.truncate(overlong.len() - 1);
+
+    for (body, reason) in [
+        (
+            br#"{"model":"evil","messages":[]}"#.to_vec(),
+            "malformed_grpc_frames",
+        ),
+        (allowed.to_vec(), "malformed_grpc_frames"),
+        (vec![0x00, 0x00, 0x00], "malformed_grpc_frames"),
+        (padded, "malformed_grpc_frames"),
+        (overlong, "malformed_grpc_frames"),
+        (trailer, "malformed_grpc_frames"),
+        (compressed, "compressed_grpc_message"),
+    ] {
+        let (result, ctx) = grpc_json_final_decision(&plugin, &body).await;
+        assert_reject_error(result, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some(reason), "{body:?}");
+    }
+
+    // The compatibility opt-out forwards malformed framing with the reason.
+    let lenient = AiRequestGuard::new(&json!({
+        "blocked_models": ["evil"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let (result, ctx) =
+        grpc_json_final_decision(&lenient, br#"{"model":"evil","messages":[]}"#).await;
+    assert_continue(result);
+    assert_eq!(uninspectable_reason(&ctx), Some("malformed_grpc_frames"));
+}
+
+/// Every message of a framed native `+json` request is one JSON request and is
+/// held to the guard's policies.
+#[tokio::test]
+async fn native_grpc_json_messages_are_each_evaluated() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+    let blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+
+    let (result, _) = grpc_json_final_decision(&plugin, &grpc_frames(&[allowed])).await;
+    assert_continue(result);
+    let (result, _) = grpc_json_final_decision(&plugin, &grpc_frames(&[allowed, allowed])).await;
+    assert_continue(result);
+    let (result, _) = grpc_json_final_decision(&plugin, &[]).await;
+    assert_continue(result);
+
+    let (result, _) = grpc_json_final_decision(&plugin, &grpc_frames(&[blocked])).await;
+    assert_reject_error(result, 400, "Model not allowed");
+    let (result, _) = grpc_json_final_decision(&plugin, &grpc_frames(&[allowed, blocked])).await;
+    assert_reject_error(result, 400, "Model not allowed");
+
+    let (result, ctx) = grpc_json_final_decision(&plugin, &grpc_frames(&[b"not json"])).await;
+    assert_reject_error(result, 400, "Request body uninspectable");
+    assert_eq!(uninspectable_reason(&ctx), Some("malformed_json"));
+    let (result, ctx) = grpc_json_final_decision(
+        &plugin,
+        &grpc_frames(&[br#"{"model":"evil","model":"gpt-4"}"#]),
+    )
+    .await;
+    assert_reject_error(result, 400, "Request body uninspectable");
+    assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
+
+    // The label is matched case-insensitively and with parameters, as a
+    // `grpc_web` translation or a client may spell it. (This drives the hook
+    // directly; it does not exercise the translation itself.)
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([(
+        "content-type".to_string(),
+        "Application/GRPC+JSON; charset=utf-8".to_string(),
+    )]);
+    let body = grpc_frames(&[blocked]);
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, &body)
+            .await,
+        400,
+        "Model not allowed",
+    );
+}
+
+/// The final hook cannot rewrite frames, so a message that `clamp` or
+/// `default_max_tokens` would have to rewrite is refused, and the body
+/// transform never touches a framed body.
+#[tokio::test]
+async fn native_grpc_json_token_rewrites_are_refused_not_applied() {
+    let clamp = AiRequestGuard::new(&json!({
+        "max_tokens_limit": 100,
+        "enforce_max_tokens": "clamp"
+    }))
+    .unwrap();
+    let over: &[u8] = br#"{"model":"m","messages":[],"max_tokens":5000}"#;
+    let (result, _) = grpc_json_final_decision(&clamp, &grpc_frames(&[over])).await;
+    assert_reject_error(
+        result,
+        400,
+        "max_tokens exceeds limit after request transforms",
+    );
+    let (result, _) = grpc_json_final_decision(
+        &clamp,
+        &grpc_frames(&[br#"{"model":"m","messages":[],"max_tokens":50}"#]),
+    )
+    .await;
+    assert_continue(result);
+
+    let defaulted = AiRequestGuard::new(&json!({"default_max_tokens": 64})).unwrap();
+    let (result, _) = grpc_json_final_decision(
+        &defaulted,
+        &grpc_frames(&[br#"{"model":"m","messages":[]}"#]),
+    )
+    .await;
+    assert_reject_error(
+        result,
+        400,
+        "Missing output token cap after request transforms",
+    );
+
+    // The body transform leaves a framed body alone even with the scope set.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = grpc_json_headers();
+    assert_continue(clamp.before_proxy(&mut ctx, &mut headers).await);
+    assert!(
+        clamp
+            .transform_request_body_with_context(
+                &mut ctx,
+                &grpc_frames(&[over]),
+                Some("application/grpc+json"),
+                &headers,
+            )
+            .await
+            .is_none()
+    );
+}
+
+/// Build a valid protobuf message `{string uri = 1; bool a = 2; int32 b = 3}`
+/// of exact serialized length `target_len`, with `prefix` opening `uri`.
+fn protobuf_uri_message(prefix: &str, target_len: usize) -> Vec<u8> {
+    let tail = [0x10u8, 0x01, 0x18, 0x07];
+    let header_len = if target_len - tail.len() - 2 < 128 {
+        2
+    } else {
+        3
+    };
+    let str_len = target_len - tail.len() - header_len;
+    assert!(str_len >= prefix.len());
+    let mut payload = Vec::with_capacity(target_len);
+    payload.push(0x0A);
+    if str_len < 128 {
+        payload.push(str_len as u8);
+    } else {
+        payload.push(((str_len & 0x7F) as u8) | 0x80);
+        payload.push((str_len >> 7) as u8);
+    }
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.resize(header_len + str_len, b'x');
+    payload.extend_from_slice(&tail);
+    assert_eq!(payload.len(), target_len);
+    payload
+}
+
+/// Native gRPC without a `+json` subtype (`application/grpc`,
+/// `application/grpc+proto`) stays unbuffered for valid streams while non-gRPC
+/// bodies (bare JSON, whitespace/BOM-led JSON, UTF-16LE/BE JSON) are inspected
+/// as JSON (or refused per `fail_on_uninspectable_body`), broken non-JSON
+/// frames fail closed as `malformed_grpc_frames`, and genuine protobuf frames
+/// — including 123-byte `gs://` and other `{`/`[`-length frames — pass
+/// untouched.
+#[tokio::test]
+async fn native_protobuf_grpc_requires_valid_frames() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+    let bare_json = br#"{"model":"evil","messages":[]}"#;
+    let ws_json = br#"   {"model":"evil","messages":[]}"#;
+    let bom_json = b"\xEF\xBB\xBF{\"model\":\"evil\",\"messages\":[]}";
+    let utf16le_json: Vec<u8> =
+        r#"{"model":"evil"}"#.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16be_json: Vec<u8> =
+        r#"{"model":"evil"}"#.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    let utf16le_bom_json: Vec<u8> = "\u{FEFF}{\"model\":\"evil\"}"
+        .encode_utf16()
+        .flat_map(u16::to_le_bytes)
+        .collect();
+    let utf16be_bom_json: Vec<u8> = "\u{FEFF}{\"model\":\"evil\"}"
+        .encode_utf16()
+        .flat_map(u16::to_be_bytes)
+        .collect();
+
+    for content_type in ["application/grpc", "application/grpc+proto"] {
+        // Streaming native gRPC does NOT stage `final_inspection_marker` in
+        // `before_proxy`, so the proxy does not switch to full buffering.
+        let mut streaming_ctx = create_test_context();
+        streaming_ctx.method = "POST".to_string();
+        streaming_ctx
+            .headers
+            .insert("content-type".to_string(), content_type.to_string());
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert!(!plugin.should_buffer_request_body(&streaming_ctx));
+        assert_continue(plugin.before_proxy(&mut streaming_ctx, &mut headers).await);
+        assert!(
+            !streaming_ctx
+                .metadata
+                .contains_key(plugin.final_inspection_marker_key()),
+            "{content_type}: streaming native gRPC must not force full buffering"
+        );
+        assert!(!plugin.should_buffer_request_body(&streaming_ctx));
+
+        // Bare JSON and whitespace-led JSON buffered by prefix inspection are
+        // evaluated as JSON in `before_proxy` and rejected by policy.
+        for (label, json_body) in [
+            ("bare JSON", bare_json.as_slice()),
+            ("whitespace JSON", ws_json.as_slice()),
+        ] {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.set_native_grpc_prefix_outcome(
+                ferrum_edge::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+            );
+            ctx.metadata.insert(
+                "request_body".to_string(),
+                String::from_utf8_lossy(json_body).into_owned(),
+            );
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                json_body.len().to_string(),
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            assert_reject_error(
+                plugin.before_proxy(&mut ctx, &mut headers).await,
+                400,
+                "Model not allowed",
+            );
+
+            // Direct final-hook evaluation on a buffered body enforces the same policy.
+            let mut final_ctx = create_test_context();
+            final_ctx.method = "POST".to_string();
+            assert_reject_error(
+                plugin
+                    .on_final_request_body_with_context(&mut final_ctx, &headers, json_body)
+                    .await,
+                400,
+                "Model not allowed",
+            );
+            let _ = label;
+        }
+
+        // BOM-led JSON under native gRPC fails closed as `malformed_json`.
+        {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.set_native_grpc_prefix_outcome(
+                ferrum_edge::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+            );
+            ctx.metadata.insert(
+                "request_body".to_string(),
+                String::from_utf8(bom_json.to_vec()).unwrap(),
+            );
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                bom_json.len().to_string(),
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            assert_reject_error(
+                plugin.before_proxy(&mut ctx, &mut headers).await,
+                400,
+                "Request body uninspectable",
+            );
+            assert_eq!(uninspectable_reason(&ctx), Some("malformed_json"));
+        }
+
+        // UTF-16LE and UTF-16BE JSON buffered by prefix inspection fail closed:
+        // BOM-less ASCII-only wide JSON is valid UTF-8 with embedded NULs
+        // (`malformed_json`), while BOM-prefixed wide JSON is non-UTF-8
+        // (`non_utf8_body`).
+        for (label, wide_body, expected_reason) in [
+            ("UTF-16LE", &utf16le_json, "malformed_json"),
+            ("UTF-16BE", &utf16be_json, "malformed_json"),
+            ("UTF-16LE+BOM", &utf16le_bom_json, "non_utf8_body"),
+            ("UTF-16BE+BOM", &utf16be_bom_json, "non_utf8_body"),
+        ] {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.set_native_grpc_prefix_outcome(
+                ferrum_edge::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+            );
+            if let Ok(text) = std::str::from_utf8(wide_body) {
+                ctx.metadata
+                    .insert("request_body".to_string(), text.to_string());
+            }
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                wide_body.len().to_string(),
+            );
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            let before = plugin.before_proxy(&mut ctx, &mut headers).await;
+            if matches!(before, PluginResult::Continue) {
+                assert_reject_error(
+                    plugin
+                        .on_final_request_body_with_context(&mut ctx, &headers, wide_body)
+                        .await,
+                    400,
+                    "Request body uninspectable",
+                );
+            } else {
+                assert_reject_error(before, 400, "Request body uninspectable");
+            }
+            assert_eq!(
+                uninspectable_reason(&ctx),
+                Some(expected_reason),
+                "{content_type} / {label}"
+            );
+        }
+
+        // Broken non-JSON framing (truncated, padded, trailer flag, unknown
+        // flag) fails closed as `malformed_grpc_frames`.
+        for (label, bad_body) in [
+            ("truncated header", b"\x00\x00\x00".as_slice()),
+            (
+                "truncated payload",
+                b"\x00\x00\x00\x00\x05\x08\x01".as_slice(),
+            ),
+            (
+                "trailing byte",
+                b"\x00\x00\x00\x00\x02\x08\x01\xff".as_slice(),
+            ),
+            ("trailer flag", b"\x80\x00\x00\x00\x02\x08\x01".as_slice()),
+            ("unknown flag", b"\x02\x00\x00\x00\x02\x08\x01".as_slice()),
+        ] {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_reject_error(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, bad_body)
+                    .await,
+                400,
+                "Request body uninspectable",
+            );
+            assert_eq!(
+                uninspectable_reason(&ctx),
+                Some("malformed_grpc_frames"),
+                "{content_type} / {label}"
+            );
+        }
+
+        // HTTP `Content-Encoding` fails closed as `compressed_body`.
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        let mut headers = HashMap::from([
+            ("content-type".to_string(), content_type.to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ]);
+        assert_reject_error(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(uninspectable_reason(&ctx), Some("compressed_body"));
+
+        // A single 32-byte frame (`00 00 00 00 20` = NULs + space) wrapping a
+        // complete JSON object strictly decodes as JSON after leading NULs and
+        // fails closed (both via prefix outcome and final hook).
+        let padded_json = br#"{"model":"evil","pad":"1234567"}"#;
+        assert_eq!(padded_json.len(), 32);
+        let framed_json = grpc_frames(&[padded_json]);
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_reject_error(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, &framed_json)
+                .await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(uninspectable_reason(&ctx), Some("malformed_json"));
+
+        let mut prefix_strict_ctx = create_test_context();
+        prefix_strict_ctx.method = "POST".to_string();
+        prefix_strict_ctx.set_native_grpc_prefix_outcome(
+            ferrum_edge::plugins::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8: true },
+        );
+        assert_reject_error(
+            plugin
+                .before_proxy(&mut prefix_strict_ctx, &mut headers)
+                .await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(
+            uninspectable_reason(&prefix_strict_ctx),
+            Some("malformed_json")
+        );
+
+        // Genuine protobuf frames — including the 123-byte `gs://` message
+        // (`00 00 00 00 7B` + `0A 75 "gs://..."`) and other `{`/`[`-length
+        // messages with colon- or comma-bearing strings — pass untouched.
+        let gs_123 = grpc_frames(&[&protobuf_uri_message("gs://bucket/object", 123)]);
+        let kv_123 = grpc_frames(&[&protobuf_uri_message("key:value", 123)]);
+        let time_123 = grpc_frames(&[&protobuf_uri_message("12:30", 123)]);
+        let comma_91 = grpc_frames(&[&protobuf_uri_message("alpha,beta,gamma", 91)]);
+        let big_brace = grpc_frames(&[&protobuf_uri_message("https://example.com:443/a", 0x7B00)]);
+        let big_bracket = grpc_frames(&[&protobuf_uri_message("1,2,3", 0x5B00)]);
+        for valid_body in [
+            b"".as_slice(),
+            b"\x00\x00\x00\x00\x02\x08\x01".as_slice(),
+            b"\x01\x00\x00\x00\x02\x78\x9c".as_slice(),
+            b"\x00\x00\x00\x00\x02\x08\x01\x00\x00\x00\x00\x03\x12\x01a".as_slice(),
+            gs_123.as_slice(),
+            kv_123.as_slice(),
+            time_123.as_slice(),
+            comma_91.as_slice(),
+            big_brace.as_slice(),
+            big_bracket.as_slice(),
+        ] {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            let mut headers =
+                HashMap::from([("content-type".to_string(), content_type.to_string())]);
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_continue(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, valid_body)
+                    .await,
+            );
+            assert!(
+                !ctx.metadata
+                    .contains_key("ai_request_guard.uninspectable_body"),
+                "{content_type}: valid protobuf frames must not be uninspectable (len={})",
+                valid_body.len()
+            );
+        }
+    }
+
+    // Compatibility mode still rejects bare JSON violating a policy (normal
+    // JSON inspection), while allowing broken non-JSON framing with reason
+    // metadata recorded.
+    let lenient = AiRequestGuard::new(&json!({
+        "blocked_models": ["evil"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert_continue(lenient.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject_error(
+        lenient
+            .on_final_request_body_with_context(&mut ctx, &headers, bare_json)
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    let mut broken_ctx = create_test_context();
+    broken_ctx.method = "POST".to_string();
+    assert_continue(lenient.before_proxy(&mut broken_ctx, &mut headers).await);
+    assert_continue(
+        lenient
+            .on_final_request_body_with_context(
+                &mut broken_ctx,
+                &headers,
+                b"\x02\x00\x00\x00\x02\x08\x01",
+            )
+            .await,
+    );
+    assert_eq!(
+        uninspectable_reason(&broken_ctx),
+        Some("malformed_grpc_frames")
+    );
+
+    // Body transforms never touch a framed protobuf request.
+    let clamp = AiRequestGuard::new(&json!({"default_max_tokens": 64})).unwrap();
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert_continue(clamp.before_proxy(&mut ctx, &mut headers).await);
+    assert!(
+        clamp
+            .transform_request_body_with_context(
+                &mut ctx,
+                b"\x00\x00\x00\x00\x02\x08\x01",
+                Some("application/grpc"),
+                &headers,
+            )
+            .await
+            .is_none()
+    );
+}
+
+/// With the compatibility opt-out, a compressed or unreadable message whose
+/// frame boundaries are known is skipped, and the messages after it are still
+/// held to the policies.
+#[tokio::test]
+async fn native_grpc_json_compatibility_mode_still_evaluates_later_messages() {
+    let lenient = AiRequestGuard::new(&json!({
+        "blocked_models": ["evil"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+    let blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+
+    let mut compressed_then_blocked = grpc_frames(&[allowed, blocked]);
+    compressed_then_blocked[0] = 0x01;
+    let (result, _) = grpc_json_final_decision(&lenient, &compressed_then_blocked).await;
+    assert_reject_error(result, 400, "Model not allowed");
+
+    let (result, _) =
+        grpc_json_final_decision(&lenient, &grpc_frames(&[b"not json", blocked])).await;
+    assert_reject_error(result, 400, "Model not allowed");
+
+    let mut compressed_then_allowed = grpc_frames(&[allowed, allowed]);
+    compressed_then_allowed[0] = 0x01;
+    let (result, ctx) = grpc_json_final_decision(&lenient, &compressed_then_allowed).await;
+    assert_continue(result);
+    assert_eq!(uninspectable_reason(&ctx), Some("compressed_grpc_message"));
+}
+
+/// A native gRPC `+json` label written after `before_proxy` saw another label
+/// (a later header rewrite) is still frame-validated and evaluated in the
+/// final hook, because the backend reads the frames as JSON requests.
+#[tokio::test]
+async fn native_grpc_json_label_written_after_before_proxy_is_inspected() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+    let blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+    let allowed: &[u8] = br#"{"model":"gpt-4","messages":[]}"#;
+
+    for (final_body, expect_reject) in [
+        (grpc_frames(&[blocked]), true),
+        (grpc_frames(&[allowed]), false),
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        let mut client_headers =
+            HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut client_headers).await);
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &grpc_json_headers(), &final_body)
+            .await;
+        if expect_reject {
+            assert_reject_error(result, 400, "Model not allowed");
+        } else {
+            assert_continue(result);
+        }
+    }
+
+    // Protobuf gRPC that stays protobuf is still out of scope.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, b"\x00\x00\x00\x00\x02\x08\x01")
+            .await,
+    );
+}
+
+/// The final native gRPC `+json` label decides the body's reading whatever
+/// `before_proxy` staged for the client's label, and a staged inspection keeps
+/// the body buffered when a later header rewrite changes the label.
+#[tokio::test]
+async fn final_grpc_json_label_overrides_the_staged_scope() {
+    let plugin = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+
+    // A frame whose 128-byte length makes the body non-UTF-8 under text/plain.
+    let mut blocked = br#"{"model":"evil","messages":[],"pad":""#.to_vec();
+    while blocked.len() < 126 {
+        blocked.push(b'x');
+    }
+    blocked.extend_from_slice(br#""}"#);
+    assert_eq!(blocked.len(), 128);
+    let framed = grpc_frames(&[&blocked]);
+    assert!(std::str::from_utf8(&framed).is_err());
+
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "text/plain".to_string())]);
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        framed.len().to_string(),
+    );
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert!(
+        ctx.metadata
+            .contains_key(plugin.final_inspection_marker_key())
+    );
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &grpc_json_headers(), &framed)
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    // A declared JSON body the guard admitted, relabelled as native gRPC
+    // `+json` with framed contents, is judged as frames.
+    let allowed = r#"{"model":"gpt-4","messages":[]}"#;
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        allowed.len().to_string(),
+    );
+    ctx.metadata
+        .insert("request_body".to_string(), allowed.to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    let small_blocked: &[u8] = br#"{"model":"evil","messages":[]}"#;
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &grpc_json_headers(),
+                &grpc_frames(&[small_blocked]),
+            )
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    // Staged inspection keeps buffering even if a later header rewrite changes
+    // the label to an opaque upload type, and a relabel from `+json` to
+    // `application/grpc` keeps `+json` message evaluation intact.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = grpc_json_headers();
+    ctx.headers = headers.clone();
+    assert!(plugin.should_buffer_request_body(&ctx));
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    ctx.headers = HashMap::from([(
+        "content-type".to_string(),
+        "multipart/form-data; boundary=x".to_string(),
+    )]);
+    assert!(plugin.should_buffer_request_body(&ctx));
+    let protobuf_headers =
+        HashMap::from([("content-type".to_string(), "application/grpc".to_string())]);
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &protobuf_headers,
+                &grpc_frames(&[small_blocked]),
+            )
+            .await,
+        400,
+        "Model not allowed",
+    );
+
+    // Relabelling an admitted JSON POST to `application/grpc` keeps JSON
+    // policy revalidation instead of downgrading to frame-only validation.
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    let mut headers = HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    ctx.headers = headers.clone();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        allowed.len().to_string(),
+    );
+    ctx.metadata
+        .insert("request_body".to_string(), allowed.to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject_error(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &protobuf_headers, small_blocked)
+            .await,
+        400,
+        "Model not allowed",
+    );
+}
+
+/// Translated gRPC-Web requests (both text and binary modes) must skip the
+/// native wire-prefix peek and stay on the buffered final-hook marker path so
+/// `grpc_web` decodes base64 text envelopes before `ai_request_guard` inspects
+/// the decoded body.
+#[tokio::test]
+async fn translated_grpc_web_skips_native_prefix_peek_and_uses_final_hook() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ferrum_edge::plugins::grpc_web::GrpcWebPlugin;
+
+    let grpc_web = GrpcWebPlugin::new(&json!({})).unwrap();
+    let guard = AiRequestGuard::new(&json!({"blocked_models": ["evil"]})).unwrap();
+
+    // 128-byte valid gRPC frame whose bytes (after leading NULs) strictly
+    // decode as a complete JSON object: `00 00 00 00 7b` (`{`, len=123) + 123
+    // bytes closing the object.
+    let mut framed_json = vec![0x00, 0x00, 0x00, 0x00, b'{'];
+    let json_tail_prefix = br#""model":"evil","pad":""#;
+    framed_json.extend_from_slice(json_tail_prefix);
+    while framed_json.len() < 5 + 123 - 2 {
+        framed_json.push(b'a');
+    }
+    framed_json.extend_from_slice(br#""}"#);
+    assert_eq!(framed_json.len(), 5 + 123);
+
+    let benign_proto = b"\x00\x00\x00\x00\x05hello".to_vec();
+
+    for (content_type, is_text) in [
+        ("application/grpc-web-text", true),
+        ("application/grpc-web-text+proto", true),
+        ("application/grpc-web", false),
+        ("application/grpc-web+proto", false),
+    ] {
+        for (label, raw_native, expect_reject) in [
+            ("benign protobuf", benign_proto.as_slice(), false),
+            ("framed strict JSON", framed_json.as_slice(), true),
+        ] {
+            let wire = if is_text {
+                BASE64.encode(raw_native).into_bytes()
+            } else {
+                raw_native.to_vec()
+            };
+
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.headers
+                .insert("content-type".to_string(), content_type.to_string());
+
+            // 1. `grpc_web::on_request_received` relabels to `application/grpc*`.
+            assert_continue(grpc_web.on_request_received(&mut ctx).await);
+            assert!(
+                !guard.sniffs_native_grpc_request_prefix(&ctx),
+                "{content_type} ({label}): translated gRPC-Web must never trigger native prefix peek"
+            );
+            assert!(
+                guard.should_buffer_request_body(&ctx),
+                "{content_type} ({label}): translated gRPC-Web must stay buffered for final hook"
+            );
+
+            // 2. `before_proxy`: `grpc_web` marks translation; `ai_request_guard`
+            // stages its final-hook marker without rejecting base64 text bytes.
+            let mut outgoing = ctx.headers.clone();
+            assert_continue(grpc_web.before_proxy(&mut ctx, &mut outgoing).await);
+            assert_continue(guard.before_proxy(&mut ctx, &mut outgoing).await);
+            assert!(
+                ctx.metadata
+                    .contains_key(guard.final_inspection_marker_key()),
+                "{content_type} ({label}): before_proxy must stage final-hook marker"
+            );
+
+            // 3. `transform_request_body_with_context`: `grpc_web` decodes text mode.
+            let decoded = grpc_web
+                .transform_request_body_with_context(
+                    &mut ctx,
+                    &wire,
+                    outgoing.get("content-type").map(String::as_str),
+                    &outgoing,
+                )
+                .await
+                .unwrap_or_else(|| wire.clone());
+
+            // 4. `on_final_request_body_with_context`: `grpc_web` validates the
+            // decoded frame sequence, then `ai_request_guard` inspects it.
+            assert_continue(
+                grpc_web
+                    .on_final_request_body_with_context(&mut ctx, &outgoing, &decoded)
+                    .await,
+            );
+            let result = guard
+                .on_final_request_body_with_context(&mut ctx, &outgoing, &decoded)
+                .await;
+            if expect_reject {
+                assert_reject(result, Some(400));
+                assert_eq!(
+                    ctx.metadata
+                        .get("ai_request_guard.uninspectable_body_reason")
+                        .map(String::as_str),
+                    Some("malformed_json"),
+                    "{content_type} ({label})"
+                );
+            } else {
+                assert_continue(result);
+            }
+        }
     }
 }

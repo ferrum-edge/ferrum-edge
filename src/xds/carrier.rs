@@ -1085,6 +1085,12 @@ pub struct XdsNodeMetadata {
     /// fields under `deny_unknown_fields`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub service_waypoint_l7_termination: bool,
+    /// This node is a Sidecar or Ambient data plane that imports the workloads
+    /// of Services its Sidecar egress admits from other namespaces and claims
+    /// only namespace-qualified hosts for them (issue #7859). Absent on older
+    /// DPs and other topologies, which keep the namespace-local workload view.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub egress_admitted_workload_import: bool,
 }
 
 /// Per-node scoping flags the CP remembers for an ADS stream and replays into
@@ -1109,6 +1115,9 @@ pub struct XdsNodeScoping {
     /// ServiceWaypoint L7 termination and cross-namespace grant payload
     /// support (issue #7501).
     pub service_waypoint_l7_termination: bool,
+    /// Sidecar/Ambient import of the workloads behind Services the Sidecar
+    /// egress admits from other namespaces (issue #7859).
+    pub egress_admitted_workload_import: bool,
 }
 
 impl XdsNodeScoping {
@@ -1120,6 +1129,7 @@ impl XdsNodeScoping {
             && !self.sidecar_http_routes
             && !self.service_waypoint_http_routes
             && !self.service_waypoint_l7_termination
+            && !self.egress_admitted_workload_import
     }
 }
 
@@ -1131,6 +1141,7 @@ impl From<&XdsNodeMetadata> for XdsNodeScoping {
             sidecar_http_routes: metadata.sidecar_http_routes,
             service_waypoint_http_routes: metadata.service_waypoint_http_routes,
             service_waypoint_l7_termination: metadata.service_waypoint_l7_termination,
+            egress_admitted_workload_import: metadata.egress_admitted_workload_import,
         }
     }
 }
@@ -1154,6 +1165,7 @@ pub fn encode_node_metadata_with_scoping(
         sidecar_http_routes: scoping.sidecar_http_routes,
         service_waypoint_http_routes: scoping.service_waypoint_http_routes,
         service_waypoint_l7_termination: scoping.service_waypoint_l7_termination,
+        egress_admitted_workload_import: scoping.egress_admitted_workload_import,
     };
     if metadata.workload_spiffe_id.is_none()
         && metadata.waypoint_name.is_none()
@@ -1331,6 +1343,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         ));
         assert!(udp_scope.ambient_udp_source_scoping);
@@ -1343,12 +1356,26 @@ mod tests {
             sidecar_http_routes: true,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         let sidecar_bytes = encode_node_metadata_with_scoping(None, None, sidecar_routes);
         assert!(!sidecar_bytes.is_empty());
         let sidecar_metadata = decode_node_metadata(&sidecar_bytes);
         assert!(sidecar_metadata.sidecar_http_routes);
         assert_eq!(XdsNodeScoping::from(&sidecar_metadata), sidecar_routes);
+        // Issue #7859: the egress workload-import capability rides node
+        // metadata on its own too, and an older DP's metadata (no key) decodes
+        // to "not asked".
+        let import = XdsNodeScoping {
+            egress_admitted_workload_import: true,
+            ..none
+        };
+        assert!(!import.is_default());
+        let import_metadata =
+            decode_node_metadata(&encode_node_metadata_with_scoping(None, None, import));
+        assert!(import_metadata.egress_admitted_workload_import);
+        assert_eq!(XdsNodeScoping::from(&import_metadata), import);
+        assert!(!sidecar_metadata.egress_admitted_workload_import);
         // Absent / empty identity encodes to empty bytes (prior no-metadata
         // wire shape) and decodes to no identity.
         assert!(encode_node_metadata_with_scoping(None, None, none).is_empty());

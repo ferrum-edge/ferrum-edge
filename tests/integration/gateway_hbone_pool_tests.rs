@@ -396,7 +396,7 @@ async fn start_hbone_reject_server(
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_pool_opens_spiffe_mtls_connect_and_injects_asserted_source_baggage() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -458,7 +458,7 @@ async fn hbone_pool_opens_spiffe_mtls_connect_and_injects_asserted_source_baggag
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_outbound_spiffe_dial_enforces_crl_revocation() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -569,7 +569,7 @@ async fn hbone_outbound_spiffe_dial_enforces_crl_revocation() {
 /// and the counter climbs past 1. `pool_size()` is also pinned at 1 throughout.
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_fast_path_hit_refreshes_recency_and_keeps_busy_connection_alive() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -689,7 +689,7 @@ async fn hbone_fast_path_hit_refreshes_recency_and_keeps_busy_connection_alive()
 /// never runs for such a destination, so only the periodic sweep reaches it.
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_untouched_idle_connection_is_swept_after_the_idle_timeout() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -761,7 +761,7 @@ async fn hbone_untouched_idle_connection_is_swept_after_the_idle_timeout() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_warmup_requires_connect_acceptance() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -936,7 +936,7 @@ fn backend_security_generation(state: &ProxyState) -> u64 {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_committed_trust_replace_clears_pooled_mesh_entries_at_the_default_zero_drain() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -993,7 +993,7 @@ async fn a_committed_trust_replace_clears_pooled_mesh_entries_at_the_default_zer
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_clear_that_restores_the_same_authority_keeps_pooled_mesh_entries() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -1042,7 +1042,7 @@ async fn a_clear_that_restores_the_same_authority_keeps_pooled_mesh_entries() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn a_commit_that_withdraws_no_root_never_clears_a_pooled_mesh_entry() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -1205,7 +1205,7 @@ async fn wait_for_hbone_pool_size(pool: &HboneConnectionPool, expected: usize, t
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_keepalive_timeout_evicts_dead_pooled_transport_and_redials() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -1305,7 +1305,7 @@ async fn hbone_keepalive_timeout_evicts_dead_pooled_transport_and_redials() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_keepalive_does_not_tear_down_a_healthy_pooled_transport() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -1494,7 +1494,7 @@ async fn start_hbone_oversize_response_header_server(
 /// stays usable: the follow-up CONNECT is served on the same pooled connection.
 #[tokio::test(flavor = "multi_thread")]
 async fn hbone_refuses_an_oversized_peer_response_header_block_without_killing_the_connection() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();
@@ -1596,7 +1596,7 @@ async fn hbone_refuses_an_oversized_peer_response_header_block_without_killing_t
 /// own 16 KiB, which is what every sibling backend transport rides.
 #[test]
 fn hbone_pool_default_max_header_list_size_is_hyper_parity_not_h2s_16_mib() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     const H2_CRATE_DEFAULT_MAX_HEADER_LIST_SIZE: u32 = 16 << 20;
     assert_eq!(HBONE_DEFAULT_MAX_HEADER_LIST_SIZE, 16 * 1024);
     assert_ne!(
@@ -1730,7 +1730,7 @@ fn assert_shared_dial_failure(outcomes: &[HbonePoolError], accepts: &AtomicUsize
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn hbone_cohort_pays_for_one_failed_dial_not_one_per_waiter() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (server_port, accepts) = start_counting_black_hole(BLACK_HOLE_HOLD).await;
     let pool = Arc::new(HboneConnectionPool::new(
         PoolConfig::default(),
@@ -1768,7 +1768,7 @@ async fn hbone_cohort_pays_for_one_failed_dial_not_one_per_waiter() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn mesh_mtls_cohort_pays_for_one_failed_dial_not_one_per_waiter() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (server_port, accepts) = start_counting_black_hole(BLACK_HOLE_HOLD).await;
     let pool = Arc::new(MeshMtlsConnectionPool::new(
         PoolConfig::default(),
@@ -1808,7 +1808,7 @@ async fn mesh_mtls_cohort_pays_for_one_failed_dial_not_one_per_waiter() {
 /// peer again. The broadcast releases one cohort; it is not a negative cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_request_after_a_broadcast_failure_dials_the_peer_again() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (server_port, accepts) = start_counting_black_hole(Duration::from_millis(50)).await;
     let pool = HboneConnectionPool::new(
         PoolConfig::default(),

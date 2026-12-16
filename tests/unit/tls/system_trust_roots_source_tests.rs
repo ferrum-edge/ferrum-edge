@@ -224,7 +224,7 @@ fn client_cert_and_key_fields_reject_the_system_source() {
 fn provider_isolated_tls_never_inherits_global_ca_no_verify_or_client_identity() {
     use ferrum_edge::tls::backend::BackendTlsConfigBuilder;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let isolated = BackendTlsConfig::isolated_public_verify();
     assert!(isolated.uses_system_trust_roots());

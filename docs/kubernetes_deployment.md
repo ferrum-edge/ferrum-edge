@@ -165,6 +165,14 @@ The chart therefore emits `FERRUM_K8S_CONTROLLER_ENABLED=false` and
 defaults to `false`; setting it `true` fails render). Watch Gateway API / Istio
 CRDs with [`charts/ferrum-mesh`](../charts/ferrum-mesh) (`controlPlane.rbac`).
 
+A `ferrum-gateway` `mode=dp` data plane that serves Gateway API TLS listeners
+from such a control plane reads each listener's certificate Secret with its own
+ServiceAccount, and withdraws a listener whose Secret it cannot `get`. Set
+`gatewayApi.secretReaderRbac.enabled=true` (with the Secret names in
+`resourceNames`) to have the chart render that namespaced grant, and alert on
+`ferrum_frontend_tls_withdrawn_listeners`; see the chart README and
+[frontend_tls.md](frontend_tls.md) (Data plane Secret access).
+
 Multi-tenant control planes should set **`cp.requireNamespaceClaim: true`**
 and **`admin.requireNamespaceClaim: true`** together on `charts/ferrum-gateway`
 so CP↔DP gRPC JWTs and namespace-scoped admin routes both require an `ns` claim.

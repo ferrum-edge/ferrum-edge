@@ -6,8 +6,8 @@
 |---|---|
 | Patch ID | 001-stop-sending-during-in-flight-read |
 | Target crate | `h3-quinn` |
-| Target version | 0.0.10 (latest published as of 2026-08-06) |
-| State | **Applied via vendored crate at `vendor/h3-quinn-0.0.10-ferrum-patched`** |
+| Target version | 0.0.12 (first written against 0.0.10) |
+| State | **Applied via vendored crate at `vendor/h3-quinn-0.0.12-ferrum-patched`** |
 | Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
 | Upstream PR | _Deliberate fork — unfiled_ |
 | Tracks | Ferrum Edge full-duplex native-H3 gRPC streaming (#3283) |
@@ -62,6 +62,33 @@ There is no gateway-side workaround:
 - Waiting for the parked read to resolve before halting is unbounded: an idle
   bidirectional client may legitimately send nothing more.
 
+## What h3-quinn 0.0.12 changed, and why the patch stays
+
+h3-quinn 0.0.12 removed the panic, but kept the parked-stream design. Its
+`stop_sending` now stores the code in a `pending_stop: Option<VarInt>` while a
+read is in flight, and `poll_data` applies it once the parked read resolves and
+the stream comes back:
+
+```rust
+fn stop_sending(&mut self, error_code: u64) {
+    let error_code = VarInt::from_u64(error_code).expect("invalid error_code");
+    if let Some(stream) = self.stream.as_mut() {
+        let _ = stream.stop(error_code);
+    } else {
+        self.pending_stop = Some(error_code);
+    }
+}
+```
+
+That is still wrong for the case this patch exists for. Both of Ferrum's H3
+request-upload pumps **halt and then drop** the receive half; no further
+`poll_data` ever runs. The deferred code is never applied. Dropping the
+`ReusableBoxFuture` drops the parked `quinn::RecvStream`, and its `Drop` sends
+`STOP_SENDING(0)`. That is exactly the non-HTTP/3 error code this patch was
+written to avoid (and the stall persists if the peer never sends again). The
+inline-ownership fix below applies the code immediately, so it is kept on 0.0.12
+and `pending_stop` is removed with the boxed future.
+
 ## The fix
 
 Own the `quinn::RecvStream` inline and build the `read_chunk` future per poll:
@@ -103,7 +130,7 @@ is identical to the published crate's.
 |---|---|
 | `issue.md` | Bug report draft for hyperium/h3. |
 | `pr-description.md` | PR description draft for the fix. |
-| `h3-quinn-stop-sending-in-flight-read.patch` | Unified diff for the vendored `h3-quinn` source change. |
+| `h3-quinn-stop-sending-in-flight-read.patch` | Unified diff against stock `h3-quinn` 0.0.12 (apply before patch 002). |
 
 ## Hand-off - how to file upstream
 
@@ -147,8 +174,9 @@ every cancellation exit or of the wire stop code:
 
 ## Retirement
 
-Once `hyperium/h3` releases an `h3-quinn` whose `stop_sending` is correct while a
-read is in flight:
+Once `hyperium/h3` releases an `h3-quinn` whose `stop_sending` applies the
+requested code immediately (or on drop) while a read is in flight — 0.0.12's
+deferred `pending_stop` does not qualify:
 
 1. Bump the workspace `h3-quinn` dependency to that release.
 2. Keep the vendored crate until patch 002 is also retired (they share one vendor directory).
@@ -157,7 +185,7 @@ read is in flight:
    mirrored entries in `fuzz/Cargo.toml` and
    `tests/performance/mesh/Cargo.toml`, then regenerate `Cargo.lock`,
    `fuzz/Cargo.lock` and `tests/performance/mesh/Cargo.lock`.
-4. Delete `vendor/h3-quinn-0.0.10-ferrum-patched/` and regenerate
+4. Delete `vendor/h3-quinn-0.0.12-ferrum-patched/` and regenerate
    `vendor/VENDOR_INTEGRITY.sha256` with `scripts/update_vendor_integrity.sh`.
 5. Drop this patch's row from `docs/dependency-policy.md` and its entry from
    `docs/vendored-patch-lifecycle.json`.

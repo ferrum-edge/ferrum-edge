@@ -7364,7 +7364,8 @@ fn make_ctx_with_client_accept_encoding(accept_encoding: &str) -> RequestContext
     let mut raw = http::HeaderMap::new();
     raw.insert(
         http::header::ACCEPT_ENCODING,
-        http::HeaderValue::from_str(accept_encoding).expect("accept-encoding must be valid"),
+        http::HeaderValue::from_bytes(accept_encoding.as_bytes())
+            .expect("accept-encoding must be valid"),
     );
     ctx.set_raw_headers(raw);
     ferrum_edge::_test_support::stamp_original_request_metadata_for_test(&mut ctx);

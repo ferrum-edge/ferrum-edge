@@ -273,7 +273,7 @@ async fn start_h2_tls_header_echo_backend(
         .collect();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()

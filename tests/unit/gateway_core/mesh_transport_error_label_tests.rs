@@ -73,6 +73,7 @@ fn sensitive_pool_errors() -> Vec<HbonePoolError> {
         HbonePoolError::DnsLookup {
             host: SECRET_HOST.to_string(),
             message: SECRET_VERIFIER_TEXT.to_string(),
+            egress_policy_denied: false,
         },
         HbonePoolError::ConnectTimeout {
             addr: SECRET_HOST.to_string(),

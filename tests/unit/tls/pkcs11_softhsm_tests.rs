@@ -46,7 +46,7 @@ fn certificate_path() -> String {
 fn test_tls_policy() -> TlsPolicy {
     TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
-        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        crypto_provider: Arc::new(crate::ring_provider::provider()),
         prefer_server_cipher_order: true,
         session_cache_size: 64,
         early_data_max_size: 0,
@@ -158,10 +158,9 @@ fn backend_mtls_rejects_a_token_key_that_does_not_match_the_certificate() {
 #[tokio::test]
 #[ignore = "requires a configured SoftHSM token; see the PKCS#11 SoftHSM CI job"]
 async fn a_rejected_reload_leaves_the_matching_identity_loadable() {
-    use rustls::crypto::ring::default_provider;
     use tokio::sync::watch;
 
-    let _ = default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let published = load_server_config(&matching_key_source()).expect("initial good config");
     let slot = frontend_tls_slot_with(published.clone());

@@ -47,7 +47,7 @@ fn make_ctx_with_header(method: &str, path: &str, header: &str, value: &str) -> 
     let mut raw = HeaderMap::new();
     raw.insert(
         http::HeaderName::from_bytes(header.as_bytes()).expect("header name"),
-        http::HeaderValue::from_str(value).expect("header value"),
+        http::HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
     );
     ctx.set_raw_headers(raw);
     ctx.materialize_headers();

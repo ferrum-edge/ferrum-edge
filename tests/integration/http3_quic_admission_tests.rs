@@ -33,8 +33,7 @@ use crate::scaffolding::port_registry::TestSocket;
 use crate::scaffolding::ports::reserve_udp_port;
 
 fn ensure_crypto_provider_installed() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn server_tls_config(ca: &TestCa) -> Arc<rustls::ServerConfig> {
@@ -47,7 +46,7 @@ fn server_tls_config(ca: &TestCa) -> Arc<rustls::ServerConfig> {
             .collect();
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
@@ -61,7 +60,7 @@ fn server_tls_config(ca: &TestCa) -> Arc<rustls::ServerConfig> {
 fn server_tls_policy() -> ferrum_edge::tls::TlsPolicy {
     ferrum_edge::tls::TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS13],
-        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        crypto_provider: Arc::new(crate::ring_provider::provider()),
         prefer_server_cipher_order: true,
         session_cache_size: 4096,
         early_data_max_size: 0,
@@ -241,7 +240,7 @@ impl H3TestClient {
         for cert in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()) {
             roots.add(cert.expect("CA cert")).expect("add CA cert");
         }
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("TLS 1.3")

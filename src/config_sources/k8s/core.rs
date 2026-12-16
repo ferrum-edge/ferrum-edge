@@ -1285,6 +1285,7 @@ pub(crate) enum ServiceEndpointFallback {
     NoTcpServicePort,
     NoReadyEndpoint,
     TooManyEndpoints,
+    TooManyDirectEndpoints,
 }
 
 impl ServiceEndpointFallback {
@@ -1303,7 +1304,7 @@ impl ServiceEndpointFallback {
             }
             Self::NoTcpServicePort => "the Service has no TCP port with the backendRef port",
             Self::NoReadyEndpoint => "no ready EndpointSlice endpoint is known",
-            Self::TooManyEndpoints => {
+            Self::TooManyEndpoints | Self::TooManyDirectEndpoints => {
                 "the Service has more ready endpoints than the per-upstream target limit \
                  (`MAX_TARGETS_PER_UPSTREAM`, 1000)"
             }
@@ -1311,7 +1312,9 @@ impl ServiceEndpointFallback {
     }
 }
 
-/// Ready EndpointSlice backends for a Gateway API Service backendRef.
+/// Ready EndpointSlice backends for a Gateway API Service backendRef, or the
+/// reason an empty expansion fell back to the Service DNS name (or refused an
+/// oversized direct expansion).
 ///
 /// Selector-less and headless Services always expand. A selector-backed
 /// ClusterIP Service is normally dialed through its Service DNS name so
@@ -1322,27 +1325,6 @@ impl ServiceEndpointFallback {
 /// expansion additionally requires the Service's namespace to be inside the
 /// Pod watch scope and the EndpointSlice guard to hold no finding for the
 /// Service, so every dialed address is an attributed Pod of its namespace.
-pub(super) fn endpoint_route_backends_for_service(
-    acc: &K8sAccumulator,
-    namespace: &str,
-    service_name: &str,
-    service_port: u16,
-    weight: u32,
-    pin_cluster_ip_endpoints: bool,
-) -> Vec<RouteBackend> {
-    service_endpoint_expansion(
-        acc,
-        namespace,
-        service_name,
-        service_port,
-        weight,
-        pin_cluster_ip_endpoints,
-    )
-    .unwrap_or_default()
-}
-
-/// [`endpoint_route_backends_for_service`] with the reason an empty
-/// expansion fell back to the Service DNS name.
 pub(super) fn service_endpoint_expansion(
     acc: &K8sAccumulator,
     namespace: &str,
@@ -1426,15 +1408,19 @@ pub(super) fn service_endpoint_expansion(
                     continue;
                 }
                 if seen.insert((address.clone(), target_port)) {
-                    // A single-backend session rule becomes one Upstream
-                    // holding exactly these targets, and every data plane
-                    // refuses a snapshot whose Upstream exceeds the target
-                    // limit. Keep the Service DNS target instead of breaking
-                    // the whole namespace's configuration.
-                    if pinned_cluster_ip
-                        && backends.len() >= crate::config::types::MAX_TARGETS_PER_UPSTREAM
-                    {
-                        return Err(ServiceEndpointFallback::TooManyEndpoints);
+                    // Every data plane refuses an Upstream whose target list
+                    // exceeds `MAX_TARGETS_PER_UPSTREAM`. A selector-backed
+                    // ClusterIP Service keeps its kube-proxy VIP DNS fallback
+                    // (issues #7835, #7846); a headless or selector-less
+                    // Service expands directly onto its endpoints, so refuse
+                    // the route instead of silently truncating or publishing an
+                    // oversized Upstream.
+                    if backends.len() >= crate::config::types::MAX_TARGETS_PER_UPSTREAM {
+                        return Err(if pinned_cluster_ip {
+                            ServiceEndpointFallback::TooManyEndpoints
+                        } else {
+                            ServiceEndpointFallback::TooManyDirectEndpoints
+                        });
                     }
                     backends.push(RouteBackend {
                         host: address.clone(),
@@ -2108,13 +2094,13 @@ pub(super) fn endpoint_route_backends_for_service_import(
     import_name: &str,
     service_port: u16,
     weight: u32,
-) -> Vec<RouteBackend> {
+) -> Result<Vec<RouteBackend>, ServiceEndpointFallback> {
     if !acc.options.pod_discovery_enabled {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let Some(service_key) = K8sServiceKey::new(namespace.to_string(), import_name.to_string())
     else {
-        return Vec::new();
+        return Ok(Vec::new());
     };
     // MCS-derived EndpointSlices mirror the exporting cluster's slices, so
     // `ports[].port` is the backing container port and `ports[].name` is the
@@ -2141,6 +2127,9 @@ pub(super) fn endpoint_route_backends_for_service_import(
                     continue;
                 }
                 if seen.insert((address.clone(), target_port)) {
+                    if backends.len() >= crate::config::types::MAX_TARGETS_PER_UPSTREAM {
+                        return Err(ServiceEndpointFallback::TooManyDirectEndpoints);
+                    }
                     backends.push(RouteBackend {
                         host: address.clone(),
                         port: target_port,
@@ -2153,7 +2142,7 @@ pub(super) fn endpoint_route_backends_for_service_import(
             }
         }
     }
-    backends
+    Ok(backends)
 }
 
 /// Backing container port for one MCS-derived EndpointSlice.

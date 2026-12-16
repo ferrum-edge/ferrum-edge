@@ -7968,7 +7968,7 @@ async fn exact_key_survives_an_earlier_credential_rewrite() {
         let mut raw = http::HeaderMap::new();
         raw.insert(
             http::header::AUTHORIZATION,
-            http::HeaderValue::from_str(client_token).expect("client token"),
+            http::HeaderValue::from_bytes(client_token.as_bytes()).expect("client token"),
         );
         ctx.set_raw_headers(raw);
         ctx
@@ -8476,7 +8476,8 @@ fn pristine_only_credential_ctx(client_ip: &str, token: &str) -> RequestContext 
     let mut raw = http::HeaderMap::new();
     raw.insert(
         http::header::AUTHORIZATION,
-        http::HeaderValue::from_str(token).expect("token must be a valid header value"),
+        http::HeaderValue::from_bytes(token.as_bytes())
+            .expect("token must be a valid header value"),
     );
     ctx.set_raw_headers(raw);
     ctx

@@ -2071,7 +2071,7 @@ fn validate_static_credential_header(
     field: &str,
     value: &str,
 ) -> Result<(), String> {
-    if reqwest::header::HeaderValue::from_str(value).is_err() {
+    if crate::util::http_headers::header_value_from_text(value).is_err() {
         return Err(format!(
             "ai_federation: provider {provider:?} `{field}` is not a valid HTTP header value"
         ));
@@ -6317,10 +6317,10 @@ impl AiFederation {
             .timeout(provider.read_timeout);
 
         for (k, v) in &auth_headers {
-            req = req.header(k.as_str(), v.as_str());
+            req = req.header(k.as_str(), v.as_bytes());
         }
         for (k, v) in &extra_headers {
-            req = req.header(k.as_str(), v.as_str());
+            req = req.header(k.as_str(), v.as_bytes());
         }
         // A provider URL that resolves back to the gateway is refused at the
         // proxy hop limit like a looping route (issue #6128).

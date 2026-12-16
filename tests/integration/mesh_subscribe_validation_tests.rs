@@ -76,6 +76,7 @@ fn client_config_with_timings(
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         primary_retry_secs: 0,
         timings,
     }

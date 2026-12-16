@@ -16565,7 +16565,10 @@ components:
           minimum: 1
           maximum: 65535
           default: 1
-          description: Relative weight for weighted round-robin
+          description: >-
+            Relative weight. Sets the target's share of picks for
+            weighted_round_robin and its share of new keys (hash-ring points)
+            for consistent_hashing.
         tags:
           type: object
           default: {}
@@ -25824,6 +25827,7 @@ components:
         - response_body_too_large
         - gateway_buffer_capacity
         - request_body_too_large
+        - request_header_too_large
         - connection_pool_error
         - port_exhaustion
         - graceful_remote_close
@@ -25864,6 +25868,21 @@ components:
         `backend_connection_limit` — withdrawing a root is gateway policy, not
         evidence about the destination workload — while staying pre-wire, so a
         retry re-dials under the freshly published trust generation.
+        `request_header_too_large` is a client request whose initial header
+        section or client-supplied request trailers exceeded a native HTTP/3
+        backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114
+        §4.2.2), refused locally by the HTTP/3 client stack (pre-wire for
+        initial headers; post-wire on an already-open stream for request
+        trailers). When the response has not started it surfaces as HTTP `431`
+        (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`) with no
+        `X-Gateway-Error`; on full-duplex native-H3 gRPC after response headers
+        are committed it ends with terminal `RESOURCE_EXHAUSTED` trailers while
+        no response DATA bytes have been offered or a stream reset
+        (`H3_INTERNAL_ERROR`) once response DATA bytes have been offered. It is
+        non-retryable, health-neutral (no circuit-breaker, passive-health,
+        load-balancer-penalty, or adaptive-concurrency effect), suppressed from
+        sticky-session rebinding, and does not downgrade cached HTTP/3
+        capabilities.
 
     DisconnectCause:
       type: string
@@ -39816,7 +39835,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: When true, missing, empty, malformed, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). In enforce mode with on_error=reject this also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
+          description: When true, missing, empty, malformed, non-UTF-8, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). A body under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar) is held to the same rules, so one the strict parser refuses is uninspectable rather than forwarded. In enforce mode with on_error=reject this also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
         streaming_response:
           type: string
           enum: [skip, reject, buffer, inspect]
@@ -40854,7 +40873,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), or still compressed after request transforms (no compression/decompress_request decoded it). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
+          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), or still compressed after request transforms (no compression/decompress_request decoded it). In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests (for application/grpc+json the request is buffered, every message must be an uncompressed gRPC DATA frame and is evaluated as a JSON request, with malformed_grpc_frames / compressed_grpc_message otherwise; for other native gRPC labels a bounded prefix decides whether the body is gRPC-framed — non-framed bodies are buffered and inspected as JSON or refused as malformed_grpc_frames, while valid gRPC streams pass through with incremental frame validation and fail closed only on strict JSON documents in the bounded first frame or malformed/truncated frames). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
 
     AiRateLimiterConfig:
       type: object

@@ -12,7 +12,7 @@
 //! app). Operators can add or remove arbitrary headers via `set` / `remove`.
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -912,7 +912,7 @@ fn validate_header_value(key: &str, value: &str) -> Result<(), String> {
     {
         return Err(invalid_value());
     }
-    HeaderValue::from_str(value)
+    crate::util::http_headers::header_value_from_text(value)
         .map(|_| ())
         .map_err(|_| invalid_value())
 }

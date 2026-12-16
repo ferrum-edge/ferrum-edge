@@ -65,7 +65,7 @@ static INIT_CRYPTO: Once = Once::new();
 
 fn ensure_crypto_provider() {
     INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -177,7 +177,7 @@ async fn start_tls_backend(
         .collect::<Result<_, _>>()
         .expect("backend cert parse");
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("backend key parse");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("protocol versions")

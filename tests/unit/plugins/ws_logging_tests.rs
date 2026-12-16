@@ -216,8 +216,7 @@ async fn test_ws_logging_ipv6_endpoint_warmup_hostname_is_unbracketed() {
 async fn test_ws_logging_plugin_creation_wss() {
     // wss:// triggers rustls ClientConfig construction, which requires
     // a crypto provider to be installed (normally done in main.rs).
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let plugin = WsLogging::new(
         &json!({
             "endpoint_url": "wss://localhost:9300/logs"
@@ -238,8 +237,7 @@ fn test_ws_logging_keeps_last_known_good_on_invalid_candidates() {
 
 #[tokio::test]
 async fn test_ws_logging_wss_rejects_mixed_ca_bundle_at_construction() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("'CaPath5594`.pem");
     let valid = std::fs::read_to_string("tests/certs/server.crt").expect("read valid cert");
@@ -285,8 +283,7 @@ async fn test_ws_logging_wss_rejects_mixed_ca_bundle_at_construction() {
 
 #[tokio::test]
 async fn test_ws_logging_wss_rejects_all_malformed_ca_bundle() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("malformed-ca.pem");
     std::fs::write(
@@ -314,8 +311,7 @@ async fn test_ws_logging_wss_rejects_all_malformed_ca_bundle() {
 
 #[tokio::test]
 async fn test_ws_logging_wss_rejects_empty_custom_ca_store() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("empty-ca.pem");
     std::fs::write(&ca_path, b"").expect("write empty CA");
@@ -1319,8 +1315,7 @@ async fn test_ws_logging_connect_timeout_against_silent_tls_peer() {
     // WSS peer accepts TCP but withholds TLS handshake progress. The same
     // connect_timeout_ms bound must cover the TLS phase; a later accept proves
     // the delivery worker recovered enough to keep making queue progress.
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("local_addr");
@@ -2088,8 +2083,7 @@ async fn ws_logging_successful_retry_does_not_count_batch_discard() {
 
 #[test]
 fn wss_source_diagnostics_distinguish_io_invalid_source_and_size() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().unwrap();
     let missing = dir.path().join("MissingSourceMarker5594.pem");
     let oversized = dir.path().join("OversizedSourceMarker5594.pem");

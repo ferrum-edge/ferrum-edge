@@ -1452,7 +1452,7 @@ impl rustls::client::danger::ServerCertVerifier for DangerAcceptAny {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -1468,7 +1468,7 @@ struct H3Session {
 
 impl H3Session {
     async fn open(https_port: u16) -> Self {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])
             .expect("tls 1.3")

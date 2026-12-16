@@ -276,7 +276,7 @@ impl rustls::client::danger::ServerCertVerifier for DangerAcceptAny {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
@@ -323,7 +323,7 @@ async fn h3_post_unfinished_body(
     origin: Option<&'static str>,
     body: Bytes,
 ) -> Result<Http3Response, Box<dyn std::error::Error + Send + Sync>> {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
@@ -868,7 +868,7 @@ async fn h3_a_streaming_response_holds_no_request_buffer_charge() {
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, https_port));
     wait_for_h3_listener(https_port).await;
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("tls 1.3")

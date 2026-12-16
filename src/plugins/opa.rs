@@ -794,7 +794,7 @@ impl Opa {
                 .find(|allowed| allowed.eq_ignore_ascii_case(name))?;
             let value = value.as_str()?;
             if value.len() > MAX_OBLIGATION_HEADER_VALUE_BYTES
-                || HeaderValue::from_str(value).is_err()
+                || crate::util::http_headers::header_value_from_text(value).is_err()
                 || staged.iter().any(|(existing, _)| existing == destination)
             {
                 return None;
@@ -895,7 +895,7 @@ impl Opa {
                 ) || crate::proxy::headers::is_gateway_owned_diagnostic_response_header(
                     header_name.as_str(),
                 ) || value.len() > MAX_OBLIGATION_HEADER_VALUE_BYTES
-                    || HeaderValue::from_str(value).is_err()
+                    || crate::util::http_headers::header_value_from_text(value).is_err()
                 {
                     return None;
                 }
@@ -1684,9 +1684,10 @@ fn parse_header_map(
                 "{plugin_name}: `{field}` must not include `X-Ferrum-Hops`; the gateway owns the proxy hop count"
             ));
         }
-        let header_value = HeaderValue::from_str(value).map_err(|error| {
-            format!("{plugin_name}: invalid `{field}` value for {key:?}: {error}")
-        })?;
+        let header_value =
+            crate::util::http_headers::header_value_from_text(value).map_err(|error| {
+                format!("{plugin_name}: invalid `{field}` value for {key:?}: {error}")
+            })?;
         headers.retain(|(existing, _)| *existing != header_name);
         headers.push((header_name, header_value));
     }
@@ -1734,7 +1735,7 @@ fn parse_string_header_map(
                 header_name.as_str()
             ));
         }
-        HeaderValue::from_str(value).map_err(|error| {
+        crate::util::http_headers::header_value_from_text(value).map_err(|error| {
             format!("{plugin_name}: invalid `{field}` value for {key:?}: {error}")
         })?;
         parsed.insert(header_name.as_str().to_string(), value.to_string());

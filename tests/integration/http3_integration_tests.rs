@@ -33,7 +33,7 @@ fn init_crypto_provider() {
     // Try to install the crypto provider, but don't panic if it fails
     // This handles the case where tests run in isolation
     if let Err(e) =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider())
+        rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider())
     {
         tracing::warn!("Failed to install crypto provider: {:?}", e);
         // Try aws-lc-rs as fallback
@@ -169,6 +169,18 @@ fn create_http3_test_gateway_config() -> GatewayConfig {
 #[path = "http3_backend_client/stream_credit_tests.rs"]
 mod backend_stream_credit;
 
+// A request-scoped failure (a client upload fault, an oversized request header
+// section) on a pooled native-H3 backend connection keeps that connection
+// pooled. A submodule so the existing `http3_integration_tests` shard filter
+// runs it.
+#[path = "http3_backend_client/request_fault_pool_retention_tests.rs"]
+mod backend_request_fault_pool_retention;
+
+// Request header sections exceeding a native HTTP/3 backend's advertised
+// `SETTINGS_MAX_FIELD_SECTION_SIZE` return 431 (or gRPC RESOURCE_EXHAUSTED)
+// and leave the circuit breaker closed across every native-H3 dispatch path.
+#[path = "http3_backend_client/header_section_too_large_tests.rs"]
+mod backend_header_section_too_large;
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {
@@ -542,6 +554,7 @@ async fn test_http3_proxy_state_creation() {
                 mesh_inbound_tls_policy,
                 mesh_inbound_admission,
                 ferrum_edge::util::sharding::pool_shard_amount(0),
+                EnvConfig::default().authenticated_stream_max_lifetime_seconds,
             ),
         ),
         mesh_inbound_spiffe_verifier_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -898,6 +911,7 @@ async fn test_http3_full_integration() {
                 mesh_inbound_tls_policy,
                 mesh_inbound_admission,
                 ferrum_edge::util::sharding::pool_shard_amount(0),
+                EnvConfig::default().authenticated_stream_max_lifetime_seconds,
             ),
         ),
         mesh_inbound_spiffe_verifier_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
@@ -1383,7 +1397,7 @@ async fn h3_buffered_response_survives_graceful_close_race() {
         .expect("spawn scripted H3 backend");
 
     // Build a rustls client config that trusts the test CA.
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1432,9 +1446,10 @@ async fn h3_buffered_response_survives_graceful_close_race() {
 /// Verify that a stream-level RESET_STREAM(H3_NO_ERROR) after a partial body
 /// is NOT treated as graceful. `SendStreamReset` aborts the individual stream
 /// (the server decided to stop sending), whereas `CONNECTION_CLOSE` is a
-/// connection-level close that doesn't invalidate already-sent data. h3's
-/// `is_h3_no_error()` intentionally does not match `RemoteTerminate`, so the
-/// fix must not recover here — the response is incomplete.
+/// connection-level close that doesn't invalidate already-sent data. Since h3
+/// 0.0.9, `is_h3_no_error()` matches `RemoteTerminate { H3_NO_ERROR }`, so
+/// `is_h3_graceful_close` excludes the stream reset itself; the fix must not
+/// recover here — the response is incomplete.
 #[tokio::test]
 async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
     use crate::scaffolding::backends::{H3Step, H3TlsConfig, ScriptedH3Backend};
@@ -1463,7 +1478,7 @@ async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
         .spawn()
         .expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1502,6 +1517,79 @@ async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
     );
 }
 
+/// Verify that a stream-level RESET_STREAM(H3_NO_ERROR) is NOT treated as
+/// graceful even when every byte the backend's `content-length` promised has
+/// already arrived: the backend aborted the stream instead of ending it with
+/// FIN, so trailers or a later framing error may have been discarded. h3
+/// 0.0.9's `is_h3_no_error()` matches this reset (0.0.8 did not), which would
+/// otherwise let the drain recover it as a complete response.
+#[tokio::test]
+async fn h3_stream_reset_after_complete_body_is_not_treated_as_graceful() {
+    use crate::scaffolding::backends::{H3Step, H3TlsConfig, ScriptedH3Backend};
+    use crate::scaffolding::certs::TestCa;
+    use crate::scaffolding::ports::reserve_udp_port;
+
+    init_crypto_provider();
+
+    let ca = TestCa::new("h3-reset-complete-negative").expect("test CA");
+    let (cert, key) = ca.valid().expect("leaf cert");
+
+    let udp = reserve_udp_port().await.expect("reserve udp port");
+    let port = udp.port;
+    let _backend = ScriptedH3Backend::builder(udp.into_socket(), H3TlsConfig::new(&cert, &key))
+        .step(H3Step::AcceptStream)
+        .step(H3Step::RespondHeaders(vec![
+            (":status", "200".to_string()),
+            ("content-length", "24".to_string()),
+        ]))
+        // Send the whole promised body, then reset instead of FIN.
+        .step(H3Step::RespondData(bytes::Bytes::from_static(
+            b"complete-body-24-bytes!!",
+        )))
+        .step(H3Step::StallFor(std::time::Duration::from_millis(50)))
+        .step(H3Step::SendStreamReset(0x100))
+        .spawn()
+        .expect("spawn scripted H3 backend");
+
+    let provider = crate::ring_provider::provider();
+    let mut root_store = rustls::RootCertStore::empty();
+    let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
+        .filter_map(|c| c.ok())
+        .collect();
+    for cert_der in &ca_certs {
+        root_store.add(cert_der.clone()).expect("add CA cert");
+    }
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let h3_client = ferrum_edge::http3::client::Http3Client::new(Arc::new(client_tls), None)
+        .expect("H3 client");
+
+    let mut proxy = create_http3_test_proxy();
+    proxy.backend_host = "127.0.0.1".to_string();
+    proxy.backend_port = port;
+    proxy.backend_tls_verify_server_cert = true;
+
+    let url = format!("https://127.0.0.1:{}/", port);
+    let headers = vec![(
+        http::header::HOST,
+        http::header::HeaderValue::from_str(&format!("127.0.0.1:{}", port)).unwrap(),
+    )];
+
+    let result = h3_client
+        .request(&proxy, "GET", &url, headers, bytes::Bytes::new())
+        .await;
+
+    assert!(
+        result.is_err(),
+        "stream reset after a complete body must NOT be treated as graceful: {result:?}"
+    );
+}
+
 /// Verify that GOAWAY after a complete body is treated as graceful, same as
 /// CONNECTION_CLOSE(H3_NO_ERROR). Per RFC 9114 §5.2, GOAWAY is a graceful
 /// signal and in-progress streams should complete. If FIN+GOAWAY coalesce,
@@ -1536,7 +1624,7 @@ async fn h3_goaway_after_complete_body_is_treated_as_graceful() {
         .spawn()
         .expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1867,7 +1955,7 @@ struct H3MtlsFixture {
 }
 
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(crate::ring_provider::provider())
 }
 
 fn pkcs8(key: &rcgen::KeyPair) -> rustls::pki_types::PrivateKeyDer<'static> {
@@ -2496,7 +2584,7 @@ async fn capped_h3_backend(
     builder = builder.step(H3Step::StallFor(std::time::Duration::from_secs(60)));
     let backend = builder.spawn().expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())

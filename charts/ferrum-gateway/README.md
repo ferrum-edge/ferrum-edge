@@ -376,6 +376,44 @@ and non-integer `configMaxStaleSeconds` values. `NOTES.txt` prints the effective
 bound and action for DP installs. See
 [cp_dp_mode.md](../../docs/cp_dp_mode.md#bounded-last-known-good-configuration-age).
 
+### Gateway API listener certificate Secrets
+
+A `mode=dp` data plane behind a Kubernetes-controller control plane
+([`ferrum-mesh`](../ferrum-mesh)) reads each Gateway listener's certificate
+Secret itself, with this release's ServiceAccount (`get` on the named Secret,
+never `list` or `watch`). Without that permission the listener is withdrawn:
+its hostname's TLS handshakes are refused, the data plane logs a warning naming
+it, and `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"}` stays above
+`0` (the chart's `FerrumGatewayListenerCertificateWithdrawn` alert fires after
+10 minutes). Gateway status still reports the listener `Programmed=True`.
+
+`gatewayApi.secretReaderRbac` renders the grant (off by default, `mode=dp`
+only): one `Role` and `RoleBinding` per `secrets` entry, in that entry's
+namespace.
+
+```yaml
+gatewayApi:
+  secretReaderRbac:
+    enabled: true
+    secrets:
+      # "" is ferrumNamespace, the namespace this data plane serves (the
+      # Gateway's namespace). With ferrumNamespace unset, name it instead.
+      - namespace: ""
+        resourceNames: [shop-tls, shop-ecdsa-tls]
+      # A Secret a ReferenceGrant lends from another namespace.
+      - namespace: certs
+        resourceNames: [wildcard-tls]
+```
+
+Prefer listing the Secrets in `resourceNames`: an empty list grants `get` on
+every Secret in the namespace. Each namespace may appear once. The chart fails
+render for a non-`dp` mode, an empty `secrets` list, an entry without a
+namespace while `ferrumNamespace` is unset (the chart cannot see a
+`FERRUM_NAMESPACE` that a `ferrum.conf` or `extraEnv` sets), or the shared `default`
+ServiceAccount (`serviceAccount.create=false` without a `serviceAccount.name`),
+which would extend the grant to every pod running as it. See
+[docs/frontend_tls.md](../../docs/frontend_tls.md) (Data plane Secret access).
+
 ## Explicit migrate mode (external Job)
 
 Neither this chart nor `ferrum-mesh` accepts `mode=migrate`. For status,

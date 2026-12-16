@@ -5540,8 +5540,7 @@ async fn grpc_web_translated_response_is_never_rewritten_as_text() {
     );
 
     let mut ctx = grpc_ctx("/test.Greeter/SayHello");
-    ctx.metadata
-        .insert("grpc_web_mode".to_string(), "text".to_string());
+    ferrum_edge::_test_support::mark_request_grpc_web_translated_for_test(&mut ctx);
 
     // Detection still fires; redaction cannot reach the delivered bytes, so the
     // enforcing action fails closed rather than claiming a redaction.
@@ -6074,8 +6073,7 @@ fn grpc_web_ctx(path: &str, translated: bool) -> RequestContext {
     if translated {
         // `grpc_web` claimed the translation, so the backend answered in native
         // framing and this plugin's transform runs after that re-framing.
-        let mode = "binary".to_string();
-        ctx.metadata.insert("grpc_web_mode".to_string(), mode);
+        ferrum_edge::_test_support::mark_request_grpc_web_translated_for_test(&mut ctx);
     }
     // Retained on both the translated and pass-through deployments.
     let ct = "application/grpc-web+proto".to_string();

@@ -117,9 +117,64 @@ static WORKLOAD_API_CLOSED_INITIAL_TIMEOUT: AtomicU64 = AtomicU64::new(0);
 static WORKLOAD_API_CLOSED_IDLE_TIMEOUT: AtomicU64 = AtomicU64::new(0);
 static WORKLOAD_API_CLOSED_SHUTDOWN_DEADLINE: AtomicU64 = AtomicU64::new(0);
 
+/// Which side of a mesh hop recorded a sample: Istio's `reporter` label.
+///
+/// A Sidecar records the same call twice, once on the client's outbound hop
+/// and once on the server's inbound hop, so a sum over both double counts it.
+/// The value comes only from the gateway-stamped `mesh.direction` and
+/// `mesh.topology` metadata: `inbound` (a mesh inbound termination listener) is
+/// the destination, except on an EgressGateway, whose mTLS termination listener
+/// is inbound but which forwards to an external destination and so reports as a
+/// gateway. Everything else is the source, as Istio reports for a client proxy
+/// or a gateway: an outbound capture hop, an EgressGateway, and a request
+/// accepted on a listener that is not a mesh capture or termination listener.
+/// The value set is fixed at two, and a Telemetry metric tag override cannot
+/// remove, rename or set it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MeshReporter {
+    Source,
+    Destination,
+}
+
+impl MeshReporter {
+    /// The rendered label value.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Source => "source",
+            Self::Destination => "destination",
+        }
+    }
+
+    /// The reporter for a request or stream carrying `metadata`.
+    pub fn from_metadata<MS: std::hash::BuildHasher>(
+        metadata: &HashMap<String, String, MS>,
+    ) -> Self {
+        let inbound = metadata
+            .get(MESH_DIRECTION_METADATA_KEY)
+            .is_some_and(|direction| direction == "inbound");
+        let egress_gateway = metadata
+            .get(MESH_TOPOLOGY_METADATA_KEY)
+            .is_some_and(|topology| topology == "egress_gateway");
+        if inbound && !egress_gateway {
+            Self::Destination
+        } else {
+            Self::Source
+        }
+    }
+}
+
+/// Metadata key `workload_metrics` stamps with the mesh direction of a request
+/// or stream (`inbound` / `outbound`).
+const MESH_DIRECTION_METADATA_KEY: &str = "mesh.direction";
+/// Metadata key `workload_metrics` stamps with its mesh topology.
+const MESH_TOPOLOGY_METADATA_KEY: &str = "mesh.topology";
+
 /// Istio/GAMMA-style RED metric key for mesh HTTP-family requests.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct MeshRequestKey {
+    /// Istio `reporter`: the side of the hop that recorded the sample. Not a
+    /// [`MeshMetricLabel`], so no tag override reaches it.
+    pub reporter: MeshReporter,
     pub source_workload: Arc<str>,
     pub source_namespace: Arc<str>,
     pub source_principal: Arc<str>,
@@ -2282,6 +2337,7 @@ pub fn mesh_request_key(summary: &TransactionSummary) -> Option<MeshRequestKey> 
         metadata_arc(&summary.metadata, "mesh.connection_security_policy", "none");
 
     Some(MeshRequestKey {
+        reporter: MeshReporter::from_metadata(&summary.metadata),
         source_workload,
         source_namespace,
         source_principal,
@@ -2356,6 +2412,7 @@ fn mesh_request_key_from_shadow(
         ),
     };
     MeshRequestKey {
+        reporter: MeshReporter::from_metadata(&summary.metadata),
         source_namespace: label_or(MeshLabel::SourceNamespace, unknown),
         source_principal: label_or(MeshLabel::SourcePrincipal, unknown),
         source_app: label_or(MeshLabel::SourceApp, &source_workload),
@@ -3032,6 +3089,7 @@ pub fn mesh_stream_key_from_metadata<MS: std::hash::BuildHasher>(
     let connection_security_policy =
         metadata_arc(metadata, "mesh.connection_security_policy", "none");
     let mut key = MeshRequestKey {
+        reporter: MeshReporter::from_metadata(metadata),
         source_workload,
         source_namespace,
         source_principal,
@@ -3218,6 +3276,8 @@ pub fn mesh_label_fragment(key: &MeshRequestKey, le: Option<&str>) -> String {
 
 fn mesh_label_base_fragment(key: &MeshRequestKey) -> String {
     let mut labels = String::with_capacity(512);
+    // Istio renders `reporter` first; it is never removed.
+    let _ = write!(labels, "reporter=\"{}\"", key.reporter.as_str());
     write_optional_mesh_label(
         &mut labels,
         key,
@@ -3368,6 +3428,7 @@ mod tests {
 
     fn mesh_key() -> MeshRequestKey {
         MeshRequestKey {
+            reporter: MeshReporter::Source,
             source_workload: Arc::from("frontend"),
             source_namespace: Arc::from("default"),
             source_principal: Arc::from("source-principal"),

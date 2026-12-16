@@ -36,7 +36,7 @@ use tokio::net::UdpSocket;
 use tokio::sync::{oneshot, watch};
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 }
 
 /// Rewrite a watched material path atomically.

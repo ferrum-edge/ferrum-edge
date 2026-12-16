@@ -38,6 +38,83 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Sidecars reach Services their egress admits in another namespace (#7859)
+
+With `FERRUM_MESH_SIDECAR_ENFORCED=true`, a Sidecar or Ambient data plane whose
+`Sidecar` egress admits another namespace (`*/*`, `backend/*`, ...) now
+receives the workloads of the admitted Services there, so requests to them are
+routed instead of answered `404`. The data plane asks for them with the new
+`egress_admitted_workload_import` capability (native `MeshSubscribe` field 13,
+xDS `Node.metadata`). An older data plane does not ask and keeps the previous
+namespace-local view (still `404`), so a control-plane-first upgrade changes
+nothing until each data plane is upgraded. The imported route answers only to
+namespace-qualified names (`server.backend`, `server.backend.svc`, the FQDN);
+the bare short name keeps meaning the client's own namespace. With
+`FERRUM_MESH_DNS_PROXY_ENABLED=true`, the qualified names of an imported
+Service now resolve to its workload addresses, as for a Service in the
+client's own namespace, instead of being forwarded to the upstream resolver
+(which answered the ClusterIP).
+
+**Operator action:** none. Clients that relied on the `404` to keep a
+cross-namespace Service unreachable should narrow the `Sidecar` egress hosts or
+use an AuthorizationPolicy on the destination.
+
+### Mesh metrics gain a `reporter` label (#8057)
+
+**Breaking for saved queries.** Ten mesh families now carry
+`reporter="source"` or `reporter="destination"`:
+`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`,
+`ferrum_mesh_request_bytes`, `ferrum_mesh_response_bytes`,
+`ferrum_mesh_request_messages_total`, `ferrum_mesh_response_messages_total`,
+`ferrum_mesh_tcp_connections_opened_total`,
+`ferrum_mesh_tcp_connections_closed_total`, `ferrum_mesh_tcp_sent_bytes_total`
+and `ferrum_mesh_tcp_received_bytes_total`. Other mesh families are unchanged:
+`ferrum_mesh_tcp_egress_connections_total` in particular still carries only
+`transport`, `result` and `namespace`, so leave queries over it as they are.
+
+**Who is affected.** Anyone with recording rules, alerts or dashboards of their
+own over these families, and anyone whose Prometheus keeps history across the
+upgrade.
+
+**What changes.** Each series gains a label, so it becomes a new series: a
+`rate()` across the upgrade boundary sees the old series stop and the new one
+start, exactly as after a restart. A query that sums without naming `reporter`
+keeps working while only one side is scraped (the chart's ambient and
+east-west monitors), but double-counts a Sidecar hop once sidecars are
+scraped, because the caller's and the callee's sidecar each record the call.
+
+**What to do.** Add `reporter="source"` to queries that count calls (it is the
+only side Ambient application traffic is recorded on, and gateways report as
+`source`), or `reporter="destination"` to look at what a server saw. For a
+count that must include denies decided on either side, take the larger side
+per SPIFFE principal pair, as the bundled policy-deny panels do:
+`max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))`.
+Do not key that on workload labels: the caller's sidecar names the workloads by
+its app label and the matched route, the callee's by the caller's service
+account and its own workload, so a workload-keyed edge counts a Sidecar deny
+twice. The policy-deny "Denies by destination service" panel is now "Denies by
+destination principal" for the same reason.
+A Telemetry `tagOverrides` entry naming `reporter` is rejected. The bundled
+dashboards and the `FerrumMeshPolicyDenySpike` alert are already updated.
+
+Sidecar pods are still not scraped by default. To have the chart open sidecars
+and render their PodMonitor, set all of `injector.enabled=true`,
+`observability.metrics.meshExporter.enabled=true` (without the exporter a
+sidecar records no mesh metrics, and render fails), `observability.enabled=true`,
+`observability.metrics.podMonitor.sidecars.enabled=true` and
+`observability.metrics.podMonitor.sidecars.allowedCidrs`, and keep
+`observability.metrics.podMonitor.enabled` at its default `true`. Without
+`observability.enabled` (or with `podMonitor.enabled=false`) the chart still
+opens the sidecars but renders no PodMonitor, for a scrape configuration you
+manage yourself. Outside the chart, set
+`FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` (and optionally
+`FERRUM_INJECTOR_SIDECAR_METRICS_OWNER`) on the injector and
+`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` for the sidecars. Then re-create
+the injected pods. The chart's Sidecar PodMonitor selects pods by the
+`ferrum.io/sidecar-metrics` label the injector stamps with this release's owner
+value, so pods injected before the setting was enabled are not scraped until
+they are re-created.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -173,6 +250,53 @@ API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
 spec-owned resources; fixing only the resource leaves the stored spec
 document, which `POST /restore` and `validate --backup` still refuse.
 
+### AI request policies judge JSON sent without a JSON `Content-Type`
+
+**Behavior change.** `ai_request_guard`, `ai_semantic_firewall`,
+`ai_prompt_shield`, `ai_tool_governor`, `ai_transcript_audit` and the MCP
+tool-call detection used by `rate_limiting`, `ai_prompt_shield` and
+`ai_transcript_audit` now share one check for "this body may be a JSON
+document" when the request carries no JSON `Content-Type`. The check recognizes
+UTF-8 JSON with any leading JSON or Unicode whitespace, NUL bytes, a
+byte-order mark, comments, root arrays, strings and scalars, and UTF-16 /
+UTF-32 documents (with or without a byte-order mark, including ones led by
+Unicode whitespace).
+
+**Who is affected.** Routes with `ai_request_guard` or `ai_semantic_firewall`
+whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
+`Content-Type`:
+
+- A body the check flags that does not parse as strict UTF-8 JSON is now
+  refused as uninspectable (`malformed_json`, or `non_utf8_body` for a wide or
+  otherwise non-UTF-8 body) instead of passing uninspected. 1.1.1's
+  `ai_semantic_firewall` let such a body through when the label was not JSON;
+  it now applies its `on_error` disposition (`reject`, the `enforce` default,
+  refuses; `warn` / `allow` record the reason and pass).
+- `ai_request_guard` now evaluates root arrays, strings and scalars it sniffs,
+  as it already did for a declared JSON body, so a sniffed `["o3"]` on a route
+  that requires `model` is refused.
+- Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
+  are judged as JSON and refused when they do not parse.
+
+**Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
+requests are no longer skipped. Under `application/grpc+json`, the guard
+buffers the request, requires a complete sequence of uncompressed gRPC DATA
+frames (`malformed_grpc_frames` / `compressed_grpc_message` otherwise,
+returned to gRPC clients as `INVALID_ARGUMENT`), evaluates each message as a
+JSON request, and refuses a message that needs a `clamp` or `default` rewrite
+instead of rewriting it. Under `application/grpc` and `application/grpc+proto`,
+the guard decides from a bounded prefix (the first 5-byte frame header and, for
+valid first frames up to 64 KiB, a strict JSON check) and streams valid gRPC
+requests through without full buffering while checking framing incrementally
+(a malformed or truncated frame ends the stream with `INVALID_ARGUMENT`).
+Genuine protobuf frames pass untouched while bare JSON or strictly decoded
+JSON documents in the first frame fail closed.
+
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
+To keep passing bodies the plugins cannot inspect, set
+`fail_on_uninspectable_body: false` on the plugin (the request is then not
+inspected).
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -219,6 +343,49 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### Consistent hashing honours target weights (#8058)
+
+**Behaviour change.** `consistent_hashing` now sizes each target's share of
+the hash ring by its `weight` (see
+[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
+target got 150 ring points whatever its weight, so new keys were spread about
+evenly.
+
+**Who is affected.** Upstreams (or subsets / port overrides) whose effective
+algorithm is `consistent_hashing` and whose targets do not all have the same
+weight. That includes Gateway API routes with `sessionPersistence` and a
+weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
+target with `weight: 0`. Upstreams whose targets all share one weight build
+the same 150-point-per-target ring as 1.1.1; selection only differs for keys
+that cross the 128-position walk bound when eligible targets hold a small
+share of the ring (for example during wide outages or narrow locality
+groups), which now fall back to weighted rendezvous (HRW) hashing.
+
+**What changes on upgrade.**
+
+- New keys follow the configured weights: a 90/10 split now sends about 90% /
+  10% of new keys instead of about 50% / 50%.
+- Because the ring changes, some keys that hash (`hash_on: ip`,
+  `header:<name>`, or a `cookie:<name>` request without a valid session
+  token) map to a different target once, at the upgrade. Clients with a valid
+  sticky `cookie:<name>` session token stay on their bound target.
+- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
+  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
+  receives no new keys while any positive-weight candidate is eligible. It
+  keeps existing cookie sessions, and it still serves keys when every
+  positive-weight candidate is unhealthy.
+- Targets that share one `host:port` in the same upstream (for example two
+  `backendRefs` that resolve to one endpoint through different Services) now
+  each receive their share; on 1.1.1 the first such entry received every key.
+- Very uneven weights (beyond about 100:1) are approximated because each ring
+  is capped at 16,384 points (or 150 per positive-weight target, if larger).
+
+**How to prepare.** If an application depends on IP- or header-hashed
+affinity for unequal-weight upstreams, expect one remap at the upgrade, or
+set equal weights before upgrading and shift them afterwards. To keep a
+discovered endpoint in rotation for new keys, publish a positive weight for it
+instead of `0`.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
@@ -263,6 +430,33 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 **How to fix:** remove the key to use its default, or set a valid value (see
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
+
+### A hostless HTTPRoute is served on every listener it attaches to (#7845)
+
+**Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
+parentRef selects a whole Gateway attaches to every listener of that Gateway.
+In 1.1.1, when the Gateway also had a hostname-less listener, the route was
+served only on the hostname-less listener(s), while status reported it
+attached and `Programmed` on every listener. It is now served on each
+listener with that listener's own hostname: any host on a hostname-less
+listener, the listener hostname on a hostnamed one.
+
+**Who is affected.** Gateways that mix hostname-less and hostnamed listeners
+on different ports, such as a plain `http` listener next to an `https`
+listener with a hostname, with hostless routes attached to the whole Gateway.
+
+**What changes.** Those routes start serving the hostnamed listeners' ports.
+Each new claim is arbitrated against the routes already on that port and
+path in the same namespace: the older route (oldest `creationTimestamp`, then
+`{namespace}/{name}`) keeps the overlapping host+path, and the newer one is
+reported `Conflicted=True` for that claim only. A route that served a
+hostnamed port alone in 1.1.1 can therefore lose that path to an older
+hostless route on the same Gateway, and a GRPCRoute on such a listener can
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+routes of one kind making the same match on one listener now contend whatever
+their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
+parentRef a `sectionName` or `port`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -359,6 +553,67 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
+
+**Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
+(default `3600`) now bounds inbound mesh HBONE tunnels (byte-stream, datagram
+and ServiceWaypoint L7) that admitted an authenticated principal, such as a
+peer SVID. Up to 1.1.1 such a tunnel ended only when the peer SVID expired, so
+it could outlive the configured maximum.
+
+**Who is affected.** Mesh deployments (Sidecar, Ambient, waypoints) that keep
+one HBONE tunnel open longer than the maximum: long-lived database, message
+broker or streaming connections carried through the mesh. With the default,
+such a tunnel is now reset with `RST_STREAM(CONNECT_ERROR)` one hour after its
+CONNECT, or earlier when the peer SVID expires first. The application sees its
+connection closed and must reconnect; the next CONNECT is admitted with a fresh
+lifetime.
+
+**How to check.** After upgrading, watch
+`ferrum_mesh_hbone_tunnel_revocations_total{reason="authenticated_stream_max_lifetime"}`.
+A steady rate means tunnels are reaching the maximum.
+
+**How to adjust.** Make sure clients reconnect after a dropped connection
+(most connection pools do), or raise
+`FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
+setting also bounds every other authenticated stream, so raising it lengthens
+those as well. There is no setting that leaves HBONE tunnels unbounded.
+
+### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
+
+**Behaviour change.** A request field whose name is a non-exact spelling of a
+field the gateway strips before the backend (`Content_Length`,
+`Transfer_Encoding`, `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`,
+`TE` in any case, `X_Grpc_Web_Mode`, `X_Ferrum_Original_Content_Encoding`,
+and the other hop-by-hop and framing names) is now removed too, on every
+protocol path, the request-trailer boundary and `request_mirror` /
+`load_testing` secondaries. On HTTP/3 every client `Early-Data` spelling
+(`early_data`, any case) is removed at ingress, and a 0-RTT request now carries
+`Early-Data: 1` on mesh dispatch, rotated retries and mirrors as well as the
+native and bridge paths. On every protocol, a plugin can no longer remove or
+contradict the `Early-Data: 1` marker of a request classified as early data. A
+backend WebSocket handshake drops `Sec_WebSocket_Key`-style spellings of the
+handshake fields.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses these spellings as it already refused the hyphenated names, so a
+configuration with, for example, a `proxy_authorization` or `TE` upstream
+header now fails plugin construction (the OpenAPI bridge already refused them).
+Headers that a `serverless_function` `pre_proxy` response asks to add to the
+backend request are dropped under such names, as the hyphenated names already
+were.
+
+**Who is affected.** Only a client or plugin that relied on sending such a
+field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
+spellings as the same variable as the hyphenated field, so before this change
+a client could put a value next to, or in place of, the one the gateway sent
+or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
+
+**How to fix:** for traffic, nothing to configure. Rename an `mcp_gateway`
+upstream header that uses one of these names to an application-specific name.
+If an application genuinely needs one of these values, send it under an
+application-specific name.
+
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
 The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
@@ -414,6 +669,135 @@ SSRF/scheme validation` instead of a repeated poll failure).
 
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
+
+### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
+
+Not breaking. Three changes for data planes that serve Kubernetes Gateway API
+TLS listeners from a Kubernetes-controller control plane:
+
+- **Chart RBAC.** The `ferrum-gateway` chart can now render the `get` grant a
+  data plane needs on its listener certificate Secrets:
+  `gatewayApi.secretReaderRbac.enabled=true` (mode `dp` only, off by default)
+  renders one `Role` and `RoleBinding` per `gatewayApi.secretReaderRbac.secrets`
+  entry. List the listener Secrets in each entry's `resourceNames`; an empty
+  list grants `get` on every Secret in that namespace. If you added this RBAC
+  by hand, you can keep it or move it to the chart; delete the hand-made objects
+  after the chart's are in place. The chart refuses the grant for the shared
+  `default` ServiceAccount, and an entry without a namespace while
+  `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
+  `ferrum.conf` or `extraEnv`).
+- **Withdrawn listeners are visible.** A data plane exports
+  `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
+  the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
+  (fires after 10 minutes above 0;
+  [runbook](runbooks/gateway.md#ferrumgatewaylistenercertificatewithdrawn)).
+  Gateway and listener status still report a withdrawn listener
+  `Programmed=True`: the control plane writes status, every control plane
+  replica writes the same status from the cluster objects it watches, and a
+  withdrawal belongs to one data plane pod.
+- **Retries continue while disconnected.** Background retries of a listener
+  withdrawn over a failed read used to stop when the data plane lost its
+  control plane and resume only with the next snapshot after it reconnected.
+  They now keep their schedule (about 2 seconds, backing off to once a minute)
+  while the data plane is disconnected, in the pause between connection
+  attempts, so a listener whose Secret becomes readable again recovers during
+  a control-plane outage.
+- **ConfigSync connection setup is bounded.** Establishing a connection to a
+  control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
+  so a control plane that stalls a handshake makes the data plane fail over
+  instead of waiting forever. No configuration change is needed.
+
+### Conflicting Kubernetes routes are refused instead of published (#8052)
+
+**Breaking.** The Kubernetes controller now refuses route objects whose
+routes a data plane would refuse, instead of publishing them:
+
+- A VirtualService whose own routes a data plane refuses, such as a literal
+  `*` in `hosts` or more than 100 hosts, is refused with
+  `FerrumAccepted=False`.
+- Of two Istio VirtualServices whose `http` routes share a host and listen
+  path in one namespace, the newer one is refused with
+  `FerrumAccepted=False`. The same applies to a VirtualService
+  `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
+  port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
+  TLSRoute on one port (a refused route reports `Accepted=False`).
+- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
+  but opens nothing there: `Programmed=False` / `Conflicted`.
+- A TCPRoute with more than one rule on a Gateway listener is refused with
+  `Accepted=False` / `UnsupportedValue`.
+
+"Newer" means a later `metadata.creationTimestamp`, then namespace/name.
+
+**What 1.1.1 did.** It published these routes, and every data plane of the
+namespace refused the snapshot: it kept serving its previous configuration and
+applied no later change to that namespace, Kubernetes or not, until the
+conflict was removed. A namespace affected today is frozen already.
+
+**Who is affected.** Clusters where such a pair or a multi-rule TCPRoute
+exists. After the upgrade the older resource keeps serving, the newer one
+reports the refusal in its status, and the namespace's data planes apply
+changes again.
+
+**How to check.** Look for VirtualServices and routes that report
+`FerrumAccepted=False` or `Accepted=False` after the upgrade, and for CP
+errors containing `Kubernetes configuration rejected for namespace`.
+
+**How to fix.** Give the newer resource a distinct host, path or port, merge
+the two resources, or give each rule of a multi-rule TCPRoute its own
+TCPRoute and listener.
+
+### Per-route admission for oversized Kubernetes route expansions and dispatch configs
+
+The Kubernetes translator now refuses individual routes that exceed Ferrum's
+data-plane size and path bounds at translation time, instead of letting them
+reach the publish-time namespace containment gate or data-plane snapshot
+validation:
+
+- **Istio `VirtualService` HTTP `match[].uri` paths.** VirtualService HTTP
+  routes now run the same listen-path admission check as Gateway API routes at
+  translation time (maximum 500 bytes, no control characters, canonical policy
+  path, compilable regex), including on guarded routes that collapse onto a
+  broader `listen_path`. An inadmissible VirtualService is refused per object
+  with `FerrumAccepted=False` / `Invalid` naming the failing match and limit.
+- **Per-upstream target limit (`MAX_TARGETS_PER_UPSTREAM`, 1000).** A route
+  whose headless Service, selector-less Service (counting unique `(address,
+  port)` endpoints across slices), `ServiceImport`, combined rule
+  `backendRefs`, or VirtualService `http[].route[]` expands to more than 1000
+  targets is refused per object (`Accepted=False` / `UnsupportedValue` on
+  Gateway API routes; `FerrumAccepted=False` / `Invalid` on VirtualServices)
+  rather than being silently truncated or containing a shared Gateway's entire
+  namespace. Selector-backed ClusterIP Services with session persistence keep
+  their existing Service DNS fallback and warning.
+- **`mesh_route_dispatch` plugin config size limit (`MAX_PLUGIN_CONFIG_SIZE`,
+  1 MiB).** A single route (`HTTPRoute`, `GRPCRoute`, or `VirtualService`)
+  whose generated `mesh_route_dispatch` plugin config exceeds 1,048,576 bytes
+  is refused at translation time. When multiple `HTTPRoute`, `GRPCRoute`, or
+  GAMMA routes merge onto one shared proxy whose combined
+  `mesh_route_dispatch` config exceeds 1 MiB, routes are admitted in Gateway API
+  conflict order (by `metadata.creationTimestamp`, then `{namespace}/{name}`,
+  then kind) so older routes stay programmed and newer overflowing route(s) are
+  refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
+  GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
+  cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
+  those ports.
+
+**What changed.** Previously, oversized upstreams and merged
+`mesh_route_dispatch` configs bypassed per-route translation admission and
+either caused data planes to refuse the snapshot or triggered namespace-wide
+containment on a shared Gateway's namespace, stopping updates for other tenants
+on that Gateway. Now only the offending route is refused and every other route
+keeps updating.
+
+**How to check.** Inspect route status conditions for `Accepted=False`
+(`UnsupportedValue`) or `FerrumAccepted=False` (`Invalid`) messages naming the
+500-byte listen-path limit, the 1000-target per-upstream limit, or the
+1,048,576-byte plugin config size limit.
+
+**How to fix.** Shorten or canonicalize the VirtualService URI match, route to
+a ClusterIP Service (or split large endpoint sets across Services/routes so
+each upstream has at most 1000 targets), or split large merged rule sets across
+distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
+stays within 1 MiB.
 
 ## Upgrading to 1.1.1
 
@@ -1902,7 +2286,8 @@ What to check before upgrading:
   again. A certificate that is not valid yet is retried the same way. Material that was
   read but is invalid, expired or does not pair is not retried; it changes
   only with a new snapshot. Retries run while the data plane is connected to a
-  control plane. A background retry never
+  control plane (from the next release they also run while it is
+  disconnected; see #8061 above). A background retry never
   withdraws a serving listener over a failed read.
 - **Readiness.** A data plane becomes Ready once it applies a snapshot, even
   while a listener is withdrawn: one listener's unreadable Secret no longer

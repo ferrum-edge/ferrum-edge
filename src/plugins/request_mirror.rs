@@ -3319,6 +3319,18 @@ impl Plugin for RequestMirror {
             &route_credentials.header_names,
             &route_credentials,
         );
+        // The credential policy drops by value as well as by name, so it can
+        // take the RFC 8470 marker with it; a mirrored early-data request is
+        // still a replay risk at the shadow target (issue #8053).
+        if ctx.is_early_data
+            && !mirror_headers
+                .iter()
+                .any(|(name, value)| name == "early-data" && value == "1")
+        {
+            mirror_headers
+                .retain(|(name, _)| !crate::proxy::headers::is_early_data_request_header(name));
+            mirror_headers.push(("early-data".to_string(), "1".to_string()));
+        }
         if let Some(shadow_host) = mesh_shadow_host {
             // Keep the configured mirror URL as the dial/TLS identity. Only
             // the application Host/:authority follows Envoy's route-local
@@ -3466,7 +3478,7 @@ impl Plugin for RequestMirror {
             // Connection-listed, framing, proxy-owned forwarding, and Host
             // fields; credential policy then stripped origin-bound secrets.
             for (key, value) in &mirror_headers {
-                req_builder = req_builder.header(key.as_str(), value.as_str());
+                req_builder = req_builder.header(key.as_str(), value.as_bytes());
             }
             req_builder =
                 crate::proxy::hop_limit::stamp_plugin_call_proxy_hops(req_builder, proxy_hops);

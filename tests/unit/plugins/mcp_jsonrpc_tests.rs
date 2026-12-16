@@ -253,6 +253,23 @@ fn lenient_tool_call_prefilter_flags_encodings_comments_and_json5_whitespace() {
     flagged.push(utf16_be(r#"{"method":"tools/call"}"#));
     flagged.push(utf32(call, u32::to_le_bytes));
     flagged.push(utf32(call, u32::to_be_bytes));
+    // NUL bytes mixed with Unicode whitespace ahead of a UTF-8 call, and a
+    // wide-encoded call led by Unicode whitespace whose code unit has neither
+    // a NUL nor an ASCII whitespace byte (U+3000 in UTF-16LE is `00 30`): a
+    // decoder that skips NULs and Unicode whitespace reads the call.
+    for whitespace in [
+        '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2028}', '\u{2029}', '\u{205F}',
+        '\u{3000}',
+    ] {
+        let mut nul_led = vec![0u8];
+        nul_led.extend(format!("{whitespace}{call}").into_bytes());
+        flagged.push(nul_led);
+        let led = format!("{whitespace}{call}");
+        flagged.push(led.encode_utf16().flat_map(u16::to_le_bytes).collect());
+        flagged.push(utf16_be(&led));
+        flagged.push(utf32(&led, u32::to_le_bytes));
+    }
     for body in &flagged {
         assert!(may_carry_tool_call(body), "{body:?}");
     }

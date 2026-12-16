@@ -14871,7 +14871,7 @@ fn attach_config_cursor_header(
     mut response: Response<Full<Bytes>>,
     cursor: LiveApplyCursor,
 ) -> Response<Full<Bytes>> {
-    if let Ok(value) = hyper::header::HeaderValue::from_str(&format!(
+    if let Ok(value) = crate::util::http_headers::header_value_from_text(&format!(
         "{}:{}",
         cursor.topology_epoch, cursor.sequence
     )) {

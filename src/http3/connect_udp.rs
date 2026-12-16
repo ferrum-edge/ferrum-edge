@@ -255,9 +255,7 @@ pub fn classify_h3_extended_connect<B>(req: &http::Request<B>) -> H3ExtendedConn
     }
     match req.extensions().get::<h3::ext::Protocol>() {
         None => H3ExtendedConnect::None,
-        Some(protocol) if *protocol == h3::ext::Protocol::WEB_SOCKET => {
-            H3ExtendedConnect::WebSocket
-        }
+        Some(protocol) if *protocol == h3::ext::Protocol::WEBSOCKET => H3ExtendedConnect::WebSocket,
         Some(protocol) if *protocol == h3::ext::Protocol::CONNECT_UDP => {
             H3ExtendedConnect::ConnectUdp
         }

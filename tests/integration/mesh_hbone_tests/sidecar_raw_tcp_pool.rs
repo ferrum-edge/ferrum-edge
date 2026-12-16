@@ -99,7 +99,7 @@ async fn echo(tunnel: &mut H2ConnectTunnel, payload: &[u8]) {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn sidecar_raw_tcp_tunnels_share_pooled_connections_through_a_ferrum_destination() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let destination_id: SpiffeId = "spiffe://cluster.local/ns/default/sa/orders"
         .parse()
@@ -214,7 +214,7 @@ async fn a_stalled_destination_application_never_starves_sibling_tunnels() {
     use ferrum_edge::modes::mesh::MeshTrafficDirection;
     use ferrum_edge::proxy::start_proxy_listener_with_bound_listener_and_mesh_direction;
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let destination_id: SpiffeId = "spiffe://cluster.local/ns/default/sa/orders"
         .parse()

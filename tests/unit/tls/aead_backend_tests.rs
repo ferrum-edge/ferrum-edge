@@ -1765,7 +1765,7 @@ mod ordinary_profile {
 
     #[test]
     fn aws_lc_backend_replaces_every_suite_and_nothing_else() {
-        let ring = rustls::crypto::ring::default_provider();
+        let ring = crate::ring_provider::provider();
         let ring_selected = provider(AeadBackend::Ring);
         let aws_lc_selected = provider(AeadBackend::AwsLc);
 

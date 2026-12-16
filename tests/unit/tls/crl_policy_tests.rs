@@ -61,7 +61,7 @@ use time::{Duration as TimeDuration, OffsetDateTime};
 fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -1063,7 +1063,7 @@ fn applying_the_policy_to_an_empty_crl_list_is_a_no_op() {
     roots.add(pki.root_der.clone()).expect("add root");
     let builder = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(crate::ring_provider::provider()),
     );
 
     apply_client_crl_policy(builder, &[])
@@ -1695,4 +1695,198 @@ fn probe_verifier_build_failure_without_san_list_is_not_reported_as_san_pinning(
         !error.contains("SAN allow-list"),
         "a verifier build failure must not name the SAN allow-list: {error}"
     );
+}
+
+// ── Pooled mesh connection deadline (issue #8054) ────────────────────────
+
+/// A whole-second instant `offset` from now, so the CRL's `nextUpdate`
+/// round-trips exactly through its DER time encoding.
+fn whole_second(offset: TimeDuration) -> OffsetDateTime {
+    (OffsetDateTime::now_utc() + offset)
+        .replace_nanosecond(0)
+        .expect("whole second")
+}
+
+fn crl_until(issuer: &Issuer<'static, KeyPair>, next_update: OffsetDateTime) -> Vec<u8> {
+    signed_crl_der(
+        issuer,
+        &[],
+        next_update - TimeDuration::days(2),
+        next_update,
+    )
+}
+
+fn pool_crl_bound(
+    crls: Vec<Vec<u8>>,
+    chain: &[CertificateDer<'static>],
+    dial_started: OffsetDateTime,
+) -> u64 {
+    ferrum_edge::_test_support::mesh_pool_crl_not_after_for_test(
+        &Arc::new(crl_list(crls)),
+        chain,
+        u64::try_from(dial_started.unix_timestamp()).expect("post-epoch"),
+    )
+}
+
+fn bound_of(next_update: OffsetDateTime) -> u64 {
+    u64::try_from(next_update.unix_timestamp() - 1).expect("post-epoch")
+}
+
+/// The reported failure: one expired CRL from an unrelated CA in the shared
+/// list made every pooled connection born expired. Only the CRL the verifier
+/// could enforce for the peer chain bounds it.
+#[test]
+fn an_expired_unrelated_crl_does_not_bound_a_pooled_mesh_connection() {
+    let pki = build_chain_pki();
+    let authoritative = whole_second(TimeDuration::days(7));
+    let chain = [pki.leaf_a_der.clone(), pki.intermediate_a_der.clone()];
+    let bound = pool_crl_bound(
+        vec![
+            crl_until(&pki.unrelated_issuer, whole_second(-TimeDuration::hours(1))),
+            crl_until(&pki.intermediate_a_issuer, authoritative),
+        ],
+        &chain,
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(bound, bound_of(authoritative));
+}
+
+/// A live CRL from an unrelated CA that expires sooner does not shorten the
+/// connection either: the verifier never consults it for this chain.
+#[test]
+fn a_sooner_unrelated_crl_does_not_bound_a_pooled_mesh_connection() {
+    let pki = build_chain_pki();
+    let authoritative = whole_second(TimeDuration::days(7));
+    let chain = [pki.leaf_a_der.clone(), pki.intermediate_a_der.clone()];
+    let bound = pool_crl_bound(
+        vec![
+            crl_until(&pki.unrelated_issuer, whole_second(TimeDuration::hours(1))),
+            crl_until(&pki.intermediate_a_issuer, authoritative),
+        ],
+        &chain,
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(bound, bound_of(authoritative));
+}
+
+/// Every CRL that can police a certificate on the presented path bounds the
+/// connection: the root's CRL (for the intermediate) as well as the
+/// intermediate's (for the leaf), whichever expires first.
+#[test]
+fn every_crl_for_the_presented_path_bounds_a_pooled_mesh_connection() {
+    let pki = build_chain_pki();
+    let root_next = whole_second(TimeDuration::hours(3));
+    let intermediate_next = whole_second(TimeDuration::days(7));
+    let chain = [pki.leaf_a_der.clone(), pki.intermediate_a_der.clone()];
+    let bound = pool_crl_bound(
+        vec![
+            crl_until(&pki.intermediate_a_issuer, intermediate_next),
+            crl_until(&pki.root_issuer, root_next),
+        ],
+        &chain,
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(bound, bound_of(root_next));
+
+    // A leaf-only chain names only the intermediate as an issuer.
+    let leaf_only = pool_crl_bound(
+        vec![
+            crl_until(&pki.intermediate_a_issuer, intermediate_next),
+            crl_until(&pki.root_issuer, root_next),
+        ],
+        std::slice::from_ref(&pki.leaf_a_der),
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(leaf_only, bound_of(intermediate_next));
+}
+
+/// A same-issuer record already expired when the dial began cannot have been
+/// enforced for a chain that then verified (it was scoped away, or the
+/// handshake would have failed), so it does not make the connection born
+/// expired; a live record from that issuer still bounds it.
+#[test]
+fn a_record_expired_before_the_dial_does_not_bound_a_pooled_mesh_connection() {
+    let pki = build_chain_pki();
+    let live = whole_second(TimeDuration::days(2));
+    let chain = [pki.leaf_a_der.clone(), pki.intermediate_a_der.clone()];
+    let dial_started = OffsetDateTime::now_utc();
+    let bound = pool_crl_bound(
+        vec![
+            crl_until(
+                &pki.intermediate_a_issuer,
+                whole_second(-TimeDuration::hours(1)),
+            ),
+            crl_until(&pki.intermediate_a_issuer, live),
+        ],
+        &chain,
+        dial_started,
+    );
+    assert_eq!(bound, bound_of(live));
+
+    // A record that expires AFTER the dial started still bounds it, even
+    // though it is already past `nextUpdate` when the bound is computed: the
+    // filter is the dial start, never the time the handshake completed.
+    let lapsed = whole_second(-TimeDuration::seconds(30));
+    let bound = pool_crl_bound(
+        vec![crl_until(&pki.intermediate_a_issuer, lapsed)],
+        &chain,
+        lapsed - TimeDuration::seconds(5),
+    );
+    assert_eq!(bound, bound_of(lapsed));
+    // Dial start exactly at `nextUpdate`: webpki already refuses then, so the
+    // record cannot have been enforced for a chain that verified.
+    let bound = pool_crl_bound(
+        vec![crl_until(&pki.intermediate_a_issuer, lapsed)],
+        &chain,
+        lapsed,
+    );
+    assert_eq!(bound, u64::MAX);
+}
+
+/// No CRL that could police the chain leaves the connection unbounded by
+/// CRLs; an empty list does too.
+#[test]
+fn no_applicable_crl_leaves_a_pooled_mesh_connection_unbounded_by_crls() {
+    let pki = build_chain_pki();
+    let chain = [pki.leaf_a_der.clone(), pki.intermediate_a_der.clone()];
+    assert_eq!(
+        pool_crl_bound(
+            vec![crl_until(
+                &pki.unrelated_issuer,
+                whole_second(TimeDuration::hours(1))
+            )],
+            &chain,
+            OffsetDateTime::now_utc(),
+        ),
+        u64::MAX
+    );
+    assert_eq!(
+        pool_crl_bound(Vec::new(), &chain, OffsetDateTime::now_utc()),
+        u64::MAX
+    );
+}
+
+/// A presented certificate that cannot be read falls back to every record that
+/// was live when the dial began, never to none.
+#[test]
+fn an_unreadable_presented_certificate_bounds_by_every_live_crl() {
+    let pki = build_chain_pki();
+    let unrelated_next = whole_second(TimeDuration::hours(1));
+    let chain = [
+        pki.leaf_a_der.clone(),
+        CertificateDer::from(vec![0x30, 0x03, 0x02, 0x01, 0x00]),
+    ];
+    let bound = pool_crl_bound(
+        vec![
+            crl_until(&pki.unrelated_issuer, whole_second(-TimeDuration::hours(1))),
+            crl_until(&pki.unrelated_issuer, unrelated_next),
+            crl_until(
+                &pki.intermediate_a_issuer,
+                whole_second(TimeDuration::days(7)),
+            ),
+        ],
+        &chain,
+        OffsetDateTime::now_utc(),
+    );
+    assert_eq!(bound, bound_of(unrelated_next));
 }

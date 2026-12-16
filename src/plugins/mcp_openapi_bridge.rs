@@ -692,7 +692,7 @@ impl BridgeOperation {
                     }
                     let joined = scalar_or_array_texts(value)?.join(",");
                     if joined.len() > MAX_BRIDGE_SCALAR_ARGUMENT_BYTES
-                        || http::HeaderValue::from_str(&joined).is_err()
+                        || crate::util::http_headers::header_value_from_text(&joined).is_err()
                     {
                         return Err(argument_error(
                             "a header parameter value is not a valid bounded header value",

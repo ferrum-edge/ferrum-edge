@@ -323,7 +323,7 @@ async fn start_grpc_echo_backend() -> (u16, tokio::task::JoinHandle<()>) {
                     let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, std::io::Error>>(2);
                     let _ = tx.send(Ok(Frame::data(body_bytes))).await;
                     let mut trailers = hyper::HeaderMap::new();
-                    if let Ok(value) = hyper::header::HeaderValue::from_str(&status) {
+                    if let Ok(value) = hyper::header::HeaderValue::from_bytes(status.as_bytes()) {
                         trailers.insert("grpc-status", value);
                     }
                     let _ = tx.send(Ok(Frame::trailers(trailers))).await;

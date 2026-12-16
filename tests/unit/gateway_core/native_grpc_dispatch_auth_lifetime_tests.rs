@@ -2156,7 +2156,8 @@ const H3_CANDIDATE_HANDSHAKES: &str = concat!(
     ".await.map_err(|e|anyhow::anyhow!(\"QUICconnectionfailed:{}\",e))?;",
     "letquic_conn=connection.clone();letmutbuilder=h3::client::builder();",
     "builder.max_field_section_size(h3_backend_response_max_field_section_size)",
-    ".max_buffered_frame_len(h3_max_buffered_frame_len);",
+    ".max_buffered_frame_len(h3_max_buffered_frame_len)",
+    ".send_grease(false);",
     "let(mutdriver,send_request)=",
     "boxed_h3_future(||builder.build(H3BackendQuicConnection::new(connection)))",
     ".await.map_err(|e|anyhow::anyhow!(\"HTTP/3handshakefailed:{}\",e))?;"

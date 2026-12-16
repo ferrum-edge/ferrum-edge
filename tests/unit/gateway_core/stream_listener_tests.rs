@@ -1985,7 +1985,7 @@ fn generate_test_ca_pem(common_name: &str) -> String {
 /// listener cleanly.
 #[tokio::test]
 async fn test_in_place_backend_tls_rotation_to_invalid_keeps_old_listener_serving() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("ca.pem");
     std::fs::write(&ca_path, generate_test_ca_pem("Rotation CA A")).expect("write initial ca");
@@ -2092,7 +2092,7 @@ async fn tenant_tls_file_swapped_to_escaping_symlink_keeps_previous_tcp_tls_list
         return;
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let work = tempfile::tempdir().expect("tempdir");
     let root = work.path().join("tenant");
     let outside = work.path().join("outside");
@@ -2177,7 +2177,7 @@ async fn tenant_tls_file_swapped_to_escaping_symlink_keeps_previous_tcp_tls_list
 /// same reload, and restarts once the material is valid again.
 #[tokio::test]
 async fn test_crl_rotation_with_invalid_tls_rotation_tears_down_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("ca.pem");
     std::fs::write(&ca_path, generate_test_ca_pem("CRL Rotation CA A")).expect("write initial ca");
@@ -2256,7 +2256,7 @@ async fn test_crl_rotation_with_invalid_tls_rotation_tears_down_listener() {
 /// (visible failure) until the material is fixed.
 #[tokio::test]
 async fn test_mixed_routing_change_and_invalid_tls_rotation_tears_down_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("ca.pem");
     std::fs::write(&ca_path, generate_test_ca_pem("Mixed Update CA")).expect("write initial ca");
@@ -2327,7 +2327,7 @@ async fn test_mixed_routing_change_and_invalid_tls_rotation_tears_down_listener(
 /// than silently keep serving material from the previous source.
 #[tokio::test]
 async fn test_tls_source_change_to_invalid_material_tears_down_listener() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_a_path = dir.path().join("ca-a.pem");
     std::fs::write(&ca_a_path, generate_test_ca_pem("Source Change CA A")).expect("write ca a");
@@ -2400,7 +2400,7 @@ async fn test_tls_source_change_to_invalid_material_tears_down_listener() {
 /// reserved for same-source content rotation.
 #[tokio::test]
 async fn test_reconcile_detects_upstream_resolved_tls_change() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_a_path = dir.path().join("upstream-ca-a.pem");
     let ca_b_path = dir.path().join("upstream-ca-b.pem");
@@ -2801,11 +2801,11 @@ async fn swap_frontend_tls_config_replaces_slot_without_reconcile() {
     // replaced the pointer. Using a CryptoProvider-free ServerConfig isn't
     // possible, but we can compare two Option<Arc<...>> by Arc::as_ptr
     // after wrapping with Arc::new.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     // Build two distinct `Arc<rustls::ServerConfig>` instances. The actual
     // crypto here doesn't matter — we never drive a handshake against it.
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(crate::ring_provider::provider());
     let cfg_a = Arc::new(
         rustls::ServerConfig::builder_with_provider(provider.clone())
             .with_protocol_versions(rustls::ALL_VERSIONS)
@@ -2905,7 +2905,7 @@ async fn rejected_mesh_node_waypoint_dtls_candidate_is_reported_on_overload() {
 #[tokio::test]
 async fn mesh_tcp_tls_swap_does_not_seed_ordinary_dtls_generation_without_listeners() {
     let manager = create_manager(empty_config());
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     manager.swap_frontend_tls_config(Some(dummy_server_config()));
 
     assert!(
@@ -2928,7 +2928,7 @@ async fn mesh_tcp_tls_swap_does_not_seed_ordinary_dtls_generation_without_listen
 /// policy when mesh PeerAuthentication reloads the TCP+TLS slot.
 #[tokio::test]
 async fn ordinary_dtls_listener_keeps_dedicated_policy_across_mesh_tcp_tls_swap() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let dir = tempfile::tempdir().expect("tempdir");
     let (cert_path, key_path) = write_ecdsa_pem_pair(dir.path(), "dtls-dedicated");
     let (ca_path, _) = write_ecdsa_pem_pair(dir.path(), "dtls-client-ca");
@@ -2989,7 +2989,7 @@ async fn ordinary_dtls_listener_keeps_dedicated_policy_across_mesh_tcp_tls_swap(
 /// status even when a mesh TCP+TLS swap also runs.
 #[tokio::test]
 async fn ordinary_dtls_build_failure_keeps_last_good_across_mesh_tcp_tls_swap() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let manager = create_manager(empty_config());
     let (_gen, _) = manager
         .publish_frontend_dtls_generation(ephemeral_frontend_dtls_config(), false)
@@ -3222,7 +3222,7 @@ impl rustls::server::ResolvesServerCert for NoopCertResolver {
 }
 
 fn dummy_server_config() -> Arc<rustls::ServerConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     Arc::new(
         rustls::ServerConfig::builder_with_provider(provider)
             .with_protocol_versions(rustls::ALL_VERSIONS)

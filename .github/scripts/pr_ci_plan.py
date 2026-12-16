@@ -2210,7 +2210,7 @@ def self_test() -> int:
         ),
         (
             "pull_request",
-            ["vendor/h3-0.0.8-ferrum-patched/src/lib.rs"],
+            ["vendor/h3-0.0.9-ferrum-patched/src/lib.rs"],
             {
                 "run_rust": True,
                 "run_lint": True,

@@ -192,16 +192,18 @@ The load balancer maintains per-upstream state that varies by algorithm. This is
 | Round-robin | ~64 bytes | Single atomic counter |
 | Weighted round-robin | ~64 bytes per target | Atomic weight counters per target |
 | Least-connections / least-latency | ~56 bytes per target | One shared runtime-state slot per distinct `host:port`: active-connection count, latency EWMA, sample count (a 48-byte allocation plus an 8-byte pointer). Every algorithm keeps this slot, so it applies to all upstreams |
-| Consistent hashing | ~3.6 KB per target | 150 virtual nodes per target in the hash ring |
+| Consistent hashing | ~3 KB per target at equal weights; at most 320 KB per ring (or 3 KB per target if larger) | 150 virtual nodes for the lowest-weight target, proportionally more for heavier targets, capped at 16,384 per ring (20 bytes each, including the walk's skip table); SRV-tiered upstreams cap each priority tier separately |
 | Random | ~0 bytes | Stateless |
 
 **Memory estimate for consistent hashing:**
 
 ```
-hash_ring_memory ≈ num_upstreams × targets_per_upstream × 150 × 24 bytes
+hash_ring_memory ≈ num_rings × ring_points × 20 bytes
+ring_points       = sum over targets of round(150 × weight / lowest_weight),
+                    capped at max(16384, 150 × positive_weight_targets)
 ```
 
-For 50 upstreams with 10 targets each using consistent hashing: ~1.8 MB. Negligible for most deployments.
+A ring is built for each consistent-hashing upstream, subset, and port override. For 50 upstreams with 10 equal-weight targets each: ~1.5 MB. Unequal weights raise the per-ring size up to the 320 KB cap (for example, a 99:1 split uses 15,000 points, ~300 KB), so 50 such upstreams use at most ~16 MB. An upstream discovered from DNS SRV records applies the cap to each priority tier.
 
 All load balancer state is pre-computed at config load time — no per-request allocation. See [Load Balancing](load_balancing.md) for algorithm details.
 

@@ -581,6 +581,7 @@ mod audience_binding {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         client.mesh_subscribe(tonic::Request::new(request)).await?;
         Ok(())

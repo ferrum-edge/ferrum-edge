@@ -1,78 +1,33 @@
-### Summary
+# `Protocol::from_str` matches `:protocol` tokens case-sensitively
 
-`h3::ext::Protocol` only recognises `"webtransport"` and `"connect-udp"`,
-which prevents `h3` 0.0.8 from accepting HTTP/3 Extended CONNECT
-requests carrying `:protocol = "websocket"` (RFC 9220). The server
-rejects the HEADERS frame as malformed before the application can ever
-see the request.
+## Summary
 
-### Reproduction
+`h3::ext::Protocol::from_str` compares the `:protocol` pseudo-header value
+byte-exactly against `webtransport`, `connect-udp`, `connect-ip`, and
+`websocket`. A request carrying `:protocol = WebSocket` (or `CONNECT-UDP`)
+therefore fails `try_value` in `proto/headers.rs`, and the stream is reset
+with `H3_MESSAGE_ERROR` before the application sees the request.
 
-1. Build an `h3::server::Builder` with `enable_extended_connect(true)`.
-2. Send a CONNECT request from a client over QUIC with:
-   - `:method = CONNECT`
-   - `:scheme = https`
-   - `:authority = example.com`
-   - `:path = /chat`
-   - `:protocol = websocket`
-3. The server returns `HeaderError::invalid_value` for `:protocol`
-   instead of surfacing the request to `accept()`.
+## Why this is a bug
 
-### Expected
+`:protocol` values come from the HTTP Upgrade Token Registry (RFC 8441 §4,
+reused by RFC 9220 §3 and RFC 9298 §3). RFC 9110 §7.8 says: "A protocol-name
+token is case-insensitive" and recipients SHOULD use case-insensitive
+comparison when matching protocol names. The `h2` crate's Extended CONNECT
+path hands the token to the application unmodified, so HTTP/2 servers built on
+`hyper` accept the mixed-case token while HTTP/3 servers built on `h3` reset
+the stream.
 
-`accept()` returns the request with `request.extensions().get::<Protocol>()`
-holding the parsed value, exactly as it does today for `webtransport` and
-`connect-udp`.
-
-### Root cause
-
-`h3/src/ext.rs`:
+## Reproduction
 
 ```rust
-impl FromStr for Protocol {
-    type Err = InvalidProtocol;
-    fn from_str(s: &str) -> Result<Self, Self::Err> {
-        match s {
-            "webtransport" => Ok(Self(ProtocolInner::WebTransport)),
-            "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
-            _ => Err(InvalidProtocol),
-        }
-    }
-}
+use std::str::FromStr;
+assert!(h3::ext::Protocol::from_str("websocket").is_ok());
+assert!(h3::ext::Protocol::from_str("WebSocket").is_err()); // should be Ok
 ```
 
-`h3/src/proto/headers.rs` (`try_value`) then turns `InvalidProtocol` into
-`HeaderError::invalid_value`, which rejects the entire HEADERS frame.
+## Proposed fix
 
-### Spec references
-
-- [RFC 9220](https://www.rfc-editor.org/rfc/rfc9220) — Bootstrapping
-  WebSockets with HTTP/3. Mirrors RFC 8441 § 4 for HTTP/2 (already
-  supported by `h3` via WebTransport's `enable_extended_connect`
-  plumbing).
-- IANA "HTTP Upgrade Token" / `:protocol` registry includes
-  `"websocket"`.
-
-### Fix
-
-Add `Protocol::WEB_SOCKET` as a third recognised value and parse
-registered protocol tokens ASCII-case-insensitively, mirroring the
-existing `WEB_TRANSPORT` and `CONNECT_UDP` constants. No API breaking
-changes; downstream callers that match on `Protocol` already need a
-wildcard arm (the enum is opaque from outside the crate).
-
-A draft PR with the patch + round-trip tests is ready at
-[link to PR after filing].
-
-### Affected versions
-
-- `h3` 0.0.8 (and earlier — the variants list has been stable since
-  Extended CONNECT support was added).
-- HEAD as of this issue.
-
-### Why this matters
-
-WebSocket-over-HTTP/3 deployments need this variant to be representable
-through the parsed `:protocol` API. Today the only workaround is to
-fork `h3`, which is what we're currently doing
-([ferrum-edge/ferrum-edge#...](#)) and would like to stop doing.
+Match each registered token with `str::eq_ignore_ascii_case` and return the
+canonical constant, so `as_str()` still yields the lowercase registry
+spelling. Unknown tokens keep returning `InvalidProtocol`.

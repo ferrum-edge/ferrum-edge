@@ -2281,9 +2281,10 @@ fn upload_deadline_exits_use_finalized_rejection_cleanup_and_logging() {
         source
             .matches("finalize_upload_deadline_rejection(")
             .count(),
-        9,
-        "the helper definition, the out-of-line boxed factory, and all seven H1/H2 buffered \
-         upload exits must stay routed through cleanup"
+        11,
+        "the helper definition, the out-of-line boxed factory, all seven H1/H2 buffered \
+         upload exits, the bounded native-gRPC prefix peek, and the non-native fallthrough \
+         prefix collect must stay routed through cleanup"
     );
 
     let grpc_collect_deadline_branches: Vec<&str> = source
@@ -6114,7 +6115,7 @@ fn unix_websocket_dispatch_keeps_trusted_uri_separate_from_policy_host() {
         "client or policy Host must not be interpolated into the upgrade URI"
     );
     assert!(
-        src[host_insert..host_insert + 160].contains("from_str(host)"),
+        src[host_insert..host_insert + 160].contains("header_value_from_text(host)"),
         "the Host header must be the policy value, not the socket path"
     );
 }

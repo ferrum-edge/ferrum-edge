@@ -183,19 +183,18 @@ fn http3_websocket_enabled_defaults_to_true() {
 }
 
 // ============================================================================
-// Vendored h3 patch — Protocol::WEB_SOCKET (RFC 9220 :protocol value)
+// h3 `Protocol::WEBSOCKET` (RFC 9220 :protocol value) and vendored h3
+// patch 002 (case-insensitive registered :protocol tokens)
 // ============================================================================
 
 #[test]
 fn h3_protocol_websocket_constant_is_accessible() {
-    // Sanity check on patch 002 in
-    // `docs/upstream-h3-patches/002-extended-connect-websocket-protocol/`.
-    // Without `Protocol::WEB_SOCKET` (and the `"websocket"` arm in
+    // h3 0.0.9 ships `Protocol::WEBSOCKET` (the constant Ferrum's patch 002
+    // used to add). Without it (and the `"websocket"` arm in
     // `Protocol::FromStr`), the h3 HEADERS-frame decoder rejects
-    // `:protocol = "websocket"` as `HeaderError::invalid_value` and
-    // the gateway never sees the CONNECT request. This test would
-    // fail to compile if the patch were dropped.
-    let p = h3::ext::Protocol::WEB_SOCKET;
+    // `:protocol = "websocket"` as `HeaderError::invalid_value` and the
+    // gateway never sees the CONNECT request.
+    let p = h3::ext::Protocol::WEBSOCKET;
     assert_eq!(p.as_str(), "websocket");
 }
 
@@ -212,9 +211,16 @@ fn h3_protocol_websocket_parses_from_str() {
         Err(_) => panic!("h3 must accept 'websocket' as a :protocol value"),
     };
     assert_eq!(parsed.as_str(), "websocket");
-    assert_eq!(parsed, h3::ext::Protocol::WEB_SOCKET);
+    assert_eq!(parsed, h3::ext::Protocol::WEBSOCKET);
 }
 
+/// Vendored h3 patch 002
+/// (`docs/upstream-h3-patches/002-extended-connect-websocket-protocol/`):
+/// registered `:protocol` tokens are Upgrade tokens, which RFC 9110 section 7.8
+/// says recipients SHOULD compare case-insensitively. Stock h3 0.0.9 matches
+/// them exactly, so a mixed-case `:protocol` would be reset with
+/// `H3_MESSAGE_ERROR` before the gateway sees it, while the H2 frontend
+/// (`is_h2_websocket_connect`) accepts it.
 #[test]
 fn h3_protocol_websocket_parses_from_str_case_insensitive() {
     for value in ["WebSocket", "WEBSOCKET", "webSocket"] {
@@ -223,7 +229,7 @@ fn h3_protocol_websocket_parses_from_str_case_insensitive() {
             Err(_) => panic!("h3 must accept '{value}' as a :protocol value"),
         };
         assert_eq!(parsed.as_str(), "websocket");
-        assert_eq!(parsed, h3::ext::Protocol::WEB_SOCKET);
+        assert_eq!(parsed, h3::ext::Protocol::WEBSOCKET);
     }
 }
 
@@ -241,6 +247,20 @@ fn h3_protocol_existing_values_unaffected() {
         Err(_) => panic!("h3 must accept 'connect-udp'"),
     };
     assert_eq!(cu, h3::ext::Protocol::CONNECT_UDP);
+}
+
+/// Patch 002 covers every registered token, so a mixed-case RFC 9298
+/// `:protocol` reaches the CONNECT-UDP classifier too.
+#[test]
+fn h3_protocol_connect_udp_parses_from_str_case_insensitive() {
+    for value in ["CONNECT-UDP", "Connect-Udp"] {
+        let parsed: h3::ext::Protocol = match value.parse() {
+            Ok(p) => p,
+            Err(_) => panic!("h3 must accept '{value}' as a :protocol value"),
+        };
+        assert_eq!(parsed, h3::ext::Protocol::CONNECT_UDP);
+        assert_eq!(parsed.as_str(), "connect-udp");
+    }
 }
 
 // ============================================================================

@@ -6,6 +6,10 @@
 //! path) — the back-compat path is intentionally re-exercised here under
 //! the new scope abstraction to prove the byte-identical guarantee.
 
+// The issue #8059 full-reload regressions live under this module so the
+// existing CI and coverage shard filters for it execute them.
+mod full_reload_namespace_failure;
+
 use crate::scaffolding::port_registry::TestSocket;
 
 use std::collections::{HashMap, HashSet};
@@ -679,6 +683,7 @@ async fn native_mesh_subscribe_filters_tenant_slice_and_trust_material() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
     let mut stream = client.mesh_subscribe(req).await.unwrap().into_inner();
     let first = timeout(Duration::from_secs(5), stream.message())
@@ -718,6 +723,7 @@ async fn native_mesh_subscribe_rejects_missing_claim_in_multi_scope() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
     let err = client.mesh_subscribe(req).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);

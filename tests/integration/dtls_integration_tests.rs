@@ -296,8 +296,7 @@ async fn strict_dtls13_round_trip(
 /// This validates that dimpl itself works before testing our async wrappers.
 #[tokio::test]
 async fn test_dimpl_raw_handshake() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -520,8 +519,7 @@ async fn test_dimpl_raw_handshake() {
 /// Test the async DtlsConnection + DtlsServer wrappers.
 #[tokio::test]
 async fn test_dtls_client_server_handshake_and_echo() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -617,8 +615,7 @@ async fn test_dtls_client_server_handshake_and_echo() {
 /// This catches issues with `build_frontend_dtls_config` and PEM parsing.
 #[tokio::test]
 async fn test_dtls_pem_cert_handshake() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     // Generate ECDSA P-256 cert via rcgen and write to temp PEM files
     let temp_dir = tempfile::TempDir::new().unwrap();
@@ -712,8 +709,7 @@ async fn test_dtls_pem_cert_handshake() {
 
 #[test]
 fn test_dtls_loader_preserves_leaf_first_chain_and_validates_leaf_key() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS root");
     let intermediate = generate_intermediate_ca(&root, "DTLS intermediate");
@@ -754,8 +750,7 @@ fn test_dtls_loader_preserves_leaf_first_chain_and_validates_leaf_key() {
 fn test_dtls_loader_zeroizes_ferrum_managed_key_der_on_success_and_mismatch() {
     use std::sync::{Arc, Mutex};
 
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS zeroize root");
     let leaf = generate_signed_cert(&root, "localhost", &["localhost"]);
@@ -853,8 +848,7 @@ fn test_dtls_loader_zeroizes_ferrum_managed_key_der_on_success_and_mismatch() {
 
 #[tokio::test]
 async fn test_dtls_server_transmits_intermediate_to_root_only_client() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let root = generate_ca("DTLS root");
     let intermediate = generate_intermediate_ca(&root, "DTLS intermediate");
@@ -926,8 +920,7 @@ async fn test_dtls_server_transmits_intermediate_to_root_only_client() {
 
 #[tokio::test]
 async fn test_frontend_dtls_config_disables_client_auth_without_ca() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let key_pair = rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).unwrap();
@@ -960,8 +953,7 @@ async fn test_frontend_dtls_config_disables_client_auth_without_ca() {
 
 #[tokio::test]
 async fn test_dtls_server_accepts_strict_dtls13_client() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -1079,8 +1071,7 @@ async fn pump_dtls_client_until(
 /// dropped, not end the session. Covers DTLS 1.2 and DTLS 1.3.
 #[tokio::test]
 async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let frontend_config = ferrum_edge::dtls::FrontendDtlsConfig {
         dimpl_config: Arc::new(
@@ -1199,8 +1190,7 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
 
 #[tokio::test]
 async fn test_backend_dtls_verification_rejects_hostname_mismatch() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().unwrap();
     let ca = generate_ca("Ferrum Test DTLS CA");
@@ -1251,8 +1241,7 @@ async fn test_backend_dtls_verification_rejects_hostname_mismatch() {
 
 #[tokio::test]
 async fn test_dtls_server_close_releases_socket() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_cert =
         dimpl::certificate::generate_self_signed_certificate().expect("generate server cert");
@@ -1504,8 +1493,7 @@ async fn test_frontend_dtls_refuses_untrusted_client_without_completing_the_hand
         .with_test_writer()
         .try_init();
 
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let accepted_ca = generate_ca("DTLS accepted client CA");
@@ -1898,8 +1886,7 @@ async fn assert_strict_dtls13_peer_refused(
 /// refuse it), must never be delivered through `accept()` or relayed.
 #[tokio::test]
 async fn test_frontend_dtls13_client_auth_interoperates_with_strict_certificate_request_parser() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let accepted_ca = generate_ca("DTLS 1.3 accepted client CA");
     let foreign_ca = generate_ca("DTLS 1.3 foreign client CA");
@@ -2090,8 +2077,7 @@ fn hello_verify_request_record(cookie: &[u8]) -> Vec<u8> {
 #[tokio::test]
 async fn test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request()
 {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let server_socket = UdpSocket::bind_test("127.0.0.1:0").await.unwrap();
     let server_addr = server_socket.local_addr().unwrap();
