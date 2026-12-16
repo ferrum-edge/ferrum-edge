@@ -24,7 +24,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1`, `reqwest 0.13.4`,
-  `h3 0.0.8` (patches 001–006), `h3-quinn 0.0.10`, `tungstenite 0.29.0`,
+  `h3 0.0.9` (patches 002–005), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–002), `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–012), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
@@ -244,7 +244,8 @@ sections:
   window in hand is not counted.
 - Per-request connect timeout across shared pool keys:
   `tests/integration/connection_pool_tests.rs`.
-- HTTP/3 graceful close with a buffered response is not a false 502:
+- HTTP/3 graceful close with a buffered response is not a false 502 (h3 patch
+  001, retired with h3 0.0.9's decode-before-poll):
   `tests/integration/http3_integration_tests.rs` +
   `tests/functional/scripted_backend_h3_tests.rs`.
 - Tungstenite `auto_pong` opt-out (issue #2963): vendored `--lib auto_pong`,
@@ -262,7 +263,9 @@ sections:
   (every vendored `--lib fragment` / `--lib incomplete_message` case through the
   public API, plus the `async_delegator_*` tests for
   `WebSocketStream::set_fragment_accounting` through `split()`).
-- h3-quinn `stop_sending` during an in-flight read (issue #3283): the vendored
+- h3-quinn `stop_sending` during an in-flight read (issue #3283; 0.0.12 only
+  defers the code to the next `poll_data`, which a halted-then-dropped receive
+  half never runs, so the patch stays): the vendored
   shape contract in `tests/unit/gateway_core/http3_server_dispatch_tests.rs`
   (`h3_quinn_vendored_recv_stream_can_stop_sending_during_an_in_flight_read`)
   plus the two upload-pump graceful-halt contracts in the same file. Both H3
@@ -277,11 +280,21 @@ sections:
   `tests/functional/functional_destination_active_requests_h3_test.rs`. Without
   the watch, destination `http2MaxRequests` stays held until a slow backend
   answers after a client cancels one multiplexed stream.
-- h3 malformed header sections (h3 patch 006, issue #7679): the vendored
-  `--lib headers` tests (run by the `test-vendor-patches` job) plus
-  `tests/functional/functional_h3_malformed_request_test.rs`. Without the patch
-  a repeated pseudo-header replaces the earlier value and the request is
-  forwarded.
+- h3 malformed header sections (issue #7679; formerly h3 patch 006, now
+  upstream in h3 0.0.9): upstream's vendored `--lib headers` tests (run by the
+  `test-vendor-patches` job) plus
+  `tests/functional/functional_h3_malformed_request_test.rs`. A repeated
+  pseudo-header must never replace the earlier value and be forwarded.
+- h3 case-insensitive `:protocol` tokens (h3 patch 002, RFC 9110 §7.8): the
+  vendored `--lib ext::tests`, plus
+  `tests/unit/gateway_core/http3_websocket_tests.rs` (mixed-case `websocket`
+  and `connect-udp`). Stock 0.0.9 resets `:protocol = WebSocket` with
+  `H3_MESSAGE_ERROR`, while the H2 frontend accepts it.
+- h3 configurable HEADERS/PUSH_PROMISE/SETTINGS frame ceiling (h3 patch 005,
+  issue #4261): the vendored `--lib frame` `ferrum_*` tests plus the
+  `h3_*frame*` contracts in `tests/unit/gateway_core/http3_server_dispatch_tests.rs`.
+  The ceiling only narrows h3 0.0.9's fixed 1 MiB / 64 KiB limits; `DATA` and
+  unknown frames (skipped by streaming upstream) are never bounded by it.
 - dimpl ClientHello offer (issue #7646): the vendored `--test auto client_retry`
   (backported upstream #184: a HelloVerifyRequest/HelloRetryRequest retry keeps
   the first hello's offer) and `--test auto srtp_offer` (patch 002:

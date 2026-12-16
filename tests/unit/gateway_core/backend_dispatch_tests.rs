@@ -24,7 +24,7 @@ fn detect_http_flavor_classifies_native_h3_protocol_extension_as_websocket() {
         .version(hyper::Version::HTTP_3)
         .body(())
         .unwrap();
-    req.extensions_mut().insert(h3::ext::Protocol::WEB_SOCKET);
+    req.extensions_mut().insert(h3::ext::Protocol::WEBSOCKET);
 
     assert_eq!(detect_http_flavor(&req), HttpFlavor::WebSocket);
 }

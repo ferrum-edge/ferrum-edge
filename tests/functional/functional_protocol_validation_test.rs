@@ -1549,7 +1549,7 @@ async fn functional_protocol_validation_http3_extended_connect_websocket_authori
         let deadline = std::time::Instant::now() + Duration::from_secs(40);
         loop {
             match client
-                .extended_connect(&url, h3::ext::Protocol::WEB_SOCKET)
+                .extended_connect(&url, h3::ext::Protocol::WEBSOCKET)
                 .await
             {
                 Ok(resp) => break resp,

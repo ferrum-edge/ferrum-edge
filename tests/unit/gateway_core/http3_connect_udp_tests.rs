@@ -971,7 +971,7 @@ fn classifies_the_two_dispatchable_extended_connect_profiles() {
         H3ExtendedConnect::ConnectUdp
     );
     assert_eq!(
-        classify_h3_extended_connect(&connect_request(Some(h3::ext::Protocol::WEB_SOCKET))),
+        classify_h3_extended_connect(&connect_request(Some(h3::ext::Protocol::WEBSOCKET))),
         H3ExtendedConnect::WebSocket
     );
 }

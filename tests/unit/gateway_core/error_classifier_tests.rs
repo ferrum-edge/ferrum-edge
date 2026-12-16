@@ -509,7 +509,7 @@ fn test_h3_fallback_classes_and_wire_boundary() {
             ErrorClass::ConnectionRefused,
             false,
         ),
-        // h3 0.0.8 renders quinn's ApplicationClose as a bare token.
+        // h3 (0.0.8, 0.0.9) renders quinn's ApplicationClose as a bare token.
         (
             "h3 connection closed: ApplicationClose code=0x100",
             ErrorClass::ConnectionClosed,

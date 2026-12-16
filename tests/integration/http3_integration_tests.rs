@@ -1441,9 +1441,10 @@ async fn h3_buffered_response_survives_graceful_close_race() {
 /// Verify that a stream-level RESET_STREAM(H3_NO_ERROR) after a partial body
 /// is NOT treated as graceful. `SendStreamReset` aborts the individual stream
 /// (the server decided to stop sending), whereas `CONNECTION_CLOSE` is a
-/// connection-level close that doesn't invalidate already-sent data. h3's
-/// `is_h3_no_error()` intentionally does not match `RemoteTerminate`, so the
-/// fix must not recover here — the response is incomplete.
+/// connection-level close that doesn't invalidate already-sent data. Since h3
+/// 0.0.9, `is_h3_no_error()` matches `RemoteTerminate { H3_NO_ERROR }`, so
+/// `is_h3_graceful_close` excludes the stream reset itself; the fix must not
+/// recover here — the response is incomplete.
 #[tokio::test]
 async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
     use crate::scaffolding::backends::{H3Step, H3TlsConfig, ScriptedH3Backend};
@@ -1508,6 +1509,79 @@ async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
     assert!(
         result.is_err(),
         "stream reset after partial body must NOT be treated as graceful: {result:?}"
+    );
+}
+
+/// Verify that a stream-level RESET_STREAM(H3_NO_ERROR) is NOT treated as
+/// graceful even when every byte the backend's `content-length` promised has
+/// already arrived: the backend aborted the stream instead of ending it with
+/// FIN, so trailers or a later framing error may have been discarded. h3
+/// 0.0.9's `is_h3_no_error()` matches this reset (0.0.8 did not), which would
+/// otherwise let the drain recover it as a complete response.
+#[tokio::test]
+async fn h3_stream_reset_after_complete_body_is_not_treated_as_graceful() {
+    use crate::scaffolding::backends::{H3Step, H3TlsConfig, ScriptedH3Backend};
+    use crate::scaffolding::certs::TestCa;
+    use crate::scaffolding::ports::reserve_udp_port;
+
+    init_crypto_provider();
+
+    let ca = TestCa::new("h3-reset-complete-negative").expect("test CA");
+    let (cert, key) = ca.valid().expect("leaf cert");
+
+    let udp = reserve_udp_port().await.expect("reserve udp port");
+    let port = udp.port;
+    let _backend = ScriptedH3Backend::builder(udp.into_socket(), H3TlsConfig::new(&cert, &key))
+        .step(H3Step::AcceptStream)
+        .step(H3Step::RespondHeaders(vec![
+            (":status", "200".to_string()),
+            ("content-length", "24".to_string()),
+        ]))
+        // Send the whole promised body, then reset instead of FIN.
+        .step(H3Step::RespondData(bytes::Bytes::from_static(
+            b"complete-body-24-bytes!!",
+        )))
+        .step(H3Step::StallFor(std::time::Duration::from_millis(50)))
+        .step(H3Step::SendStreamReset(0x100))
+        .spawn()
+        .expect("spawn scripted H3 backend");
+
+    let provider = rustls::crypto::ring::default_provider();
+    let mut root_store = rustls::RootCertStore::empty();
+    let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
+        .filter_map(|c| c.ok())
+        .collect();
+    for cert_der in &ca_certs {
+        root_store.add(cert_der.clone()).expect("add CA cert");
+    }
+    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .expect("TLS 1.3")
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    client_tls.alpn_protocols = vec![b"h3".to_vec()];
+
+    let h3_client = ferrum_edge::http3::client::Http3Client::new(Arc::new(client_tls), None)
+        .expect("H3 client");
+
+    let mut proxy = create_http3_test_proxy();
+    proxy.backend_host = "127.0.0.1".to_string();
+    proxy.backend_port = port;
+    proxy.backend_tls_verify_server_cert = true;
+
+    let url = format!("https://127.0.0.1:{}/", port);
+    let headers = vec![(
+        http::header::HOST,
+        http::header::HeaderValue::from_str(&format!("127.0.0.1:{}", port)).unwrap(),
+    )];
+
+    let result = h3_client
+        .request(&proxy, "GET", &url, headers, bytes::Bytes::new())
+        .await;
+
+    assert!(
+        result.is_err(),
+        "stream reset after a complete body must NOT be treated as graceful: {result:?}"
     );
 }
 
