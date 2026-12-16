@@ -78,8 +78,7 @@ async fn spawn_dtls_server() -> (Arc<ferrum_edge::dtls::DtlsServer>, SocketAddr)
 }
 
 fn ensure_crypto_provider() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn mint_cert_key_pair(
@@ -2011,8 +2010,7 @@ fn startup_diagnostics_preserve_dtls_dependency_host_context() {
 
 #[test]
 fn startup_diagnostics_name_only_supported_dtls_verification_host() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     for host in [
         "-DiagnosticHost5594.example.com",
         "'DiagnosticHost5594.example.com",

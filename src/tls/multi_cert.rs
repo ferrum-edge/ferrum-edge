@@ -1627,7 +1627,7 @@ mod tests {
         let certificate = params.self_signed(&key_pair).expect("test certificate");
         let private_key = rustls::pki_types::PrivateKeyDer::try_from(key_pair.serialize_der())
             .expect("test private key DER");
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::fips::ring_provider();
         let signing_key = provider
             .key_provider
             .load_private_key(private_key)

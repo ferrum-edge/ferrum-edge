@@ -196,7 +196,7 @@ fn build_frontend_tls_config() -> Arc<rustls::ServerConfig> {
             .collect();
     let key = PrivateKeyDer::from_pem_slice(&key_pem[..]).expect("parse test key");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     Arc::new(
         rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
@@ -208,7 +208,7 @@ fn build_frontend_tls_config() -> Arc<rustls::ServerConfig> {
 }
 
 fn insecure_tls_connector() -> tokio_rustls::TlsConnector {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")

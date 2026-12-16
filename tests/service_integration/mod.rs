@@ -64,6 +64,12 @@
 //!   cargo test --test service_integration clickhouse
 //!   cargo test --test service_integration forward_migrations_sqlite_postgres_mysql
 
+// `ring`'s rustls provider for fixtures; the one deprecated rustls call in the
+// test tree (see tests/support/ring_provider.rs).
+#[allow(dead_code)]
+#[path = "../support/ring_provider.rs"]
+pub(crate) mod ring_provider;
+
 mod common;
 #[path = "../scaffolding/mod.rs"]
 mod scaffolding;

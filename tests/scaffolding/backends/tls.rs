@@ -72,7 +72,7 @@ impl TlsConfig {
         }
         let key = PrivateKeyDer::from_pem_slice(self.key_pem.as_bytes())?;
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut config = ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .with_no_client_auth()
@@ -505,7 +505,7 @@ mod tests {
         for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()).filter_map(|c| c.ok()) {
             root.add(cert)?;
         }
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()?
             .with_root_certificates(root)

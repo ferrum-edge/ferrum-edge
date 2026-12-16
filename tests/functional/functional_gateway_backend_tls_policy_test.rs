@@ -131,7 +131,7 @@ async fn start_https_echo_on(
             .filter_map(|r| r.ok())
             .collect();
         let pk = PrivateKeyDer::from_pem_slice(key.as_bytes()).expect("key parse");
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let mut cfg = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")

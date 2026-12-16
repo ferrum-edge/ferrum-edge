@@ -59,7 +59,7 @@ pub struct Http3Client {
 impl Http3Client {
     /// Build a client that accepts any TLS certificate.
     pub fn insecure() -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let verifier = Arc::new(DangerousAcceptAnyServer);
         let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -76,7 +76,7 @@ impl Http3Client {
     pub fn insecure_with_stream_receive_window(
         stream_receive_window: u32,
     ) -> Result<Self, Box<dyn std::error::Error + Send + Sync>> {
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let verifier = Arc::new(DangerousAcceptAnyServer);
         let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?
@@ -101,7 +101,7 @@ impl Http3Client {
             return Err("client certificate chain is empty".into());
         }
         let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let verifier = Arc::new(DangerousAcceptAnyServer);
         let client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
             .with_protocol_versions(&[&rustls::version::TLS13])?

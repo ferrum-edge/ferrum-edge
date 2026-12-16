@@ -211,7 +211,7 @@ fn sha256(data: &[u8]) -> Vec<u8> {
 fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -2367,7 +2367,7 @@ fn served_staple(
 ) -> Vec<u8> {
     ensure_crypto_provider();
     let observed = Arc::new(std::sync::Mutex::new(None));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut client_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("client protocol versions")
@@ -2681,7 +2681,7 @@ fn a_sole_survivor_its_staple_reports_revoked_is_withdrawn() {
 /// accepts any certificate, so only the server's refusal can fail it.
 fn handshake_completes(server_config: Arc<rustls::ServerConfig>, server_name: &str) -> bool {
     ensure_crypto_provider();
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let client_config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("client protocol versions")

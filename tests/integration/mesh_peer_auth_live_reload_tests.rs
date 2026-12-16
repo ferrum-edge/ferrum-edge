@@ -19,7 +19,7 @@ use crate::scaffolding::ports::reserve_port;
 use ferrum_edge::time_compat::UtcTimestamp;
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 }
 
 fn test_env_config() -> EnvConfig {

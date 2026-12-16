@@ -38,8 +38,7 @@ use tokio::net::UdpSocket;
 const TEST_MARK: u32 = 0x0539;
 
 fn ensure_crypto_provider() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn frontend_config() -> FrontendDtlsConfig {

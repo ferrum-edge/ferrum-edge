@@ -2640,7 +2640,7 @@ async fn request_authentication_follows_the_destination_service() {
 
 /// A loopback HTTPS backend with a self-signed certificate for `hostname`.
 async fn start_tls_backend(hostname: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let key = rcgen::KeyPair::generate().expect("tls backend key");
     let params = rcgen::CertificateParams::new(vec![hostname.to_string()]).expect("params");
     let cert = params
