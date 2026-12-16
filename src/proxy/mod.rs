@@ -69844,7 +69844,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     let mut framing_invalid: Option<Arc<grpc_proxy::GrpcRequestFramingSignal>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch, pipe_write_timeout) =
         match client_request_body {
-            MeshClientRequestBody::Streaming(request) => {
+            streaming @ (MeshClientRequestBody::Streaming(_)
+            | MeshClientRequestBody::StreamingNativeGrpc { .. }) => {
+                let (request, native_grpc_prefix) = match streaming {
+                    MeshClientRequestBody::Streaming(request) => (request, None),
+                    MeshClientRequestBody::StreamingNativeGrpc {
+                        request,
+                        prefix_options,
+                    } => (request, Some(prefix_options)),
+                    MeshClientRequestBody::Replayable { .. } => unreachable!(),
+                };
                 let (parts, body) = request.into_parts();
                 // Read before `parts.version` is rewritten for the backend: an
                 // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -69881,14 +69890,6 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 } else {
                     0
                 };
-                let pipe_write_timeout = (upload_auth.is_none()
-                    && proxy.backend_write_timeout_ms > 0
-                    && !http_body::Body::is_end_stream(&body))
-                .then(|| {
-                    hyper::ext::Http2BodyWriteTimeout::new(Duration::from_millis(
-                        proxy.backend_write_timeout_ms,
-                    ))
-                });
                 // An unpumped adapter reads the client body itself, so it records
                 // why that body failed (issue #6776); a pump records it instead.
                 let client_fault_latch =
@@ -69905,72 +69906,37 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 unpumped_upload_wait = wait;
                 let grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
-                let body = match grpc_tap {
-                    Some(tap) => body.with_grpc_message_tap(tap),
-                    None => body,
+                let body = match native_grpc_prefix {
+                    Some(prefix_options) => {
+                        let (framing_guard, framing_signal) = if prefix_options.enforce_framing {
+                            let (guard, signal) =
+                                grpc_proxy::GrpcStreamingFrameGuard::new(request_body_limit);
+                            (Some(guard), Some(signal))
+                        } else {
+                            (None, None)
+                        };
+                        framing_invalid = framing_signal;
+                        let body = body::NativeGrpcStreamingBody::new(
+                            body,
+                            prefix_options.prefix,
+                            prefix_options.trailers,
+                            framing_guard,
+                            max_request_body_size,
+                            Arc::clone(ctx_bytes_sent_observed),
+                            Arc::clone(&body_size_exceeded),
+                            request_ctx.request_trailer_credential_header_names(),
+                            grpc_tap,
+                        );
+                        mesh_mtls_pool::MeshMtlsRequestBody::StreamingNativeGrpc(Box::new(body))
+                    }
+                    None => {
+                        let body = match grpc_tap {
+                            Some(tap) => body.with_grpc_message_tap(tap),
+                            None => body,
+                        };
+                        mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body)
+                    }
                 };
-                (
-                    parts,
-                    mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body),
-                    upload_pump,
-                    client_fault_latch,
-                    pipe_write_timeout,
-                )
-            }
-            MeshClientRequestBody::StreamingNativeGrpc {
-                request,
-                prefix_options,
-            } => {
-                let (parts, body) = request.into_parts();
-                let require_end_stream = parts.version == hyper::Version::HTTP_2;
-                let body = body::SizeLimitedIncoming::new_with_counter(
-                    body,
-                    max_request_body_size,
-                    Arc::clone(&body_size_exceeded),
-                    Arc::clone(ctx_bytes_sent_observed),
-                )
-                .with_h2_end_stream_required(require_end_stream)
-                .with_trailer_credential_header_names(
-                    request_ctx.request_trailer_credential_header_names(),
-                );
-                let pumped_write_timeout_ms = if upload_auth.is_some() {
-                    proxy.backend_write_timeout_ms
-                } else {
-                    0
-                };
-                let client_fault_latch =
-                    unpumped_client_fault_latch(upload_auth.as_ref(), pumped_write_timeout_ms);
-                let body = match &client_fault_latch {
-                    Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
-                    None => body,
-                };
-                let (body, upload_pump, wait) = install_streaming_upload_authorization(
-                    body,
-                    upload_auth.as_ref(),
-                    pumped_write_timeout_ms,
-                );
-                unpumped_upload_wait = wait;
-                let grpc_tap =
-                    crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
-                let (framing_guard, framing_signal) = if prefix_options.enforce_framing {
-                    let (guard, signal) =
-                        grpc_proxy::GrpcStreamingFrameGuard::new(request_body_limit);
-                    (Some(guard), Some(signal))
-                } else {
-                    (None, None)
-                };
-                framing_invalid = framing_signal;
-                let body = body::NativeGrpcStreamingBody::new(
-                    body,
-                    prefix_options.prefix,
-                    prefix_options.trailers,
-                    framing_guard,
-                    max_request_body_size,
-                    Arc::clone(ctx_bytes_sent_observed),
-                    Arc::clone(&body_size_exceeded),
-                    request_ctx.request_trailer_credential_header_names(),
-                    grpc_tap,
-                );
                 let pipe_write_timeout = (upload_auth.is_none()
                     && proxy.backend_write_timeout_ms > 0
                     && !http_body::Body::is_end_stream(&body))
@@ -69981,7 +69947,7 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 });
                 (
                     parts,
-                    mesh_mtls_pool::MeshMtlsRequestBody::StreamingNativeGrpc(Box::new(body)),
+                    body,
                     upload_pump,
                     client_fault_latch,
                     pipe_write_timeout,
