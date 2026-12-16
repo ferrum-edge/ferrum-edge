@@ -74,7 +74,7 @@ Each dispatcher hands its native error type to a classifier; every classifier re
 | HTTP/2 (direct pool acquisition) | [`classify_http2_pool_error`](../src/proxy/http2_pool.rs) | `&Http2PoolError` (typed enum) | Pattern match on typed variants. `BackendUnavailableSource::Tls` is a construction-site handshake-phase signal and classifies as `TlsError` (except TimedOut → `ConnectionTimeout` and port exhaustion). Other io walks peek rustls via `io::Error::get_ref()` before the connect-phase RST collapse. |
 | HTTP/2 (pooled request send) | [`classify_pooled_h2_send_request_error`](../src/proxy/http2_pool.rs) | `&hyper::Error` | Hyper typed predicates → post-wire io source-chain walk → conservative `ProtocolError` fallback |
 | HTTP/3 (native pool) | [`classify_http3_error`](../src/http3/client.rs) | `&dyn Error` | Typed walk for `quinn::ConnectionError` / `quinn::ConnectError` / `io::Error` → broad substring checks on lowercased error display text when no recognizable typed cause is exposed |
-| gRPC | [`classify_grpc_proxy_error`](../src/retry.rs) | `&GrpcProxyError` (typed enum with kinds) | Checks debug text for egress-policy denial before matching `BackendUnavailable.kind: GrpcBackendUnavailableKind`; then uses a typed `is_port_exhaustion` source walk with a message fallback when the source chain has no port-exhaustion errno |
+| gRPC | [`classify_grpc_proxy_error`](../src/retry.rs) | `&GrpcProxyError` (typed enum with kinds) | Checks the source chain for the typed `dns::EgressPolicyDenied` marker (never error text) before matching `BackendUnavailable.kind: GrpcBackendUnavailableKind`; then uses a typed `is_port_exhaustion` source walk with a message fallback when the source chain has no port-exhaustion errno |
 | WebSocket / generic boxed | [`classify_boxed_error`](../src/retry.rs) | `&dyn Error` | Typed walk: `StreamSetupError` (TCP/UDP setup) → `tokio_tungstenite::tungstenite::Error` (RFC 6455 ConnectionClosed/AlreadyClosed/Protocol) → `io::Error` → `hyper::Error` → bounded Display/Debug fallback |
 | TCP relay (stream) | [`classify_stream_error`](../src/proxy/tcp_proxy.rs) | `&anyhow::Error` | Thin wrapper over `classify_boxed_error` — same typed walk |
 | Streaming response body | [`classify_body_error`](../src/retry.rs) | `&dyn Error` | Typed walk for io/h2/hyper, returns `(ErrorClass, client_disconnected: bool)` |
@@ -120,6 +120,23 @@ consulted, so it stays `DispatchPolicyRejected` — non-retryable and neutral to
 backend health, matching the `record_neutral` circuit-breaker accounting the
 same call sites already perform. Typing it would let the typed walk override
 that classification.
+
+Every classifier recognizes an egress-policy denial by its typed marker,
+[`dns::EgressPolicyDenied`](../src/dns/mod.rs), never by error text (issue
+#7811). The DNS cache creates the marker, and every outbound dispatch path that
+re-wraps a resolve error keeps it: as an `anyhow` error, as the payload of the `io::Error` the
+reqwest resolver returns, as the gRPC `BackendUnavailable` source, as
+`BackendUnavailableSource::EgressPolicyDenied` in the direct HTTP/2 pool, or as
+the `egress_policy_denied` flag of `HbonePoolError::DnsLookup` in the HBONE and
+mesh-mTLS pools, whose `error_class()` then reports `DispatchPolicyRejected`. The
+inbound HBONE CONNECT relay is the exception: it classifies every failed lookup of
+its local destination as `DnsLookupError` and charges it to the breaker, egress
+denials included, and has never matched error text. Text is
+not evidence because a formatted error chain also carries bytes the backend
+chose, such as HTTP/2 GOAWAY debug data or a QUIC CONNECTION_CLOSE reason. A
+backend that closed with "egress policy" in that text used to have its own
+failure classified `DispatchPolicyRejected`, so it was not retried and not
+charged to the circuit breaker or passive health.
 
 Opaque-TLS SNI listener admission refusals (not-TLS on an SNI port, ClientHello
 timeout / overflow / EOF / truncation / malformation / unrepresentable
@@ -411,7 +428,8 @@ the gateway ended itself is the gateway-closed terminal: `503` / `UNAVAILABLE`,
 After response headers are committed, the committed status stands and a client
 abort only sets `client_disconnected` and leaves the body incomplete. A gRPC
 status is committed with the trailers, so a native gRPC RPC whose client aborts
-its upload mid-response still ends `CANCELLED`. See
+its upload or cancels the call mid-response still ends `CANCELLED`, on every
+frontend protocol, unless a terminal status already reached the gateway. See
 [request lifetime → client-abort terminal convention](request_lifetime_dispatch.md#client-abort-terminal-convention)
 for the per-path behavior.
 

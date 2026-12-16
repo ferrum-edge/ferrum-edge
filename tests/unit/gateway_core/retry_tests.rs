@@ -1677,8 +1677,8 @@ fn test_classify_boxed_error_typed_dns_lookup() {
 }
 
 /// A resolve refused by the backend egress policy dialed nothing and answered
-/// no query. Typing it as a DNS setup error would take precedence over the
-/// `"egress policy"` anchor in the typed walk and silently move it from
+/// no query. Typing it as a DNS setup error would take precedence over its
+/// typed egress marker and silently move it from
 /// `dispatch_policy_rejected` (non-retryable, backend-health-neutral) to
 /// `dns_lookup_error`, contradicting the neutral circuit-breaker accounting the
 /// same call sites already perform.
@@ -1686,11 +1686,24 @@ fn test_classify_boxed_error_typed_dns_lookup() {
 fn test_stream_dns_setup_error_keeps_egress_policy_denials_dispatch_rejected() {
     let denied = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
         "10.0.0.5",
-        anyhow::anyhow!("literal backend 10.0.0.5 denied by backend egress policy"),
+        anyhow::Error::new(ferrum_edge::dns::EgressPolicyDenied::new(
+            "literal backend 10.0.0.5 denied by backend egress policy",
+        )),
     );
     assert_eq!(
         classify_boxed_error(denied.as_ref()),
         ErrorClass::DispatchPolicyRejected
+    );
+
+    // The same wording without the typed marker is a DNS failure: error text
+    // is never evidence of a policy denial (issue #7811).
+    let spoofed = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
+        "10.0.0.5",
+        anyhow::anyhow!("literal backend 10.0.0.5 denied by backend egress policy"),
+    );
+    assert_eq!(
+        classify_boxed_error(spoofed.as_ref()),
+        ErrorClass::DnsLookupError
     );
 
     let genuine = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
