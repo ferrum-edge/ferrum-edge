@@ -151,6 +151,10 @@ pub struct NativeMeshClientConfig {
     /// accepts the expanded cross-namespace grant fields. See
     /// `MeshSliceRequest::service_waypoint_l7_termination`.
     pub service_waypoint_l7_termination: bool,
+    /// This DP is a Sidecar or Ambient data plane that routes to the Services
+    /// its Sidecar egress admits from other namespaces (issue #7859). See
+    /// `MeshSliceRequest::egress_admitted_workload_import`.
+    pub egress_admitted_workload_import: bool,
     /// Shared CP-failover primary-retry interval
     /// (`FERRUM_DP_CP_FAILOVER_PRIMARY_RETRY_SECS`). When > 0 and connected to a
     /// fallback CP after a first slice is installed, the client proactively
@@ -180,6 +184,7 @@ impl NativeMeshClientConfig {
             sidecar_http_routes: self.sidecar_http_routes,
             service_waypoint_http_routes: self.service_waypoint_http_routes,
             service_waypoint_l7_termination: self.service_waypoint_l7_termination,
+            egress_admitted_workload_import: self.egress_admitted_workload_import,
             // Ordinary LOCAL mesh subscription: this data plane talks to its
             // own control plane and presents the distinct, fixed local-mesh
             // JWT audience. The CP rejects both missing audiences (legacy
@@ -1032,6 +1037,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
             primary_retry_secs: 0,
             timings: MeshStreamTimings::production(),
         }

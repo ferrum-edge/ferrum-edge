@@ -38,6 +38,27 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Sidecars reach Services their egress admits in another namespace (#7859)
+
+With `FERRUM_MESH_SIDECAR_ENFORCED=true`, a Sidecar or Ambient data plane whose
+`Sidecar` egress admits another namespace (`*/*`, `backend/*`, ...) now
+receives the workloads of the admitted Services there, so requests to them are
+routed instead of answered `404`. The data plane asks for them with the new
+`egress_admitted_workload_import` capability (native `MeshSubscribe` field 13,
+xDS `Node.metadata`). An older data plane does not ask and keeps the previous
+namespace-local view (still `404`), so a control-plane-first upgrade changes
+nothing until each data plane is upgraded. The imported route answers only to
+namespace-qualified names (`server.backend`, `server.backend.svc`, the FQDN);
+the bare short name keeps meaning the client's own namespace. With
+`FERRUM_MESH_DNS_PROXY_ENABLED=true`, the qualified names of an imported
+Service now resolve to its workload addresses, as for a Service in the
+client's own namespace, instead of being forwarded to the upstream resolver
+(which answered the ClusterIP).
+
+**Operator action:** none. Clients that relied on the `404` to keep a
+cross-namespace Service unreachable should narrow the `Sidecar` egress hosts or
+use an AuthorizationPolicy on the destination.
+
 ### Mesh metrics gain a `reporter` label (#8057)
 
 **Breaking for saved queries.** Ten mesh families now carry
