@@ -400,7 +400,7 @@ pub(super) fn stage_service_parent_routes(
             parents,
             blocked: None,
         };
-        let resources = build_route_resources(acc, &staged)?;
+        let resources = build_route_resources(acc, &staged, staged.ports.as_ref())?;
         staged.blocked = resources.blocked;
         acc.gamma_staged_routes.push(staged);
     }
@@ -470,6 +470,7 @@ fn rewrite_authority_is_carriable(
 fn build_route_resources(
     acc: &mut K8sAccumulator,
     staged: &GammaStagedRoute,
+    scoped_ports: Option<&BTreeSet<u16>>,
 ) -> Result<GammaRouteResources, K8sTranslateError> {
     let object = &staged.object;
     let route_namespace = object.metadata.namespace.clone();
@@ -484,7 +485,7 @@ fn build_route_resources(
     // A redirect that changes neither scheme nor port keeps the port the client
     // addressed: the scoped Service port, or the Service's only HTTP port.
     let http_ports = service_http_ports(acc, &staged.service_namespace, &staged.service_name);
-    let redirect_default_port = match staged.ports.as_ref() {
+    let redirect_default_port = match scoped_ports {
         Some(ports) if ports.len() == 1 => ports.iter().next().copied(),
         _ if http_ports.len() == 1 => http_ports.iter().next().copied(),
         _ => None,
@@ -709,7 +710,7 @@ fn build_route_resources(
                     json!({"class": path_class, "length": path_length}),
                 );
             }
-            match staged.ports.as_ref() {
+            match scoped_ports {
                 None => resources.rules.push(dispatch_rule),
                 Some(ports) => {
                     for port in ports {
@@ -1242,7 +1243,7 @@ fn finalize_group(
             continue;
         }
         let warnings_before = acc.warnings.len();
-        let built = build_route_resources(acc, &route);
+        let built = build_route_resources(acc, &route, route.ports.as_ref());
         acc.warnings.truncate(warnings_before);
         let resources = match built {
             Ok(resources) => resources,
@@ -1313,46 +1314,81 @@ fn finalize_group(
         }
     }
     let mut seen_grpc_port_sets: HashSet<BTreeSet<u16>> = HashSet::from([grpc_ports.clone()]);
-    let mut last_disjoint_pass = None;
+    // Once a port-precedence / budget cycle is detected in the unrestricted
+    // phase, switch to monotonic restriction: GRPCRoutes may only be admitted
+    // when all of their ports belong to `grpc_ports`. Because `admitted_grpc_ports`
+    // is then a subset of `grpc_ports` and `admitted_http_ports` is disjoint from
+    // `grpc_ports`, any non-converged pass strictly shrinks `grpc_ports`, so the
+    // loop is guaranteed to converge with zero stale port conflicts and zero
+    // GEP-1294 overlaps.
+    let mut restrict_grpc_to_ports = false;
     let (mut rules, upstreams, mut cross_namespace_targets, programmed, covered, deferred_outcomes) = loop {
         let mut rules: Vec<Value> = Vec::new();
         let mut upstreams: Vec<Upstream> = Vec::new();
         let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
-        let mut programmed: Vec<(GammaStagedRoute, Vec<GammaParent>)> = Vec::new();
+        let mut programmed: Vec<GammaParentKey> = Vec::new();
         let mut covered: Option<BTreeSet<u16>> = Some(BTreeSet::new());
         let mut admitted_rule_bytes: usize = 0;
         let mut admitted_rule_count: usize = 0;
-        let mut pass_outcomes: Vec<(GammaStagedRoute, GammaParent, GammaParentOutcome)> =
-            Vec::new();
+        let mut pass_outcomes: Vec<(GammaParentKey, GammaParentOutcome)> = Vec::new();
         let mut admitted_grpc_ports: BTreeSet<u16> = BTreeSet::new();
         let mut admitted_http_ports: BTreeSet<u16> = BTreeSet::new();
         let mut conflicted_http_ports: BTreeSet<u16> = BTreeSet::new();
 
         for staged in &surviving_eligible {
-            let mut route = staged.clone();
-            let mut serving_parents = route.parents.clone();
-            if route.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
-                let attached = route.ports.clone().unwrap_or_else(|| http_ports.clone());
+            let mut effective_ports = staged.ports.clone();
+            let mut serving_parents: Vec<&GammaParent> = staged.parents.iter().collect();
+            if staged.object.kind == "GRPCRoute" && restrict_grpc_to_ports {
+                let route_ports = staged.ports.as_ref().unwrap_or(&http_ports);
+                if !route_ports.is_subset(&grpc_ports) {
+                    let outcome = GammaParentOutcome::UnsupportedValue {
+                        message: format!(
+                            "merged mesh_route_dispatch configuration for Service {:?}/{:?} \
+                             cannot admit this GRPCRoute within the {MAX_PLUGIN_CONFIG_SIZE}-\
+                             byte limit",
+                            service_namespace, service_name
+                        ),
+                    };
+                    for parent in &serving_parents {
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            outcome.clone(),
+                        ));
+                    }
+                    continue;
+                }
+            }
+            if staged.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
+                let attached = staged.ports.as_ref().unwrap_or(&http_ports);
                 let kept: BTreeSet<u16> = attached.difference(&grpc_ports).copied().collect();
                 conflicted_http_ports.extend(attached.intersection(&grpc_ports).copied());
                 serving_parents.retain(|parent| match parent.port {
                     Some(port) => !grpc_ports.contains(&port),
                     None => !kept.is_empty(),
                 });
-                for parent in &route.parents {
+                for parent in &staged.parents {
                     if !serving_parents.iter().any(|kept| kept.key == parent.key) {
-                        pass_outcomes.push((route.clone(), parent.clone(), grpc_conflict.clone()));
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            grpc_conflict.clone(),
+                        ));
                     }
                 }
                 if kept.is_empty() || serving_parents.is_empty() {
                     continue;
                 }
-                route.ports = (!http_ports.is_subset(&kept)).then_some(kept);
+                effective_ports = (!http_ports.is_subset(&kept)).then_some(kept);
             }
             // Built once already in the per-object pass; this build only applies
             // the final port scope, so its warnings would be duplicates.
             let warnings_before = acc.warnings.len();
-            let built = build_route_resources(acc, &route);
+            let built = build_route_resources(acc, staged, effective_ports.as_ref());
             acc.warnings.truncate(warnings_before);
             let resources = match built {
                 Ok(resources) => resources,
@@ -1361,7 +1397,13 @@ fn finalize_group(
                         message: format!("Ferrum could not translate this route: {error}"),
                     };
                     for parent in &serving_parents {
-                        pass_outcomes.push((route.clone(), parent.clone(), outcome.clone()));
+                        pass_outcomes.push((
+                            GammaParentKey {
+                                route: staged.route.clone(),
+                                parent_ref: parent.key.clone(),
+                            },
+                            outcome.clone(),
+                        ));
                     }
                     continue;
                 }
@@ -1369,14 +1411,16 @@ fn finalize_group(
             if resources.rules.is_empty() {
                 for parent in &serving_parents {
                     pass_outcomes.push((
-                        route.clone(),
-                        parent.clone(),
+                        GammaParentKey {
+                            route: staged.route.clone(),
+                            parent_ref: parent.key.clone(),
+                        },
                         GammaParentOutcome::NoRules,
                     ));
                 }
                 continue;
             }
-            let next_covered = match (&covered, route.ports.as_ref()) {
+            let next_covered = match (&covered, effective_ports.as_ref()) {
                 (Some(current), Some(ports)) => {
                     let mut merged = current.clone();
                     merged.extend(ports.iter().copied());
@@ -1420,17 +1464,23 @@ fn finalize_group(
                     ),
                 };
                 for parent in &serving_parents {
-                    pass_outcomes.push((route.clone(), parent.clone(), outcome.clone()));
+                    pass_outcomes.push((
+                        GammaParentKey {
+                            route: staged.route.clone(),
+                            parent_ref: parent.key.clone(),
+                        },
+                        outcome.clone(),
+                    ));
                 }
                 continue;
             }
-            if route.object.kind == "GRPCRoute" {
-                match route.ports.as_ref() {
+            if staged.object.kind == "GRPCRoute" {
+                match effective_ports.as_ref() {
                     Some(ports) => admitted_grpc_ports.extend(ports.iter().copied()),
                     None => admitted_grpc_ports.extend(http_ports.iter().copied()),
                 }
             } else {
-                match route.ports.as_ref() {
+                match effective_ports.as_ref() {
                     Some(ports) => admitted_http_ports.extend(ports.iter().copied()),
                     None => admitted_http_ports.extend(http_ports.iter().copied()),
                 }
@@ -1441,51 +1491,51 @@ fn finalize_group(
             rules.extend(resources.rules);
             upstreams.extend(resources.upstreams);
             cross_namespace_targets.extend(resources.cross_namespace_targets);
-            programmed.push((route, serving_parents));
+            for parent in serving_parents {
+                programmed.push(GammaParentKey {
+                    route: staged.route.clone(),
+                    parent_ref: parent.key.clone(),
+                });
+            }
         }
 
         let disjoint = admitted_http_ports.is_disjoint(&admitted_grpc_ports);
         let converged = disjoint && conflicted_http_ports.is_subset(&admitted_grpc_ports);
-        let pass_result = (
-            rules,
-            upstreams,
-            cross_namespace_targets,
-            programmed,
-            covered,
-            pass_outcomes,
-        );
         if converged {
-            break pass_result;
+            break (
+                rules,
+                upstreams,
+                cross_namespace_targets,
+                programmed,
+                covered,
+                pass_outcomes,
+            );
         }
-        if !seen_grpc_port_sets.insert(admitted_grpc_ports.clone()) {
-            break if disjoint {
-                pass_result
-            } else {
-                last_disjoint_pass.unwrap_or(pass_result)
-            };
+        if !restrict_grpc_to_ports && !seen_grpc_port_sets.insert(admitted_grpc_ports.clone()) {
+            restrict_grpc_to_ports = true;
+            grpc_ports = grpc_ports
+                .intersection(&admitted_grpc_ports)
+                .copied()
+                .collect();
+        } else {
+            grpc_ports = admitted_grpc_ports;
         }
-        if disjoint {
-            last_disjoint_pass = Some(pass_result);
-        }
-        grpc_ports = admitted_grpc_ports;
     };
-    for (route, parent, outcome) in deferred_outcomes {
-        record_parent(acc, &route, &parent, &outcome);
+    for (parent_key, outcome) in deferred_outcomes {
+        acc.gamma_route_parents.insert(parent_key, outcome);
     }
     if programmed.is_empty() {
         return;
     }
 
     let hosts = service_frontend_hosts(acc, service_namespace, service_name);
-    let record_serving_parents = |acc: &mut K8sAccumulator,
-                                  programmed: &[(GammaStagedRoute, Vec<GammaParent>)],
-                                  outcome: GammaParentOutcome| {
-        for (route, parents) in programmed {
-            for parent in parents {
-                record_parent(acc, route, parent, &outcome);
+    let record_serving_parents =
+        |acc: &mut K8sAccumulator, programmed: &[GammaParentKey], outcome: GammaParentOutcome| {
+            for parent_key in programmed {
+                acc.gamma_route_parents
+                    .insert(parent_key.clone(), outcome.clone());
             }
-        }
-    };
+        };
 
     // HTTP-family ports no attached route covers keep plain Service routing:
     // they pass through to the Service on that port. For a port-scoped
@@ -1649,16 +1699,9 @@ fn finalize_group(
         GammaParentOutcome::Programmed { producer },
     );
     if producer && let Some(conflict_messages) = scoped_conflict {
-        for (route, parents) in &programmed {
-            for parent in parents {
-                acc.gamma_route_scoped_conflicts.insert(
-                    GammaParentKey {
-                        route: route.route.clone(),
-                        parent_ref: parent.key.clone(),
-                    },
-                    conflict_messages.clone(),
-                );
-            }
+        for parent_key in &programmed {
+            acc.gamma_route_scoped_conflicts
+                .insert(parent_key.clone(), conflict_messages.clone());
         }
     }
 }

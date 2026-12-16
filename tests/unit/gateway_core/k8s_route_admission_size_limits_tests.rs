@@ -2182,3 +2182,142 @@ fn invalid_older_route_does_not_crowd_out_healthy_newer_route_on_dispatch_budget
         "healthy newer route must survive when invalid older route is refused by route-table admission"
     );
 }
+
+#[test]
+fn gamma_port_precedence_budget_cycle_avoids_stale_http_conflict() {
+    let opts = multi_ns_options(false);
+    let svc = object(
+        "v1",
+        "Service",
+        "team-a",
+        "cycle-svc",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "clusterIP": "10.96.13.10",
+            "clusterIPs": ["10.96.13.10"],
+            "selector": { "app": "cycle-svc" },
+            "ports": [
+                { "name": "http1", "port": 8081, "targetPort": 8081, "protocol": "TCP" },
+                { "name": "http2", "port": 8082, "targetPort": 8082, "protocol": "TCP" }
+            ]
+        }),
+    );
+
+    // Oldest: HTTPRoute A on port 8082 (~245 KiB).
+    let http_a = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "route-a",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [
+                { "group": "", "kind": "Service", "name": "cycle-svc", "port": 8082 }
+            ],
+            "rules": padded_http_route_rules("cycle-svc", "ra", 2, 3, 10, 4000)
+        }),
+    );
+    // Second: HTTPRoute B on both ports 8081 and 8082 (~427 KiB/port -> ~855 KiB total).
+    let http_b = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "route-b",
+        "2026-01-01T00:01:00Z",
+        json!({
+            "parentRefs": [
+                { "group": "", "kind": "Service", "name": "cycle-svc", "port": 8081 },
+                { "group": "", "kind": "Service", "name": "cycle-svc", "port": 8082 }
+            ],
+            "rules": padded_http_route_rules("cycle-svc", "rb", 3, 4, 10, 3500)
+        }),
+    );
+    // Third: GRPCRoute C on port 8082 (~715 KiB).
+    let grpc_c = grpc_route_to_service(
+        "team-a",
+        "route-c",
+        "2026-01-01T00:02:00Z",
+        "cycle-svc",
+        Some(8082),
+        padded_grpc_route_rules("cycle-svc", 8082, "rc", 5, 4, 10, 3500),
+    );
+
+    let objects = vec![svc, http_a, http_b, grpc_c];
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("gamma ok");
+    assert!(skipped.is_empty());
+    assert_data_plane_valid(&t.config);
+
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", "route-a"),
+            "Programmed",
+        )
+        .0,
+        "True",
+        "HTTPRoute A must be programmed rather than left conflicted against a rejected GRPCRoute C"
+    );
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", "route-b"),
+            "Accepted",
+        )
+        .0,
+        "False"
+    );
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "GRPCRoute", "team-a", "route-c"),
+            "Accepted",
+        )
+        .0,
+        "False"
+    );
+}
+
+#[test]
+fn merged_dispatch_batch_refuses_many_distinct_overflowing_routes() {
+    let opts = multi_ns_options(false);
+    let mut objects = vec![
+        gateway_class(),
+        shared_gateway("infra", "shared-gw", None),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+    ];
+    let count = 20usize;
+    for idx in 0..count {
+        objects.push(http_route_to_gateway(
+            "team-a",
+            &format!("route-{idx:02}"),
+            &format!("2026-01-01T00:{idx:02}:00Z"),
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            padded_http_route_rules("svc-a", &format!("r{idx:02}"), 4, 4, 10, 3800),
+        ));
+    }
+
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("snapshot ok");
+    assert_eq!(skipped.len(), count - 1);
+    assert_data_plane_valid(&t.config);
+
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", "route-00"),
+            "Programmed",
+        )
+        .0,
+        "True",
+        "oldest route must remain programmed"
+    );
+    for idx in 1..count {
+        let (status, reason, _) = parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", &format!("route-{idx:02}")),
+            "Accepted",
+        );
+        assert_eq!(status, "False", "route-{idx:02} must be refused");
+        assert_eq!(reason, "UnsupportedValue");
+    }
+}

@@ -2639,17 +2639,18 @@ where
         return Err(first);
     }
 
-    // Refuse the earliest overflowing Gateway API route whose contribution
-    // pushes a merged `mesh_route_dispatch` plugin config over
-    // `MAX_PLUGIN_CONFIG_SIZE`. Refusing one route per pass lets the next pass
-    // recompute Gateway API route conflicts with that route removed, so a
-    // sibling route that only overflowed under a now-stale conflict result is
-    // never permanently skipped.
-    if let Some(first) =
+    // Refuse Gateway API route(s) whose contribution pushes a merged
+    // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`.
+    // Independent overflowing routes are batched into `further_refusals` in a
+    // single pass so N overflowing routes do not trigger N full snapshot
+    // retranslations; if a refused route won a route conflict or overlap
+    // arbitration, batching stops at that route so the next pass recomputes
+    // conflicts cleanly before deciding later routes.
+    let mut dispatch_refusals =
         gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects)
-            .into_iter()
-            .next()
-    {
+            .into_iter();
+    if let Some(first) = dispatch_refusals.next() {
+        further_refusals.extend(dispatch_refusals);
         return Err(first);
     }
 

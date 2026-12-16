@@ -3812,6 +3812,13 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
         })
     });
 
+    let conflict_winners: HashSet<&K8sResourceKey> = acc
+        .gateway_api_route_conflicts
+        .iter()
+        .map(|conflict| &conflict.winner)
+        .collect();
+    let has_overlap_refusals = !acc.gateway_api_refused_route_attachments.is_empty();
+
     let mut refusals = Vec::new();
     for owner in owners {
         let overflow = owner.proxies.iter().find_map(|(proxy_key, contribution)| {
@@ -3830,6 +3837,15 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
                     owner.object.kind, proxy_key.namespace
                 ),
             ));
+            // Stop batching if removing this route could unblock a previously
+            // suppressed sibling (route conflict loser or host-overlap refusal),
+            // so the next pass recomputes conflicts before deciding later
+            // routes. When no conflict/overlap is affected, refuse all
+            // remaining overflowing routes in this pass to avoid O(N) full
+            // snapshot retranslations.
+            if has_overlap_refusals || conflict_winners.contains(&owner.candidate.resource) {
+                break;
+            }
         } else {
             for (proxy_key, contribution) in &owner.proxies {
                 if let Some(budget) = budgets.get_mut(proxy_key) {
