@@ -428,7 +428,8 @@ the gateway ended itself is the gateway-closed terminal: `503` / `UNAVAILABLE`,
 After response headers are committed, the committed status stands and a client
 abort only sets `client_disconnected` and leaves the body incomplete. A gRPC
 status is committed with the trailers, so a native gRPC RPC whose client aborts
-its upload mid-response still ends `CANCELLED`. See
+its upload or cancels the call mid-response still ends `CANCELLED`, on every
+frontend protocol, unless a terminal status already reached the gateway. See
 [request lifetime → client-abort terminal convention](request_lifetime_dispatch.md#client-abort-terminal-convention)
 for the per-path behavior.
 

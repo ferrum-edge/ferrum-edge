@@ -1358,6 +1358,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing; it now gets the documented `400`, like invalid UTF-8 already did.
   Malformed unknown parameter names are still ignored.
 
+- **A streaming gRPC call the client cancels after the response headers is
+  logged `CANCELLED` (1), not `UNKNOWN` (2) (#7826).** On HTTP/1.1 and HTTP/2,
+  and on HTTP/3 once the request had ended, a client that cancelled a
+  server-streaming or bidirectional call mid-response (a closed watch or
+  subscription) was recorded with `grpc_status: 2` beside
+  `client_disconnected: true`, so `ferrum_requests_total{grpc_status="2"}`,
+  StatsD, `proxy_alerts` and chargeback counted ordinary client cancellations
+  as server failures. Such a terminal is now `CANCELLED`, as the HTTP/3 upload
+  abort already was and as the client-abort convention documents. A status
+  that reached the gateway first is kept (backend trailers, a Trailers-Only
+  status, a client deadline, an authorization expiry), and a stream that ends
+  without a status while the client is still connected stays `UNKNOWN`.
+
 - **eBPF: `ferrum_mesh_bpf_srtt_microseconds` records correct samples on every supported kernel.** The SOCK_OPS program read the smoothed RTT from the `RTT_CB` callback's second argument. Kernels before 6.10 (for example 6.8), inside the documented >= 5.7 range, pass 0 there, so every sample was dropped and the histogram stayed empty. On 6.10+ that argument is in the kernel's `<< 3` scale and was recorded unshifted, 8x too large. The program now uses the argument when the kernel passes it and otherwise the `bpf_sock_ops.srtt_us` field, shifted to microseconds in both cases. (#7821)
 
 - **Injected sidecars can hold a workload identity and present a JWT key id

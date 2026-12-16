@@ -187,8 +187,21 @@ credit cannot hold the request's accounting.
 
 After response headers are committed, the committed status stays. A later client abort only marks
 the transaction `client_disconnected` and incomplete. A gRPC status is committed with the trailers,
-so a native gRPC RPC whose client aborts its upload mid-response still ends `CANCELLED`, and the log
-records that status under the committed HTTP `200`, never a fallback `UNKNOWN`. On the HTTP/3 to gRPC
+so a native gRPC RPC the client cancels mid-response still ends `CANCELLED`, and the log
+records that status under the committed HTTP `200`, never a fallback `UNKNOWN`. That holds on
+HTTP/1.1, HTTP/2 and HTTP/3, whether the client aborts its upload or cancels after its request
+already ended (a server-streaming call it no longer needs). A status that reached the gateway
+first stands: the backend's trailer or Trailers-Only status, or a gateway-selected terminal such
+as a client deadline (`DEADLINE_EXCEEDED`) or an authorization-lifetime expiry
+(`UNAUTHENTICATED`). A stream that ends without a terminal status while the client is still
+connected stays `UNKNOWN`, and so does one whose HTTP/3 connection the gateway itself closed
+(an idle-timeout expiry or a shutdown) or whose trailer section the gateway's HTTP/3 encoder
+refused. On HTTP/1.1 and HTTP/2 the backend's trailer counts once the response body yields it
+to the frontend connection: a trailer still queued behind flow-controlled DATA when the client
+cancels (in the response coalescer, or in the client-deadline response pump) is not observed,
+so that call is recorded `CANCELLED`. After the request has ended, an HTTP/3 relay learns of
+the cancellation when its next response write fails; a client that cancels while the backend
+sends nothing is recorded when the backend next writes or a timeout ends the stream. On the HTTP/3 to gRPC
 bridge the relay has already reset the response when the backend body fails, so `CANCELLED` is
 recorded but cannot be written. A failed write of response headers the backend already produced
 keeps the backend's status, as nginx does.

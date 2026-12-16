@@ -46326,17 +46326,13 @@ async fn handle_proxy_request_inner(
                 // Seed deferred metadata from the final client-visible headers.
                 // The snapshot restore above protects a true Trailers-Only status;
                 // a later real trailer on an open stream remains authoritative.
-                // A pass-through gRPC-Web status rides the body's own trailer
-                // frame, read when the body ends, so only a header-borne status
-                // is seeded for it: a provisional UNKNOWN would outlive a final
-                // frame that is present but unreadable.
-                if grpc_web_passthrough_framing.is_none() {
-                    grpc_proxy::refresh_grpc_status_metadata(
-                        &mut ctx.metadata,
-                        &EMPTY_HEADERS,
-                        &response_headers,
-                    );
-                } else if let Some(grpc_status) =
+                // Only a header-borne status is seeded. Without one the deferred
+                // logger decides the missing status at the body's terminal:
+                // `CANCELLED` for a client that cancelled the call, `UNKNOWN`
+                // otherwise (issue #7826). A provisional UNKNOWN seeded here
+                // would outlive both that client cancellation and a pass-through
+                // gRPC-Web final frame that is present but unreadable.
+                if let Some(grpc_status) =
                     grpc_proxy::grpc_status_from_maps(&EMPTY_HEADERS, &response_headers)
                 {
                     ctx.metadata
