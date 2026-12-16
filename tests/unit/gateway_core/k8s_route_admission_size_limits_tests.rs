@@ -35,6 +35,7 @@ use ferrum_edge::config::types::{
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
     K8sTranslationOptions, translate_k8s_objects, translate_k8s_objects_collecting_skips,
+    translate_k8s_objects_collecting_skips_with_pass_count,
 };
 use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
@@ -2266,14 +2267,135 @@ fn gamma_port_precedence_budget_cycle_avoids_stale_http_conflict() {
         .0,
         "False"
     );
-    assert_eq!(
-        parent_condition(
-            find_gwapi_status(&updates, "GRPCRoute", "team-a", "route-c"),
-            "Accepted",
-        )
-        .0,
-        "False"
+    let (c_acc, c_reason, c_msg) = parent_condition(
+        find_gwapi_status(&updates, "GRPCRoute", "team-a", "route-c"),
+        "Accepted",
     );
+    assert_eq!(c_acc, "False");
+    assert_eq!(c_reason, "UnsupportedValue");
+    assert!(
+        c_msg.contains("port precedence cycle") && c_msg.contains("GRPCRoute"),
+        "expected cycle refusal reason naming GRPCRoute port precedence cycle, got: {c_msg}"
+    );
+    assert!(
+        !c_msg.contains("cannot admit this GRPCRoute within"),
+        "cycle refusal must not misreport pure budget exhaustion, got: {c_msg}"
+    );
+}
+
+#[test]
+fn gamma_unrestricted_pass_cap_converges_deterministically_with_cycle_reason() {
+    let opts = multi_ns_options(false);
+    let svc = object(
+        "v1",
+        "Service",
+        "team-a",
+        "cap-svc",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "clusterIP": "10.96.14.10",
+            "clusterIPs": ["10.96.14.10"],
+            "selector": { "app": "cap-svc" },
+            "ports": [
+                { "name": "http1", "port": 8081, "targetPort": 8081, "protocol": "TCP" },
+                { "name": "http2", "port": 8082, "targetPort": 8082, "protocol": "TCP" }
+            ]
+        }),
+    );
+
+    // Sizes chosen so the unrestricted phase visits 4 distinct port sets
+    // ({8081, 8082} -> {8081} -> {8082} -> {}), hitting the explicit
+    // `distinct_ports + 1` pass cap before any port set repeats:
+    //   http-1 (~500 KB, port 8082), http-2 (~666 KB, port 8081),
+    //   grpc-1 (~634 KB, port 8081), grpc-2 (~451 KB, port 8082).
+    let http_1 = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "http-1",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [
+                { "group": "", "kind": "Service", "name": "cap-svc", "port": 8082 }
+            ],
+            "rules": padded_http_route_rules("cap-svc", "h1", 3, 4, 10, 4100)
+        }),
+    );
+    let http_2 = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "http-2",
+        "2026-01-01T00:01:00Z",
+        json!({
+            "parentRefs": [
+                { "group": "", "kind": "Service", "name": "cap-svc", "port": 8081 }
+            ],
+            "rules": padded_http_route_rules("cap-svc", "h2", 4, 4, 10, 4100)
+        }),
+    );
+    let grpc_1 = grpc_route_to_service(
+        "team-a",
+        "grpc-1",
+        "2026-01-01T00:02:00Z",
+        "cap-svc",
+        Some(8081),
+        padded_grpc_route_rules("cap-svc", 8081, "g1", 4, 4, 10, 3900),
+    );
+    let grpc_2 = grpc_route_to_service(
+        "team-a",
+        "grpc-2",
+        "2026-01-01T00:03:00Z",
+        "cap-svc",
+        Some(8082),
+        padded_grpc_route_rules("cap-svc", 8082, "g2", 3, 4, 10, 3700),
+    );
+
+    let forward = vec![
+        svc.clone(),
+        http_1.clone(),
+        http_2.clone(),
+        grpc_1.clone(),
+        grpc_2.clone(),
+    ];
+    let reversed = vec![svc, grpc_2, grpc_1, http_2, http_1];
+
+    for objects in [&forward, &reversed] {
+        let (t, skipped) =
+            translate_k8s_objects_collecting_skips(objects, opts.clone()).expect("gamma ok");
+        assert!(skipped.is_empty());
+        assert_data_plane_valid(&t.config);
+
+        let updates = plan_gateway_api_status_updates(objects, opts.clone(), &t.route_conflicts);
+        assert_eq!(
+            parent_condition(
+                find_gwapi_status(&updates, "HTTPRoute", "team-a", "http-1"),
+                "Programmed",
+            )
+            .0,
+            "True"
+        );
+        let (h2_acc, h2_reason, h2_msg) = parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", "http-2"),
+            "Accepted",
+        );
+        assert_eq!(h2_acc, "False");
+        assert_eq!(h2_reason, "UnsupportedValue");
+        assert!(h2_msg.contains(&MAX_PLUGIN_CONFIG_SIZE.to_string()));
+
+        for grpc_name in ["grpc-1", "grpc-2"] {
+            let (g_acc, g_reason, g_msg) = parent_condition(
+                find_gwapi_status(&updates, "GRPCRoute", "team-a", grpc_name),
+                "Accepted",
+            );
+            assert_eq!(g_acc, "False", "{grpc_name} must be refused");
+            assert_eq!(g_reason, "UnsupportedValue");
+            assert!(
+                g_msg.contains("port precedence cycle") && g_msg.contains("GRPCRoute"),
+                "expected port precedence cycle reason for {grpc_name}, got: {g_msg}"
+            );
+        }
+    }
 }
 
 #[test]
@@ -2320,4 +2442,433 @@ fn merged_dispatch_batch_refuses_many_distinct_overflowing_routes() {
         assert_eq!(status, "False", "route-{idx:02} must be refused");
         assert_eq!(reason, "UnsupportedValue");
     }
+}
+
+fn single_header_http_route_rules(
+    backend_service: &str,
+    header_name: &str,
+    header_value: &str,
+) -> Value {
+    json!([{
+        "matches": [{
+            "path": { "type": "PathPrefix", "value": "/" },
+            "headers": [{ "type": "Exact", "name": header_name, "value": header_value }]
+        }],
+        "backendRefs": [{ "name": backend_service, "port": 8080 }]
+    }])
+}
+
+fn translate_one_at_a_time(
+    objects: &[K8sObject],
+    options: K8sTranslationOptions,
+) -> (K8sTranslation, BTreeSet<K8sResourceKey>) {
+    let mut remaining: Vec<K8sObject> = objects.to_vec();
+    let mut skipped: BTreeSet<K8sResourceKey> = BTreeSet::new();
+    loop {
+        match translate_k8s_objects(&remaining, options.clone()) {
+            Ok(translation) => return (translation, skipped),
+            Err(error) => {
+                let pos = remaining
+                    .iter()
+                    .position(|object| match &error {
+                        K8sTranslateError::Unsupported(resource) => {
+                            object.kind == resource.kind
+                                && object.metadata.namespace == resource.namespace
+                                && object.metadata.name == resource.name
+                        }
+                        K8sTranslateError::InvalidResource {
+                            kind,
+                            namespace,
+                            name,
+                            ..
+                        } => {
+                            object.kind == *kind
+                                && object.metadata.namespace == *namespace
+                                && object.metadata.name == *name
+                        }
+                    })
+                    .expect("refused object must exist in remaining slice");
+                let removed = remaining.remove(pos);
+                let inserted = skipped.insert(K8sResourceKey::from_object(&removed));
+                assert!(inserted, "one-at-a-time refusal must make strict progress");
+            }
+        }
+    }
+}
+
+#[test]
+fn merged_dispatch_batches_overflowing_routes_despite_unrelated_slot_ambiguity_and_overlap() {
+    let opts = multi_ns_options(false);
+    let gw = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "infra",
+        "shared-gw",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [
+                {
+                    "name": "primary",
+                    "protocol": "HTTP",
+                    "port": 8080,
+                    "hostname": "app.example.com",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                },
+                {
+                    "name": "ambig-a",
+                    "protocol": "HTTP",
+                    "port": 8081,
+                    "hostname": "*.ambig.example.com",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                },
+                {
+                    "name": "ambig-b",
+                    "protocol": "HTTP",
+                    "port": 8081,
+                    "hostname": "sub.ambig.example.com",
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                },
+                {
+                    "name": "overlap",
+                    "protocol": "HTTP",
+                    "port": 8082,
+                    "allowedRoutes": { "namespaces": { "from": "All" } }
+                }
+            ]
+        }),
+    );
+
+    let mut objects = vec![
+        gateway_class(),
+        gw,
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        service_object("team-b", "svc-b", Some("10.96.2.10"), true, 8080),
+    ];
+
+    // Unrelated tenant creates an ambiguous-slot refusal on port 8081.
+    for (name, section) in [("ambig-a", "ambig-a"), ("ambig-b", "ambig-b")] {
+        objects.push(object(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            "team-b",
+            name,
+            "2026-01-01T00:00:00Z",
+            json!({
+                "parentRefs": [{
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "namespace": "infra",
+                    "name": "shared-gw",
+                    "sectionName": section
+                }],
+                "hostnames": ["sub.ambig.example.com"],
+                "rules": [{
+                    "matches": [{ "path": { "type": "PathPrefix", "value": "/ambig" } }],
+                    "backendRefs": [{ "name": "svc-b", "port": 8080 }]
+                }]
+            }),
+        ));
+    }
+
+    // Unrelated tenant also creates a host-overlap conflict on port 8082.
+    objects.push(object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-b",
+        "overlap-wild",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "infra",
+                "name": "shared-gw",
+                "sectionName": "overlap"
+            }],
+            "hostnames": ["*.overlap.example.com"],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/ov" } }],
+                "backendRefs": [{ "name": "svc-b", "port": 8080 }]
+            }]
+        }),
+    ));
+    objects.push(object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-b",
+        "overlap-exact",
+        "2026-01-01T00:01:00Z",
+        json!({
+            "parentRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "infra",
+                "name": "shared-gw",
+                "sectionName": "overlap"
+            }],
+            "hostnames": ["a.overlap.example.com"],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/ov" } }],
+                "backendRefs": [{ "name": "svc-b", "port": 8080 }]
+            }]
+        }),
+    ));
+
+    // Base route fills ~1,040 KB on `app.example.com` so each 10 KB sibling
+    // overflows the 1 MiB merged dispatch limit.
+    objects.push(object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "base-filler",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [{
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "infra",
+                "name": "shared-gw",
+                "sectionName": "primary"
+            }],
+            "hostnames": ["app.example.com"],
+            "rules": single_header_http_route_rules("svc-a", "x-base", &"a".repeat(1_040_000))
+        }),
+    ));
+    let small_pad = "b".repeat(10_000);
+    let overflow_count = 50usize;
+    for idx in 0..overflow_count {
+        objects.push(object(
+            "gateway.networking.k8s.io/v1",
+            "HTTPRoute",
+            "team-a",
+            &format!("overflow-{idx:02}"),
+            &format!("2026-01-01T01:{idx:02}:00Z"),
+            json!({
+                "parentRefs": [{
+                    "group": "gateway.networking.k8s.io",
+                    "kind": "Gateway",
+                    "namespace": "infra",
+                    "name": "shared-gw",
+                    "sectionName": "primary"
+                }],
+                "hostnames": ["app.example.com"],
+                "rules": single_header_http_route_rules(
+                    "svc-a",
+                    &format!("x-ov-{idx:02}"),
+                    &small_pad,
+                )
+            }),
+        ));
+    }
+
+    let (batched_t, batched_skipped, passes) =
+        translate_k8s_objects_collecting_skips_with_pass_count(&objects, opts.clone())
+            .expect("batched snapshot ok");
+    assert!(
+        !batched_t.refused_route_attachments.is_empty(),
+        "test setup must trigger an unrelated slot-ambiguity refusal"
+    );
+    assert!(
+        !batched_t.route_conflicts.is_empty(),
+        "test setup must trigger an unrelated host-overlap conflict"
+    );
+    assert_eq!(
+        passes, 2,
+        "all {overflow_count} overflowing routes must be refused in 1 batch pass plus 1 clean pass"
+    );
+    assert_eq!(batched_skipped.len(), overflow_count);
+    assert_data_plane_valid(&batched_t.config);
+
+    let (naive_t, naive_skipped) = translate_one_at_a_time(&objects, opts);
+    let batched_keys: BTreeSet<K8sResourceKey> = batched_skipped.keys().cloned().collect();
+    assert_eq!(batched_keys, naive_skipped);
+    let batched_proxies: BTreeSet<(String, String)> = batched_t
+        .config
+        .proxies
+        .iter()
+        .map(|p| (p.namespace.clone(), p.id.clone()))
+        .collect();
+    let naive_proxies: BTreeSet<(String, String)> = naive_t
+        .config
+        .proxies
+        .iter()
+        .map(|p| (p.namespace.clone(), p.id.clone()))
+        .collect();
+    assert_eq!(batched_proxies, naive_proxies);
+    assert_eq!(batched_t.route_conflicts, naive_t.route_conflicts);
+    assert_eq!(
+        batched_t.refused_route_attachments,
+        naive_t.refused_route_attachments
+    );
+}
+
+#[test]
+fn merged_dispatch_batches_overflowing_routes_with_duplicate_match_twins() {
+    let opts = multi_ns_options(false);
+    let mut objects = vec![
+        gateway_class(),
+        shared_gateway("infra", "shared-gw", None),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        http_route_to_gateway(
+            "team-a",
+            "base-filler",
+            "2026-01-01T00:00:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            single_header_http_route_rules("svc-a", "x-base", &"a".repeat(1_040_000)),
+        ),
+    ];
+
+    let small_pad = "p".repeat(10_000);
+    let pair_count = 50usize;
+    for idx in 0..pair_count {
+        let header_name = format!("x-pair-{idx:02}");
+        let rules = single_header_http_route_rules("svc-a", &header_name, &small_pad);
+        objects.push(http_route_to_gateway(
+            "team-a",
+            &format!("primary-{idx:02}"),
+            &format!("2026-01-01T01:{idx:02}:00Z"),
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            rules.clone(),
+        ));
+        objects.push(http_route_to_gateway(
+            "team-a",
+            &format!("twin-{idx:02}"),
+            &format!("2026-01-01T01:{idx:02}:30Z"),
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            rules,
+        ));
+    }
+
+    let (batched_t, batched_skipped, passes) =
+        translate_k8s_objects_collecting_skips_with_pass_count(&objects, opts.clone())
+            .expect("batched snapshot ok");
+    assert_eq!(
+        passes, 3,
+        "all {pair_count} primaries should batch in pass 1, all {pair_count} twins in pass 2, clean pass 3"
+    );
+    assert_eq!(batched_skipped.len(), pair_count * 2);
+    assert_data_plane_valid(&batched_t.config);
+
+    let (naive_t, naive_skipped) = translate_one_at_a_time(&objects, opts);
+    let batched_keys: BTreeSet<K8sResourceKey> = batched_skipped.keys().cloned().collect();
+    assert_eq!(batched_keys, naive_skipped);
+    let batched_proxies: BTreeSet<(String, String)> = batched_t
+        .config
+        .proxies
+        .iter()
+        .map(|p| (p.namespace.clone(), p.id.clone()))
+        .collect();
+    let naive_proxies: BTreeSet<(String, String)> = naive_t
+        .config
+        .proxies
+        .iter()
+        .map(|p| (p.namespace.clone(), p.id.clone()))
+        .collect();
+    assert_eq!(batched_proxies, naive_proxies);
+}
+
+#[test]
+fn merged_dispatch_frozen_budget_matches_one_at_a_time_when_unblocked_twin_evicts_middle_route() {
+    let opts = multi_ns_options(false);
+    let dup_pad = "d".repeat(100_000);
+    let objects = vec![
+        gateway_class(),
+        shared_gateway("infra", "shared-gw", None),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        // Oldest: ~800 KB, always admitted.
+        http_route_to_gateway(
+            "team-a",
+            "base-800",
+            "2026-01-01T00:00:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            single_header_http_route_rules("svc-a", "x-base", &"a".repeat(800_000)),
+        ),
+        // Second: ~300 KB (overflows 800 + 300 > 1048 KB), wins x-dup over twin-100.
+        http_route_to_gateway(
+            "team-a",
+            "winner-300",
+            "2026-01-01T00:01:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            json!([
+                {
+                    "matches": [{
+                        "path": { "type": "PathPrefix", "value": "/" },
+                        "headers": [{ "type": "Exact", "name": "x-dup", "value": dup_pad }]
+                    }],
+                    "backendRefs": [{ "name": "svc-a", "port": 8080 }]
+                },
+                {
+                    "matches": [{
+                        "path": { "type": "PathPrefix", "value": "/" },
+                        "headers": [{ "type": "Exact", "name": "x-extra", "value": "e".repeat(200_000) }]
+                    }],
+                    "backendRefs": [{ "name": "svc-a", "port": 8080 }]
+                }
+            ]),
+        ),
+        // Third: ~100 KB duplicate-match twin of winner-300's first rule.
+        // Unblocked in pass 2 -> admitted (900 KB) and evicts mid-200.
+        http_route_to_gateway(
+            "team-a",
+            "twin-100",
+            "2026-01-01T00:02:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            single_header_http_route_rules("svc-a", "x-dup", &dup_pad),
+        ),
+        // Fourth: ~200 KB. Fits pass 1 (1000 KB) if unblocked twin is ignored,
+        // but evicted in pass 2 (900 + 200 > 1048 KB).
+        http_route_to_gateway(
+            "team-a",
+            "mid-200",
+            "2026-01-01T00:03:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            single_header_http_route_rules("svc-a", "x-mid", &"m".repeat(200_000)),
+        ),
+        // Fifth: ~80 KB. Would be falsely refused in pass 1 if mid-200 were
+        // tentatively added to the frozen budget (1000 + 80 > 1048 KB), but
+        // fits once twin-100 evicts mid-200 (900 + 80 = 980 KB <= 1048 KB).
+        http_route_to_gateway(
+            "team-a",
+            "small-80",
+            "2026-01-01T00:04:00Z",
+            "infra",
+            "shared-gw",
+            &["app.example.com"],
+            single_header_http_route_rules("svc-a", "x-small", &"s".repeat(80_000)),
+        ),
+    ];
+
+    let (batched_t, batched_skipped, _passes) =
+        translate_k8s_objects_collecting_skips_with_pass_count(&objects, opts.clone())
+            .expect("batched snapshot ok");
+    let (naive_t, naive_skipped) = translate_one_at_a_time(&objects, opts.clone());
+
+    let batched_keys: BTreeSet<K8sResourceKey> = batched_skipped.keys().cloned().collect();
+    assert_eq!(
+        batched_keys, naive_skipped,
+        "batched refusal must match one-at-a-time refusal identically"
+    );
+    let refused_names: BTreeSet<&str> = batched_keys.iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(
+        refused_names,
+        BTreeSet::from(["mid-200", "winner-300"]),
+        "base-800, twin-100, and small-80 must stay admitted"
+    );
+    assert_data_plane_valid(&batched_t.config);
+    assert_data_plane_valid(&naive_t.config);
 }

@@ -655,10 +655,13 @@ validation:
   whose generated `mesh_route_dispatch` plugin config exceeds 1,048,576 bytes
   is refused at translation time. When multiple `HTTPRoute`, `GRPCRoute`, or
   GAMMA routes merge onto one shared proxy whose combined
-  `mesh_route_dispatch` config exceeds 1 MiB, older routes (by
-  `metadata.creationTimestamp`, then `{namespace}/{name}`, then kind) stay
-  programmed and only the newer overflowing route(s) are refused with
-  `Accepted=False` / `UnsupportedValue`.
+  `mesh_route_dispatch` config exceeds 1 MiB, routes are admitted in Gateway API
+  conflict order (by `metadata.creationTimestamp`, then `{namespace}/{name}`,
+  then kind) so older routes stay programmed and newer overflowing route(s) are
+  refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
+  GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
+  cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
+  those ports.
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

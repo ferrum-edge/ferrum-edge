@@ -1269,10 +1269,17 @@ pub(crate) struct K8sAccumulator {
     /// Claims refused for same-slot listener ambiguity. Resolved against the
     /// credit map above in [`K8sAccumulator::resolve_refused_route_attachments`].
     pub(crate) gateway_api_refused_route_attachments: HashSet<GatewayApiRouteAttachment>,
+    /// Route-specific slot-ambiguity and backstop host-overlap slots keyed by
+    /// the route whose removal could unblock a competing claim on that slot.
+    pub(crate) gateway_api_refused_route_slots_by_route:
+        HashMap<K8sResourceKey, Vec<GatewayApiRouteSlot>>,
     /// Claims refused because their backend transport differs from the
     /// same-slot claim they would merge into. Resolved alongside the
     /// listener-ambiguity refusals above.
     pub(crate) gateway_api_transport_refused_route_attachments: HashSet<GatewayApiRouteAttachment>,
+    /// Materialized proxies against which a sibling route claim was refused
+    /// for backend transport incompatibility.
+    pub(crate) gateway_api_transport_refusal_targets: HashSet<NamespacedResourceId>,
     /// Per-route `mesh_route_dispatch` contributions on each materialized
     /// Gateway API HTTP/gRPC route proxy, used for conflict-ordered size
     /// admission against `MAX_PLUGIN_CONFIG_SIZE`.
@@ -1391,7 +1398,9 @@ impl K8sAccumulator {
             istio_virtual_service_upstream_owners: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
+            gateway_api_refused_route_slots_by_route: HashMap::new(),
             gateway_api_transport_refused_route_attachments: HashSet::new(),
+            gateway_api_transport_refusal_targets: HashSet::new(),
             gateway_api_dispatch_proxy_contributions: HashMap::new(),
             gateway_api_listener_policies: HashMap::new(),
             gateway_api_frontend_tls_listeners: Vec::new(),
@@ -1793,6 +1802,7 @@ impl K8sAccumulator {
             self.gateway_api_route_proxy_kinds.remove(&key);
             self.gateway_api_route_proxy_listeners.remove(&key);
             self.gateway_api_dispatch_proxy_contributions.remove(&key);
+            self.gateway_api_transport_refusal_targets.remove(&key);
             // Uncredit every claim this proxy was serving, including claims
             // merged into it. The build-time attachment record itself is
             // provenance and is retained: the caller still needs it to report
@@ -2641,11 +2651,15 @@ where
 
     // Refuse Gateway API route(s) whose contribution pushes a merged
     // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`.
-    // Independent overflowing routes are batched into `further_refusals` in a
-    // single pass so N overflowing routes do not trigger N full snapshot
-    // retranslations; if a refused route won a route conflict or overlap
-    // arbitration, batching stops at that route so the next pass recomputes
-    // conflicts cleanly before deciding later routes.
+    // Because merged dispatch contributions are purely additive per route,
+    // overflowing routes are batched into `further_refusals` in a single pass
+    // even when unrelated slot/overlap refusals exist elsewhere or when a
+    // refused route won a same-kind duplicate-match conflict on the same proxy
+    // (freezing that proxy's admitted lower bound so only routes guaranteed to
+    // overflow are refused). Only overflowing proxies where removing a refused
+    // route could unblock a cross-kind, host-overlap, slot-ambiguity,
+    // backstop-overlap, or transport-incompatible sibling that withdraws later
+    // routes from that proxy are deferred to the next pass.
     let mut dispatch_refusals =
         gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects)
             .into_iter();
@@ -2780,12 +2794,27 @@ pub fn translate_k8s_objects_collecting_skips(
     K8sTranslation,
     std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
 )> {
+    translate_k8s_objects_collecting_skips_with_pass_count(objects, options)
+        .map(|(translation, skipped, _)| (translation, skipped))
+}
+
+#[doc(hidden)]
+pub fn translate_k8s_objects_collecting_skips_with_pass_count(
+    objects: &[K8sObject],
+    options: K8sTranslationOptions,
+) -> Option<(
+    K8sTranslation,
+    std::collections::HashMap<K8sResourceKey, K8sTranslateError>,
+    usize,
+)> {
     let mut skipped = std::collections::HashMap::new();
     // Identity membership for the include filter — O(1) average, never
     // `skipped.keys().any(matches_object)` which is O(objects × errors) (#2397).
     let mut skipped_identities = SkippedObjectIdentities::new();
+    let mut passes: usize = 0;
 
     loop {
+        passes = passes.saturating_add(1);
         let mut further_refusals = Vec::new();
         let translation = translate_k8s_objects_pass(
             objects,
@@ -2804,7 +2833,7 @@ pub fn translate_k8s_objects_collecting_skips(
         match translation {
             Ok(mut translation) => {
                 carry_refused_security_resources(&mut translation, objects, &options, &skipped);
-                return Some((translation, skipped));
+                return Some((translation, skipped, passes));
             }
             Err(error) => {
                 let key = skipped_object_key(objects, &skipped_identities, &error);
@@ -4368,6 +4397,9 @@ pub(crate) struct DispatchProxyContribution {
     /// Whether this route contributed a path-only default route, which keeps
     /// `reject_unmatched: false` on the proxy's dispatch plugin.
     pub(crate) has_default: bool,
+    /// Whether this route dials a backend on the proxy (false for pure
+    /// redirect / fault / zero-weight blackhole contributions).
+    pub(crate) dials_backend: bool,
 }
 
 struct JsonByteCounter(usize);

@@ -1314,13 +1314,17 @@ fn finalize_group(
         }
     }
     let mut seen_grpc_port_sets: HashSet<BTreeSet<u16>> = HashSet::from([grpc_ports.clone()]);
+    let max_unrestricted_passes = grpc_ports.len().saturating_add(1);
+    let mut unrestricted_passes: usize = 0;
     // Once a port-precedence / budget cycle is detected in the unrestricted
-    // phase, switch to monotonic restriction: GRPCRoutes may only be admitted
-    // when all of their ports belong to `grpc_ports`. Because `admitted_grpc_ports`
-    // is then a subset of `grpc_ports` and `admitted_http_ports` is disjoint from
-    // `grpc_ports`, any non-converged pass strictly shrinks `grpc_ports`, so the
-    // loop is guaranteed to converge with zero stale port conflicts and zero
-    // GEP-1294 overlaps.
+    // phase (either a repeated port set or reaching `max_unrestricted_passes`
+    // non-converged passes), switch to monotonic restriction: GRPCRoutes may
+    // only be admitted when all of their ports belong to `grpc_ports`. Because
+    // `admitted_grpc_ports` is then a subset of `grpc_ports` and
+    // `admitted_http_ports` is disjoint from `grpc_ports`, any non-converged
+    // pass strictly shrinks `grpc_ports`, so the loop is guaranteed to
+    // converge deterministically in bounded passes with zero stale port
+    // conflicts and zero GEP-1294 overlaps.
     let mut restrict_grpc_to_ports = false;
     let (mut rules, upstreams, mut cross_namespace_targets, programmed, covered, deferred_outcomes) = loop {
         let mut rules: Vec<Value> = Vec::new();
@@ -1343,9 +1347,9 @@ fn finalize_group(
                 if !route_ports.is_subset(&grpc_ports) {
                     let outcome = GammaParentOutcome::UnsupportedValue {
                         message: format!(
-                            "merged mesh_route_dispatch configuration for Service {:?}/{:?} \
-                             cannot admit this GRPCRoute within the {MAX_PLUGIN_CONFIG_SIZE}-\
-                             byte limit",
+                            "GEP-1294 port precedence cycle with HTTPRoutes on the same Service \
+                             port of {:?}/{:?} under the {MAX_PLUGIN_CONFIG_SIZE}-byte \
+                             mesh_route_dispatch limit; resolved by refusing this GRPCRoute",
                             service_namespace, service_name
                         ),
                     };
@@ -1511,15 +1515,20 @@ fn finalize_group(
                 pass_outcomes,
             );
         }
-        if !restrict_grpc_to_ports && !seen_grpc_port_sets.insert(admitted_grpc_ports.clone()) {
-            restrict_grpc_to_ports = true;
-            grpc_ports = grpc_ports
-                .intersection(&admitted_grpc_ports)
-                .copied()
-                .collect();
-        } else {
-            grpc_ports = admitted_grpc_ports;
+        if !restrict_grpc_to_ports {
+            unrestricted_passes = unrestricted_passes.saturating_add(1);
+            if !seen_grpc_port_sets.insert(admitted_grpc_ports.clone())
+                || unrestricted_passes >= max_unrestricted_passes
+            {
+                restrict_grpc_to_ports = true;
+                grpc_ports = grpc_ports
+                    .intersection(&admitted_grpc_ports)
+                    .copied()
+                    .collect();
+                continue;
+            }
         }
+        grpc_ports = admitted_grpc_ports;
     };
     for (parent_key, outcome) in deferred_outcomes {
         acc.gamma_route_parents.insert(parent_key, outcome);

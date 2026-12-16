@@ -3638,8 +3638,14 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
         }
     }
 
-    let mut refused: Vec<NamespacedResourceId> = Vec::new();
-    for proxies in tables.values_mut() {
+    struct RefusedTableProxy {
+        key: NamespacedResourceId,
+        slot: GatewayApiRouteSlot,
+        overlapping_kept_route_proxies: Vec<NamespacedResourceId>,
+    }
+
+    let mut refused: Vec<RefusedTableProxy> = Vec::new();
+    for ((namespace, listen_port, listen_path), proxies) in tables.iter_mut() {
         proxies.sort_by(|(left_key, _, left_route), (right_key, _, right_route)| {
             // Other sources first (`false < true`), then route proxies in
             // the Gateway API conflict order.
@@ -3653,28 +3659,56 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
                 (&left_key.namespace, &left_key.id).cmp(&(&right_key.namespace, &right_key.id))
             })
         });
-        let mut kept: Vec<&Vec<String>> = Vec::new();
+        let mut kept: Vec<(&NamespacedResourceId, &Vec<String>, bool)> = Vec::new();
         for (key, hosts, route_proxy) in proxies.iter() {
             if *route_proxy
-                && kept.iter().any(|kept_hosts| {
+                && kept.iter().any(|(_, kept_hosts, _)| {
                     crate::config::types::ambiguous_path_host_overlap(kept_hosts, hosts)
                 })
             {
-                refused.push(key.clone());
+                let overlapping_kept_route_proxies: Vec<NamespacedResourceId> = kept
+                    .iter()
+                    .filter(|(_, kept_hosts, kept_route_proxy)| {
+                        *kept_route_proxy
+                            && crate::config::types::ambiguous_path_host_overlap(kept_hosts, hosts)
+                    })
+                    .map(|(kept_key, _, _)| (*kept_key).clone())
+                    .collect();
+                refused.push(RefusedTableProxy {
+                    key: key.clone(),
+                    slot: GatewayApiRouteSlot {
+                        namespace: namespace.clone(),
+                        hosts: hosts.clone(),
+                        listen_path: Some(listen_path.clone()),
+                        listen_port: *listen_port,
+                    },
+                    overlapping_kept_route_proxies,
+                });
             } else {
-                kept.push(hosts);
+                kept.push((key, hosts, *route_proxy));
             }
         }
     }
 
-    refused.sort_by(|left, right| (&left.namespace, &left.id).cmp(&(&right.namespace, &right.id)));
-    for key in refused {
+    refused.sort_by(|left, right| {
+        (&left.key.namespace, &left.key.id).cmp(&(&right.key.namespace, &right.key.id))
+    });
+    for entry in refused {
+        let key = entry.key;
         acc.warnings.push(format!(
             "Gateway API route proxy {:?}/{:?} is refused: its hosts overlap an older or \
              non-Gateway API proxy on the same listen path and port, which a data plane refuses \
              as a whole snapshot (Conflicted)",
             key.namespace, key.id
         ));
+        for kept_proxy in &entry.overlapping_kept_route_proxies {
+            for attachment in acc.gateway_api_route_attachments_materialized_by(kept_proxy) {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route)
+                    .or_default()
+                    .push(entry.slot.clone());
+            }
+        }
         let withdrawn = acc.gateway_api_route_attachments_materialized_by(&key);
         acc.withdraw_proxy(&key.namespace, &key.id);
         acc.record_gateway_api_refused_route_attachments(withdrawn);
@@ -3689,6 +3723,18 @@ pub(crate) fn refuse_overlapping_route_table_proxies(
 /// all overflowing proxies, so an older route is never displaced by a newer
 /// one regardless of object iteration order, and every other tenant on a
 /// shared Gateway keeps updating.
+///
+/// Contributions on each proxy are purely additive per route (`rule_bytes` and
+/// `rule_count` strictly add, and `has_default` only flips `false -> true`,
+/// increasing the JSON envelope from 36 to 37 bytes). Multiple overflowing
+/// routes therefore batch in one pass even when unrelated slot/overlap refusals
+/// exist elsewhere or when a refused route won a same-kind duplicate-match
+/// conflict on the same proxy: freezing that proxy's admitted lower bound keeps
+/// guaranteed-overflowing later routes batched while preventing tentative
+/// intermediate routes from inflating the budget. Only overflowing proxies
+/// where removing a refused route could unblock a cross-kind, host-overlap,
+/// slot-ambiguity, backstop-overlap, or transport-incompatible sibling that
+/// withdraws later routes from that proxy are deferred to the next pass.
 pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
     acc: &K8sAccumulator,
     objects: &[&K8sObject],
@@ -3742,11 +3788,19 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
         proxies: Vec<(NamespacedResourceId, &'b DispatchProxyContribution)>,
     }
 
+    struct OverflowingProxyInfo {
+        domain: Option<RouteTableSlotDomain>,
+        hosts: Vec<String>,
+        listener: Option<GatewayApiListenerKey>,
+        kind: Option<String>,
+    }
+
     #[derive(Default)]
     struct ProxyDispatchBudget {
         rule_bytes: usize,
         rule_count: usize,
         has_default: bool,
+        has_backend_dialer: bool,
     }
 
     impl ProxyDispatchBudget {
@@ -3768,7 +3822,68 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
             self.rule_bytes = self.rule_bytes.saturating_add(added_bytes);
             self.rule_count = self.rule_count.saturating_add(added.rule_json_bytes.len());
             self.has_default |= added.has_default;
+            self.has_backend_dialer |= added.dials_backend;
         }
+    }
+
+    let overflowing_proxy_set: HashSet<&NamespacedResourceId> =
+        overflowing_proxies.iter().collect();
+    let mut overflowing_proxy_info: HashMap<NamespacedResourceId, OverflowingProxyInfo> =
+        HashMap::new();
+    for proxy in &acc.config.proxies {
+        let Some(proxy_key) = namespaced_resource_key(&proxy.namespace, &proxy.id) else {
+            continue;
+        };
+        if !overflowing_proxy_set.contains(&proxy_key) {
+            continue;
+        }
+        let domain = proxy
+            .listen_path
+            .as_ref()
+            .map(|listen_path| RouteTableSlotDomain {
+                namespace: proxy.namespace.clone(),
+                listen_port: proxy.listen_port,
+                listen_path: listen_path.clone(),
+            });
+        let hosts = proxy
+            .hosts
+            .iter()
+            .map(|host| host.to_ascii_lowercase())
+            .collect();
+        let listener = acc
+            .gateway_api_route_proxy_listeners
+            .get(&proxy_key)
+            .and_then(Option::as_ref)
+            .cloned();
+        let kind = acc.gateway_api_route_proxy_kinds.get(&proxy_key).cloned();
+        overflowing_proxy_info.insert(
+            proxy_key,
+            OverflowingProxyInfo {
+                domain,
+                hosts,
+                listener,
+                kind,
+            },
+        );
+    }
+
+    let mut overflowing_by_domain: HashMap<&RouteTableSlotDomain, Vec<&NamespacedResourceId>> =
+        HashMap::new();
+    let mut overflowing_by_listener: HashMap<
+        Option<&GatewayApiListenerKey>,
+        Vec<&NamespacedResourceId>,
+    > = HashMap::new();
+    for (proxy_key, info) in &overflowing_proxy_info {
+        if let Some(domain) = &info.domain {
+            overflowing_by_domain
+                .entry(domain)
+                .or_default()
+                .push(proxy_key);
+        }
+        overflowing_by_listener
+            .entry(info.listener.as_ref())
+            .or_default()
+            .push(proxy_key);
     }
 
     let mut owners_by_key: HashMap<K8sResourceKey, CandidateDispatchOwner<'_, '_>> = HashMap::new();
@@ -3812,16 +3927,23 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
         })
     });
 
-    let conflict_winners: HashSet<&K8sResourceKey> = acc
-        .gateway_api_route_conflicts
-        .iter()
-        .map(|conflict| &conflict.winner)
-        .collect();
-    let has_overlap_refusals = !acc.gateway_api_refused_route_attachments.is_empty();
+    let mut conflicts_by_winner: HashMap<&K8sResourceKey, Vec<&GatewayApiRouteConflict>> =
+        HashMap::new();
+    for conflict in &acc.gateway_api_route_conflicts {
+        conflicts_by_winner
+            .entry(&conflict.winner)
+            .or_default()
+            .push(conflict);
+    }
 
+    let mut frozen_budgets: HashSet<NamespacedResourceId> = HashSet::new();
+    let mut deferred_proxies: HashSet<NamespacedResourceId> = HashSet::new();
     let mut refusals = Vec::new();
     for owner in owners {
         let overflow = owner.proxies.iter().find_map(|(proxy_key, contribution)| {
+            if deferred_proxies.contains(proxy_key) {
+                return None;
+            }
             let budget = budgets.get(proxy_key)?;
             let projected = budget.projected_bytes(contribution);
             (projected > MAX_PLUGIN_CONFIG_SIZE).then_some((proxy_key, projected))
@@ -3837,19 +3959,146 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
                     owner.object.kind, proxy_key.namespace
                 ),
             ));
-            // Stop batching if removing this route could unblock a previously
-            // suppressed sibling (route conflict loser or host-overlap refusal),
-            // so the next pass recomputes conflicts before deciding later
-            // routes. When no conflict/overlap is affected, refuse all
-            // remaining overflowing routes in this pass to avoid O(N) full
-            // snapshot retranslations.
-            if has_overlap_refusals || conflict_winners.contains(&owner.candidate.resource) {
-                break;
+
+            if let Some(won_conflicts) = conflicts_by_winner.get(&owner.candidate.resource) {
+                for conflict in won_conflicts {
+                    if conflict.loser.kind != owner.candidate.resource.kind {
+                        // Cross-kind conflict: unblocking the opposite-kind
+                        // loser can withdraw routes of `owner`'s kind on the
+                        // same listener with overlapping hostnames.
+                        let listener_key = conflict.key.listener.as_ref();
+                        if let Some(proxies) = overflowing_by_listener.get(&listener_key) {
+                            let loser_host = conflict.key.hostname.to_ascii_lowercase();
+                            for &affected_proxy in proxies {
+                                if deferred_proxies.contains(affected_proxy) {
+                                    continue;
+                                }
+                                let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                    continue;
+                                };
+                                if listener_key.is_none()
+                                    && affected_proxy.namespace
+                                        != owner.candidate.resource.namespace
+                                {
+                                    continue;
+                                }
+                                if info.kind.as_deref()
+                                    != Some(owner.candidate.resource.kind.as_str())
+                                {
+                                    continue;
+                                }
+                                let hosts_overlap = loser_host == "*"
+                                    || info.hosts.is_empty()
+                                    || info.hosts.iter().any(|host| {
+                                        intersect_hostnames(host, &loser_host).is_some()
+                                    });
+                                if hosts_overlap {
+                                    deferred_proxies.insert(affected_proxy.clone());
+                                }
+                            }
+                        }
+                    } else {
+                        // Same-kind conflict: host-overlap conflicts can
+                        // withdraw proxies with different overlapping hosts in
+                        // the same route-table domain; identical-host
+                        // duplicate-match conflicts only unblock additive rules
+                        // on the same proxy, so freeze its budget lower bound
+                        // instead of stopping batching.
+                        let loser_domain = RouteTableSlotDomain::of(&conflict.loser, &conflict.key);
+                        let loser_hosts: Vec<String> =
+                            conflict_hostname_proxy_hosts(&conflict.key.hostname)
+                                .into_iter()
+                                .map(|host| host.to_ascii_lowercase())
+                                .collect();
+                        if let Some(proxies) = overflowing_by_domain.get(&loser_domain) {
+                            for &affected_proxy in proxies {
+                                if deferred_proxies.contains(affected_proxy) {
+                                    continue;
+                                }
+                                let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                    continue;
+                                };
+                                if info.hosts != loser_hosts
+                                    && crate::config::types::ambiguous_path_host_overlap(
+                                        &info.hosts,
+                                        &loser_hosts,
+                                    )
+                                {
+                                    deferred_proxies.insert(affected_proxy.clone());
+                                } else if info.hosts == loser_hosts
+                                    && info.listener == conflict.key.listener
+                                    && info.kind.as_deref()
+                                        == Some(owner.candidate.resource.kind.as_str())
+                                {
+                                    frozen_budgets.insert(affected_proxy.clone());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(refused_slots) = acc
+                .gateway_api_refused_route_slots_by_route
+                .get(&owner.candidate.resource)
+            {
+                for slot in refused_slots {
+                    let Some(listen_path) = slot.listen_path.as_ref() else {
+                        continue;
+                    };
+                    let slot_domain = RouteTableSlotDomain {
+                        namespace: slot.namespace.clone(),
+                        listen_port: slot.listen_port,
+                        listen_path: listen_path.clone(),
+                    };
+                    let slot_hosts: Vec<String> = slot
+                        .hosts
+                        .iter()
+                        .map(|host| host.to_ascii_lowercase())
+                        .collect();
+                    if let Some(proxies) = overflowing_by_domain.get(&slot_domain) {
+                        for &affected_proxy in proxies {
+                            if deferred_proxies.contains(affected_proxy) {
+                                continue;
+                            }
+                            let Some(info) = overflowing_proxy_info.get(affected_proxy) else {
+                                continue;
+                            };
+                            if crate::config::types::ambiguous_path_host_overlap(
+                                &info.hosts,
+                                &slot_hosts,
+                            ) {
+                                deferred_proxies.insert(affected_proxy.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (contributed_proxy, _) in &owner.proxies {
+                if acc
+                    .gateway_api_transport_refusal_targets
+                    .contains(contributed_proxy)
+                    && budgets
+                        .get(contributed_proxy)
+                        .is_some_and(|budget| !budget.has_backend_dialer)
+                {
+                    deferred_proxies.insert(contributed_proxy.clone());
+                }
             }
         } else {
-            for (proxy_key, contribution) in &owner.proxies {
-                if let Some(budget) = budgets.get_mut(proxy_key) {
-                    budget.admit(contribution);
+            let touches_uncertain_proxy = owner.proxies.iter().any(|(proxy_key, _)| {
+                frozen_budgets.contains(proxy_key) || deferred_proxies.contains(proxy_key)
+            });
+            if touches_uncertain_proxy {
+                for (proxy_key, _) in &owner.proxies {
+                    frozen_budgets.insert(proxy_key.clone());
+                }
+            } else {
+                for (proxy_key, contribution) in &owner.proxies {
+                    if let Some(budget) = budgets.get_mut(proxy_key) {
+                        budget.admit(contribution);
+                    }
                 }
             }
         }
@@ -4702,7 +4951,10 @@ fn listener_policy_requires_tls(acc: &K8sAccumulator, key: &GatewayApiListenerKe
         .is_some_and(|policy| policy.requires_frontend_tls)
 }
 
-fn dispatch_proxy_contribution(route_plugins: &[PluginConfig]) -> DispatchProxyContribution {
+fn dispatch_proxy_contribution(
+    route_plugins: &[PluginConfig],
+    dials_backend: bool,
+) -> DispatchProxyContribution {
     let dispatch = route_plugins
         .iter()
         .find(|plugin| plugin.plugin_name == "mesh_route_dispatch");
@@ -4720,6 +4972,7 @@ fn dispatch_proxy_contribution(route_plugins: &[PluginConfig]) -> DispatchProxyC
     DispatchProxyContribution {
         rule_json_bytes,
         has_default,
+        dials_backend,
     }
 }
 
@@ -4737,6 +4990,7 @@ fn record_dispatch_proxy_contribution(
         .or_default();
     entry.rule_json_bytes.extend(contribution.rule_json_bytes);
     entry.has_default |= contribution.has_default;
+    entry.dials_backend |= contribution.dials_backend;
 }
 
 fn upsert_http_route_resources(
@@ -4767,7 +5021,8 @@ fn upsert_http_route_resources(
         let route_plugins = namespaced_resource_key(&proxy.namespace, &proxy.id)
             .and_then(|key| plugins_by_proxy.remove(&key))
             .unwrap_or_default();
-        let contribution = dispatch_proxy_contribution(&route_plugins);
+        let contribution =
+            dispatch_proxy_contribution(&route_plugins, route_proxy_dials_backend(&proxy));
         let proxy_key = namespaced_resource_key(&proxy.namespace, &proxy.id);
         // The exact `(route, parentRef, listener)` claims this proxy carries.
         // Both the refusal and the materialization branches below report
@@ -4790,6 +5045,12 @@ fn upsert_http_route_resources(
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
             }
+            for attachment in &attachments {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route.clone())
+                    .or_default()
+                    .push(slot.clone());
+            }
             acc.record_gateway_api_refused_route_attachments(attachments);
             continue;
         }
@@ -4805,6 +5066,10 @@ fn upsert_http_route_resources(
                  cannot represent",
                 proxy.namespace, proxy.id, sibling.0, sibling.1
             ));
+            if let Some(sibling_key) = namespaced_resource_key(&sibling.0, &sibling.1) {
+                acc.gateway_api_transport_refusal_targets
+                    .insert(sibling_key);
+            }
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
             }
@@ -4844,6 +5109,12 @@ fn upsert_http_route_resources(
             acc.withdraw_proxy(&conflict.0, &conflict.1);
             if let Some(key) = proxy_key {
                 acc.gateway_api_route_proxy_listeners.remove(&key);
+            }
+            for attachment in withdrawn.iter().chain(&attachments) {
+                acc.gateway_api_refused_route_slots_by_route
+                    .entry(attachment.route.clone())
+                    .or_default()
+                    .push(slot.clone());
             }
             acc.record_gateway_api_refused_route_attachments(withdrawn);
             acc.record_gateway_api_refused_route_attachments(attachments);

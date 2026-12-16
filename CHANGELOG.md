@@ -53,8 +53,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   selector-backed ClusterIP Services. Single and merged `mesh_route_dispatch`
   plugin configurations are now bounded to `MAX_PLUGIN_CONFIG_SIZE` (1 MiB,
   1,048,576 bytes): when routes merge onto a shared Gateway listener or GAMMA
-  Service proxy, older routes in Gateway API conflict order stay programmed and
-  only newer overflowing routes are refused. Other tenants on a shared Gateway
+  Service proxy, routes are admitted in Gateway API conflict order so older
+  routes stay programmed and newer overflowing routes are refused (on a GAMMA
+  Service, a GEP-1294 `GRPCRoute` port-precedence and budget cycle is broken
+  deterministically by refusing the cycling `GRPCRoute`(s)). Other tenants on a
+  shared Gateway
   keep receiving updates without namespace containment; the publish-time gate
   remains as the backstop. See the [upgrade guide](docs/upgrade_guide.md).
 - **gRPC-Web translation checks now use typed plugin state, buffered framing
