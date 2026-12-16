@@ -880,17 +880,18 @@ pub fn publish_k8s_reconcile(
         // retention), so a withheld divergent mesh cannot be admitted by
         // validating a candidate that will not be stored.
         if crate::fips::is_enforcing() {
-            let candidate = precomposed.get_or_insert_with(|| {
+            let candidate = precomposed.take().unwrap_or_else(|| {
                 Box::new(merge_k8s_translation(
                     active.as_ref(),
                     effective_translation,
                     managed_namespaces,
                 ))
             });
-            if let Err(error) = crate::fips::policy::check_gateway_config(candidate) {
+            if let Err(error) = crate::fips::policy::check_gateway_config(&candidate) {
                 error!("Kubernetes configuration rejected — FIPS policy: {}", error);
                 return None;
             }
+            precomposed = Some(candidate);
         }
         // Persist the translation independently of `config_arc` so CP DB full
         // reloads can re-merge it instead of broadcasting a wipe (#2982).
