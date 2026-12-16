@@ -6478,16 +6478,6 @@ fn route_backends(
         .into_iter()
         .flatten()
         .collect();
-    if routes.len() > MAX_TARGETS_PER_UPSTREAM {
-        return Err(invalid_resource(
-            object,
-            format!(
-                "VirtualService http[{route_index}].route has {} destinations; at most \
-                 {MAX_TARGETS_PER_UPSTREAM} targets per upstream are allowed",
-                routes.len()
-            ),
-        ));
-    }
     let preserve_single_destination = routes.len() == 1;
     let mut skipped_zero = 0usize;
     for route in routes {
@@ -6533,6 +6523,16 @@ fn route_backends(
             acc.service_port_exists(ns, svc, port)
                 .then(|| (ns.to_string(), svc.to_string(), port))
         });
+        if backends.len() >= MAX_TARGETS_PER_UPSTREAM {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "VirtualService http[{route_index}].route has more than \
+                     {MAX_TARGETS_PER_UPSTREAM} active destinations; at most \
+                     {MAX_TARGETS_PER_UPSTREAM} targets per upstream are allowed"
+                ),
+            ));
+        }
         backends.push(RouteBackend {
             host: host.to_string(),
             port,

@@ -2626,14 +2626,17 @@ where
     // host-overlap rule so no overlapping pair can reach a data plane.
     gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
 
-    // Refuse any newer Gateway API route whose contribution pushes a merged
-    // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`,
-    // keeping older routes and every other tenant on a shared Gateway live.
-    let mut dispatch_size_refusals =
-        gateway_api::refuse_oversized_mesh_route_dispatch_owners(&mut acc, &included_objects)
-            .into_iter();
-    if let Some(first) = dispatch_size_refusals.next() {
-        further_refusals.extend(dispatch_size_refusals);
+    // Refuse the earliest overflowing Gateway API route whose contribution
+    // pushes a merged `mesh_route_dispatch` plugin config over
+    // `MAX_PLUGIN_CONFIG_SIZE`. Refusing one route per pass lets the next pass
+    // recompute Gateway API route conflicts with that route removed, so a
+    // sibling route that only overflowed under a now-stale conflict result is
+    // never permanently skipped.
+    if let Some(first) =
+        gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects)
+            .into_iter()
+            .next()
+    {
         return Err(first);
     }
 

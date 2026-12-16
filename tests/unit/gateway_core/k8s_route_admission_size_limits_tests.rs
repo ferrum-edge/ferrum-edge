@@ -33,8 +33,8 @@ use ferrum_edge::config::types::{
     GatewayConfig, MAX_LISTEN_PATH_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_TARGETS_PER_UPSTREAM,
 };
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    translate_k8s_objects, translate_k8s_objects_collecting_skips,
+    K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
+    K8sTranslationOptions, translate_k8s_objects, translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
@@ -403,6 +403,15 @@ fn assert_data_plane_valid(config: &GatewayConfig) {
     );
 }
 
+fn only_skipped(skipped: &HashMap<K8sResourceKey, K8sTranslateError>) -> &K8sTranslateError {
+    assert_eq!(
+        skipped.len(),
+        1,
+        "expected exactly one skipped resource, got: {skipped:?}"
+    );
+    skipped.values().next().expect("checked non-empty")
+}
+
 fn find_gwapi_status<'a>(
     updates: &'a [GatewayApiStatusUpdate],
     kind: &str,
@@ -611,9 +620,8 @@ fn virtual_service_overlong_uri_refused_at_translation_time_and_other_namespaces
     // VirtualServices in `team-a` and `team-b` survive and pass DP checks.
     let (translation, skipped) =
         translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("snapshot succeeds");
-    assert_eq!(skipped.len(), 1);
     assert!(matches!(
-        &skipped[0],
+        only_skipped(&skipped),
         K8sTranslateError::InvalidResource { kind, namespace, name, .. }
             if kind == "VirtualService" && namespace == "team-a" && name == "bad-vs"
     ));
@@ -764,9 +772,8 @@ fn virtual_service_collapsed_invalid_uri_regex_refused_without_freezing_namespac
     let objects = vec![collapsed_bad, good_a_v2];
     let (t2, skipped2) =
         translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("second ok");
-    assert_eq!(skipped2.len(), 1);
     assert!(matches!(
-        &skipped2[0],
+        only_skipped(&skipped2),
         K8sTranslateError::InvalidResource { kind, namespace, name, .. }
             if kind == "VirtualService" && namespace == "team-a" && name == "collapsed-bad"
     ));
@@ -834,13 +841,12 @@ fn virtual_service_http_over_max_targets_per_upstream_refused() {
     let opts = multi_ns_options(false);
     let (translation, skipped) =
         translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("snapshot ok");
-    assert_eq!(skipped.len(), 1);
+    let skipped_err = only_skipped(&skipped);
     assert!(
-        skipped[0]
+        skipped_err
             .to_string()
             .contains(&MAX_TARGETS_PER_UPSTREAM.to_string()),
-        "refusal must name MAX_TARGETS_PER_UPSTREAM: {}",
-        skipped[0]
+        "refusal must name MAX_TARGETS_PER_UPSTREAM: {skipped_err}"
     );
     assert_data_plane_valid(&translation.config);
     assert!(
@@ -942,13 +948,8 @@ fn shared_gateway_cross_ns_headless_service_over_max_targets_refuses_only_offend
     ));
 
     let (t2, s2) = translate_k8s_objects_collecting_skips(&snap2, opts.clone()).expect("snap2 ok");
-    assert_eq!(
-        s2.len(),
-        1,
-        "only team-a/oversize-route must be skipped: {s2:?}"
-    );
     assert!(matches!(
-        &s2[0],
+        only_skipped(&s2),
         K8sTranslateError::InvalidResource { kind, namespace, name, message }
             if kind == "HTTPRoute"
                 && namespace == "team-a"
@@ -1068,9 +1069,8 @@ fn selectorless_service_per_slice_ports_multiply_targets_refused_while_same_port
     let multi_port_objects = build_objects(true);
     let (t_refused, s_refused) =
         translate_k8s_objects_collecting_skips(&multi_port_objects, opts.clone()).expect("ok");
-    assert_eq!(s_refused.len(), 1);
     assert!(
-        s_refused[0]
+        only_skipped(&s_refused)
             .to_string()
             .contains(&MAX_TARGETS_PER_UPSTREAM.to_string())
     );
@@ -1160,9 +1160,8 @@ fn service_import_over_max_targets_refused_and_shared_gateway_other_tenant_updat
     ));
 
     let (t2, s2) = translate_k8s_objects_collecting_skips(&snap2, opts.clone()).expect("t2 ok");
-    assert_eq!(s2.len(), 1);
     assert!(matches!(
-        &s2[0],
+        only_skipped(&s2),
         K8sTranslateError::InvalidResource { kind, namespace, name, message }
             if kind == "HTTPRoute"
                 && namespace == "team-a"
@@ -1264,9 +1263,8 @@ fn multi_backend_refs_sum_over_max_targets_refused_while_exact_limit_admitted() 
     ));
     let (t_over, s_over) =
         translate_k8s_objects_collecting_skips(&over, opts).expect("over snapshot ok");
-    assert_eq!(s_over.len(), 1);
     assert!(
-        s_over[0]
+        only_skipped(&s_over)
             .to_string()
             .contains(&MAX_TARGETS_PER_UPSTREAM.to_string())
     );
@@ -1411,13 +1409,8 @@ fn shared_gateway_merged_mesh_route_dispatch_over_1mib_refuses_newer_route_and_o
 
         let (t2, s2) =
             translate_k8s_objects_collecting_skips(&snap2, opts.clone()).expect("snap2 ok");
-        assert_eq!(
-            s2.len(),
-            1,
-            "newest_first={newest_first}: only team-b/new-route must be refused: {s2:?}"
-        );
         assert!(matches!(
-            &s2[0],
+            only_skipped(&s2),
             K8sTranslateError::InvalidResource { kind, namespace, name, message }
                 if kind == "HTTPRoute"
                     && namespace == "team-b"
@@ -1528,7 +1521,7 @@ fn single_http_route_mesh_route_dispatch_over_1mib_refused() {
         2,
         "both oversized routes must be refused: {skipped:?}"
     );
-    for err in &skipped {
+    for err in skipped.values() {
         assert!(
             err.to_string()
                 .contains(&MAX_PLUGIN_CONFIG_SIZE.to_string()),
@@ -1606,13 +1599,12 @@ fn virtual_service_mesh_route_dispatch_over_1mib_refused() {
     let objects = vec![huge_vs, good_vs];
     let (t, skipped) =
         translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("snapshot ok");
-    assert_eq!(skipped.len(), 1);
+    let skipped_err = only_skipped(&skipped);
     assert!(
-        skipped[0]
+        skipped_err
             .to_string()
             .contains(&MAX_PLUGIN_CONFIG_SIZE.to_string()),
-        "VirtualService refusal must name MAX_PLUGIN_CONFIG_SIZE: {}",
-        skipped[0]
+        "VirtualService refusal must name MAX_PLUGIN_CONFIG_SIZE: {skipped_err}"
     );
     assert_data_plane_valid(&t.config);
     assert!(
@@ -1765,9 +1757,8 @@ fn mesh_route_dispatch_exact_1mib_boundary_and_reject_unmatched_flip() {
     one_over.push(padded_route("a".repeat(exact_pad + 1)));
     let (_, s_over) =
         translate_k8s_objects_collecting_skips(&one_over, opts.clone()).expect("one-over ok");
-    assert_eq!(s_over.len(), 1);
     assert!(
-        s_over[0]
+        only_skipped(&s_over)
             .to_string()
             .contains(&MAX_PLUGIN_CONFIG_SIZE.to_string())
     );
@@ -1791,15 +1782,258 @@ fn mesh_route_dispatch_exact_1mib_boundary_and_reject_unmatched_flip() {
     ));
     let (t_flip, s_flip) =
         translate_k8s_objects_collecting_skips(&flipped, opts).expect("flip snapshot ok");
-    assert_eq!(
-        s_flip.len(),
-        1,
-        "only the newer default route must be refused: {s_flip:?}"
-    );
     assert!(matches!(
-        &s_flip[0],
+        only_skipped(&s_flip),
         K8sTranslateError::InvalidResource { kind, namespace, name, .. }
             if kind == "HTTPRoute" && namespace == "team-b" && name == "default-flipper"
     ));
     assert_data_plane_valid(&t_flip.config);
+}
+
+#[test]
+fn virtual_service_http_1000_active_plus_zero_weight_destination_admitted() {
+    let mut destinations: Vec<Value> = (0..MAX_TARGETS_PER_UPSTREAM)
+        .map(|i| {
+            json!({
+                "destination": { "host": format!("svc-{i}"), "port": { "number": 8080 } },
+                "weight": 1
+            })
+        })
+        .collect();
+    destinations.push(json!({
+        "destination": { "host": "disabled-canary", "port": { "number": 8080 } },
+        "weight": 0
+    }));
+
+    let vs = virtual_service(
+        "team-a",
+        "exact-active-1000",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "hosts": ["active1000.team-a.svc.cluster.local"],
+            "http": [{
+                "match": [{ "uri": { "prefix": "/active1000" } }],
+                "route": destinations
+            }]
+        }),
+    );
+
+    let (t, skipped) = translate_k8s_objects_collecting_skips(&[vs], multi_ns_options(false))
+        .expect("snapshot ok");
+    assert!(
+        skipped.is_empty(),
+        "1000 active + 1 weight-0 destination must stay admitted: {skipped:?}"
+    );
+    assert_data_plane_valid(&t.config);
+    assert_eq!(t.config.upstreams.len(), 1);
+    assert_eq!(
+        t.config.upstreams[0].targets.len(),
+        MAX_TARGETS_PER_UPSTREAM
+    );
+}
+
+fn grpc_route_to_service(
+    namespace: &str,
+    name: &str,
+    created: &str,
+    service_name: &str,
+    port: Option<u16>,
+    rules: Value,
+) -> K8sObject {
+    let mut parent = json!({
+        "group": "",
+        "kind": "Service",
+        "name": service_name
+    });
+    if let Some(p) = port {
+        parent["port"] = json!(p);
+    }
+    object(
+        "gateway.networking.k8s.io/v1",
+        "GRPCRoute",
+        namespace,
+        name,
+        created,
+        json!({
+            "parentRefs": [parent],
+            "rules": rules
+        }),
+    )
+}
+
+fn padded_grpc_route_rules(
+    backend_service: &str,
+    backend_port: u16,
+    tag: &str,
+    rule_count: usize,
+    matches_per_rule: usize,
+    headers_per_match: usize,
+    value_len: usize,
+) -> Value {
+    let pad = "g".repeat(value_len);
+    let rules: Vec<Value> = (0..rule_count)
+        .map(|rule_idx| {
+            let matches: Vec<Value> = (0..matches_per_rule)
+                .map(|match_idx| {
+                    let headers: Vec<Value> = (0..headers_per_match)
+                        .map(|hdr_idx| {
+                            json!({
+                                "type": "Exact",
+                                "name": format!("x-{tag}-r{rule_idx}-m{match_idx}-h{hdr_idx}"),
+                                "value": format!("{tag}-{rule_idx}-{match_idx}-{hdr_idx}-{pad}")
+                            })
+                        })
+                        .collect();
+                    json!({
+                        "method": {
+                            "type": "Exact",
+                            "service": format!("svc.{tag}.S{rule_idx}"),
+                            "method": format!("M{match_idx}")
+                        },
+                        "headers": headers
+                    })
+                })
+                .collect();
+            json!({
+                "matches": matches,
+                "backendRefs": [{ "name": backend_service, "port": backend_port }]
+            })
+        })
+        .collect();
+    Value::Array(rules)
+}
+
+#[test]
+fn gamma_oversized_grpc_route_does_not_conflict_healthy_http_route_on_same_port() {
+    let opts = multi_ns_options(false);
+    let svc = service_object("team-a", "dual-app", Some("10.96.10.10"), true, 8080);
+
+    // Oversized GRPCRoute (> 1 MiB) attached to port 8080.
+    let huge_grpc = grpc_route_to_service(
+        "team-a",
+        "huge-grpc",
+        "2026-01-01T00:00:00Z",
+        "dual-app",
+        Some(8080),
+        padded_grpc_route_rules("dual-app", 8080, "gbig", 8, 4, 10, 3800),
+    );
+    // Healthy HTTPRoute on the same Service port 8080.
+    let good_http = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "good-http",
+        "2026-01-01T00:01:00Z",
+        json!({
+            "parentRefs": [{
+                "group": "",
+                "kind": "Service",
+                "name": "dual-app",
+                "port": 8080
+            }],
+            "rules": [{
+                "matches": [{ "path": { "type": "PathPrefix", "value": "/ok" } }],
+                "backendRefs": [{ "name": "dual-app", "port": 8080 }]
+            }]
+        }),
+    );
+
+    let objects = vec![svc, huge_grpc, good_http];
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("gamma ok");
+    assert!(skipped.is_empty());
+    assert_data_plane_valid(&t.config);
+
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    let (g_acc, g_reason, g_msg) = parent_condition(
+        find_gwapi_status(&updates, "GRPCRoute", "team-a", "huge-grpc"),
+        "Accepted",
+    );
+    assert_eq!(g_acc, "False");
+    assert_eq!(g_reason, "UnsupportedValue");
+    assert!(g_msg.contains(&MAX_PLUGIN_CONFIG_SIZE.to_string()));
+
+    let (h_acc, _, _) = parent_condition(
+        find_gwapi_status(&updates, "HTTPRoute", "team-a", "good-http"),
+        "Accepted",
+    );
+    let (h_prog, _, _) = parent_condition(
+        find_gwapi_status(&updates, "HTTPRoute", "team-a", "good-http"),
+        "Programmed",
+    );
+    assert_eq!(h_acc, "True");
+    assert_eq!(
+        h_prog, "True",
+        "healthy HTTPRoute must be programmed when oversized GRPCRoute is refused"
+    );
+}
+
+#[test]
+fn gamma_equal_timestamp_tie_breaks_by_namespace_and_name_before_kind() {
+    let opts = multi_ns_options(false);
+    let svc = object(
+        "v1",
+        "Service",
+        "team-a",
+        "multi-port",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "clusterIP": "10.96.11.10",
+            "clusterIPs": ["10.96.11.10"],
+            "selector": { "app": "multi-port" },
+            "ports": [
+                { "name": "http", "port": 8080, "targetPort": 8080, "protocol": "TCP" },
+                { "name": "grpc", "port": 8081, "targetPort": 8081, "protocol": "TCP" }
+            ]
+        }),
+    );
+
+    // Same creationTimestamp, distinct ports: HTTPRoute "a-route" must win over
+    // GRPCRoute "z-route" by name order even though "GRPCRoute" < "HTTPRoute".
+    let http_a = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "a-route",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [{
+                "group": "",
+                "kind": "Service",
+                "name": "multi-port",
+                "port": 8080
+            }],
+            "rules": padded_http_route_rules("multi-port", "ha", 4, 4, 10, 3800)
+        }),
+    );
+    let grpc_z = grpc_route_to_service(
+        "team-a",
+        "z-route",
+        "2026-01-01T00:00:00Z",
+        "multi-port",
+        Some(8081),
+        padded_grpc_route_rules("multi-port", 8081, "gz", 4, 4, 10, 3800),
+    );
+
+    let objects = vec![svc, grpc_z, http_a];
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("gamma ok");
+    assert!(skipped.is_empty());
+    assert_data_plane_valid(&t.config);
+
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    let (a_prog, _, _) = parent_condition(
+        find_gwapi_status(&updates, "HTTPRoute", "team-a", "a-route"),
+        "Programmed",
+    );
+    let (z_acc, z_reason, _) = parent_condition(
+        find_gwapi_status(&updates, "GRPCRoute", "team-a", "z-route"),
+        "Accepted",
+    );
+    assert_eq!(
+        a_prog, "True",
+        "a-route must win over z-route by name order"
+    );
+    assert_eq!(z_acc, "False");
+    assert_eq!(z_reason, "UnsupportedValue");
 }
