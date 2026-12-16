@@ -6179,7 +6179,7 @@ async fn post_login_location_via(host: &str, trusted: &[&str], rd: &str) -> Stri
         .cloned()
         .unwrap_or_else(|| panic!("callback redirect for rd={rd:?} has no Location"));
     assert!(
-        http::HeaderValue::from_str(&location).is_ok(),
+        http::HeaderValue::from_bytes(location.as_bytes()).is_ok(),
         "Location for rd={rd:?} is not a valid header value: {location:?}"
     );
     location

@@ -6114,7 +6114,7 @@ fn unix_websocket_dispatch_keeps_trusted_uri_separate_from_policy_host() {
         "client or policy Host must not be interpolated into the upgrade URI"
     );
     assert!(
-        src[host_insert..host_insert + 160].contains("from_str(host)"),
+        src[host_insert..host_insert + 160].contains("header_value_from_text(host)"),
         "the Host header must be the policy value, not the socket path"
     );
 }

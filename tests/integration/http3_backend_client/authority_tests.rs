@@ -29,7 +29,7 @@ use crate::scaffolding::ports::reserve_udp_port;
 fn header(name: &'static str, value: &str) -> (HeaderName, HeaderValue) {
     (
         HeaderName::from_static(name),
-        HeaderValue::from_str(value).expect("header value"),
+        HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
     )
 }
 

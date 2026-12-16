@@ -7484,7 +7484,7 @@ fn ensure_header_modifier_filter(
             };
             ensure_valid_header_name(object, &where_, name)?;
             if value.bytes().any(|byte| byte == b'\r' || byte == b'\n')
-                || http::HeaderValue::from_str(value).is_err()
+                || crate::util::http_headers::header_value_from_text(value).is_err()
             {
                 return Err(invalid_resource(
                     object,

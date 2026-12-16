@@ -367,7 +367,10 @@ fn request_authentication_plugin_only_injected_when_jwt_rules_present() {
 
 fn baggage_header(value: &str) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(BAGGAGE_HEADER, HeaderValue::from_str(value).expect("hdr"));
+    headers.insert(
+        BAGGAGE_HEADER,
+        HeaderValue::from_bytes(value.as_bytes()).expect("hdr"),
+    );
     headers
 }
 

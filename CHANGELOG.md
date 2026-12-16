@@ -95,6 +95,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The comments and docs now describe how hostnames are screened: federation
   polls apply the backend egress policy to resolved addresses; the
   remote-discovery dial does not.
+- **Header values with non-ASCII bytes keep working on http 1.6 (#8064).**
+  http 1.6 limits `HeaderValue::from_str` and every other string conversion
+  to visible ASCII, while RFC 9110 field values may also carry obs-text bytes
+  (`0x80`-`0xFF`, which is how UTF-8 such as `café` reaches the wire). Every
+  place Ferrum builds a header value from text (forwarded client and backend
+  headers, `Host` / `X-Forwarded-*` / `Via` / `Forwarded`, plugin-configured
+  headers, and the values plugins send to their own endpoints) now goes
+  through one helper over `HeaderValue::from_bytes`, or passes bytes to the
+  request builder. A value the gateway accepted before the upgrade is still
+  accepted and forwarded byte for byte, and control characters (NUL, CR, LF,
+  DEL) are still refused. Ferrum now builds against http 1.6.0.
 - **A request-path HTTP/3 failure no longer moves a target onto a TCP path
   that has stopped answering.** The capability refresh carries a target's
   HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and

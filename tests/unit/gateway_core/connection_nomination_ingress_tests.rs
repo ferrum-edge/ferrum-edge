@@ -26,7 +26,7 @@ fn header_map(fields: &[(&str, &str)]) -> HeaderMap {
     for (name, value) in fields {
         headers.append(
             HeaderName::from_bytes(name.as_bytes()).expect("valid test header name"),
-            HeaderValue::from_str(value).expect("valid test header value"),
+            HeaderValue::from_bytes(value.as_bytes()).expect("valid test header value"),
         );
     }
     headers
@@ -266,7 +266,7 @@ fn gateway_assertions_survive_the_backend_hop_by_hop_strip() {
     for (name, value) in &outbound {
         wire.insert(
             HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderValue::from_bytes(value.as_bytes()).unwrap(),
         );
     }
     strip_backend_request_headers(&mut wire);

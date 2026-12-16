@@ -1081,7 +1081,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::apply_outbound_h2_host(&mut headers, &mut uri, preserve_host_header);
@@ -1157,7 +1157,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::sync_outbound_h2_host_to_authority(&mut headers, &uri);
@@ -9856,7 +9856,8 @@ pub mod _test_support {
         let mut map = http::HeaderMap::new();
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes()).expect("trailer name");
-            let value = http::HeaderValue::from_str(value).expect("trailer value");
+            let value =
+                crate::util::http_headers::header_value_from_text(value).expect("trailer value");
             map.append(name, value);
         }
         map
@@ -15512,7 +15513,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -15700,7 +15701,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -17696,7 +17697,7 @@ pub mod _test_support {
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
                 .unwrap_or_else(|e| panic!("probe trailer name {name:?} is invalid: {e}"));
-            let value = http::HeaderValue::from_str(value)
+            let value = crate::util::http_headers::header_value_from_text(value)
                 .unwrap_or_else(|e| panic!("probe trailer value {value:?} is invalid: {e}"));
             map.append(name, value);
         }
@@ -19850,12 +19851,12 @@ pub mod _test_support {
         let mut builder = http::Response::builder().status(status);
         builder = apply_sanitized_response_headers(builder, &mut map, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             builder = builder.header(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             builder = builder.header(http::header::VIA, value);
         }
@@ -19866,12 +19867,12 @@ pub mod _test_support {
         let mut deferred = raw;
         sanitize_client_response_header_map_for_wire(&mut deferred, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             deferred.append(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             deferred.append(http::header::VIA, value);
         }

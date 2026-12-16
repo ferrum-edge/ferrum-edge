@@ -15,7 +15,7 @@
 //! `custom_plugins/`).
 
 use async_trait::async_trait;
-use http::{HeaderName, HeaderValue};
+use http::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ impl ExamplePlugin {
                 "example_plugin.header_value must be at most {MAX_HEADER_VALUE_BYTES} bytes"
             ));
         }
-        HeaderValue::from_str(&header_value).map_err(|error| {
+        crate::util::http_headers::header_value_from_text(&header_value).map_err(|error| {
             format!("example_plugin.header_value must be a valid HTTP header value: {error}")
         })?;
 

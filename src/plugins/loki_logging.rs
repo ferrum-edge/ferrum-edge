@@ -506,10 +506,12 @@ impl LokiLogging {
 
         let authorization_header = match optional_non_empty_string(config, "authorization_header")?
         {
-            Some(value) => Some(HeaderValue::from_str(&value).map_err(|_| {
-                "loki_logging: invalid `authorization_header`: invalid HTTP header value"
-                    .to_string()
-            })?),
+            Some(value) => Some(
+                crate::util::http_headers::header_value_from_text(&value).map_err(|_| {
+                    "loki_logging: invalid `authorization_header`: invalid HTTP header value"
+                        .to_string()
+                })?,
+            ),
             None => None,
         };
 

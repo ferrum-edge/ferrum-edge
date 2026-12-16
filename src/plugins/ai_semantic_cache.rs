@@ -6250,7 +6250,7 @@ fn parse_semantic_config(
                 .to_string(),
         );
     }
-    reqwest::header::HeaderValue::from_str(&auth_scheme).map_err(|_| {
+    crate::util::http_headers::header_value_from_text(&auth_scheme).map_err(|_| {
         "ai_semantic_cache: `semantic_embedding_auth_scheme` must be a valid HTTP header value"
             .to_string()
     })?;
@@ -6261,7 +6261,7 @@ fn parse_semantic_config(
             } else {
                 format!("{auth_scheme} {api_key}")
             };
-            let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(|_| {
+            let mut value = crate::util::http_headers::header_value_from_text(&value).map_err(|_| {
                 "ai_semantic_cache: `semantic_embedding_api_key` must form a valid HTTP header value"
                     .to_string()
             })?;

@@ -147,7 +147,7 @@ function that lists example configs (see
 // custom_plugins/my_header_injector.rs
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -203,7 +203,9 @@ impl MyHeaderInjector {
                 "header_value must be at most {MAX_CUSTOM_HEADER_VALUE_BYTES} bytes"
             ));
         }
-        HeaderValue::from_str(&header_value)
+        // The gateway's own text-to-header-value builder: the RFC 9110 field
+        // value set, obs-text included (`HeaderValue::from_str` is ASCII-only).
+        crate::util::http_headers::header_value_from_text(&header_value)
             .map_err(|error| format!("header_value must be a valid HTTP header value: {error}"))?;
 
         Ok(Self {

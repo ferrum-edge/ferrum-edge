@@ -3851,7 +3851,7 @@ async fn http_probe_inner(
 ) -> (ProbeOutcome, Option<tokio::task::JoinHandle<()>>) {
     let mut request = client.get(url).timeout(timeout);
     if let Some(host_header) = host_header {
-        request = request.header(reqwest::header::HOST, host_header);
+        request = request.header(reqwest::header::HOST, host_header.as_bytes());
     }
     let started = tokio::time::Instant::now();
     match request.send().await {

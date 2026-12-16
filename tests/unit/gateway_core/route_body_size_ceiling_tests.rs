@@ -33,7 +33,7 @@ fn header_map(values: &[&str]) -> http::HeaderMap {
     for value in values {
         headers.append(
             http::header::CONTENT_LENGTH,
-            http::HeaderValue::from_str(value).expect("test header value"),
+            http::HeaderValue::from_bytes(value.as_bytes()).expect("test header value"),
         );
     }
     headers

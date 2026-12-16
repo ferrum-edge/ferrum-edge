@@ -1560,7 +1560,7 @@ pub(crate) fn build_plain_request_builder(
                 host_sent = true;
                 if proxy.preserve_host_header {
                     let preserved = original_host_header.unwrap_or(v.as_str());
-                    req_builder = req_builder.header("Host", preserved);
+                    req_builder = req_builder.header("Host", preserved.as_bytes());
                 } else {
                     // The selected target's FULL authority, default port
                     // omitted, exactly as proxy core's reqwest dispatch and
@@ -1573,7 +1573,7 @@ pub(crate) fn build_plain_request_builder(
                         effective_port,
                         Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             // RFC 8470 §5.2: strip any client-supplied `Early-Data` header
@@ -1586,7 +1586,7 @@ pub(crate) fn build_plain_request_builder(
             _ if is_untrusted_real_ip_header(k.as_str(), peer_trusted) => {}
             "grpc-timeout" if remaining_grpc_timeout.is_some() => {}
             _ => {
-                req_builder = req_builder.header(k, v);
+                req_builder = req_builder.header(k, v.as_bytes());
             }
         }
     }
@@ -1605,7 +1605,7 @@ pub(crate) fn build_plain_request_builder(
             effective_port,
             Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     let xff_val = crate::proxy::build_xff_value_cow(
@@ -1615,18 +1615,19 @@ pub(crate) fn build_plain_request_builder(
         &state.trusted_proxies,
     );
     let request_scheme = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", request_scheme);
     if let Some(host) = original_host_header {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     if let Some(ref via) = state.via_header_http3 {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header),
+            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header)
+                .into_bytes(),
         );
     }
     // RFC 8470 §5.2: signal to the origin that this request was carried
@@ -8031,7 +8032,7 @@ fn build_h3_grpc_backend_headers(
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             hmap.append(name, val);
         }
@@ -8042,7 +8043,7 @@ fn build_h3_grpc_backend_headers(
         xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(val) = HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         hmap.insert("x-forwarded-for", val);
     }
     let request_scheme = if request_is_secure { "https" } else { "http" };
@@ -8051,19 +8052,19 @@ fn build_h3_grpc_backend_headers(
         HeaderValue::from_static(request_scheme),
     );
     if let Some(host) = original_host_header
-        && let Ok(val) = HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         hmap.insert("x-forwarded-host", val);
     }
     if let Some(ref via) = state.via_header_http3
-        && let Ok(val) = HeaderValue::from_str(via)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(via)
     {
         hmap.insert(hyper::header::VIA, val);
     }
     if state.add_forwarded_header {
         let fwd =
             crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header);
-        if let Ok(val) = HeaderValue::from_str(&fwd) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&fwd) {
             hmap.insert(hyper::header::FORWARDED, val);
         }
     }
@@ -14533,7 +14534,7 @@ where
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             resp_builder = resp_builder.header(name, val);
         }
@@ -15469,7 +15470,7 @@ mod pool_client_fault {
 }
 
 /// Keep H3 `grpc-message` header values builder-safe by normalizing CR/LF
-/// to spaces and dropping NUL bytes before trim. `HeaderValue::from_str`
+/// to spaces and dropping NUL bytes before trim. `header_value_from_text`
 /// accepts UTF-8 here, so we do not strip non-ASCII.
 fn sanitize_h3_grpc_message_for_header(message: &str) -> String {
     let trimmed = message.trim();

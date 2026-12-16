@@ -2036,7 +2036,7 @@ async fn outer_baggage_principal_is_honored_and_inner_baggage_is_ignored() {
     let mut forged = get("/", &host("reviews"));
     forged.headers_mut().insert(
         "baggage",
-        hyper::header::HeaderValue::from_str(&baggage).expect("baggage value"),
+        hyper::header::HeaderValue::from_bytes(baggage.as_bytes()).expect("baggage value"),
     );
     let response = send_h1(&mut inner, forged).await;
     assert_eq!(

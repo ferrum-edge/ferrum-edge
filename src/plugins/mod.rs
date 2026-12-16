@@ -8331,7 +8331,7 @@ impl RequestContext {
     /// **Field values are decoded as UTF-8, not as visible ASCII.** RFC 9110
     /// §5.5 field values may carry obs-text (`0x80`–`0xFF`), and
     /// `HeaderValue::to_str()` refuses those bytes while
-    /// `HeaderValue::from_str()` accepts them — so decoding with `to_str()`
+    /// `header_value_from_text()` accepts them — so decoding with `to_str()`
     /// silently DELETED every obs-text field value from the backend request
     /// (issue #5010: an explicitly preserved non-ASCII `key_auth` API key never
     /// reached the upstream). A `String` holds those bytes losslessly and the

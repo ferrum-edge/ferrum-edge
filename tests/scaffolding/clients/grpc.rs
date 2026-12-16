@@ -305,7 +305,7 @@ impl GrpcClient {
             .header("content-type", "application/grpc")
             .header("te", "trailers");
         for (k, v) in extra_headers {
-            req_builder = req_builder.header(*k, v);
+            req_builder = req_builder.header(*k, v.as_bytes());
         }
         let request = req_builder.body(())?;
 

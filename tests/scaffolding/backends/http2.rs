@@ -1180,7 +1180,7 @@ async fn run_script(
                         if *k == ":status" {
                             continue;
                         }
-                        resp = resp.header(*k, v);
+                        resp = resp.header(*k, v.as_bytes());
                     }
                     let response = resp
                         .body(())
@@ -1205,7 +1205,7 @@ async fn run_script(
                         if *k == ":status" {
                             continue;
                         }
-                        resp = resp.header(*k, v);
+                        resp = resp.header(*k, v.as_bytes());
                     }
                     let response = resp
                         .body(())
@@ -1235,7 +1235,7 @@ async fn run_script(
                     for (k, v) in trailers {
                         if let (Ok(name), Ok(val)) = (
                             http::header::HeaderName::from_bytes(k.as_bytes()),
-                            http::header::HeaderValue::from_str(&v),
+                            http::header::HeaderValue::from_bytes(v.as_bytes()),
                         ) {
                             // Use append so scripted duplicate metadata (gRPC
                             // multi-value trailers) survives onto the wire.
