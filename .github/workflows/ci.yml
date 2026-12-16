@@ -2097,10 +2097,21 @@ jobs:
         with:
           tool: cargo-nextest
 
-      - name: Run vendored h3 frame-drain and header-section regressions
+      - name: Run vendored h3 frame, header-section, and :protocol regressions
+        # The vendored directory is resolved rather than named so an h3
+        # version bump in a pull request is tested by this (trusted-base)
+        # step; exactly one copy must exist. `[0-9]` keeps h3-quinn out.
         run: |
-          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame
-          cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib headers
+          shopt -s nullglob
+          manifests=(vendor/h3-[0-9]*-ferrum-patched/Cargo.toml)
+          if [ "${#manifests[@]}" -ne 1 ]; then
+            echo "::error::expected exactly one vendor/h3-*-ferrum-patched/Cargo.toml, found ${#manifests[@]}: ${manifests[*]}"
+            exit 1
+          fi
+          echo "Testing ${manifests[0]}"
+          cargo test --manifest-path "${manifests[0]}" --lib frame
+          cargo test --manifest-path "${manifests[0]}" --lib headers
+          cargo test --manifest-path "${manifests[0]}" --lib ext::tests
 
       - name: Run vendored tungstenite raw-takeover and parser-policy regressions
         run: |

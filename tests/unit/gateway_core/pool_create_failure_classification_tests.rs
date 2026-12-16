@@ -106,21 +106,29 @@ fn grpc_port_exhaustion_preserves_classification_for_waiters() {
 
 #[test]
 fn grpc_egress_policy_denial_preserves_classification_for_waiters() {
-    let creator = GrpcProxyError::backend_unavailable(
+    let creator = GrpcProxyError::backend_unavailable_with_source(
         GrpcBackendUnavailableKind::DnsResolution,
         "backend egress policy denied 169.254.169.254".into(),
+        ferrum_edge::dns::EgressPolicyDenied::new("backend egress policy denied 169.254.169.254"),
     );
     assert_eq!(
         classify_grpc_proxy_error(&creator),
         ErrorClass::DispatchPolicyRejected
     );
+    assert!(ferrum_edge::retry::grpc_error_is_egress_policy_denial(
+        &creator
+    ));
     let shared = creator.to_shared();
     assert_grpc_waiter_parity(creator);
 
-    // Structural kind must stay DnsResolution so proxy retry/CB guards that
-    // combine `is_connect_class()` with `message.contains("egress policy")`
-    // treat waiters like the creator (non-connect / health-neutral).
+    // Structural kind must stay DnsResolution, and the proxy retry/CB guards
+    // (`is_connect_class()` combined with the typed
+    // `grpc_error_is_egress_policy_denial`) must treat waiters like the
+    // creator (non-connect / health-neutral).
     let waiter = GrpcProxyError::from(shared);
+    assert!(ferrum_edge::retry::grpc_error_is_egress_policy_denial(
+        &waiter
+    ));
     match waiter {
         GrpcProxyError::BackendUnavailable {
             kind: GrpcBackendUnavailableKind::DnsResolution,
@@ -129,7 +137,7 @@ fn grpc_egress_policy_denial_preserves_classification_for_waiters() {
         } => {
             assert!(
                 message.contains("egress policy"),
-                "egress wording must survive fan-out for connection_error guards"
+                "egress wording must survive fan-out for the operator log"
             );
         }
         other => panic!("expected DnsResolution BackendUnavailable, got {other:?}"),

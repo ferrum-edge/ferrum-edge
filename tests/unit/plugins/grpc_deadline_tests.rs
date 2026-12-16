@@ -809,6 +809,45 @@ async fn rejection_hook_deadline_selects_terminal_status_and_finishes_cleanup_on
 }
 
 #[tokio::test]
+async fn gateway_deadline_replacement_records_its_own_grpc_status() {
+    use ferrum_edge::_test_support::{
+        finalize_plugin_rejection_parts_for_test, gateway_deadline_response_selected_for_test,
+        set_grpc_deadline_budget_for_test,
+    };
+
+    // A buffered reframe already recorded the backend's success status
+    // (#8060) when the RPC deadline expires and the gateway replaces the
+    // response with DEADLINE_EXCEEDED: logs and metrics must follow the
+    // terminal the client receives, not the replaced backend status.
+    let mut ctx = create_grpc_context_with_timeout(None);
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
+    set_grpc_deadline_budget_for_test(&mut ctx, Some(0));
+
+    let (status, body, headers) = finalize_plugin_rejection_parts_for_test(
+        &[],
+        &mut ctx,
+        429,
+        b"rate limited".to_vec(),
+        HashMap::new(),
+    )
+    .await;
+
+    assert!(gateway_deadline_response_selected_for_test(&ctx));
+    assert_eq!(status, 200);
+    assert!(body.is_empty());
+    assert_eq!(headers.get("grpc-status").map(String::as_str), Some("4"));
+    assert_eq!(
+        ctx.metadata.get("grpc_status").map(String::as_str),
+        Some("4")
+    );
+    assert_eq!(
+        ctx.metadata.get("grpc_message").map(String::as_str),
+        Some("Deadline exceeded at gateway")
+    );
+}
+
+#[tokio::test]
 async fn rejection_mid_hook_deadline_preserves_completed_decorator() {
     use ferrum_edge::_test_support::{
         finalize_plugin_rejection_for_test, set_grpc_deadline_budget_for_test,
