@@ -2413,6 +2413,115 @@ fn every_http3_checkout_samples_the_drain_epoch_before_its_generation_and_tls_re
     );
 }
 
+/// A request that fails on a cached HTTP/3 connection evicts that connection
+/// only for a connection-level failure, decided by ONE predicate
+/// (`cached_h3_failure_evicts_connection`). A request-scoped failure (a fault
+/// in the client's own upload, an authorization lifetime, a stream-credit
+/// wait, a header section over the backend's limit) must leave the shared
+/// connection pooled for the requests still using it.
+///
+/// Discovered like the drain-epoch table above: every pool method that takes
+/// the caller's TLS configuration closure is a checkout. Each must either
+/// route its cached failure through `evict_after_cached_failure` or keep each
+/// direct `self.pool.invalidate(` behind a guard arm that returns when the
+/// predicate says the connection stays.
+#[test]
+fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate() {
+    const TLS_PARAMETER: &str = "tls_config_fn: impl FnOnce() -> TlsFut,";
+    let client = source("src/http3/client.rs");
+    let checkouts: Vec<&str> = client
+        .match_indices(TLS_PARAMETER)
+        .map(|(at, _)| enclosing_method(&client, at))
+        .collect();
+    assert!(
+        checkouts.len() >= 10,
+        "expected the ten HTTP/3 pool checkouts, found {}",
+        checkouts.len()
+    );
+    for body in checkouts {
+        let name = body
+            .split("async fn ")
+            .nth(1)
+            .and_then(|rest| rest.split(['<', '(']).next())
+            .unwrap_or("an HTTP/3 checkout");
+        let compact = without_whitespace(body);
+        assert!(
+            !compact.contains("self.pool.invalidate("),
+            "`{name}` must evict a failed cached connection by identity, never by key alone"
+        );
+        let evictions = compact.matches("self.evict_cached_connection(").count();
+        let guards = compact
+            .matches("if!cached_h3_failure_evicts_connection(")
+            .count();
+        let decided = compact.matches("self.evict_after_cached_failure(").count();
+        assert!(
+            evictions + decided > 0,
+            "`{name}` must decide what a failed request on a cached connection evicts"
+        );
+        assert_eq!(
+            evictions, guards,
+            "`{name}`: every direct eviction after a cached failure must sit behind a \
+             `cached_h3_failure_evicts_connection` guard arm"
+        );
+    }
+
+    let decide = without_whitespace(item_body(
+        &client,
+        "    fn evict_after_cached_failure(",
+        "\n    }\n",
+    ));
+    assert!(
+        decide.contains("ifcached_h3_failure_evicts_connection(error,connection){")
+            && decide.contains("self.evict_cached_connection(key,connection);"),
+        "`evict_after_cached_failure` must evict only on the connection-level predicate"
+    );
+    let evict = without_whitespace(item_body(
+        &client,
+        "    fn evict_cached_connection(",
+        "\n    }\n",
+    ));
+    assert!(
+        evict.contains(".invalidate_if(key,|pooled|pooled.connection.stable_id()==failed)"),
+        "an eviction must remove only the connection that failed, never its replacement"
+    );
+    let evicts = without_whitespace(item_body(
+        &client,
+        "fn cached_h3_failure_evicts_connection(",
+        "\n}\n",
+    ));
+    assert!(
+        evicts.contains("error.is_graceful_close()||error.is_connection_level_open_failure()"),
+        "a pre-wire failure evicts only on positive evidence that the connection failed the open"
+    );
+    // A request-scoped cause wins over a connection that closed meanwhile:
+    // the buffered and streaming-response callers reopen the request on
+    // another connection whenever the predicate evicts.
+    let request_scoped_first = evicts
+        .find("ifcached_h3_failure_is_request_scoped(error){returnfalse;}")
+        .expect("the eviction predicate must check the request-scoped causes");
+    let closed = evicts
+        .find("connection.close_reason().is_some()")
+        .expect("a closed QUIC connection is connection-level evidence");
+    assert!(
+        request_scoped_first < closed,
+        "the request-scoped check must run before the closed-connection check"
+    );
+    let predicate = item_body(&client, "fn cached_h3_failure_is_request_scoped(", "\n}\n");
+    for request_scoped in [
+        "error.client_request_fault().is_some()",
+        "error.lifetime_expired()",
+        "error.is_stream_credit_timeout()",
+        "error.route_deadline_expiry().is_some()",
+        "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
+        "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
+    ] {
+        assert!(
+            predicate.contains(request_scoped),
+            "`{request_scoped}` must stay a request-scoped failure that keeps the connection"
+        );
+    }
+}
+
 /// The direct HTTP/1.1 lane map carries the same fence in its own terms: a
 /// drain bumps the lane epoch before it retires a lane, and a checkout whose
 /// sample predates a drain is not given a lane in the map.

@@ -913,12 +913,9 @@ impl DnsCache {
         hostname: &str,
     ) -> Result<IpAddr, anyhow::Error> {
         if let Some(reason) = self.backend_allow_ips.deny_reason(&addr) {
-            anyhow::bail!(
-                "Backend IP {} (resolved from '{}') denied by backend egress policy: {}",
-                addr,
-                hostname,
-                reason
-            );
+            return Err(anyhow::Error::new(EgressPolicyDenied::new(format!(
+                "Backend IP {addr} (resolved from '{hostname}') denied by backend egress policy: {reason}"
+            ))));
         }
         Ok(addr)
     }
@@ -3044,19 +3041,88 @@ impl DnsCache {
     }
 }
 
+/// A backend-egress-policy denial: the resolved or literal backend address is
+/// one the gateway's egress policy refuses, so nothing was dialed.
+///
+/// Classification reads this TYPE, never error text (issue #7811). Error text
+/// is not evidence: a formatted error chain also carries bytes the backend
+/// chose (an HTTP/2 GOAWAY's debug data, a QUIC CONNECTION_CLOSE reason), so a
+/// backend could otherwise word its own failure as a denial and have it
+/// treated as the non-retryable, backend-health-neutral
+/// [`crate::retry::ErrorClass::DispatchPolicyRejected`]. Every site that
+/// re-wraps a resolve error carries this marker along (as an `anyhow` error, an
+/// `io::Error` payload, or a typed `source`), and
+/// [`error_chain_is_egress_policy_denial`] finds it.
+///
+/// Its `Display` is the operator-facing message, unchanged from the untyped
+/// error it replaces.
+#[derive(Debug, Clone)]
+pub struct EgressPolicyDenied {
+    message: Arc<str>,
+}
+
+impl EgressPolicyDenied {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: Arc::from(message.into()),
+        }
+    }
+}
+
+impl std::fmt::Display for EgressPolicyDenied {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for EgressPolicyDenied {}
+
+/// The [`EgressPolicyDenied`] in `err`'s chain, if any.
+///
+/// Walks `source()` and also looks inside `std::io::Error` payloads, whose own
+/// `source()` skips the wrapped error (the reqwest DNS resolver hands its denial
+/// to hyper as an `io::Error`). Bounded, so a cyclic or hostile chain cannot
+/// spin.
+pub fn egress_policy_denial_in_chain<'a>(
+    err: &'a (dyn std::error::Error + 'static),
+) -> Option<&'a EgressPolicyDenied> {
+    const MAX_DEPTH: usize = 32;
+    let mut current = Some(err);
+    for _ in 0..MAX_DEPTH {
+        let node = current?;
+        if let Some(denial) = node.downcast_ref::<EgressPolicyDenied>() {
+            return Some(denial);
+        }
+        if let Some(io) = node.downcast_ref::<std::io::Error>()
+            && let Some(inner) = io.get_ref()
+        {
+            let inner: &(dyn std::error::Error + 'static) = inner;
+            current = Some(inner);
+            continue;
+        }
+        current = node.source();
+    }
+    None
+}
+
+/// Whether `err`'s chain carries an [`EgressPolicyDenied`] marker.
+pub fn error_chain_is_egress_policy_denial(err: &(dyn std::error::Error + 'static)) -> bool {
+    egress_policy_denial_in_chain(err).is_some()
+}
+
 /// Whether a [`DnsCache::resolve`] / [`DnsCache::resolve_all`] error is a
 /// backend-egress-policy denial (the resolved or literal address was blocked by
 /// [`check_backend_ip_policy`]) rather than a transport DNS failure.
 ///
-/// reqwest paths classify this via `classify_reqwest_error` (the resolver wraps
-/// the message into an io error). Direct stream-proxy callers — TCP/UDP setup,
-/// denied `dns_override` construction — instead call this so they keep circuit-
-/// breaker / adaptive-concurrency accounting NEUTRAL: no backend was dialed, so
-/// a policy denial must not be recorded as a connect-class failure that could
-/// trip the breaker for an otherwise-reachable target. Matches the stable
-/// `denied by backend egress policy` marker emitted by `check_backend_ip_policy`.
+/// reqwest paths classify this via `classify_reqwest_error` (the resolver hands
+/// the typed denial to hyper inside an io error). Direct stream-proxy callers —
+/// TCP/UDP setup, denied `dns_override` construction — instead call this so they
+/// keep circuit-breaker / adaptive-concurrency accounting NEUTRAL: no backend
+/// was dialed, so a policy denial must not be recorded as a connect-class
+/// failure that could trip the breaker for an otherwise-reachable target.
+/// Matches the typed [`EgressPolicyDenied`] marker, never the error's wording.
 pub fn is_egress_policy_denial(err: &anyhow::Error) -> bool {
-    err.to_string().contains("denied by backend egress policy")
+    error_chain_is_egress_policy_denial(err.as_ref())
 }
 
 /// Build a hickory-resolver `Resolver` from a `DnsConfig`.
@@ -3357,7 +3423,16 @@ impl reqwest::dns::Resolve for DnsCacheResolver {
                 .resolve_candidates(&hostname, dns_override.as_deref(), None)
                 .await
                 .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                    Box::new(std::io::Error::other(e.to_string()))
+                    // A policy denial keeps its type inside the io error so
+                    // `classify_reqwest_error` can recognize it without reading
+                    // text (issue #7811).
+                    if is_egress_policy_denial(&e) {
+                        Box::new(std::io::Error::other(EgressPolicyDenied::new(
+                            e.to_string(),
+                        )))
+                    } else {
+                        Box::new(std::io::Error::other(e.to_string()))
+                    }
                 })?;
 
             // reqwest expects an iterator of SocketAddr. The port is ignored

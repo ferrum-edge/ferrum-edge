@@ -2242,6 +2242,7 @@ impl MeshMtlsConnectionPool {
             .map_err(|e| HbonePoolError::DnsLookup {
                 host: target_host.to_string(),
                 message: e.to_string(),
+                egress_policy_denied: crate::dns::is_egress_policy_denial(&e),
             })?;
         // Plain mesh HTTP over mTLS speaks h2 to the peer sidecar's frontend
         // (which advertises h2 and preface-sniffs via `auto`), so advertise h2

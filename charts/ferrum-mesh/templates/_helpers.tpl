@@ -919,6 +919,66 @@ Default off: mesh mode injects no exporter.
 {{- end -}}
 
 {{/*
+Opt-in Sidecar scrape (issue #8057). `observability.metrics.podMonitor.sidecars`
+returns its settings as YAML ({enabled, allowedCidrs, owner}) after failing
+render on an incomplete configuration, so the injector env and the PodMonitor
+agree. `owner` is the `ferrum.io/sidecar-metrics` pod label value the injector
+stamps and the PodMonitor selects: the release name plus a digest of its
+namespace and name, so two releases sharing one Prometheus never scrape each
+other's sidecars.
+*/}}
+{{- define "ferrum-mesh.sidecarMetrics" -}}
+{{- $obs := .Values.observability | default dict -}}
+{{- $metrics := $obs.metrics | default dict -}}
+{{- $pm := $metrics.podMonitor | default dict -}}
+{{- $sidecars := $pm.sidecars | default dict -}}
+{{- $enabled := eq ($sidecars.enabled | toString) "true" -}}
+{{- $cidrs := trim ($sidecars.allowedCidrs | default "" | toString) -}}
+{{- if $enabled -}}
+{{- if not $cidrs -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires observability.metrics.podMonitor.sidecars.allowedCidrs: the Prometheus source ranges the sidecar admin listener admits. The chart will not open sidecar admin listeners to the whole pod network." -}}
+{{- end -}}
+{{- /* The sidecar parses this list with the same strict parser as every
+     admin allowlist, so validate it identically; the injector also requires
+     a prefix length on every entry. */ -}}
+{{- include "ferrum-mesh.validateCidrList" (dict "label" "observability.metrics.podMonitor.sidecars.allowedCidrs" "cidrs" $cidrs) -}}
+{{- range $cidr := splitList "," $cidrs -}}
+{{- if regexMatch "\\S\\s+\\S" (trim $cidr) -}}
+{{- fail (printf "observability.metrics.podMonitor.sidecars.allowedCidrs entry %q contains whitespace; write each range without spaces, for example 10.42.0.0/16" (trim $cidr)) -}}
+{{- end -}}
+{{- if not (contains "/" $cidr) -}}
+{{- fail (printf "observability.metrics.podMonitor.sidecars.allowedCidrs entry %q needs a prefix length, for example 10.42.0.0/16" (trim $cidr)) -}}
+{{- end -}}
+{{- if hasSuffix "/0" (trim $cidr) -}}
+{{- fail "observability.metrics.podMonitor.sidecars.allowedCidrs must not contain a /0 range: it would open every sidecar admin listener to the whole pod network. List the Prometheus source ranges." -}}
+{{- end -}}
+{{- end -}}
+{{- if include "ferrum-mesh.adminAllowlistPermitsAll" $cidrs -}}
+{{- fail "observability.metrics.podMonitor.sidecars.allowedCidrs covers every address of an IP family (for example via an IPv4-mapped /96 or a full-coverage CIDR union), which would open every sidecar admin listener to the whole pod network; the injector refuses it too. List the Prometheus source ranges." -}}
+{{- end -}}
+{{- if not .Values.injector.enabled -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires injector.enabled=true: the injector configures each sidecar's scrape listener." -}}
+{{- end -}}
+{{- if not (($metrics.meshExporter | default dict).enabled) -}}
+{{- fail "observability.metrics.podMonitor.sidecars.enabled=true requires observability.metrics.meshExporter.enabled=true: without the mesh exporter a sidecar records no mesh request metrics to scrape." -}}
+{{- end -}}
+{{- end -}}
+enabled: {{ $enabled }}
+allowedCidrs: {{ $cidrs | quote }}
+owner: {{ printf "%s-%s" (.Release.Name | trunc 54 | trimSuffix "-") (sha256sum (printf "%s/%s" .Release.Namespace .Release.Name) | trunc 8) | quote }}
+{{- end -}}
+
+{{- define "ferrum-mesh.sidecarMetricsEnv" -}}
+{{- $sidecarMetrics := include "ferrum-mesh.sidecarMetrics" . | fromYaml -}}
+{{- if $sidecarMetrics.enabled }}
+- name: FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS
+  value: {{ $sidecarMetrics.allowedCidrs | quote }}
+- name: FERRUM_INJECTOR_SIDECAR_METRICS_OWNER
+  value: {{ $sidecarMetrics.owner | quote }}
+{{- end }}
+{{- end -}}
+
+{{/*
 SleepAction preStop support gate. lifecycle.preStop.sleep is Kubernetes 1.29+
 (GA in 1.30) and is silently pruned by older API servers, so every workload
 that renders it shares this one guard rather than copying the version parse.
@@ -1236,6 +1296,15 @@ falls back to liveHandler exactly as renderProbes does).
 {{- $pmOn := ne ($pm.enabled | toString) "false" -}}
 {{- $alertsOn := ne ($alerts.enabled | toString) "false" -}}
 {{- $monitoringOn := or $smOn $pmOn -}}
+{{- /* The global scrape credential (metrics.allowedCidrs or bearerToken)
+     authorizes scrapes of the control plane, east-west, ambient and node agent
+     admin listeners. When the release runs none of them and the Sidecar scrape
+     (issue #8057) is on, every metric the monitors and alerts read comes from
+     sidecars, which admit Prometheus through their own source allowlist, so
+     the global credential is not required. */ -}}
+{{- $globalScrapeComponents := or .Values.controlPlane.enabled .Values.eastWest.enabled .Values.ambient.enabled (and .Values.nodeAgent.enabled .Values.nodeAgent.admin.enabled) -}}
+{{- $sidecarScrape := (include "ferrum-mesh.sidecarMetrics" . | fromYaml).enabled -}}
+{{- $sidecarsOnly := and $sidecarScrape (not $globalScrapeComponents) -}}
 {{- $allowedCidrs := trim ($metrics.allowedCidrs | default "") -}}
 {{- /* The runtime parses FERRUM_METRICS_ALLOWED_CIDRS with the same strict
      CidrSet parser as the admin allowlist, so validate it identically instead
@@ -1244,11 +1313,11 @@ falls back to liveHandler exactly as renderProbes does).
 {{- $bearer := $metrics.bearerToken | default dict -}}
 {{- include "ferrum-mesh.validateOptionalSource" (dict "label" "observability.metrics.bearerToken" "source" $bearer) -}}
 {{- $hasBearer := include "ferrum-mesh.sourceConfigured" $bearer -}}
-{{- if and (or $alertsOn $monitoringOn) (not $allowedCidrs) (not $hasBearer) -}}
+{{- if and (or $alertsOn $monitoringOn) (not $allowedCidrs) (not $hasBearer) (not $sidecarsOnly) -}}
 {{- fail "observability.alerts or ServiceMonitor/PodMonitor is enabled without a scrape credential: set observability.metrics.bearerToken (value, existingSecret.name, or valueFrom) or a non-empty observability.metrics.allowedCidrs so /metrics scrapes can be authorized and alerts are not permanently no-data" -}}
 {{- end -}}
 {{- $bearerSecret := ($bearer.existingSecret | default dict).name | default "" -}}
-{{- if and $monitoringOn (not $allowedCidrs) (not $bearerSecret) $hasBearer -}}
+{{- if and $monitoringOn (not $allowedCidrs) (not $bearerSecret) $hasBearer (not $sidecarsOnly) -}}
 {{- fail "observability ServiceMonitor/PodMonitor without metrics.allowedCidrs requires observability.metrics.bearerToken.existingSecret.name so the monitor can attach Bearer authorization (inline bearerToken.value wires the pod env only — create the Secret out-of-band)" -}}
 {{- end -}}
 {{- $cpAdmin := include "ferrum-mesh.resolveComponentAdmin" (dict "component" "controlPlane" "env" (.Values.controlPlane.env | default dict) "admin" (.Values.controlPlane.admin | default dict)) | fromYaml -}}

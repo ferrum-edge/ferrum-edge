@@ -38,6 +38,62 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Mesh metrics gain a `reporter` label (#8057)
+
+**Breaking for saved queries.** Ten mesh families now carry
+`reporter="source"` or `reporter="destination"`:
+`ferrum_mesh_requests_total`, `ferrum_mesh_request_duration_ms`,
+`ferrum_mesh_request_bytes`, `ferrum_mesh_response_bytes`,
+`ferrum_mesh_request_messages_total`, `ferrum_mesh_response_messages_total`,
+`ferrum_mesh_tcp_connections_opened_total`,
+`ferrum_mesh_tcp_connections_closed_total`, `ferrum_mesh_tcp_sent_bytes_total`
+and `ferrum_mesh_tcp_received_bytes_total`. Other mesh families are unchanged:
+`ferrum_mesh_tcp_egress_connections_total` in particular still carries only
+`transport`, `result` and `namespace`, so leave queries over it as they are.
+
+**Who is affected.** Anyone with recording rules, alerts or dashboards of their
+own over these families, and anyone whose Prometheus keeps history across the
+upgrade.
+
+**What changes.** Each series gains a label, so it becomes a new series: a
+`rate()` across the upgrade boundary sees the old series stop and the new one
+start, exactly as after a restart. A query that sums without naming `reporter`
+keeps working while only one side is scraped (the chart's ambient and
+east-west monitors), but double-counts a Sidecar hop once sidecars are
+scraped, because the caller's and the callee's sidecar each record the call.
+
+**What to do.** Add `reporter="source"` to queries that count calls (it is the
+only side Ambient application traffic is recorded on, and gateways report as
+`source`), or `reporter="destination"` to look at what a server saw. For a
+count that must include denies decided on either side, take the larger side
+per SPIFFE principal pair, as the bundled policy-deny panels do:
+`max by (source_principal, destination_principal) (sum by (reporter, source_principal, destination_principal) (rate(ferrum_mesh_requests_total{response_code="403"}[5m])))`.
+Do not key that on workload labels: the caller's sidecar names the workloads by
+its app label and the matched route, the callee's by the caller's service
+account and its own workload, so a workload-keyed edge counts a Sidecar deny
+twice. The policy-deny "Denies by destination service" panel is now "Denies by
+destination principal" for the same reason.
+A Telemetry `tagOverrides` entry naming `reporter` is rejected. The bundled
+dashboards and the `FerrumMeshPolicyDenySpike` alert are already updated.
+
+Sidecar pods are still not scraped by default. To have the chart open sidecars
+and render their PodMonitor, set all of `injector.enabled=true`,
+`observability.metrics.meshExporter.enabled=true` (without the exporter a
+sidecar records no mesh metrics, and render fails), `observability.enabled=true`,
+`observability.metrics.podMonitor.sidecars.enabled=true` and
+`observability.metrics.podMonitor.sidecars.allowedCidrs`, and keep
+`observability.metrics.podMonitor.enabled` at its default `true`. Without
+`observability.enabled` (or with `podMonitor.enabled=false`) the chart still
+opens the sidecars but renders no PodMonitor, for a scrape configuration you
+manage yourself. Outside the chart, set
+`FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS` (and optionally
+`FERRUM_INJECTOR_SIDECAR_METRICS_OWNER`) on the injector and
+`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED=true` for the sidecars. Then re-create
+the injected pods. The chart's Sidecar PodMonitor selects pods by the
+`ferrum.io/sidecar-metrics` label the injector stamps with this release's owner
+value, so pods injected before the setting was enabled are not scraped until
+they are re-created.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -358,6 +414,32 @@ own enabled header-only `response_transformer` (it replaces the global
 instance there), or move the download paths to a proxy that does not carry the body
 rules. Header-only
 `response_transformer` instances are not affected.
+
+### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
+
+**Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
+(default `3600`) now bounds inbound mesh HBONE tunnels (byte-stream, datagram
+and ServiceWaypoint L7) that admitted an authenticated principal, such as a
+peer SVID. Up to 1.1.1 such a tunnel ended only when the peer SVID expired, so
+it could outlive the configured maximum.
+
+**Who is affected.** Mesh deployments (Sidecar, Ambient, waypoints) that keep
+one HBONE tunnel open longer than the maximum: long-lived database, message
+broker or streaming connections carried through the mesh. With the default,
+such a tunnel is now reset with `RST_STREAM(CONNECT_ERROR)` one hour after its
+CONNECT, or earlier when the peer SVID expires first. The application sees its
+connection closed and must reconnect; the next CONNECT is admitted with a fresh
+lifetime.
+
+**How to check.** After upgrading, watch
+`ferrum_mesh_hbone_tunnel_revocations_total{reason="authenticated_stream_max_lifetime"}`.
+A steady rate means tunnels are reaching the maximum.
+
+**How to adjust.** Make sure clients reconnect after a dropped connection
+(most connection pools do), or raise
+`FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
+setting also bounds every other authenticated stream, so raising it lengthens
+those as well. There is no setting that leaves HBONE tunnels unbounded.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
