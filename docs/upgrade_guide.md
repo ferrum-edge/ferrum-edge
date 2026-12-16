@@ -38,6 +38,27 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Sidecars reach Services their egress admits in another namespace (#7859)
+
+With `FERRUM_MESH_SIDECAR_ENFORCED=true`, a Sidecar or Ambient data plane whose
+`Sidecar` egress admits another namespace (`*/*`, `backend/*`, ...) now
+receives the workloads of the admitted Services there, so requests to them are
+routed instead of answered `404`. The data plane asks for them with the new
+`egress_admitted_workload_import` capability (native `MeshSubscribe` field 13,
+xDS `Node.metadata`). An older data plane does not ask and keeps the previous
+namespace-local view (still `404`), so a control-plane-first upgrade changes
+nothing until each data plane is upgraded. The imported route answers only to
+namespace-qualified names (`server.backend`, `server.backend.svc`, the FQDN);
+the bare short name keeps meaning the client's own namespace. With
+`FERRUM_MESH_DNS_PROXY_ENABLED=true`, the qualified names of an imported
+Service now resolve to its workload addresses, as for a Service in the
+client's own namespace, instead of being forwarded to the upstream resolver
+(which answered the ClusterIP).
+
+**Operator action:** none. Clients that relied on the `404` to keep a
+cross-namespace Service unreachable should narrow the `Sidecar` egress hosts or
+use an AuthorizationPolicy on the destination.
+
 ### Mesh metrics gain a `reporter` label (#8057)
 
 **Breaking for saved queries.** Ten mesh families now carry
@@ -415,6 +436,32 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
+
+**Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
+(default `3600`) now bounds inbound mesh HBONE tunnels (byte-stream, datagram
+and ServiceWaypoint L7) that admitted an authenticated principal, such as a
+peer SVID. Up to 1.1.1 such a tunnel ended only when the peer SVID expired, so
+it could outlive the configured maximum.
+
+**Who is affected.** Mesh deployments (Sidecar, Ambient, waypoints) that keep
+one HBONE tunnel open longer than the maximum: long-lived database, message
+broker or streaming connections carried through the mesh. With the default,
+such a tunnel is now reset with `RST_STREAM(CONNECT_ERROR)` one hour after its
+CONNECT, or earlier when the peer SVID expires first. The application sees its
+connection closed and must reconnect; the next CONNECT is admitted with a fresh
+lifetime.
+
+**How to check.** After upgrading, watch
+`ferrum_mesh_hbone_tunnel_revocations_total{reason="authenticated_stream_max_lifetime"}`.
+A steady rate means tunnels are reaching the maximum.
+
+**How to adjust.** Make sure clients reconnect after a dropped connection
+(most connection pools do), or raise
+`FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
+setting also bounds every other authenticated stream, so raising it lengthens
+those as well. There is no setting that leaves HBONE tunnels unbounded.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
@@ -434,6 +481,43 @@ SSRF/scheme validation` instead of a repeated poll failure).
 
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
+
+### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
+
+Not breaking. Three changes for data planes that serve Kubernetes Gateway API
+TLS listeners from a Kubernetes-controller control plane:
+
+- **Chart RBAC.** The `ferrum-gateway` chart can now render the `get` grant a
+  data plane needs on its listener certificate Secrets:
+  `gatewayApi.secretReaderRbac.enabled=true` (mode `dp` only, off by default)
+  renders one `Role` and `RoleBinding` per `gatewayApi.secretReaderRbac.secrets`
+  entry. List the listener Secrets in each entry's `resourceNames`; an empty
+  list grants `get` on every Secret in that namespace. If you added this RBAC
+  by hand, you can keep it or move it to the chart; delete the hand-made objects
+  after the chart's are in place. The chart refuses the grant for the shared
+  `default` ServiceAccount, and an entry without a namespace while
+  `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
+  `ferrum.conf` or `extraEnv`).
+- **Withdrawn listeners are visible.** A data plane exports
+  `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
+  the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
+  (fires after 10 minutes above 0;
+  [runbook](runbooks/gateway.md#ferrumgatewaylistenercertificatewithdrawn)).
+  Gateway and listener status still report a withdrawn listener
+  `Programmed=True`: the control plane writes status, every control plane
+  replica writes the same status from the cluster objects it watches, and a
+  withdrawal belongs to one data plane pod.
+- **Retries continue while disconnected.** Background retries of a listener
+  withdrawn over a failed read used to stop when the data plane lost its
+  control plane and resume only with the next snapshot after it reconnected.
+  They now keep their schedule (about 2 seconds, backing off to once a minute)
+  while the data plane is disconnected, in the pause between connection
+  attempts, so a listener whose Secret becomes readable again recovers during
+  a control-plane outage.
+- **ConfigSync connection setup is bounded.** Establishing a connection to a
+  control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
+  so a control plane that stalls a handshake makes the data plane fail over
+  instead of waiting forever. No configuration change is needed.
 
 ## Upgrading to 1.1.1
 
@@ -1922,7 +2006,8 @@ What to check before upgrading:
   again. A certificate that is not valid yet is retried the same way. Material that was
   read but is invalid, expired or does not pair is not retried; it changes
   only with a new snapshot. Retries run while the data plane is connected to a
-  control plane. A background retry never
+  control plane (from the next release they also run while it is
+  disconnected; see #8061 above). A background retry never
   withdraws a serving listener over a failed read.
 - **Readiness.** A data plane becomes Ready once it applies a snapshot, even
   while a listener is withdrawn: one listener's unreadable Secret no longer

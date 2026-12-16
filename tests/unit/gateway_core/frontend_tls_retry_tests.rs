@@ -4,7 +4,9 @@
 use std::time::{Duration, Instant};
 
 use ferrum_edge::grpc::frontend_tls_retry::{
-    FIRST_RETRY_DELAY_SECS, MAX_RETRY_DELAY_SECS, RetryProgress, WithdrawnListenerRetry,
+    FIRST_RETRY_DELAY_SECS, MAX_RETRY_DELAY_SECS, RetryProgress, WITHDRAWN_LISTENERS_METRIC,
+    WithdrawnListenerCounts, WithdrawnListenerGauge, WithdrawnListenerRetry,
+    render_withdrawn_listeners_prometheus,
 };
 
 /// Fixed jitter entropy, so a test is deterministic. Waits are still checked
@@ -131,4 +133,72 @@ fn cancel_stops_retrying() {
     retry.after_snapshot(1, Instant::now(), ENTROPY);
     retry.cancel();
     assert_eq!(retry.due(), None);
+}
+
+/// Issue #8061: the committed resolver's withdrawals split into listeners a
+/// background retry can restore and listeners only a new snapshot can.
+#[test]
+fn withdrawn_listener_counts_split_retrying_from_invalid() {
+    assert_eq!(
+        WithdrawnListenerCounts::from_withdrawn(3, 1),
+        WithdrawnListenerCounts {
+            retrying: 1,
+            invalid: 2,
+        }
+    );
+    assert_eq!(
+        WithdrawnListenerCounts::from_withdrawn(0, 0),
+        WithdrawnListenerCounts::default()
+    );
+}
+
+/// The gauge is absent until a data plane commits CP-delivered frontend TLS,
+/// then always reports the last committed resolver, back to zero once a
+/// retry restores the listeners.
+#[test]
+fn withdrawn_listener_gauge_reports_the_last_committed_resolver() {
+    let gauge = WithdrawnListenerGauge::new();
+    assert_eq!(gauge.snapshot(), None);
+
+    gauge.record(WithdrawnListenerCounts::from_withdrawn(2, 2));
+    assert_eq!(
+        gauge.snapshot(),
+        Some(WithdrawnListenerCounts {
+            retrying: 2,
+            invalid: 0,
+        })
+    );
+
+    gauge.record(WithdrawnListenerCounts::default());
+    assert_eq!(gauge.snapshot(), Some(WithdrawnListenerCounts::default()));
+}
+
+/// Fixed cardinality: one series per bounded reason, the standard namespace
+/// label, and nothing naming a listener, hostname or Secret.
+#[test]
+fn withdrawn_listener_gauge_renders_fixed_cardinality_series() {
+    let mut output = String::new();
+    render_withdrawn_listeners_prometheus(&mut output, ",namespace=\"edge\"", None);
+    assert!(output.is_empty(), "absent outside a data plane");
+
+    render_withdrawn_listeners_prometheus(
+        &mut output,
+        ",namespace=\"edge\"",
+        Some(WithdrawnListenerCounts {
+            retrying: 1,
+            invalid: 3,
+        }),
+    );
+    assert_eq!(
+        WITHDRAWN_LISTENERS_METRIC,
+        "ferrum_frontend_tls_withdrawn_listeners"
+    );
+    assert_eq!(
+        output,
+        "# HELP ferrum_frontend_tls_withdrawn_listeners Gateway API listeners whose certificate \
+         this data plane does not serve, by bounded reason.\n\
+         # TYPE ferrum_frontend_tls_withdrawn_listeners gauge\n\
+         ferrum_frontend_tls_withdrawn_listeners{reason=\"retrying\",namespace=\"edge\"} 1\n\
+         ferrum_frontend_tls_withdrawn_listeners{reason=\"invalid\",namespace=\"edge\"} 3\n"
+    );
 }

@@ -56,6 +56,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway terminal replaces that response (the gateway deadline, the final
   authorization gate, or a response-phase plugin rejection), logs and metrics
   now record the replacement's status instead of the replaced response's.
+- **CP: a multi-namespace full reload that refreshes no namespace now marks the
+  namespaces that failed to load as stale (#8059).** When one namespace was
+  rejected by validation and the others failed to load (or their change
+  boundary could not be read), the reload returned a validation rejection and
+  dropped the failed list, so their DPs kept reporting a fresh control-plane
+  source while serving cached configuration. Every full-reload rejection path
+  (scheduled, fallback, failover, rejected-delta escalation) now records those
+  namespaces in `config_source_stale_ms`, as a partially successful reload
+  already did (#7639).
 - **Oversized request header sections on native HTTP/3 backends now return
   `431` and stay neutral for backend health.** When a request's header section
   exceeded an HTTP/3 backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE`,
@@ -92,6 +101,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
   the mark. Dual-stack targets whose TCP side answers still move to TCP as
   before.
+- **Gateway API listeners withdrawn over an unreadable certificate are
+  visible, retried while disconnected, and avoidable with chart RBAC (#8061).**
+  A data plane that cannot read a listener's certificate Secret withdraws that
+  listener. The `ferrum-gateway` chart rendered no grant for that read, the
+  withdrawal showed only in a warning log (Gateway status still reports
+  `Programmed=True`), and its background retries stopped whenever the data
+  plane lost its control plane. The chart now renders an opt-in, namespaced,
+  `get`-only Role and RoleBinding (`gatewayApi.secretReaderRbac`, mode `dp`);
+  data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
+  chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
+  keep their schedule while the data plane is disconnected, between connection
+  attempts. Establishing a ConfigSync connection is now bounded end to end
+  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
+  longer hold a data plane in one attempt forever.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -112,6 +135,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   DP). A mesh DP binds its admin listeners only after it accepts its first
   slice, so none of that is observable. The docs now say so and give a
   log-based way to diagnose a DP that has not converged.
+
+- **HTTP/1.1: a stalled upload no longer holds the client connection open
+  after the gateway's response (#8062).** With `backend_write_timeout_ms: 0`
+  and no authorization lifetime, a streaming upload is forwarded without the
+  gateway-owned upload pump, so the backend transport's connection task owns
+  the client body. When the client stopped sending mid-body, the gateway
+  answered at `backend_read_timeout_ms`, but that task never let go of the
+  client body: the client connection and the backend connection stayed open,
+  even with `Connection: close`. A dispatcher that leaves the attempt before
+  the backend answered now releases the upload and wakes that task, the
+  vendored hyper HTTP/1.1 client then finishes the canceled connection and
+  drops the body (new hyper patch 012, a backport of hyperium/hyper#4086),
+  the response carries `Connection: close`, and the connection closes after
+  it (RFC 9112 §9.6). An upload the client finished, and a backend that
+  answered first, are unchanged.
 
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
@@ -563,6 +601,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   configuration keeps serving. To fix it, give the sidecar a TLS server
   identity or client CA and restart it, or make the client CA bundle readable
   and valid, which the next slice picks up.
+
+- **Mesh: `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` now bounds
+  inbound HBONE tunnels (#7764).** An SVID-authorized HBONE CONNECT tunnel was
+  cut only when the peer SVID expired, so with a long-lived SVID it outlived the
+  configured maximum (default `3600`). The HBONE admission fence now ends every
+  tunnel that admitted an authenticated principal at the earlier of the peer
+  leaf's `notAfter` and CONNECT receipt plus the maximum, as the TCP/UDP stream
+  proxies do. A tunnel cut by the maximum is reset with
+  `RST_STREAM(CONNECT_ERROR)` and counted on
+  `ferrum_mesh_hbone_tunnel_revocations_total` under the new `reason`
+  `authenticated_stream_max_lifetime`; an SVID that expires first stays
+  `peer_expired`. The peer's next CONNECT is admitted as before.
 
 - **BREAKING: a `backend_path` or upstream target `path` containing `?`, `#`
   or whitespace is refused on operator entry points (issue #7678).** The proxy joins
@@ -1514,6 +1564,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   health), kept taking first attempts, and cost each of those requests a
   wasted attempt plus the backoff. Every failed attempt is now reported once,
   as `docs/retry.md` already stated; the gRPC loop already did this.
+
+- **Mesh: a sidecar can reach a Service in another namespace that its
+  `Sidecar` egress admits (#7859).** With `FERRUM_MESH_SIDECAR_ENFORCED=true`
+  and a `Sidecar` whose `egress.hosts` admits another namespace (`*/*`,
+  `backend/*`, ...), the slice carried that namespace's Service but none of
+  its workloads, so the data plane built no outbound route and the client's
+  own capture listener answered every request with `404`. Sidecar and Ambient
+  data planes now ask for (`egress_admitted_workload_import`, native
+  `MeshSubscribe` field 13 and xDS node metadata) and receive the workloads
+  each admitted Service lists, attached to it
+  and in its own namespace (never a third-namespace `WorkloadEntry`
+  attachment), and `GET /mesh/egress-scope` reports their addresses. The
+  imported route claims only namespace-qualified hosts, so it never captures
+  a same-named Service of the client's own namespace. A Service an authorized
+  cross-namespace VirtualService route (#7499) also names is imported the
+  same way, so the grant still changes nothing outside its routes.
+  An older data plane, a gateway, a NodeWaypoint or a ServiceWaypoint does
+  not ask and keeps the namespace-local view (an older one would also claim
+  the bare short name; a waypoint judges the destination's own policy, which
+  an egress import does not carry).
 
 - **PKCS#11 token keys no longer crash the gateway during concurrent TLS
   builds (#7647).** Every token signer loaded and initialized its own PKCS#11

@@ -6173,3 +6173,157 @@ fn every_streamed_upload_header_bound_consults_the_client_stall_evidence() {
         "the HTTP/3 bridge must answer a client-stalled upload with the neutral 408"
     );
 }
+
+// ---------------------------------------------------------------------------
+// An unpumped upload is released when its dispatcher leaves the backend
+// attempt before the backend answered (issue #8062).
+//
+// Without a pump nothing the gateway schedules owns the client body: the
+// transport's connection task does, and hyper's HTTP/1.1 client task can stay
+// parked on the client body after the dispatcher dropped the response future.
+// The client's HTTP/1.1 connection then stayed open after the gateway's
+// 408/504. Every dispatcher that streams an unpumped upload over a transport
+// it cannot reset directly arms ONE `UnpumpedUploadRelease` before the send and
+// defuses it ONLY where the send resolved with the backend's response, so every
+// other exit releases the body. Direct HTTP/2 resets its uploads through the
+// `body_cancel_tx` channel its give-up exits already signal, and arms the
+// guard too (`arm_direct_h2`, covering its passthrough arm) so an HTTP/1.1
+// client's response there also says the connection closes.
+// ---------------------------------------------------------------------------
+
+/// Dispatchers in src/proxy/mod.rs that stream an unpumped upload through a
+/// transport the gateway does not own.
+const UNPUMPED_UPLOAD_RELEASE_DISPATCHERS: &[&str] = &[
+    "async fn proxy_to_backend(",
+    "async fn proxy_to_backend_direct_h1(",
+    "async fn proxy_to_backend_hbone_after_ready(",
+    "#[cfg(unix)]\nasync fn proxy_to_backend_unix(",
+    "async fn proxy_to_backend_mesh_mtls_after_ready(",
+];
+
+#[test]
+fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
+    let proxy = source("src/proxy/mod.rs");
+    let flat_proxy = stripped(&proxy);
+    assert_eq!(
+        flat_proxy
+            .matches("upload_pump::UnpumpedUploadRelease::arm(")
+            .count(),
+        UNPUMPED_UPLOAD_RELEASE_DISPATCHERS.len(),
+        "every unpumped upload release guard must belong to a listed dispatcher"
+    );
+    for signature in UNPUMPED_UPLOAD_RELEASE_DISPATCHERS {
+        let body = stripped(item_body(&proxy, signature, "\n}\n"));
+        // Every dispatcher here also keeps the unpumped stall evidence.
+        assert!(
+            body.contains("unpumped_upload_wait=wait;"),
+            "{signature}: listed but streams no unpumped upload"
+        );
+        assert_eq!(
+            body.matches("UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(),")
+                .count(),
+            1,
+            "{signature}: must arm exactly one release guard over its unpumped upload"
+        );
+        assert_eq!(
+            body.matches("unpumped_upload_release.defuse();").count(),
+            1,
+            "{signature}: the guard is defused only where the backend answered"
+        );
+        assert!(
+            body.contains("Ok(response)=>{unpumped_upload_release.defuse();"),
+            "{signature}: the defuse must sit on the send's response arm"
+        );
+    }
+    // Direct HTTP/2 resets its uploads itself and records the release for
+    // both its limited and passthrough arms.
+    let h2 = stripped(item_body(
+        &proxy,
+        "async fn proxy_to_backend_http2(",
+        "\n}\n",
+    ));
+    assert!(
+        h2.contains(".with_cancel(cancel_rx)")
+            && h2.contains("ifletSome(cancel_tx)=body_cancel_tx.take(){let_=cancel_tx.send(());}"),
+        "direct HTTP/2 must keep resetting its uploads through the cancel channel"
+    );
+    assert_eq!(
+        flat_proxy
+            .matches("upload_pump::UnpumpedUploadRelease::arm_direct_h2(")
+            .count(),
+        1,
+        "only direct HTTP/2 arms the passthrough-aware guard"
+    );
+    assert!(
+        h2.contains(
+            "UnpumpedUploadRelease::arm_direct_h2(unpumped_upload_wait.as_ref(),passthrough_upload_latch.as_ref(),ctx,)"
+        ) && h2.matches("unpumped_upload_release.defuse();").count() == 1
+            && h2.contains("Some(response)=>{unpumped_upload_release.defuse();"),
+        "direct HTTP/2 must arm the release guard and defuse it only on the backend's response"
+    );
+    assert!(
+        h2.contains("ifhttp_body::Body::is_end_stream(&body){")
+            && h2.contains("latch.upload_wait().record_end();"),
+        "a passthrough body that is already ended must never be released"
+    );
+
+    // The adapters honour the release before touching the client body, wake
+    // through the task that last polled them, and record a clean end so a
+    // finished upload is never released.
+    let body_rs = source("src/proxy/body.rs");
+    for adapter in [
+        "impl http_body::Body for SizeLimitedIncoming {",
+        "impl http_body::Body for CountingIncoming {",
+    ] {
+        let flat = stripped(item_body(&body_rs, adapter, "\n}\n"));
+        let released = flat
+            .find("ifunpumped_upload_released(this.unpumped_wait.as_deref(),cx){")
+            .unwrap_or_else(|| panic!("{adapter}: must check the unpumped release"));
+        let polled = flat
+            .find("poll_frame_with_trailer_credentials(")
+            .unwrap_or_else(|| panic!("{adapter}: polls its client body"));
+        assert!(
+            released < polled,
+            "{adapter}: the release must be honoured before the client body is polled"
+        );
+        assert!(
+            flat.contains("this.inner=UploadSource::Exhausted;"),
+            "{adapter}: a released upload must drop the client body"
+        );
+        assert!(
+            flat.contains("ifframe.is_trailers()||this.inner.is_end_stream(){wait.record_end();}"),
+            "{adapter}: hyper may stop polling after the last DATA frame or trailers, \
+             so the clean end must be recorded there"
+        );
+        assert_eq!(
+            flat.matches("wait.record_end();").count(),
+            2,
+            "{adapter}: the clean end is recorded on the last frame and on Ready(None)"
+        );
+    }
+    // The transport task registers BEFORE the release is read, so a release
+    // that lands in between still wakes it.
+    let helper = stripped(item_body(&body_rs, "fn unpumped_upload_released(", "\n}\n"));
+    let registered = helper
+        .find("wait.register_transport(cx);")
+        .expect("the release check registers the polling task");
+    let read = helper
+        .find("wait.client_body_released()")
+        .expect("the release check reads the release");
+    assert!(
+        registered < read,
+        "register the waker before reading the release (AtomicWaker contract)"
+    );
+
+    // The HTTP/1.1 frontend says the connection closes.
+    let frontend = stripped(item_body(
+        &proxy,
+        "fn boxed_handle_proxy_request_inner(",
+        "\n}\n",
+    ));
+    assert!(
+        frontend.contains(".is_some_and(RequestContext::client_upload_released)")
+            && frontend.contains("apply_released_upload_connection_close(&mutresponse);"),
+        "an HTTP/1.1 response to a released upload must carry Connection: close"
+    );
+}

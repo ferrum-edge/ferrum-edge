@@ -1081,6 +1081,168 @@ mod app_probe_rewrite {
     }
 }
 
+/// A `client` in `default` and two Services in `backend`, with a
+/// namespace-default `Sidecar` in `default` whose egress admits `egress_hosts`
+/// (issue #7859).
+fn cross_namespace_egress_mesh(egress_hosts: &[&str]) -> MeshConfig {
+    let client = workload_for("client", "default", [("app", "client")], ["10.0.0.1"]);
+    let server = workload_for("server", "backend", [("app", "server")], ["10.0.1.1"]);
+    let other = workload_for("other", "backend", [("app", "other")], ["10.0.1.2"]);
+    let services = vec![
+        service_for("client", "default", &[&client]),
+        service_for("server", "backend", &[&server]),
+        service_for("other", "backend", &[&other]),
+    ];
+    let mut mesh = mesh_config_with(vec![client, server, other], services, Vec::new());
+    mesh.sidecars = vec![MeshSidecar {
+        name: "default".to_string(),
+        namespace: "default".to_string(),
+        workload_selector: None,
+        egress_inherits_defaults: false,
+        egress: vec![MeshSidecarEgress {
+            hosts: egress_hosts.iter().map(|host| host.to_string()).collect(),
+            port: None,
+        }],
+        ingress_declared: false,
+        ingress: Vec::new(),
+        outbound_traffic_policy: None,
+    }];
+    mesh
+}
+
+/// The dial targets of the client's outbound route to `backend/<service>`, or
+/// `None` when no route was materialized.
+fn cross_namespace_outbound_targets(egress_hosts: &[&str], service: &str) -> Option<Vec<String>> {
+    let mut runtime = default_mesh_runtime();
+    runtime.sidecar_enforced = true;
+    runtime.workload_spiffe_id = Some("spiffe://cluster.local/ns/default/sa/client".to_string());
+    runtime.workload_labels = HashMap::from([("app".to_string(), "client".to_string())]);
+    let config = gateway_config_with_mesh(
+        Vec::new(),
+        Vec::new(),
+        cross_namespace_egress_mesh(egress_hosts),
+    );
+    let prepared =
+        prepare_gateway_config_via_mesh_slice_with_fixtures(config, &runtime).expect("prepared");
+    let proxy_id = format!("__mesh-outbound-backend-{service}-8080");
+    let proxy = prepared.proxies.iter().find(|proxy| proxy.id == proxy_id)?;
+    let upstream_id = proxy
+        .upstream_id
+        .as_deref()
+        .expect("outbound route upstream");
+    let upstream = prepared
+        .upstreams
+        .iter()
+        .find(|upstream| upstream.id == upstream_id)
+        .expect("outbound route upstream is materialized");
+    Some(
+        upstream
+            .targets
+            .iter()
+            .map(|target| format!("{}:{}", target.host, target.port))
+            .collect(),
+    )
+}
+
+/// Issue #7859: only the topologies that materialize outbound Service routes
+/// (and claim only namespace-qualified hosts for an imported one) ask the
+/// control plane for the workloads of Services their Sidecar egress admits
+/// from another namespace. Gateways and waypoints keep the namespace-local
+/// workload view.
+#[test]
+fn only_sidecar_and_ambient_ask_for_egress_admitted_workloads() {
+    for (topology, asks) in [
+        (MeshTopology::Sidecar, true),
+        (MeshTopology::Ambient, true),
+        (MeshTopology::NodeWaypoint, false),
+        (MeshTopology::ServiceWaypoint, false),
+        (MeshTopology::EastWestGateway, false),
+        (MeshTopology::EgressGateway, false),
+    ] {
+        let mut runtime = default_mesh_runtime();
+        runtime.topology = topology;
+        assert_eq!(
+            runtime.mesh_slice_request().egress_admitted_workload_import,
+            asks,
+            "{topology:?}"
+        );
+    }
+}
+
+/// Issue #7859: a Service in another namespace that the Sidecar egress admits
+/// gets an outbound route to its own workloads, instead of a 404 from the
+/// capture listener.
+#[test]
+fn sidecar_routes_to_a_service_its_egress_admits_in_another_namespace() {
+    assert_eq!(
+        cross_namespace_outbound_targets(&["*/*"], "server"),
+        Some(vec!["10.0.1.1:8080".to_string()])
+    );
+    assert_eq!(
+        cross_namespace_outbound_targets(&["backend/*"], "other"),
+        Some(vec!["10.0.1.2:8080".to_string()])
+    );
+    // Only the admitted Service is imported, with only its own workloads.
+    let exact = ["backend/server.backend.svc.cluster.local"];
+    assert_eq!(
+        cross_namespace_outbound_targets(&exact, "server"),
+        Some(vec!["10.0.1.1:8080".to_string()])
+    );
+    assert_eq!(cross_namespace_outbound_targets(&exact, "other"), None);
+    // A namespace-local Sidecar still keeps the other namespace out.
+    assert_eq!(cross_namespace_outbound_targets(&["./*"], "server"), None);
+}
+
+/// Issue #7859: an imported Service never claims the bare short name, which
+/// resolves to the client's own namespace, so it cannot capture a same-named
+/// local Service whatever order the Services arrive in.
+#[test]
+fn an_imported_service_never_captures_a_same_named_local_service() {
+    for local_first in [true, false] {
+        let mut mesh = cross_namespace_egress_mesh(&["*/*"]);
+        let local = workload_for("server", "default", [("app", "server")], ["10.0.0.2"]);
+        let local_service = service_for("server", "default", &[&local]);
+        if local_first {
+            mesh.services.insert(0, local_service);
+        } else {
+            mesh.services.push(local_service);
+        }
+        mesh.workloads.push(local);
+        let mut runtime = default_mesh_runtime();
+        runtime.sidecar_enforced = true;
+        runtime.workload_spiffe_id =
+            Some("spiffe://cluster.local/ns/default/sa/client".to_string());
+        runtime.workload_labels = HashMap::from([("app".to_string(), "client".to_string())]);
+        let prepared = prepare_gateway_config_via_mesh_slice_with_fixtures(
+            gateway_config_with_mesh(Vec::new(), Vec::new(), mesh),
+            &runtime,
+        )
+        .expect("prepared");
+        let hosts = |id: &str| {
+            prepared
+                .proxies
+                .iter()
+                .find(|proxy| proxy.id == id)
+                .map(|proxy| proxy.hosts.clone())
+                .unwrap_or_else(|| panic!("local_first={local_first}: {id} is materialized"))
+        };
+        let local_hosts = hosts("__mesh-outbound-default-server-8080");
+        let imported_hosts = hosts("__mesh-outbound-backend-server-8080");
+        assert!(
+            local_hosts.contains(&"server".to_string()),
+            "{local_hosts:?}"
+        );
+        assert!(
+            !imported_hosts.contains(&"server".to_string()),
+            "local_first={local_first}: {imported_hosts:?}"
+        );
+        assert!(
+            imported_hosts.contains(&"server.backend".to_string()),
+            "{imported_hosts:?}"
+        );
+    }
+}
+
 // Startup-posture adoption predicates for the sidecar topology; kept in this
 // module so they run in its integration shard.
 mod startup_posture;

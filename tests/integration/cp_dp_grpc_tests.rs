@@ -1089,6 +1089,7 @@ async fn test_mesh_subscribe_receives_initial_mesh_slice() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
     let mut stream = client.mesh_subscribe(request).await.unwrap().into_inner();
     let update = stream.message().await.unwrap().unwrap();
@@ -1187,6 +1188,7 @@ async fn test_mesh_subscribe_waypoint_name_narrows_initial_slice() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
     let mut stream = client.mesh_subscribe(request).await.unwrap().into_inner();
     let update = stream.message().await.unwrap().unwrap();
@@ -1215,6 +1217,7 @@ async fn test_native_mesh_client_installs_mesh_slice_from_cp() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         primary_retry_secs: 0,
         timings: MeshStreamTimings::production(),
     };
@@ -1886,6 +1889,7 @@ async fn test_mesh_subscribe_rejects_token_with_wrong_issuer() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
 
     let result = client.mesh_subscribe(request).await;
@@ -4933,6 +4937,7 @@ async fn test_cp_rejects_mesh_subscribe_with_mismatched_namespace() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
 
     let result = client.mesh_subscribe(request).await;
@@ -6972,6 +6977,7 @@ async fn request_native_admission(
                         sidecar_http_routes: false,
                         service_waypoint_http_routes: false,
                         service_waypoint_l7_termination: false,
+                        egress_admitted_workload_import: false,
                     },
                 ))
                 .await
@@ -7054,6 +7060,7 @@ async fn open_mesh_subscribe_stream_with_token(
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
     });
     request.metadata_mut().insert(
         "authorization",

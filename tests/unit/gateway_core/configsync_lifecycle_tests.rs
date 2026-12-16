@@ -388,6 +388,14 @@ fn dp_client_connect_failure_arm_consults_the_failover_round() {
         compact.contains("tokio::time::timeout(timings.max_silence,client.subscribe(request))"),
         "a CP that never answers Subscribe must not hold the DP in reconnecting"
     );
+    // Issue #8061: nor may a CP that accepts TCP and then stalls the TLS or
+    // HTTP/2 handshake, which `connect_timeout` does not bound.
+    assert!(
+        compact.contains(
+            "tokio::time::timeout(CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT,endpoint.connect())"
+        ),
+        "establishing a ConfigSync connection must be bounded end to end"
+    );
     // Establishing a stream records `Connected`; the authority the DP held is
     // read before the attempt so a stream that ends without config cannot lift
     // an earlier authority loss.
