@@ -1526,6 +1526,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the chart. **Upgrade note:** releases that relied on `allowInsecureHttp` alone
   must add one of the two before upgrading.
 
+- **A hostless HTTPRoute keeps serving the Gateway's hostnamed listeners when
+  a hostname-less listener is added (#7845).** The translator computed one
+  effective hostname set per parentRef and collapsed it to catch-all as soon as
+  one attached listener had no hostname, so the route was materialized only on
+  the hostname-less listener(s) while status still counted it attached and
+  `Programmed` on every listener. Each listener now materializes the route with
+  its own effective hostname, and each of those claims goes through the
+  per-claim host+path arbitration (#8022), so an overlap withdraws only the
+  losing claim (`Conflicted`). On a port that already carries the route's
+  catch-all claim, that single catch-all proxy keeps serving both listeners;
+  the hostnamed claim then neither wins nor loses arbitration on its own and
+  is reported `Conflicted` exactly when the catch-all claim loses. Same-kind
+  arbitration now identifies a claim by its resolved listener rather than the
+  parentRef spelling, so a whole-Gateway route and a `sectionName` route making
+  the same match on one listener contend (the older keeps it) instead of
+  merging, which let the younger route's rules take over the older route's
+  traffic, and a claim that lost its listener to the other route kind no longer
+  keeps a same-kind claim off it. A `RequestRedirect` with no `port` and no
+  `scheme` now keeps the port of the listener each proxy serves, a ListenerSet
+  listener no longer derives the same proxy id as a same-named Gateway
+  listener, and a route proxy id that would pass 254 characters falls back to
+  the bounded digest form instead of making data planes refuse the snapshot.
+  **Upgrade note:** a hostless route on a Gateway that mixes hostname-less and
+  hostnamed listeners now also claims the hostnamed listeners, so it can win or
+  lose arbitration against routes already serving them.
+
 - **Security: one failed request can no longer take an HTTP/3-only backend offline
   until the next capability refresh.** A transport-class failure on the
   native HTTP/3 path (a single backend stream reset, a backend restart, or a

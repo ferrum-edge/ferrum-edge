@@ -341,6 +341,33 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### A hostless HTTPRoute is served on every listener it attaches to (#7845)
+
+**Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
+parentRef selects a whole Gateway attaches to every listener of that Gateway.
+In 1.1.1, when the Gateway also had a hostname-less listener, the route was
+served only on the hostname-less listener(s), while status reported it
+attached and `Programmed` on every listener. It is now served on each
+listener with that listener's own hostname: any host on a hostname-less
+listener, the listener hostname on a hostnamed one.
+
+**Who is affected.** Gateways that mix hostname-less and hostnamed listeners
+on different ports, such as a plain `http` listener next to an `https`
+listener with a hostname, with hostless routes attached to the whole Gateway.
+
+**What changes.** Those routes start serving the hostnamed listeners' ports.
+Each new claim is arbitrated against the routes already on that port and
+path in the same namespace: the older route (oldest `creationTimestamp`, then
+`{namespace}/{name}`) keeps the overlapping host+path, and the newer one is
+reported `Conflicted=True` for that claim only. A route that served a
+hostnamed port alone in 1.1.1 can therefore lose that path to an older
+hostless route on the same Gateway, and a GRPCRoute on such a listener can
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+routes of one kind making the same match on one listener now contend whatever
+their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
+parentRef a `sectionName` or `port`.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body
