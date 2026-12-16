@@ -3699,6 +3699,26 @@ impl SizeLimitedIncoming {
         reqwest::Body::wrap(SyncBody::new(self))
     }
 
+    pub(crate) fn poll_pre_prefix_abort(&mut self, cx: &mut Context<'_>) -> Option<BoxError> {
+        if let Some(deadline) = self.auth_deadline.as_mut()
+            && deadline.expired(cx)
+        {
+            let message = deadline.message();
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some(message.into());
+        }
+        if poll_upload_cancel(&mut self.cancel, cx) == UploadCancelSignal::Cancelled {
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some("request body forwarding cancelled after upload timeout".into());
+        }
+        if unpumped_upload_released(self.unpumped_wait.as_deref(), cx) {
+            self.inner = UploadSource::Exhausted;
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some(crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into());
+        }
+        None
+    }
+
     /// Report the terminal outcome once. Later calls are no-ops because the
     /// sender has already been taken, so `Drop` cannot overwrite a decision
     /// that `poll_frame` already made.
@@ -4254,6 +4274,155 @@ impl http_body::Body for SizeLimitedIncoming {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+/// Streaming request-body wrapper for native gRPC uploads that peeked a
+/// bounded prefix/trailers or require incremental gRPC framing validation on
+/// the generic mesh-mTLS / Unix-socket h2c path.
+///
+/// Sits around [`SizeLimitedIncoming`] only when native-gRPC prefix replay,
+/// staged peeked trailers, or incremental framing validation is active, so
+/// routes without a prefix-sniffing guard pay zero overhead.
+pub struct NativeGrpcStreamingBody {
+    inner: SizeLimitedIncoming,
+    prefix: Option<Bytes>,
+    trailers: Option<hyper::HeaderMap>,
+    framing_guard: Option<crate::proxy::grpc_proxy::GrpcStreamingFrameGuard>,
+    max_bytes: usize,
+    bytes_seen: Arc<std::sync::atomic::AtomicU64>,
+    exceeded: Arc<AtomicBool>,
+    trailer_credential_header_names: Option<Arc<Vec<String>>>,
+    grpc_messages: Option<Arc<AtomicU64>>,
+    grpc_scanner: Option<crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner>,
+}
+
+impl NativeGrpcStreamingBody {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        inner: SizeLimitedIncoming,
+        prefix: Option<Bytes>,
+        trailers: Option<hyper::HeaderMap>,
+        framing_guard: Option<crate::proxy::grpc_proxy::GrpcStreamingFrameGuard>,
+        max_bytes: usize,
+        bytes_seen: Arc<std::sync::atomic::AtomicU64>,
+        exceeded: Arc<AtomicBool>,
+        trailer_credential_header_names: Option<Arc<Vec<String>>>,
+        grpc_tap: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
+    ) -> Self {
+        let (grpc_messages, grpc_scanner) = match grpc_tap {
+            Some(tap) => {
+                let (messages, scanner) = tap.into_parts();
+                (Some(messages), Some(scanner))
+            }
+            None => (None, None),
+        };
+        Self {
+            inner,
+            prefix: prefix.filter(|p| !p.is_empty()),
+            trailers: trailers.filter(|t| !t.is_empty()),
+            framing_guard,
+            max_bytes,
+            bytes_seen,
+            exceeded,
+            trailer_credential_header_names,
+            grpc_messages,
+            grpc_scanner,
+        }
+    }
+}
+
+impl http_body::Body for NativeGrpcStreamingBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(data) = this.prefix.take() {
+            if let Some(err) = this.inner.poll_pre_prefix_abort(cx) {
+                return Poll::Ready(Some(Err(err)));
+            }
+            let data_len = data.len() as u64;
+            let prev = this.bytes_seen.fetch_add(data_len, Ordering::Release);
+            let total = prev.saturating_add(data_len);
+            if total > this.max_bytes as u64 {
+                this.exceeded.store(true, Ordering::Release);
+                return Poll::Ready(Some(Err("request body exceeds maximum size".into())));
+            }
+            if let Some(guard) = this.framing_guard.as_mut()
+                && let Err(msg) = guard.push(&data)
+            {
+                return Poll::Ready(Some(Err(msg.into())));
+            }
+            if let (Some(messages), Some(scanner)) =
+                (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
+            {
+                scanner.push(&data, messages);
+            }
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if let Some(guard) = this.framing_guard.as_mut()
+                        && let Err(msg) = guard.push(data)
+                    {
+                        return Poll::Ready(Some(Err(msg.into())));
+                    }
+                    if let (Some(messages), Some(scanner)) =
+                        (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
+                    {
+                        scanner.push(data, messages);
+                    }
+                } else if frame.trailers_ref().is_some()
+                    && let Some(guard) = this.framing_guard.as_mut()
+                    && let Err(msg) = guard.finish()
+                {
+                    return Poll::Ready(Some(Err(msg.into())));
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => {
+                if let Some(guard) = this.framing_guard.as_mut()
+                    && let Err(msg) = guard.finish()
+                {
+                    return Poll::Ready(Some(Err(msg.into())));
+                }
+                if let Some(trailers) = this.trailers.take()
+                    && let Some(trailers) = sanitize_peeked_request_trailers(
+                        trailers,
+                        &this.trailer_credential_header_names,
+                    )
+                {
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_none()
+            && self.trailers.is_none()
+            && self
+                .framing_guard
+                .as_ref()
+                .is_none_or(crate::proxy::grpc_proxy::GrpcStreamingFrameGuard::is_clean_boundary)
+            && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        if self.prefix.is_some() || self.trailers.is_some() {
+            http_body::SizeHint::default()
+        } else {
+            self.inner.size_hint()
+        }
     }
 }
 

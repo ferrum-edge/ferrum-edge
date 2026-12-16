@@ -4190,6 +4190,13 @@ pub(crate) fn remove_owned_assertion_field_lines(headers: &mut hyper::HeaderMap,
 /// consume.
 enum MeshClientRequestBody {
     Streaming(Request<Incoming>),
+    /// Streaming native gRPC upload carrying peeked prefix bytes/trailers
+    /// and/or incremental gRPC framing validation on the mesh-mTLS /
+    /// Unix-socket h2c fall-through path.
+    StreamingNativeGrpc {
+        request: Request<Incoming>,
+        prefix_options: Box<grpc_proxy::GrpcStreamingPrefixOptions>,
+    },
     Replayable {
         body: Bytes,
         headers: hyper::HeaderMap,
@@ -38782,6 +38789,7 @@ pub mod request_stack_test_support {
                     hyper::Version::HTTP_11,
                     started,
                     handoff,
+                    None,
                 )
             }),
         ]
@@ -44594,153 +44602,6 @@ async fn handle_proxy_request_inner(
     //     `after_proxy`/body hooks can translate a native gRPC error response).
     //     `MeshMtls` still falls through for native gRPC and translated
     //     gRPC-Web, including request-body representations finalized by policy.
-    // If a native gRPC request peeked a bounded prefix before `before_proxy`
-    // and then fell through onto the generic mesh-mTLS / Unix-socket path,
-    // collect the remainder and prepend the peeked prefix so no bytes are lost.
-    if !grpc_uses_native_dispatch
-        && matches!(client_request_body, ClientRequestBody::Streaming(_))
-        && ctx.has_native_grpc_peeked_state()
-    {
-        let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
-        let request = match client_request_body {
-            ClientRequestBody::Streaming(request) => request,
-            ClientRequestBody::Buffered(_) => unreachable!(),
-        };
-        let collect_headers = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers);
-        match buffer_request_body_for_before_proxy(
-            *request,
-            &method,
-            collect_headers,
-            effective_max_grpc_recv_size_bytes,
-            proxy.backend_read_timeout_ms,
-            ctx.grpc_deadline_at(),
-            None,
-        )
-        .await
-        .and_then(|body| {
-            prepend_native_grpc_prefix_to_client_body(
-                body,
-                grpc_prefix,
-                grpc_prefix_trailers,
-                effective_max_grpc_recv_size_bytes,
-            )
-        }) {
-            Ok(body) => {
-                if ctx.native_grpc_incremental_framing_check()
-                    && let ClientRequestBody::Buffered(buffered) = &body
-                {
-                    let mut validator =
-                        crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
-                            effective_max_grpc_recv_size_bytes,
-                        );
-                    if validator.push(&buffered.body).is_err() || validator.finish().is_err() {
-                        cb_probe.release_neutral();
-                        drop(preacquired_backend_admission.take_if_acquired());
-                        ctx.terminal_record.mark_counted();
-                        record_request(&state, 200);
-                        return Ok(build_native_grpc_branch_error_response(
-                            &ctx,
-                            grpc_web_response_content_type,
-                            grpc_request_is_web_translated,
-                            grpc_proxy::grpc_status::INVALID_ARGUMENT,
-                            "gRPC request body is not a valid sequence of gRPC frames",
-                            plugin_cache_view
-                                .initial_response_header_policy_plugins()
-                                .as_ref(),
-                        ));
-                    }
-                }
-                client_request_body = body;
-            }
-            Err(RequestBodyBufferError::TooLarge) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_request_body_read_refusal(
-                    &state,
-                    &plugins,
-                    &mut ctx,
-                    RequestBodyReadRefusal::TooLarge {
-                        limit: effective_max_grpc_recv_size_bytes,
-                    },
-                    is_grpc_request,
-                    grpc_web_response_content_type,
-                    start_time,
-                    plugin_execution_ns,
-                    &original_request_path,
-                    "request_body_refused_before_dispatch",
-                )
-                .await);
-            }
-            Err(RequestBodyBufferError::BufferCapacityExceeded) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_request_body_read_refusal(
-                    &state,
-                    &plugins,
-                    &mut ctx,
-                    RequestBodyReadRefusal::BufferCapacity,
-                    is_grpc_request,
-                    grpc_web_response_content_type,
-                    start_time,
-                    plugin_execution_ns,
-                    &original_request_path,
-                    "request_body_refused_before_dispatch",
-                )
-                .await);
-            }
-            Err(RequestBodyBufferError::TimedOut) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_request_body_read_refusal(
-                    &state,
-                    &plugins,
-                    &mut ctx,
-                    RequestBodyReadRefusal::TimedOut,
-                    is_grpc_request,
-                    grpc_web_response_content_type,
-                    start_time,
-                    plugin_execution_ns,
-                    &original_request_path,
-                    "request_body_refused_before_dispatch",
-                )
-                .await);
-            }
-            Err(
-                RequestBodyBufferError::DeadlineExceeded
-                | RequestBodyBufferError::RouteDeadlineExceeded,
-            ) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_upload_deadline_rejection(
-                    &plugins,
-                    &mut ctx,
-                    &state,
-                    start_time,
-                    "grpc_deadline_upload_before_dispatch",
-                    plugin_execution_ns,
-                    Some(&original_request_path),
-                    grpc_web_response_content_type,
-                )
-                .await);
-            }
-            Err(RequestBodyBufferError::ClientDisconnected(_)) => {
-                cb_probe.release_neutral();
-                drop(preacquired_backend_admission.take_if_acquired());
-                return Ok(boxed_finalize_grpc_upload_client_disconnect(
-                    &plugins,
-                    &mut ctx,
-                    &state,
-                    start_time,
-                    GRPC_UPLOAD_CLIENT_DISCONNECT_PHASE,
-                    plugin_execution_ns,
-                    Some(&original_request_path),
-                    grpc_web_response_content_type,
-                )
-                .await);
-            }
-        }
-    }
-
     if grpc_uses_native_dispatch {
         let grpc_has_retry = crate::retry::can_retry_connection_failures(proxy.retry.as_ref());
         let grpc_needs_request_body_hooks =
@@ -49339,6 +49200,179 @@ async fn handle_proxy_request_inner(
             r#"{"error":"Bad Gateway","message":"Sidecar mTLS dispatch required for this backend target"}"#,
         ));
     }
+    // If a native gRPC request peeked a bounded prefix/trailers or armed
+    // incremental framing validation before `before_proxy` and fell through
+    // onto the generic mesh-mTLS / Unix-socket h2c path, keep it streaming
+    // through `NativeGrpcStreamingBody` when request-body streaming is active
+    // (preserving server-first bidirectional RPCs, streaming framing checks
+    // from byte 0, and empty-body peeked trailers). Only when buffering is
+    // already required (retries, body plugins, or a non-mesh-H2 dispatch) do
+    // we collect the remainder, prepend any peeked state, and validate framing
+    // upfront.
+    let native_grpc_streaming_prefix =
+        if matches!(client_request_body, ClientRequestBody::Streaming(_))
+            && (ctx.has_native_grpc_peeked_state() || ctx.native_grpc_incremental_framing_check())
+        {
+            let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
+            let enforce_framing = ctx.native_grpc_incremental_framing_check();
+            let can_stream_mesh_h2 = stream_request_body
+                && (current_dispatch_mesh_mtls
+                    || upstream_target.as_deref().is_some_and(|target| {
+                        matches!(
+                            grpc_proxy::classify_grpc_mesh_dispatch(target),
+                            grpc_proxy::GrpcMeshDispatch::UnixSocketH2c
+                        )
+                    }));
+            if can_stream_mesh_h2 {
+                Some(Box::new(grpc_proxy::GrpcStreamingPrefixOptions {
+                    prefix: grpc_prefix,
+                    trailers: grpc_prefix_trailers,
+                    enforce_framing,
+                }))
+            } else {
+                let request = match client_request_body {
+                    ClientRequestBody::Streaming(request) => request,
+                    ClientRequestBody::Buffered(_) => unreachable!(),
+                };
+                ctx.end_request_header_passthrough();
+                let collect_headers = owned_proxy_headers_ref.unwrap_or(&ctx.headers);
+                match buffer_request_body_for_before_proxy(
+                    *request,
+                    &method,
+                    collect_headers,
+                    effective_max_grpc_recv_size_bytes,
+                    proxy.backend_read_timeout_ms,
+                    ctx.grpc_deadline_at(),
+                    None,
+                )
+                .await
+                .and_then(|body| {
+                    prepend_native_grpc_prefix_to_client_body(
+                        body,
+                        grpc_prefix,
+                        grpc_prefix_trailers,
+                        effective_max_grpc_recv_size_bytes,
+                    )
+                }) {
+                    Ok(body) => {
+                        if enforce_framing && let ClientRequestBody::Buffered(buffered) = &body {
+                            let mut validator =
+                            crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+                                effective_max_grpc_recv_size_bytes,
+                            );
+                            if validator.push(&buffered.body).is_err()
+                                || validator.finish().is_err()
+                            {
+                                cb_probe.release_neutral();
+                                drop(preacquired_backend_admission.take_if_acquired());
+                                ctx.terminal_record.mark_counted();
+                                record_request(&state, 200);
+                                return Ok(build_native_grpc_branch_error_response(
+                                    &ctx,
+                                    grpc_web_response_content_type,
+                                    grpc_request_is_web_translated,
+                                    grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                                    "gRPC request body is not a valid sequence of gRPC frames",
+                                    plugin_cache_view
+                                        .initial_response_header_policy_plugins()
+                                        .as_ref(),
+                                ));
+                            }
+                        }
+                        client_request_body = body;
+                        None
+                    }
+                    Err(RequestBodyBufferError::TooLarge) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::TooLarge {
+                                limit: effective_max_grpc_recv_size_bytes,
+                            },
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::BufferCapacityExceeded) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::BufferCapacity,
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::TimedOut) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::TimedOut,
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(
+                        RequestBodyBufferError::DeadlineExceeded
+                        | RequestBodyBufferError::RouteDeadlineExceeded,
+                    ) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_upload_deadline_rejection(
+                            &plugins,
+                            &mut ctx,
+                            &state,
+                            start_time,
+                            "grpc_deadline_upload_before_dispatch",
+                            plugin_execution_ns,
+                            Some(&original_request_path),
+                            grpc_web_response_content_type,
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::ClientDisconnected(_)) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_grpc_upload_client_disconnect(
+                            &plugins,
+                            &mut ctx,
+                            &state,
+                            start_time,
+                            GRPC_UPLOAD_CLIENT_DISCONNECT_PHASE,
+                            plugin_execution_ns,
+                            Some(&original_request_path),
+                            grpc_web_response_content_type,
+                        )
+                        .await);
+                    }
+                }
+            }
+        } else {
+            None
+        };
     // The native H3 backend path does not yet bound DNS/connect, response
     // headers, retry dispatch, and body drains by the client RPC deadline.
     // Keep deadline-bound untranslated gRPC-Web on the reqwest path, whose
@@ -49483,6 +49517,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &initial_attempt_handoff,
+                        None,
                     )
                 }),
             )
@@ -50386,6 +50421,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &dispatch_attempt_handoff,
+                        native_grpc_streaming_prefix,
                     )
                 }),
             )
@@ -52432,6 +52468,9 @@ async fn handle_proxy_request_inner(
                     .remove::<crate::proxy::body::PooledBackendLeaseSlot>()
                     .and_then(|slot| slot.take())
             });
+            let request_framing_invalid = resp
+                .extensions_mut()
+                .remove::<Arc<grpc_proxy::GrpcRequestFramingSignal>>();
             // `cl` is the trusted backend-observed length (size-limit adapter
             // selection and the large-response coalescer bypass). `advertised_cl`
             // is the only one the body may expose as an exact size hint, which
@@ -52716,6 +52755,9 @@ async fn handle_proxy_request_inner(
                 if streaming_h2_native_grpc {
                     body = body.with_grpc_trailer_backend_dispatch_classification();
                 }
+            }
+            if request_framing_invalid.is_some() {
+                body = body.with_request_framing_invalid_flag(request_framing_invalid);
             }
             body
         }
@@ -56463,6 +56505,9 @@ async fn proxy_to_backend(
     // with it so a retry can replay it after the budget cancels this future.
     // Left unmarked on paths that answer without a backend.
     backend_attempt_handoff: &BackendAttemptHandoff,
+    // Optional peeked native-gRPC prefix/trailers and incremental framing
+    // validation state for the mesh-mTLS / Unix-socket h2c streaming path.
+    native_grpc_streaming_prefix: Option<Box<grpc_proxy::GrpcStreamingPrefixOptions>>,
 ) -> BackendDispatchResult {
     // Honor DestinationRule per-port `connect_timeout_ms` overrides for this
     // dispatch. Borrowed when no override applies (zero-alloc hot path);
@@ -56758,6 +56803,15 @@ async fn proxy_to_backend(
             Ok(prepared) => prepared,
             Err(response) => return backend_dispatch_response(response, None, None),
         };
+        let unix_request_body = match (unix_h2c, native_grpc_streaming_prefix, unix_request_body) {
+            (true, Some(prefix_options), MeshClientRequestBody::Streaming(request)) => {
+                MeshClientRequestBody::StreamingNativeGrpc {
+                    request,
+                    prefix_options,
+                }
+            }
+            (_, _, body) => body,
+        };
         backend_admission_permits = match preacquired_backend_admission.take_or_run(
             state,
             backend_admission_plugins,
@@ -57013,6 +57067,15 @@ async fn proxy_to_backend(
         {
             Ok(prepared) => prepared,
             Err(response) => return backend_dispatch_response(response, None, None),
+        };
+        let mesh_request_body = match (native_grpc_streaming_prefix, mesh_request_body) {
+            (Some(prefix_options), MeshClientRequestBody::Streaming(request)) => {
+                MeshClientRequestBody::StreamingNativeGrpc {
+                    request,
+                    prefix_options,
+                }
+            }
+            (_, body) => body,
         };
         backend_admission_permits = match preacquired_backend_admission.take_or_run(
             state,
@@ -63595,6 +63658,34 @@ fn mesh_mtls_request_body_too_large_response(
     }
 }
 
+/// Trailers-Only gRPC `INVALID_ARGUMENT` refusal for a native-gRPC streaming
+/// upload on the sidecar mesh-mTLS / Unix-socket h2c path whose incremental
+/// frame validator rejected malformed or truncated request framing.
+fn mesh_grpc_invalid_request_framing_response(
+    resolved_ip: Option<String>,
+) -> retry::BackendResponse {
+    let mut headers = HashMap::with_capacity(3);
+    headers.insert("content-type".to_string(), "application/grpc".to_string());
+    headers.insert(
+        "grpc-status".to_string(),
+        grpc_proxy::grpc_status::INVALID_ARGUMENT.to_string(),
+    );
+    headers.insert(
+        "grpc-message".to_string(),
+        "gRPC request body is not a valid sequence of gRPC frames".to_string(),
+    );
+    retry::BackendResponse {
+        status_code: 200,
+        body: ResponseBody::buffered(Vec::new()),
+        headers,
+        connection_error: false,
+        backend_resolved_ip: resolved_ip,
+        error_class: Some(retry::ErrorClass::RequestError),
+        request_on_wire: true,
+        buffered_trailers: None,
+    }
+}
+
 /// Trailers-Only gRPC terminal for a pre-response sidecar mesh-mTLS transport
 /// failure. A connect timeout (pool dial or sender-readiness connect budget)
 /// is a backend deadline, so it answers `DEADLINE_EXCEEDED` with the shared
@@ -66843,7 +66934,8 @@ async fn proxy_to_backend_hbone_after_ready(
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
-        MeshClientRequestBody::Streaming(request) => {
+        MeshClientRequestBody::Streaming(request)
+        | MeshClientRequestBody::StreamingNativeGrpc { request, .. } => {
             let (parts, body) = request.into_parts();
             // Read before `parts.version` is rewritten for the backend: an
             // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -68020,7 +68112,8 @@ async fn proxy_to_backend_unix(
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
-        MeshClientRequestBody::Streaming(request) => {
+        MeshClientRequestBody::Streaming(request)
+        | MeshClientRequestBody::StreamingNativeGrpc { request, .. } => {
             let (parts, body) = request.into_parts();
             // Read before `parts.version` is rewritten for the backend: an
             // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -69748,6 +69841,7 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     // A streaming upload with NO pump records its client-upload stall
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
+    let mut framing_invalid: Option<Arc<grpc_proxy::GrpcRequestFramingSignal>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch, pipe_write_timeout) =
         match client_request_body {
             MeshClientRequestBody::Streaming(request) => {
@@ -69818,6 +69912,76 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 (
                     parts,
                     mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body),
+                    upload_pump,
+                    client_fault_latch,
+                    pipe_write_timeout,
+                )
+            }
+            MeshClientRequestBody::StreamingNativeGrpc {
+                request,
+                prefix_options,
+            } => {
+                let (parts, body) = request.into_parts();
+                let require_end_stream = parts.version == hyper::Version::HTTP_2;
+                let body = body::SizeLimitedIncoming::new_with_counter(
+                    body,
+                    max_request_body_size,
+                    Arc::clone(&body_size_exceeded),
+                    Arc::clone(ctx_bytes_sent_observed),
+                )
+                .with_h2_end_stream_required(require_end_stream)
+                .with_trailer_credential_header_names(
+                    request_ctx.request_trailer_credential_header_names(),
+                );
+                let pumped_write_timeout_ms = if upload_auth.is_some() {
+                    proxy.backend_write_timeout_ms
+                } else {
+                    0
+                };
+                let client_fault_latch =
+                    unpumped_client_fault_latch(upload_auth.as_ref(), pumped_write_timeout_ms);
+                let body = match &client_fault_latch {
+                    Some(latch) => body.with_client_fault_latch(Arc::clone(latch)),
+                    None => body,
+                };
+                let (body, upload_pump, wait) = install_streaming_upload_authorization(
+                    body,
+                    upload_auth.as_ref(),
+                    pumped_write_timeout_ms,
+                );
+                unpumped_upload_wait = wait;
+                let grpc_tap =
+                    crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
+                let (framing_guard, framing_signal) = if prefix_options.enforce_framing {
+                    let (guard, signal) =
+                        grpc_proxy::GrpcStreamingFrameGuard::new(request_body_limit);
+                    (Some(guard), Some(signal))
+                } else {
+                    (None, None)
+                };
+                framing_invalid = framing_signal;
+                let body = body::NativeGrpcStreamingBody::new(
+                    body,
+                    prefix_options.prefix,
+                    prefix_options.trailers,
+                    framing_guard,
+                    max_request_body_size,
+                    Arc::clone(ctx_bytes_sent_observed),
+                    Arc::clone(&body_size_exceeded),
+                    request_ctx.request_trailer_credential_header_names(),
+                    grpc_tap,
+                );
+                let pipe_write_timeout = (upload_auth.is_none()
+                    && proxy.backend_write_timeout_ms > 0
+                    && !http_body::Body::is_end_stream(&body))
+                .then(|| {
+                    hyper::ext::Http2BodyWriteTimeout::new(Duration::from_millis(
+                        proxy.backend_write_timeout_ms,
+                    ))
+                });
+                (
+                    parts,
+                    mesh_mtls_pool::MeshMtlsRequestBody::StreamingNativeGrpc(Box::new(body)),
                     upload_pump,
                     client_fault_latch,
                     pipe_write_timeout,
@@ -70068,6 +70232,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         match bounded {
             Ok(Ok(result)) => Some(result),
             Ok(Err(_)) => {
+                if framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid())
+                {
+                    return (
+                        mesh_grpc_invalid_request_framing_response(resolved_ip),
+                        None,
+                        None,
+                    );
+                }
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
                         mesh_mtls_request_body_too_large_response(
@@ -70169,6 +70343,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         if let Some(pump) = upload_pump.take() {
             pump.cancel_and_join().await;
         }
+        if framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+        {
+            return (
+                mesh_grpc_invalid_request_framing_response(resolved_ip),
+                None,
+                None,
+            );
+        }
         if body_size_exceeded.load(Ordering::Acquire) {
             return (
                 mesh_mtls_request_body_too_large_response(
@@ -70200,12 +70384,22 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             None,
         );
     };
-    let response = match send_result {
+    let mut response = match send_result {
         Ok(response) => {
             unpumped_upload_release.defuse();
             response
         }
         Err(err) => {
+            if framing_invalid
+                .as_ref()
+                .is_some_and(|signal| signal.is_invalid())
+            {
+                return (
+                    mesh_grpc_invalid_request_framing_response(resolved_ip),
+                    None,
+                    None,
+                );
+            }
             if body_size_exceeded.load(Ordering::Acquire) {
                 return (
                     mesh_mtls_request_body_too_large_response(
@@ -70319,6 +70513,17 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         }
     };
 
+    if framing_invalid
+        .as_ref()
+        .is_some_and(|signal| signal.is_invalid())
+    {
+        return (
+            mesh_grpc_invalid_request_framing_response(resolved_ip),
+            None,
+            None,
+        );
+    }
+
     let status = response.status().as_u16();
     let mut resp_headers = HashMap::with_capacity(response.headers().keys_len());
     collect_hyper_response_headers(response.headers(), &mut resp_headers);
@@ -70397,6 +70602,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     }
 
     if stream_response {
+        if let Some(signal) = framing_invalid {
+            response.extensions_mut().insert(signal);
+        }
         (
             retry::BackendResponse {
                 status_code: status,
@@ -70512,6 +70720,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 );
             }
             Err(HyperBodyCollectError::Read(err)) => {
+                if framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid())
+                {
+                    return (
+                        mesh_grpc_invalid_request_framing_response(resolved_ip),
+                        None,
+                        None,
+                    );
+                }
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
                         mesh_mtls_request_body_too_large_response(
@@ -78239,6 +78457,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut backend_start,
             &BackendAttemptHandoff::default(),
+            None,
         )
         .await;
 
@@ -78307,6 +78526,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                None,
             )
             .await;
             let resp = match dispatch {
@@ -78433,6 +78653,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                None,
             )
             .await;
             let resp = match dispatch {
@@ -78611,6 +78832,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut std::time::Instant::now(),
             &BackendAttemptHandoff::default(),
+            None,
         )
         .await;
         let initial_response = match initial {

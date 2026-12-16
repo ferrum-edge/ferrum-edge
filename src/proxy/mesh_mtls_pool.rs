@@ -48,7 +48,7 @@ use crate::config::types::{Proxy, UpstreamTarget};
 use crate::dns::DnsCache;
 use crate::identity::{SharedSvidBundle, SpiffeId, SvidBundle, TrustDomain};
 use crate::pool::{SharedCreationRole, SharedCreationSlot};
-use crate::proxy::body::{ReplayableRequestBody, SizeLimitedIncoming};
+use crate::proxy::body::{NativeGrpcStreamingBody, ReplayableRequestBody, SizeLimitedIncoming};
 use crate::proxy::mesh_trust_registry::{
     MESH_TRUST_WITHDRAWN_MESSAGE, MeshTransportGate, MeshTransportKind, MeshTransportRegistration,
     MeshTrustRegistry,
@@ -152,6 +152,7 @@ pub const MESH_CROSS_CLUSTER_TAG: &str = "mesh.cross_cluster";
 /// one shared error type hyper needs.
 pub enum MeshMtlsRequestBody {
     Streaming(SizeLimitedIncoming),
+    StreamingNativeGrpc(Box<NativeGrpcStreamingBody>),
     Replayable(ReplayableRequestBody),
     Grpc(crate::proxy::grpc_proxy::GrpcBody),
 }
@@ -166,6 +167,9 @@ impl http_body::Body for MeshMtlsRequestBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::poll_frame(Pin::new(body), cx),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => {
+                http_body::Body::poll_frame(Pin::new(&mut **body), cx)
+            }
             // `ReplayableRequestBody` already speaks the shared boxed error:
             // its DATA can now cross a gateway-owned upload pump, whose
             // terminal (`backend_write_timeout_ms`, cancellation) is delivered
@@ -180,6 +184,9 @@ impl http_body::Body for MeshMtlsRequestBody {
     fn is_end_stream(&self) -> bool {
         match self {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::is_end_stream(body),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => {
+                http_body::Body::is_end_stream(&**body)
+            }
             MeshMtlsRequestBody::Replayable(body) => http_body::Body::is_end_stream(body),
             MeshMtlsRequestBody::Grpc(body) => http_body::Body::is_end_stream(body),
         }
@@ -188,6 +195,7 @@ impl http_body::Body for MeshMtlsRequestBody {
     fn size_hint(&self) -> http_body::SizeHint {
         match self {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::size_hint(body),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => http_body::Body::size_hint(&**body),
             MeshMtlsRequestBody::Replayable(body) => http_body::Body::size_hint(body),
             MeshMtlsRequestBody::Grpc(body) => http_body::Body::size_hint(body),
         }

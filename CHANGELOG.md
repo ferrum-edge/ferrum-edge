@@ -206,6 +206,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   therefore reported a different `ai_model` and a different `model_pricing`
   cost depending only on buffering. The buffered parser now selects the first
   publishable model too.
+
 - **One expired CRL for an unrelated CA no longer stops mesh connection
   reuse (#8054).** The Sidecar mesh-mTLS and HBONE pools bounded every pooled
   connection by the earliest `nextUpdate` across the whole shared CRL list,
@@ -215,6 +216,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CRLs whose issuer is the issuer of a certificate the peer presented and that
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
+
 - **The AI body policies share one check for JSON sent without a JSON
   `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
   `ai_semantic_firewall`, `ai_tool_governor`, `ai_transcript_audit` and the

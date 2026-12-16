@@ -213,7 +213,7 @@ impl GrpcStreamingFrameGuard {
         )
     }
 
-    fn push(&mut self, data: &[u8]) -> Result<(), &'static str> {
+    pub(crate) fn push(&mut self, data: &[u8]) -> Result<(), &'static str> {
         if let Err(err) = self.validator.push(data) {
             self.signal.mark_invalid();
             return Err(err);
@@ -221,7 +221,7 @@ impl GrpcStreamingFrameGuard {
         Ok(())
     }
 
-    fn finish(&mut self) -> Result<(), &'static str> {
+    pub(crate) fn finish(&mut self) -> Result<(), &'static str> {
         if let Err(err) = self.validator.finish() {
             self.signal.mark_invalid();
             return Err(err);
@@ -229,7 +229,7 @@ impl GrpcStreamingFrameGuard {
         Ok(())
     }
 
-    fn is_clean_boundary(&self) -> bool {
+    pub(crate) fn is_clean_boundary(&self) -> bool {
         self.validator.is_clean_boundary()
     }
 }
