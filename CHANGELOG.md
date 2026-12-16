@@ -228,6 +228,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
 
+- **`consistent_hashing` now splits new keys by target weight (#8058).**
+  The hash ring gave every target 150 virtual nodes and never read `weight`,
+  so a weighted `consistent_hashing` upstream, including a weighted Gateway
+  API `backendRefs` split with `sessionPersistence`, spread new sessions
+  about evenly (a 90/10 canary split served about 50/50). The lowest
+  positive weight on a ring now gets 150 virtual nodes and every other target
+  `round(150 × weight / lowest_weight)`; a weight-0 target gets none and
+  receives no new keys while a positive-weight candidate is eligible; an
+  all-zero ring keeps equal shares. Rings are capped at 16,384 points (or 150
+  per positive-weight target, if larger), so extreme ratios are approximate.
+  SRV-discovered upstreams size each priority tier separately, and a key
+  whose target is ineligible walks at most 128 ring positions before falling
+  back to weighted rendezvous (HRW) hashing over the eligible targets.
+  Equal-weight rings keep the same 150-point placement (only keys that cross
+  the 128-position walk bound when eligible targets hold a small share of
+  the ring take the rendezvous fallback). Targets that share one `host:port`
+  now get distinct ring points (before, the first such entry received every
+  key). Existing cookie sessions stay on their bound target. See the upgrade
+  guide: keys on unequal-weight upstreams remap once on upgrade.
+
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery
   poll, federation poll and slice change, and each one repeated the WARN for a
