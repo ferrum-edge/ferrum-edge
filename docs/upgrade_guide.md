@@ -461,6 +461,43 @@ SSRF/scheme validation` instead of a repeated poll failure).
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
 
+### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
+
+Not breaking. Three changes for data planes that serve Kubernetes Gateway API
+TLS listeners from a Kubernetes-controller control plane:
+
+- **Chart RBAC.** The `ferrum-gateway` chart can now render the `get` grant a
+  data plane needs on its listener certificate Secrets:
+  `gatewayApi.secretReaderRbac.enabled=true` (mode `dp` only, off by default)
+  renders one `Role` and `RoleBinding` per `gatewayApi.secretReaderRbac.secrets`
+  entry. List the listener Secrets in each entry's `resourceNames`; an empty
+  list grants `get` on every Secret in that namespace. If you added this RBAC
+  by hand, you can keep it or move it to the chart; delete the hand-made objects
+  after the chart's are in place. The chart refuses the grant for the shared
+  `default` ServiceAccount, and an entry without a namespace while
+  `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
+  `ferrum.conf` or `extraEnv`).
+- **Withdrawn listeners are visible.** A data plane exports
+  `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
+  the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
+  (fires after 10 minutes above 0;
+  [runbook](runbooks/gateway.md#ferrumgatewaylistenercertificatewithdrawn)).
+  Gateway and listener status still report a withdrawn listener
+  `Programmed=True`: the control plane writes status, every control plane
+  replica writes the same status from the cluster objects it watches, and a
+  withdrawal belongs to one data plane pod.
+- **Retries continue while disconnected.** Background retries of a listener
+  withdrawn over a failed read used to stop when the data plane lost its
+  control plane and resume only with the next snapshot after it reconnected.
+  They now keep their schedule (about 2 seconds, backing off to once a minute)
+  while the data plane is disconnected, in the pause between connection
+  attempts, so a listener whose Secret becomes readable again recovers during
+  a control-plane outage.
+- **ConfigSync connection setup is bounded.** Establishing a connection to a
+  control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
+  so a control plane that stalls a handshake makes the data plane fail over
+  instead of waiting forever. No configuration change is needed.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database
@@ -1948,7 +1985,8 @@ What to check before upgrading:
   again. A certificate that is not valid yet is retried the same way. Material that was
   read but is invalid, expired or does not pair is not retried; it changes
   only with a new snapshot. Retries run while the data plane is connected to a
-  control plane. A background retry never
+  control plane (from the next release they also run while it is
+  disconnected; see #8061 above). A background retry never
   withdraws a serving listener over a failed read.
 - **Readiness.** A data plane becomes Ready once it applies a snapshot, even
   while a listener is withdrawn: one listener's unreadable Secret no longer
