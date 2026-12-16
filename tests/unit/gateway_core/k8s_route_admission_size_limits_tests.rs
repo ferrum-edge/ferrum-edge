@@ -2571,12 +2571,13 @@ fn merged_dispatch_batches_overflowing_routes_despite_unrelated_slot_ambiguity_a
         ));
     }
 
-    // Unrelated tenant also creates a host-overlap conflict on port 8082.
+    // Unrelated tenant also creates a host-overlap conflict on port 8082
+    // (hostless catch-all route overlapping a hostnamed route on the same path).
     objects.push(object(
         "gateway.networking.k8s.io/v1",
         "HTTPRoute",
         "team-b",
-        "overlap-wild",
+        "overlap-catch-all",
         "2026-01-01T00:00:00Z",
         json!({
             "parentRefs": [{
@@ -2586,7 +2587,6 @@ fn merged_dispatch_batches_overflowing_routes_despite_unrelated_slot_ambiguity_a
                 "name": "shared-gw",
                 "sectionName": "overlap"
             }],
-            "hostnames": ["*.overlap.example.com"],
             "rules": [{
                 "matches": [{ "path": { "type": "PathPrefix", "value": "/ov" } }],
                 "backendRefs": [{ "name": "svc-b", "port": 8080 }]
