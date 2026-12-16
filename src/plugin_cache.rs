@@ -7080,7 +7080,7 @@ fn log_global_grpc_only_admission_plugins(globals: &[Arc<dyn Plugin>]) {
 /// so capability inspection reads the underlying plugin's own declarations
 /// (for example, a triggered response-only plugin's `lifecycle_hooks()` rather
 /// than the wrapper's `PluginHooks::ALL`).
-fn unwrap_cache_wrapper(mut plugin: &(dyn Plugin + 'static)) -> &(dyn Plugin + 'static) {
+fn unwrap_cache_wrapper<'a>(mut plugin: &'a (dyn Plugin + 'static)) -> &'a (dyn Plugin + 'static) {
     while let Some(CacheOwnedPlugin::Wraps(inner)) = cache_owned_plugin(plugin) {
         plugin = inner;
     }
