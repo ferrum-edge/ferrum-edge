@@ -4426,7 +4426,7 @@ impl MetricsRegistry {
         // right after an admission-fence revocation.
         if !self.hbone_tunnel_revocation_counter.is_empty() {
             output.push_str(
-                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations.\n",
+                "# HELP ferrum_mesh_hbone_tunnel_revocations_total Live HBONE tunnels revoked by the admission fence because the current policy generation, peer credential, or enforced revocation list would no longer admit their CONNECT, or would no longer let it carry later application operations, or because the tunnel reached its authenticated-stream maximum lifetime.\n",
             );
             output.push_str("# TYPE ferrum_mesh_hbone_tunnel_revocations_total counter\n");
             for entry in self.hbone_tunnel_revocation_counter.iter() {

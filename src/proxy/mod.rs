@@ -12067,6 +12067,7 @@ impl ProxyState {
             Arc::clone(&mesh_inbound_tls_policy),
             Arc::clone(&mesh_inbound_admission),
             pool_shard_amount,
+            env_config_arc.authenticated_stream_max_lifetime_seconds,
         ));
 
         let state = Self {

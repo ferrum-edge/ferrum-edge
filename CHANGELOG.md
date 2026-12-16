@@ -551,6 +551,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   identity or client CA and restart it, or make the client CA bundle readable
   and valid, which the next slice picks up.
 
+- **Mesh: `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` now bounds
+  inbound HBONE tunnels (#7764).** An SVID-authorized HBONE CONNECT tunnel was
+  cut only when the peer SVID expired, so with a long-lived SVID it outlived the
+  configured maximum (default `3600`). The HBONE admission fence now ends every
+  tunnel that admitted an authenticated principal at the earlier of the peer
+  leaf's `notAfter` and CONNECT receipt plus the maximum, as the TCP/UDP stream
+  proxies do. A tunnel cut by the maximum is reset with
+  `RST_STREAM(CONNECT_ERROR)` and counted on
+  `ferrum_mesh_hbone_tunnel_revocations_total` under the new `reason`
+  `authenticated_stream_max_lifetime`; an SVID that expires first stays
+  `peer_expired`. The peer's next CONNECT is admitted as before.
+
 - **BREAKING: a `backend_path` or upstream target `path` containing `?`, `#`
   or whitespace is refused on operator entry points (issue #7678).** The proxy joins
   the base path and the forwarded request path as text, so on 1.1.1 a `?` in

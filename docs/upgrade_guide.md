@@ -415,6 +415,32 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
+
+**Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
+(default `3600`) now bounds inbound mesh HBONE tunnels (byte-stream, datagram
+and ServiceWaypoint L7) that admitted an authenticated principal, such as a
+peer SVID. Up to 1.1.1 such a tunnel ended only when the peer SVID expired, so
+it could outlive the configured maximum.
+
+**Who is affected.** Mesh deployments (Sidecar, Ambient, waypoints) that keep
+one HBONE tunnel open longer than the maximum: long-lived database, message
+broker or streaming connections carried through the mesh. With the default,
+such a tunnel is now reset with `RST_STREAM(CONNECT_ERROR)` one hour after its
+CONNECT, or earlier when the peer SVID expires first. The application sees its
+connection closed and must reconnect; the next CONNECT is admitted with a fresh
+lifetime.
+
+**How to check.** After upgrading, watch
+`ferrum_mesh_hbone_tunnel_revocations_total{reason="authenticated_stream_max_lifetime"}`.
+A steady rate means tunnels are reaching the maximum.
+
+**How to adjust.** Make sure clients reconnect after a dropped connection
+(most connection pools do), or raise
+`FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
+setting also bounds every other authenticated stream, so raising it lengthens
+those as well. There is no setting that leaves HBONE tunnels unbounded.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
