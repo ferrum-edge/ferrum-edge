@@ -161,14 +161,18 @@ fn may_name_tools_call(body: &[u8]) -> bool {
 ///
 /// True when the body
 ///
-/// - contains a NUL byte and its first byte that is neither NUL nor ASCII
-///   whitespace is `{`, `[`, `/`, or `#` (UTF-16 / UTF-32 JSON in either byte
-///   order interleaves `0x00` with ASCII, so a `tools/call` spelled in it hides
-///   from a UTF-8 search; a binary upload that merely contains NULs is not
-///   flagged);
 /// - starts with a byte-order mark (UTF-8 `EF BB BF`, UTF-16 `FE FF` /
 ///   `FF FE`, UTF-32 `00 00 FE FF`), which strict JSON refuses but lenient
 ///   decoders strip;
+/// - contains a NUL byte and may be a JSON document by the shared sniff
+///   ([`super::json_sniff::may_be_json_document`]): NUL bytes mixed with
+///   ASCII or Unicode whitespace ahead of a JSON-shaped character (UTF-16 /
+///   UTF-32 JSON in either byte order interleaves `0x00` with ASCII, so a
+///   `tools/call` spelled in it hides from a UTF-8 search, and a decoder that
+///   skips NUL characters reads UTF-8 JSON behind them), or a UTF-16 /
+///   UTF-32 reading that opens a JSON document after Unicode whitespace code
+///   units (UTF-16LE text that starts with U+3000 is `00 30 7B 00 …`). A
+///   binary upload that merely contains NULs is not flagged;
 /// - opens, after JSON and JSON5 ASCII whitespace (including `\v` and `\f`),
 ///   with `/` or `#` (a comment), or with a valid UTF-8 non-ASCII character (a
 ///   BOM after whitespace, a no-break space, U+2028, …); or
@@ -185,7 +189,8 @@ fn may_name_tools_call(body: &[u8]) -> bool {
 /// lenient upstream (Python's `json`, JSON5), so a policy that must not forward
 /// an uninspected call treats such a body as possibly carrying one. The cost is
 /// a prefix check, a leading-whitespace scan, and `memchr` / `memmem` passes
-/// over the body; nothing is parsed.
+/// over the body (plus the shared sniff's bounded passes when the body holds a
+/// NUL byte); nothing is parsed.
 pub fn may_carry_tool_call(body: &[u8]) -> bool {
     const BYTE_ORDER_MARKS: [&[u8]; 4] = [
         b"\xEF\xBB\xBF",
@@ -196,17 +201,12 @@ pub fn may_carry_tool_call(body: &[u8]) -> bool {
     if BYTE_ORDER_MARKS.iter().any(|bom| body.starts_with(bom)) {
         return true;
     }
-    // UTF-16 / UTF-32 JSON: NUL bytes interleaved with an ASCII document whose
-    // first real character opens a value or a comment, in either byte order.
-    // A binary upload (PNG, JPEG, …) that merely contains NULs is not flagged.
-    if memchr::memchr(0, body).is_some() {
-        let lead = body
-            .iter()
-            .copied()
-            .find(|byte| !matches!(byte, 0 | b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C));
-        if matches!(lead, Some(b'{' | b'[' | b'/' | b'#')) {
-            return true;
-        }
+    // UTF-16 / UTF-32 JSON, or UTF-8 JSON behind NUL bytes: the shared sniff
+    // decides, so the same bytes are a possible JSON document here and in
+    // every sniffing AI policy. A binary upload (PNG, JPEG, …) that merely
+    // contains NULs is not flagged.
+    if memchr::memchr(0, body).is_some() && super::json_sniff::may_be_json_document(body) {
+        return true;
     }
     let start = body
         .iter()

@@ -5867,6 +5867,27 @@ pub struct MeshConfig {
     /// relay into, bypassing that workload's own inbound policy.
     #[serde(skip)]
     pub inbound_relay_destinations: Vec<MeshInboundRelayDestination>,
+    /// Runtime-only NodeWaypoint next hops for the `ServiceWaypoint` byte-stream
+    /// relay (issue #7780).
+    ///
+    /// A NodeWaypoint-enrolled pod accepts only relay-marked traffic from its
+    /// own node's NodeWaypoint, so a ServiceWaypoint that dialed it directly
+    /// would be dropped by the node-agent's direct-pod guard. For a destination
+    /// whose backing workload names a NodeWaypoint (`Workload.node_waypoint`),
+    /// the relay instead opens an HBONE tunnel to that NodeWaypoint with its
+    /// SVID pinned, as the ServiceWaypoint L7 dispatch does. Read only by
+    /// [`Self::inbound_relay_node_waypoint_next_hop`], AFTER the ownership guard
+    /// has admitted the destination; it never admits anything itself.
+    ///
+    /// Built from the same bound-Service backing workloads as
+    /// [`Self::inbound_relay_destinations`], and only on a `ServiceWaypoint`
+    /// whose backing set names at least one NodeWaypoint (empty otherwise, so
+    /// every other relay keeps the direct dial with no extra work). Assigned
+    /// UNCONDITIONALLY on every mesh apply. `serde(skip)` for the same reason as
+    /// [`Self::inbound_relay_destinations`]: an operator-supplied entry would
+    /// redirect a relay to an arbitrary HBONE peer.
+    #[serde(skip)]
+    pub inbound_relay_node_waypoint_hops: Vec<MeshInboundRelayNodeWaypointHop>,
     /// Runtime-only marker for inbound CONNECT terminators that may treat the
     /// accepted connection's own local address as a destination (`Sidecar` /
     /// `Ambient`), set on every mesh apply (issue #4150).
@@ -6083,6 +6104,19 @@ pub struct MeshInboundRelayDestination {
     pub registry_uncontested: bool,
 }
 
+/// One `ServiceWaypoint` relay destination record and the NodeWaypoint, if
+/// any, that its backing workload names (issue #7780). See
+/// [`MeshConfig::inbound_relay_node_waypoint_hops`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MeshInboundRelayNodeWaypointHop {
+    /// The destination exactly as the backing workload record declares it,
+    /// matched like [`MeshInboundRelayDestination::host`].
+    pub host: MeshInboundRelayHost,
+    /// The NodeWaypoint that terminates for this workload, or `None` when the
+    /// workload is not NodeWaypoint-enrolled and keeps the direct dial.
+    pub node_waypoint: Option<NodeWaypointEndpoint>,
+}
+
 /// The owning workload record's own node-local enrollment evidence, carried
 /// beside each relay destination so the guard can bind admission to the pod the
 /// node-agent actually enrolls rather than to a SPIFFE identity, a cluster, or
@@ -6258,6 +6292,47 @@ pub fn inbound_relay_destinations_from_workloads<'a>(
     }
     destinations.sort();
     destinations
+}
+
+/// Project the `ServiceWaypoint` backing workloads into the NodeWaypoint
+/// next-hop index the byte-stream relay reads (issue #7780).
+///
+/// Cold path, run once per mesh apply. Returns an empty index when no backing
+/// workload names a NodeWaypoint, so a ServiceWaypoint that fronts no enrolled
+/// pod keeps the direct dial with no per-CONNECT scan. Otherwise every
+/// declared address of every backing workload is carried, enrolled or not, so
+/// the lookup can see two records that disagree about one address and refuse
+/// instead of picking one.
+pub fn inbound_relay_node_waypoint_hops_from_workloads<'a>(
+    workloads: impl IntoIterator<Item = &'a Workload>,
+) -> Vec<MeshInboundRelayNodeWaypointHop> {
+    let workloads: Vec<&Workload> = workloads.into_iter().collect();
+    if !workloads
+        .iter()
+        .any(|workload| workload.node_waypoint.is_some())
+    {
+        return Vec::new();
+    }
+    let mut hops = Vec::new();
+    for workload in workloads {
+        for address in &workload.addresses {
+            let host = match address.parse::<std::net::IpAddr>() {
+                Ok(address) => MeshInboundRelayHost::Ip(address.to_canonical()),
+                Err(_) => {
+                    let name = address.trim();
+                    if name.is_empty() {
+                        continue;
+                    }
+                    MeshInboundRelayHost::Name(name.to_ascii_lowercase())
+                }
+            };
+            hops.push(MeshInboundRelayNodeWaypointHop {
+                host,
+                node_waypoint: workload.node_waypoint.clone(),
+            });
+        }
+    }
+    hops
 }
 
 /// IPs whose raw workload records do not prove one unambiguous pod owner.
@@ -6692,6 +6767,71 @@ impl MeshConfig {
             return Err(InboundRelayDenial::HttpApplicationPort);
         }
         Ok(())
+    }
+
+    /// The NodeWaypoint a `ServiceWaypoint` byte-stream relay must tunnel
+    /// through to reach `host:port` (issue #7780), or `None` to dial it
+    /// directly.
+    ///
+    /// Consulted only AFTER [`Self::inbound_stream_relay_destination_decision`]
+    /// admitted the destination: this never admits anything, it only picks the
+    /// transport. A NodeWaypoint-enrolled pod drops every connection that does
+    /// not arrive through its own NodeWaypoint, so the relay opens HBONE to
+    /// that NodeWaypoint (its SVID pinned) with `host:port` as the CONNECT
+    /// authority, exactly as the ServiceWaypoint L7 dispatch reaches the same
+    /// pod.
+    ///
+    /// Enrollment is pod-wide (the node-agent's direct-pod guard covers every
+    /// port of an enrolled pod), so the decision is per ADDRESS, whatever port
+    /// each record declares: the ownership guard has already admitted `port`.
+    /// Every record naming `host` must agree: all direct, or all naming one
+    /// identical NodeWaypoint. Anything else (one record enrolled and another
+    /// not, or two NodeWaypoints) cannot be attributed to one path and is
+    /// refused as [`InboundRelayDenial::AddressNotTerminated`] rather than
+    /// guessed. Hot path: empty index (every topology but a
+    /// ServiceWaypoint fronting enrolled pods) returns at once; otherwise a
+    /// comparison-only scan with no allocation.
+    pub fn inbound_relay_node_waypoint_next_hop(
+        &self,
+        host: &str,
+    ) -> Result<Option<&NodeWaypointEndpoint>, InboundRelayDenial> {
+        if self.inbound_relay_node_waypoint_hops.is_empty() {
+            return Ok(None);
+        }
+        let candidate = host
+            .strip_prefix('[')
+            .and_then(|inner| inner.strip_suffix(']'))
+            .unwrap_or(host);
+        let address = candidate
+            .parse::<std::net::IpAddr>()
+            .ok()
+            .map(|address| address.to_canonical());
+        let mut any_direct = false;
+        let mut next_hop: Option<&NodeWaypointEndpoint> = None;
+        for hop in &self.inbound_relay_node_waypoint_hops {
+            let host_matches = match &hop.host {
+                MeshInboundRelayHost::Ip(declared) => address == Some(*declared),
+                MeshInboundRelayHost::Name(declared) => {
+                    address.is_none() && declared.eq_ignore_ascii_case(candidate)
+                }
+            };
+            if !host_matches {
+                continue;
+            }
+            match &hop.node_waypoint {
+                None => any_direct = true,
+                Some(endpoint) => match next_hop {
+                    Some(existing) if existing != endpoint => {
+                        return Err(InboundRelayDenial::AddressNotTerminated);
+                    }
+                    _ => next_hop = Some(endpoint),
+                },
+            }
+        }
+        if any_direct && next_hop.is_some() {
+            return Err(InboundRelayDenial::AddressNotTerminated);
+        }
+        Ok(next_hop)
     }
 
     /// Screen DNS answers for the ordinary inbound HBONE relay before any
@@ -7155,6 +7295,7 @@ impl Default for MeshConfig {
             egress_udp_destinations: Vec::new(),
             external_udp_egress_routes: Vec::new(),
             inbound_relay_destinations: Vec::new(),
+            inbound_relay_node_waypoint_hops: Vec::new(),
             inbound_relay_admits_accepted_local_address: false,
             inbound_relay_admits_loopback_namespace: false,
             inbound_relay_own_address_ports: Vec::new(),
@@ -7858,6 +7999,17 @@ pub(crate) const GAMMA_NO_FORWARD_HOST: &str = "gamma-no-forward.ferrum.invalid.
 /// per-port 404 barriers, and unavailable-backend 503 rewrites so they all
 /// deduplicate to one authorization branch entry.
 pub(crate) const GAMMA_NO_FORWARD_PORT: u16 = 65535;
+
+/// Non-forwarding placeholder destination for redirect-only Istio
+/// `VirtualService` HTTP proxies whose `mesh_route_dispatch` rules short-
+/// circuit with a redirect and never dial `proxy.backend_host`. Uses the
+/// RFC 2606 `.invalid.` TLD so `Proxy::validate_fields` accepts the proxy on
+/// ConfigSync data planes while mesh egress / DestinationRule admission treats
+/// it as non-forwarding.
+pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST: &str = "ferrum-redirect-only.invalid.";
+
+/// Placeholder port paired with [`VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST`].
+pub(crate) const VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT: u16 = 65535;
 
 /// Prefix of the `mesh.virtual_service_http_routes` binding name a GAMMA route
 /// group writes (`gamma_<service namespace>_<service>`). Kubernetes names never

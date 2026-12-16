@@ -314,8 +314,8 @@ fn every_native_h3_drain_site_admits_before_it_drains() {
     );
     assert_eq!(
         server.matches("H3RetainedUpload::admit(").count(),
-        7,
-        "each native-H3 drain site must open a charged upload before its drain"
+        8,
+        "each native-H3 drain site and bounded native-gRPC prefix peek must open a charged upload before reading"
     );
     assert_eq!(
         bridge.matches("H3RetainedUpload::admit(").count(),
@@ -328,8 +328,8 @@ fn every_native_h3_drain_site_admits_before_it_drains() {
         server
             .matches("Ok(Err(RetainRejection::BudgetExhausted)) => {")
             .count(),
-        7,
-        "every native-H3 drain must answer a refused growth with the capacity refusal"
+        8,
+        "every native-H3 drain and bounded native-gRPC prefix peek must answer a refused growth with the capacity refusal"
     );
     assert_eq!(
         bridge
@@ -402,7 +402,7 @@ fn failed_h3_uploads_finalize_once_and_bridge_logs_before_sending() {
         .split("Err(H3RequestBodyReadError::Read(error)) => {")
         .skip(1)
         .collect();
-    assert_eq!(arms.len(), 7);
+    assert_eq!(arms.len(), 8);
     for arm in arms {
         let arm = arm.split("return Err(error.into());").next().unwrap();
         assert_eq!(

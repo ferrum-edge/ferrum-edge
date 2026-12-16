@@ -15,7 +15,8 @@ use crate::modes::mesh::config::{
     MtlsMode, PeerAuthentication, PolicyAction, PolicyScope, PolicyTargetAttachment,
     PortPatternAdmission, PrincipalMatch, RequestMatch, Resolution, ServiceEntry,
     ServiceEntryLocation, ServicePort, SourceNegationMatch, TagOverrideOperation,
-    TelemetryTracingMode, TracingProvider, Workload, WorkloadPort, WorkloadSelector,
+    TelemetryTracingMode, TracingProvider, VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST,
+    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT, Workload, WorkloadPort, WorkloadSelector,
     admit_request_match_port_pattern, egress_host_is_unresolvable_wildcard,
     normalize_mesh_condition_values, validate_mesh_condition, validate_mesh_export_to,
 };
@@ -29,18 +30,20 @@ use super::{
     RouteProxySpec, SourceKind, attach_route_plugins_to_proxy, exact_path_listen_path,
     invalid_resource, is_vs_authority_header, mesh_route_dispatch_can_emit_rule,
     mesh_route_dispatch_has_unsupported_predicate, mesh_route_dispatch_plugin_from_rules,
-    mesh_route_dispatch_rules_for_proxy, namespaced_resource_key, optional_port_field,
-    optional_target_weight_field, parse_istio_duration_ms, port_from_u64, proxy_for_route,
-    request_termination_plugin_for_proxy, resolve_workload_entry_service_attachment, resource_id,
-    route_backends_require_node_waypoint_authz, route_local_fault_delay_for_rule,
-    route_local_fault_value_for_rule, route_request_transformer_plugin_for_proxy,
-    route_response_transformer_plugin_for_proxy, sidecar_selector_from_istio, string_array,
-    string_field, string_map, upstream_for_route, workload_selector_from_istio,
+    mesh_route_dispatch_published_config_bytes, mesh_route_dispatch_rules_for_proxy,
+    namespaced_resource_key, optional_port_field, optional_target_weight_field,
+    parse_istio_duration_ms, port_from_u64, proxy_for_route, request_termination_plugin_for_proxy,
+    resolve_workload_entry_service_attachment, resource_id,
+    route_backends_require_node_waypoint_authz, route_listen_path_admission_errors,
+    route_local_fault_delay_for_rule, route_local_fault_value_for_rule,
+    route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
+    sidecar_selector_from_istio, string_array, string_field, string_map, upstream_for_route,
+    workload_selector_from_istio,
 };
 use crate::config::types::{
     BackendScheme, MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRIES,
-    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_RETRIES, MAX_TARGET_WEIGHT,
-    MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig,
+    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig,
     validate_backend_tls_san_allow_list_entry, validate_backend_tls_sni,
     validate_system_trust_roots_skip_verify_pairing, validate_tls_material_source_field,
 };
@@ -4188,7 +4191,7 @@ fn validate_vs_header_block(
                         format!("VirtualService {field}[{normalized:?}] must be a string"),
                     )
                 })?;
-                if http::header::HeaderValue::from_str(value).is_err() {
+                if crate::util::http_headers::header_value_from_text(value).is_err() {
                     return Err(invalid_resource(
                         object,
                         format!(
@@ -4250,20 +4253,41 @@ fn validate_vs_header_name(
         })
 }
 
+fn ensure_virtual_service_listen_path_admissible(
+    object: &K8sObject,
+    route_index: usize,
+    match_index: usize,
+    listen_path: &str,
+) -> Result<(), K8sTranslateError> {
+    let reasons = route_listen_path_admission_errors(listen_path);
+    if reasons.is_empty() {
+        return Ok(());
+    }
+    Err(invalid_resource(
+        object,
+        format!(
+            "VirtualService http[{route_index}].match[{match_index}] URI yields a listen_path \
+             the data plane would refuse ({})",
+            reasons.join("; ")
+        ),
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn materialize_route_candidate(
+    object: &K8sObject,
     proxies: &mut Vec<Proxy>,
     plugins: &mut Vec<PluginConfig>,
     deferred_uri_less_proxies: &mut Vec<Proxy>,
     deferred_uri_less_plugins: &mut Vec<PluginConfig>,
-    namespace: &str,
     mut proxy: Proxy,
     mut route_plugins: Vec<PluginConfig>,
     dispatch_rules: Vec<Value>,
     reject_unmatched: bool,
     is_uri_less_catch_all: bool,
     force_terminate: bool,
-) {
+) -> Result<(), K8sTranslateError> {
+    let namespace = object.metadata.namespace.as_str();
     let terminate_unconditionally = force_terminate && dispatch_rules.is_empty();
     if terminate_unconditionally {
         route_plugins.push(request_termination_plugin_for_proxy(
@@ -4309,6 +4333,19 @@ fn materialize_route_candidate(
     }
 
     let reject_unmatched = reject_unmatched || force_terminate;
+    if !dispatch_rules.is_empty() {
+        let config_bytes =
+            mesh_route_dispatch_published_config_bytes(&dispatch_rules, reject_unmatched);
+        if config_bytes > MAX_PLUGIN_CONFIG_SIZE {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "VirtualService HTTP route mesh_route_dispatch configuration is {config_bytes} \
+                     bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte plugin config size limit"
+                ),
+            ));
+        }
+    }
     if let Some(plugin) = mesh_route_dispatch_plugin_from_rules(
         &proxy.id,
         namespace,
@@ -4326,6 +4363,7 @@ fn materialize_route_candidate(
         plugins.extend(route_plugins);
         proxies.push(proxy);
     }
+    Ok(())
 }
 
 /// Returns `true` if any rule in `dispatch_rules` carries a non-empty array
@@ -6042,6 +6080,7 @@ fn virtual_service_routes(
         }
     }
 
+    let mut materialized_unconditional_paths: HashSet<Option<String>> = HashSet::new();
     for (index, http) in http_routes.iter().copied().enumerate() {
         // Validate header transforms BEFORE the no-candidate `continue`: an
         // unrepresentable transform must reject the resource wherever it
@@ -6071,8 +6110,9 @@ fn virtual_service_routes(
             }
         };
 
+        let is_redirect_only = backends.is_empty();
         let (backend_host, backend_port, upstream_id, requires_node_waypoint_authz) =
-            if backends.is_empty() {
+            if is_redirect_only {
                 // Redirect-only route: no backend. The dispatch rule omits the
                 // destination and the redirect fires before backend dispatch.
                 (String::new(), 0, None, false)
@@ -6117,6 +6157,9 @@ fn virtual_service_routes(
         for (match_index, (listen_path, force_terminate_current)) in
             route_candidates.into_iter().enumerate()
         {
+            if let Some(path) = listen_path.as_deref() {
+                ensure_virtual_service_listen_path_admissible(object, index, match_index, path)?;
+            }
             let is_uri_less_catch_all = listen_path.as_deref() == Some(URI_LESS_MATCH_LISTEN_PATH);
             let mut route_plugins = Vec::new();
             let suffix = if match_count == 1 {
@@ -6216,9 +6259,24 @@ fn virtual_service_routes(
             } else {
                 listen_path.clone()
             };
+            if dispatch_listen_path != listen_path
+                && let Some(path) = dispatch_listen_path.as_deref()
+            {
+                ensure_virtual_service_listen_path_admissible(object, index, match_index, path)?;
+            }
             let consumes_pending_scoped = pending_scoped_routes
                 .iter()
                 .any(|(key, _)| can_collapse_listen_path_into(key, &dispatch_listen_path));
+
+            // Istio evaluates `http[]` in order (first match wins). When an
+            // earlier route of this same VirtualService already materialized an
+            // unconditional proxy on this exact `listen_path`, a later route on
+            // the same `listen_path` is unreachable and must not emit a
+            // duplicate proxy that data planes would reject for overlapping
+            // `host+listen_path`.
+            if materialized_unconditional_paths.contains(&dispatch_listen_path) {
+                continue;
+            }
 
             let (current_route_rules, has_uri_only_match) = mesh_route_dispatch_rules_for_proxy(
                 http,
@@ -6240,6 +6298,20 @@ fn virtual_service_routes(
                 },
             );
 
+            // A redirect-only proxy never dials its default backend (the
+            // dispatch plugin short-circuits), but ConfigSync data planes
+            // require every Proxy without `upstream_id` to carry a non-empty
+            // `backend_host` and non-zero `backend_port`. Use the unreachable
+            // RFC 2606 `.invalid.` placeholder while leaving the dispatch rule
+            // destination-less.
+            let (proxy_backend_host, proxy_backend_port) = if is_redirect_only {
+                (
+                    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST.to_string(),
+                    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT,
+                )
+            } else {
+                (backend_host.clone(), backend_port)
+            };
             let mut proxy = proxy_for_route(RouteProxySpec {
                 id: proxy_id,
                 namespace: object.metadata.namespace.clone(),
@@ -6247,8 +6319,8 @@ fn virtual_service_routes(
                 listen_path: dispatch_listen_path.clone(),
                 strip_listen_path: false,
                 preserve_host_header: false,
-                backend_host: backend_host.clone(),
-                backend_port,
+                backend_host: proxy_backend_host,
+                backend_port: proxy_backend_port,
                 upstream_id: upstream_id.clone(),
                 backend_scheme: BackendScheme::Http,
                 listen_port: None,
@@ -6363,50 +6435,53 @@ fn virtual_service_routes(
             let reject_unmatched = guarded_route && !force_terminate;
 
             materialize_route_candidate(
+                object,
                 &mut proxies,
                 &mut plugins,
                 &mut deferred_uri_less_proxies,
                 &mut deferred_uri_less_plugins,
-                &object.metadata.namespace,
                 proxy,
                 route_plugins,
                 dispatch_rules,
                 reject_unmatched,
                 is_uri_less_catch_all,
                 force_terminate,
-            );
+            )?;
+            if !reject_unmatched {
+                materialized_unconditional_paths.insert(dispatch_listen_path);
+            }
         }
     }
 
     for (_, bucket) in pending_scoped_routes {
         materialize_route_candidate(
+            object,
             &mut proxies,
             &mut plugins,
             &mut deferred_uri_less_proxies,
             &mut deferred_uri_less_plugins,
-            &object.metadata.namespace,
             bucket.proxy,
             bucket.route_plugins,
             bucket.rules,
             true,
             bucket.is_uri_less_catch_all,
             bucket.force_terminate,
-        );
+        )?;
     }
     if let Some(bucket) = pending_uri_less_route {
         materialize_route_candidate(
+            object,
             &mut proxies,
             &mut plugins,
             &mut deferred_uri_less_proxies,
             &mut deferred_uri_less_plugins,
-            &object.metadata.namespace,
             bucket.proxy,
             bucket.route_plugins,
             bucket.rules,
             true,
             true,
             bucket.force_terminate,
-        );
+        )?;
     }
 
     plugins.extend(deferred_uri_less_plugins);
@@ -6613,6 +6688,16 @@ fn route_backends(
             acc.service_port_exists(ns, svc, port)
                 .then(|| (ns.to_string(), svc.to_string(), port))
         });
+        if backends.len() >= MAX_TARGETS_PER_UPSTREAM {
+            return Err(invalid_resource(
+                object,
+                format!(
+                    "VirtualService http[{route_index}].route has more than \
+                     {MAX_TARGETS_PER_UPSTREAM} active destinations; at most \
+                     {MAX_TARGETS_PER_UPSTREAM} targets per upstream are allowed"
+                ),
+            ));
+        }
         backends.push(RouteBackend {
             host: host.to_string(),
             port,
@@ -7797,7 +7882,15 @@ fn route_cors_plugin(object: &K8sObject, http: &Value, proxy_id: &str) -> Option
 
 pub(super) fn path_match(uri: &Value) -> Option<String> {
     if let Some(prefix) = string_field(uri, "prefix") {
-        return Some(prefix.to_string());
+        // An empty prefix matches every request path, just like `/`. Proxy
+        // validation rejects `listen_path: Some("")`, so project it onto `/`
+        // while `mesh_route_dispatch` still reads the raw `uri.prefix` (`""`)
+        // for rewrite prefix matching.
+        return Some(if prefix.is_empty() {
+            "/".to_string()
+        } else {
+            prefix.to_string()
+        });
     }
     if let Some(exact) = string_field(uri, "exact") {
         return Some(exact_path_listen_path(exact));
@@ -20715,6 +20808,7 @@ extensionProviders:
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         let slice = MeshSlice::from_gateway_config(&gateway_config, request);
         // Both should match — namespace-default applies to any workload, and
@@ -21455,13 +21549,14 @@ extensionProviders:
         // watch, so the EndpointSlice attribution a cross-namespace
         // destination needs (issue #7499) admits it.
         svc_prod.spec["selector"] = serde_json::json!({"app": "reviews"});
-        let vs_default = virtual_service_with_destination(
+        let mut vs_default = virtual_service_with_destination(
             "reviews-default",
             serde_json::json!({
                 "host": "reviews.default.svc.cluster.local",
                 "port": {"name": "http"}
             }),
         );
+        vs_default.spec["hosts"] = serde_json::json!(["reviews-default.example.com"]);
         let mut vs_prod = virtual_service_with_destination(
             "reviews-prod",
             serde_json::json!({
@@ -21469,6 +21564,7 @@ extensionProviders:
                 "port": {"name": "http"}
             }),
         );
+        vs_prod.spec["hosts"] = serde_json::json!(["reviews-prod.example.com"]);
         // Cross-namespace destination admitted by a ReferenceGrant in `prod`
         // (issue #7499): VS in `default` pointing at a Service in `prod` —
         // must resolve to the prod port number.

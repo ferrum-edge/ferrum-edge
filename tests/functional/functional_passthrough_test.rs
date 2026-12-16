@@ -57,7 +57,7 @@ async fn start_tls_echo_server(listener: TcpListener, cert_pem: &str, key_pem: &
         .collect();
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let config = ServerConfig::builder()
         .with_no_client_auth()
@@ -585,7 +585,7 @@ upstreams: []
     let mut root_store = rustls::RootCertStore::empty();
     root_store.add_parsable_certificates(cert_chain);
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let client_config = rustls::ClientConfig::builder()
         .with_root_certificates(root_store)
         .with_no_client_auth();
@@ -1072,7 +1072,7 @@ async fn test_tcp_passthrough_rotates_before_forwarding_client_hello() {
         .collect::<Result<_, _>>()
         .unwrap();
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).unwrap();
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add_parsable_certificates(certs.clone());
     let connector = tokio_rustls::TlsConnector::from(Arc::new(

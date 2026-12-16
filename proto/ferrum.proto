@@ -207,6 +207,16 @@ message MeshSubscribeRequest {
   // peer that only sends `service_waypoint_http_routes = true` never receives
   // unknown JSON fields under `deny_unknown_fields`.
   bool service_waypoint_l7_termination = 12;
+  // True when this subscriber is a Sidecar or Ambient data plane whose
+  // outbound routes to a Service of another namespace claim only
+  // namespace-qualified hosts (issue #7859). The CP then carries, beside each
+  // Service a Sidecar egress scope admits from another namespace, the
+  // workloads that back it, so the subscriber can route to it. Absent/false
+  // (an older peer, or a gateway / waypoint topology) keeps the
+  // namespace-local workload view: an older peer would otherwise claim the
+  // bare short name for that Service too and could capture traffic meant for
+  // a same-named Service of its own namespace.
+  bool egress_admitted_workload_import = 13;
 }
 
 // A MeshSubscribe response frame.

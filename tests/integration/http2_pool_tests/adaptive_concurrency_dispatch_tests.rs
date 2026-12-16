@@ -41,7 +41,7 @@ struct DispatchGateway {
 
 impl DispatchGateway {
     async fn start(config: GatewayConfig, probe: Option<Arc<dyn Plugin>>) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let http = reserve_port().await.expect("HTTP reservation");
         let (https, udp) = reserve_colocated_tcp_udp()
             .await

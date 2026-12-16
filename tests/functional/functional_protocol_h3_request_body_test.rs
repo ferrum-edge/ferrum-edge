@@ -178,7 +178,7 @@ async fn h3_post_bytes(
     let port = parsed.port_u16().unwrap_or(443);
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let verifier = Arc::new(DangerousAcceptAnyServer);
     let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?

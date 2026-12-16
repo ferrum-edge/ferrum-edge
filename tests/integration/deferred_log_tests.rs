@@ -2120,6 +2120,154 @@ async fn deferred_grpc_terminal_without_trailer_status_is_unknown_with_empty_sum
     assert!(got.is_terminal_failure());
 }
 
+/// A gRPC context whose deferred terminal is classified as native gRPC.
+fn grpc_ctx() -> RequestContext {
+    let mut ctx = make_ctx();
+    ctx.metadata
+        .insert("request_protocol".to_string(), "grpc".to_string());
+    ctx
+}
+
+/// Issue #7826: a client that cancels a streaming RPC after the response head
+/// left no terminal status. The record is `CANCELLED` under the committed HTTP
+/// `200`, never the `UNKNOWN` of a stream that ended without trailers.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_grpc_terminal_after_client_disconnect_is_cancelled() {
+    for outcome in [
+        BodyOutcome::client_disconnect(64),
+        BodyOutcome::error(ErrorClass::ClientDisconnect, 64, true),
+    ] {
+        let (plugin, captured) = CapturingPlugin::new();
+        let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+        let logger =
+            DeferredTransactionLogger::new(make_summary_with_status(200), plugins, grpc_ctx());
+        logger.fire(outcome);
+
+        let captures = wait_for_captures(&captured, 1).await;
+        assert_eq!(captures.len(), 1);
+        let got = &captures[0];
+        assert!(got.client_disconnected);
+        assert_eq!(got.response_status_code, 200, "the committed status stands");
+        assert_eq!(
+            got.metadata.get("grpc_status").map(String::as_str),
+            Some("1"),
+            "a client-cancelled RPC is CANCELLED, never a fallback UNKNOWN"
+        );
+        assert_eq!(got.grpc_status(), Some(1));
+    }
+}
+
+/// A status already on the wire still wins over the cancellation: a
+/// Trailers-Only header status, a backend trailer, or a gateway terminal.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_grpc_client_disconnect_keeps_a_status_already_recorded() {
+    let (plugin, captured) = CapturingPlugin::new();
+    let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+    let mut ctx = grpc_ctx();
+    ctx.metadata
+        .insert("grpc_status".to_string(), "5".to_string());
+    let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, ctx);
+    logger.fire(BodyOutcome::client_disconnect(0));
+    let captures = wait_for_captures(&captured, 1).await;
+    assert_eq!(
+        captures[0].metadata.get("grpc_status").map(String::as_str),
+        Some("5")
+    );
+
+    let (plugin, captured) = CapturingPlugin::new();
+    let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+    let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, grpc_ctx());
+    logger.fire(
+        BodyOutcome::error(ErrorClass::ClientDisconnect, 0, true).with_grpc_status(Some(
+            ferrum_edge::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+        )),
+    );
+    let captures = wait_for_captures(&captured, 1).await;
+    assert_eq!(
+        captures[0].metadata.get("grpc_status").map(String::as_str),
+        Some("4")
+    );
+}
+
+/// A gRPC stream that failed while the client was still connected keeps the
+/// `UNKNOWN` fallback.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_grpc_backend_failure_without_status_stays_unknown() {
+    let (plugin, captured) = CapturingPlugin::new();
+    let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+    let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, grpc_ctx());
+    logger.fire(BodyOutcome::error(ErrorClass::ConnectionClosed, 10, false));
+    let captures = wait_for_captures(&captured, 1).await;
+    assert!(!captures[0].client_disconnected);
+    assert_eq!(
+        captures[0].metadata.get("grpc_status").map(String::as_str),
+        Some("2")
+    );
+}
+
+/// An authorization lifetime that ended a gRPC stream hyper dropped before its
+/// terminal poll is the gateway's `UNAUTHENTICATED`, never the client's
+/// cancellation; on a non-gRPC stream it adds no gRPC status at all.
+#[tokio::test(flavor = "multi_thread")]
+async fn deferred_authorization_expiry_without_status_is_unauthenticated_for_grpc_only() {
+    use ferrum_edge::proxy::auth_lifetime::StreamAuthTermination;
+    for (ctx, expected) in [(grpc_ctx(), Some("16")), (make_ctx(), None)] {
+        let (plugin, captured) = CapturingPlugin::new();
+        let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+        let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, ctx);
+        logger.fire(
+            BodyOutcome::client_disconnect(8)
+                .with_authorization_termination(Some(StreamAuthTermination::CredentialExpired)),
+        );
+        let captures = wait_for_captures(&captured, 1).await;
+        assert_eq!(
+            captures[0].metadata.get("grpc_status").map(String::as_str),
+            expected
+        );
+    }
+}
+
+/// The HTTP/1.1 and HTTP/2 path end to end (issue #7826): hyper drops the
+/// response body of a streaming RPC after it started sending it, which is how
+/// a client's `RST_STREAM(CANCEL)` reaches the gateway, with the request
+/// already half-closed or still open alike.
+#[tokio::test(flavor = "multi_thread")]
+async fn grpc_body_dropped_mid_stream_logs_cancelled() {
+    use futures_util::StreamExt as _;
+    use futures_util::stream;
+    use http_body_util::{BodyExt, StreamBody};
+
+    let (plugin, captured) = CapturingPlugin::new();
+    let plugins: Arc<Vec<Arc<dyn Plugin>>> = Arc::new(vec![Arc::new(plugin)]);
+    let logger = DeferredTransactionLogger::new(make_summary_with_status(200), plugins, grpc_ctx());
+
+    let source = stream::once(async {
+        Ok::<_, ProxyBodyError>(Frame::data(Bytes::from_static(b"\0\0\0\0\x05hello")))
+    })
+    .chain(stream::pending());
+    let mut body =
+        proxy_body_streaming_for_test(Box::pin(StreamBody::new(source))).with_logger(logger);
+    let first = body
+        .frame()
+        .await
+        .expect("the first message is streamed")
+        .expect("the first message is readable");
+    assert!(first.is_data());
+    drop(body);
+
+    let captures = wait_for_captures(&captured, 1).await;
+    assert_eq!(captures.len(), 1);
+    let got = &captures[0];
+    assert!(got.client_disconnected);
+    assert_eq!(got.body_error_class, Some(ErrorClass::ClientDisconnect));
+    assert_eq!(got.response_status_code, 200);
+    assert_eq!(
+        got.metadata.get("grpc_status").map(String::as_str),
+        Some("1"),
+        "a streaming RPC the client cancelled after headers is CANCELLED"
+    );
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn deferred_terminal_without_grpc_classification_leaves_status_unstamped() {
     let (plugin, captured) = CapturingPlugin::new();

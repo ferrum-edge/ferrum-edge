@@ -351,6 +351,10 @@ Use `backend_scheme: dtls` to encrypt UDP datagrams to the backend using DTLS 1.
 
 DTLS uses the same `backend_tls_*` proxy fields as TCP TLS:
 
+Ferrum's DTLS client does not offer DTLS-SRTP (`use_srtp`), so it interoperates
+with DTLS servers that have no SRTP profiles configured (pion/dtls, wolfSSL),
+and it rejects a server that selects an SRTP profile anyway.
+
 When DTLS client authentication is configured, `backend_tls_client_cert_path`
 may likewise be a leaf-first PEM bundle; Ferrum sends the full chain. Backend
 server verification consumes the complete chain presented by the peer, so a

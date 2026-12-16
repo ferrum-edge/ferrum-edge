@@ -604,3 +604,62 @@ fn max_unvalidated_handshakes_flows_from_env_config() {
     });
     assert_eq!(config.max_unvalidated_handshakes, 0);
 }
+
+/// Backend QUIC connections send keep-alive PINGs (issue #7856): QUIC's idle
+/// timer runs on packets, not open streams, so a connection whose only stream
+/// waits for a slow response head or the next SSE event would otherwise be
+/// closed as idle whatever `backend_read_timeout_ms` allows. The interval is a
+/// third of the idle timeout, capped so a backend that negotiates a shorter
+/// idle timeout is still kept alive.
+#[test]
+fn backend_transport_params_keep_connections_alive_below_the_idle_timeout() {
+    use ferrum_edge::http3::config::{
+        H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL, H3BackendTransportParams,
+    };
+
+    let params_for = |idle_seconds: u64| {
+        H3BackendTransportParams::resolve(&Http3ServerConfig::from_env_config(&EnvConfig {
+            http3_idle_timeout: idle_seconds,
+            ..Default::default()
+        }))
+        .expect("resolvable parameters")
+        .keep_alive_interval
+    };
+
+    assert_eq!(H3_BACKEND_KEEP_ALIVE_MAX_INTERVAL, Duration::from_secs(5));
+    // Default 30 s idle timeout: a third is 10 s, capped at 5 s.
+    assert_eq!(params_for(30), Duration::from_secs(5));
+    assert_eq!(params_for(120), Duration::from_secs(5));
+    // A short idle timeout keeps the one-third ratio.
+    assert_eq!(params_for(9), Duration::from_secs(3));
+    assert_eq!(params_for(1), Duration::from_secs(1) / 3);
+    // `0` disables our idle timer, but the backend may run its own.
+    assert_eq!(params_for(0), Duration::from_secs(5));
+    for idle_seconds in [1, 9, 30, 120] {
+        assert!(
+            params_for(idle_seconds) < Duration::from_secs(idle_seconds),
+            "the keep-alive must fire before a {idle_seconds} s idle timeout"
+        );
+    }
+}
+
+/// The keep-alive is installed on the transport config the backend pools dial
+/// with (issue #7856).
+#[test]
+fn backend_transport_config_installs_the_keep_alive_interval() {
+    use ferrum_edge::http3::config::build_backend_transport_config;
+
+    for (idle_seconds, expected) in [(30, "Some(5s)"), (9, "Some(3s)"), (0, "Some(5s)")] {
+        let config = Http3ServerConfig::from_env_config(&EnvConfig {
+            http3_idle_timeout: idle_seconds,
+            ..Default::default()
+        });
+        let transport =
+            build_backend_transport_config(&config).expect("buildable transport config");
+        let rendered = format!("{transport:?}");
+        assert!(
+            rendered.contains(&format!("keep_alive_interval: {expected}")),
+            "idle {idle_seconds} s: backend keep-alive missing: {rendered}"
+        );
+    }
+}

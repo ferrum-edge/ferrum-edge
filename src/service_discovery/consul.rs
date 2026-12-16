@@ -178,7 +178,7 @@ impl super::ServiceDiscoverer for ConsulDiscoverer {
 
         // Add ACL token if configured
         if let Some(ref token) = self.token {
-            request = request.header("X-Consul-Token", token);
+            request = request.header("X-Consul-Token", token.as_bytes());
         }
 
         let response = request.send().await?;

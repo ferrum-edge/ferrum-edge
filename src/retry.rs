@@ -65,6 +65,19 @@ pub enum ErrorClass {
     GatewayBufferCapacity,
     /// Request body exceeded the configured maximum size.
     RequestBodyTooLarge,
+    /// Request header section exceeded the backend's advertised field-section
+    /// limit (HTTP/3 `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2), so
+    /// the client stack refused to send the request before any bytes reached
+    /// the backend.
+    ///
+    /// Client-caused refusal: answered HTTP `431 Request Header Fields Too
+    /// Large` (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`), grouped with
+    /// the `client_side_no_backend_signal` classes so it trips no circuit
+    /// breaker, dings no passive health, penalizes no load-balancer sample,
+    /// shrinks no adaptive-concurrency permit, and never downgrades the cached
+    /// HTTP/3 capability. Non-retryable so a different target is never dialed
+    /// for a request the client oversized.
+    RequestHeaderTooLarge,
     /// Could not acquire or create an HTTP client from the connection pool.
     /// Also the reqwest/H1 mapping of hyper `is_canceled` (the request was
     /// never dispatched; issue #3578 / #4406).
@@ -161,6 +174,7 @@ impl ErrorClass {
             Self::ResponseBodyTooLarge => "response_body_too_large",
             Self::GatewayBufferCapacity => "gateway_buffer_capacity",
             Self::RequestBodyTooLarge => "request_body_too_large",
+            Self::RequestHeaderTooLarge => "request_header_too_large",
             Self::ConnectionPoolError => "connection_pool_error",
             Self::PortExhaustion => "port_exhaustion",
             Self::GracefulRemoteClose => "graceful_remote_close",
@@ -189,6 +203,7 @@ impl ErrorClass {
         Self::ResponseBodyTooLarge,
         Self::GatewayBufferCapacity,
         Self::RequestBodyTooLarge,
+        Self::RequestHeaderTooLarge,
         Self::ConnectionPoolError,
         Self::PortExhaustion,
         Self::GracefulRemoteClose,
@@ -266,14 +281,14 @@ pub const HTTP_METRICS_GATEWAY_ERROR_CLASSES: &[&str] = &[
 
 /// Closed `ferrum_requests_total{error_class}` vocabulary.
 ///
-/// Cardinality bound: **25** = [`ErrorClass::ALL`] (19) plus the six
+/// Cardinality bound: **26** = [`ErrorClass::ALL`] (20) plus the six
 /// tokens in [`HTTP_METRICS_GATEWAY_ERROR_CLASSES`].
 /// Values are compiled-in `&'static str` only — never an error message,
 /// never a client- or backend-influenced string. `X-Gateway-Error` stays
 /// on the coarser nine-token [`HTTP_OBSERVABILITY_ERROR_CLASSES`] set;
 /// map each granular class to its header token with
 /// [`x_gateway_error_token_for_class`].
-pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 25;
+pub const HTTP_METRICS_ERROR_CLASS_BOUND: usize = 26;
 
 /// Map a backend-path HTTP status plus the pre-wire flag onto the closed
 /// `X-Gateway-Error` vocabulary. `None` for non-5xx without a connection
@@ -360,7 +375,7 @@ pub fn intern_http_metrics_error_class(value: &str) -> Option<&'static str> {
 /// HTTP `ferrum_requests_total{error_class}` label for one transaction.
 ///
 /// Closed set: [`ErrorClass::ALL`] (`as_str`) plus the six gateway-authored
-/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (25).
+/// tokens. Cardinality bound: [`HTTP_METRICS_ERROR_CLASS_BOUND`] (26).
 ///
 /// When an [`ErrorClass`] is present on a 5xx, the label is that class's
 /// `as_str` so `dns_lookup_error` stays distinguishable from
@@ -420,10 +435,10 @@ pub fn http_log_error_class(error_class: Option<ErrorClass>) -> Option<&'static 
 /// landed as `ProtocolError` with `connection_error=false`.
 ///
 /// Borderline classes:
-/// - `RequestBodyTooLarge` / `ResponseBodyTooLarge` — gateway-side policy
-///   rejections; not connect failures. Classified as "reached wire" so the
-///   connect-failure retry does NOT fire (the request can't be salvaged by
-///   replaying it on a different backend).
+/// - `RequestBodyTooLarge` / `RequestHeaderTooLarge` / `ResponseBodyTooLarge` —
+///   gateway-side or client-refusal size rejections; not connect failures.
+///   Classified as "reached wire" so the connect-failure retry does NOT fire
+///   (the request can't be salvaged by replaying it on a different backend).
 /// - `DispatchPolicyRejected` — gateway-side dispatch policy failed before a
 ///   backend dial. It did not literally reach the backend wire, but it is
 ///   intentionally grouped with post-wire/gateway-policy classes so retries
@@ -465,7 +480,11 @@ pub fn request_reached_wire(error_class: ErrorClass) -> bool {
 /// backend_error`, issue #7645).
 #[inline]
 pub fn transport_failure_reached_wire(error_class: ErrorClass) -> bool {
-    request_reached_wire(error_class) && !matches!(error_class, ErrorClass::DispatchPolicyRejected)
+    request_reached_wire(error_class)
+        && !matches!(
+            error_class,
+            ErrorClass::DispatchPolicyRejected | ErrorClass::RequestHeaderTooLarge
+        )
 }
 
 /// Stable short label for an `ErrorClass`, used as the `error_kind` field on
@@ -489,6 +508,7 @@ pub fn error_class_log_kind(class: ErrorClass) -> &'static str {
         ErrorClass::ConnectionPoolError => "pool_error",
         ErrorClass::ClientDisconnect => "client_disconnect",
         ErrorClass::RequestBodyTooLarge => "request_body_too_large",
+        ErrorClass::RequestHeaderTooLarge => "request_header_too_large",
         ErrorClass::ResponseBodyTooLarge => "response_body_too_large",
         ErrorClass::GatewayBufferCapacity => "gateway_buffer_capacity",
         ErrorClass::GracefulRemoteClose => "graceful_remote_close",
@@ -588,6 +608,28 @@ fn classify_stream_setup_kind(kind: crate::proxy::stream_error::StreamSetupKind)
     }
 }
 
+/// Whether a gRPC dispatch error is a backend egress-policy denial: the
+/// gateway refused the resolved or overridden address, so no backend was
+/// dialed and the failure is neither connect-class nor charged to backend
+/// health.
+///
+/// Typed, never textual (issue #7811): the creator path carries the
+/// [`crate::dns::EgressPolicyDenied`] marker as its source, and a coalesced
+/// waiter carries the creator's captured `DispatchPolicyRejected` class. The
+/// gRPC retry and circuit-breaker guards use this instead of matching the
+/// error message, which can embed backend-supplied text.
+pub fn grpc_error_is_egress_policy_denial(e: &crate::proxy::grpc_proxy::GrpcProxyError) -> bool {
+    use crate::proxy::grpc_proxy::GrpcProxyError;
+    if let GrpcProxyError::BackendUnavailable {
+        source: Some(src), ..
+    } = e
+        && let Some(shared) = src.downcast_ref::<crate::pool::SharedPoolCreateError>()
+    {
+        return shared.error_class() == ErrorClass::DispatchPolicyRejected;
+    }
+    crate::dns::error_chain_is_egress_policy_denial(e)
+}
+
 /// Classify a gRPC proxy error into an `ErrorClass`.
 ///
 /// **Typed-kind first.** `BackendUnavailable` carries a
@@ -619,12 +661,15 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
 
     // A DnsCacheResolver egress-policy denial (a gRPC backend hostname or
     // dns_override that resolves — or rebinds — to a blocked IP) surfaces as a
-    // BackendUnavailable{DnsResolution} whose message carries "...denied by
-    // backend egress policy...". Classify it as the non-retryable, backend-
-    // health-neutral DispatchPolicyRejected before the DnsResolution kind below
-    // maps it to DnsLookupError (which the retry loop would replay and charge to
-    // backend health even though no backend was dialed).
-    if format!("{e:?}").contains("egress policy") {
+    // BackendUnavailable{DnsResolution} carrying the typed
+    // `dns::EgressPolicyDenied` marker as its source. Classify it as the
+    // non-retryable, backend-health-neutral DispatchPolicyRejected before the
+    // DnsResolution kind below maps it to DnsLookupError (which the retry loop
+    // would replay and charge to backend health even though no backend was
+    // dialed). The marker is a type, never error text: a backend's GOAWAY debug
+    // data appears in the formatted chain and must not be able to claim this
+    // class (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(e) {
         return ErrorClass::DispatchPolicyRejected;
     }
 
@@ -705,6 +750,7 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
             }
         }
         GrpcProxyError::ResourceExhausted(_) => ErrorClass::RequestError,
+        GrpcProxyError::InvalidArgument(_) => ErrorClass::RequestError,
         GrpcProxyError::ResponseTooLarge(_) => ErrorClass::ResponseBodyTooLarge,
         // Gateway-local retention capacity, not a backend fault — see
         // `crate::proxy::response_buffer_budget`.
@@ -1266,16 +1312,11 @@ fn classify_substring_fallback(
     {
         return Some(ErrorClass::PortExhaustion);
     }
-    // Gateway-side egress-policy rejection (e.g. a literal-IP WebSocket backend
-    // blocked before any dial). This is a distinct, non-retryable, backend-
-    // health-neutral dispatch class — not a connect/DNS/TLS transport failure.
-    if error_str.contains("egress policy") {
-        return Some(ErrorClass::DispatchPolicyRejected);
-    }
     // Gateway-side refusal of a resolved backend TLS SNI override the WebSocket
     // transport cannot carry (issue #2416): the dial never happened, so it is
-    // the same non-retryable, backend-health-neutral dispatch class as the
-    // egress denial above. Anchored BEFORE the certificate/TLS tokens, which
+    // the same non-retryable, backend-health-neutral dispatch class as an
+    // egress denial (which `classify_boxed_with_phase` reads from its typed
+    // marker before this fallback). Anchored BEFORE the certificate/TLS tokens, which
     // would otherwise misreport it as a handshake failure the backend caused.
     if error_str.contains(WS_BACKEND_TLS_SNI_UNSUPPORTED) {
         return Some(ErrorClass::DispatchPolicyRejected);
@@ -1444,6 +1485,13 @@ fn classify_boxed_with_phase(
     if crate::backend_conn_limit::is_backend_connection_limit_error(plain) {
         return ErrorClass::BackendConnectionLimit;
     }
+    // Gateway-side egress-policy rejection (a literal-IP WebSocket backend
+    // blocked before any dial, a denied resolve or `dns_override`). A distinct,
+    // non-retryable, backend-health-neutral dispatch class, read from the typed
+    // `dns::EgressPolicyDenied` marker and never from error text (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(plain) {
+        return ErrorClass::DispatchPolicyRejected;
+    }
     if let Some(class) = classify_typed_chain(Some(e), phase_is_connect) {
         return class;
     }
@@ -1544,7 +1592,8 @@ pub(crate) fn error_chain_is_protocol_nack(e: &(dyn StdError + 'static)) -> bool
 ///    connector (see `docs/error_classification.md`).
 ///
 /// **Order:**
-/// 1. Egress-policy denial (gateway-side, backend-health-neutral).
+/// 1. Egress-policy denial (gateway-side, backend-health-neutral), from the
+///    typed `dns::EgressPolicyDenied` marker in the source chain.
 /// 2. `is_connect()` branch — pre-wire by construction:
 ///    - Port-exhaustion typed walk via [`is_port_exhaustion`]. Deliberately
 ///      INSIDE this branch: `PortExhaustion` is pre-wire, and only a dial can
@@ -1566,14 +1615,15 @@ pub(crate) fn error_chain_is_protocol_nack(e: &(dyn StdError + 'static)) -> bool
 /// 6. HTTP/2 protocol-error substring fallback (`h2` / `GOAWAY` / `RESET_STREAM`).
 pub fn classify_reqwest_error(e: &reqwest::Error) -> ErrorClass {
     // A DnsCacheResolver egress-policy denial (a hostname that resolves — or
-    // rebinds — to a blocked IP) surfaces as a connect-phase io error carrying
-    // "...denied by backend egress policy...". Classify it as the non-retryable,
-    // backend-health-neutral DispatchPolicyRejected BEFORE the is_connect()
-    // typed/DNS fallback mislabels it (DnsLookupError / ConnectionRefused),
-    // which would retry it under retry_on_connect_failure and charge passive
-    // health / the circuit breaker as a connect-class failure. Error-path only,
-    // so the formatting cost is irrelevant.
-    if format!("{e:?}").contains("egress policy") {
+    // rebinds — to a blocked IP) surfaces as a connect-phase io error whose
+    // payload is the typed `dns::EgressPolicyDenied` marker. Classify it as the
+    // non-retryable, backend-health-neutral DispatchPolicyRejected BEFORE the
+    // is_connect() typed/DNS fallback mislabels it (DnsLookupError /
+    // ConnectionRefused), which would retry it under retry_on_connect_failure
+    // and charge passive health / the circuit breaker as a connect-class
+    // failure. Never matched on text: the formatted chain of a post-connect
+    // error carries the backend's GOAWAY debug data (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(e) {
         return ErrorClass::DispatchPolicyRejected;
     }
 
@@ -2016,6 +2066,7 @@ pub fn should_retry(
             ErrorClass::ClientDisconnect
                 | ErrorClass::DispatchPolicyRejected
                 | ErrorClass::RequestBodyTooLarge
+                | ErrorClass::RequestHeaderTooLarge
                 | ErrorClass::ResponseBodyTooLarge
                 // Retrying would contend for the same process-global retained
                 // -body budget on the next upstream, so a retry can only
@@ -2165,6 +2216,7 @@ mod tests {
             ErrorClass::ReadWriteTimeout,
             ErrorClass::ProtocolError,
             ErrorClass::RequestBodyTooLarge,
+            ErrorClass::RequestHeaderTooLarge,
             ErrorClass::ResponseBodyTooLarge,
             ErrorClass::GatewayBufferCapacity,
             ErrorClass::ClientDisconnect,
@@ -2184,18 +2236,25 @@ mod tests {
     #[test]
     fn egress_policy_denial_classifies_as_dispatch_policy_rejected() {
         // A gateway-side egress-policy rejection (e.g. a denied literal-IP
-        // WebSocket backend) is surfaced as a boxed error whose message contains
-        // "egress policy". It must classify as the non-retryable, backend-health-
-        // neutral DispatchPolicyRejected class — NOT a connect/DNS/TLS transport
-        // failure that would replay under retry_on_connect_failure.
+        // WebSocket backend) is surfaced as a boxed typed
+        // `dns::EgressPolicyDenied`. It must classify as the non-retryable,
+        // backend-health-neutral DispatchPolicyRejected class — NOT a
+        // connect/DNS/TLS transport failure that would replay under
+        // retry_on_connect_failure.
+        let message = "backend egress policy denied literal-IP WebSocket backend \
+             169.254.169.254: link-local / cloud metadata range";
         let err: Box<dyn std::error::Error + Send + Sync> =
-            "backend egress policy denied literal-IP WebSocket backend 169.254.169.254: \
-             link-local / cloud metadata range"
-                .into();
+            Box::new(crate::dns::EgressPolicyDenied::new(message));
         let class = super::classify_boxed_setup_error(err.as_ref());
         assert_eq!(class, ErrorClass::DispatchPolicyRejected);
         // request_reached_wire == true → ws_is_pre_wire == false → no retry.
         assert!(request_reached_wire(class));
+        // The same wording as plain text is not a denial (issue #7811).
+        let untyped: Box<dyn std::error::Error + Send + Sync> = message.into();
+        assert_ne!(
+            super::classify_boxed_setup_error(untyped.as_ref()),
+            ErrorClass::DispatchPolicyRejected
+        );
     }
 
     #[test]

@@ -332,7 +332,7 @@ fn dns_cache() -> DnsCache {
 /// TLS build queue work.
 #[tokio::test]
 async fn h2_and_grpc_pools_refuse_before_resolving_or_building() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut refused = refused_proxy("refused-pools");
     refused.backend_host = "unresolvable.refusal.invalid".to_string();
 
@@ -373,7 +373,7 @@ async fn h2_and_grpc_pools_refuse_before_resolving_or_building() {
 
 #[tokio::test]
 async fn reqwest_h3_and_websocket_entry_points_refuse_without_caching() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let pool = ConnectionPool::new(
         PoolConfig::default(),
         ferrum_edge::config::EnvConfig::default(),

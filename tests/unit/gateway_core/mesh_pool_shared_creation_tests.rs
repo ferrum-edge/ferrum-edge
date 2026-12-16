@@ -318,6 +318,7 @@ fn clone_for_broadcast_preserves_the_creators_typed_classification() {
         HbonePoolError::DnsLookup {
             host: "orders.default.svc.cluster.local".to_string(),
             message: "no records".to_string(),
+            egress_policy_denied: false,
         },
         HbonePoolError::ConnectTimeout {
             addr: "10.0.0.7:15008".to_string(),

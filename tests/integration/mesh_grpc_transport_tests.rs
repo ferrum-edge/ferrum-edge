@@ -87,8 +87,7 @@ const APP_PORT: u16 = 9080;
 
 fn init_crypto_provider() {
     // Installing twice across tests in one binary is expected; ignore the error.
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn synthetic_root(td: &TrustDomain) -> (Vec<u8>, String, String) {

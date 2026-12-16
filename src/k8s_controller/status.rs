@@ -2641,6 +2641,13 @@ fn suffix_is_within(hostname: &str, suffix: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
+/// Route kinds whose only predicate is the listener itself (`UDPRoute`,
+/// `TCPRoute`): two of them on one listener are arbitrated oldest-wins and the
+/// newer one stays attached but unprogrammed (issue #8052 for `TCPRoute`).
+fn listener_exclusive_route_kind(kind: &str) -> bool {
+    matches!(kind, "UDPRoute" | "TCPRoute")
+}
+
 fn route_conflict_message(conflict: &GatewayApiRouteConflict) -> String {
     // Gateway API v1.5.1 forbids merging between HTTPRoutes and GRPCRoutes on a
     // shared listener. With listener-aware route representation the rejection is
@@ -2664,13 +2671,16 @@ fn route_conflict_message(conflict: &GatewayApiRouteConflict) -> String {
             conflict.winner.name
         );
     }
-    if conflict.loser.kind == "UDPRoute" {
-        // UDPRoute same-listener arbitration suppresses traffic ownership only:
-        // the loser stays Accepted (attached) under the upstream multiple-route
-        // attachment contract, while Programmed/Conflicted carry non-effective
-        // ownership. Do not phrase this as an Accepted rejection.
+    if listener_exclusive_route_kind(&conflict.loser.kind) {
+        // UDPRoute / TCPRoute same-listener arbitration suppresses traffic
+        // ownership only: the loser stays Accepted (attached) under the
+        // upstream multiple-route attachment contract, while
+        // Programmed/Conflicted carry non-effective ownership. Do not phrase
+        // this as an Accepted rejection.
+        let kind = conflict.loser.kind.as_str();
+        let transport = if kind == "TCPRoute" { "TCP" } else { "UDP" };
         return format!(
-            "Ferrum did not program this UDPRoute on parent={} because another UDPRoute already owns effective traffic on the same UDP listener ({}); winner is {}/{}",
+            "Ferrum did not program this {kind} on parent={} because another {kind} already owns effective traffic on the same {transport} listener ({}); winner is {}/{}",
             conflict.key.parent_ref,
             conflict.key.listen_path,
             conflict.winner.namespace,
@@ -2930,8 +2940,9 @@ fn route_status(
         let parent_programming_conflicted =
             all_parent_matches_conflicted || all_parent_claims_refused;
         let conflict_rejects_acceptance = all_parent_claims_refused
-            || (all_parent_matches_conflicted && object.kind != "UDPRoute");
-        let udp_fully_shadowed = object.kind == "UDPRoute" && all_parent_matches_conflicted;
+            || (all_parent_matches_conflicted && !listener_exclusive_route_kind(&object.kind));
+        let udp_fully_shadowed =
+            listener_exclusive_route_kind(&object.kind) && all_parent_matches_conflicted;
         let conflict_message = parent_conflicts
             .first()
             .map(|conflict| route_conflict_message(conflict))

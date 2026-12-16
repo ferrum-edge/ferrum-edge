@@ -178,19 +178,250 @@ index 830c636..6dec4b3 100644
          match wait_next_event(next_wake) {
              Event::Udp(pkt) => dtls.handle_packet(&pkt)?,
 diff --git a/src/auto.rs b/src/auto.rs
-index e1ac4cc..5a51f26 100644
+index e1ac4cc..c0b2d99 100644
 --- a/src/auto.rs
 +++ b/src/auto.rs
-@@ -29,7 +29,7 @@ use crate::dtls13::message::SignatureAlgorithmsExtension;
+@@ -22,14 +22,16 @@ use arrayvec::ArrayVec;
+ 
+ use crate::buffer::Buf;
+ use crate::crypto::ActiveKeyExchange;
++use crate::dtls12::message::Cookie;
+ use crate::dtls13::message::KeyShareClientHello;
+ use crate::dtls13::message::KeyShareEntry;
+ use crate::dtls13::message::Random;
+ use crate::dtls13::message::SignatureAlgorithmsExtension;
  use crate::dtls13::message::SupportedGroupsExtension;
  use crate::dtls13::message::UseSrtpExtension;
++use crate::dtls13::message::{Extension, ExtensionType};
  use crate::types::NamedGroup;
 -use crate::{Config, DtlsCertificate, Error, Output, SeededRng};
 +use crate::{Config, DtlsCertificateChain, Error, Output, SeededRng};
  // Extension type constants
  const EXT_SUPPORTED_GROUPS: u16 = 0x000A;
  const EXT_EC_POINT_FORMATS: u16 = 0x000B;
-@@ -261,7 +261,7 @@ impl HybridClientHello {
+@@ -38,24 +40,31 @@ const EXT_USE_SRTP: u16 = 0x000E;
+ const EXT_PADDING: u16 = 0x0015;
+ const EXT_EXTENDED_MASTER_SECRET: u16 = 0x0017;
+ const EXT_SUPPORTED_VERSIONS: u16 = 0x002B;
++const EXT_COOKIE: u16 = 0x002C;
+ const EXT_KEY_SHARE: u16 = 0x0033;
+ const EXT_RENEGOTIATION_INFO: u16 = 0xFF01;
+ 
+ /// A self-contained hybrid ClientHello compatible with both DTLS 1.2 and 1.3.
+ ///
+-/// Holds the serialized bytes and crypto state needed to fork into either
++/// Holds the offer fields, serialized transcript and crypto state needed to fork into either
+ /// version's handshake once the server responds:
+ ///
+ /// - **DTLS 1.3 fork**: transcript bytes and ECDHE private key are injected
+ ///   into a `Client13` via `new_from_hybrid`.
+-/// - **DTLS 1.2 fork**: all state is discarded (HelloVerifyRequest clears
+-///   the transcript), and a fresh `Client12` is created.
++/// - **DTLS 1.2 fork**: random and transcript are injected into `Client12`.
++///   Both clients retain the offer for cookie retries.
+ pub(crate) struct HybridClientHello {
+     /// Client random used in the ClientHello.
+     pub random: Random,
+ 
+     /// ECDHE private key from the key_share extension.
+-    pub active_key_exchange: Box<dyn ActiveKeyExchange>,
++    pub active_key_exchange: Option<Box<dyn ActiveKeyExchange>>,
++
++    cipher_suites: ArrayVec<u16, 16>,
++    cookie: Cookie,
++    extensions: ArrayVec<Extension, 10>,
++    extension_data: Buf,
++    mtu: usize,
+ 
+     /// TLS-style transcript bytes: msg_type(1) + length(3) + CH body.
+     /// Does not include DTLS message_seq/fragment_offset/fragment_length.
+@@ -89,21 +98,6 @@ impl HybridClientHello {
+             .start_exchange(kx_buf)
+             .map_err(|e| Error::CryptoError(format!("Failed to start key exchange: {}", e)))?;
+ 
+-        // ---- Build the ClientHello body ----
+-        let mut ch_body = Buf::new();
+-
+-        // legacy_version: DTLS 1.2
+-        ch_body.extend_from_slice(&0xFEFDu16.to_be_bytes());
+-
+-        // random
+-        random.serialize(&mut ch_body);
+-
+-        // legacy_session_id: empty
+-        ch_body.push(0);
+-
+-        // legacy_cookie: empty (DTLS 1.3 requires zero-length)
+-        ch_body.push(0);
+-
+         // cipher_suites: 1.3 suites first, then non-PSK DTLS 1.2 suites.
+         // The DTLS 1.2 fallback (`Client12::new_from_hybrid`) is
+         // certificate-auth only and cannot complete a PSK suite.
+@@ -117,15 +111,6 @@ impl HybridClientHello {
+         {
+             suites.push(cs.suite().as_u16());
+         }
+-        ch_body.extend_from_slice(&((suites.len() * 2) as u16).to_be_bytes());
+-        for &suite in &suites {
+-            ch_body.extend_from_slice(&suite.to_be_bytes());
+-        }
+-
+-        // compression_methods: [null]
+-        ch_body.push(1);
+-        ch_body.push(0);
+-
+         // ---- Extensions ----
+         // Build extension data into a separate buffer, then write the
+         // extensions_length + extension entries into ch_body.
+@@ -189,33 +174,25 @@ impl HybridClientHello {
+         ext_buf.push(0); // renegotiated_connection length = 0
+         ext_entries.push((EXT_RENEGOTIATION_INFO, start, ext_buf.len()));
+ 
+-        // 9. padding: fill to MTU
+-        let record_header = 13usize;
+-        let handshake_header = 12usize;
+-        let body_so_far = ch_body.len()
+-            + 2 // extensions_length field
+-            + ext_entries.iter().map(|(_, s, e)| 4 + (e - s)).sum::<usize>();
+-        let total_so_far = record_header + handshake_header + body_so_far;
+-        let deficit = config.mtu().saturating_sub(total_so_far);
+-        if deficit >= 4 {
+-            let pad_data_len = deficit - 4; // 4 = type(2) + len(2)
+-            let start = ext_buf.len();
+-            for _ in 0..pad_data_len {
+-                ext_buf.push(0);
+-            }
+-            ext_entries.push((EXT_PADDING, start, ext_buf.len()));
+-        }
+-
+-        // Write extensions into ch_body
+-        let ext_total_len: usize = ext_entries.iter().map(|(_, s, e)| 4 + (e - s)).sum();
+-        ch_body.extend_from_slice(&(ext_total_len as u16).to_be_bytes());
+-        for &(ext_type, start, end) in &ext_entries {
+-            ch_body.extend_from_slice(&ext_type.to_be_bytes());
+-            ch_body.extend_from_slice(&((end - start) as u16).to_be_bytes());
+-            if end > start {
+-                ch_body.extend_from_slice(&ext_buf[start..end]);
+-            }
+-        }
++        let mut hello = HybridClientHello {
++            random,
++            active_key_exchange: Some(key_exchange),
++            cipher_suites: suites,
++            cookie: Cookie::empty(),
++            extensions: ext_entries
++                .into_iter()
++                .map(|(kind, start, end)| Extension {
++                    extension_type: ExtensionType::from_u16(kind),
++                    extension_data_range: start..end,
++                })
++                .collect(),
++            extension_data: ext_buf,
++            mtu: config.mtu(),
++            transcript_bytes: Buf::new(),
++            handshake_fragment: Buf::new(),
++        };
++        let mut ch_body = Buf::new();
++        hello.serialize(&mut ch_body);
+ 
+         // ---- Build transcript bytes: msg_type(1) + length(3) + body ----
+         let mut transcript_bytes = Buf::new();
+@@ -234,12 +211,88 @@ impl HybridClientHello {
+         handshake_fragment.extend_from_slice(&body_len.to_be_bytes()[1..]); // fragment_length (3 bytes)
+         handshake_fragment.extend_from_slice(&ch_body);
+ 
+-        Ok(HybridClientHello {
+-            random,
+-            active_key_exchange: key_exchange,
+-            transcript_bytes,
+-            handshake_fragment,
+-        })
++        hello.transcript_bytes = transcript_bytes;
++        hello.handshake_fragment = handshake_fragment;
++        Ok(hello)
++    }
++
++    /// Apply an HVR cookie after the server has selected DTLS 1.2.
++    pub fn set_legacy_cookie(&mut self, cookie: Cookie) {
++        self.cookie = cookie;
++        // DTLS 1.3 requires an empty legacy cookie, so stop advertising it.
++        self.extensions.retain(|ext| {
++            ext.extension_type != ExtensionType::SupportedVersions
++                && ext.extension_type != ExtensionType::KeyShare
++        });
++    }
++
++    /// Apply an HRR cookie, including its existing u16 length prefix.
++    pub fn set_retry_cookie(&mut self, cookie: &[u8]) {
++        self.set_extension(EXT_COOKIE, |data| data.extend_from_slice(cookie));
++    }
++
++    /// Replace the public key share when HRR selects a different group.
++    pub fn set_key_share(&mut self, group: NamedGroup, public_key: &[u8]) {
++        self.set_extension(EXT_KEY_SHARE, |data| {
++            let mut entries = ArrayVec::new();
++            entries.push(KeyShareEntry {
++                group,
++                key_exchange_range: 0..public_key.len(),
++            });
++            KeyShareClientHello { entries }.serialize(public_key, data);
++        });
++    }
++
++    fn set_extension(&mut self, kind: u16, write: impl FnOnce(&mut Buf)) {
++        let start = self.extension_data.len();
++        write(&mut self.extension_data);
++        let entry = Extension {
++            extension_type: ExtensionType::from_u16(kind),
++            extension_data_range: start..self.extension_data.len(),
++        };
++        if let Some(existing) = self
++            .extensions
++            .iter_mut()
++            .find(|ext| ext.extension_type == entry.extension_type)
++        {
++            *existing = entry;
++        } else {
++            self.extensions.push(entry);
++        }
++    }
++
++    /// Serialize the retained offer, adjusting padding for the current cookie/share.
++    pub fn serialize(&self, body: &mut Buf) {
++        let start = body.len();
++        body.extend_from_slice(&0xFEFDu16.to_be_bytes());
++        self.random.serialize(body);
++        body.push(0); // empty session ID
++        body.push(self.cookie.len() as u8);
++        body.extend_from_slice(&self.cookie);
++        body.extend_from_slice(&((self.cipher_suites.len() * 2) as u16).to_be_bytes());
++        for suite in &self.cipher_suites {
++            body.extend_from_slice(&suite.to_be_bytes());
++        }
++        body.extend_from_slice(&[1, 0]); // null compression
++
++        let extensions_len: usize = self
++            .extensions
++            .iter()
++            .map(|ext| 4 + ext.extension_data_range.len())
++            .sum();
++        let deficit = self
++            .mtu
++            .saturating_sub(25 + body.len() - start + 2 + extensions_len);
++        let padding = if deficit >= 4 { deficit } else { 0 };
++        body.extend_from_slice(&((extensions_len + padding) as u16).to_be_bytes());
++        for ext in &self.extensions {
++            ext.serialize(&self.extension_data, body);
++        }
++        if padding > 0 {
++            body.extend_from_slice(&EXT_PADDING.to_be_bytes());
++            body.extend_from_slice(&((padding - 4) as u16).to_be_bytes());
++            body.resize(body.len() + padding - 4, 0);
++        }
+     }
+ 
+     /// Build the full wire-format DTLSPlaintext record for the hybrid CH.
+@@ -261,7 +314,7 @@ impl HybridClientHello {
  pub(crate) struct ClientPending {
      hybrid: HybridClientHello,
      config: Arc<Config>,
@@ -199,7 +430,7 @@ index e1ac4cc..5a51f26 100644
      /// Pre-built wire packet (record header + handshake fragment).
      wire_packet: Buf,
      /// Whether the wire_packet hasn't been polled yet.
-@@ -277,7 +277,7 @@ pub(crate) struct ClientPending {
+@@ -277,7 +330,7 @@ pub(crate) struct ClientPending {
  impl ClientPending {
      pub fn new(
          config: Arc<Config>,
@@ -208,7 +439,7 @@ index e1ac4cc..5a51f26 100644
          now: Instant,
      ) -> Result<Self, Error> {
          let hybrid = HybridClientHello::new(&config)?;
-@@ -338,7 +338,14 @@ impl ClientPending {
+@@ -338,7 +391,14 @@ impl ClientPending {
          Output::Timeout(next)
      }
  
@@ -281,10 +512,18 @@ index 42f01f1..9bbcac5 100644
                  }
              }
 diff --git a/src/dtls12/client.rs b/src/dtls12/client.rs
-index 9357a7e..564bedd 100644
+index 9357a7e..6e38c0b 100644
 --- a/src/dtls12/client.rs
 +++ b/src/dtls12/client.rs
-@@ -29,7 +29,7 @@ use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
+@@ -18,6 +18,7 @@ use std::time::Instant;
+ use arrayvec::ArrayVec;
+ use subtle::ConstantTimeEq;
+ 
++use crate::auto::HybridClientHello;
+ use crate::buffer::{Buf, ToBuf};
+ use crate::crypto::SrtpProfile;
+ use crate::dtls12::Server;
+@@ -29,7 +30,7 @@ use crate::dtls12::message::{CompressionMethod, ContentType, Cookie};
  use crate::dtls12::message::{DigitallySigned, Dtls12CipherSuite};
  use crate::dtls12::message::{ExtensionType, KeyExchangeAlgorithm, MessageType, ProtocolVersion};
  use crate::dtls12::message::{Random, SessionId, SignatureAndHashAlgorithm, UseSrtpExtension};
@@ -293,7 +532,17 @@ index 9357a7e..564bedd 100644
  
  /// DTLS client
  pub struct Client {
-@@ -85,6 +85,7 @@ pub struct Client {
+@@ -50,6 +51,9 @@ pub struct Client {
+     /// It might remain null if there is no HelloVerifyRequest.
+     cookie: Option<Cookie>,
+ 
++    /// Original auto-sense offer, retained for cookie retries.
++    hybrid: Option<Box<HybridClientHello>>,
++
+     /// Storage for extension data
+     extension_data: Buf,
+ 
+@@ -85,6 +89,7 @@ pub struct Client {
  #[derive(Debug, PartialEq, Eq)]
  pub(crate) enum LocalEvent {
      PeerCert,
@@ -301,9 +550,21 @@ index 9357a7e..564bedd 100644
      Connected,
      KeyingMaterial(ArrayVec<u8, 88>, SrtpProfile),
  }
-@@ -125,24 +126,25 @@ impl Client {
-         random: Random,
-         handshake_fragment: &[u8],
+@@ -99,6 +104,7 @@ impl Client {
+             random: None,
+             session_id: None,
+             cookie: None,
++            hybrid: None,
+             extension_data: Buf::new(),
+             negotiated_srtp_profile: None,
+             server_random: None,
+@@ -122,27 +128,27 @@ impl Client {
+     /// If the server does send HVR, `reset_client_for_hello_verify_request`
+     /// clears the transcript anyway, so the injected bytes are harmless.
+     pub(crate) fn new_from_hybrid(
+-        random: Random,
+-        handshake_fragment: &[u8],
++        hybrid: HybridClientHello,
          config: std::sync::Arc<Config>,
 -        certificate: DtlsCertificate,
 +        certificate: DtlsCertificateChain,
@@ -335,7 +596,50 @@ index 9357a7e..564bedd 100644
              private_key,
          };
          let mut engine = Engine::new(config, auth);
-@@ -863,6 +865,7 @@ impl State {
+@@ -153,16 +159,19 @@ impl Client {
+         engine.set_next_handshake_seq_no(1);
+         // Inject the hybrid CH into the transcript so it matches the server's
+         // transcript when the server skips HelloVerifyRequest.
+-        engine.transcript.extend_from_slice(handshake_fragment);
++        engine
++            .transcript
++            .extend_from_slice(&hybrid.handshake_fragment);
+         // Advance epoch-0 record sequence past the hybrid CH record.
+         engine.advance_epoch_0_sequence();
+ 
+         let mut client = Client {
+             state: State::AwaitHelloVerifyRequest,
+             engine,
+-            random: Some(random),
++            random: Some(hybrid.random),
+             session_id: None,
+             cookie: None,
++            hybrid: Some(Box::new(hybrid)),
+             extension_data: Buf::new(),
+             negotiated_srtp_profile: None,
+             server_random: None,
+@@ -348,6 +357,11 @@ impl State {
+         client
+             .engine
+             .create_handshake(MessageType::ClientHello, |body, engine| {
++                if let Some(hybrid) = &mut client.hybrid {
++                    hybrid.set_legacy_cookie(cookie);
++                    hybrid.serialize(body);
++                    return Ok(());
++                }
+                 handshake_create_client_hello(
+                     body,
+                     engine,
+@@ -532,6 +546,8 @@ impl State {
+         }
+         trace!("Extended Master Secret enabled");
+ 
++        client.hybrid = None;
++
+         // PSK suites skip Certificate; go directly to ServerKeyExchange
+         if cs.is_psk() {
+             Ok(Self::AwaitServerKeyExchange)
+@@ -863,6 +879,7 @@ impl State {
          // Send the server certificate as an event
          if !client.server_certificates.is_empty() {
              client.local_events.push_back(LocalEvent::PeerCert);
@@ -343,7 +647,7 @@ index 9357a7e..564bedd 100644
          }
  
          if client.certificate_verify {
-@@ -1252,8 +1255,9 @@ fn handshake_create_client_hello(
+@@ -1252,8 +1269,9 @@ fn handshake_create_client_hello(
  
  fn handshake_create_certificate(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
      let crypto = engine.crypto_context();
@@ -355,7 +659,7 @@ index 9357a7e..564bedd 100644
  }
  
  fn handshake_create_client_key_exchange(body: &mut Buf, engine: &mut Engine) -> Result<(), Error> {
-@@ -1369,17 +1373,16 @@ fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> R
+@@ -1369,17 +1387,16 @@ fn handshake_create_certificate_verify(body: &mut Buf, engine: &mut Engine) -> R
  }
  
  impl LocalEvent {
@@ -540,10 +844,28 @@ index 8d3d335..3410450 100644
  
  fn handshake_create_server_hello(
 diff --git a/src/dtls13/client.rs b/src/dtls13/client.rs
-index b18408d..1a9489d 100644
+index b18408d..3cf15b1 100644
 --- a/src/dtls13/client.rs
 +++ b/src/dtls13/client.rs
-@@ -129,6 +129,7 @@ pub struct Client {
+@@ -25,6 +25,7 @@ use std::time::Instant;
+ use arrayvec::ArrayVec;
+ use subtle::ConstantTimeEq;
+ 
++use crate::auto::HybridClientHello;
+ use crate::buffer::Buf;
+ use crate::buffer::ToBuf;
+ use crate::crypto::{ActiveKeyExchange, SrtpProfile};
+@@ -74,6 +75,9 @@ pub struct Client {
+     /// Legacy session ID echoed from ServerHello.
+     session_id: Option<SessionId>,
+ 
++    /// Original auto-sense offer, retained for cookie retries.
++    hybrid: Option<Box<HybridClientHello>>,
++
+     /// Storage for extension data
+     extension_data: Buf,
+ 
+@@ -129,6 +133,7 @@ pub struct Client {
  #[derive(Debug, PartialEq, Eq)]
  pub(crate) enum LocalEvent {
      PeerCert,
@@ -551,16 +873,115 @@ index b18408d..1a9489d 100644
      Connected,
      KeyingMaterial(ArrayVec<u8, 88>, SrtpProfile),
  }
-@@ -172,7 +173,7 @@ impl Client {
+@@ -142,6 +147,7 @@ impl Client {
+             engine,
+             random: None,
+             session_id: None,
++            hybrid: None,
+             extension_data: Buf::new(),
+             negotiated_srtp_profile: None,
+             server_certificates: Vec::with_capacity(3),
+@@ -170,9 +176,9 @@ impl Client {
+     /// already sent on the wire by `ClientPending`, so no record is
+     /// enqueued for output.
      pub(crate) fn new_from_hybrid(
-         hybrid: crate::auto::HybridClientHello,
+-        hybrid: crate::auto::HybridClientHello,
++        mut hybrid: HybridClientHello,
          config: std::sync::Arc<crate::Config>,
 -        certificate: crate::DtlsCertificate,
 +        certificate: crate::DtlsCertificateChain,
          now: Instant,
      ) -> Result<Client, Error> {
          let mut engine = Engine::new(config, certificate);
-@@ -786,6 +787,7 @@ impl State {
+@@ -182,11 +188,14 @@ impl Client {
+         // already sent on the wire by ClientPending.
+         engine.inject_hybrid_client_hello(&hybrid.transcript_bytes);
+ 
++        let active_key_exchange = hybrid.active_key_exchange.take();
++
+         let mut client = Client {
+             state: State::AwaitServerHello,
+             engine,
+             random: Some(hybrid.random),
+             session_id: None,
++            hybrid: Some(Box::new(hybrid)),
+             extension_data: Buf::new(),
+             negotiated_srtp_profile: None,
+             server_certificates: Vec::with_capacity(3),
+@@ -198,7 +207,7 @@ impl Client {
+             local_events: VecDeque::new(),
+             queued_data: Vec::new(),
+             pending_key_update_response: false,
+-            active_key_exchange: Some(hybrid.active_key_exchange),
++            active_key_exchange,
+             hello_retry: false,
+             hrr_selected_group: None,
+             handshake_secret: None,
+@@ -387,10 +396,14 @@ impl State {
+             Error::CryptoError(format!("Key exchange group not found: {:?}", group))
+         })?;
+ 
+-        let kx_buf = client.engine.pop_buffer();
+-        let key_exchange = kx_group
+-            .start_exchange(kx_buf)
+-            .map_err(|e| Error::CryptoError(format!("Failed to start key exchange: {}", e)))?;
++        let key_exchange = if let Some(key_exchange) = client.active_key_exchange.take() {
++            key_exchange
++        } else {
++            let kx_buf = client.engine.pop_buffer();
++            kx_group
++                .start_exchange(kx_buf)
++                .map_err(|e| Error::CryptoError(format!("Failed to start key exchange: {}", e)))?
++        };
+ 
+         // Build the key_share extension data into extension_data buffer
+         client.extension_data.clear();
+@@ -416,6 +429,19 @@ impl State {
+         client
+             .engine
+             .create_handshake(MessageType::ClientHello, |body, engine| {
++                if let Some(hybrid) = &mut client.hybrid {
++                    if let Some(cookie) = &client.saved_cookie {
++                        hybrid.set_retry_cookie(cookie);
++                    }
++                    if client.hrr_selected_group.is_some() {
++                        hybrid.set_key_share(
++                            group,
++                            &client.extension_data[pub_key_start..pub_key_end],
++                        );
++                    }
++                    hybrid.serialize(body);
++                    return Ok(());
++                }
+                 handshake_create_client_hello(
+                     body,
+                     engine,
+@@ -526,8 +552,13 @@ impl State {
+             client.engine.reset_for_hello_retry();
+             client.hello_retry = true;
+ 
+-            // Drop the old key exchange
+-            client.active_key_exchange = None;
++            // Per RFC 8446 Section 4.1.2: a retry may replace key_share only when HRR
++            // contains key_share. Keep the original exchange for cookie-only
++            // retries so ClientHello2 and the eventual shared secret use the
++            // same key pair as ClientHello1.
++            if client.hrr_selected_group.is_some() {
++                client.active_key_exchange = None;
++            }
+ 
+             return Ok(Self::SendClientHello);
+         }
+@@ -660,6 +691,8 @@ impl State {
+         // Enable peer encryption for server's epoch 2 messages
+         client.engine.enable_peer_encryption()?;
+ 
++        client.hybrid = None;
++
+         client.engine.advance_peer_handshake_seq();
+         Ok(Self::AwaitEncryptedExtensions)
+     }
+@@ -786,6 +819,7 @@ impl State {
          // Emit PeerCert event
          if !client.server_certificates.is_empty() {
              client.local_events.push_back(LocalEvent::PeerCert);
@@ -568,7 +989,7 @@ index b18408d..1a9489d 100644
          }
  
          client.engine.advance_peer_handshake_seq();
-@@ -938,7 +940,7 @@ impl State {
+@@ -938,7 +972,7 @@ impl State {
          // This clears the old ClientHello flight from flight_saved_records.
          client.engine.flight_begin(5);
  
@@ -577,7 +998,7 @@ index b18408d..1a9489d 100644
  
          if has_cert {
              let context = client.cert_request_context.as_deref().unwrap_or(&[]);
-@@ -1298,15 +1300,20 @@ pub(crate) fn handshake_create_certificate(
+@@ -1298,15 +1332,20 @@ pub(crate) fn handshake_create_certificate(
      src.extend_from_slice(context);
      let context_end = src.len();
  
@@ -606,7 +1027,7 @@ index b18408d..1a9489d 100644
  
      let certificate = Certificate {
          context_range: context_start..context_end,
-@@ -1514,17 +1521,16 @@ fn parse_certificate_request(cr_data: &[u8], base_offset: usize) -> Result<Optio
+@@ -1514,17 +1553,16 @@ fn parse_certificate_request(cr_data: &[u8], base_offset: usize) -> Result<Optio
  // =========================================================================
  
  impl LocalEvent {
@@ -886,7 +1307,7 @@ index 71f3dfd..6f419bc 100644
      }
  }
 diff --git a/src/lib.rs b/src/lib.rs
-index 1777e2f..20aaa19 100644
+index 1777e2f..9ebb8a9 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -8,7 +8,11 @@
@@ -1292,7 +1713,22 @@ index 1777e2f..20aaa19 100644
          let inner = if is_dtls12_psk_only(config.as_ref()) {
              Inner::Server12(Server12::new_psk(config, now))
          } else {
-@@ -790,6 +1091,13 @@ impl Dtls {
+@@ -666,13 +967,7 @@ impl Dtls {
+         let (hybrid, config, certificate, now) = cp.into_parts();
+         match version {
+             auto::DetectedVersion::Dtls12 => {
+-                let mut client12 = Client12::new_from_hybrid(
+-                    hybrid.random,
+-                    &hybrid.handshake_fragment,
+-                    config,
+-                    certificate,
+-                    now,
+-                )?;
++                let mut client12 = Client12::new_from_hybrid(hybrid, config, certificate, now)?;
+                 // Feed the HVR to Client12 — it enters
+                 // AwaitHelloVerifyRequest and processes the cookie.
+                 if let Err(e) = client12.handle_packet(packet) {
+@@ -790,6 +1085,13 @@ impl Dtls {
      /// connection can simply drop the [`Dtls`] value.
      ///
      /// The alert is not retransmitted (per RFC 6347 §4.2.7 / RFC 9147 §5.10).
@@ -1306,7 +1742,7 @@ index 1777e2f..20aaa19 100644
      pub fn close(&mut self) -> Result<(), Error> {
          let inner = self.inner.as_mut().unwrap();
  
-@@ -850,7 +1158,12 @@ pub enum Output<'a> {
+@@ -850,7 +1152,12 @@ pub enum Output<'a> {
      ///
      /// Applications must validate this certificate independently (chain,
      /// name/EKU checks, pinning, etc.).
@@ -1320,7 +1756,7 @@ index 1777e2f..20aaa19 100644
      /// Extracted DTLS-SRTP keying material and selected SRTP profile.
      KeyingMaterial(KeyingMaterial, SrtpProfile),
      /// Received application data plaintext.
-@@ -866,6 +1179,7 @@ impl fmt::Debug for Output<'_> {
+@@ -866,6 +1173,7 @@ impl fmt::Debug for Output<'_> {
              Self::Timeout(v) => write!(f, "Timeout({:?})", v),
              Self::Connected => write!(f, "Connected"),
              Self::PeerCert(v) => write!(f, "PeerCert({})", v.len()),
@@ -1328,7 +1764,7 @@ index 1777e2f..20aaa19 100644
              Self::KeyingMaterial(v, p) => write!(f, "KeyingMaterial({}, {:?})", v.len(), p),
              Self::ApplicationData(v) => write!(f, "ApplicationData({})", v.len()),
              Self::CloseNotify => write!(f, "CloseNotify"),
-@@ -1050,11 +1364,11 @@ mod test {
+@@ -1050,11 +1358,11 @@ mod test {
      #[test]
      #[should_panic(expected = "Server certificate cannot be empty")]
      fn new_12_panics_on_empty_certificate() {
@@ -1342,6 +1778,184 @@ index 1777e2f..20aaa19 100644
          };
          let _ = Dtls::new_12(config, empty, Instant::now());
      }
+diff --git a/tests/auto/client_retry.rs b/tests/auto/client_retry.rs
+new file mode 100644
+index 0000000..1200ca8
+--- /dev/null
++++ b/tests/auto/client_retry.rs
+@@ -0,0 +1,172 @@
++//! A client must resend the *same* ClientHello after a HelloVerifyRequest
++//! (RFC 6347 §4.2.1) or a HelloRetryRequest (RFC 8446 §4.1.2), apart from the
++//! cookie (and key_share/padding for HRR).
++//!
++//! Backport of upstream algesten/dimpl#184's `tests/auto_client_retry.rs`
++//! (module form; its helpers are shared with `srtp_offer`).
++
++#![cfg(feature = "rcgen")]
++
++use std::sync::Arc;
++use std::time::Instant;
++
++use dimpl::{Config, Dtls, DtlsCertificate, Output, certificate};
++
++const COOKIE: [u8; 20] = [0xC0; 20];
++const HRR_RANDOM: [u8; 32] = [
++    0xCF, 0x21, 0xAD, 0x74, 0xE5, 0x9A, 0x61, 0x11, 0xBE, 0x1D, 0x8C, 0x02, 0x1E, 0x65, 0xB8, 0x91,
++    0xC2, 0xA2, 0x11, 0x16, 0x7A, 0xBB, 0x8C, 0x5E, 0x07, 0x9E, 0x09, 0xE2, 0xC8, 0xA8, 0x33, 0x9C,
++];
++pub struct Hello {
++    pub parameters: Vec<u8>,
++    pub cookie: Vec<u8>,
++    pub extensions: Vec<(u16, Vec<u8>)>,
++}
++
++pub fn next_hello(client: &mut Dtls) -> Hello {
++    let mut packet = None;
++    let mut buf = [0; 2048];
++    loop {
++        match client.poll_output(&mut buf) {
++            Output::Packet(p) => {
++                assert!(packet.is_none(), "one ClientHello datagram");
++                packet = Some(p.to_vec());
++            }
++            Output::Timeout(_) => break,
++            _ => {}
++        }
++    }
++    let packet = packet.expect("ClientHello");
++    assert_eq!(packet[13], 1);
++    let body = &packet[25..];
++    assert_eq!(body[34], 0, "empty session ID");
++    let suites = 36 + body[35] as usize;
++    let compression = suites + 2 + u16::from_be_bytes([body[suites], body[suites + 1]]) as usize;
++    let extensions = compression + 1 + body[compression] as usize;
++    let mut hello = Hello {
++        parameters: body[..35].to_vec(),
++        cookie: body[36..suites].to_vec(),
++        extensions: Vec::new(),
++    };
++    hello
++        .parameters
++        .extend_from_slice(&body[suites..extensions]);
++    let mut remaining = &body[extensions + 2..];
++    while !remaining.is_empty() {
++        let kind = u16::from_be_bytes([remaining[0], remaining[1]]);
++        let len = u16::from_be_bytes([remaining[2], remaining[3]]) as usize;
++        hello
++            .extensions
++            .push((kind, remaining[4..4 + len].to_vec()));
++        remaining = &remaining[4 + len..];
++    }
++    hello
++}
++
++pub fn record(kind: u8, body: &[u8]) -> Vec<u8> {
++    let mut packet = vec![22, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0];
++    packet.extend_from_slice(&((body.len() + 12) as u16).to_be_bytes());
++    packet.push(kind);
++    packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
++    packet.extend_from_slice(&[0; 5]); // message_seq and fragment_offset
++    packet.extend_from_slice(&(body.len() as u32).to_be_bytes()[1..]);
++    packet.extend_from_slice(body);
++    packet
++}
++
++pub fn challenge(dtls13: bool, group: Option<u16>) -> Vec<u8> {
++    let (kind, body) = if dtls13 {
++        let mut body = vec![0xFE, 0xFD];
++        body.extend_from_slice(&HRR_RANDOM);
++        body.extend_from_slice(&[0, 0x13, 1, 0]); // session ID, cipher suite, compression
++        let mut extensions = vec![0, 43, 0, 2, 0xFE, 0xFC, 0, 44, 0, 22, 0, 20];
++        extensions.extend_from_slice(&COOKIE);
++        if let Some(group) = group {
++            extensions.extend_from_slice(&[0, 51, 0, 2]);
++            extensions.extend_from_slice(&group.to_be_bytes());
++        }
++        body.extend_from_slice(&(extensions.len() as u16).to_be_bytes());
++        body.extend_from_slice(&extensions);
++        (2, body)
++    } else {
++        let mut body = vec![0xFE, 0xFF, COOKIE.len() as u8];
++        body.extend_from_slice(&COOKIE);
++        (3, body)
++    };
++    record(kind, &body)
++}
++
++fn check_retry(
++    new: fn(Arc<Config>, DtlsCertificate, Instant) -> Dtls,
++    dtls13: bool,
++    group: Option<u16>,
++) {
++    let now = Instant::now();
++    let config = Arc::new(Config::builder().build().expect("config"));
++    let cert = certificate::generate_self_signed_certificate().expect("certificate");
++    let mut client = new(config, cert, now);
++    client.set_active(true);
++    client.handle_timeout(now).expect("timeout");
++    let mut first = next_hello(&mut client);
++    client
++        .handle_packet(&challenge(dtls13, group))
++        .expect("challenge");
++    let mut retry = next_hello(&mut client);
++    assert_eq!(
++        first.parameters, retry.parameters,
++        "original offer parameters"
++    );
++    if dtls13 {
++        assert_eq!(first.cookie, retry.cookie);
++        let cookie = retry
++            .extensions
++            .iter()
++            .find(|(kind, _)| *kind == 44)
++            .expect("cookie");
++        assert_eq!(&cookie.1[2..], COOKIE);
++        if let Some(group) = group {
++            let key = retry
++                .extensions
++                .iter()
++                .find(|(kind, _)| *kind == 51)
++                .expect("key share");
++            assert_eq!(&key.1[2..4], group.to_be_bytes());
++            assert_ne!(
++                first.extensions.iter().find(|(kind, _)| *kind == 51),
++                Some(key)
++            );
++        }
++        // HRR may change cookie, padding, and the requested key share only.
++        let unchanged = |(kind, _): &(u16, Vec<u8>)| {
++            *kind != 44 && *kind != 21 && !(group.is_some() && *kind == 51)
++        };
++        first.extensions.retain(unchanged);
++        retry.extensions.retain(unchanged);
++        assert_eq!(first.extensions, retry.extensions);
++    } else {
++        assert_eq!(retry.cookie, COOKIE);
++        assert_eq!(
++            first.extensions.iter().find(|(kind, _)| *kind == 14),
++            retry.extensions.iter().find(|(kind, _)| *kind == 14)
++        );
++        assert!(
++            !retry
++                .extensions
++                .iter()
++                .any(|(kind, _)| *kind == 43 || *kind == 51)
++        );
++    }
++}
++
++#[test]
++fn hello_verify_request_preserves_offer() {
++    check_retry(Dtls::new_auto, false, None);
++    check_retry(Dtls::new_12, false, None);
++}
++
++#[test]
++fn hello_retry_request_preserves_offer() {
++    check_retry(Dtls::new_auto, true, None);
++    check_retry(Dtls::new_13, true, None);
++    check_retry(Dtls::new_auto, true, Some(23)); // secp256r1 replaces X25519
++}
 diff --git a/tests/auto/common.rs b/tests/auto/common.rs
 index ef9babe..919a551 100644
 --- a/tests/auto/common.rs
@@ -1593,10 +2207,11 @@ index 0000000..5955e70
 +    );
 +}
 diff --git a/tests/auto/main.rs b/tests/auto/main.rs
-index 195d12b..f6e1b3c 100644
+index 195d12b..2f0d718 100644
 --- a/tests/auto/main.rs
 +++ b/tests/auto/main.rs
-@@ -1,4 +1,6 @@
+@@ -1,4 +1,7 @@
++mod client_retry;
  mod common;
 +#[cfg(feature = "test-hooks")]
 +mod credential_security;

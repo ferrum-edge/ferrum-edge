@@ -34,7 +34,7 @@ use tokio_rustls::TlsConnector;
 use crate::scaffolding::ports::reserve_port;
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 }
 
 fn test_env_config() -> EnvConfig {
@@ -74,19 +74,18 @@ fn generate_server_config_with_san(san: &str) -> (Arc<ServerConfig>, Vec<u8>) {
     let key_pem = key_pair.serialize_pem();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("read private key");
 
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("default protocol versions")
-            .with_no_client_auth()
-            .with_single_cert(certs, private_key)
-            .expect("server cert");
+    let config = ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+        .with_safe_default_protocol_versions()
+        .expect("default protocol versions")
+        .with_no_client_auth()
+        .with_single_cert(certs, private_key)
+        .expect("server cert");
 
     (Arc::new(config), cert_der)
 }
 
 fn no_verify_client_config() -> Arc<ClientConfig> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let cfg = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
@@ -642,7 +641,7 @@ fn admin_mtls_server_config(pki: &AdminMtlsPki) -> Arc<ServerConfig> {
         .build()
         .expect("build admin client verifier");
     Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
             .with_safe_default_protocol_versions()
             .expect("default protocol versions")
             .with_client_cert_verifier(verifier)
@@ -655,7 +654,7 @@ fn admin_mtls_server_config(pki: &AdminMtlsPki) -> Arc<ServerConfig> {
 /// admin listener without `FERRUM_ADMIN_TLS_CLIENT_CA_BUNDLE_PATH`.
 fn admin_no_client_auth_server_config(pki: &AdminMtlsPki) -> Arc<ServerConfig> {
     Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
             .with_safe_default_protocol_versions()
             .expect("default protocol versions")
             .with_no_client_auth()
@@ -679,7 +678,7 @@ fn publish_admin_mtls_candidate(
         verifier.clone(),
     );
     let config = Arc::new(
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
+        ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
             .with_safe_default_protocol_versions()
             .expect("default protocol versions")
             .with_client_cert_verifier(bound)
@@ -710,7 +709,7 @@ fn publish_admin_mtls_slot(pki: &AdminMtlsPki) -> ferrum_edge::tls::SharedFronte
 }
 
 fn admin_client_config(pki: &AdminMtlsPki, with_client_cert: bool, alpn: &[&[u8]]) -> ClientConfig {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")
@@ -1439,7 +1438,7 @@ impl rustls::client::danger::ServerCertVerifier for StapleRecordingVerifier {
 /// Handshake against the live listener and return the staple it presented.
 async fn fetch_served_staple(addr: SocketAddr) -> Vec<u8> {
     let observed = Arc::new(std::sync::Mutex::new(None));
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut client_config = ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_safe_default_protocol_versions()
         .expect("default protocol versions")

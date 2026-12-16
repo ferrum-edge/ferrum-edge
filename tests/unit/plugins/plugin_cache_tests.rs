@@ -3778,8 +3778,7 @@ async fn test_request_mirror_unknown_key_reload_keeps_last_known_good() {
 
 #[tokio::test]
 async fn test_ws_logging_malformed_ca_reload_keeps_last_known_good() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     let dir = tempfile::tempdir().expect("tempdir");
     let ca_path = dir.path().join("'ReloadCaPath5594`.pem");
     let valid_ca = std::fs::read_to_string("tests/certs/server.crt").expect("read valid cert");
@@ -17603,5 +17602,390 @@ async fn an_owned_assertion_reaches_the_backend_as_one_field_across_spellings() 
             .map(|(_, value)| value.as_str())
             .collect();
         assert_eq!(forwarded_values, expected_values, "{label}: websocket");
+    }
+}
+
+/// #7811: forging `ctx.metadata["grpc_web_mode"]` on an untranslated gRPC-Web
+/// request targeting a route with gateway-asserted headers must NOT bypass
+/// `refuse_untranslated_grpc_web_on_assertion_route` before `before_proxy`
+/// hooks execute.
+#[tokio::test]
+async fn forged_grpc_web_mode_metadata_cannot_bypass_assertion_route_refusal() {
+    use ferrum_edge::_test_support::{
+        apply_request_view_trailer_policy_for_test, run_before_proxy_hooks_for_test,
+        set_request_wire_protocol_for_test,
+    };
+    use ferrum_edge::config::types::HttpWireTransport;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BeforeProxySpy(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl Plugin for BeforeProxySpy {
+        fn name(&self) -> &str {
+            "before_proxy_spy"
+        }
+
+        async fn before_proxy(
+            &self,
+            _ctx: &mut RequestContext,
+            headers: &mut HashMap<String, String>,
+        ) -> PluginResult {
+            self.0.store(true, Ordering::SeqCst);
+            // Rewrite `content-type` away from gRPC-Web so the independent
+            // end-of-pass relabel check cannot mask a bypassed intake guard.
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            PluginResult::Continue
+        }
+    }
+
+    let plugin_configs = vec![claim_owning_jwks(true)];
+    let ids: Vec<String> = plugin_configs.iter().map(|pc| pc.id.clone()).collect();
+    let ids: Vec<&str> = ids.iter().map(String::as_str).collect();
+    let cache = PluginCache::new(&make_config(
+        vec![make_proxy("p1", "/", ids)],
+        plugin_configs,
+    ))
+    .unwrap();
+    let view = cache.grpc_web_request_view("ferrum", "p1");
+    let before_proxy_ran = Arc::new(AtomicBool::new(false));
+    let mut plugins: Vec<Arc<dyn Plugin>> = view.plugins().iter().cloned().collect();
+    plugins.push(Arc::new(BeforeProxySpy(Arc::clone(&before_proxy_ran))));
+
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "POST".to_string(),
+        "/svc.Echo/Call".to_string(),
+    );
+    ctx.headers
+        .insert("content-type".to_string(), GRPC_WEB_BINARY.to_string());
+    // Simulate a custom plugin writing the plugin-writable metadata key without
+    // any `grpc_web` translator having run on the request.
+    ctx.metadata
+        .insert("grpc_web_mode".to_string(), "binary".to_string());
+    set_request_wire_protocol_for_test(&mut ctx, HttpWireTransport::Http2, true);
+    apply_request_view_trailer_policy_for_test(&mut ctx, &view);
+
+    let mut headers = ctx.headers.clone();
+    match run_before_proxy_hooks_for_test(&plugins, &mut ctx, &mut headers).await {
+        PluginResult::Reject { status_code, .. } => assert_eq!(
+            status_code, 415,
+            "untranslated gRPC-Web must still be refused with 415 despite forged grpc_web_mode"
+        ),
+        other => panic!("expected 415 refusal for untranslated gRPC-Web, got {other:?}"),
+    }
+    assert!(
+        !before_proxy_ran.load(Ordering::SeqCst),
+        "intake refusal must reject before any before_proxy hook executes"
+    );
+}
+
+/// #7811: at plugin-cache build, emit a one-time structured WARN per custom
+/// plugin that runs in the request phase, is not flagged auth/admission-gating,
+/// and omits native gRPC and/or WebSocket support, without changing which
+/// plugins run in any view.
+#[test]
+fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() {
+    use ferrum_edge::_test_support::{
+        log_unprotected_custom_request_plugins_for_test, prepend_proxy_plugin_for_test,
+    };
+    use ferrum_edge::plugins::{
+        ALL_PROTOCOLS, HTTP_FAMILY_PROTOCOLS, HTTP_GRPC_PROTOCOLS, HTTP_ONLY_PROTOCOLS,
+        PluginHooks, TCP_ONLY_PROTOCOLS, create_plugin,
+    };
+
+    const HTTP_WS_PROTOCOLS: &[ProxyProtocol] = &[ProxyProtocol::Http, ProxyProtocol::WebSocket];
+
+    struct CustomProbe {
+        name: &'static str,
+        protocols: &'static [ProxyProtocol],
+        is_auth: bool,
+        gates_admission: bool,
+        is_authorize: bool,
+        hooks: PluginHooks,
+        backend_path_resolution: bool,
+        backend_admission: bool,
+        final_backend_header_policy: bool,
+        finalized_request_egress: bool,
+        request_body_limit: Option<u64>,
+    }
+
+    impl CustomProbe {
+        fn base(name: &'static str, protocols: &'static [ProxyProtocol]) -> Self {
+            Self {
+                name,
+                protocols,
+                is_auth: false,
+                gates_admission: false,
+                is_authorize: false,
+                hooks: PluginHooks::NONE,
+                backend_path_resolution: false,
+                backend_admission: false,
+                final_backend_header_policy: false,
+                finalized_request_egress: false,
+                request_body_limit: None,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Plugin for CustomProbe {
+        fn name(&self) -> &str {
+            self.name
+        }
+
+        fn supported_protocols(&self) -> &'static [ProxyProtocol] {
+            self.protocols
+        }
+
+        fn is_auth_plugin(&self) -> bool {
+            self.is_auth
+        }
+
+        fn gates_request_admission(&self) -> bool {
+            self.gates_admission
+        }
+
+        fn is_authorize_plugin(&self) -> bool {
+            self.is_authorize
+        }
+
+        fn lifecycle_hooks(&self) -> PluginHooks {
+            self.hooks
+        }
+
+        fn requires_backend_path_resolution(&self) -> bool {
+            self.backend_path_resolution
+        }
+
+        fn is_backend_admission_plugin(&self) -> bool {
+            self.backend_admission
+        }
+
+        fn enforces_final_backend_header_policy(&self) -> bool {
+            self.final_backend_header_policy
+        }
+
+        fn dispatches_finalized_request_egress(&self) -> bool {
+            self.finalized_request_egress
+        }
+
+        fn enforced_request_body_limit(&self) -> Option<u64> {
+            self.request_body_limit
+        }
+    }
+
+    let http_only_default: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_acl_default", HTTP_ONLY_PROTOCOLS)
+    });
+    let http_grpc_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        hooks: PluginHooks::BEFORE_PROXY,
+        ..CustomProbe::base("custom_http_grpc_policy", HTTP_GRPC_PROTOCOLS)
+    });
+    let http_ws_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        hooks: PluginHooks::ON_REQUEST_RECEIVED,
+        ..CustomProbe::base("custom_http_ws_policy", HTTP_WS_PROTOCOLS)
+    });
+    let backend_path_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        backend_path_resolution: true,
+        ..CustomProbe::base("custom_backend_path_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let backend_admission_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        backend_admission: true,
+        ..CustomProbe::base("custom_backend_admission_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let final_header_policy_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        final_backend_header_policy: true,
+        ..CustomProbe::base("custom_final_header_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let finalized_egress_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        finalized_request_egress: true,
+        ..CustomProbe::base("custom_finalized_egress_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let request_limit_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        request_body_limit: Some(1024),
+        ..CustomProbe::base("custom_request_limit_policy", HTTP_ONLY_PROTOCOLS)
+    });
+    let hostile_name_plugin: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base(DIAGNOSTIC_PLUGIN_ID, HTTP_ONLY_PROTOCOLS)
+    });
+    let impostor_cors: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("cors", HTTP_ONLY_PROTOCOLS)
+    });
+    let gated_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        gates_admission: true,
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_gated_acl", HTTP_ONLY_PROTOCOLS)
+    });
+    let auth_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_auth: true,
+        gates_admission: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_auth", HTTP_ONLY_PROTOCOLS)
+    });
+    let full_http_family: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_http_family", HTTP_FAMILY_PROTOCOLS)
+    });
+    let all_proto_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_all_proto", ALL_PROTOCOLS)
+    });
+    let response_and_log_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        hooks: PluginHooks::AFTER_PROXY | PluginHooks::LOG,
+        ..CustomProbe::base("custom_response_observer", HTTP_ONLY_PROTOCOLS)
+    });
+    let stream_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        ..CustomProbe::base("custom_tcp_gate", TCP_ONLY_PROTOCOLS)
+    });
+    let builtin_cors = create_plugin("cors", &json!({"allowed_origins": ["*"]}))
+        .unwrap()
+        .unwrap();
+
+    // Put `http_only_default` in globals AND in two proxy chains to verify the
+    // warning is emitted strictly once per custom plugin per cache build.
+    let globals = vec![
+        Arc::clone(&http_only_default),
+        Arc::clone(&builtin_cors),
+        Arc::clone(&gated_custom),
+        Arc::clone(&auth_custom),
+    ];
+    let proxy_a = vec![
+        Arc::clone(&http_only_default),
+        Arc::clone(&http_grpc_only),
+        Arc::clone(&backend_path_only),
+        Arc::clone(&final_header_policy_only),
+        Arc::clone(&full_http_family),
+        Arc::clone(&response_and_log_only),
+    ];
+    let proxy_b = vec![
+        Arc::clone(&http_only_default),
+        Arc::clone(&http_ws_only),
+        Arc::clone(&backend_admission_only),
+        Arc::clone(&finalized_egress_only),
+        Arc::clone(&request_limit_only),
+        Arc::clone(&hostile_name_plugin),
+        Arc::clone(&impostor_cors),
+        Arc::clone(&all_proto_custom),
+        Arc::clone(&stream_only),
+    ];
+
+    let (_, records) = capture_cache_diagnostics(|| {
+        log_unprotected_custom_request_plugins_for_test(
+            &globals,
+            &[proxy_a.as_slice(), proxy_b.as_slice()],
+        );
+    });
+
+    let warnings: Vec<&serde_json::Value> = records
+        .iter()
+        .filter(|r| {
+            r["level"] == "WARN"
+                && r["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Custom request-phase plugin"))
+        })
+        .collect();
+    let got: Vec<(&str, &str)> = warnings
+        .iter()
+        .map(|r| {
+            (
+                r["fields"]["plugin"].as_str().unwrap_or(""),
+                r["fields"]["omitted_protocols"].as_str().unwrap_or(""),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            ("<redacted scalar>", "grpc,websocket"),
+            ("cors", "grpc,websocket"),
+            ("custom_acl_default", "grpc,websocket"),
+            ("custom_backend_admission_policy", "grpc,websocket"),
+            ("custom_backend_path_policy", "grpc,websocket"),
+            ("custom_final_header_policy", "grpc,websocket"),
+            ("custom_finalized_egress_policy", "grpc,websocket"),
+            ("custom_http_grpc_policy", "websocket"),
+            ("custom_http_ws_policy", "grpc"),
+            ("custom_request_limit_policy", "grpc,websocket"),
+        ],
+        "expected exactly one warning per unprotected custom request-phase plugin: {warnings:?}"
+    );
+    for w in &warnings {
+        let message = w["fields"]["message"].as_str().unwrap_or("");
+        assert!(message.contains("supported_protocols()"), "{message}");
+        assert!(message.contains("gates_request_admission()"), "{message}");
+    }
+
+    // Real PluginCache: built-in HTTP-only plugins emit zero warnings; adding an
+    // unprotected custom plugin emits one WARN without changing which plugins
+    // run or marking the gRPC/WebSocket views as refusing.
+    let builtin_config = make_config(
+        vec![make_proxy("p1", "/", vec!["c1"])],
+        vec![make_plugin_config_with_json(
+            "c1",
+            "cors",
+            json!({"allowed_origins": ["*"]}),
+            PluginScope::Proxy,
+            Some("p1"),
+        )],
+    );
+    let (cache, builtin_records) =
+        capture_cache_diagnostics(|| PluginCache::new(&builtin_config).unwrap());
+    assert!(
+        !builtin_records.iter().any(|r| {
+            r["fields"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Custom request-phase plugin"))
+        }),
+        "built-in plugins must not emit custom-plugin warnings: {builtin_records:?}"
+    );
+    let (_, prepend_records) = capture_cache_diagnostics(|| {
+        prepend_proxy_plugin_for_test(&cache, "ferrum", "p1", Arc::clone(&http_only_default))
+            .unwrap();
+    });
+    let prepend_warns: Vec<&serde_json::Value> = prepend_records
+        .iter()
+        .filter(|r| {
+            r["level"] == "WARN"
+                && r["fields"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Custom request-phase plugin"))
+        })
+        .collect();
+    assert_eq!(prepend_warns.len(), 1, "{prepend_warns:?}");
+    assert_eq!(prepend_warns[0]["fields"]["plugin"], "custom_acl_default");
+    assert_eq!(
+        prepend_warns[0]["fields"]["omitted_protocols"],
+        "grpc,websocket"
+    );
+    // No silent behaviour change: gRPC and WebSocket views still omit the
+    // plugin and are not marked OMITS_ROUTE_ADMISSION_POLICY.
+    for proto in [ProxyProtocol::Grpc, ProxyProtocol::WebSocket] {
+        let view = cache.request_view("ferrum", "p1", proto);
+        assert!(
+            !view
+                .capabilities()
+                .has(PluginCapabilities::OMITS_ROUTE_ADMISSION_POLICY),
+            "{proto:?} view must not change admission behaviour"
+        );
+        assert!(
+            !view
+                .plugins()
+                .iter()
+                .any(|p| p.name() == "custom_acl_default"),
+            "{proto:?} view must still omit the HTTP-only custom plugin"
+        );
     }
 }

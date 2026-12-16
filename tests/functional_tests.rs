@@ -23,6 +23,12 @@
 //!
 //! Run with: cargo test --test functional_tests -- --ignored --nocapture
 
+// `ring`'s rustls provider for fixtures; the one deprecated rustls call in the
+// test tree (see tests/support/ring_provider.rs).
+#[allow(dead_code)]
+#[path = "support/ring_provider.rs"]
+pub(crate) mod ring_provider;
+
 mod common;
 mod functional;
 mod scaffolding;

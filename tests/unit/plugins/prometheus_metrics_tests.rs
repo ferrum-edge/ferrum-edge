@@ -5,6 +5,7 @@ use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope};
 use ferrum_edge::config_delta::ConfigDelta;
 use ferrum_edge::ebpf::NodeAgentMetrics;
 use ferrum_edge::k8s_controller::metrics::ControllerMetrics;
+use ferrum_edge::modes::mesh::MeshTrafficDirection;
 use ferrum_edge::plugins::mesh::prometheus_helpers;
 use ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics;
 use ferrum_edge::plugins::prometheus_metrics::{
@@ -2305,6 +2306,125 @@ async fn mesh_request_metrics_split_by_bounded_grpc_response_status() {
     );
 }
 
+/// Issue #8057: mesh request and TCP families carry Istio's `reporter` label,
+/// set from the mesh direction `workload_metrics` stamps, so the source and
+/// destination Sidecars of one call record it in two distinct series instead
+/// of one series counted twice. Only an inbound hop is the destination: an
+/// outbound hop and a request on a non-mesh listener (a gateway, which Istio
+/// also reports as the source) are the source, and the value set is fixed.
+#[tokio::test]
+async fn mesh_metrics_carry_a_fixed_reporter_from_the_mesh_direction() {
+    async fn summary_for(direction: Option<MeshTrafficDirection>) -> TransactionSummary {
+        let workload_metrics = WorkloadMetrics::new(&json!({})).expect("workload_metrics config");
+        let mut ctx =
+            RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+        ctx.mesh_direction = direction;
+        let mut headers = HashMap::new();
+        let result = workload_metrics.before_proxy(&mut ctx, &mut headers).await;
+        assert!(matches!(
+            result,
+            ferrum_edge::plugins::PluginResult::Continue
+        ));
+        let mut summary = make_summary("reporter", "GET", 200, 10.0, 5.0);
+        summary.metadata = ctx.metadata;
+        summary
+    }
+
+    let registry = MetricsRegistry::new();
+    registry.record(&summary_for(Some(MeshTrafficDirection::Outbound)).await);
+    registry.record(&summary_for(Some(MeshTrafficDirection::Inbound)).await);
+    registry.record(&summary_for(None).await);
+    // A plugin-written direction outside the stamped vocabulary cannot mint a
+    // third value.
+    let mut forged = summary_for(None).await;
+    forged
+        .metadata
+        .insert("mesh.direction".to_string(), "sideways".to_string());
+    registry.record(&forged);
+
+    let output = registry.render_uncached();
+    let counters = mesh_family_lines(&output, "ferrum_mesh_requests_total{");
+    assert_eq!(counters.len(), 2, "{counters:?}");
+    for (reporter, count) in [("source", 3), ("destination", 1)] {
+        let prefix = format!("ferrum_mesh_requests_total{{reporter=\"{reporter}\",");
+        assert!(
+            counters
+                .iter()
+                .any(|line| line.starts_with(&prefix) && line.ends_with(&format!(" {count}"))),
+            "{reporter}: {counters:?}"
+        );
+    }
+    let buckets = mesh_family_lines(&output, "ferrum_mesh_request_duration_ms_bucket{");
+    assert!(
+        buckets.iter().any(|line| line
+            .starts_with("ferrum_mesh_request_duration_ms_bucket{reporter=\"destination\",")),
+        "{buckets:?}"
+    );
+
+    // TCP families take the reporter from the stream's stamped direction too.
+    let stream_metadata = HashMap::from([
+        ("mesh.source.workload".to_string(), "frontend".to_string()),
+        ("mesh.direction".to_string(), "inbound".to_string()),
+    ]);
+    let stream_key =
+        prometheus_helpers::mesh_stream_key_from_metadata(&stream_metadata, "tcp-proxy", None)
+            .expect("stream mesh key");
+    assert_eq!(
+        stream_key.reporter,
+        prometheus_helpers::MeshReporter::Destination
+    );
+    assert!(
+        prometheus_helpers::mesh_label_fragment(&stream_key, None)
+            .starts_with("reporter=\"destination\","),
+        "{:?}",
+        prometheus_helpers::mesh_label_fragment(&stream_key, None)
+    );
+
+    // An EgressGateway's termination listener is inbound, but the gateway
+    // forwards to an external destination: Istio reports a gateway as the
+    // source, and so does every EgressGateway sample.
+    let egress = WorkloadMetrics::new(&json!({"topology": "egress_gateway"}))
+        .expect("egress gateway workload_metrics config");
+    let mut ctx = RequestContext::new("10.0.0.2".to_string(), "GET".to_string(), "/".to_string());
+    ctx.mesh_direction = Some(MeshTrafficDirection::Inbound);
+    let mut headers = HashMap::new();
+    assert!(matches!(
+        egress.before_proxy(&mut ctx, &mut headers).await,
+        ferrum_edge::plugins::PluginResult::Continue
+    ));
+    assert_eq!(
+        ctx.metadata.get("mesh.topology").map(String::as_str),
+        Some("egress_gateway")
+    );
+    assert_eq!(
+        prometheus_helpers::MeshReporter::from_metadata(&ctx.metadata),
+        prometheus_helpers::MeshReporter::Source
+    );
+    let mut egress_stream = stream_metadata.clone();
+    egress_stream.insert("mesh.topology".to_string(), "egress_gateway".to_string());
+    assert_eq!(
+        prometheus_helpers::mesh_stream_key_from_metadata(&egress_stream, "tcp-proxy", None)
+            .expect("egress stream mesh key")
+            .reporter,
+        prometheus_helpers::MeshReporter::Source
+    );
+
+    // The label is not part of the Telemetry tag-override vocabulary, so no
+    // override can remove, rename, or rewrite it.
+    for operation in [
+        json!({"type": "remove"}),
+        json!({"type": "set", "value": "source"}),
+    ] {
+        assert!(
+            WorkloadMetrics::new(&json!({
+                "metrics": {"tag_overrides": [{"name": "reporter", "operation": operation}]}
+            }))
+            .is_err(),
+            "an override naming `reporter` must be refused"
+        );
+    }
+}
+
 #[tokio::test]
 async fn mesh_metrics_render_valid_labels_when_all_base_labels_are_removed() {
     let removed_labels = [
@@ -2351,7 +2471,7 @@ async fn mesh_metrics_render_valid_labels_when_all_base_labels_are_removed() {
     registry.record(&summary);
 
     let output = registry.render_uncached();
-    assert!(output.contains("ferrum_mesh_requests_total{} 1"));
+    assert!(output.contains("ferrum_mesh_requests_total{reporter=\"source\"} 1"));
     let buckets = output
         .lines()
         .filter(|line| line.starts_with("ferrum_mesh_request_duration_ms_bucket{"))
@@ -2359,42 +2479,42 @@ async fn mesh_metrics_render_valid_labels_when_all_base_labels_are_removed() {
     assert!(!buckets.is_empty(), "mesh histogram buckets: {output}");
     assert!(
         buckets.iter().all(|line| !line.contains("{,")),
-        "label-free buckets must not start with a comma: {buckets:?}"
+        "buckets must not start with a comma: {buckets:?}"
     );
     assert!(
-        buckets.iter().any(
-            |line| line.starts_with("ferrum_mesh_request_duration_ms_bucket{le=\"")
-                && !line.contains("le=\"+Inf\"")
-        ),
-        "finite bucket must contain only a valid le label: {buckets:?}"
+        buckets.iter().any(|line| line
+            .starts_with("ferrum_mesh_request_duration_ms_bucket{reporter=\"source\",le=\"")
+            && !line.contains("le=\"+Inf\"")),
+        "finite bucket must carry only the fixed reporter and a valid le label: {buckets:?}"
     );
     assert!(
         buckets.iter().any(|line| {
-            line.starts_with("ferrum_mesh_request_duration_ms_bucket{le=\"+Inf\"} 1")
+            line.starts_with(
+                "ferrum_mesh_request_duration_ms_bucket{reporter=\"source\",le=\"+Inf\"} 1",
+            )
         }),
         "+Inf bucket must remain valid: {buckets:?}"
     );
-    assert!(output.contains("ferrum_mesh_request_duration_ms_sum{} 42.00"));
-    assert!(output.contains("ferrum_mesh_request_duration_ms_count{} 1"));
+    assert!(output.contains("ferrum_mesh_request_duration_ms_sum{reporter=\"source\"} 42.00"));
+    assert!(output.contains("ferrum_mesh_request_duration_ms_count{reporter=\"source\"} 1"));
 
     registry.configure(5, 3600, 0, 10_000, "mesh-system");
     let namespaced_output = registry.render_uncached();
     assert!(!namespaced_output.contains("{,"), "{namespaced_output}");
-    assert!(
-        namespaced_output
-            .contains("ferrum_mesh_requests_total{gateway_namespace=\"mesh-system\"} 1")
-    );
     assert!(namespaced_output.contains(
-        "ferrum_mesh_request_duration_ms_bucket{le=\"+Inf\",gateway_namespace=\"mesh-system\"} 1"
+        "ferrum_mesh_requests_total{reporter=\"source\",gateway_namespace=\"mesh-system\"} 1"
+    ));
+    assert!(namespaced_output.contains(
+        "ferrum_mesh_request_duration_ms_bucket{reporter=\"source\",le=\"+Inf\",gateway_namespace=\"mesh-system\"} 1"
     ));
     assert!(
         namespaced_output.contains(
-            "ferrum_mesh_request_duration_ms_sum{gateway_namespace=\"mesh-system\"} 42.00"
+            "ferrum_mesh_request_duration_ms_sum{reporter=\"source\",gateway_namespace=\"mesh-system\"} 42.00"
         )
     );
     assert!(
         namespaced_output
-            .contains("ferrum_mesh_request_duration_ms_count{gateway_namespace=\"mesh-system\"} 1")
+            .contains("ferrum_mesh_request_duration_ms_count{reporter=\"source\",gateway_namespace=\"mesh-system\"} 1")
     );
 
     let mut labeled_summary = summary.clone();
@@ -3188,7 +3308,7 @@ fn http_observability_error_class_set_is_closed() {
     }
     assert!(intern_http_observability_error_class("backend_down").is_none());
     assert!(intern_http_observability_error_class("connection_timeout").is_none());
-    assert_eq!(ErrorClass::ALL.len(), 19);
+    assert_eq!(ErrorClass::ALL.len(), 20);
     assert_eq!(HTTP_METRICS_GATEWAY_ERROR_CLASSES.len(), 6);
     assert_eq!(
         ErrorClass::ALL.len() + HTTP_METRICS_GATEWAY_ERROR_CLASSES.len(),

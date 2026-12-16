@@ -25,6 +25,7 @@ root. Each patch is based on the output of all preceding patches:
 | [009](009-h2-client-conn-task-box/README.md) | Hyper 1.10.0 + 001–008 | Box the HTTP/2 client connection task so per-request client futures are not sized by it |
 | [010](010-h2-connect-content-length-stream-reset/README.md) | Hyper 1.10.0 + 001–009 | Reset only the stream on HTTP/2 CONNECT with nonzero Content-Length instead of closing the connection |
 | [011](011-h1-flush-buffered-write-before-yield/README.md) | Hyper 1.10.0 + 001–010 | Flush HTTP/1 bytes buffered during the `poll_loop` write re-check before yielding (backport of [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143)) |
+| [012](012-h1-closing-dispatcher-releases-body/README.md) | Hyper 1.10.0 + 001–011 | Stop re-polling the HTTP/1 write side once the dispatcher is closing, so a canceled request finishes and drops its body (backport of [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086)) |
 
 Patch 002 supplies `pending_data`; patches 004 and 005 build on it, and patch
 008 applies patch 004's write-stall timer to the server's response pipe. Patch 002
@@ -49,7 +50,7 @@ at `capacity()`.
 The **Dependency Audit (cargo-deny)** job in
 [CI](../../.github/workflows/ci.yml) downloads and checks the pinned archive,
 then runs [the reconstruction verifier](../../.github/scripts/verify_hyper_patch_stack.py)
-before Cargo touches the vendor tree. It applies all eleven patches with
+before Cargo touches the vendor tree. It applies all twelve patches with
 `git apply` to a fresh extracted crate. It neither formats the result nor
 copies source from `vendor/` over it.
 

@@ -2,7 +2,7 @@
 
 use async_trait::async_trait;
 use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext, ResponseBodyProduction};
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -51,7 +51,7 @@ impl MyHeaderInjector {
                 "header_value must be at most {MAX_CUSTOM_HEADER_VALUE_BYTES} bytes"
             ));
         }
-        HeaderValue::from_str(&header_value)
+        ferrum_edge::util::http_headers::header_value_from_text(&header_value)
             .map_err(|error| format!("header_value must be a valid HTTP header value: {error}"))?;
 
         Ok(Self {
@@ -106,7 +106,8 @@ fn markdown_keeps_the_compiled_fallible_constructor_pattern() {
     assert!(GUIDE.contains("let plugin = MyHeaderInjector::new(&config)?;"));
     assert!(!GUIDE.contains("let plugin = MyHeaderInjector::new(&config);"));
     assert!(GUIDE.contains("HeaderName::from_bytes(header_name.as_bytes())"));
-    assert!(GUIDE.contains("HeaderValue::from_str(&header_value)"));
+    assert!(GUIDE.contains("crate::util::http_headers::header_value_from_text(&header_value)"));
+    assert!(!GUIDE.contains("HeaderValue::from_str("));
 }
 
 #[test]

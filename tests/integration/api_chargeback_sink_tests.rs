@@ -1097,7 +1097,7 @@ async fn detected_websocket_flavor_prices_h1_h2_h3_handshakes_equally() {
             } else if version == Version::HTTP_3 {
                 request
                     .extensions_mut()
-                    .insert(h3::ext::Protocol::WEB_SOCKET);
+                    .insert(h3::ext::Protocol::WEBSOCKET);
             } else {
                 request
                     .extensions_mut()

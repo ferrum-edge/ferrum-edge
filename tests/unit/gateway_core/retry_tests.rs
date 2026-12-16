@@ -1677,8 +1677,8 @@ fn test_classify_boxed_error_typed_dns_lookup() {
 }
 
 /// A resolve refused by the backend egress policy dialed nothing and answered
-/// no query. Typing it as a DNS setup error would take precedence over the
-/// `"egress policy"` anchor in the typed walk and silently move it from
+/// no query. Typing it as a DNS setup error would take precedence over its
+/// typed egress marker and silently move it from
 /// `dispatch_policy_rejected` (non-retryable, backend-health-neutral) to
 /// `dns_lookup_error`, contradicting the neutral circuit-breaker accounting the
 /// same call sites already perform.
@@ -1686,11 +1686,24 @@ fn test_classify_boxed_error_typed_dns_lookup() {
 fn test_stream_dns_setup_error_keeps_egress_policy_denials_dispatch_rejected() {
     let denied = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
         "10.0.0.5",
-        anyhow::anyhow!("literal backend 10.0.0.5 denied by backend egress policy"),
+        anyhow::Error::new(ferrum_edge::dns::EgressPolicyDenied::new(
+            "literal backend 10.0.0.5 denied by backend egress policy",
+        )),
     );
     assert_eq!(
         classify_boxed_error(denied.as_ref()),
         ErrorClass::DispatchPolicyRejected
+    );
+
+    // The same wording without the typed marker is a DNS failure: error text
+    // is never evidence of a policy denial (issue #7811).
+    let spoofed = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
+        "10.0.0.5",
+        anyhow::anyhow!("literal backend 10.0.0.5 denied by backend egress policy"),
+    );
+    assert_eq!(
+        classify_boxed_error(spoofed.as_ref()),
+        ErrorClass::DnsLookupError
     );
 
     let genuine = ferrum_edge::_test_support::stream_dns_setup_error_for_test(
@@ -3084,6 +3097,83 @@ fn test_h1_h2_frontend_to_native_h3_failures_follow_shared_mapper() {
             .count(),
         1,
         "no H1/H2 → H3 arm may hard-code the 502 any more"
+    );
+}
+
+#[test]
+fn test_http_backend_dispatch_maps_request_header_too_large_to_431_health_neutral_non_retryable() {
+    use ferrum_edge::_test_support::{
+        error_class_is_backend_failure_for_test, error_class_is_health_neutral_for_test,
+        h3_pool_failure_backend_response_for_test as h3,
+        http_backend_dispatch_error_response_for_test as map,
+        http_backend_failure_status_and_body_for_test as status_body,
+    };
+    use ferrum_edge::retry::{
+        http_observability_error_class, request_reached_wire, transport_failure_reached_wire,
+    };
+
+    let body = r#"{"error":"Request header fields too large"}"#;
+    assert_eq!(status_body(ErrorClass::RequestHeaderTooLarge), (431, body));
+
+    for (resp, expected_on_wire) in [
+        (map(ErrorClass::RequestHeaderTooLarge, None), false),
+        (h3(ErrorClass::RequestHeaderTooLarge, false, false), false),
+        (h3(ErrorClass::RequestHeaderTooLarge, false, true), true),
+    ] {
+        assert_eq!(resp.status_code, 431);
+        assert_eq!(resp.body_bytes(), body.as_bytes());
+        assert_eq!(resp.error_class, Some(ErrorClass::RequestHeaderTooLarge));
+        assert!(!resp.connection_error);
+        assert_eq!(resp.request_on_wire, expected_on_wire);
+        assert_eq!(
+            http_observability_error_class(resp.connection_error, resp.status_code),
+            None,
+            "431 client refusal must not stamp X-Gateway-Error"
+        );
+
+        let retry_all = RetryConfig {
+            max_retries: 2,
+            retry_on_connect_failure: true,
+            retryable_status_codes: vec![431, 502, 503, 504],
+            retryable_methods: vec!["GET".to_string(), "POST".to_string()],
+            ..RetryConfig::default()
+        };
+        assert!(
+            !should_retry(&retry_all, "GET", &resp, 0),
+            "RequestHeaderTooLarge must never retry on GET (request_on_wire={expected_on_wire})"
+        );
+        assert!(
+            !should_retry(&retry_all, "POST", &resp, 0),
+            "RequestHeaderTooLarge must never retry on POST (request_on_wire={expected_on_wire})"
+        );
+    }
+
+    assert!(request_reached_wire(ErrorClass::RequestHeaderTooLarge));
+    assert!(!transport_failure_reached_wire(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+    assert!(error_class_is_health_neutral_for_test(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+    assert!(!error_class_is_backend_failure_for_test(
+        ErrorClass::RequestHeaderTooLarge
+    ));
+
+    // A local 431 refusal (including after retry rotation from another target)
+    // must never mint or rebind a sticky-session cookie on either HTTP/1-2 or
+    // HTTP/3 response paths.
+    let proxy = include_str!("../../../src/proxy/mod.rs");
+    assert!(
+        proxy.contains(
+            "if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge)"
+        ),
+        "H1/H2 response path must suppress sticky-session binding on RequestHeaderTooLarge"
+    );
+    let h3_server = include_str!("../../../src/http3/server.rs");
+    assert!(
+        h3_server
+            .contains("if h3_error_class == Some(crate::retry::ErrorClass::RequestHeaderTooLarge)"),
+        "H3 buffered response path must suppress sticky-session binding on RequestHeaderTooLarge"
     );
 }
 

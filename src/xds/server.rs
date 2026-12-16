@@ -433,7 +433,8 @@ impl XdsAdsServer {
         .with_node_waypoint_capture_scoping(scoping.node_waypoint_capture_scoping)
         .with_sidecar_http_routes(scoping.sidecar_http_routes)
         .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes)
-        .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination);
+        .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination)
+        .with_egress_admitted_workload_import(scoping.egress_admitted_workload_import);
         CpGrpcServer::filter_config_to_mesh_request_for_scope_and_bearer(
             config,
             &request,
@@ -574,7 +575,8 @@ impl XdsAdsServer {
             .with_node_waypoint_capture_scoping(scoping.node_waypoint_capture_scoping)
             .with_sidecar_http_routes(scoping.sidecar_http_routes)
             .with_service_waypoint_http_routes(scoping.service_waypoint_http_routes)
-            .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination);
+            .with_service_waypoint_l7_termination(scoping.service_waypoint_l7_termination)
+            .with_egress_admitted_workload_import(scoping.egress_admitted_workload_import);
         let mut config = config.clone();
         config.normalize_fields();
         config.normalize_mesh_fields();
@@ -3185,6 +3187,7 @@ mod tests {
             sidecar_http_routes: false,
             service_waypoint_http_routes: false,
             service_waypoint_l7_termination: false,
+            egress_admitted_workload_import: false,
         };
         let capture_carriers = |server: &XdsAdsServer| {
             server
@@ -3316,6 +3319,7 @@ mod tests {
                     sidecar_http_routes: false,
                     service_waypoint_http_routes: false,
                     service_waypoint_l7_termination: false,
+                    egress_admitted_workload_import: false,
                 },
             ),
         };
@@ -3523,6 +3527,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         ));
         assert!(server.waypoint_names.get(&tenant_key).is_some());
@@ -3610,6 +3615,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         );
         let bearer_restricted = bearer_restricted_server.filter_config_for_xds_request(
@@ -3622,6 +3628,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         );
         let bearer_multi_namespace = bearer_multi_namespace_server.filter_config_for_xds_request(
@@ -3634,6 +3641,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         );
 
@@ -3694,6 +3702,7 @@ mod tests {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
             },
         );
         let snapshot =

@@ -484,7 +484,7 @@ static INIT_CRYPTO: Once = Once::new();
 
 fn ensure_crypto_provider() {
     INIT_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -509,17 +509,16 @@ fn spawn_client_cert_required_origin(
     }
     let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
         Arc::new(roots),
-        Arc::new(rustls::crypto::ring::default_provider()),
+        Arc::new(crate::ring_provider::provider()),
     )
     .build()
     .expect("client cert verifier");
-    let config =
-        ServerConfig::builder_with_provider(Arc::new(rustls::crypto::ring::default_provider()))
-            .with_safe_default_protocol_versions()
-            .expect("tls versions")
-            .with_client_cert_verifier(verifier)
-            .with_single_cert(cert_chain, key)
-            .expect("server cert");
+    let config = ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+        .with_safe_default_protocol_versions()
+        .expect("tls versions")
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(cert_chain, key)
+        .expect("server cert");
     let acceptor = TlsAcceptor::from(Arc::new(config));
     tokio::spawn(async move {
         loop {

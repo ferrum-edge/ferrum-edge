@@ -382,7 +382,7 @@ impl Http2PoolManager {
             .await
             .map_err(|e| Http2PoolError::BackendUnavailable {
                 message: format!("DNS resolution failed for {}: {}", host, e),
-                source: Some(BackendUnavailableSource::Dns),
+                source: Some(BackendUnavailableSource::from_dns_error(&e)),
             })?;
         crate::plugins::otel_tracing::note_backend_dns_resolution_since(dns_started);
 
@@ -2077,7 +2077,7 @@ impl Http2PoolManager {
             .await
             .map_err(|e| Http2PoolError::BackendUnavailable {
                 message: format!("DNS resolution failed for {}: {}", host, e),
-                source: Some(BackendUnavailableSource::Dns),
+                source: Some(BackendUnavailableSource::from_dns_error(&e)),
             })?;
         crate::plugins::otel_tracing::note_backend_dns_resolution_since(dns_started);
 
@@ -2481,13 +2481,20 @@ pub fn classify_http2_pool_error(err: &Http2PoolError) -> crate::retry::ErrorCla
     }
 
     // A DnsCacheResolver egress-policy denial (a hostname that resolves — or
-    // rebinds — to a blocked IP) surfaces here inside a `BackendUnavailable`
-    // whose message carries "...denied by backend egress policy...". Classify it
-    // as the non-retryable, backend-health-neutral DispatchPolicyRejected BEFORE
-    // the `Dns` marker below maps it to DnsLookupError (retryable,
-    // connection_error=true), which would retry it and charge passive health /
-    // adaptive concurrency even though no backend was dialed.
-    if format!("{err:?}").contains("egress policy") {
+    // rebinds — to a blocked IP) surfaces here as the typed
+    // `BackendUnavailableSource::EgressPolicyDenied` marker. Classify it as the
+    // non-retryable, backend-health-neutral DispatchPolicyRejected (DnsLookupError
+    // would be retried, connection_error=true, and charged to passive health /
+    // adaptive concurrency even though no backend was dialed). Read from the
+    // type only: the formatted error chain carries a backend's GOAWAY debug
+    // data, which must not be able to claim this class (issue #7811).
+    if matches!(
+        err,
+        Http2PoolError::BackendUnavailable {
+            source: Some(BackendUnavailableSource::EgressPolicyDenied(_)),
+            ..
+        }
+    ) {
         return ErrorClass::DispatchPolicyRejected;
     }
 
@@ -2882,6 +2889,11 @@ pub enum BackendUnavailableSource {
     /// doesn't downcast to anything useful here, so we carry a marker and
     /// classify as `DnsLookupError`.
     Dns,
+    /// The shared DNS cache refused the resolved (or overridden) address under
+    /// the backend egress policy: nothing was dialed. Classified as the
+    /// non-retryable, backend-health-neutral `DispatchPolicyRejected` from this
+    /// variant alone, never from error text (issue #7811).
+    EgressPolicyDenied(crate::dns::EgressPolicyDenied),
     /// `rustls::pki_types::ServerName::try_from` rejected the hostname
     /// (invalid SNI label). Classified as `DnsLookupError` because the
     /// remediation is a DNS/config change.
@@ -2891,12 +2903,24 @@ pub enum BackendUnavailableSource {
     Shared(crate::pool::SharedPoolCreateError),
 }
 
+impl BackendUnavailableSource {
+    /// The marker for a failed shared-cache resolve: a typed egress-policy
+    /// denial keeps its type, any other failure is a DNS failure.
+    fn from_dns_error(error: &anyhow::Error) -> Self {
+        match crate::dns::egress_policy_denial_in_chain(error.as_ref()) {
+            Some(denial) => Self::EgressPolicyDenied(denial.clone()),
+            None => Self::Dns,
+        }
+    }
+}
+
 impl std::error::Error for BackendUnavailableSource {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Io(e) | Self::Tls(e) => Some(e),
             Self::Hyper(e) => Some(e),
             Self::Shared(e) => Some(e),
+            Self::EgressPolicyDenied(e) => Some(e),
             Self::Dns | Self::InvalidDnsName => None,
         }
     }
@@ -2909,6 +2933,7 @@ impl std::fmt::Display for BackendUnavailableSource {
             Self::Tls(e) => write!(f, "{}", e),
             Self::Hyper(e) => write!(f, "{}", e),
             Self::Dns => write!(f, "dns resolution failed"),
+            Self::EgressPolicyDenied(e) => write!(f, "{}", e),
             Self::InvalidDnsName => write!(f, "invalid dns name"),
             Self::Shared(e) => write!(f, "{}", e),
         }

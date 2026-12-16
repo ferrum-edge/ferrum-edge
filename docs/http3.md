@@ -324,7 +324,7 @@ Because the two directions progress concurrently, a server that answers before t
 - **Terminating upload faults end the RPC.** A client upload abort (a reset or a lost connection), undecodable trailing metadata or request DATA, or an oversized upload wakes the relay immediately and terminates with `CANCELLED` / `INVALID_ARGUMENT` / `RESOURCE_EXHAUSTED` respectively — mapped exactly like the pre-headers dispatch-failure path. A client abort also marks the transaction `client_disconnected`; the committed HTTP `200` stands (issue #6772). The first fault latches. The clean-status-vs-reset rule is the deadline arm's: a terminal status is appended only while no body bytes are client-visible.
 - **A backend that stops reading the request is NOT a fault.** A gRPC server may legitimately STOP_SENDING / reset the request direction once it has everything it needs, so that condition is recorded but never terminates a still-streaming response, and it never decorates a completed RPC.
 - **No new health signals.** Every terminating upload fault is client-caused and health-neutral (`ClientDisconnect`); a gateway-authored fault status is never latched as the backend's terminal `grpc-status`, so it cannot train the adaptive-concurrency limiter.
-- **A cancelled receive half is always closed with `STOP_SENDING(H3_NO_ERROR)`.** Retiring a pump routinely cancels a frontend `recv_data` / `recv_trailers` mid-poll — that *is* the headline bidi shape, where the backend's terminal trailers arrive while the client is still uploading — and the client's request direction must then be halted gracefully. Stock `h3-quinn` 0.0.10 cannot do it: it moves its `quinn::RecvStream` into a `ReusableBoxFuture` while the read is `Pending`, leaving its own slot as `None`, so `stop_sending` unwraps that `None` and aborts the process under `panic = "abort"`. Skipping the call is not a fix either — dropping the half falls through to `quinn::RecvStream::drop`, which emits `STOP_SENDING(0)`, and `0x0` is not an HTTP/3 error code (RFC 9114 §8.1 defines `H3_NO_ERROR = 0x0100`), so clients log a spurious remote reset on an RPC that *succeeded*. Ferrum therefore carries a scoped vendored `h3-quinn` patch that keeps the stream owned inline (`vendor/h3-quinn-0.0.10-ferrum-patched`, retirement plan in `docs/upstream-h3-quinn-patches/001-stop-sending-during-in-flight-read/`), and both request-upload pumps — the native one and the cross-protocol H3→H2 pump in `dispatch_grpc_streaming` — call `halt_request_body` unconditionally. Nothing about cancellation, the request-body ceiling, or the backend reset is relaxed to achieve this.
+- **A cancelled receive half is always closed with `STOP_SENDING(H3_NO_ERROR)`.** Retiring a pump routinely cancels a frontend `recv_data` / `recv_trailers` mid-poll — that *is* the headline bidi shape, where the backend's terminal trailers arrive while the client is still uploading — and the client's request direction must then be halted gracefully. Stock `h3-quinn` cannot do it: it moves its `quinn::RecvStream` into a `ReusableBoxFuture` while the read is `Pending`. In 0.0.10, `stop_sending` then unwrapped a `None` and aborted the process under `panic = "abort"`. In 0.0.12 it defers the code until the next `poll_data`, but the pumps halt and then drop the receive half, so that poll never runs and the code is lost. Skipping the call is not a fix either — dropping the half falls through to `quinn::RecvStream::drop`, which emits `STOP_SENDING(0)`, and `0x0` is not an HTTP/3 error code (RFC 9114 §8.1 defines `H3_NO_ERROR = 0x0100`), so clients log a spurious remote reset on an RPC that *succeeded*. Ferrum therefore carries a scoped vendored `h3-quinn` patch that keeps the stream owned inline (`vendor/h3-quinn-0.0.12-ferrum-patched`, retirement plan in `docs/upstream-h3-quinn-patches/001-stop-sending-during-in-flight-read/`), and both request-upload pumps — the native one and the cross-protocol H3→H2 pump in `dispatch_grpc_streaming` — call `halt_request_body` unconditionally. Nothing about cancellation, the request-body ceiling, or the backend reset is relaxed to achieve this.
 - **Opening is pre-wire.** `open_bidi_backend_stream` writes only the request HEADERS and polls no frontend body, so a stale cached connection is always safe to replace. After it returns, nothing is replayable.
 
 The streaming request-body pool path retries a stale cached H3 connection only when `H3PoolError::request_on_wire()` is false. At that boundary `send_request` did not open a backend stream and the borrowed frontend body has not been polled, so reconnecting to the same target is safe. Post-wire failures are never replayed: body bytes may already have reached the backend, and automatically retrying a gRPC `POST` could execute it twice. The same pre-wire reconnect covers the hyper-`Incoming` streaming variants used by the H1/H2 frontend → H3 backend path (`request_streaming_incoming_body_under_authorization` / `request_with_target_streaming_incoming_body_under_authorization`): because the `Incoming` body is moved into the request, a pre-wire failure hands the still-unpolled body back to the pool caller alongside the error, and the caller replays it once on a fresh connection under the same `request_on_wire()` gate. The full-duplex gRPC opener satisfies the same gate trivially: it is pre-wire up to and including `send_request`, so a cached-connection failure has consumed nothing.
@@ -343,9 +343,9 @@ A backend that was H3-capable at refresh time may later lose its QUIC listener �
 
 Every H3 backend failure path — H1/H2 frontend→H3 backend (`proxy_to_backend`, `proxy_to_backend_http3_retry`) and H3 frontend→H3 backend (`http3/server.rs` streaming-body / streaming-response / buffered) — classifies the error via `is_h3_transport_error_class` (ConnectionRefused / Timeout / Reset / Closed / TlsError / ProtocolError / DnsLookupError / PortExhaustion). The classifier looks at `error_class` only, NOT `connection_error`: `classify_h3_error` flags GOAWAY / stream reset as `connection_error=false`, but they are still H3 transport failures that warrant a downgrade. Backend response read deadlines classify as `ReadWriteTimeout` for retry/LB/accounting, but are intentionally excluded from H3 capability downgrade because a stalled response does not prove the target has lost QUIC/H3 support. The pool carries a typed `H3PoolError::is_read_timeout()` signal for these (set when `backend_read_timeout_ms` expires around `recv_response()` or the buffered `recv_data` drain), and every gateway H3 dispatch site maps it to **504** `{"error":"Backend timeout"}` with `connection_error=false` — the same client-visible outcome as the direct-H2 / HBONE / sidecar-mTLS read-timeout arms — instead of the generic 502. The same shared mapper answers a connect timeout with **504** (still pre-wire, `connection_error=true`) and a DestinationRule `maxConnections` refusal with **503**, exactly as on HTTP/1.1 and HTTP/2. On a transport-class failure the registry entry is Arc-swapped so `plain_http.h3 = Unsupported` via `BackendCapabilityRegistry::mark_h3_unsupported`, with an operator-visible `last_probe_error`. Subsequent requests see `Unsupported`, skip the native H3 pool, and route via the cross-protocol bridge. The next periodic refresh re-probes; if the backend recovered, `Supported` is restored.
 
-**The downgrade needs a proven TCP fallback.** The bridge is reqwest over TCP, so `mark_h3_unsupported` lands only when the same record has `plain_http.h2_tls` or `plain_http.h1` `Supported`. An HTTP/3-only target (its HTTP/2 probe never succeeded, typically because nothing listens on TCP) keeps `h3 = Supported` after a request-path failure, and the next request dials HTTP/3 again. Downgrading it would turn one failed request — a backend `RESET_STREAM`, a restart, or a backend `H3_MESSAGE_ERROR` — into a `502` on every request until the next refresh. A dual-stack target still downgrades and keeps serving over TCP. The refused downgrade does not republish the record, so it cannot strand a concurrent probe. The trade-off is deliberate: a target whose HTTP/2 probe has not yet succeeded (for example a transient TCP failure on the first probe) also stays on HTTP/3 if its QUIC listener later disappears, and moves to TCP only once a refresh proves the TCP side. The gate treats `h1` as a fallback for every request kind, so native HTTP/3 gRPC on a target whose TCP side speaks only HTTP/1.1 still downgrades to the HTTP/2 bridge, as before.
+**The downgrade needs a proven TCP fallback.** The bridge is reqwest over TCP, so `mark_h3_unsupported` lands only when the same record has `plain_http.h2_tls` or `plain_http.h1` `Supported` from current evidence (`PlainHttpCapabilities::has_proven_tcp_fallback`). A TCP verdict the latest refresh carried forward over an HTTP/2 probe that got no answer (see the next paragraph) is not current evidence: the record marks it `tcp_verdict_unconfirmed`, and a target that served HTTP/2 earlier but no longer answers on TCP stays on HTTP/3 instead of being moved onto a dead TCP path. The mark clears when a later HTTP/2 probe gets an answer (HTTP/2 negotiated or ALPN selected HTTP/1.1) or a request observes ALPN over TCP; a probe refused by the gateway's own `maxConnections` ceiling leaves it as it was. An HTTP/3-only target (its HTTP/2 probe never succeeded, typically because nothing listens on TCP) keeps `h3 = Supported` after a request-path failure, and the next request dials HTTP/3 again. Downgrading it would turn one failed request — a backend `RESET_STREAM`, a restart, or a backend `H3_MESSAGE_ERROR` — into a `502` on every request until the next refresh. A dual-stack target still downgrades and keeps serving over TCP. The refused downgrade does not republish the record, so it cannot strand a concurrent probe. The trade-off is deliberate: a target whose HTTP/2 probe has not yet succeeded, or whose latest HTTP/2 probe got no answer (for example a transient TCP failure during that refresh), also stays on HTTP/3 if its QUIC listener later disappears, and moves to TCP only once a refresh or a request proves the TCP side again. A successful HTTP/2 request does not confirm the TCP verdict (that would add a registry lookup to every direct HTTP/2 request); to re-confirm it before the next scheduled refresh, run `POST /backend-capabilities/refresh`. The gate treats `h1` as a fallback for every request kind, so native HTTP/3 gRPC on a target whose TCP side speaks only HTTP/1.1 still downgrades to the HTTP/2 bridge, as before.
 
-**Refresh must not undo a proven classification.** The periodic refresh builds a fresh record per target, so a probe that fails for reachability reasons alone would otherwise wipe a working `Supported` entry for a whole refresh interval (default 24 h). `probe_h3` / `probe_h2_tls` therefore merge against the previous record via `merge_protocol_probe_classification`: a transient class (`DnsLookupError`, `ConnectionTimeout`, `ConnectionRefused`, `PortExhaustion`) or a TLS-config build failure carries the prior verdict forward, mirroring the HBONE probe's preserve-on-non-capability-failure contract, while ALPN/protocol evidence still downgrades. A **first** probe has no verdict to protect, so it still classifies definitively — a QUIC connect timeout is indistinguishable from "no QUIC listener", and preserving `Unknown` there would leave every non-QUIC HTTPS backend permanently unclassified. A probe failure against a target previously classified `Supported` always stamps `last_probe_error`, so both a real downgrade and a preserved-but-stale record are visible in `GET /backend-capabilities`; expected "no QUIC here" outcomes stay silent so healthy backends do not report a phantom error every cycle. The plaintext h2c capability probe follows the same operator-noise rule at the tracing layer: an expected HTTP/1.1 h2c miss is debug-only (see [Backend Capability Registry](admin_api.md#backend-capability-registry)), while request-time gRPC failures, probe dial timeouts, port exhaustion, and unexpected candidate connection/handshake failures stay at WARN/ERROR.
+**Refresh must not undo a proven classification.** The periodic refresh builds a fresh record per target, so a probe that fails for reachability reasons alone would otherwise wipe a working `Supported` entry for a whole refresh interval (default 24 h). `probe_h3` / `probe_h2_tls` therefore merge against the previous record via `merge_protocol_probe_classification`: a transient class (`DnsLookupError`, `ConnectionTimeout`, `ConnectionRefused`, `PortExhaustion`) or a TLS-config build failure carries the prior verdict forward (an HTTP/2 verdict carried this way still steers dispatch but is marked `tcp_verdict_unconfirmed`, so it does not authorize a request-path HTTP/3 downgrade), mirroring the HBONE probe's preserve-on-non-capability-failure contract, while ALPN/protocol evidence still downgrades. A **first** probe has no verdict to protect, so it still classifies definitively — a QUIC connect timeout is indistinguishable from "no QUIC listener", and preserving `Unknown` there would leave every non-QUIC HTTPS backend permanently unclassified. A probe failure against a target previously classified `Supported` always stamps `last_probe_error`, so both a real downgrade and a preserved-but-stale record are visible in `GET /backend-capabilities`; expected "no QUIC here" outcomes stay silent so healthy backends do not report a phantom error every cycle. The plaintext h2c capability probe follows the same operator-noise rule at the tracing layer: an expected HTTP/1.1 h2c miss is debug-only (see [Backend Capability Registry](admin_api.md#backend-capability-registry)), while request-time gRPC failures, probe dial timeouts, port exhaustion, and unexpected candidate connection/handshake failures stay at WARN/ERROR.
 
 **Refresh write-back is compare-and-commit, not a blind overwrite.** A probe spans an `await`, so a request-path downgrade (`mark_h3_unsupported`, `mark_h2_tls_unsupported`, `mark_hbone_unsupported`) can land in the middle of it. The refresh therefore takes exactly ONE pre-probe observation and uses it for both roles: it is the `previous` input to `merge_protocol_probe_classification` AND the compare expectation of the write-back. Two independent reads would leave the merge reasoning about one version while the write compared against another, which is the race itself. The refresh does not call the primitives itself: it opens `BackendCapabilityRegistry::begin_probe_commit`, which takes that one observation (`snapshot_for_probe`) and compares each write through `commit_probe` (see the staged write-back below).
 
@@ -371,7 +371,7 @@ The four `recv_response` `.map_err` sites in [src/http3/client.rs](../src/http3/
 
 Out of scope: the `recv_data` Err path is recovered by `drain_h3_response_body` only when the body was already complete — a close mid-body produces a truncated response, which IS a real protocol fault from the backend's perspective and stays on the transport-failure path so the registry downgrades.
 
-**The h3 frame-drain patch.** Stock `h3 0.0.8` `FrameStream::try_recv` propagates a QUIC connection error before the frame decoder consumes bytes already buffered in `BufRecvStream::buf` — exactly the case when a coalesced UDP datagram delivers HEADERS + CONNECTION_CLOSE in one recv batch — which turned a complete response into a 502. The vendored `vendor/h3-0.0.8-ferrum-patched/` crate carries the fix (`docs/upstream-h3-patches/001-recv-frame-drain-on-quic-close/`), so `recv_response` returns the buffered HEADERS frame in that case. The gateway-side suppression in this section remains correct on its own for a graceful close that arrives before any HEADERS were buffered, and it stays.
+**Buffered frames before a QUIC close.** `h3 0.0.8` `FrameStream::try_recv` propagated a QUIC connection error before the frame decoder consumed bytes already buffered in `BufRecvStream::buf`. That is exactly the case when a coalesced UDP datagram delivers HEADERS + CONNECTION_CLOSE in one recv batch, and it turned a complete response into a 502. Ferrum carried a vendored fix for this (h3 patch 001). h3 0.0.9 decodes buffered frames before it polls the transport ([hyperium/h3#344](https://github.com/hyperium/h3/pull/344)), so the patch retired (`docs/upstream-h3-patches/_retired/001-recv-frame-drain-on-quic-close/STATUS.md`) and `recv_response` still returns the buffered HEADERS frame in that case. The gateway-side suppression in this section remains correct on its own for a graceful close that arrives before any HEADERS were buffered, and it stays.
 
 **Retry semantics for graceful-close 502s.** `GracefulRemoteClose` is post-wire by construction: the request reached the backend (and may have been processed) before the close arrived. The synthetic 502 it produces therefore reports `connection_error=false`, which means the gateway-level retry loop respects `retryable_methods` instead of treating it as a free idempotent replay. In practice:
 
@@ -439,6 +439,91 @@ When the stream FIN and the connection-level frame coalesce into the same UDP da
 The two H3 streaming forwarders in `http3/server.rs` (`handle_h3_request`, `proxy_to_backend_h3_streaming`) apply the same predicates inline. Both count received bytes unconditionally, so the `received == content_length` completeness check still works when `FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES=0` disables the size limit.
 
 Tests: `h3_buffered_response_survives_graceful_close_race`, `h3_goaway_after_complete_body_is_treated_as_graceful`, `h3_stream_reset_after_partial_body_is_not_treated_as_graceful` (`tests/integration/http3_integration_tests.rs`). The scripted backend skips `stream.finish()` and emits `CloseConnectionWithCode(0x100)` / `SendGoaway(0)` / `SendStreamReset(0x100)` directly so the recovery path is deterministic on every platform — no FIN/close race to win.
+
+### Backend QUIC keep-alive (issue #7856)
+
+QUIC's idle timer runs on packets, not on open streams (RFC 9000 §10.1). A
+backend connection whose only stream is waiting for a slow response head, or for
+the next event of a quiet streamed body such as SSE, sends nothing; without
+keep-alive both ends would close it as idle after the smaller of the two
+endpoints' idle timeouts (30 s by default), and the request would fail as a 504
+whatever `backend_read_timeout_ms` allowed. Backend connections therefore send a
+QUIC PING every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`. The 5 s cap keeps a
+connection alive when the backend negotiates a shorter idle timeout than the
+gateway; when `FERRUM_HTTP3_IDLE_TIMEOUT=0` the interval is 5 s, since the
+backend may still run its own timer. The response-head and body waits stay
+bounded by `backend_read_timeout_ms`. The interval is fixed when the
+connection is built (quinn does not expose the negotiated idle timeout), so a
+backend that advertises an idle timeout of 5 s or less can still close a
+silent connection between PINGs; raise that backend's idle timeout.
+The standalone `Http3Client` (a test and diagnostic client with no read
+deadline) does not send keep-alives, so the QUIC idle timer still ends its
+waits.
+
+Keep-alive also holds unused pooled connections open, so they are no longer
+closed by the QUIC idle timer after 30 s. They are retired by the pool's idle
+eviction (`FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS`, default 120 s), and a
+backend that drops a connection is still detected and the connection replaced.
+The frontend listener is unchanged.
+
+### Which request failures evict a pooled backend connection
+
+Many requests share each pooled backend QUIC connection, so a failed request
+drops the connection from the pool only when the failure is connection-level:
+
+- the QUIC connection has closed (the backend's `CONNECTION_CLOSE`, a QUIC
+  transport or HTTP/3 connection error, an idle timeout, or a local close);
+- the backend closed it gracefully (`GOAWAY` / `H3_NO_ERROR`), so it takes no
+  new streams;
+- a new request stream could not be opened on it because the connection failed
+  the open (a connection error, a `GOAWAY`, or a QUIC failure of the open).
+  Eviction needs this positive evidence: no other pre-wire failure evicts.
+
+A failure scoped to one request leaves the connection pooled, and the pool
+does not reopen that request on another connection itself (the gateway's retry
+policy decides whether it is retried):
+
+- a fault in the client's own upload (the client reset or closed its stream or
+  connection, a malformed body or trailers, a body over the request-body
+  limit);
+- the request's authorization lifetime or client deadline, or a route
+  deadline;
+- the wait for backend stream credit (`backend_read_timeout_ms`, issue #7866);
+- a request header or client-supplied trailer section larger than the
+  backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (RFC 9114 §4.2.2),
+  which the client refuses to send (classified as `RequestHeaderTooLarge`,
+  answered `431` or native gRPC Trailers-Only `RESOURCE_EXHAUSTED` before the
+  response starts — or, on full-duplex native gRPC after response headers are
+  committed, terminal `RESOURCE_EXHAUSTED` trailers while zero response DATA
+  bytes have been offered and a stream reset `H3_INTERNAL_ERROR` once response
+  DATA bytes have been offered — neutral for circuit breakers, passive health,
+  capability caching, sticky-session rebinding, and retries), or a backend that
+  stops or resets the new request stream (for example with
+  `H3_REQUEST_REJECTED`) while its HEADERS are written;
+- a request the gateway could not build for the backend (for example a URI
+  that does not parse);
+- a stream error after the request reached the backend (the backend reset that
+  one stream, or a read or write timeout) while the connection itself stays
+  open.
+
+A request-scoped cause wins even when the connection closes while the failure
+is reported: the request goes back to the gateway's retry policy rather than
+being reopened on another connection, and the next pool lookup drops the
+closed connection.
+
+One predicate, `cached_h3_failure_evicts_connection` in
+[src/http3/client.rs](../src/http3/client.rs), makes this decision for every
+pool entry point: buffered, streaming-response, both streaming-upload variants
+(HTTP/3 and HTTP/1.1 or HTTP/2 clients), and the full-duplex gRPC opener.
+A request-scoped failure says nothing about the connection, so evicting on
+one would only force the next request to dial a new QUIC and TLS connection
+while the old one kept serving its other streams (and, under a DestinationRule
+`connectionPool.tcp.maxConnections` cap, kept its slot). A connection that
+later dies is still evicted by the next request that finds it closed. An
+eviction removes only the connection the request failed on: if another request
+has already replaced it under the same pool key, the replacement stays. A pool
+lookup that finds a connection closed rechecks the entry before removing it for
+the same reason.
 
 ## Cross-protocol bridge
 
@@ -549,10 +634,9 @@ refuses them too (issue #7679):
 
 - **Malformed header section** (RFC 9114 §4.3): a pseudo-header that appears
   twice, a pseudo-header after a regular field, or more than one `host` field.
-  The vendored h3 crate refuses the request with a stream error
-  `H3_MESSAGE_ERROR` before Ferrum sees it (h3 patch
-  [006](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/README.md),
-  a backport of upstream h3 0.0.9). Nothing reaches routing, plugins, the
+  h3 refuses the request with a stream error `H3_MESSAGE_ERROR` before
+  Ferrum sees it (upstream h3 0.0.9, hyperium/h3#395 and #359; Ferrum carried
+  this as vendored h3 patch 006 on 0.0.8, now retired). Nothing reaches routing, plugins, the
   transaction log, or a backend. A request trailer section gets the pseudo-header
   checks too (a repeated pseudo-header, or one after a regular field, is
   refused as a malformed upload, below, and the upload never completes at the
@@ -1213,7 +1297,19 @@ reject every other non-zero value; Ferrum's method allowlist is the
 application-layer admission control (there is no finite QUIC TLS byte cap). On
 accepted 0-RTT requests the gateway forwards `Early-Data: 1` to the backend
 (same shim as plain H3 / cross-protocol bridge) so origins can apply their own
-replay-safety policy.
+replay-safety policy. `Early-Data` is gateway-owned on every HTTP/3 backend
+path: at ingress the frontend drops every client copy, in every spelling a
+CGI-style backend reads as the same field (`early_data`, `Early_Data`, any
+case), and records `Early-Data: 1` for a 0-RTT request before any plugin runs.
+Native H3, the cross-protocol bridges, the WebSocket bridge, mesh (HBONE /
+Sidecar mTLS) dispatch, a retry rotated onto a non-H3 target, and
+`request_mirror` secondaries therefore all carry the gateway's value and
+never the client's (issue #8053). After the request-phase plugins (and after
+every deferred pass and egress header overlay) a 0-RTT request's marker is
+re-asserted as exactly one `Early-Data: 1`, so a header rule that removes it
+or adds a contradicting `early_data: 0` cannot reach the backend. A client
+cannot assert `Early-Data` on HTTP/3: a 1-RTT request is forwarded without it
+even when the client sent one.
 
 A request counts as early data only when the handshake was still pending
 when the accept loop checked it, right after accepting the request's stream.
@@ -1293,10 +1389,11 @@ Unit tests in `tests/unit/gateway_core/http3_websocket_tests.rs` cover:
   `:protocol=websocket` as `HttpFlavor::WebSocket`.
 - Other `:protocol` values (`webtransport`, `connect-udp`) are NOT
   classified as WebSocket.
-- The vendored h3 patch (`docs/upstream-h3-patches/002-extended-connect-websocket-protocol/`)
-  exposes `h3::ext::Protocol::WEB_SOCKET` so the wire-level pseudo-header
-  decoder accepts `:protocol=websocket` instead of rejecting the entire
-  HEADERS frame as malformed.
+- h3 0.0.9 exposes `h3::ext::Protocol::WEBSOCKET`, so the wire-level
+  pseudo-header decoder accepts `:protocol=websocket`. The vendored h3 patch
+  (`docs/upstream-h3-patches/002-extended-connect-websocket-protocol/`) also
+  parses registered `:protocol` tokens ASCII-case-insensitively (RFC 9110
+  §7.8), so `:protocol=WebSocket` is not reset as malformed.
 - Env-config parsing of `FERRUM_HTTP3_WEBSOCKET_ENABLED` (defaults to
   true, parses `true` / `false` correctly).
 
@@ -1826,9 +1923,12 @@ from. It installs both at `h3::server::builder()` for untrusted frontend
 clients. Every production pooled H3 backend connection installs the declared
 frame ceiling through `h3::client::builder()` as well; `h3::client::new` keeps
 the unbounded upstream default and is not used on those constructors. A
-malicious or compromised H3 backend can declare an enormous HEADERS, unknown,
-CONTROL, or PUSH frame the same way a frontend client can; QUIC flow control
-does not bound accumulation on either side. Backend clients also set a distinct
+malicious or compromised H3 backend can declare an oversized HEADERS, CONTROL,
+or PUSH frame the same way a frontend client can; QUIC flow control does not
+bound accumulation on either side. h3 0.0.9 caps those frames at fixed
+per-type limits (HEADERS/PUSH_PROMISE 1 MiB, SETTINGS 64 KiB) and skips unknown
+frame types without buffering them; Ferrum's ceiling narrows the fixed limits
+to its header policy. Backend clients also set a distinct
 decoded response field-section ceiling to the smaller of the buffered
 non-`DATA` frame ceiling and the absolute field-section cap of **768,000 bytes**
 (issue #4538). The buffered-frame ceiling is twice the frontend request policy;
@@ -1843,11 +1943,14 @@ effectively unbounded.
 `try_with_capacity` computes `n + n / 3`, rounds it up to the next power of two,
 and refuses once the result exceeds `MAX_SIZE = 1 << 15`. The real construction
 ceiling is therefore **24,576 entries**, not 32,768: `24_576` yields `32_768`
-(accepted) and `24_577` yields `65_536` (refused). The vendored `h3` builds every
-request and response head with `HeaderMap::with_capacity(headers.len())` on the
-raw decoded field vector, before any per-field validation and before Ferrum's own
-`431` check, so a decoded field count above 24,576 aborts the whole gateway
-process under `panic = "abort"`.
+(accepted) and `24_577` yields `65_536` (refused). h3 0.0.8 built every request
+and response head with `HeaderMap::with_capacity(headers.len())` on the raw
+decoded field vector, before any per-field validation and before Ferrum's own
+`431` check, so a decoded field count above 24,576 aborted the whole gateway
+process under `panic = "abort"`. h3 0.0.9 uses `try_with_capacity` and refuses
+such a section as malformed instead; the cap below still keeps every section
+Ferrum's policy admits constructible, so the refusal is never reachable from
+an in-policy request.
 
 QPACK bounds only the accumulated field-section size, never the field count, and
 accounts `name + value + 32` bytes per field, so a field section of size `S`
@@ -1866,7 +1969,7 @@ kill the process.
 | Value | Source | Effect |
 |---|---|---|
 | Frontend `SETTINGS_MAX_FIELD_SECTION_SIZE` | `FERRUM_MAX_HEADER_SIZE_BYTES`, floored at 16 KiB, capped at 768,000 bytes, clamped into the QUIC varint range | Advertised to the client, and enforced by frontend QPACK decoding. |
-| Buffered non-`DATA` frame ceiling | 2x the frontend field-section size | On frontend and pooled backend connections, a frame whose **declared** payload length exceeds it is refused before a single payload byte is buffered. |
+| Buffered HEADERS/PUSH_PROMISE/SETTINGS frame ceiling | 2x the frontend field-section size, never above h3's fixed limits (1 MiB / 64 KiB) | On frontend and pooled backend connections, a frame whose **declared** payload length exceeds it is refused before a single payload byte is buffered. |
 | Backend decoded response field-section ceiling | The smaller of the buffered non-`DATA` frame ceiling and 768,000 bytes | On pooled backend connections, QPACK decoding stops before a compact response can expand into more fields than `http::HeaderMap` can be constructed with (24,576 entries; QPACK accounts 32 bytes per decoded field). |
 
 **Failure posture.** The refusal happens as soon as the frame's type and length
@@ -1876,8 +1979,7 @@ an accumulation target — and is a *connection* error of type
 resource-exhaustion attempt, not a malformed frame, so `H3_FRAME_ERROR` would
 misreport it. The declared length is compared against the raw `u64` varint
 before any `usize` conversion, so a `2^32 + n` declaration cannot truncate into
-a short frame on a 32-bit target and slip under the ceiling; a length the
-platform cannot address is refused the same way whatever the ceiling is.
+a short frame on a 32-bit target and slip under the ceiling.
 
 Both the request streams and the peer's unidirectional control and push streams
 decode under the same ceiling.
@@ -1934,7 +2036,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | Variable | Default | Purpose |
 |---|---|---|
 | `FERRUM_ENABLE_HTTP3` | `false` | Enable the QUIC listener |
-| `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
+| `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. Backend connections also send QUIC keep-alive PINGs every `min(idle timeout / 3, 5 s)` (5 s when the timer is disabled), so a request that waits on a slow response head or a quiet streamed body is bounded by `backend_read_timeout_ms`, not by the QUIC idle timer ([details](#backend-quic-keep-alive-issue-7856)). See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
 | `FERRUM_HTTP3_MAX_STREAMS` | `1000` | Max concurrent streams per QUIC connection |
 | `FERRUM_HTTP3_MAX_UNVALIDATED_HANDSHAKES` | `1024` | In-flight QUIC handshakes per listener for clients whose source address is not yet validated; these are charged to the shared connection budget only once they complete. Further unvalidated Initials receive a stateless Retry; `0` retries every unvalidated client. See [QUIC address validation](#quic-address-validation-and-handshake-admission). |
 | `FERRUM_HTTP3_STREAM_RECEIVE_WINDOW` | `262,144` | **Frontend** per-stream QUIC flow-control window (256 KiB; raise for high-throughput workloads). Must be in `[1, 2^62-1]`. |
@@ -1944,7 +2046,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 | `FERRUM_HTTP3_BACKEND_RECEIVE_WINDOW` | `33,554,432` | **Backend** pool connection-level QUIC flow-control window (32 MiB), the aggregate governor for every multiplexed stream on one backend connection. Must be in `[1, 2^62-1]`. |
 | `FERRUM_HTTP3_BACKEND_SEND_WINDOW` | `8,388,608` | **Backend** pool connection-level send window (8 MiB). Must be greater than 0. |
 | `FERRUM_HTTP3_CONNECTIONS_PER_BACKEND` | `4` | H3 backend pool connections per target. A request waiting for stream credit on a connection at the backend's concurrent-stream limit fails at `backend_read_timeout_ms` ([details](#backend-stream-credit-wait-issue-7866)) |
-| `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction |
+| `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` | `120` | H3 backend connection idle eviction. Backend QUIC keep-alive keeps unused pooled connections open, so this is what retires them |
 | `FERRUM_HTTP3_COALESCE_MIN_BYTES` | `32,768` | Response coalesce flush target. Clamped to `[H3_COALESCE_MIN_FLOOR=1 KiB, H3_COALESCE_MAX_CAP=1 MiB]`. |
 | `FERRUM_HTTP3_COALESCE_MAX_BYTES` | `32,768` | Response coalesce buffer capacity. Same H3-specific bounds — see [docs/response_body_streaming.md](response_body_streaming.md#response-body-coalescing) for the cross-protocol coalescing architecture. |
 | `FERRUM_HTTP3_FLUSH_INTERVAL_MICROS` | `200` | Response coalesce time-based flush interval. H3-specific (the reqwest path flushes on `Pending` by default; its optional hold window is `FERRUM_RESPONSE_COALESCE_FLUSH_MS`). |

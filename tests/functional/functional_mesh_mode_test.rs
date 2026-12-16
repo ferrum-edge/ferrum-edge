@@ -2625,7 +2625,7 @@ async fn mesh_inbound_server_leaf(
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert)?;
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let (cert_pem, key_pem) = client_identity;
     let chain: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -2712,7 +2712,7 @@ async fn mesh_inbound_mtls_connect(
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert)?;
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots);
@@ -3462,7 +3462,7 @@ async fn mesh_inbound_http_get(
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert)?;
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_root_certificates(roots);
@@ -5321,7 +5321,7 @@ struct MeshRetryBackendObservation {
 }
 
 fn mesh_retry_mtls_server_config(svid: &GeneratedGatewaySvid) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ca_pem = std::fs::read(&svid.trust_bundle_path).expect("read mesh retry trust bundle");
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_slice()).filter_map(|cert| cert.ok()) {
@@ -10588,7 +10588,7 @@ async fn start_udp_echo_backend() -> (Ipv4Addr, u16, tokio::task::JoinHandle<()>
 /// Build an mTLS HTTP/2 client config presenting `svid`'s leaf cert + key, with
 /// the permissive server-cert verifier (see [`AnyServerCert`]). ALPN `h2`.
 fn udp_dest_client_config(svid: &GeneratedGatewaySvid) -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let cert_pem = std::fs::read(&svid.cert_path).expect("read client svid cert");
     let key_pem = std::fs::read(&svid.key_path).expect("read client svid key");
     let chain: Vec<_> = CertificateDer::pem_slice_iter(cert_pem.as_slice())
@@ -11730,7 +11730,7 @@ fn sidecar_ingress_client_config(
             .add(cert)
             .map_err(|e| format!("add mesh CA root: {e}"))?;
     }
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let builder = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("client protocol versions: {e}"))?
@@ -19403,7 +19403,7 @@ fn h3_mesh_server_config(
     svid: &GeneratedGatewaySvid,
     snis: Arc<Mutex<Vec<Option<String>>>>,
 ) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ca_pem = std::fs::read(&svid.trust_bundle_path).expect("read mesh peer trust bundle");
     let mut roots = rustls::RootCertStore::empty();
     for cert in CertificateDer::pem_slice_iter(ca_pem.as_slice()).filter_map(|cert| cert.ok()) {
