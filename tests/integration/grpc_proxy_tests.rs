@@ -6465,8 +6465,14 @@ async fn grpc_web_and_ai_request_guard_allow_benign_and_refuse_json_in_protobuf_
     });
 
     let mut proxy = create_grpc_proxy("grpc-web-ai-guard", "/grpc-web-guard", backend_addr.port());
-    attach_test_plugin(&mut proxy, "grpc-web-plugin");
-    attach_test_plugin(&mut proxy, "ai-guard-plugin");
+    proxy.plugins = vec![
+        ferrum_edge::config::types::PluginAssociation {
+            plugin_config_id: "grpc-web-plugin".to_string(),
+        },
+        ferrum_edge::config::types::PluginAssociation {
+            plugin_config_id: "ai-guard-plugin".to_string(),
+        },
+    ];
     let plugins = vec![
         test_plugin_config(
             "grpc-web-plugin",
@@ -6494,6 +6500,35 @@ async fn grpc_web_and_ai_request_guard_allow_benign_and_refuse_json_in_protobuf_
     }
     framed_json_native.extend_from_slice(br#""}"#);
     assert_eq!(framed_json_native.len(), 5 + 123);
+
+    fn decode_grpc_web_body(body: &[u8], text_mode: bool) -> Vec<u8> {
+        use base64::engine::general_purpose::STANDARD as BASE64;
+        if !text_mode {
+            return body.to_vec();
+        }
+        // Streaming gRPC-Web text responses may concatenate independently
+        // padded base64 segments (DATA segment + terminal trailer segment).
+        let mut out = Vec::new();
+        let mut start = 0usize;
+        while start < body.len() {
+            let end = match body[start..].iter().position(|&b| b == b'=') {
+                Some(eq_offset) => {
+                    let mut end = start + eq_offset;
+                    while end < body.len() && body[end] == b'=' {
+                        end += 1;
+                    }
+                    end
+                }
+                None => body.len(),
+            };
+            let decoded = BASE64
+                .decode(&body[start..end])
+                .unwrap_or_else(|e| panic!("gRPC-Web text segment base64 decode failed: {e}"));
+            out.extend_from_slice(&decoded);
+            start = end;
+        }
+        out
+    }
 
     for version in [TestHttpVersion::H1, TestHttpVersion::H2] {
         for (content_type, text_mode) in [
@@ -6526,11 +6561,16 @@ async fn grpc_web_and_ai_request_guard_allow_benign_and_refuse_json_in_protobuf_
                 Some(content_type),
                 "{version:?} {content_type} benign"
             );
-            assert_integration_grpc_web_status(&headers, &body, text_mode, 0);
-            let decoded = decode_grpc_web_response(&body, text_mode);
+            let decoded = decode_grpc_web_body(&body, text_mode);
             assert!(
                 decoded.starts_with(&benign_native),
-                "{version:?} {content_type}: expected echoed benign frame"
+                "{version:?} {content_type}: expected echoed benign frame, got {decoded:?}"
+            );
+            assert!(
+                decoded
+                    .windows(b"grpc-status: 0".len())
+                    .any(|w| w == b"grpc-status: 0"),
+                "{version:?} {content_type}: missing grpc-status: 0 in decoded response {decoded:?}"
             );
 
             // JSON-in-protobuf-label payloads (both validly framed strict JSON
@@ -6557,7 +6597,18 @@ async fn grpc_web_and_ai_request_guard_allow_benign_and_refuse_json_in_protobuf_
                 .await
                 .unwrap_or_else(|e| panic!("{version:?} {content_type} {label} failed: {e}"));
                 assert_eq!(status, 200, "{version:?} {content_type} {label}");
-                assert_integration_grpc_web_status(&headers, &body, text_mode, 3);
+                assert_eq!(
+                    headers.get("content-type").map(String::as_str),
+                    Some(content_type),
+                    "{version:?} {content_type} {label}"
+                );
+                let decoded = decode_grpc_web_body(&body, text_mode);
+                assert!(
+                    decoded
+                        .windows(b"grpc-status: 3".len())
+                        .any(|w| w == b"grpc-status: 3"),
+                    "{version:?} {content_type} {label}: missing grpc-status: 3 in decoded response {decoded:?}"
+                );
             }
             assert_eq!(
                 backend_requests.load(Ordering::SeqCst),
