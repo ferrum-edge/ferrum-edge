@@ -1546,7 +1546,7 @@ async fn h3_stream_reset_after_complete_body_is_not_treated_as_graceful() {
         .spawn()
         .expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
