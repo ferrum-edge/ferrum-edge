@@ -2626,6 +2626,19 @@ where
     // host-overlap rule so no overlapping pair can reach a data plane.
     gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
 
+    // Hold every namespace's translated proxies to the data plane's own
+    // route-table validators (issue #8052) BEFORE checking merged dispatch
+    // plugin budgets, so an invalid route owner (for example an invalid
+    // hostname) is refused first and never consumes dispatch budget away from
+    // a healthy sibling route.
+    let mut refusals =
+        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
+            .into_iter();
+    if let Some(first) = refusals.next() {
+        further_refusals.extend(refusals);
+        return Err(first);
+    }
+
     // Refuse the earliest overflowing Gateway API route whose contribution
     // pushes a merged `mesh_route_dispatch` plugin config over
     // `MAX_PLUGIN_CONFIG_SIZE`. Refusing one route per pass lets the next pass
@@ -2637,20 +2650,6 @@ where
             .into_iter()
             .next()
     {
-        return Err(first);
-    }
-
-    // Then hold every namespace's translated proxies to the data plane's own
-    // route-table validators (issue #8052). Two VirtualServices sharing a
-    // host and path, two stream routes on one port, or any other pair the
-    // data plane would refuse as a whole snapshot refuses the newer route
-    // object here instead, so the published snapshot stays one every data
-    // plane of the namespace accepts.
-    let mut refusals =
-        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
-            .into_iter();
-    if let Some(first) = refusals.next() {
-        further_refusals.extend(refusals);
         return Err(first);
     }
 

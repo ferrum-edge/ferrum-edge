@@ -2037,3 +2037,148 @@ fn gamma_equal_timestamp_tie_breaks_by_namespace_and_name_before_kind() {
     assert_eq!(z_acc, "False");
     assert_eq!(z_reason, "UnsupportedValue");
 }
+
+#[test]
+fn gamma_three_port_service_preserves_healthy_grpc_route_when_oversized_grpc_dropped() {
+    let opts = multi_ns_options(false);
+    let svc = object(
+        "v1",
+        "Service",
+        "team-a",
+        "tri-port",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "clusterIP": "10.96.12.10",
+            "clusterIPs": ["10.96.12.10"],
+            "selector": { "app": "tri-port" },
+            "ports": [
+                { "name": "http1", "port": 8081, "targetPort": 8081, "protocol": "TCP" },
+                { "name": "http2", "port": 8082, "targetPort": 8082, "protocol": "TCP" },
+                { "name": "grpc3", "port": 8083, "targetPort": 8083, "protocol": "TCP" }
+            ]
+        }),
+    );
+
+    // Older HTTPRoute targeting ports 8081 and 8082 (600 KiB per port -> 1200 KiB total).
+    let http_old = object(
+        "gateway.networking.k8s.io/v1",
+        "HTTPRoute",
+        "team-a",
+        "http-old",
+        "2026-01-01T00:00:00Z",
+        json!({
+            "parentRefs": [
+                { "group": "", "kind": "Service", "name": "tri-port", "port": 8081 },
+                { "group": "", "kind": "Service", "name": "tri-port", "port": 8082 }
+            ],
+            "rules": padded_http_route_rules("tri-port", "ho", 4, 4, 10, 3800)
+        }),
+    );
+    // Healthy 600 KiB GRPCRoute on port 8083.
+    let grpc_good = grpc_route_to_service(
+        "team-a",
+        "grpc-good",
+        "2026-01-01T00:01:00Z",
+        "tri-port",
+        Some(8083),
+        padded_grpc_route_rules("tri-port", 8083, "gg", 4, 4, 10, 3800),
+    );
+    // Independently oversized (> 1 MiB) GRPCRoute on port 8082.
+    let grpc_huge = grpc_route_to_service(
+        "team-a",
+        "grpc-huge",
+        "2026-01-01T00:02:00Z",
+        "tri-port",
+        Some(8082),
+        padded_grpc_route_rules("tri-port", 8082, "gh", 8, 4, 10, 3800),
+    );
+
+    let objects = vec![svc, http_old, grpc_good, grpc_huge];
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("gamma ok");
+    assert!(skipped.is_empty());
+    assert_data_plane_valid(&t.config);
+
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "GRPCRoute", "team-a", "grpc-good"),
+            "Programmed",
+        )
+        .0,
+        "True",
+        "healthy GRPCRoute on port 8083 must stay programmed once oversized GRPCRoute is pre-screened"
+    );
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "GRPCRoute", "team-a", "grpc-huge"),
+            "Accepted",
+        )
+        .0,
+        "False"
+    );
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-a", "http-old"),
+            "Accepted",
+        )
+        .0,
+        "False"
+    );
+}
+
+#[test]
+fn invalid_older_route_does_not_crowd_out_healthy_newer_route_on_dispatch_budget() {
+    let opts = multi_ns_options(false);
+    // Older route contributes ~600 KiB on `app.example.com` but also carries
+    // a second hostname with a 64-char DNS label (rejected by route-table
+    // admission's host validation). Route-table admission must refuse the
+    // invalid older route first so the healthy newer 600 KiB route survives.
+    let invalid_host = format!("{}.example.com", "a".repeat(64));
+    let invalid_old = http_route_to_gateway(
+        "team-a",
+        "invalid-old",
+        "2026-01-01T00:00:00Z",
+        "infra",
+        "shared-gw",
+        &["app.example.com", &invalid_host],
+        padded_http_route_rules("svc-a", "inv", 4, 4, 10, 3800),
+    );
+    let healthy_new = http_route_to_gateway(
+        "team-b",
+        "healthy-new",
+        "2026-01-02T00:00:00Z",
+        "infra",
+        "shared-gw",
+        &["app.example.com"],
+        padded_http_route_rules("svc-b", "okn", 4, 4, 10, 3800),
+    );
+
+    let objects = vec![
+        gateway_class(),
+        shared_gateway("infra", "shared-gw", None),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        service_object("team-b", "svc-b", Some("10.96.2.10"), true, 8080),
+        invalid_old,
+        healthy_new,
+    ];
+
+    let (t, skipped) =
+        translate_k8s_objects_collecting_skips(&objects, opts.clone()).expect("snapshot ok");
+    assert!(matches!(
+        only_skipped(&skipped),
+        K8sTranslateError::InvalidResource { kind, namespace, name, .. }
+            if kind == "HTTPRoute" && namespace == "team-a" && name == "invalid-old"
+    ));
+    assert_data_plane_valid(&t.config);
+    let updates = plan_gateway_api_status_updates(&objects, opts, &t.route_conflicts);
+    assert_eq!(
+        parent_condition(
+            find_gwapi_status(&updates, "HTTPRoute", "team-b", "healthy-new"),
+            "Programmed",
+        )
+        .0,
+        "True",
+        "healthy newer route must survive when invalid older route is refused by route-table admission"
+    );
+}

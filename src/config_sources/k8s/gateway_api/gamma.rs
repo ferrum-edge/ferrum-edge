@@ -1230,23 +1230,91 @@ fn finalize_group(
     };
     let pass_through_host =
         service_dns_name(service_name, service_namespace, &acc.options.cluster_domain);
-    let mut dropped_grpc_routes: HashSet<K8sResourceKey> = HashSet::new();
-    let (mut rules, upstreams, mut cross_namespace_targets, programmed, covered, deferred_outcomes) = loop {
-        // GEP-1294: on one Service port, GRPCRoute wins over HTTPRoute.
-        // Only GRPCRoutes that have not been dropped (translation error,
-        // NoRules, or exceeding MAX_PLUGIN_CONFIG_SIZE) claim ports, so a
-        // refused GRPCRoute never conflicts a healthy HTTPRoute on the same
-        // port.
-        let mut grpc_ports: BTreeSet<u16> = BTreeSet::new();
-        for route in eligible.iter().filter(|route| {
-            route.object.kind == "GRPCRoute" && !dropped_grpc_routes.contains(&route.route)
-        }) {
-            match route.ports.as_ref() {
-                Some(ports) => grpc_ports.extend(ports.iter().copied()),
-                None => grpc_ports.extend(http_ports.iter().copied()),
-            }
-        }
 
+    // Phase 1: pre-screen GRPCRoutes for intrinsic failures (translation
+    // error, no rules, or exceeding MAX_PLUGIN_CONFIG_SIZE on their own).
+    // Intrinsically unservable GRPCRoutes never claim Service ports against
+    // HTTPRoutes and never distort merged-budget accounting for healthy routes.
+    let mut surviving_eligible = Vec::with_capacity(eligible.len());
+    for route in eligible {
+        if route.object.kind != "GRPCRoute" {
+            surviving_eligible.push(route);
+            continue;
+        }
+        let warnings_before = acc.warnings.len();
+        let built = build_route_resources(acc, &route);
+        acc.warnings.truncate(warnings_before);
+        let resources = match built {
+            Ok(resources) => resources,
+            Err(error) => {
+                let outcome = GammaParentOutcome::UnsupportedValue {
+                    message: format!("Ferrum could not translate this route: {error}"),
+                };
+                record_outcome(acc, &route, &outcome);
+                continue;
+            }
+        };
+        if resources.rules.is_empty() {
+            record_outcome(acc, &route, &GammaParentOutcome::NoRules);
+            continue;
+        }
+        let own_uncovered_ports: Vec<u16> = match route.ports.as_ref() {
+            Some(ports) => http_ports.difference(ports).copied().collect(),
+            None => Vec::new(),
+        };
+        let own_uncovered_bytes: usize = own_uncovered_ports
+            .iter()
+            .map(|port| {
+                published_dispatch_rule_json_bytes(&pass_through_rule(&pass_through_host, *port))
+            })
+            .sum();
+        let own_rule_bytes: usize = resources
+            .rules
+            .iter()
+            .map(published_dispatch_rule_json_bytes)
+            .sum();
+        let own_rule_count = resources
+            .rules
+            .len()
+            .saturating_add(own_uncovered_ports.len());
+        let own_bytes = mesh_route_dispatch_envelope_bytes(true)
+            .saturating_add(own_rule_bytes)
+            .saturating_add(own_uncovered_bytes)
+            .saturating_add(own_rule_count.saturating_sub(1));
+        if own_bytes > MAX_PLUGIN_CONFIG_SIZE {
+            let outcome = GammaParentOutcome::UnsupportedValue {
+                message: format!(
+                    "merged mesh_route_dispatch configuration for Service {:?}/{:?} would be \
+                     {own_bytes} bytes, exceeding the {MAX_PLUGIN_CONFIG_SIZE}-byte limit",
+                    service_namespace, service_name
+                ),
+            };
+            record_outcome(acc, &route, &outcome);
+            continue;
+        }
+        surviving_eligible.push(route);
+    }
+
+    // Phase 2: resolve GEP-1294 GRPCRoute port precedence together with the
+    // merged MAX_PLUGIN_CONFIG_SIZE budget. Every GRPCRoute remaining in
+    // `surviving_eligible` fits on its own; we iterate until the set of ports
+    // claimed by admitted GRPCRoutes matches the ports used to narrow
+    // HTTPRoutes, without permanently discarding a healthy GRPCRoute whose
+    // budget was temporarily crowded by an HTTPRoute that later expands and
+    // overflows once another GRPCRoute is not admitted.
+    let mut grpc_ports: BTreeSet<u16> = BTreeSet::new();
+    for route in surviving_eligible
+        .iter()
+        .filter(|route| route.object.kind == "GRPCRoute")
+    {
+        match route.ports.as_ref() {
+            Some(ports) => grpc_ports.extend(ports.iter().copied()),
+            None => grpc_ports.extend(http_ports.iter().copied()),
+        }
+    }
+    let mut seen_grpc_port_sets: HashSet<BTreeSet<u16>> = HashSet::from([grpc_ports.clone()]);
+    let mut last_disjoint_pass = None;
+    let (mut rules, upstreams, mut cross_namespace_targets, programmed, covered, deferred_outcomes) = loop {
         let mut rules: Vec<Value> = Vec::new();
         let mut upstreams: Vec<Upstream> = Vec::new();
         let mut cross_namespace_targets: BTreeSet<(String, String)> = BTreeSet::new();
@@ -1256,17 +1324,17 @@ fn finalize_group(
         let mut admitted_rule_count: usize = 0;
         let mut pass_outcomes: Vec<(GammaStagedRoute, GammaParent, GammaParentOutcome)> =
             Vec::new();
-        let mut newly_dropped_grpc = false;
+        let mut admitted_grpc_ports: BTreeSet<u16> = BTreeSet::new();
+        let mut admitted_http_ports: BTreeSet<u16> = BTreeSet::new();
+        let mut conflicted_http_ports: BTreeSet<u16> = BTreeSet::new();
 
-        for staged in &eligible {
-            if dropped_grpc_routes.contains(&staged.route) {
-                continue;
-            }
+        for staged in &surviving_eligible {
             let mut route = staged.clone();
             let mut serving_parents = route.parents.clone();
             if route.object.kind == "HTTPRoute" && !grpc_ports.is_empty() {
                 let attached = route.ports.clone().unwrap_or_else(|| http_ports.clone());
                 let kept: BTreeSet<u16> = attached.difference(&grpc_ports).copied().collect();
+                conflicted_http_ports.extend(attached.intersection(&grpc_ports).copied());
                 serving_parents.retain(|parent| match parent.port {
                     Some(port) => !grpc_ports.contains(&port),
                     None => !kept.is_empty(),
@@ -1292,14 +1360,6 @@ fn finalize_group(
                     let outcome = GammaParentOutcome::UnsupportedValue {
                         message: format!("Ferrum could not translate this route: {error}"),
                     };
-                    if route.object.kind == "GRPCRoute" {
-                        for parent in &serving_parents {
-                            record_parent(acc, &route, parent, &outcome);
-                        }
-                        dropped_grpc_routes.insert(route.route.clone());
-                        newly_dropped_grpc = true;
-                        break;
-                    }
                     for parent in &serving_parents {
                         pass_outcomes.push((route.clone(), parent.clone(), outcome.clone()));
                     }
@@ -1307,14 +1367,6 @@ fn finalize_group(
                 }
             };
             if resources.rules.is_empty() {
-                if route.object.kind == "GRPCRoute" {
-                    for parent in &serving_parents {
-                        record_parent(acc, &route, parent, &GammaParentOutcome::NoRules);
-                    }
-                    dropped_grpc_routes.insert(route.route.clone());
-                    newly_dropped_grpc = true;
-                    break;
-                }
                 for parent in &serving_parents {
                     pass_outcomes.push((
                         route.clone(),
@@ -1367,18 +1419,21 @@ fn finalize_group(
                         service_namespace, service_name
                     ),
                 };
-                if route.object.kind == "GRPCRoute" {
-                    for parent in &serving_parents {
-                        record_parent(acc, &route, parent, &outcome);
-                    }
-                    dropped_grpc_routes.insert(route.route.clone());
-                    newly_dropped_grpc = true;
-                    break;
-                }
                 for parent in &serving_parents {
                     pass_outcomes.push((route.clone(), parent.clone(), outcome.clone()));
                 }
                 continue;
+            }
+            if route.object.kind == "GRPCRoute" {
+                match route.ports.as_ref() {
+                    Some(ports) => admitted_grpc_ports.extend(ports.iter().copied()),
+                    None => admitted_grpc_ports.extend(http_ports.iter().copied()),
+                }
+            } else {
+                match route.ports.as_ref() {
+                    Some(ports) => admitted_http_ports.extend(ports.iter().copied()),
+                    None => admitted_http_ports.extend(http_ports.iter().copied()),
+                }
             }
             admitted_rule_bytes = admitted_rule_bytes.saturating_add(route_rule_bytes);
             admitted_rule_count = admitted_rule_count.saturating_add(resources.rules.len());
@@ -1389,16 +1444,30 @@ fn finalize_group(
             programmed.push((route, serving_parents));
         }
 
-        if !newly_dropped_grpc {
-            break (
-                rules,
-                upstreams,
-                cross_namespace_targets,
-                programmed,
-                covered,
-                pass_outcomes,
-            );
+        let disjoint = admitted_http_ports.is_disjoint(&admitted_grpc_ports);
+        let converged = disjoint && conflicted_http_ports.is_subset(&admitted_grpc_ports);
+        let pass_result = (
+            rules,
+            upstreams,
+            cross_namespace_targets,
+            programmed,
+            covered,
+            pass_outcomes,
+        );
+        if converged {
+            break pass_result;
         }
+        if !seen_grpc_port_sets.insert(admitted_grpc_ports.clone()) {
+            break if disjoint {
+                pass_result
+            } else {
+                last_disjoint_pass.unwrap_or(pass_result)
+            };
+        }
+        if disjoint {
+            last_disjoint_pass = Some(pass_result);
+        }
+        grpc_ports = admitted_grpc_ports;
     };
     for (route, parent, outcome) in deferred_outcomes {
         record_parent(acc, &route, &parent, &outcome);
