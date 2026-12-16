@@ -288,6 +288,10 @@ pub(crate) struct H3RetainedUpload {
     /// RFC 9114 §4.1.2 DATA-length accounting against the client's declared
     /// `content-length` (issue #7679).
     length: crate::http3::stream_util::H3RequestBodyLength,
+    /// Optional bounded prefix already read during pre-dispatch native-gRPC
+    /// prefix inspection, replayed before `stream.recv_data()` in
+    /// [`drain_h3_request_body`].
+    pending_prefix: Option<Bytes>,
 }
 
 impl H3RetainedUpload {
@@ -317,7 +321,12 @@ impl H3RetainedUpload {
         Self {
             collector: ChargedRequestCollector::new_in(budget, ceiling),
             length: crate::http3::stream_util::H3RequestBodyLength::default(),
+            pending_prefix: None,
         }
+    }
+
+    pub(crate) fn set_pending_prefix(&mut self, prefix: Option<Bytes>) {
+        self.pending_prefix = prefix.filter(|p| !p.is_empty());
     }
 
     /// Append one DATA chunk. [`RetainRejection::TooLarge`] when the retained
@@ -461,6 +470,17 @@ pub(crate) async fn drain_h3_request_body<S>(
 where
     S: RecvStream,
 {
+    if let Some(prefix) = upload.pending_prefix.take()
+        && !prefix.is_empty()
+    {
+        if let Err(mismatch) = upload.length.on_data(prefix.len()) {
+            crate::http3::stream_util::refuse_malformed_request_body(stream);
+            return Err(H3UploadReadError::ContentLength(mismatch));
+        }
+        if let Err(rejection) = upload.push(&prefix) {
+            return Ok(Err(rejection));
+        }
+    }
     while let Some(chunk) = stream.recv_data().await? {
         // Before the chunk is retained: an overrun of the declared
         // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679).
@@ -490,6 +510,187 @@ where
     let (body, permit) = upload.finish();
     *charge = Some(permit);
     Ok(Ok(body))
+}
+
+/// Outcome of bounded native-gRPC prefix inspection on HTTP/3.
+enum H3NativeGrpcPrefixPeek {
+    /// No request-body byte arrived within
+    /// [`crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE`]:
+    /// dispatch on the streaming path with incremental framing validation
+    /// active from byte 0 so server-first bidirectional RPCs do not stall.
+    GraceExpired,
+    /// Stream reached DATA EOF with zero bytes, preserving any trailers
+    /// received during EOF drain.
+    Empty { trailers: Option<http::HeaderMap> },
+    /// Body is not valid native gRPC framing; fully collected under the
+    /// request-buffer budget for normal JSON inspection, preserving any
+    /// trailers received during EOF drain.
+    NotGrpcBuffered {
+        body: Vec<u8>,
+        trailers: Option<http::HeaderMap>,
+    },
+    /// First frame header was valid and the complete first frame decoded
+    /// strictly as JSON; `prefix` is retained for compatibility-mode replay.
+    StrictJsonInFirstFrame { prefix: Bytes, is_utf8: bool },
+    /// First frame header was valid and did not decode strictly as JSON;
+    /// replay `prefix` ahead of the live stream with incremental frame checks.
+    ValidGrpcStream { prefix: Bytes },
+}
+
+type BoxedH3NativeGrpcPrefixPeekFuture<'a> = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    Result<H3NativeGrpcPrefixPeek, RetainRejection>,
+                    H3RequestBodyReadError<H3UploadReadError>,
+                >,
+            > + Send
+            + 'a,
+    >,
+>;
+
+/// Peek at most the first native gRPC frame (bounded by
+/// [`crate::plugins::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP`])
+/// on an HTTP/3 request stream. Boxed out of line so it does not widen
+/// `handle_h3_request`'s stack frame.
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn boxed_peek_h3_native_grpc_prefix<'a>(
+    stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut upload: H3RetainedUpload,
+    max_grpc_recv_size_bytes: usize,
+    charge: &'a mut Option<RequestBufferPermit>,
+    upload_bound: crate::proxy::auth_lifetime::ComposedAuthBound,
+    request_body_read_timeout_ms: u64,
+) -> BoxedH3NativeGrpcPrefixPeekFuture<'a> {
+    Box::pin(async move {
+        let ceiling = buffered_request_body_ceiling(max_grpc_recv_size_bytes);
+        let inspect_cap =
+            crate::plugins::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP.min(ceiling);
+        let peek = async {
+            let mut target_prefix_len: Option<usize> = None;
+            let mut declared_first_frame_total: Option<usize> = None;
+            let mut is_not_grpc = false;
+            let mut hit_eof = false;
+            let mut grace_expired = false;
+            let first_byte_grace_deadline = tokio::time::Instant::now()
+                + crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE;
+
+            loop {
+                if !is_not_grpc
+                    && let Some(target) = target_prefix_len
+                    && upload.collected_len() >= target
+                {
+                    break;
+                }
+                let next_chunk = if upload.collector.is_empty() {
+                    tokio::select! {
+                        biased;
+                        chunk = stream.recv_data() => chunk?,
+                        _ = tokio::time::sleep_until(first_byte_grace_deadline) => {
+                            grace_expired = true;
+                            break;
+                        }
+                    }
+                } else {
+                    stream.recv_data().await?
+                };
+                match next_chunk {
+                    Some(chunk) => {
+                        let len = chunk.remaining();
+                        if let Err(mismatch) = upload.length.on_data(len) {
+                            crate::http3::stream_util::refuse_malformed_request_body(stream);
+                            return Err(H3UploadReadError::ContentLength(mismatch));
+                        }
+                        if len == 0 {
+                            continue;
+                        }
+                        if let Err(rejection) = upload.push(chunk.chunk()) {
+                            return Ok(Err(rejection));
+                        }
+                        if !is_not_grpc && target_prefix_len.is_none() {
+                            let buf = upload.collector.as_slice();
+                            if !matches!(buf[0], 0x00 | 0x01) {
+                                is_not_grpc = true;
+                            } else if buf.len()
+                                >= crate::plugins::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN
+                            {
+                                let header = [buf[0], buf[1], buf[2], buf[3], buf[4]];
+                                match crate::plugins::utils::json_sniff::parse_native_grpc_frame_header(
+                                    header,
+                                    max_grpc_recv_size_bytes,
+                                ) {
+                                    Some((_compressed, declared_len)) => {
+                                        let total = crate::plugins::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN
+                                            .saturating_add(declared_len as usize);
+                                        declared_first_frame_total = Some(total);
+                                        target_prefix_len = Some(total.min(inspect_cap));
+                                    }
+                                    None => {
+                                        is_not_grpc = true;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None => {
+                        if let Err(mismatch) = upload.length.on_end() {
+                            crate::http3::stream_util::refuse_malformed_request_body(stream);
+                            return Err(H3UploadReadError::ContentLength(mismatch));
+                        }
+                        hit_eof = true;
+                        break;
+                    }
+                }
+            }
+
+            if grace_expired {
+                return Ok(Ok(H3NativeGrpcPrefixPeek::GraceExpired));
+            }
+            if hit_eof && upload.collector.is_empty() {
+                let trailers = stream.recv_trailers().await?;
+                return Ok(Ok(H3NativeGrpcPrefixPeek::Empty { trailers }));
+            }
+            let truncated_first_frame = hit_eof
+                && declared_first_frame_total.is_none_or(|total| upload.collected_len() < total);
+            if is_not_grpc || truncated_first_frame {
+                let trailers = stream.recv_trailers().await?;
+                let (body, permit) = upload.finish();
+                *charge = Some(permit);
+                return Ok(Ok(H3NativeGrpcPrefixPeek::NotGrpcBuffered {
+                    body,
+                    trailers,
+                }));
+            }
+
+            let strict_json = declared_first_frame_total.and_then(|total| {
+                (total <= inspect_cap)
+                    .then(|| upload.collector.as_slice().get(..total))
+                    .flatten()
+                    .and_then(
+                        crate::plugins::utils::json_sniff::strict_framed_prefix_is_json_document,
+                    )
+            });
+            let (body, permit) = upload.finish();
+            let Some(prefix) = permit.into_charged_bytes(body) else {
+                return Ok(Err(RetainRejection::BudgetExhausted));
+            };
+            if let Some(is_utf8) = strict_json {
+                Ok(Ok(H3NativeGrpcPrefixPeek::StrictJsonInFirstFrame {
+                    prefix,
+                    is_utf8,
+                }))
+            } else {
+                Ok(Ok(H3NativeGrpcPrefixPeek::ValidGrpcStream { prefix }))
+            }
+        };
+        collect_h3_request_body_under_authorization(
+            peek,
+            upload_bound,
+            request_body_read_timeout_ms,
+        )
+        .await
+    })
 }
 
 type BoxedH3RejectFuture<'a> =
@@ -5764,6 +5965,151 @@ async fn handle_h3_request(
             before_proxy_body_requirements.needs_bytes,
             before_proxy_body_requirements.needs_digests,
         );
+    } else if !before_proxy_body_requirements.required
+        && matches!(http_flavor, HttpFlavor::Grpc)
+        && !grpc_web_request
+        && !crate::plugins::grpc_web::request_is_grpc_web_translated(&ctx)
+        && prebuffered_body_data.is_none()
+        && capabilities.has(crate::plugin_cache::PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX)
+        && plugins
+            .iter()
+            .any(|plugin| plugin.sniffs_native_grpc_request_prefix(&ctx))
+    {
+        let upload = H3RetainedUpload::admit(
+            effective_max_grpc_recv_size_bytes,
+            ctx.h3_wire_request_content_length(),
+        );
+        let upload_bound = h3_early_upload_bound(
+            &ctx,
+            &plugin_cache_view,
+            true,
+            http_flavor,
+            state.env_config.authenticated_stream_max_lifetime_seconds,
+        );
+        match boxed_peek_h3_native_grpc_prefix(
+            &mut stream,
+            upload,
+            effective_max_grpc_recv_size_bytes,
+            &mut retained_request_charge,
+            upload_bound,
+            proxy.backend_read_timeout_ms,
+        )
+        .await
+        {
+            Ok(Ok(H3NativeGrpcPrefixPeek::GraceExpired)) => {
+                ctx.set_native_grpc_incremental_framing_check(true);
+            }
+            Ok(Ok(H3NativeGrpcPrefixPeek::Empty { trailers })) => {
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+            }
+            Ok(Ok(H3NativeGrpcPrefixPeek::NotGrpcBuffered {
+                body: body_data,
+                trailers,
+            })) => {
+                crate::proxy::store_request_body_metadata(&mut ctx, &body_data, true, false, false);
+                ctx.bytes_sent_observed
+                    .fetch_max(body_data.len() as u64, std::sync::atomic::Ordering::Release);
+                ctx.set_native_grpc_prefix_outcome(
+                    crate::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+                );
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+                prebuffered_body_data = Some(body_data);
+            }
+            Ok(Ok(H3NativeGrpcPrefixPeek::StrictJsonInFirstFrame { prefix, is_utf8 })) => {
+                ctx.set_native_grpc_prefix_outcome(
+                    crate::plugins::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8 },
+                );
+                ctx.set_native_grpc_peeked_prefix(prefix, None);
+                ctx.set_native_grpc_incremental_framing_check(true);
+            }
+            Ok(Ok(H3NativeGrpcPrefixPeek::ValidGrpcStream { prefix })) => {
+                ctx.set_native_grpc_peeked_prefix(prefix, None);
+                ctx.set_native_grpc_incremental_framing_check(true);
+            }
+            Ok(Err(RetainRejection::BudgetExhausted)) => {
+                boxed_send_h3_request_buffer_capacity_rejection(
+                    &mut stream,
+                    &state,
+                    http_flavor,
+                    grpc_web_response_content_type,
+                    initial_response_header_policy_plugins.as_ref(),
+                )
+                .await?;
+                return Ok(());
+            }
+            Ok(Err(RetainRejection::TooLarge)) => {
+                boxed_finalize_h3_request_body_too_large_before_dispatch(
+                    &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    http_flavor,
+                    grpc_web_response_content_type,
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "request_body_refused_before_before_proxy",
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(H3RequestBodyReadError::Read(error)) => {
+                halt_failed_h3_upload(&mut stream, &error);
+                boxed_finalize_h3_upload_read_failure(
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    http_flavor,
+                    grpc_web_response_content_type,
+                    &error,
+                    start_time,
+                    &mut plugin_execution_ns,
+                    &path,
+                    "client_disconnect_buffered_h3_upload",
+                )
+                .await;
+                return Err(error.into());
+            }
+            Err(H3RequestBodyReadError::DeadlineExceeded(authorization_expiry)) => {
+                finalize_h3_upload_deadline_rejection(
+                    &mut stream,
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    http_flavor,
+                    grpc_web_response_content_type,
+                    start_time,
+                    "grpc_deadline_upload_before_before_proxy",
+                    plugin_execution_ns,
+                    authorization_expiry,
+                    upload_bound.route_wins(),
+                    None,
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(timeout) => {
+                let (error_body, grpc_message) = h3_request_body_timeout_contract(&timeout);
+                record_request(&state, StatusCode::OK.as_u16());
+                send_h3_error_flavor_aware_with_policy_and_recv_halt(
+                    &mut stream,
+                    http_flavor,
+                    grpc_web_response_content_type,
+                    StatusCode::REQUEST_TIMEOUT,
+                    error_body,
+                    crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+                    grpc_message,
+                    initial_response_header_policy_plugins.as_ref(),
+                    false,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
     }
 
     // Pre-`before_proxy` buffered-body phases — same fixed order and same
@@ -5782,6 +6128,8 @@ async fn handle_h3_request(
             .has(crate::plugin_cache::PluginCapabilities::NORMALIZES_BUFFERED_REQUEST_BODY_BEFORE_BEFORE_PROXY)
         {
             let mut tmp_headers = std::mem::take(&mut ctx.headers);
+            let normalize_needs_text = before_proxy_body_requirements.needs_text
+                || ctx.native_grpc_prefix_outcome().is_some();
             // Boxed out of line: the normalizer chain must not widen this
             // handler's frame (see `h3_request_handler_boxes_its_largest_dispatch_relays`).
             let normalize_result =
@@ -5791,7 +6139,7 @@ async fn handle_h3_request(
                     &mut tmp_headers,
                     body_data,
                     retained_request_charge.as_mut(),
-                    before_proxy_body_requirements.needs_text,
+                    normalize_needs_text,
                     before_proxy_body_requirements.needs_bytes,
                 )
                 .await;
@@ -6931,8 +7279,9 @@ async fn handle_h3_request(
         let body_was_prebuffered = prebuffered_body_data.is_some();
         let mut body_data = prebuffered_body_data.take().unwrap_or_default();
         if !body_was_prebuffered {
-            let upload =
+            let mut upload =
                 H3RetainedUpload::admit(content_length_limit, ctx.h3_wire_request_content_length());
+            upload.set_pending_prefix(ctx.take_native_grpc_peeked_prefix_bytes());
             body_data = match collect_h3_request_body_under_authorization(
                 drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                 h3_upload_authorization_bound(
@@ -7549,8 +7898,9 @@ async fn handle_h3_request(
         let body_was_prebuffered = prebuffered_body_data.is_some();
         let mut body_data = prebuffered_body_data.take().unwrap_or_default();
         if !body_was_prebuffered {
-            let upload =
+            let mut upload =
                 H3RetainedUpload::admit(content_length_limit, ctx.h3_wire_request_content_length());
+            upload.set_pending_prefix(ctx.take_native_grpc_peeked_prefix_bytes());
             body_data = match collect_h3_request_body_under_authorization(
                 drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                 h3_upload_authorization_bound(
@@ -8372,14 +8722,15 @@ async fn handle_h3_request(
             )
             .await?
         } else {
-            let prebuffered = if needs_request_buffering {
+            let prebuffered = if needs_request_buffering || ctx.has_native_grpc_peeked_prefix() {
                 let body_was_prebuffered = prebuffered_body_data.is_some();
                 let mut body_data = prebuffered_body_data.take().unwrap_or_default();
                 if !body_was_prebuffered {
-                    let upload = H3RetainedUpload::admit(
+                    let mut upload = H3RetainedUpload::admit(
                         content_length_limit,
                         ctx.h3_wire_request_content_length(),
                     );
+                    upload.set_pending_prefix(ctx.take_native_grpc_peeked_prefix_bytes());
                     body_data = match collect_h3_request_body_under_authorization(
                         drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
                         h3_upload_authorization_bound(
@@ -10395,10 +10746,11 @@ async fn handle_h3_request(
     let body_was_prebuffered = prebuffered_body_data.is_some();
     let mut body_data = prebuffered_body_data.take().unwrap_or_default();
     if !body_was_prebuffered {
-        let upload = H3RetainedUpload::admit(
+        let mut upload = H3RetainedUpload::admit(
             effective_max_request_body_size_bytes,
             ctx.h3_wire_request_content_length(),
         );
+        upload.set_pending_prefix(ctx.take_native_grpc_peeked_prefix_bytes());
         body_data = match collect_h3_request_body_under_authorization(
             drain_h3_request_body(&mut stream, upload, &mut retained_request_charge),
             h3_upload_authorization_bound(
@@ -15458,6 +15810,15 @@ struct H3GrpcUploadPumpParams {
     /// The client's declared `content-length`, which the forwarded DATA must
     /// match (RFC 9114 §4.1.2, issue #7679).
     declared_content_length: Option<u64>,
+    /// Bounded prefix bytes read during pre-`before_proxy` native-gRPC prefix
+    /// inspection, replayed ahead of `frontend_recv`.
+    peeked_prefix: Option<Bytes>,
+    /// Request trailers already consumed during an empty pre-`before_proxy`
+    /// native-gRPC prefix peek, forwarded after DATA EOF.
+    peeked_trailers: Option<http::HeaderMap>,
+    /// Whether to incrementally validate native gRPC DATA frame headers and
+    /// clean frame boundaries at EOF.
+    enforce_grpc_framing: bool,
 }
 
 /// Forward the client's gRPC request direction to a native-H3 backend,
@@ -15486,6 +15847,9 @@ async fn run_h3_grpc_upload_pump(
         auth_latch,
         trailer_credential_header_names,
         declared_content_length,
+        peeked_prefix,
+        mut peeked_trailers,
+        enforce_grpc_framing,
     } = params;
     let settle_upload_auth = |termination: crate::proxy::auth_lifetime::StreamAuthTermination| {
         auth_latch.record_once(
@@ -15497,7 +15861,13 @@ async fn run_h3_grpc_upload_pump(
     let mut total_sent: usize = 0;
     let mut declared_length =
         crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
+    let mut grpc_framing = enforce_grpc_framing.then(|| {
+        crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+            max_request_body_size,
+        )
+    });
     let mut grpc_tap = grpc_messages;
+    let mut peeked_prefix = peeked_prefix.filter(|p| !p.is_empty());
     // Every `break` carries the exit reason, so there is no initial value that
     // teardown could read by accident. `blocked_on_backend` is published around
     // the backend awaits (and only those) so a response-header wait that expires
@@ -15505,49 +15875,68 @@ async fn run_h3_grpc_upload_pump(
     // draining the upload it asked for" — see
     // `classify_h3_grpc_header_wait_expiry`.
     let mut exit = 'pump: loop {
-        let mut chunk = match h3_grpc_upload_await_until_authorization(
-            auth_deadline_plan,
-            shutdown.as_ref(),
-            frontend_recv.recv_data(),
-        )
-        .await
-        {
-            H3GrpcUploadAwaitOutcome::Cancelled => break 'pump H3UploadPumpExit::Cancelled,
-            H3GrpcUploadAwaitOutcome::AuthorizationExpired(termination) => {
-                settle_upload_auth(termination);
-                break 'pump H3UploadPumpExit::Halted;
-            }
-            H3GrpcUploadAwaitOutcome::Ready(result) => match result {
-                Ok(Some(chunk)) => chunk,
-                Ok(None) => {
-                    // The DATA frames have ended: a body short of its declared
-                    // `content-length` is malformed (RFC 9114 §4.1.2, issue
-                    // #7679) and must never FIN the backend stream.
-                    if declared_length.on_end().is_err() {
-                        crate::http3::stream_util::refuse_malformed_request_body(
-                            &mut frontend_recv,
-                        );
-                        upload.publish_fault(H3GrpcUploadFault::MalformedBody);
-                        break 'pump H3UploadPumpExit::Halted;
-                    }
-                    break 'pump H3UploadPumpExit::ClientEof;
-                }
-                // Only a reset or a connection the client closed is its
-                // abort; a framing violation is malformed input, and anything
-                // else is the gateway's own close (issue #6772).
-                Err(error) => {
-                    upload.publish_fault(H3GrpcUploadFault::from_read_error(
-                        &error,
-                        H3GrpcUploadFault::MalformedBody,
-                    ));
+        let data = if let Some(prefix) = peeked_prefix.take() {
+            prefix
+        } else {
+            let mut chunk = match h3_grpc_upload_await_until_authorization(
+                auth_deadline_plan,
+                shutdown.as_ref(),
+                frontend_recv.recv_data(),
+            )
+            .await
+            {
+                H3GrpcUploadAwaitOutcome::Cancelled => break 'pump H3UploadPumpExit::Cancelled,
+                H3GrpcUploadAwaitOutcome::AuthorizationExpired(termination) => {
+                    settle_upload_auth(termination);
                     break 'pump H3UploadPumpExit::Halted;
                 }
-            },
+                H3GrpcUploadAwaitOutcome::Ready(result) => match result {
+                    Ok(Some(chunk)) => chunk,
+                    Ok(None) => {
+                        // The DATA frames have ended: a body short of its declared
+                        // `content-length` is malformed (RFC 9114 §4.1.2, issue
+                        // #7679) and must never FIN the backend stream.
+                        if declared_length.on_end().is_err()
+                            || grpc_framing
+                                .as_mut()
+                                .is_some_and(|validator| validator.finish().is_err())
+                        {
+                            crate::http3::stream_util::refuse_malformed_request_body(
+                                &mut frontend_recv,
+                            );
+                            upload.publish_fault(H3GrpcUploadFault::MalformedBody);
+                            break 'pump H3UploadPumpExit::Halted;
+                        }
+                        break 'pump H3UploadPumpExit::ClientEof;
+                    }
+                    // Only a reset or a connection the client closed is its
+                    // abort; a framing violation is malformed input, and anything
+                    // else is the gateway's own close (issue #6772).
+                    Err(error) => {
+                        upload.publish_fault(H3GrpcUploadFault::from_read_error(
+                            &error,
+                            H3GrpcUploadFault::MalformedBody,
+                        ));
+                        break 'pump H3UploadPumpExit::Halted;
+                    }
+                },
+            };
+            let len = chunk.remaining();
+            if len == 0 {
+                continue;
+            }
+            // `Buf::copy_to_bytes` is zero-copy when the buffer is already
+            // `bytes::Bytes` (always true with h3-quinn).
+            chunk.copy_to_bytes(len)
         };
-        let len = chunk.remaining();
+        let len = data.len();
         // Before the chunk reaches the backend: an overrun of the declared
         // `content-length` is malformed (RFC 9114 §4.1.2, issue #7679).
-        if declared_length.on_data(len).is_err() {
+        if declared_length.on_data(len).is_err()
+            || grpc_framing
+                .as_mut()
+                .is_some_and(|validator| validator.push(&data).is_err())
+        {
             crate::http3::stream_util::refuse_malformed_request_body(&mut frontend_recv);
             upload.publish_fault(H3GrpcUploadFault::MalformedBody);
             break 'pump H3UploadPumpExit::Halted;
@@ -15559,12 +15948,6 @@ async fn run_h3_grpc_upload_pump(
                 break 'pump H3UploadPumpExit::Halted;
             }
         }
-        if len == 0 {
-            continue;
-        }
-        // `Buf::copy_to_bytes` is zero-copy when the buffer is already
-        // `bytes::Bytes` (always true with h3-quinn).
-        let data = chunk.copy_to_bytes(len);
         // Cloning a `Bytes` is a refcount bump, and only when the metric is
         // actually observed: `send_data` moves the buffer, but a complete
         // message may only be counted AFTER the forward succeeds.
@@ -15612,22 +15995,26 @@ async fn run_h3_grpc_upload_pump(
         // sent no trailing metadata. `recv_trailers` reads on to the request
         // stream's own end, so a reset or a lost connection after the trailers is
         // a client abort (issue #6022), never a FIN on the backend stream.
-        let trailers = match h3_grpc_upload_await_until_authorization(
-            auth_deadline_plan,
-            shutdown.as_ref(),
-            frontend_recv.recv_trailers(),
-        )
-        .await
-        {
-            H3GrpcUploadAwaitOutcome::Cancelled => {
-                exit = H3UploadPumpExit::Cancelled;
-                None
+        let trailers = if let Some(trailers) = peeked_trailers.take() {
+            Some(Ok(Some(trailers)))
+        } else {
+            match h3_grpc_upload_await_until_authorization(
+                auth_deadline_plan,
+                shutdown.as_ref(),
+                frontend_recv.recv_trailers(),
+            )
+            .await
+            {
+                H3GrpcUploadAwaitOutcome::Cancelled => {
+                    exit = H3UploadPumpExit::Cancelled;
+                    None
+                }
+                H3GrpcUploadAwaitOutcome::AuthorizationExpired(termination) => {
+                    settle_upload_auth(termination);
+                    None
+                }
+                H3GrpcUploadAwaitOutcome::Ready(result) => Some(result),
             }
-            H3GrpcUploadAwaitOutcome::AuthorizationExpired(termination) => {
-                settle_upload_auth(termination);
-                None
-            }
-            H3GrpcUploadAwaitOutcome::Ready(result) => Some(result),
         };
         match trailers {
             Some(Ok(Some(mut trailers))) if !trailers.is_empty() => {
@@ -16840,6 +17227,7 @@ async fn dispatch_grpc_native_h3(
     // structural `?` — can detach the task or drop the only shutdown notifier.
     let (mut send_half, frontend_recv) = stream.split();
     let pump_shutdown = Arc::new(tokio::sync::Notify::new());
+    let (peeked_prefix, peeked_trailers) = ctx.take_native_grpc_peeked_prefix();
     let pump_guard = H3GrpcUploadPumpGuard::new(
         Arc::clone(&pump_shutdown),
         tokio::spawn(run_h3_grpc_upload_pump(
@@ -16854,6 +17242,9 @@ async fn dispatch_grpc_native_h3(
                 auth_latch: ctx.authorization_termination_latch(),
                 trailer_credential_header_names: ctx.request_trailer_credential_header_names(),
                 declared_content_length: ctx.h3_wire_request_content_length(),
+                peeked_prefix,
+                peeked_trailers,
+                enforce_grpc_framing: ctx.native_grpc_incremental_framing_check(),
             },
         )),
     );

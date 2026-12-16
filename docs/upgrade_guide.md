@@ -250,6 +250,53 @@ API spec (`api_spec_id` set) is fixed in the spec document's `x-ferrum-proxy`
 spec-owned resources; fixing only the resource leaves the stored spec
 document, which `POST /restore` and `validate --backup` still refuse.
 
+### AI request policies judge JSON sent without a JSON `Content-Type`
+
+**Behavior change.** `ai_request_guard`, `ai_semantic_firewall`,
+`ai_prompt_shield`, `ai_tool_governor`, `ai_transcript_audit` and the MCP
+tool-call detection used by `rate_limiting`, `ai_prompt_shield` and
+`ai_transcript_audit` now share one check for "this body may be a JSON
+document" when the request carries no JSON `Content-Type`. The check recognizes
+UTF-8 JSON with any leading JSON or Unicode whitespace, NUL bytes, a
+byte-order mark, comments, root arrays, strings and scalars, and UTF-16 /
+UTF-32 documents (with or without a byte-order mark, including ones led by
+Unicode whitespace).
+
+**Who is affected.** Routes with `ai_request_guard` or `ai_semantic_firewall`
+whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
+`Content-Type`:
+
+- A body the check flags that does not parse as strict UTF-8 JSON is now
+  refused as uninspectable (`malformed_json`, or `non_utf8_body` for a wide or
+  otherwise non-UTF-8 body) instead of passing uninspected. 1.1.1's
+  `ai_semantic_firewall` let such a body through when the label was not JSON;
+  it now applies its `on_error` disposition (`reject`, the `enforce` default,
+  refuses; `warn` / `allow` record the reason and pass).
+- `ai_request_guard` now evaluates root arrays, strings and scalars it sniffs,
+  as it already did for a declared JSON body, so a sniffed `["o3"]` on a route
+  that requires `model` is refused.
+- Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
+  are judged as JSON and refused when they do not parse.
+
+**Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
+requests are no longer skipped. Under `application/grpc+json`, the guard
+buffers the request, requires a complete sequence of uncompressed gRPC DATA
+frames (`malformed_grpc_frames` / `compressed_grpc_message` otherwise,
+returned to gRPC clients as `INVALID_ARGUMENT`), evaluates each message as a
+JSON request, and refuses a message that needs a `clamp` or `default` rewrite
+instead of rewriting it. Under `application/grpc` and `application/grpc+proto`,
+the guard decides from a bounded prefix (the first 5-byte frame header and, for
+valid first frames up to 64 KiB, a strict JSON check) and streams valid gRPC
+requests through without full buffering while checking framing incrementally
+(a malformed or truncated frame ends the stream with `INVALID_ARGUMENT`).
+Genuine protobuf frames pass untouched while bare JSON or strictly decoded
+JSON documents in the first frame fail closed.
+
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
+To keep passing bodies the plugins cannot inspect, set
+`fail_on_uninspectable_body: false` on the plugin (the request is then not
+inspected).
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets

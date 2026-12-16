@@ -216,6 +216,15 @@ pub struct ProxyBody {
     /// ordinary response body. `GrpcBody` contains an `Incoming` or mpsc
     /// receiver and must not inflate the proxy hot-path response envelope.
     _held_frontend_grpc_upload: Option<Box<crate::proxy::grpc_proxy::GrpcBody>>,
+    /// Shared with `GrpcBody::Streaming` when incremental native-gRPC framing
+    /// validation is active: signaled if a later frame header or EOF alignment
+    /// is malformed. Causes this response body to wake immediately and
+    /// terminate with a gRPC `INVALID_ARGUMENT` trailer rather than hanging or
+    /// delivering a stale status.
+    request_framing_invalid: Option<Arc<crate::proxy::grpc_proxy::GrpcRequestFramingSignal>>,
+    /// Ensures the synthesized `INVALID_ARGUMENT` trailer is emitted at most
+    /// once and the subsequent poll ends the response stream cleanly.
+    framing_error_trailers_emitted: bool,
     /// Exclusive backend-connection lease whose return to its idle pool is
     /// anchored to THIS body's terminal frame (issue #3731).
     ///
@@ -986,6 +995,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -1037,6 +1048,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -1812,6 +1825,42 @@ impl ProxyBody {
         self
     }
 
+    /// Attach the shared incremental gRPC framing-error signal so a late
+    /// malformed client frame wakes and terminates this native-gRPC streaming
+    /// response with `INVALID_ARGUMENT` instead of hanging or delivering a
+    /// stale backend status.
+    pub(crate) fn with_request_framing_invalid_flag(
+        mut self,
+        flag: Option<Arc<crate::proxy::grpc_proxy::GrpcRequestFramingSignal>>,
+    ) -> Self {
+        self.request_framing_invalid = flag;
+        self
+    }
+
+    fn emit_request_framing_invalid_trailers(&mut self) -> Frame<Bytes> {
+        self.framing_error_trailers_emitted = true;
+        if let Some(logger) = self.logger.take() {
+            let bytes = self.bytes_streamed.load(Ordering::Relaxed);
+            logger.fire(
+                crate::proxy::deferred_log::BodyOutcome::success(bytes).with_grpc_status(Some(
+                    crate::proxy::grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                )),
+            );
+        }
+        self.record_deferred_backend_admission(Some(ErrorClass::ClientDisconnect), true);
+        self.record_deferred_backend_dispatch(Some(ErrorClass::ClientDisconnect), true);
+        let mut trailers = hyper::HeaderMap::new();
+        trailers.insert(
+            hyper::header::HeaderName::from_static("grpc-status"),
+            hyper::header::HeaderValue::from_static("3"),
+        );
+        trailers.insert(
+            hyper::header::HeaderName::from_static("grpc-message"),
+            hyper::header::HeaderValue::from_static("Invalid%20gRPC%20framing"),
+        );
+        Frame::trailers(trailers)
+    }
+
     /// Attach a [`DeferredTransactionLogger`] to this body so
     /// `log_with_mirror` fires after the body reaches a terminal state
     /// (successful completion, streaming error, or client disconnect)
@@ -1881,6 +1930,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -2136,12 +2187,41 @@ impl http_body::Body for ProxyBody {
         // the final poll on the same hyper task, so ordering is guaranteed
         // by the send/await chain even without Acquire/Release.
         this.polled.store(true, Ordering::Relaxed);
+        if this.framing_error_trailers_emitted {
+            return Poll::Ready(None);
+        }
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.register_and_is_invalid(cx))
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
         #[cfg(feature = "bench-h1-profile")]
         let result = crate::h1_profile::in_scope(crate::h1_profile::Scope::BodyOutput, || {
             this.poll_kind(cx)
         });
         #[cfg(not(feature = "bench-h1-profile"))]
         let result = this.poll_kind(cx);
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+            && matches!(
+                &result,
+                Poll::Ready(Some(Ok(frame))) if frame.trailers_ref().is_some()
+            )
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+            && matches!(&result, Poll::Ready(Some(Err(_))) | Poll::Ready(None))
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
         #[cfg(feature = "bench-h1-profile")]
         crate::h1_profile::body_poll(2, &result);
         // The authorization-lifetime wrapper is classified exactly like the
@@ -2349,6 +2429,9 @@ impl http_body::Body for ProxyBody {
     }
 
     fn is_end_stream(&self) -> bool {
+        if self.framing_error_trailers_emitted {
+            return true;
+        }
         match &self.kind {
             ProxyBodyKind::Full(body) => body.is_end_stream(),
             ProxyBodyKind::Stream(body) => body.is_end_stream(),
@@ -2942,6 +3025,25 @@ pub(crate) fn trailer_credential_names(names: &Option<Arc<Vec<String>>>) -> &[St
     }
 }
 
+/// Sanitize a request trailer block observed during pre-dispatch native-gRPC
+/// prefix inspection using the exact same static hop-by-hop / reserved-header
+/// and configured-credential strip that [`UploadSource`] applies on the
+/// streaming path. Returns `None` if nothing remains after sanitization.
+pub(crate) fn sanitize_peeked_request_trailers(
+    mut trailers: hyper::HeaderMap,
+    credential_header_names: &Option<Arc<Vec<String>>>,
+) -> Option<hyper::HeaderMap> {
+    crate::proxy::headers::sanitize_backend_request_trailers(&mut trailers);
+    let credential_names = trailer_credential_names(credential_header_names);
+    if !credential_names.is_empty() {
+        crate::proxy::headers::strip_configured_credential_request_trailers(
+            &mut trailers,
+            credential_names,
+        );
+    }
+    (!trailers.is_empty()).then_some(trailers)
+}
+
 // -- Gateway-owned upload source ----------------------------------------------
 
 /// Where a streaming client request-body adapter reads its frames from.
@@ -3288,6 +3390,11 @@ impl<B> H2EndStreamGated<B> {
             require_end_stream,
         }
     }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> B {
+        self.inner
+    }
 }
 
 impl<B> http_body::Body for H2EndStreamGated<B>
@@ -3590,6 +3697,26 @@ impl SizeLimitedIncoming {
     /// counter it passed to [`new_with_counter`](Self::new_with_counter).
     pub fn into_reqwest_body(self) -> reqwest::Body {
         reqwest::Body::wrap(SyncBody::new(self))
+    }
+
+    pub(crate) fn poll_pre_prefix_abort(&mut self, cx: &mut Context<'_>) -> Option<BoxError> {
+        if let Some(deadline) = self.auth_deadline.as_mut()
+            && deadline.expired(cx)
+        {
+            let message = deadline.message();
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some(message.into());
+        }
+        if poll_upload_cancel(&mut self.cancel, cx) == UploadCancelSignal::Cancelled {
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some("request body forwarding cancelled after upload timeout".into());
+        }
+        if unpumped_upload_released(self.unpumped_wait.as_deref(), cx) {
+            self.inner = UploadSource::Exhausted;
+            self.signal_completion(RequestBodyOutcome::Abandoned);
+            return Some(crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into());
+        }
+        None
     }
 
     /// Report the terminal outcome once. Later calls are no-ops because the
@@ -4147,6 +4274,155 @@ impl http_body::Body for SizeLimitedIncoming {
 
     fn size_hint(&self) -> http_body::SizeHint {
         self.inner.size_hint()
+    }
+}
+
+/// Streaming request-body wrapper for native gRPC uploads that peeked a
+/// bounded prefix/trailers or require incremental gRPC framing validation on
+/// the generic mesh-mTLS / Unix-socket h2c path.
+///
+/// Sits around [`SizeLimitedIncoming`] only when native-gRPC prefix replay,
+/// staged peeked trailers, or incremental framing validation is active, so
+/// routes without a prefix-sniffing guard pay zero overhead.
+pub struct NativeGrpcStreamingBody {
+    inner: SizeLimitedIncoming,
+    prefix: Option<Bytes>,
+    trailers: Option<hyper::HeaderMap>,
+    framing_guard: Option<crate::proxy::grpc_proxy::GrpcStreamingFrameGuard>,
+    max_bytes: usize,
+    bytes_seen: Arc<std::sync::atomic::AtomicU64>,
+    exceeded: Arc<AtomicBool>,
+    trailer_credential_header_names: Option<Arc<Vec<String>>>,
+    grpc_messages: Option<Arc<AtomicU64>>,
+    grpc_scanner: Option<crate::plugins::mesh::prometheus_helpers::GrpcLengthPrefixedScanner>,
+}
+
+impl NativeGrpcStreamingBody {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        inner: SizeLimitedIncoming,
+        prefix: Option<Bytes>,
+        trailers: Option<hyper::HeaderMap>,
+        framing_guard: Option<crate::proxy::grpc_proxy::GrpcStreamingFrameGuard>,
+        max_bytes: usize,
+        bytes_seen: Arc<std::sync::atomic::AtomicU64>,
+        exceeded: Arc<AtomicBool>,
+        trailer_credential_header_names: Option<Arc<Vec<String>>>,
+        grpc_tap: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
+    ) -> Self {
+        let (grpc_messages, grpc_scanner) = match grpc_tap {
+            Some(tap) => {
+                let (messages, scanner) = tap.into_parts();
+                (Some(messages), Some(scanner))
+            }
+            None => (None, None),
+        };
+        Self {
+            inner,
+            prefix: prefix.filter(|p| !p.is_empty()),
+            trailers: trailers.filter(|t| !t.is_empty()),
+            framing_guard,
+            max_bytes,
+            bytes_seen,
+            exceeded,
+            trailer_credential_header_names,
+            grpc_messages,
+            grpc_scanner,
+        }
+    }
+}
+
+impl http_body::Body for NativeGrpcStreamingBody {
+    type Data = Bytes;
+    type Error = BoxError;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        if let Some(data) = this.prefix.take() {
+            if let Some(err) = this.inner.poll_pre_prefix_abort(cx) {
+                return Poll::Ready(Some(Err(err)));
+            }
+            let data_len = data.len() as u64;
+            let prev = this.bytes_seen.fetch_add(data_len, Ordering::Release);
+            let total = prev.saturating_add(data_len);
+            if total > this.max_bytes as u64 {
+                this.exceeded.store(true, Ordering::Release);
+                return Poll::Ready(Some(Err("request body exceeds maximum size".into())));
+            }
+            if let Some(guard) = this.framing_guard.as_mut()
+                && let Err(msg) = guard.push(&data)
+            {
+                return Poll::Ready(Some(Err(msg.into())));
+            }
+            if let (Some(messages), Some(scanner)) =
+                (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
+            {
+                scanner.push(&data, messages);
+            }
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+
+        match Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(data) = frame.data_ref() {
+                    if let Some(guard) = this.framing_guard.as_mut()
+                        && let Err(msg) = guard.push(data)
+                    {
+                        return Poll::Ready(Some(Err(msg.into())));
+                    }
+                    if let (Some(messages), Some(scanner)) =
+                        (this.grpc_messages.as_ref(), this.grpc_scanner.as_mut())
+                    {
+                        scanner.push(data, messages);
+                    }
+                } else if frame.trailers_ref().is_some()
+                    && let Some(guard) = this.framing_guard.as_mut()
+                    && let Err(msg) = guard.finish()
+                {
+                    return Poll::Ready(Some(Err(msg.into())));
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e))),
+            Poll::Ready(None) => {
+                if let Some(guard) = this.framing_guard.as_mut()
+                    && let Err(msg) = guard.finish()
+                {
+                    return Poll::Ready(Some(Err(msg.into())));
+                }
+                if let Some(trailers) = this.trailers.take()
+                    && let Some(trailers) = sanitize_peeked_request_trailers(
+                        trailers,
+                        &this.trailer_credential_header_names,
+                    )
+                {
+                    return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                }
+                Poll::Ready(None)
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.prefix.is_none()
+            && self.trailers.is_none()
+            && self
+                .framing_guard
+                .as_ref()
+                .is_none_or(crate::proxy::grpc_proxy::GrpcStreamingFrameGuard::is_clean_boundary)
+            && self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        if self.prefix.is_some() || self.trailers.is_some() {
+            http_body::SizeHint::default()
+        } else {
+            self.inner.size_hint()
+        }
     }
 }
 

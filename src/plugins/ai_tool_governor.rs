@@ -3617,7 +3617,11 @@ impl Plugin for AiToolGovernor {
         // `should_buffer_request_body` runs); once available, only a JSON-shaped
         // body enters fail-closed governance. Unrelated form/binary uploads are
         // released instead of being rejected as malformed JSON.
-        if content_type.is_none() && !body.is_some_and(|body| looks_like_json(body.as_bytes())) {
+        if content_type.is_none()
+            && !body.is_some_and(|body| {
+                super::utils::json_sniff::sniffed_body_may_be_json(content_type, body.as_bytes())
+            })
+        {
             return PluginResult::Continue;
         }
 
@@ -3750,13 +3754,32 @@ impl Plugin for AiToolGovernor {
         // denied MCP/A2A `tools/call` with the header removed and skip this
         // re-check. A framed gRPC/gRPC-Web `+json` label is NOT a JSON label
         // (the body is length-prefixed wire frames): such a request is out of
-        // scope rather than fail-closed as unparseable, and its framed bytes
-        // never look like JSON, so the shape fallback does not re-admit it —
-        // while a transform that merely relabeled a still-JSON-shaped body is
-        // still caught by `looks_like_json`.
-        let json_ct = header_value(headers, "content-type")
+        // scope rather than fail-closed as unparseable, and genuine framed wire
+        // bytes are left alone — while a transform that merely relabeled a
+        // still-JSON-shaped body is still caught by `json_sniff`.
+        let content_type = header_value(headers, "content-type");
+        let json_ct = content_type
             .is_some_and(|content_type| self.governs_request_content_type(Some(content_type)));
-        let json_shaped = looks_like_json(body);
+        let is_opaque_native_grpc = content_type.is_some_and(|ct| {
+            crate::proxy::backend_dispatch::is_native_grpc_content_type(ct.as_bytes())
+        }) && super::grpc_web::bytes_are_complete_grpc_frames(
+            body,
+            super::grpc_web::GrpcFramingRepresentation::Native,
+        ) && body
+            .get(..super::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN)
+            .map(|header| {
+                let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                super::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN.saturating_add(len as usize)
+            })
+            .and_then(|end| {
+                (end <= super::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP)
+                    .then(|| body.get(..end))
+                    .flatten()
+            })
+            .and_then(super::utils::json_sniff::strict_framed_prefix_is_json_document)
+            .is_none();
+        let json_shaped = !is_opaque_native_grpc
+            && super::utils::json_sniff::sniffed_body_may_be_json(content_type, body);
         if !json_ct && !json_shaped {
             return PluginResult::Continue;
         }

@@ -2281,9 +2281,10 @@ fn upload_deadline_exits_use_finalized_rejection_cleanup_and_logging() {
         source
             .matches("finalize_upload_deadline_rejection(")
             .count(),
-        9,
-        "the helper definition, the out-of-line boxed factory, and all seven H1/H2 buffered \
-         upload exits must stay routed through cleanup"
+        11,
+        "the helper definition, the out-of-line boxed factory, all seven H1/H2 buffered \
+         upload exits, the bounded native-gRPC prefix peek, and the non-native fallthrough \
+         prefix collect must stay routed through cleanup"
     );
 
     let grpc_collect_deadline_branches: Vec<&str> = source

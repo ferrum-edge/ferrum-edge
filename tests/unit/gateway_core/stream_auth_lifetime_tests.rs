@@ -7657,7 +7657,7 @@ fn every_native_h3_upload_site_attributes_from_the_captured_composition() {
             .matches("Err(H3RequestBodyReadError::DeadlineExceeded(authorization_expiry,))=>{")
             .count();
     assert_eq!(
-        typed_arm_count, 7,
+        typed_arm_count, 8,
         "a native-H3 upload site stopped consuming the winner captured at composition"
     );
     let compact = H3_SERVER_SOURCE
