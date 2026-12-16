@@ -181,7 +181,6 @@ mod backend_request_fault_pool_retention;
 // and leave the circuit breaker closed across every native-H3 dispatch path.
 #[path = "http3_backend_client/header_section_too_large_tests.rs"]
 mod backend_header_section_too_large;
-
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {

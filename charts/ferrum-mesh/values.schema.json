@@ -702,7 +702,7 @@
               "$ref": "#/definitions/prometheusMonitor"
             },
             "podMonitor": {
-              "$ref": "#/definitions/prometheusMonitor"
+              "$ref": "#/definitions/podMonitor"
             },
             "meshExporter": {
               "type": "object",
@@ -1253,6 +1253,60 @@
       "type": "object",
       "description": "Kubernetes ResourceRequirements. Serving workloads require non-empty requests.cpu and requests.memory.",
       "additionalProperties": true
+    },
+    "podMonitor": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean"
+        },
+        "interval": {
+          "type": "string"
+        },
+        "scrapeTimeout": {
+          "type": "string"
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "annotations": {
+          "type": "object",
+          "additionalProperties": {
+            "type": [
+              "string",
+              "number",
+              "integer",
+              "boolean"
+            ]
+          }
+        },
+        "tlsConfig": {
+          "type": "object",
+          "additionalProperties": true
+        },
+        "sidecars": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Opt-in scrape of injected Sidecar pods (FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS, issue #8057).",
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "allowedCidrs": {
+              "type": "string"
+            }
+          }
+        }
+      }
     },
     "prometheusMonitor": {
       "type": "object",

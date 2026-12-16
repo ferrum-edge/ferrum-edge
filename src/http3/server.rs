@@ -17578,6 +17578,9 @@ async fn dispatch_grpc_native_h3(
     let mut bytes_offered: u64 = 0;
     let mut total_streamed: usize = 0;
     let mut client_disconnected = false;
+    // The gateway's own h3 encoder refused the trailer section: the client
+    // did not cancel, whatever the disconnect accounting says (issue #7826).
+    let mut trailers_refused_locally = false;
     let mut body_completed = false;
     let mut body_error_class: Option<crate::retry::ErrorClass> = None;
     let mut client_deadline_expired = false;
@@ -18482,9 +18485,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18522,9 +18528,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18560,9 +18569,12 @@ async fn dispatch_grpc_native_h3(
                                 body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                             }
                         }
-                        H3GrpcResponseFinish::WriteFailed => {
+                        finish @ (H3GrpcResponseFinish::WriteFailed
+                        | H3GrpcResponseFinish::TrailersRefused) => {
                             crate::http3::stream_util::abort_response_stream(&mut send_half);
                             client_disconnected = true;
+                            trailers_refused_locally |=
+                                finish == H3GrpcResponseFinish::TrailersRefused;
                             body_error_class = Some(crate::retry::ErrorClass::ClientDisconnect);
                         }
                     }
@@ -18724,7 +18736,23 @@ async fn dispatch_grpc_native_h3(
                     .as_deref()
                     .map(crate::proxy::grpc_proxy::parse_grpc_status_value)
             })
-            .unwrap_or(crate::proxy::grpc_proxy::grpc_status::UNKNOWN);
+            .unwrap_or_else(|| {
+                // No terminal status reached the gateway. An authorization
+                // lifetime the relay enforced is the gateway's own terminal
+                // (recorded above, never the client's cancellation); otherwise
+                // a client that went away after the response head cancelled
+                // the call (issue #7826).
+                if ctx.authorization_termination().is_some() {
+                    crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED
+                } else {
+                    crate::proxy::client_abort::missing_post_header_grpc_status(
+                        crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
+                            client_disconnected && !trailers_refused_locally,
+                            ctx.peer_connection.as_ref(),
+                        ),
+                    )
+                }
+            });
         ctx.metadata
             .insert("grpc_status".to_string(), grpc_status.to_string());
     }
@@ -20850,6 +20878,10 @@ where
 enum H3GrpcResponseFinish {
     Complete,
     WriteFailed,
+    /// The gateway's own h3 encoder refused the trailer section (larger than
+    /// the client's `SETTINGS_MAX_FIELD_SECTION_SIZE`): handled as
+    /// `WriteFailed`, but never the client's cancellation (issue #7826).
+    TrailersRefused,
     DeadlineExceeded,
 }
 
@@ -20868,6 +20900,9 @@ where
     .await
     {
         Ok(()) => {}
+        Err(error) if crate::http3::stream_util::h3_trailer_write_refused_locally(&error) => {
+            return H3GrpcResponseFinish::TrailersRefused;
+        }
         Err(crate::http3::stream_util::H3ResponseWriteError::Write(_)) => {
             return H3GrpcResponseFinish::WriteFailed;
         }

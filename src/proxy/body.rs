@@ -2469,6 +2469,23 @@ impl Drop for ProxyBody {
                 outcome
                     .with_grpc_status(passthrough.status())
                     .with_grpc_status_unreadable(passthrough.unreadable())
+            } else if !outcome.body_completed
+                && auth_deadline_termination.is_none()
+                && self
+                    .client_grpc_deadline
+                    .as_ref()
+                    .is_some_and(|state| state.fired.load(Ordering::Acquire))
+            {
+                // The client's gRPC deadline (installed only on gRPC requests)
+                // fired and hyper dropped the body before it polled the
+                // terminal: that is the gateway's DEADLINE_EXCEEDED, as the
+                // error arm records it, not the client-disconnect fallback
+                // (issue #7826). An authorization terminal rides
+                // `authorization_termination`, which the logger maps for gRPC
+                // requests only.
+                outcome.with_grpc_status(Some(
+                    crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+                ))
             } else {
                 outcome
             };

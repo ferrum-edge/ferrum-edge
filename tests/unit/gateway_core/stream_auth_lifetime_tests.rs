@@ -3100,6 +3100,10 @@ async fn the_grpc_gate_publishes_the_bounded_class_with_its_trailers_only_termin
     let mut ctx = authenticated_ctx();
     let received_at = request_received_at_for_test(&ctx);
     set_request_credential_deadline_for_test(&mut ctx, Some(received_at));
+    // The protected response already recorded its own success (a buffered
+    // gRPC-Web reframe does, #8060); the terminal must replace it.
+    ctx.metadata
+        .insert("grpc_status".to_string(), "0".to_string());
 
     let gate =
         precommit_authorization_gate_for_test(&mut ctx, DEFAULT_MAX, true, 200, b"protected");
@@ -3115,6 +3119,11 @@ async fn the_grpc_gate_publishes_the_bounded_class_with_its_trailers_only_termin
     assert!(gate.body.is_empty());
     let reason = gate.log_metadata.get(TERMINATION_REASON_KEY);
     assert_eq!(reason.map(String::as_str), Some("credential_expired"));
+    assert_eq!(
+        gate.log_metadata.get("grpc_status").map(String::as_str),
+        Some("16"),
+        "logs and metrics follow the terminal the client receives"
+    );
 }
 
 /// A live credential and an unauthenticated request both leave the buffered
