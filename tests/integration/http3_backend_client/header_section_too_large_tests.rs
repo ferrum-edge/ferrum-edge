@@ -74,7 +74,7 @@ impl Drop for CountingH3Origin {
 }
 
 async fn start_counting_h3_origin(max_field_section_size: u64) -> CountingH3Origin {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let ca = TestCa::new("h3-header-section-too-large-origin").expect("test CA");
     let (cert, key) = ca.valid().expect("leaf cert");
@@ -349,7 +349,7 @@ fn frontend_server_tls_config(ca: &TestCa) -> Arc<rustls::ServerConfig> {
             .filter_map(|c| c.ok())
             .collect();
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("frontend key");
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
@@ -365,13 +365,12 @@ fn frontend_client_tls_config(ca: &TestCa) -> Arc<rustls::ClientConfig> {
     for cert_der in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert_der).expect("add frontend CA");
     }
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut client_tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
     Arc::new(client_tls)
 }
@@ -379,7 +378,7 @@ fn frontend_client_tls_config(ca: &TestCa) -> Arc<rustls::ClientConfig> {
 fn frontend_tls_policy() -> ferrum_edge::tls::TlsPolicy {
     ferrum_edge::tls::TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS13],
-        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        crypto_provider: Arc::new(crate::ring_provider::provider()),
         prefer_server_cipher_order: true,
         session_cache_size: 4096,
         early_data_max_size: 0,
@@ -1183,7 +1182,7 @@ async fn h3_to_native_h3_oversized_header_section_returns_431_and_grpc_resource_
 /// paths, sends response headers / one response DATA frame before waiting for
 /// request EOF), aborting instead of answering if the request stream is reset.
 async fn start_trailer_aware_h3_origin(max_field_section_size: u64) -> CountingH3Origin {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let ca = TestCa::new("h3-request-trailers-too-large-origin").expect("test CA");
     let (cert, key) = ca.valid().expect("leaf cert");
@@ -1350,7 +1349,8 @@ async fn h3_to_native_h3_streaming_oversized_request_trailers_return_431_health_
 
     let passive_upstream = make_passive_health_upstream("h3-h3-trailer-passive-up", origin.port);
     let passive_target = passive_upstream.targets[0].clone();
-    let passive_target_key = passive_target.target_key();
+    let passive_target_key =
+        ferrum_edge::circuit_breaker::target_key(&passive_target.host, passive_target.port);
     let mut passive_proxy = make_h3_proxy(
         "h3-h3-trailer-passive",
         "/h3-trailer-passive",
@@ -1647,7 +1647,8 @@ async fn h3_to_native_h3_grpc_oversized_request_trailers_pre_and_post_response_s
 
     let passive_upstream = make_passive_health_upstream("h3-grpc-trailer-up", origin.port);
     let passive_target = passive_upstream.targets[0].clone();
-    let passive_target_key = passive_target.target_key();
+    let passive_target_key =
+        ferrum_edge::circuit_breaker::target_key(&passive_target.host, passive_target.port);
     let mut grpc_proxy = make_h3_proxy("h3-grpc-trailer", "/h3-grpc-trailer", origin.port, false);
     grpc_proxy.upstream_id = Some(passive_upstream.id.clone());
 
