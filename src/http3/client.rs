@@ -210,7 +210,7 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
         || msg.contains("stream_id")
         || msg.contains("stream_closed")
         || msg.contains("stream closed")
-        // h3 0.0.8 emits typed `LocalError::Application { code: H3_*, ... }`
+        // h3 (0.0.8, 0.0.9) emits typed `LocalError::Application { code: H3_*, ... }`
         // variants on protocol violations (e.g. stream finished without
         // response headers after a GOAWAY) that render with an `H3_` prefix
         // in the message. Treat any `h3_` token as a protocol error so the
@@ -228,7 +228,7 @@ pub fn classify_http3_error(err: &(dyn std::error::Error + 'static)) -> crate::r
         ErrorClass::ConnectionReset
     } else if msg.contains("broken pipe")
         || msg.contains("closed")
-        // h3 0.0.8 renders `ConnectionErrorIncoming::ApplicationClose` as
+        // h3 (0.0.8, 0.0.9) renders `ConnectionErrorIncoming::ApplicationClose` as
         // `"ApplicationClose"` (no trailing 'd') — doesn't match the
         // `"closed"` substring above, leaving these as RequestError and
         // bypassing the H3 capability-registry downgrade. The typed chain
@@ -855,8 +855,13 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 /// The `RemoteClosing` (GOAWAY) variant is `#[non_exhaustive]` and h3 marks
 /// the unit variant itself unconstructible from outside the crate, so it
 /// cannot be matched by name. We fall back to its `Display` string (stable
-/// in h3 0.0.8); any future wording change is caught by
+/// in h3 0.0.8 and 0.0.9); any future wording change is caught by
 /// `h3_goaway_after_complete_body_is_treated_as_graceful`.
+///
+/// h3 0.0.9's `StreamError::is_h3_no_error()` also matches
+/// `RemoteTerminate { code: H3_NO_ERROR }` (0.0.8 did not), so the stream
+/// reset is excluded explicitly before that predicate runs. Pinned by
+/// `h3_stream_reset_after_complete_body_is_not_treated_as_graceful`.
 ///
 /// Two distinct call sites use this predicate:
 /// - [`drain_h3_response_body`] / streaming-response paths: a graceful close
@@ -868,6 +873,9 @@ pub(crate) fn collect_h3_response_headers(source: &http::HeaderMap) -> HashMap<S
 ///   sites suppress `mark_h3_unsupported` — `H3_NO_ERROR` is not a
 ///   transport-level capability failure even when the response is lost.
 pub(crate) fn is_h3_graceful_close(e: &h3::error::StreamError) -> bool {
+    if matches!(e, h3::error::StreamError::RemoteTerminate { .. }) {
+        return false;
+    }
     e.is_h3_no_error() || e.to_string() == "Remote is closing the connection"
 }
 
@@ -4068,9 +4076,16 @@ impl Http3ConnectionPool {
                     // this pool and suppress failover to a later DNS address.
                     let quic_conn = connection.clone();
                     let mut builder = h3::client::builder();
+                    // GREASE off: every request clones the pooled
+                    // `SendRequest`, whose "GREASE once" flag never clears, so
+                    // each request stream would open with a reserved frame. An
+                    // h3 >= 0.0.9 backend charges those against a per-connection
+                    // budget of 4096 ignored frames per second and closes a busy
+                    // pooled connection with H3_EXCESSIVE_LOAD.
                     builder
                         .max_field_section_size(h3_backend_response_max_field_section_size)
-                        .max_buffered_frame_len(h3_max_buffered_frame_len);
+                        .max_buffered_frame_len(h3_max_buffered_frame_len)
+                        .send_grease(false);
                     let (mut driver, send_request) =
                         boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await
@@ -4225,9 +4240,16 @@ impl Http3ConnectionPool {
                     // this pool and suppress failover to a later DNS address.
                     let quic_conn = connection.clone();
                     let mut builder = h3::client::builder();
+                    // GREASE off: every request clones the pooled
+                    // `SendRequest`, whose "GREASE once" flag never clears, so
+                    // each request stream would open with a reserved frame. An
+                    // h3 >= 0.0.9 backend charges those against a per-connection
+                    // budget of 4096 ignored frames per second and closes a busy
+                    // pooled connection with H3_EXCESSIVE_LOAD.
                     builder
                         .max_field_section_size(h3_backend_response_max_field_section_size)
-                        .max_buffered_frame_len(h3_max_buffered_frame_len);
+                        .max_buffered_frame_len(h3_max_buffered_frame_len)
+                        .send_grease(false);
                     let (mut driver, send_request) =
                         boxed_h3_future(|| builder.build(H3BackendQuicConnection::new(connection)))
                             .await
@@ -6691,7 +6713,7 @@ mod h3_pool_error_tests {
 
     #[test]
     fn classify_http3_error_picks_protocol_for_application_close() {
-        // Regression: h3 0.0.8 renders ConnectionError::ApplicationClose
+        // Regression: h3 (0.0.8, 0.0.9) renders ConnectionError::ApplicationClose
         // as the bare token "ApplicationClose" (no trailing 'd'), so the
         // generic "closed" substring used to miss it. The shared
         // classifier explicitly handles `applicationclose`.

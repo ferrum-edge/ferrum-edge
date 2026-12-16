@@ -15,7 +15,8 @@ use crate::modes::mesh::config::{
     MtlsMode, PeerAuthentication, PolicyAction, PolicyScope, PolicyTargetAttachment,
     PortPatternAdmission, PrincipalMatch, RequestMatch, Resolution, ServiceEntry,
     ServiceEntryLocation, ServicePort, SourceNegationMatch, TagOverrideOperation,
-    TelemetryTracingMode, TracingProvider, Workload, WorkloadPort, WorkloadSelector,
+    TelemetryTracingMode, TracingProvider, VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST,
+    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT, Workload, WorkloadPort, WorkloadSelector,
     admit_request_match_port_pattern, egress_host_is_unresolvable_wildcard,
     normalize_mesh_condition_values, validate_mesh_condition, validate_mesh_export_to,
 };
@@ -5877,6 +5878,7 @@ fn virtual_service_routes(
         }
     }
 
+    let mut materialized_unconditional_paths: HashSet<Option<String>> = HashSet::new();
     for (index, http) in http_routes.iter().copied().enumerate() {
         // Validate header transforms BEFORE the no-candidate `continue`: an
         // unrepresentable transform must reject the resource wherever it
@@ -5906,8 +5908,9 @@ fn virtual_service_routes(
             }
         };
 
+        let is_redirect_only = backends.is_empty();
         let (backend_host, backend_port, upstream_id, requires_node_waypoint_authz) =
-            if backends.is_empty() {
+            if is_redirect_only {
                 // Redirect-only route: no backend. The dispatch rule omits the
                 // destination and the redirect fires before backend dispatch.
                 (String::new(), 0, None, false)
@@ -6055,6 +6058,16 @@ fn virtual_service_routes(
                 .iter()
                 .any(|(key, _)| can_collapse_listen_path_into(key, &dispatch_listen_path));
 
+            // Istio evaluates `http[]` in order (first match wins). When an
+            // earlier route of this same VirtualService already materialized an
+            // unconditional proxy on this exact `listen_path`, a later route on
+            // the same `listen_path` is unreachable and must not emit a
+            // duplicate proxy that data planes would reject for overlapping
+            // `host+listen_path`.
+            if materialized_unconditional_paths.contains(&dispatch_listen_path) {
+                continue;
+            }
+
             let (current_route_rules, has_uri_only_match) = mesh_route_dispatch_rules_for_proxy(
                 http,
                 dispatch_listen_path.as_deref(),
@@ -6075,6 +6088,20 @@ fn virtual_service_routes(
                 },
             );
 
+            // A redirect-only proxy never dials its default backend (the
+            // dispatch plugin short-circuits), but ConfigSync data planes
+            // require every Proxy without `upstream_id` to carry a non-empty
+            // `backend_host` and non-zero `backend_port`. Use the unreachable
+            // RFC 2606 `.invalid.` placeholder while leaving the dispatch rule
+            // destination-less.
+            let (proxy_backend_host, proxy_backend_port) = if is_redirect_only {
+                (
+                    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST.to_string(),
+                    VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT,
+                )
+            } else {
+                (backend_host.clone(), backend_port)
+            };
             let mut proxy = proxy_for_route(RouteProxySpec {
                 id: proxy_id,
                 namespace: object.metadata.namespace.clone(),
@@ -6082,8 +6109,8 @@ fn virtual_service_routes(
                 listen_path: dispatch_listen_path.clone(),
                 strip_listen_path: false,
                 preserve_host_header: false,
-                backend_host: backend_host.clone(),
-                backend_port,
+                backend_host: proxy_backend_host,
+                backend_port: proxy_backend_port,
                 upstream_id: upstream_id.clone(),
                 backend_scheme: BackendScheme::Http,
                 listen_port: None,
@@ -6210,6 +6237,9 @@ fn virtual_service_routes(
                 is_uri_less_catch_all,
                 force_terminate,
             );
+            if !reject_unmatched {
+                materialized_unconditional_paths.insert(dispatch_listen_path);
+            }
         }
     }
 
@@ -7632,7 +7662,15 @@ fn route_cors_plugin(object: &K8sObject, http: &Value, proxy_id: &str) -> Option
 
 pub(super) fn path_match(uri: &Value) -> Option<String> {
     if let Some(prefix) = string_field(uri, "prefix") {
-        return Some(prefix.to_string());
+        // An empty prefix matches every request path, just like `/`. Proxy
+        // validation rejects `listen_path: Some("")`, so project it onto `/`
+        // while `mesh_route_dispatch` still reads the raw `uri.prefix` (`""`)
+        // for rewrite prefix matching.
+        return Some(if prefix.is_empty() {
+            "/".to_string()
+        } else {
+            prefix.to_string()
+        });
     }
     if let Some(exact) = string_field(uri, "exact") {
         return Some(exact_path_listen_path(exact));
@@ -21291,13 +21329,14 @@ extensionProviders:
         // watch, so the EndpointSlice attribution a cross-namespace
         // destination needs (issue #7499) admits it.
         svc_prod.spec["selector"] = serde_json::json!({"app": "reviews"});
-        let vs_default = virtual_service_with_destination(
+        let mut vs_default = virtual_service_with_destination(
             "reviews-default",
             serde_json::json!({
                 "host": "reviews.default.svc.cluster.local",
                 "port": {"name": "http"}
             }),
         );
+        vs_default.spec["hosts"] = serde_json::json!(["reviews-default.example.com"]);
         let mut vs_prod = virtual_service_with_destination(
             "reviews-prod",
             serde_json::json!({
@@ -21305,6 +21344,7 @@ extensionProviders:
                 "port": {"name": "http"}
             }),
         );
+        vs_prod.spec["hosts"] = serde_json::json!(["reviews-prod.example.com"]);
         // Cross-namespace destination admitted by a ReferenceGrant in `prod`
         // (issue #7499): VS in `default` pointing at a Service in `prod` —
         // must resolve to the prod port number.

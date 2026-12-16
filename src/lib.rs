@@ -99,6 +99,19 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// The CRL part of a pooled mesh connection's deadline for a peer that
+    /// presented `peer_chain` on a dial started at `dial_started_unix_secs`
+    /// (issue #8054): `nextUpdate - 1` of the earliest CRL that could be
+    /// enforced for that chain, `u64::MAX` when none could.
+    pub fn mesh_pool_crl_not_after_for_test(
+        crls: &crate::tls::CrlList,
+        peer_chain: &[rustls::pki_types::CertificateDer<'static>],
+        dial_started_unix_secs: u64,
+    ) -> u64 {
+        crate::proxy::hbone_pool::crl_deadline_index(crls)
+            .not_after_for_peer_chain(peer_chain, dial_started_unix_secs)
+    }
+
     /// Local Service ports that forward to a Sidecar `ingress[]` listener
     /// (issue #7813), as mesh preparation computes them.
     pub fn mesh_ingress_listener_service_port_aliases_for_test(
@@ -10218,6 +10231,63 @@ pub mod _test_support {
         crate::http3::websocket::collect_forwardable_h3_headers(headers, is_early_data)
     }
 
+    /// The native HTTP/3 backend request headers
+    /// (`http3::server::build_h3_backend_headers`) for `headers` on a proxy
+    /// without an upstream, from an untrusted client `203.0.113.1` over TLS,
+    /// as `(lowercase name, value)` pairs.
+    pub fn h3_native_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::server::build_h3_backend_headers(
+            proxy,
+            None,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            state,
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+    }
+
+    /// The HTTP/3-to-gRPC bridge's backend request headers
+    /// (`http3::cross_protocol::build_h3_grpc_backend_headers`) for `headers`
+    /// from an untrusted client `203.0.113.1` over TLS, as
+    /// `(lowercase name, value)` pairs.
+    pub fn h3_grpc_bridge_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::cross_protocol::build_h3_grpc_backend_headers(
+            state,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+    }
+
     /// Forward a `permessage-deflate` offer the way a passthrough proxy does;
     /// returns whether an offer was forwarded (issue #5769).
     pub fn push_permessage_deflate_offer_for_test(
@@ -11373,6 +11443,26 @@ pub mod _test_support {
         backend_url: &str,
         grpc_deadline_at: Option<tokio::time::Instant>,
     ) -> Result<reqwest::Request, reqwest::Error> {
+        h3_plain_bridge_backend_request_with_early_data_for_test(
+            state,
+            proxy,
+            proxy_headers,
+            backend_url,
+            grpc_deadline_at,
+            false,
+        )
+    }
+
+    /// [`h3_plain_bridge_backend_request_for_test`] for a request that did
+    /// (`is_early_data == true`) or did not arrive in TLS 1.3 0-RTT.
+    pub fn h3_plain_bridge_backend_request_with_early_data_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        proxy_headers: &HashMap<String, String>,
+        backend_url: &str,
+        grpc_deadline_at: Option<tokio::time::Instant>,
+        is_early_data: bool,
+    ) -> Result<reqwest::Request, reqwest::Error> {
         let client = reqwest::Client::new();
         crate::http3::cross_protocol::build_plain_request_builder(
             &client,
@@ -11386,7 +11476,7 @@ pub mod _test_support {
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
-            /* is_early_data = */ false,
+            is_early_data,
             grpc_deadline_at,
         )
         .build()
@@ -20201,6 +20291,15 @@ pub mod _test_support {
 
     // ── CP overlay / poll isolation (#2982–#2984) ───────────────────────────
 
+    #[cfg(feature = "test-support")]
+    pub use crate::config_sources::k8s::route_table_admission::{
+        RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
+        compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+    };
+    #[cfg(feature = "test-support")]
+    pub use crate::k8s_controller::reconciler::{
+        K8sOverlayAdmissionStats, with_k8s_overlay_admission_stats,
+    };
     pub use crate::k8s_controller::reconciler::{
         merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
         swap_merged_k8s_translation,

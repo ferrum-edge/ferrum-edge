@@ -195,6 +195,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it (RFC 9112 §9.6). An upload the client finished, and a backend that
   answered first, are unchanged.
 
+- **The Kubernetes controller no longer publishes a route table that makes
+  data planes refuse a namespace (#8052).** A VirtualService with a host the
+  data plane rejects (a literal `*`, more than 100 hosts), two Istio
+  VirtualServices with overlapping hosts on one `http` path, two TCPRoutes on one TCP Gateway
+  listener, a TCPRoute with several rules on a listener, or a VirtualService
+  `tcp[]` route and a passthrough `tls[]` route on one port were all
+  published, and every data plane of the namespace then refused the snapshot
+  and stopped applying any change to it. The translator now runs the data
+  plane's own field, host, listen-path and stream-port checks per namespace: of two
+  conflicting route objects the older one keeps its routes and the newer one
+  is refused (`FerrumAccepted=False` / `Accepted=False`); a newer TCPRoute on
+  a taken listener stays attached but unprogrammed (`Conflicted`), as
+  UDPRoutes already did; a multi-rule TCPRoute on a listener is refused as
+  `UnsupportedValue`. The publish step also runs the CP's full rejecting
+  contract on each namespace the translation changes, and a namespace that
+  fails keeps its last accepted Kubernetes resources while the others
+  publish. See the [upgrade guide](docs/upgrade_guide.md).
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the
@@ -204,6 +222,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   therefore reported a different `ai_model` and a different `model_pricing`
   cost depending only on buffering. The buffered parser now selects the first
   publishable model too.
+
+- **One expired CRL for an unrelated CA no longer stops mesh connection
+  reuse (#8054).** The Sidecar mesh-mTLS and HBONE pools bounded every pooled
+  connection by the earliest `nextUpdate` across the whole shared CRL list,
+  while the verifier enforces only the CRLs that police the peer chain. One
+  stale CRL for another CA made every new connection already expired, so each
+  request paid a fresh handshake. The pools now bound a connection only by the
+  CRLs whose issuer is the issuer of a certificate the peer presented and that
+  were current when the dial began, and log a sampled warning when a fresh
+  connection is already past its deadline.
 - **A multi-CP data plane no longer fails closed while a healthy fallback CP
   is still untried (#7829).** The DP always tries the primary CP first, and
   its first failed connect marked CP authority `lost`. With the applied
@@ -216,6 +244,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an attempt last delivered config (an admission refusal fails no URL), and
   the wait for a Subscribe response is bounded by the 150 s stream-silence
   budget. A single-CP DP is unchanged.
+
+- **Underscore spellings of hop-by-hop and framing request headers no longer
+  reach backends (#8053).** The backend request strip list matched exact
+  lowercase names only, so `Content_Length`, `Transfer_Encoding`,
+  `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`, `X_Grpc_Web_Mode`
+  and `X_Ferrum_Original_Content_Encoding` were forwarded while their
+  hyphenated spellings were removed. CGI-style backends (Rack, WSGI, PHP-FPM)
+  read both spellings as the same variable, so the client's value could stand
+  in for, or sit next to, what the gateway framed or removed. The strip set and
+  the WebSocket handshake strip set now match ASCII case-insensitively with
+  `_` read as `-`, as the forwarding headers already did, on every protocol
+  path, request trailers, and `request_mirror` / `load_testing` secondaries.
+  HTTP/3 now owns `Early-Data` at ingress: every client spelling
+  (`early_data` included) is dropped and `Early-Data: 1` is recorded for a
+  0-RTT request, so mesh dispatch, retries rotated onto a non-H3 target and
+  `request_mirror` secondaries also carry the gateway's value (they previously
+  forwarded the client's copy and omitted the 0-RTT marker), and a plugin can
+  no longer remove or contradict the marker of a request classified as early
+  data. Lowercase
+  hyphenated names still take the exact match; the folded comparison runs only
+  for a name of a member's length that carries an uppercase byte or `_`.
 
 - **The HTTP/3 frontend refuses malformed requests instead of forwarding them
   (#7679).** RFC 9114 §4.1.2 forbids an intermediary from forwarding a
@@ -1747,6 +1796,44 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   A prefix stored before this release that points outside its namespace is
   not removed or reported: review the stored `redis_key_prefix` values of
   namespace-scoped plugin configs after upgrading.
+
+- **HTTP/3 moves to h3 0.0.9 and h3-quinn 0.0.12.** The new h3 release
+  bounds every buffered frame type at fixed limits. HEADERS and PUSH_PROMISE
+  are capped at 1 MiB and SETTINGS at 64 KiB, and unknown frame types are
+  skipped without being buffered. It also refuses an over-large header field
+  count instead of aborting, and refuses repeated or late pseudo-headers and
+  a repeated `host`. Ferrum's vendored copy drops the two patches 0.0.9 now
+  covers: frame drain before a QUIC close, and malformed header-section
+  refusal (#7679). Four are kept:
+  - case-insensitive `:protocol` tokens (RFC 9110 §7.8; h3 0.0.9 resets
+    `:protocol = WebSocket`);
+  - buffered-trailer peek, which now also reports a trailer read after a
+    body interrupted mid-frame as an incomplete stream;
+  - the per-stream `STOP_SENDING` watch;
+  - the frame ceiling derived from `FERRUM_MAX_HEADER_SIZE_BYTES`. It now
+    only narrows h3's fixed limits and no longer applies to unknown frames.
+
+  The h3-quinn `stop_sending` patch is also kept. 0.0.12 defers the code to a
+  later read that a halted upload never runs, so the client would see
+  `STOP_SENDING(0)` instead of `H3_NO_ERROR`.
+
+  Pooled HTTP/3 backend connections no longer send GREASE frames. Every
+  backend request reused the connection's "GREASE once" state and opened
+  with a reserved frame. An h3 0.0.9 backend counts those against a limit of
+  4096 per connection per second, so a busy connection would have been
+  closed. A backend `RESET_STREAM(H3_NO_ERROR)` stays a failed response even
+  after the full declared body arrived: h3 0.0.9 started reporting that reset
+  as "no error", and Ferrum now excludes it explicitly.
+
+  **Upgrade notes:**
+  - An HTTP/3 backend that closes its QUIC connection at the transport layer
+    with `NO_ERROR` before sending response headers is now a graceful remote
+    close, like an `H3_NO_ERROR` close. The request still gets a `502`, but
+    the backend's HTTP/3 capability is no longer downgraded.
+  - Unknown HTTP/3 frame types larger than the frame ceiling are now skipped
+    instead of closing the connection with `H3_EXCESSIVE_LOAD`.
+  - Code that names `h3::ext::Protocol::WEB_SOCKET` must use upstream's
+    `Protocol::WEBSOCKET`.
 
 - **Data planes no longer need, and are no longer told to hold, an admin JWT
   signing secret.** `dp` mode now starts without `FERRUM_ADMIN_JWT_SECRET`: its

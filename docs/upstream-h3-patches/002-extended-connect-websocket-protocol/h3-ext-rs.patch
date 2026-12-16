@@ -1,54 +1,38 @@
 diff --git a/h3/src/ext.rs b/h3/src/ext.rs
+index e9d28c1..375364e 100644
 --- a/h3/src/ext.rs
 +++ b/h3/src/ext.rs
-@@ -13,6 +13,11 @@ impl Protocol {
-     pub const WEB_TRANSPORT: Protocol = Protocol(ProtocolInner::WebTransport);
-     /// RFC 9298 protocol
-     pub const CONNECT_UDP: Protocol = Protocol(ProtocolInner::ConnectUdp);
-+    /// RFC 9220 — Bootstrapping WebSockets with HTTP/3 (`:protocol = "websocket"`).
-+    ///
-+    /// Mirrors RFC 8441's HTTP/2 Extended CONNECT, applied to HTTP/3.
-+    /// See: <https://www.rfc-editor.org/rfc/rfc9220>
-+    pub const WEB_SOCKET: Protocol = Protocol(ProtocolInner::WebSocket);
- 
-     /// Return a &str representation of the `:protocol` pseudo-header value
-     #[inline]
-@@ -20,6 +25,7 @@ impl Protocol {
-         match self.0 {
-             ProtocolInner::WebTransport => "webtransport",
-             ProtocolInner::ConnectUdp => "connect-udp",
-+            ProtocolInner::WebSocket => "websocket",
-         }
-     }
- }
-@@ -28,6 +34,7 @@ impl Protocol {
- enum ProtocolInner {
-     WebTransport,
-     ConnectUdp,
-+    WebSocket,
- }
- 
- /// Error when parsing the protocol
-@@ -37,11 +44,62 @@ impl FromStr for Protocol {
+@@ -44,13 +44,74 @@ pub struct InvalidProtocol;
+ impl FromStr for Protocol {
      type Err = InvalidProtocol;
  
++    // FERRUM PATCH 002: registered `:protocol` tokens are matched
++    // ASCII-case-insensitively. They are HTTP Upgrade Token Registry entries
++    // (RFC 8441 section 4, RFC 9220 section 3), and RFC 9110 section 7.8 says
++    // a protocol-name token is case-insensitive and recipients SHOULD compare
++    // it case-insensitively. An exact match turns `:protocol = WebSocket` into
++    // an `H3_MESSAGE_ERROR` stream reset before the application sees it.
      fn from_str(s: &str) -> Result<Self, Self::Err> {
 -        match s {
 -            "webtransport" => Ok(Self(ProtocolInner::WebTransport)),
 -            "connect-udp" => Ok(Self(ProtocolInner::ConnectUdp)),
+-            "connect-ip" => Ok(Self(ProtocolInner::ConnectIp)),
+-            "websocket" => Ok(Self(ProtocolInner::WebSocket)),
 -            _ => Err(InvalidProtocol),
 +        if s.eq_ignore_ascii_case("webtransport") {
 +            Ok(Self(ProtocolInner::WebTransport))
 +        } else if s.eq_ignore_ascii_case("connect-udp") {
 +            Ok(Self(ProtocolInner::ConnectUdp))
++        } else if s.eq_ignore_ascii_case("connect-ip") {
++            Ok(Self(ProtocolInner::ConnectIp))
 +        } else if s.eq_ignore_ascii_case("websocket") {
 +            Ok(Self(ProtocolInner::WebSocket))
 +        } else {
 +            Err(InvalidProtocol)
-         }
-     }
- }
- 
++        }
++    }
++}
++
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
@@ -56,8 +40,6 @@ diff --git a/h3/src/ext.rs b/h3/src/ext.rs
 +    fn parse(s: &str) -> Protocol {
 +        // `InvalidProtocol` intentionally doesn't impl `Debug`, so `.expect()`
 +        // and `.unwrap()` don't compile against `Result<Protocol, InvalidProtocol>`.
-+        // The same restriction will apply downstream after this lands, so the
-+        // tests use match.
 +        match s.parse::<Protocol>() {
 +            Ok(p) => p,
 +            Err(_) => panic!("expected `{}` to parse as a known Protocol", s),
@@ -65,34 +47,39 @@ diff --git a/h3/src/ext.rs b/h3/src/ext.rs
 +    }
 +
 +    #[test]
-+    fn websocket_from_str_round_trip() {
-+        let p = parse("websocket");
-+        assert_eq!(p.as_str(), "websocket");
-+        assert_eq!(p, Protocol::WEB_SOCKET);
-+    }
-+
-+    #[test]
-+    fn websocket_from_str_is_ascii_case_insensitive() {
-+        for value in ["WebSocket", "WEBSOCKET", "webSocket"] {
++    fn protocol_token_from_str_round_trips() {
++        for (value, expected) in [
++            ("websocket", Protocol::WEBSOCKET),
++            ("webtransport", Protocol::WEB_TRANSPORT),
++            ("connect-udp", Protocol::CONNECT_UDP),
++            ("connect-ip", Protocol::CONNECT_IP),
++        ] {
 +            let p = parse(value);
-+            assert_eq!(p.as_str(), "websocket");
-+            assert_eq!(p, Protocol::WEB_SOCKET);
++            assert_eq!(p, expected);
++            assert_eq!(p.as_str(), value);
 +        }
 +    }
 +
 +    #[test]
-+    fn unknown_protocol_still_rejected() {
-+        assert!("unknownproto".parse::<Protocol>().is_err());
++    fn protocol_token_from_str_is_ascii_case_insensitive() {
++        for (value, expected) in [
++            ("WebSocket", Protocol::WEBSOCKET),
++            ("WEBSOCKET", Protocol::WEBSOCKET),
++            ("WebTransport", Protocol::WEB_TRANSPORT),
++            ("CONNECT-UDP", Protocol::CONNECT_UDP),
++            ("Connect-IP", Protocol::CONNECT_IP),
++        ] {
++            let p = parse(value);
++            assert_eq!(p, expected);
++            // The canonical lowercase token is what the application sees.
++            assert_eq!(p.as_str(), expected.as_str());
++        }
 +    }
 +
 +    #[test]
-+    fn existing_protocols_unaffected() {
-+        let wt = parse("webtransport");
-+        assert_eq!(wt.as_str(), "webtransport");
-+        assert_eq!(wt, Protocol::WEB_TRANSPORT);
-+
-+        let cu = parse("connect-udp");
-+        assert_eq!(cu.as_str(), "connect-udp");
-+        assert_eq!(cu, Protocol::CONNECT_UDP);
-+    }
-+}
++    fn unknown_protocol_token_is_still_rejected() {
++        for value in ["unknownproto", "websockets", "web socket", ""] {
++            assert!(value.parse::<Protocol>().is_err(), "{value:?}");
+         }
+     }
+ }

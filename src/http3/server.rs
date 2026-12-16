@@ -3636,6 +3636,8 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
+    // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
+    crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
     crate::proxy::stamp_original_request_metadata(&mut ctx);
 
@@ -6231,6 +6233,17 @@ async fn handle_h3_request(
         &mut owned_proxy_headers,
         &mut ctx.headers,
     );
+    // `Early-Data` is gateway-owned on HTTP/3 (issue #8053): after the
+    // request-phase plugins, a 0-RTT request carries exactly one
+    // `early-data: 1` into mesh dispatch, rotated non-H3 retries and mirrors,
+    // whatever a plugin removed or added. The native and bridge builders
+    // re-write it themselves; the deferred passes re-assert it through
+    // `refresh_backend_gateway_assertion_headers`.
+    let is_early_data_request = ctx.is_early_data;
+    crate::proxy::headers::reassert_early_data_request_header_in_map(
+        is_early_data_request,
+        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
+    );
     // RFC 9110 §7.6.2 `Max-Forwards` on OPTIONS (issue #4647): the same
     // single hop-budget decision the H1/H2 ladder takes in
     // `src/proxy/mod.rs::handle_proxy_request_inner`, at the same point —
@@ -8243,7 +8256,9 @@ async fn handle_h3_request(
         // request guard is also transferred so the bridge can release the
         // per-IP request slot at the 200 boundary, matching how the H1/H2
         // path drops its `_per_ip_guard` when the upgrade response unwinds.
-        return crate::http3::websocket::handle_h3_websocket(
+        // Boxed out of line — see `boxed_handle_h3_websocket`; same poll-frame
+        // accounting as the CONNECT-UDP and native-gRPC relays.
+        return crate::http3::websocket::boxed_handle_h3_websocket(
             stream,
             state,
             request_guard,
@@ -10753,7 +10768,9 @@ async fn handle_h3_request(
         // which replays `body_data`. The attempt shares it when a retry can
         // follow and takes it otherwise; it releases this copy itself before
         // relaying a committed response (#6009).
-        match proxy_to_backend_h3_refined_response(
+        // Boxed out of line — see `boxed_proxy_to_backend_h3_refined_response`;
+        // same poll-frame accounting as `boxed_proxy_to_backend_h3_streaming`.
+        match boxed_proxy_to_backend_h3_refined_response(
             &state,
             &proxy,
             &backend_url,
@@ -12889,7 +12906,7 @@ fn build_h3_backend_url_for_flavor(
 /// `proxy.backend_host`/`proxy.backend_port` only when no upstream selection
 /// is available (single-target proxies).
 #[allow(clippy::too_many_arguments)]
-fn build_h3_backend_headers(
+pub(crate) fn build_h3_backend_headers(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     headers: &HashMap<String, String>,
@@ -12987,8 +13004,9 @@ fn build_h3_backend_headers(
             // own injection of `Early-Data: 1` below). Treated as a
             // hop-by-hop-style header on the request path: gateway
             // re-injects the correct value only when the request actually
-            // arrived as 0-RTT early data.
-            "early-data" => continue,
+            // arrived as 0-RTT early data. Every spelling a backend reads as
+            // `Early-Data` (`early_data`, `Early_Data`) goes too (issue #8053).
+            n if crate::proxy::headers::is_early_data_request_header(n) => continue,
             k if k.starts_with(':') => continue,
             _ => {
                 if let (Ok(name), Ok(val)) = (
@@ -18947,6 +18965,78 @@ async fn log_h3_grpc_transaction(
         proxy_lifecycle_generation: ctx.proxy_lifecycle_generation,
     };
     crate::plugins::log_with_mirror(plugins, &summary, ctx).await;
+}
+
+/// Terminal outcome of one header-refined H3 response dispatch. Named so
+/// the boxed-future alias below stays inside the line budget.
+type H3RefinedDispatchResult = Result<H3RefinedResponse, anyhow::Error>;
+
+/// One header-refined H3 response dispatch future, heap-allocated so it is
+/// not a frame slot in `handle_h3_request`. See
+/// [`boxed_proxy_to_backend_h3_refined_response`].
+type BoxedH3RefinedDispatchFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = H3RefinedDispatchResult> + Send + 'a>>;
+
+/// The header-refined H3 response relay, CONSTRUCTED OUT OF LINE and returned
+/// boxed.
+///
+/// Same stack-budget invariant as [`boxed_proxy_to_backend_h3_streaming`]: at
+/// `opt-level = 0` this relay embeds both the native-H3 streaming/target
+/// dispatch futures and the open-response stream/collect relays inline, so
+/// awaiting it directly in `handle_h3_request` charges that entire state
+/// machine to every H3 request (including cross-protocol bridge requests on a
+/// 2 MiB Tokio test worker). Boxing the thin `async move` trampoline keeps the
+/// concrete future off `handle_h3_request`'s frame until polled. Do not fold
+/// this back into the call site without re-measuring.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+fn boxed_proxy_to_backend_h3_refined_response<'a>(
+    state: &'a ProxyState,
+    proxy: &'a Proxy,
+    backend_url: &'a str,
+    method: &'a str,
+    headers: &'a HashMap<String, String>,
+    request_body: &'a mut Bytes,
+    client_ip: &'a str,
+    xff_append_ip: &'a str,
+    upstream_target: Option<&'a UpstreamTarget>,
+    epoch: &'a crate::request_epoch::RequestEpoch,
+    sticky_cookie_needed: bool,
+    h3_stream: &'a mut RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    plugins: &'a [Arc<dyn Plugin>],
+    ctx: &'a mut RequestContext,
+    plugin_execution_ns: &'a mut u64,
+    is_early_data: bool,
+    backend_admission_start: std::time::Instant,
+    retry_config: Option<&'a crate::config::types::RetryConfig>,
+    trailer_governance: ResponseTrailerGovernance<'a>,
+    route: crate::http3::route_deadline::H3RouteDeadlines,
+) -> BoxedH3RefinedDispatchFuture<'a> {
+    Box::pin(async move {
+        proxy_to_backend_h3_refined_response(
+            state,
+            proxy,
+            backend_url,
+            method,
+            headers,
+            request_body,
+            client_ip,
+            xff_append_ip,
+            upstream_target,
+            epoch,
+            sticky_cookie_needed,
+            h3_stream,
+            plugins,
+            ctx,
+            plugin_execution_ns,
+            is_early_data,
+            backend_admission_start,
+            retry_config,
+            trailer_governance,
+            route,
+        )
+        .await
+    })
 }
 
 /// Terminal outcome of one buffered-request H3 streaming dispatch. Named so

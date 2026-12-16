@@ -6795,6 +6795,11 @@ fn node_waypoint_http_route_set(
                 && proxy
                     .backend_host
                     .eq_ignore_ascii_case(crate::modes::mesh::config::GAMMA_NO_FORWARD_HOST))
+            && !(proxy.backend_port
+                == crate::modes::mesh::config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_PORT
+                && proxy.backend_host.eq_ignore_ascii_case(
+                    crate::modes::mesh::config::VIRTUAL_SERVICE_REDIRECT_NO_BACKEND_HOST,
+                ))
         {
             destinations.push((proxy.backend_host.as_str(), proxy.backend_port));
         }
