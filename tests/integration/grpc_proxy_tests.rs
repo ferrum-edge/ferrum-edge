@@ -6091,3 +6091,323 @@ async fn untrusted_grpc_with_rejected_host_real_ip_header_strips_authority_backf
         recorded[0]
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ai_request_guard_streams_native_grpc_and_rejects_malformed_frames_and_unframed_json() {
+    use std::convert::Infallible;
+
+    use http_body::Frame;
+    use http_body_util::StreamBody;
+    use hyper::client::conn::http2;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    fn native_frame(flag: u8, payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(5 + payload.len());
+        out.push(flag);
+        out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        out.extend_from_slice(payload);
+        out
+    }
+
+    fn protobuf_uri_payload(prefix: &str, target_len: usize) -> Vec<u8> {
+        let tail = [0x10u8, 0x01, 0x18, 0x07];
+        let str_len = target_len - tail.len() - 2;
+        assert!(str_len < 128 && str_len >= prefix.len());
+        let mut payload = Vec::with_capacity(target_len);
+        payload.push(0x0A);
+        payload.push(str_len as u8);
+        payload.extend_from_slice(prefix.as_bytes());
+        payload.resize(2 + str_len, b'x');
+        payload.extend_from_slice(&tail);
+        assert_eq!(payload.len(), target_len);
+        payload
+    }
+
+    // Bidi-capable H2C gRPC backend: echoes the first DATA frame immediately
+    // (before the client closes its upload) so the test proves native gRPC is
+    // not fully buffered, then drains remaining frames and emits grpc-status: 0.
+    let backend_requests = Arc::new(AtomicUsize::new(0));
+    let backend_requests_srv = Arc::clone(&backend_requests);
+    let backend_listener = TcpListener::bind_test("127.0.0.1:0").await.unwrap();
+    let backend_addr = backend_listener.local_addr().unwrap();
+    let _backend_handle = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = backend_listener.accept().await else {
+                break;
+            };
+            let _ = stream.set_nodelay(true);
+            let backend_requests_conn = Arc::clone(&backend_requests_srv);
+            tokio::spawn(async move {
+                let service = service_fn(move |req: Request<Incoming>| {
+                    let backend_requests_req = Arc::clone(&backend_requests_conn);
+                    async move {
+                        backend_requests_req.fetch_add(1, Ordering::SeqCst);
+                        let mut req_body = req.into_body();
+                        let (tx, rx) =
+                            tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(8);
+                        tokio::spawn(async move {
+                            while let Some(frame) = req_body.frame().await {
+                                match frame {
+                                    Ok(frame) => {
+                                        if let Some(data) = frame.data_ref()
+                                            && !data.is_empty()
+                                            && tx.send(Ok(Frame::data(data.clone()))).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => return,
+                                }
+                            }
+                            let mut trailers = hyper::HeaderMap::new();
+                            trailers.insert(
+                                hyper::header::HeaderName::from_static("grpc-status"),
+                                hyper::header::HeaderValue::from_static("0"),
+                            );
+                            let _ = tx.send(Ok(Frame::trailers(trailers))).await;
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(StreamBody::new(ReceiverStream::new(rx)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = Http2ServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), service)
+                    .await;
+            });
+        }
+    });
+
+    let mut proxy = create_grpc_proxy("grpc-ai-guard", "/grpc-guard", backend_addr.port());
+    attach_test_plugin(&mut proxy, "ai-guard-grpc");
+    let plugin = test_plugin_config(
+        "ai-guard-grpc",
+        "ai_request_guard",
+        "grpc-ai-guard",
+        serde_json::json!({
+            "blocked_models": ["evil"]
+        }),
+    );
+    let state = create_test_proxy_state_with_plugins(vec![proxy], vec![plugin]);
+    let (gateway_addr, _gateway_handle) = start_test_gateway(state).await;
+
+    // 1. True bidirectional streaming: send the 123-byte `gs://` protobuf frame
+    // (`00 00 00 00 7B 0A 75 "gs://..."`) WITHOUT closing the client upload and
+    // verify the backend echoes frame 1 before the client sends frame 2 / EOF.
+    {
+        let stream = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+        let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{gateway_addr}/grpc-guard/pkg.Svc/Bidi"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(StreamBody::new(ReceiverStream::new(body_rx)))
+            .unwrap();
+        let resp_fut = sender.send_request(req);
+        let frame1 = Bytes::from(native_frame(
+            0x00,
+            &protobuf_uri_payload("gs://bucket/path", 123),
+        ));
+        assert_eq!(frame1[4], b'{');
+        body_tx.send(Ok(Frame::data(frame1.clone()))).await.unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("bidi response headers must arrive before client closes upload")
+            .expect("bidi response");
+        assert_eq!(resp.status(), 200);
+        let mut resp_body = resp.into_body();
+        let mut echoed1 = Vec::new();
+        while echoed1.len() < frame1.len() {
+            let next = tokio::time::timeout(Duration::from_secs(5), resp_body.frame())
+                .await
+                .expect("first echoed frame must arrive before client closes upload")
+                .expect("response stream open")
+                .expect("valid response frame");
+            if let Some(data) = next.data_ref() {
+                echoed1.extend_from_slice(data);
+            }
+        }
+        assert_eq!(echoed1, frame1.as_ref());
+
+        // Now send a second valid protobuf frame (91-byte `[`-length comma
+        // payload) and close the upload; expect clean `grpc-status: 0`.
+        let frame2 = Bytes::from(native_frame(
+            0x00,
+            &protobuf_uri_payload("alpha,beta,gamma", 91),
+        ));
+        assert_eq!(frame2[4], b'[');
+        body_tx.send(Ok(Frame::data(frame2.clone()))).await.unwrap();
+        drop(body_tx);
+
+        let mut echoed2 = Vec::new();
+        let mut grpc_status: Option<String> = None;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), resp_body.frame())
+            .await
+            .expect("second frame / trailers must arrive")
+        {
+            let frame = frame.expect("valid response frame");
+            if let Some(data) = frame.data_ref() {
+                echoed2.extend_from_slice(data);
+            } else if let Some(trailers) = frame.trailers_ref()
+                && let Some(status) = trailers.get("grpc-status").and_then(|v| v.to_str().ok())
+            {
+                grpc_status = Some(status.to_string());
+            }
+        }
+        assert_eq!(echoed2, frame2.as_ref());
+        assert_eq!(grpc_status.as_deref(), Some("0"));
+    }
+
+    // 2. Malformed later frame (invalid flag 0x02) and truncated later frame
+    // must each end the stream with a gRPC error (INVALID_ARGUMENT) and never
+    // hang.
+    for (label, bad_frame2) in [
+        (
+            "invalid flag",
+            Bytes::from_static(b"\x02\x00\x00\x00\x01\x08"),
+        ),
+        (
+            "truncated payload",
+            Bytes::from_static(b"\x00\x00\x00\x00\x05\x01\x02"),
+        ),
+    ] {
+        let stream = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+        let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        let (body_tx, body_rx) = tokio::sync::mpsc::channel::<Result<Frame<Bytes>, Infallible>>(4);
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{gateway_addr}/grpc-guard/pkg.Svc/Bidi"))
+            .header("content-type", "application/grpc")
+            .header("te", "trailers")
+            .body(StreamBody::new(ReceiverStream::new(body_rx)))
+            .unwrap();
+        let resp_fut = sender.send_request(req);
+        let frame1 = Bytes::from(native_frame(0x00, b"\x08\x01"));
+        body_tx.send(Ok(Frame::data(frame1))).await.unwrap();
+
+        let resp = tokio::time::timeout(Duration::from_secs(5), resp_fut)
+            .await
+            .expect("response headers before bad frame 2")
+            .expect("response");
+        assert_eq!(resp.status(), 200);
+        let mut resp_body = resp.into_body();
+        // Wait for frame 1 echo so response headers are definitely committed.
+        let _ = tokio::time::timeout(Duration::from_secs(5), resp_body.frame())
+            .await
+            .expect("frame 1 echo");
+
+        body_tx.send(Ok(Frame::data(bad_frame2))).await.unwrap();
+        drop(body_tx);
+
+        let mut terminal_status: Option<String> = None;
+        let mut saw_stream_error = false;
+        while let Some(frame) = tokio::time::timeout(Duration::from_secs(5), resp_body.frame())
+            .await
+            .unwrap_or_else(|_| panic!("{label}: stream must terminate and never hang"))
+        {
+            match frame {
+                Ok(frame) => {
+                    if let Some(trailers) = frame.trailers_ref()
+                        && let Some(status) =
+                            trailers.get("grpc-status").and_then(|v| v.to_str().ok())
+                    {
+                        terminal_status = Some(status.to_string());
+                    }
+                }
+                Err(_) => {
+                    saw_stream_error = true;
+                    break;
+                }
+            }
+        }
+        assert!(
+            terminal_status.as_deref() == Some("3") || saw_stream_error,
+            "{label}: expected gRPC INVALID_ARGUMENT (3) or stream error, got status={terminal_status:?}"
+        );
+        assert_ne!(
+            terminal_status.as_deref(),
+            Some("0"),
+            "{label}: malformed later frame must never complete with grpc-status=0"
+        );
+    }
+
+    // 3. Bare JSON, whitespace-led JSON, BOM-led JSON, and UTF-16LE/BE JSON
+    // under `application/grpc` and `application/grpc+proto` are buffered by the
+    // prefix check and refused before reaching the backend.
+    let backend_count_before = backend_requests.load(Ordering::SeqCst);
+    let utf16le_json: Vec<u8> =
+        r#"{"model":"evil"}"#.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let utf16be_json: Vec<u8> =
+        r#"{"model":"evil"}"#.encode_utf16().flat_map(u16::to_be_bytes).collect();
+    for content_type in ["application/grpc", "application/grpc+proto"] {
+        for (label, payload) in [
+            ("bare JSON", br#"{"model":"evil","messages":[]}"#.as_slice()),
+            (
+                "whitespace JSON",
+                br#"  {"model":"evil","messages":[]}"#.as_slice(),
+            ),
+            (
+                "BOM JSON",
+                b"\xEF\xBB\xBF{\"model\":\"evil\",\"messages\":[]}".as_slice(),
+            ),
+            ("UTF-16LE JSON", utf16le_json.as_slice()),
+            ("UTF-16BE JSON", utf16be_json.as_slice()),
+        ] {
+            let stream = tokio::net::TcpStream::connect(gateway_addr).await.unwrap();
+            let (mut sender, conn) = http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+            tokio::spawn(async move {
+                let _ = conn.await;
+            });
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{gateway_addr}/grpc-guard/pkg.Svc/Unary"))
+                .header("content-type", content_type)
+                .header("te", "trailers")
+                .body(Full::new(Bytes::copy_from_slice(payload)))
+                .unwrap();
+            let resp = sender.send_request(req).await.unwrap();
+            assert_eq!(resp.status(), 200, "{content_type} / {label}");
+            let header_status = resp
+                .headers()
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let collected = resp.into_body().collect().await.unwrap();
+            let trailer_status = collected
+                .trailers()
+                .and_then(|t| t.get("grpc-status"))
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            let grpc_status = header_status.or(trailer_status);
+            assert_eq!(
+                grpc_status.as_deref(),
+                Some("3"),
+                "{content_type} / {label}: expected gRPC INVALID_ARGUMENT (3)"
+            );
+        }
+    }
+    assert_eq!(
+        backend_requests.load(Ordering::SeqCst),
+        backend_count_before,
+        "unframed JSON under native gRPC labels must be refused before reaching the backend"
+    );
+}

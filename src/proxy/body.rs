@@ -216,6 +216,15 @@ pub struct ProxyBody {
     /// ordinary response body. `GrpcBody` contains an `Incoming` or mpsc
     /// receiver and must not inflate the proxy hot-path response envelope.
     _held_frontend_grpc_upload: Option<Box<crate::proxy::grpc_proxy::GrpcBody>>,
+    /// Shared with `GrpcBody::Streaming` when incremental native-gRPC framing
+    /// validation is active: signaled if a later frame header or EOF alignment
+    /// is malformed. Causes this response body to wake immediately and
+    /// terminate with a gRPC `INVALID_ARGUMENT` trailer rather than hanging or
+    /// delivering a stale status.
+    request_framing_invalid: Option<Arc<crate::proxy::grpc_proxy::GrpcRequestFramingSignal>>,
+    /// Ensures the synthesized `INVALID_ARGUMENT` trailer is emitted at most
+    /// once and the subsequent poll ends the response stream cleanly.
+    framing_error_trailers_emitted: bool,
     /// Exclusive backend-connection lease whose return to its idle pool is
     /// anchored to THIS body's terminal frame (issue #3731).
     ///
@@ -986,6 +995,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -1037,6 +1048,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -1812,6 +1825,42 @@ impl ProxyBody {
         self
     }
 
+    /// Attach the shared incremental gRPC framing-error signal so a late
+    /// malformed client frame wakes and terminates this native-gRPC streaming
+    /// response with `INVALID_ARGUMENT` instead of hanging or delivering a
+    /// stale backend status.
+    pub(crate) fn with_request_framing_invalid_flag(
+        mut self,
+        flag: Option<Arc<crate::proxy::grpc_proxy::GrpcRequestFramingSignal>>,
+    ) -> Self {
+        self.request_framing_invalid = flag;
+        self
+    }
+
+    fn emit_request_framing_invalid_trailers(&mut self) -> Frame<Bytes> {
+        self.framing_error_trailers_emitted = true;
+        if let Some(logger) = self.logger.take() {
+            let bytes = self.bytes_streamed.load(Ordering::Relaxed);
+            logger.fire(
+                crate::proxy::deferred_log::BodyOutcome::success(bytes).with_grpc_status(Some(
+                    crate::proxy::grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                )),
+            );
+        }
+        self.record_deferred_backend_admission(Some(ErrorClass::ClientDisconnect), true);
+        self.record_deferred_backend_dispatch(Some(ErrorClass::ClientDisconnect), true);
+        let mut trailers = hyper::HeaderMap::new();
+        trailers.insert(
+            hyper::header::HeaderName::from_static("grpc-status"),
+            hyper::header::HeaderValue::from_static("3"),
+        );
+        trailers.insert(
+            hyper::header::HeaderName::from_static("grpc-message"),
+            hyper::header::HeaderValue::from_static("Invalid%20gRPC%20framing"),
+        );
+        Frame::trailers(trailers)
+    }
+
     /// Attach a [`DeferredTransactionLogger`] to this body so
     /// `log_with_mirror` fires after the body reaches a terminal state
     /// (successful completion, streaming error, or client disconnect)
@@ -1881,6 +1930,8 @@ impl ProxyBody {
             success_on_drop_after_bytes: None,
             polled: AtomicBool::new(false),
             _held_frontend_grpc_upload: None,
+            request_framing_invalid: None,
+            framing_error_trailers_emitted: false,
             pooled_backend_lease: None,
         }
     }
@@ -2136,12 +2187,41 @@ impl http_body::Body for ProxyBody {
         // the final poll on the same hyper task, so ordering is guaranteed
         // by the send/await chain even without Acquire/Release.
         this.polled.store(true, Ordering::Relaxed);
+        if this.framing_error_trailers_emitted {
+            return Poll::Ready(None);
+        }
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.register_and_is_invalid(cx))
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
         #[cfg(feature = "bench-h1-profile")]
         let result = crate::h1_profile::in_scope(crate::h1_profile::Scope::BodyOutput, || {
             this.poll_kind(cx)
         });
         #[cfg(not(feature = "bench-h1-profile"))]
         let result = this.poll_kind(cx);
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+            && matches!(
+                &result,
+                Poll::Ready(Some(Ok(frame))) if frame.trailers_ref().is_some()
+            )
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
+        if this
+            .request_framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+            && matches!(&result, Poll::Ready(Some(Err(_))) | Poll::Ready(None))
+        {
+            return Poll::Ready(Some(Ok(this.emit_request_framing_invalid_trailers())));
+        }
         #[cfg(feature = "bench-h1-profile")]
         crate::h1_profile::body_poll(2, &result);
         // The authorization-lifetime wrapper is classified exactly like the
@@ -2349,6 +2429,9 @@ impl http_body::Body for ProxyBody {
     }
 
     fn is_end_stream(&self) -> bool {
+        if self.framing_error_trailers_emitted {
+            return true;
+        }
         match &self.kind {
             ProxyBodyKind::Full(body) => body.is_end_stream(),
             ProxyBodyKind::Stream(body) => body.is_end_stream(),
@@ -3287,6 +3370,11 @@ impl<B> H2EndStreamGated<B> {
             inner,
             require_end_stream,
         }
+    }
+
+    #[inline]
+    pub(crate) fn into_inner(self) -> B {
+        self.inner
     }
 }
 

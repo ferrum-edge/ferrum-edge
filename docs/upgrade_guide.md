@@ -232,13 +232,14 @@ document, which `POST /restore` and `validate --backup` still refuse.
 ### AI request policies judge JSON sent without a JSON `Content-Type`
 
 **Behavior change.** `ai_request_guard`, `ai_semantic_firewall`,
-`ai_prompt_shield` and the MCP tool-call detection used by `rate_limiting`,
-`ai_prompt_shield` and `ai_transcript_audit` now share one check for "this body
-may be a JSON document" when the request carries no JSON `Content-Type`. The
-check recognizes UTF-8 JSON with any leading JSON or Unicode whitespace, NUL
-bytes, a byte-order mark, comments, root arrays, strings and scalars, and
-UTF-16 / UTF-32 documents (with or without a byte-order mark, including ones
-led by Unicode whitespace).
+`ai_prompt_shield`, `ai_tool_governor`, `ai_transcript_audit` and the MCP
+tool-call detection used by `rate_limiting`, `ai_prompt_shield` and
+`ai_transcript_audit` now share one check for "this body may be a JSON
+document" when the request carries no JSON `Content-Type`. The check recognizes
+UTF-8 JSON with any leading JSON or Unicode whitespace, NUL bytes, a
+byte-order mark, comments, root arrays, strings and scalars, and UTF-16 /
+UTF-32 documents (with or without a byte-order mark, including ones led by
+Unicode whitespace).
 
 **Who is affected.** Routes with `ai_request_guard` or `ai_semantic_firewall`
 whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
@@ -257,15 +258,18 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
   are judged as JSON and refused when they do not parse.
 
 **Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
-requests are no longer skipped. The guard buffers them (bidirectional streams
-included) and requires the body to be a complete sequence of native gRPC DATA
-frames (`malformed_grpc_frames` otherwise, returned to gRPC clients as
-`INVALID_ARGUMENT`). Under `application/grpc+json`, frames must be uncompressed
-(`compressed_grpc_message` otherwise), each message is evaluated as a JSON
-request, and `clamp` and `default` rules refuse a message that needs a rewrite
+requests are no longer skipped. Under `application/grpc+json`, the guard
+buffers the request, requires a complete sequence of uncompressed gRPC DATA
+frames (`malformed_grpc_frames` / `compressed_grpc_message` otherwise,
+returned to gRPC clients as `INVALID_ARGUMENT`), evaluates each message as a
+JSON request, and refuses a message that needs a `clamp` or `default` rewrite
 instead of rewriting it. Under `application/grpc` and `application/grpc+proto`,
-genuine protobuf frames pass untouched while bare JSON or framed bytes that
-read as JSON fail closed.
+the guard decides from a bounded prefix (the first 5-byte frame header and, for
+valid first frames up to 64 KiB, a strict JSON check) and streams valid gRPC
+requests through without full buffering while checking framing incrementally
+(a malformed or truncated frame ends the stream with `INVALID_ARGUMENT`).
+Genuine protobuf frames pass untouched while bare JSON or strictly decoded
+JSON documents in the first frame fail closed.
 
 **What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
 To keep passing bodies the plugins cannot inspect, set

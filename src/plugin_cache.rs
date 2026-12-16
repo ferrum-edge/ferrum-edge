@@ -1999,6 +1999,15 @@ impl Plugin for PluginInstanceWrapper {
         }
         self.inner.should_buffer_request_body(ctx)
     }
+    fn supports_native_grpc_prefix_sniff(&self) -> bool {
+        self.inner.supports_native_grpc_prefix_sniff()
+    }
+    fn sniffs_native_grpc_request_prefix(&self, ctx: &RequestContext) -> bool {
+        if !self.runs_cached(ctx) {
+            return false;
+        }
+        self.inner.sniffs_native_grpc_request_prefix(ctx)
+    }
     async fn after_proxy(
         &self,
         ctx: &mut RequestContext,
@@ -6154,6 +6163,11 @@ impl PluginCapabilities {
     /// header names), allowing authenticated chains like header-only `key_auth`
     /// to avoid materializing and cloning `HashMap<String, String>`.
     pub const SUPPORTS_REQUEST_HEADER_PASSTHROUGH: u32 = 1 << 27;
+    /// At least one plugin in the view inspects a bounded prefix of native
+    /// non-`+json` gRPC `POST` requests (`Plugin::supports_native_grpc_prefix_sniff`)
+    /// to separate genuine gRPC frame streams from non-gRPC payloads without
+    /// eagerly buffering valid streams.
+    pub const SNIFFS_NATIVE_GRPC_PREFIX: u32 = 1 << 28;
 
     // Bit 31 is the LAST bit of the `u32` backing store. A thirty-third flag
     // must widen `PluginCapabilities` (to `u64`) rather than shift further;
@@ -6433,6 +6447,9 @@ fn build_phase_data(plugins: &[Arc<dyn Plugin>]) -> PluginPhaseData {
         if p.requires_request_body_before_before_proxy() {
             caps |= PluginCapabilities::HAS_BODY_BEFORE_BEFORE_PROXY;
         }
+        if p.supports_native_grpc_prefix_sniff() {
+            caps |= PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX;
+        }
         if p.normalizes_buffered_request_body_before_before_proxy() {
             caps |= PluginCapabilities::NORMALIZES_BUFFERED_REQUEST_BODY_BEFORE_BEFORE_PROXY;
         }
@@ -6547,7 +6564,8 @@ fn build_phase_data(plugins: &[Arc<dyn Plugin>]) -> PluginPhaseData {
         | PluginCapabilities::ENFORCES_FINAL_BACKEND_HEADER_POLICY
         | PluginCapabilities::HAS_QUERY_READING_TRIGGER
         | PluginCapabilities::HAS_AFTER_PROXY_HOOK
-        | PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER;
+        | PluginCapabilities::HAS_TERMINAL_SUMMARY_CONSUMER
+        | PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX;
     // `geo_restriction` writes `x-geo-country` into `ctx.headers` during
     // `on_request_received` on the materialized path, whereas passthrough holds
     // it in private state until dispatch. If an auth plugin on the same chain

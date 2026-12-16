@@ -4512,6 +4512,32 @@ pub(crate) struct PluginRequestState {
     /// debugger instances.
     pub(crate) transaction_debugger_capture_records:
         HashMap<u64, transaction_debugger::CaptureRecordState>,
+    /// Result of bounded native-gRPC prefix inspection performed before
+    /// `before_proxy` for a native non-`+json` gRPC `POST` request.
+    pub(crate) native_grpc_prefix_outcome: Option<NativeGrpcPrefixOutcome>,
+    /// Bounded prefix bytes read during native-gRPC prefix inspection that must
+    /// be replayed ahead of the live request stream when dispatching.
+    pub(crate) native_grpc_peeked_prefix: Option<bytes::Bytes>,
+    /// Request trailers observed during native-gRPC prefix inspection (when the
+    /// client sent DATA + TRAILERS before the prefix peek returned).
+    pub(crate) native_grpc_peeked_trailers: Option<hyper::HeaderMap>,
+    /// Whether the streaming native-gRPC upload dispatcher must incrementally
+    /// validate gRPC frame headers and clean frame boundaries at EOF.
+    pub(crate) native_grpc_incremental_framing_check: bool,
+}
+
+/// Outcome of bounded native-gRPC prefix inspection for a non-`+json` native
+/// gRPC `POST` request (`application/grpc`, `application/grpc+proto`, …).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NativeGrpcPrefixOutcome {
+    /// The body did not start with a valid native gRPC frame header (or ended
+    /// mid-frame during the prefix peek) and was buffered for normal sniffed
+    /// JSON inspection.
+    UnframedBuffered,
+    /// The first frame header was valid gRPC framing, and the complete first
+    /// frame decoded under a strict JSON decoder into a complete JSON value
+    /// (`is_utf8` records whether the raw bytes are valid UTF-8).
+    StrictJsonInFirstFrame { is_utf8: bool },
 }
 
 /// Return an identity only when it contains a meaningful non-whitespace value.
@@ -5259,6 +5285,77 @@ impl RequestContext {
     #[inline]
     pub fn set_matched_path_strip_len(&mut self, strip_len: usize) {
         self.matched_path_strip_len = strip_len;
+    }
+
+    /// Record the outcome of bounded native-gRPC prefix inspection performed
+    /// before `before_proxy`.
+    #[inline]
+    pub fn set_native_grpc_prefix_outcome(&mut self, outcome: NativeGrpcPrefixOutcome) {
+        self.plugin_state_mut().native_grpc_prefix_outcome = Some(outcome);
+    }
+
+    /// Outcome of bounded native-gRPC prefix inspection, when one ran for this
+    /// request.
+    #[inline]
+    pub fn native_grpc_prefix_outcome(&self) -> Option<NativeGrpcPrefixOutcome> {
+        self.plugin_state()
+            .and_then(|state| state.native_grpc_prefix_outcome)
+    }
+
+    /// Stage peeked native-gRPC prefix bytes to be replayed ahead of the live
+    /// request stream at dispatch time.
+    #[inline]
+    pub(crate) fn set_native_grpc_peeked_prefix(
+        &mut self,
+        prefix: bytes::Bytes,
+        trailers: Option<hyper::HeaderMap>,
+    ) {
+        let state = self.plugin_state_mut();
+        state.native_grpc_peeked_prefix = Some(prefix);
+        state.native_grpc_peeked_trailers = trailers;
+    }
+
+    /// Take any peeked native-gRPC prefix bytes (and trailers, if observed
+    /// during the peek) for replay at dispatch or late collection.
+    #[inline]
+    pub(crate) fn take_native_grpc_peeked_prefix(
+        &mut self,
+    ) -> (Option<bytes::Bytes>, Option<hyper::HeaderMap>) {
+        match self.plugin_state_opt_mut() {
+            Some(state) => (
+                state.native_grpc_peeked_prefix.take(),
+                state.native_grpc_peeked_trailers.take(),
+            ),
+            None => (None, None),
+        }
+    }
+
+    /// Whether peeked native-gRPC prefix bytes are currently staged on this
+    /// request.
+    #[inline]
+    pub(crate) fn has_native_grpc_peeked_prefix(&self) -> bool {
+        self.plugin_state()
+            .is_some_and(|state| state.native_grpc_peeked_prefix.is_some())
+    }
+
+    /// Enable or disable incremental native-gRPC framing validation on the
+    /// streaming upload path for this request.
+    #[inline]
+    pub(crate) fn set_native_grpc_incremental_framing_check(&mut self, enabled: bool) {
+        if enabled {
+            self.plugin_state_mut()
+                .native_grpc_incremental_framing_check = true;
+        } else if let Some(state) = self.plugin_state_opt_mut() {
+            state.native_grpc_incremental_framing_check = false;
+        }
+    }
+
+    /// Whether the streaming native-gRPC upload dispatcher must incrementally
+    /// validate gRPC frame headers and clean frame boundaries at EOF.
+    #[inline]
+    pub fn native_grpc_incremental_framing_check(&self) -> bool {
+        self.plugin_state()
+            .is_some_and(|state| state.native_grpc_incremental_framing_check)
     }
 
     pub(crate) fn publish_correlation_id(
@@ -13400,6 +13497,20 @@ pub trait Plugin: Any + Send + Sync {
     /// (for example, non-JSON requests on an AI policy plugin).
     fn should_buffer_request_body(&self, _ctx: &RequestContext) -> bool {
         self.requires_request_body_buffering()
+    }
+
+    /// Config-time declaration: whether this plugin inspects a bounded prefix
+    /// of native non-`+json` gRPC `POST` requests to separate genuine gRPC
+    /// streams from non-gRPC payloads without eagerly buffering valid streams.
+    fn supports_native_grpc_prefix_sniff(&self) -> bool {
+        false
+    }
+
+    /// Request-time decision: whether this plugin wants bounded native-gRPC
+    /// prefix inspection (and incremental framing validation for streaming
+    /// uploads) for `ctx`.
+    fn sniffs_native_grpc_request_prefix(&self, _ctx: &RequestContext) -> bool {
+        false
     }
 
     /// Called after the response is received from the backend.

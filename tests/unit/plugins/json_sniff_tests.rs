@@ -3,8 +3,9 @@
 //! `mcp_jsonrpc::may_carry_tool_call`.
 
 use ferrum_edge::plugins::utils::json_sniff::{
-    is_opaque_grpc_web_framing, may_be_json_document, may_be_nul_tolerant_json_container,
-    sniffed_body_may_be_json,
+    NATIVE_GRPC_FRAME_HEADER_LEN, NativeGrpcStreamFrameValidator, is_opaque_grpc_web_framing,
+    may_be_json_document, may_be_nul_tolerant_json_container, parse_native_grpc_frame_header,
+    sniffed_body_may_be_json, strict_framed_prefix_is_json_document,
 };
 
 const DOCUMENT: &str = r#"{"model":"o3","messages":[{"role":"user","content":"hi"}]}"#;
@@ -240,4 +241,185 @@ fn protobuf_frame_opening_as_an_array_of_a_bare_word_is_exempt() {
         assert!(may_be_nul_tolerant_json_container(body), "{body:?}");
     }
     assert!(!may_be_nul_tolerant_json_container(b"\x00[YHello, 2]"));
+}
+
+/// Build a native gRPC DATA frame with the given flag and payload.
+fn native_grpc_frame(flag: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(NATIVE_GRPC_FRAME_HEADER_LEN + payload.len());
+    out.push(flag);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
+}
+
+/// Build a valid protobuf message `{string uri = 1; bool a = 2; int32 b = 3}`
+/// of exact serialized length `target_len`, with `prefix` opening `uri`.
+fn protobuf_uri_message(prefix: &str, target_len: usize) -> Vec<u8> {
+    let tail = [0x10u8, 0x01, 0x18, 0x07];
+    let header_len = if target_len - tail.len() - 2 < 128 {
+        2
+    } else {
+        3
+    };
+    let str_len = target_len - tail.len() - header_len;
+    assert!(str_len >= prefix.len());
+    let mut payload = Vec::with_capacity(target_len);
+    payload.push(0x0A); // field 1, wire type 2 (length-delimited)
+    if str_len < 128 {
+        payload.push(str_len as u8);
+    } else {
+        payload.push(((str_len & 0x7F) as u8) | 0x80);
+        payload.push((str_len >> 7) as u8);
+    }
+    payload.extend_from_slice(prefix.as_bytes());
+    payload.resize(header_len + str_len, b'x');
+    payload.extend_from_slice(&tail);
+    assert_eq!(payload.len(), target_len);
+    payload
+}
+
+#[test]
+fn parse_native_grpc_frame_header_validates_flags_and_receive_limit() {
+    assert_eq!(
+        parse_native_grpc_frame_header([0x00, 0x00, 0x00, 0x00, 0x7B], 4_194_304),
+        Some((false, 123))
+    );
+    assert_eq!(
+        parse_native_grpc_frame_header([0x01, 0x00, 0x00, 0x00, 0x10], 4_194_304),
+        Some((true, 16))
+    );
+    assert_eq!(
+        parse_native_grpc_frame_header([0x00, 0x00, 0x00, 0x00, 0x00], 5),
+        Some((false, 0))
+    );
+    assert_eq!(
+        parse_native_grpc_frame_header([0x00, 0x00, 0x00, 0x00, 0x7B], 100),
+        None
+    );
+    // UTF-16BE `{"...` (`00 7B 00 22 00`) declares ~2 GiB, rejected under default 4 MiB limit.
+    assert_eq!(
+        parse_native_grpc_frame_header([0x00, 0x7B, 0x00, 0x22, 0x00], 4_194_304),
+        None
+    );
+    for bad_flag in [0x02, 0x20, 0x5B, 0x7B, 0x80, 0xEF, 0xFE, 0xFF] {
+        assert_eq!(
+            parse_native_grpc_frame_header([bad_flag, 0x00, 0x00, 0x00, 0x01], 4_194_304),
+            None,
+            "flag 0x{bad_flag:02X} must not parse as a native gRPC DATA header"
+        );
+    }
+    assert_eq!(
+        parse_native_grpc_frame_header([0x00, 0x00, 0x10, 0x00, 0x00], 0),
+        Some((false, 0x0010_0000))
+    );
+}
+
+#[test]
+fn strict_framed_prefix_accepts_genuine_protobuf_and_rejects_strict_json_frames() {
+    // 123-byte protobuf message (`00 00 00 00 7B` + `0A 75 "gs://bucket/..."`)
+    // whose header+payload spell `{\nugs:`: the strict check leaves it alone.
+    let gs_frame = native_grpc_frame(0x00, &protobuf_uri_message("gs://bucket/path", 123));
+    assert_eq!(gs_frame[4], b'{');
+    assert_eq!(strict_framed_prefix_is_json_document(&gs_frame), None);
+
+    // Several other protobuf lengths whose header bytes spell `{` / `[` with
+    // colon- or comma-bearing strings must also pass untouched.
+    for (len, prefix) in [
+        (123usize, "key:value/path"),
+        (123usize, "12:30:00Z"),
+        (91usize, "alpha,beta,gamma"),
+        (91usize, "1,2,3"),
+        (0x5B00usize, "item1,item2"),
+        (0x7B00usize, "https://example.com:8443/v1"),
+    ] {
+        let frame = native_grpc_frame(0x00, &protobuf_uri_message(prefix, len));
+        assert_eq!(
+            strict_framed_prefix_is_json_document(&frame),
+            None,
+            "genuine protobuf len={len} prefix={prefix:?} must not trigger strict JSON check"
+        );
+    }
+
+    // A valid gRPC frame whose bytes strictly decode as JSON after leading
+    // NULs (`00 00 00 00 20` + 32-byte JSON) IS detected.
+    let json32 = br#"{"model":"evil","pad":"1234567"}"#;
+    assert_eq!(json32.len(), 32);
+    let nul_led_json_frame = native_grpc_frame(0x00, json32);
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&nul_led_json_frame),
+        Some(true)
+    );
+
+    // Strict RFC 4627 wide encodings (UTF-32BE/LE, UTF-16BE/LE) decoding to a
+    // complete JSON document are detected; incomplete/malformed wide bytes are
+    // not.
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&utf32be(r#"{"model":"evil"}"#)),
+        Some(true)
+    );
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&utf16be(r#"{"model":"evil"}"#)),
+        Some(true)
+    );
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&utf16le(r#"{"model":"evil"}"#)),
+        Some(true)
+    );
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&utf32le(r#"{"model":"evil"}"#)),
+        Some(true)
+    );
+    assert_eq!(
+        strict_framed_prefix_is_json_document(&utf32be(r#"{"model":"evil""#)),
+        None
+    );
+}
+
+#[test]
+fn incremental_native_grpc_frame_validator_checks_headers_and_eof() {
+    let f1 = native_grpc_frame(0x00, &protobuf_uri_message("gs://bucket/a", 123));
+    let f2 = native_grpc_frame(0x00, b"");
+    let f3 = native_grpc_frame(0x01, b"\x78\x9c\x03\x00");
+    let combined = [f1.as_slice(), f2.as_slice(), f3.as_slice()].concat();
+
+    // Feed 1 byte at a time to exercise header and payload splits.
+    let mut validator = NativeGrpcStreamFrameValidator::new(4_194_304);
+    for byte in &combined {
+        assert!(validator.push(std::slice::from_ref(byte)).is_ok());
+    }
+    assert!(validator.finish().is_ok());
+
+    // Malformed later frame (invalid flag 0x02) fails immediately on push.
+    let mut bad_later = NativeGrpcStreamFrameValidator::new(4_194_304);
+    assert!(bad_later.push(&f1).is_ok());
+    assert!(bad_later.push(b"\x02\x00\x00\x00\x01\x08").is_err());
+
+    // Trailer flag (0x80) in later frame fails immediately on push.
+    let mut trailer_later = NativeGrpcStreamFrameValidator::new(4_194_304);
+    assert!(trailer_later.push(&f1).is_ok());
+    assert!(trailer_later.push(b"\x80\x00\x00\x00\x00").is_err());
+
+    // Later frame exceeding configured receive limit fails immediately on push.
+    let mut oversized_later = NativeGrpcStreamFrameValidator::new(256);
+    assert!(oversized_later.push(&f1).is_ok());
+    assert!(
+        oversized_later
+            .push(&[0x00, 0x00, 0x00, 0x02, 0x00])
+            .is_err()
+    );
+
+    // Truncated stream at EOF (mid-header or mid-payload) fails on finish.
+    let mut mid_header = NativeGrpcStreamFrameValidator::new(4_194_304);
+    assert!(mid_header.push(&f1).is_ok());
+    assert!(mid_header.push(&[0x00, 0x00, 0x00]).is_ok());
+    assert!(mid_header.finish().is_err());
+
+    let mut mid_payload = NativeGrpcStreamFrameValidator::new(4_194_304);
+    assert!(mid_payload.push(&f1).is_ok());
+    assert!(
+        mid_payload
+            .push(&[0x00, 0x00, 0x00, 0x00, 0x05, 0x01, 0x02])
+            .is_ok()
+    );
+    assert!(mid_payload.finish().is_err());
 }

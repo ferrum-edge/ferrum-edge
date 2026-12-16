@@ -10956,6 +10956,10 @@ where
                     grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                     "Request payload exceeded backend limit",
                 ),
+                grpc_proxy::GrpcProxyError::InvalidArgument(_) => (
+                    grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                    "Invalid gRPC framing",
+                ),
                 grpc_proxy::GrpcProxyError::ResponseTooLarge(_) => (
                     grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                     "Response payload exceeded limit",
@@ -11448,6 +11452,12 @@ pub(crate) async fn dispatch_grpc_streaming(
     // stream instead of ending it.
     let mut pump_declared_length =
         crate::http3::stream_util::H3RequestBodyLength::new(ctx.h3_wire_request_content_length());
+    let (mut pump_peeked_prefix, _) = ctx.take_native_grpc_peeked_prefix();
+    let mut pump_framing = ctx.native_grpc_incremental_framing_check().then(|| {
+        crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+            effective_max_grpc_recv_size_bytes,
+        )
+    });
     // `true` only while this pump is waiting on the CLIENT for its next DATA
     // frame or trailers. Read when the response-header bound fires, together
     // with the channel body's own "found the queue empty" flag: both must hold
@@ -11459,6 +11469,36 @@ pub(crate) async fn dispatch_grpc_streaming(
     let pump = tokio::spawn(async move {
         let mut cancelled_before_eof = false;
         let upload = async {
+            if let Some(prefix) = pump_peeked_prefix.take()
+                && !prefix.is_empty()
+            {
+                if pump_declared_length.on_data(prefix.len()).is_err()
+                    || pump_framing
+                        .as_mut()
+                        .is_some_and(|validator| validator.push(&prefix).is_err())
+                {
+                    pump_frontend_content_length_fault(&mut recv_half, &pump_frontend_fault);
+                    tokio::select! {
+                        biased;
+                        _ = pump_shutdown_signal.notified() => {
+                            cancelled_before_eof = true;
+                        }
+                        _ = tx.send(Err(())) => {}
+                    }
+                    return;
+                }
+                let send_result = tokio::select! {
+                    biased;
+                    _ = pump_shutdown_signal.notified() => {
+                        cancelled_before_eof = true;
+                        return;
+                    },
+                    res = tx.send(Ok(http_body::Frame::data(prefix))) => res,
+                };
+                if send_result.is_err() {
+                    return;
+                }
+            }
             loop {
                 pump_reader_waiting.store(true, Ordering::Release);
                 tokio::select! {
@@ -11494,6 +11534,23 @@ pub(crate) async fn dispatch_grpc_streaming(
                                 // `Buf::copy_to_bytes` is zero-copy when the buffer is
                                 // already `bytes::Bytes` (always true with h3-quinn).
                                 let body_bytes = chunk.copy_to_bytes(len);
+                                if pump_framing
+                                    .as_mut()
+                                    .is_some_and(|validator| validator.push(&body_bytes).is_err())
+                                {
+                                    pump_frontend_content_length_fault(
+                                        &mut recv_half,
+                                        &pump_frontend_fault,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
                                 // The send MUST stay cancellable (codex P1): on
                                 // bounded-channel backpressure, a bidi backend that
                                 // finished its response and stopped polling the request
@@ -11526,7 +11583,11 @@ pub(crate) async fn dispatch_grpc_streaming(
                             Ok(None) => {
                                 // The DATA frames have ended: a body short of its
                                 // declared length is malformed too.
-                                if pump_declared_length.on_end().is_err() {
+                                if pump_declared_length.on_end().is_err()
+                                    || pump_framing
+                                        .as_mut()
+                                        .is_some_and(|validator| validator.finish().is_err())
+                                {
                                     pump_frontend_content_length_fault(
                                         &mut recv_half,
                                         &pump_frontend_fault,
@@ -11910,6 +11971,10 @@ pub(crate) async fn dispatch_grpc_streaming(
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                         "Request payload exceeded backend limit",
                     ),
+                    grpc_proxy::GrpcProxyError::InvalidArgument(_) => (
+                        grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                        "Invalid gRPC framing",
+                    ),
                     grpc_proxy::GrpcProxyError::ResponseTooLarge(_) => (
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                         "Response payload exceeded limit",
@@ -11950,13 +12015,14 @@ pub(crate) async fn dispatch_grpc_streaming(
             // wire-boundary derivation so a real backend failure still trains the
             // limiter.
             let request_overflow = matches!(&err, grpc_proxy::GrpcProxyError::ResourceExhausted(_));
+            let framing_invalid = matches!(&err, grpc_proxy::GrpcProxyError::InvalidArgument(_));
             let client_deadline =
                 matches!(&err, grpc_proxy::GrpcProxyError::ClientDeadlineExceeded(_));
             let error_class = if request_overflow {
                 ErrorClass::RequestBodyTooLarge
-            } else if malformed_upload {
-                // Client-side malformed metadata: backend-health neutral. The
-                // distinct INVALID_ARGUMENT status above is the wire signal.
+            } else if malformed_upload || framing_invalid {
+                // Client-side malformed metadata/framing: backend-health neutral.
+                // The distinct INVALID_ARGUMENT status above is the wire signal.
                 ErrorClass::ClientDisconnect
             } else if frontend_aborted {
                 ErrorClass::ClientDisconnect
@@ -11966,6 +12032,7 @@ pub(crate) async fn dispatch_grpc_streaming(
             let connection_error = !client_deadline
                 && !request_overflow
                 && !malformed_upload
+                && !framing_invalid
                 && !frontend_aborted
                 && !crate::retry::request_reached_wire(error_class);
             let (health_status, health_class) = grpc_bridge_failure_health(&err, error_class);

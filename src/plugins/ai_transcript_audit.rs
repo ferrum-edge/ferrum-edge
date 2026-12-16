@@ -7025,23 +7025,6 @@ fn parse_json_document(raw: &[u8]) -> Option<Value> {
     serde_json::from_slice::<Value>(strip_utf8_bom(raw)).ok()
 }
 
-/// Whether `raw` is shaped like a JSON object/array document that some reader
-/// could accept even though strict parsing refused it: a UTF-16 / UTF-32 BOM,
-/// or (after a UTF-8 BOM, ASCII whitespace, and the NUL bytes of a UTF-16 /
-/// UTF-32 encoding) a `{` or `[` first character. Byte checks only; nothing is
-/// parsed or allocated.
-fn looks_like_json_document(raw: &[u8]) -> bool {
-    const WIDE_BYTE_ORDER_MARKS: [&[u8]; 3] = [b"\xFE\xFF", b"\xFF\xFE", b"\x00\x00\xFE\xFF"];
-    if WIDE_BYTE_ORDER_MARKS.iter().any(|bom| raw.starts_with(bom)) {
-        return true;
-    }
-    let lead = strip_utf8_bom(raw)
-        .iter()
-        .copied()
-        .find(|byte| !matches!(byte, 0 | b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C));
-    matches!(lead, Some(b'{' | b'['))
-}
-
 /// Redact a captured payload for a `redacted_body` excerpt, or `None` when it
 /// must be withheld.
 ///
@@ -7091,7 +7074,7 @@ fn redact_body_decoded_json_strings(
             .map(|serialized| redactor.redact(&serialized))
     } else if let Some(redacted_sse) = redact_sse_json_frames(redactor, raw) {
         Some(redacted_sse)
-    } else if looks_like_json_document(raw) {
+    } else if super::utils::json_sniff::may_be_json_document(raw) {
         None
     } else {
         Some(redactor.redact(&String::from_utf8_lossy(raw)))
@@ -7862,7 +7845,7 @@ fn redact_sse_event(redactor: &PiiRedactor, lines: &[&str], out: &mut String) ->
                         .unwrap_or_else(|_| "[UNPARSEABLE]".to_string()),
                 )
             }
-            Err(_) if looks_like_json_document(trimmed.as_bytes()) => {
+            Err(_) if super::utils::json_sniff::may_be_json_document(trimmed.as_bytes()) => {
                 Some("[UNPARSEABLE]".to_string())
             }
             Err(_) => None,

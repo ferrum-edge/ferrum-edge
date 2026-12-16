@@ -149,22 +149,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   publishable model too.
 - **The AI body policies share one check for JSON sent without a JSON
   `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
-  `ai_semantic_firewall` and the MCP `tools/call` recognizer used by
-  `rate_limiting`, `ai_prompt_shield` (`mcp_arguments`) and
-  `ai_transcript_audit` each had their own idea of which bodies under a
-  missing or non-JSON label might be JSON. They now share one predicate
-  (`plugins::utils::json_sniff`), which also reads UTF-16 / UTF-32 text that
-  starts with Unicode whitespace. `ai_request_guard` and
+  `ai_semantic_firewall`, `ai_tool_governor`, `ai_transcript_audit` and the
+  MCP `tools/call` recognizer used by `rate_limiting`, `ai_prompt_shield`
+  (`mcp_arguments`) and `ai_transcript_audit` each had their own idea of which
+  bodies under a missing or non-JSON label might be JSON. They now share one
+  predicate (`plugins::utils::json_sniff`), which also reads UTF-16 / UTF-32
+  text that starts with Unicode whitespace. `ai_request_guard` and
   `ai_semantic_firewall` hold such a body to the declared-JSON rules: one the
   strict parser refuses (UTF-16 / UTF-32, NUL-padded, `NaN`, comments,
   trailing commas) is now uninspectable (`malformed_json` / `non_utf8_body`)
-  instead of being forwarded unevaluated. `ai_request_guard` also buffers and
-  frame-validates native gRPC requests: every native gRPC body must be a
-  complete sequence of gRPC DATA frames (`malformed_grpc_frames` otherwise),
-  `application/grpc+json` additionally requires uncompressed frames
-  (`compressed_grpc_message` otherwise) and evaluates each message like a JSON
-  request, and genuine protobuf frames under `application/grpc` /
-  `application/grpc+proto` pass untouched. See the upgrade guide.
+  instead of being forwarded unevaluated. `ai_request_guard` also validates
+  native gRPC requests: `application/grpc+json` is buffered, requires
+  uncompressed gRPC DATA frames (`malformed_grpc_frames` /
+  `compressed_grpc_message` otherwise), and evaluates each message like a JSON
+  request; other native gRPC labels (`application/grpc`,
+  `application/grpc+proto`) decide from a bounded prefix and stream valid
+  protobuf frames through without full buffering while checking framing
+  incrementally, while bare JSON or strict JSON documents in the first frame
+  fail closed. See the upgrade guide.
 - **A multi-CP data plane no longer fails closed while a healthy fallback CP
   is still untried (#7829).** The DP always tries the primary CP first, and
   its first failed connect marked CP authority `lost`. With the applied

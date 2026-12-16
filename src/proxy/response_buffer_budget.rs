@@ -1073,6 +1073,16 @@ impl ChargedRequestCollector {
         self.data.len()
     }
 
+    /// Whether no bytes have been collected yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Borrow the bytes collected so far.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.data
+    }
+
     /// Capacity the charge currently covers. External-test seam.
     pub(crate) fn reserved_bytes(&self) -> usize {
         self.permit.reserved_bytes()

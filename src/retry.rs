@@ -730,6 +730,7 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
             }
         }
         GrpcProxyError::ResourceExhausted(_) => ErrorClass::RequestError,
+        GrpcProxyError::InvalidArgument(_) => ErrorClass::RequestError,
         GrpcProxyError::ResponseTooLarge(_) => ErrorClass::ResponseBodyTooLarge,
         // Gateway-local retention capacity, not a backend fault — see
         // `crate::proxy::response_buffer_budget`.

@@ -45,15 +45,26 @@
 //!   buffered before dispatch, so a bidirectional streaming `+json` call does
 //!   not interleave through the guard.
 //! - **Other native gRPC bodies** (`application/grpc`, `application/grpc+proto`,
-//!   any other subtype): the guard buffers the body and, in
-//!   `on_final_request_body`, requires a complete sequence of native gRPC DATA
-//!   frames (flag `0x00` or `0x01`; an empty body also passes) that do not
-//!   also read as a wide-encoded or NUL-tolerant JSON document. A bare JSON
-//!   document, truncated or padded framing, or a trailer flag is refused as
-//!   `malformed_grpc_frames`, HTTP `Content-Encoding` as `compressed_body`,
-//!   and framed bytes that read as JSON as `malformed_json` / `non_utf8_body`
-//!   (all under `fail_on_uninspectable_body`, gRPC `INVALID_ARGUMENT`).
-//!   Genuine protobuf frames pass untouched.
+//!   any other subtype): the guard does **not** eagerly buffer the full stream.
+//!   Instead, the proxy inspects a bounded prefix before `before_proxy` (the
+//!   first 5-byte frame header and, when valid, up to the first frame capped at
+//!   [`json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP`]):
+//!   - If the body does not open with a valid native gRPC DATA frame header
+//!     (flag `0x00` or `0x01`, declared length within the effective gRPC receive
+//!     limit) or ends mid-frame during the prefix check, the proxy buffers it
+//!     under the existing request-buffer budget and runs normal JSON inspection
+//!     (bare JSON, whitespace/BOM-led JSON, and UTF-16/UTF-32 JSON are evaluated
+//!     or refused under `fail_on_uninspectable_body`; non-JSON malformed framing
+//!     is refused as `malformed_grpc_frames`).
+//!   - If the first frame header is valid, the request streams through without
+//!     full buffering and later frame headers plus EOF alignment are checked
+//!     incrementally as frames pass (a malformed later frame ends the stream
+//!     with a gRPC error). On frame-valid bodies, only a strict JSON-document
+//!     check runs on the bounded first frame (UTF-8 after leading NULs or strict
+//!     RFC 4627 UTF-16/UTF-32 decoding accepted by `serde_json`), never
+//!     heuristic container checks — genuine protobuf frames pass untouched.
+//!   - HTTP `Content-Encoding` on a native gRPC request fails closed as
+//!     `compressed_body` under `fail_on_uninspectable_body`.
 //! - **gRPC-Web bodies** (`application/grpc-web`, `application/grpc-web+json`,
 //!   `application/grpc-web-text+json`, …): these are also length-prefixed (and,
 //!   for the `-text` variants, base64) gRPC frames, not a bare JSON document.
@@ -276,9 +287,10 @@ enum BodyScope {
     /// a JSON request.
     GrpcJson,
     /// Native gRPC without a `+json` subtype (`application/grpc`,
-    /// `application/grpc+proto`, …): the body must be a complete sequence of
-    /// native gRPC DATA frames (flag `0x00` or `0x01`) that does not also read
-    /// as a JSON document.
+    /// `application/grpc+proto`, …): not eagerly buffered. The proxy checks a
+    /// bounded prefix first — non-gRPC bodies are buffered for normal JSON
+    /// inspection, while valid gRPC frame streams pass through with
+    /// incremental framing validation and only a strict first-frame JSON check.
     GrpcFramed,
     /// Opaque upload media types: never buffered.
     OutOfScope,
@@ -287,9 +299,10 @@ enum BodyScope {
 /// Classifies a `POST` body's scope from its declared `Content-Type`. The
 /// client controls that header, so only the opaque uploads the guard
 /// deliberately leaves streaming (`multipart/*`, `application/octet-stream`,
-/// `audio/*`, `image/*`, `video/*`) are out of scope; native gRPC labels must
-/// carry valid gRPC frames (and `+json` messages are evaluated as JSON), and
-/// everything else is either declared JSON or sniffed.
+/// `audio/*`, `image/*`, `video/*`) are out of scope; native gRPC `+json`
+/// labels buffer and evaluate every message, other native gRPC labels use
+/// bounded prefix inspection and incremental framing validation without full
+/// buffering, and everything else is either declared JSON or sniffed.
 ///
 /// An UNTRANSLATED gRPC-Web label is sniffed like any other non-JSON label:
 /// the bytes, not the label, decide. Genuine frames (binary, or base64 in text
@@ -1255,14 +1268,16 @@ impl AiRequestGuard {
     }
 
     /// Final-body inspection of a native gRPC request without a `+json` subtype
-    /// (`application/grpc`, `application/grpc+proto`, …).
+    /// (`application/grpc`, `application/grpc+proto`, …) when a buffered body
+    /// reaches `on_final_request_body`.
     ///
-    /// The body must be empty or a complete sequence of native gRPC DATA frames
-    /// (flag `0x00` or `0x01`, lengths summing to the exact body length, no
-    /// trailer frames) that does not also read as a JSON document to a
-    /// wide-encoding or NUL-skipping decoder. A bare JSON body under the label
-    /// fails on its first byte (`malformed_grpc_frames`), while genuine
-    /// protobuf frames pass untouched.
+    /// - Valid complete native gRPC DATA frames (flag `0x00` or `0x01`; empty
+    ///   body also passes): apply ONLY the strict JSON-document check on the
+    ///   bounded first frame (never heuristic unquoted-name or first-entry
+    ///   checks, so genuine protobuf frames pass untouched).
+    /// - Not a valid gRPC frame sequence: if the body may be a JSON document,
+    ///   run normal JSON inspection (policy evaluation or fail-closed
+    ///   uninspectable refusal); otherwise refuse as `malformed_grpc_frames`.
     fn inspect_final_grpc_framed_body(
         &self,
         ctx: &mut RequestContext,
@@ -1278,31 +1293,61 @@ impl AiRequestGuard {
         if body.is_empty() {
             return PluginResult::Continue;
         }
-        if !super::grpc_web::bytes_are_complete_grpc_frames(
+        if super::grpc_web::bytes_are_complete_grpc_frames(
             body,
             super::grpc_web::GrpcFramingRepresentation::Native,
         ) {
-            return self.handle_uninspectable_body(ctx, "malformed_grpc_frames", 400, || {
-                "gRPC request body is not a complete sequence of gRPC frames".to_string()
-            });
+            if let Some(header) = body.get(..GRPC_FRAME_HEADER_LEN) {
+                let first_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+                let first_frame_end = GRPC_FRAME_HEADER_LEN.saturating_add(first_len as usize);
+                if first_frame_end <= json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP
+                    && let Some(first_frame) = body.get(..first_frame_end)
+                    && let Some(is_utf8) =
+                        json_sniff::strict_framed_prefix_is_json_document(first_frame)
+                {
+                    let (reason, detail) = if is_utf8 {
+                        (
+                            "malformed_json",
+                            "gRPC request body is a JSON document and cannot be inspected",
+                        )
+                    } else {
+                        (
+                            "non_utf8_body",
+                            "gRPC request body is a non-UTF-8 JSON document and cannot be inspected",
+                        )
+                    };
+                    return self.handle_uninspectable_body(ctx, reason, 400, || detail.to_string());
+                }
+            }
+            return PluginResult::Continue;
         }
-        if json_sniff::may_be_wide_encoded_json_document(body)
-            || json_sniff::may_be_nul_tolerant_json_container(body)
-        {
-            let (reason, detail) = if std::str::from_utf8(body).is_err() {
-                (
-                    "non_utf8_body",
-                    "gRPC request body may be a JSON document but is not valid UTF-8",
-                )
-            } else {
-                (
-                    "malformed_json",
-                    "gRPC request body may be a JSON document and cannot be inspected",
-                )
+        if json_sniff::may_be_json_document(body) {
+            if let Some(reason) = ctx.json_scan_memo.ambiguity(body) {
+                return self
+                    .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+            }
+            let json: Value = match serde_json::from_slice(body) {
+                Ok(v) => v,
+                Err(_) if std::str::from_utf8(body).is_err() => {
+                    return self.handle_uninspectable_body(ctx, "non_utf8_body", 400, || {
+                        "Request body may be a JSON document but is not valid UTF-8".to_string()
+                    });
+                }
+                Err(err) => {
+                    return self.handle_uninspectable_body(ctx, "malformed_json", 400, || {
+                        format!("Malformed JSON request body cannot be inspected: {err}")
+                    });
+                }
             };
-            return self.handle_uninspectable_body(ctx, reason, 400, || detail.to_string());
+            let path_models = self.path_models(&ctx.path);
+            if let Err(rejection) = self.validate_final_body(&json, &path_models) {
+                return policy_reject(ctx, rejection, "final_request_body");
+            }
+            return PluginResult::Continue;
         }
-        PluginResult::Continue
+        self.handle_uninspectable_body(ctx, "malformed_grpc_frames", 400, || {
+            "gRPC request body is not a complete sequence of gRPC frames".to_string()
+        })
     }
 
     fn handle_uninspectable_body(
@@ -2802,21 +2847,46 @@ impl Plugin for AiRequestGuard {
         if ctx.metadata.contains_key(&self.final_inspection_marker) {
             return true;
         }
-        // Buffer every POST body that could be an AI request, whatever its
-        // declared `Content-Type`: a missing, non-JSON, or joined value is
-        // sniffed in `before_proxy` (see [`BodyScope::Sniffed`]), an
-        // untranslated gRPC-Web label included, and native gRPC bodies are
-        // frame-validated in `on_final_request_body` (with `+json` messages
-        // additionally evaluated as JSON; see [`BodyScope::GrpcJson`] and
-        // [`BodyScope::GrpcFramed`]). Only opaque upload media types stay
-        // unbuffered.
+        // If bounded native-gRPC prefix inspection already proved the body is
+        // not gRPC-framed and buffered it, keep buffering enabled so the final
+        // hook evaluates the buffered bytes.
+        if matches!(
+            ctx.native_grpc_prefix_outcome(),
+            Some(super::NativeGrpcPrefixOutcome::UnframedBuffered)
+        ) {
+            return true;
+        }
+        // Buffer every POST body that could be an AI request, except opaque
+        // upload media types and non-`+json` native gRPC labels:
+        // - Missing, non-JSON, or joined values (including untranslated
+        //   gRPC-Web labels) are buffered and sniffed in `before_proxy`.
+        // - Native gRPC `+json` (`application/grpc+json`) is buffered and
+        //   evaluated message by message in `on_final_request_body`.
+        // - Other native gRPC labels (`application/grpc`, `application/grpc+proto`)
+        //   stay unbuffered here so genuine protobuf streams (including bidi
+        //   and client-streaming RPCs) do not stall; the proxy inspects a
+        //   bounded prefix first (see `sniffs_native_grpc_request_prefix`) and
+        //   only buffers when the prefix is not a valid gRPC frame header.
         //
         // Compressed bodies (`content-encoding: gzip|br|…`) ARE buffered: even
         // though they cannot be inspected in `before_proxy`, the guard re-runs
         // inspection in `on_final_request_body` (after any `compression`
         // decompression), and failing closed there requires the buffered body.
-        request_body_scope(ctx.headers.get("content-type").map(String::as_str))
-            != BodyScope::OutOfScope
+        !matches!(
+            request_body_scope(ctx.headers.get("content-type").map(String::as_str)),
+            BodyScope::OutOfScope | BodyScope::GrpcFramed
+        )
+    }
+
+    fn supports_native_grpc_prefix_sniff(&self) -> bool {
+        self.requires_request_body
+    }
+
+    fn sniffs_native_grpc_request_prefix(&self, ctx: &RequestContext) -> bool {
+        self.requires_request_body
+            && ctx.method == "POST"
+            && request_body_scope(ctx.headers.get("content-type").map(String::as_str))
+                == BodyScope::GrpcFramed
     }
 
     async fn before_proxy(
@@ -2838,12 +2908,14 @@ impl Plugin for AiRequestGuard {
         // translation) carry length-prefixed wire frames, not a bare JSON
         // document. Under a `+json` subtype every message is a JSON request:
         // the final hook validates the framing and evaluates each message over
-        // the exact backend-visible bytes. Other native gRPC labels are
-        // frame-validated in the final hook so a bare JSON body cannot pass
-        // under a protobuf label. An untranslated gRPC-Web label
+        // the exact backend-visible bytes. Other native gRPC labels decide from
+        // a bounded prefix so valid protobuf streams pass through without full
+        // buffering while non-gRPC bodies are buffered and inspected as JSON
+        // (or refused as malformed framing). An untranslated gRPC-Web label
         // (`application/grpc-web-text+json`, etc.) is sniffed, never declared
         // JSON: its frames pass, a bare JSON body under it is evaluated.
         let content_type = headers.get("content-type").map(String::as_str);
+        let mut unframed_native_grpc = false;
         let declared_json = match request_body_scope(content_type) {
             BodyScope::OutOfScope => return PluginResult::Continue,
             BodyScope::GrpcJson => {
@@ -2853,13 +2925,53 @@ impl Plugin for AiRequestGuard {
                 );
                 return PluginResult::Continue;
             }
-            BodyScope::GrpcFramed => {
-                ctx.metadata.insert(
-                    self.final_inspection_marker.clone(),
-                    MARKER_GRPC_FRAMED.to_string(),
-                );
-                return PluginResult::Continue;
-            }
+            BodyScope::GrpcFramed => match ctx.native_grpc_prefix_outcome() {
+                Some(super::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8 }) => {
+                    if has_non_identity_content_encoding(headers) {
+                        return self.handle_uninspectable_body(ctx, "compressed_body", 400, || {
+                            "gRPC request body is compressed and cannot be inspected".to_string()
+                        });
+                    }
+                    let (reason, detail) = if is_utf8 {
+                        (
+                            "malformed_json",
+                            "gRPC request body is a JSON document and cannot be inspected",
+                        )
+                    } else {
+                        (
+                            "non_utf8_body",
+                            "gRPC request body is a non-UTF-8 JSON document and cannot be inspected",
+                        )
+                    };
+                    return self.handle_uninspectable_body(ctx, reason, 400, || detail.to_string());
+                }
+                Some(super::NativeGrpcPrefixOutcome::UnframedBuffered) => {
+                    if has_non_identity_content_encoding(headers) {
+                        ctx.metadata.insert(
+                            self.final_inspection_marker.clone(),
+                            MARKER_GRPC_FRAMED.to_string(),
+                        );
+                        return PluginResult::Continue;
+                    }
+                    unframed_native_grpc = true;
+                    false
+                }
+                None => {
+                    if has_non_identity_content_encoding(headers) {
+                        if ctx.metadata.contains_key("request_body_size_bytes") {
+                            ctx.metadata.insert(
+                                self.final_inspection_marker.clone(),
+                                MARKER_GRPC_FRAMED.to_string(),
+                            );
+                            return PluginResult::Continue;
+                        }
+                        return self.handle_uninspectable_body(ctx, "compressed_body", 400, || {
+                            "gRPC request body is compressed and cannot be inspected".to_string()
+                        });
+                    }
+                    return PluginResult::Continue;
+                }
+            },
             BodyScope::DeclaredJson => true,
             BodyScope::Sniffed => false,
         };
@@ -2871,9 +2983,11 @@ impl Plugin for AiRequestGuard {
         // `on_final_request_body`, which runs after decompression. If no
         // decompression happened by then, that hook fails closed
         // (`compressed_body`). See the "Compressed request bodies" section in
-        // this module's docs. A compressed body that is not even labelled JSON
-        // cannot be sniffed, so it is passed through (documented residual: a
-        // backend would have to both decompress and ignore the media type).
+        // this module's docs. A compressed body that is not labelled JSON
+        // cannot be sniffed while it remains encoded; without an earlier
+        // gateway decoder (such as `compression` with `decompress_request:
+        // true`, which strips `Content-Encoding` before this hook), it is
+        // passed through.
         if has_non_identity_content_encoding(headers) {
             if declared_json {
                 ctx.metadata.insert(
@@ -2893,6 +3007,17 @@ impl Plugin for AiRequestGuard {
                 if !declared_json
                     && !json_sniff::sniffed_body_may_be_json(content_type, body.as_bytes()) =>
             {
+                if unframed_native_grpc {
+                    return self.handle_uninspectable_body(
+                        ctx,
+                        "malformed_grpc_frames",
+                        400,
+                        || {
+                            "gRPC request body is not a complete sequence of gRPC frames"
+                                .to_string()
+                        },
+                    );
+                }
                 return PluginResult::Continue;
             }
             Some(b) if !b.is_empty() => b.as_str(),
@@ -2909,7 +3034,11 @@ impl Plugin for AiRequestGuard {
                 if ctx.metadata.contains_key("request_body_size_bytes") {
                     ctx.metadata.insert(
                         self.final_inspection_marker.clone(),
-                        MARKER_SNIFFED_NON_UTF8.to_string(),
+                        if unframed_native_grpc {
+                            MARKER_GRPC_FRAMED.to_string()
+                        } else {
+                            MARKER_SNIFFED_NON_UTF8.to_string()
+                        },
                     );
                 }
                 return PluginResult::Continue;
@@ -3053,6 +3182,7 @@ impl Plugin for AiRequestGuard {
             (Some(BodyScope::GrpcJson), _) => MARKER_GRPC_JSON,
             (Some(BodyScope::GrpcFramed), Some(MARKER_JSON_ADMITTED)) => MARKER_JSON_ADMITTED,
             (Some(BodyScope::GrpcFramed), Some(MARKER_GRPC_JSON)) => MARKER_GRPC_JSON,
+            (Some(BodyScope::GrpcFramed), Some(MARKER_SNIFFED_NON_UTF8)) => MARKER_SNIFFED_NON_UTF8,
             (Some(BodyScope::GrpcFramed), _) => MARKER_GRPC_FRAMED,
             (_, Some(scope)) => scope,
             (_, None) => return PluginResult::Continue,

@@ -16,14 +16,17 @@
 //! - `ai_prompt_shield` (the ordinary scan modes),
 //! - `ai_request_guard`,
 //! - `ai_semantic_firewall`,
+//! - `ai_tool_governor` (request-path shape sniff),
+//! - `ai_transcript_audit` (redaction withholding for unparseable JSON),
 //! - [`super::mcp_jsonrpc::may_carry_tool_call`] (for bodies with NUL bytes),
 //!   which `rate_limiting`, `ai_prompt_shield` (`mcp_arguments`) and
 //!   `ai_transcript_audit` use.
 //!
 //! [`may_be_json_document`] is the predicate. [`sniffed_body_may_be_json`]
 //! adds the one exemption a sniffing plugin applies under an untranslated
-//! gRPC-Web label ([`is_opaque_grpc_web_framing`]). Everything here is linear
-//! in the body and allocation-free.
+//! gRPC-Web label ([`is_opaque_grpc_web_framing`]). The sniff helpers are
+//! linear in the body and allocation-free; [`strict_framed_prefix_is_json_document`]
+//! performs a strict, bounded decode for native gRPC first-frame verification.
 
 use super::mcp_jsonrpc;
 use crate::plugins::grpc_web;
@@ -689,4 +692,220 @@ fn leading_char(bytes: &[u8]) -> Option<char> {
         Err(error) => std::str::from_utf8(prefix.get(..error.valid_up_to())?).ok()?,
     };
     valid.chars().next()
+}
+
+/// Native gRPC length-prefixed DATA frame header size: 1 compression flag byte
+/// followed by a 4-byte big-endian message length.
+pub const NATIVE_GRPC_FRAME_HEADER_LEN: usize = 5;
+
+/// Upper bound on the bounded first-frame prefix inspected by the strict
+/// JSON-document check for frame-valid native gRPC bodies (64 KiB payload +
+/// 5-byte frame header). Covers every unary RPC up to 64 KiB and every
+/// two-leading-NUL length encoding (`00 00 00 xx yy`) without buffering large
+/// streaming frames.
+pub const NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP: usize = 64 * 1024 + NATIVE_GRPC_FRAME_HEADER_LEN;
+
+/// Validate a 5-byte native gRPC DATA frame header.
+///
+/// Returns `Some((compressed, declared_len))` when the flag byte is `0x00`
+/// (uncompressed) or `0x01` (compressed) and, whenever `max_frame_bytes > 0`,
+/// the total wire length (`5 + declared_len`) fits within `max_frame_bytes`.
+pub fn parse_native_grpc_frame_header(
+    header: [u8; NATIVE_GRPC_FRAME_HEADER_LEN],
+    max_frame_bytes: usize,
+) -> Option<(bool, u32)> {
+    let compressed = match header[0] {
+        0x00 => false,
+        0x01 => true,
+        _ => return None,
+    };
+    let declared_len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]);
+    if max_frame_bytes > 0
+        && NATIVE_GRPC_FRAME_HEADER_LEN.saturating_add(declared_len as usize) > max_frame_bytes
+    {
+        return None;
+    }
+    Some((compressed, declared_len))
+}
+
+/// Strict JSON-document check for a frame-valid native gRPC prefix (at most the
+/// first frame).
+///
+/// Unlike [`may_be_json_document`] and [`may_be_nul_tolerant_json_container`],
+/// this uses no unquoted-name or first-entry heuristics and therefore does not
+/// false-positive on genuine protobuf payloads whose length or field bytes
+/// happen to spell `{` or `[`. It returns `Some(is_utf8)` ONLY when `bytes`
+/// decode strictly into a complete JSON value accepted by `serde_json`:
+///
+/// 1. UTF-8 after skipping leading NUL (`0x00`) bytes, or
+/// 2. Strict UTF-16 / UTF-32 chosen by the RFC 4627 §3 leading-byte pattern
+///    (or an explicit wide byte-order mark).
+///
+/// `is_utf8` reports whether the raw bytes are valid UTF-8 (`true` ->
+/// `malformed_json`, `false` -> `non_utf8_body`).
+pub fn strict_framed_prefix_is_json_document(bytes: &[u8]) -> Option<bool> {
+    if bytes.is_empty() {
+        return None;
+    }
+    let after_nuls = match bytes.iter().position(|&byte| byte != 0) {
+        Some(pos) => &bytes[pos..],
+        None => &[],
+    };
+    if !after_nuls.is_empty() && serde_json::from_slice::<serde_json::Value>(after_nuls).is_ok() {
+        return Some(true);
+    }
+    if let Some(decoded) = decode_rfc4627_wide_json_strict(bytes)
+        && serde_json::from_str::<serde_json::Value>(&decoded).is_ok()
+    {
+        return Some(std::str::from_utf8(bytes).is_ok());
+    }
+    None
+}
+
+/// Strictly decode `bytes` as UTF-16 or UTF-32 according to an explicit wide
+/// BOM or the RFC 4627 §3 leading-4-byte NUL pattern. Returns `None` when the
+/// bytes do not match a wide pattern, are not a whole number of code units, or
+/// contain any invalid scalar / unpaired surrogate.
+fn decode_rfc4627_wide_json_strict(bytes: &[u8]) -> Option<String> {
+    #[derive(Clone, Copy)]
+    enum WideEncoding {
+        Utf32Be,
+        Utf32Le,
+        Utf16Be,
+        Utf16Le,
+    }
+
+    let (encoding, payload) = if let Some(rest) = bytes.strip_prefix(b"\x00\x00\xFE\xFF") {
+        (WideEncoding::Utf32Be, rest)
+    } else if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE\x00\x00") {
+        (WideEncoding::Utf32Le, rest)
+    } else if let Some(rest) = bytes.strip_prefix(b"\xFE\xFF") {
+        (WideEncoding::Utf16Be, rest)
+    } else if let Some(rest) = bytes.strip_prefix(b"\xFF\xFE") {
+        (WideEncoding::Utf16Le, rest)
+    } else {
+        let [b0, b1, b2, b3, ..] = *bytes else {
+            return None;
+        };
+        let encoding = match (b0 == 0, b1 == 0, b2 == 0, b3 == 0) {
+            (true, true, true, false) => WideEncoding::Utf32Be,
+            (true, false, true, false) => WideEncoding::Utf16Be,
+            (false, true, true, true) => WideEncoding::Utf32Le,
+            (false, true, false, true) => WideEncoding::Utf16Le,
+            _ => return None,
+        };
+        (encoding, bytes)
+    };
+
+    match encoding {
+        WideEncoding::Utf32Be | WideEncoding::Utf32Le => {
+            if payload.is_empty() || !payload.len().is_multiple_of(4) {
+                return None;
+            }
+            let big_endian = matches!(encoding, WideEncoding::Utf32Be);
+            let mut out = String::with_capacity(payload.len() / 4);
+            for chunk in payload.chunks_exact(4) {
+                let unit = if big_endian {
+                    u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                } else {
+                    u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]])
+                };
+                out.push(char::from_u32(unit)?);
+            }
+            Some(out)
+        }
+        WideEncoding::Utf16Be | WideEncoding::Utf16Le => {
+            if payload.is_empty() || !payload.len().is_multiple_of(2) {
+                return None;
+            }
+            let big_endian = matches!(encoding, WideEncoding::Utf16Be);
+            let units = payload.chunks_exact(2).map(|chunk| {
+                if big_endian {
+                    u16::from_be_bytes([chunk[0], chunk[1]])
+                } else {
+                    u16::from_le_bytes([chunk[0], chunk[1]])
+                }
+            });
+            char::decode_utf16(units)
+                .collect::<Result<String, _>>()
+                .ok()
+        }
+    }
+}
+
+/// Incremental native gRPC DATA frame validator for streaming uploads.
+///
+/// Validates every 5-byte frame header as chunks pass (`flag` in `{0x00, 0x01}`
+/// and `5 + declared_len <= max_frame_bytes` when `max_frame_bytes > 0`) and
+/// requires clean frame alignment at EOF. Allocation-free.
+#[derive(Debug, Clone)]
+pub struct NativeGrpcStreamFrameValidator {
+    max_frame_bytes: usize,
+    header: [u8; NATIVE_GRPC_FRAME_HEADER_LEN],
+    header_len: u8,
+    payload_remaining: u32,
+    invalid: bool,
+}
+
+impl NativeGrpcStreamFrameValidator {
+    pub fn new(max_frame_bytes: usize) -> Self {
+        Self {
+            max_frame_bytes,
+            header: [0; NATIVE_GRPC_FRAME_HEADER_LEN],
+            header_len: 0,
+            payload_remaining: 0,
+            invalid: false,
+        }
+    }
+
+    /// Feed the next request DATA chunk. Returns `Err` as soon as a frame
+    /// header carries an invalid flag or declares a frame larger than
+    /// `max_frame_bytes`.
+    pub fn push(&mut self, mut chunk: &[u8]) -> Result<(), &'static str> {
+        if self.invalid {
+            return Err("gRPC request framing is invalid");
+        }
+        while !chunk.is_empty() {
+            if self.payload_remaining > 0 {
+                let take = (self.payload_remaining as usize).min(chunk.len());
+                self.payload_remaining -= take as u32;
+                chunk = &chunk[take..];
+                continue;
+            }
+            let filled = usize::from(self.header_len);
+            let take = (NATIVE_GRPC_FRAME_HEADER_LEN - filled).min(chunk.len());
+            self.header[filled..filled + take].copy_from_slice(&chunk[..take]);
+            self.header_len += take as u8;
+            chunk = &chunk[take..];
+            if usize::from(self.header_len) == NATIVE_GRPC_FRAME_HEADER_LEN {
+                match parse_native_grpc_frame_header(self.header, self.max_frame_bytes) {
+                    Some((_compressed, declared_len)) => {
+                        self.header_len = 0;
+                        self.payload_remaining = declared_len;
+                    }
+                    None => {
+                        self.invalid = true;
+                        return Err("gRPC request frame header is invalid");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify that EOF occurred on a clean frame boundary (no partial header
+    /// and no remaining payload bytes).
+    pub fn finish(&mut self) -> Result<(), &'static str> {
+        if self.invalid || self.header_len != 0 || self.payload_remaining != 0 {
+            self.invalid = true;
+            return Err("gRPC request body ended mid-frame");
+        }
+        Ok(())
+    }
+
+    /// True when the validator has not faulted and currently sits on a clean
+    /// frame boundary (no partial header and no remaining payload bytes).
+    pub fn is_clean_boundary(&self) -> bool {
+        !self.invalid && self.header_len == 0 && self.payload_remaining == 0
+    }
 }
