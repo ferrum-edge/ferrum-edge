@@ -20175,6 +20175,15 @@ pub mod _test_support {
 
     // ── CP overlay / poll isolation (#2982–#2984) ───────────────────────────
 
+    #[cfg(feature = "test-support")]
+    pub use crate::config_sources::k8s::route_table_admission::{
+        RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
+        compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+    };
+    #[cfg(feature = "test-support")]
+    pub use crate::k8s_controller::reconciler::{
+        K8sOverlayAdmissionStats, with_k8s_overlay_admission_stats,
+    };
     pub use crate::k8s_controller::reconciler::{
         merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
         swap_merged_k8s_translation,

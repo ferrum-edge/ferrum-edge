@@ -12,7 +12,7 @@ mod gateway_class;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
-mod route_table_admission;
+pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
 pub mod udp_amplification_policy;

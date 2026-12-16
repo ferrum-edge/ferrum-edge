@@ -14,10 +14,10 @@ use std::sync::Arc;
 use arc_swap::ArcSwap;
 use ferrum_edge::_test_support::{
     CpPublicationGate, K8sOverlaySlot, empty_k8s_overlay_slot, publish_k8s_reconcile,
-    store_accepted_k8s_overlay,
+    store_accepted_k8s_overlay, with_k8s_overlay_admission_stats,
 };
 use ferrum_edge::config::types::{
-    FrontendTlsCertificateSource, GatewayConfig, K8sMeshOverlay, Proxy,
+    FrontendTlsCertificateSource, GatewayConfig, K8sMeshOverlay, PluginConfig, Proxy,
 };
 use ferrum_edge::grpc::cp_server::{CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use ferrum_edge::grpc::mesh_registry::MeshNodeRegistry;
@@ -418,4 +418,51 @@ fn containment_does_not_resurrect_a_single_frontend_certificate_another_namespac
     assert_eq!(live.frontend_tls_cert_path, None);
     assert_eq!(live.frontend_tls_key_path, None);
     assert_eq!(live.frontend_tls_source_namespace, None);
+}
+
+#[test]
+fn unchanged_namespace_is_not_revalidated_and_active_is_merged_once() {
+    let harness = Harness::new(active_with_db_proxy());
+    let ferrum_cors: PluginConfig = serde_json::from_value(json!({
+        "id": "istio-vs-cors-ferrum-api-0",
+        "namespace": "ferrum",
+        "plugin_name": "cors",
+        "config": {"allowed_origins": ["https://app.example.com"]},
+        "scope": "proxy",
+        "proxy_id": FERRUM_ROUTE,
+        "enabled": true,
+    }))
+    .expect("cors plugin fixture");
+    let make_translation = |team_b_path: &str| {
+        let mut config = translation("/other", team_b_path);
+        config.proxies[0].plugins = vec![
+            serde_json::from_value(json!({"plugin_config_id": "istio-vs-cors-ferrum-api-0"}))
+                .expect("plugin association fixture"),
+        ];
+        config.plugin_configs = vec![ferrum_cors.clone()];
+        config
+    };
+
+    // Initial publish validates both namespaces and composes `active` once.
+    let first = make_translation("/b1");
+    let (published, first_stats) = with_k8s_overlay_admission_stats(|| harness.publish(&first));
+    assert!(published.is_some());
+    assert_eq!(first_stats.active_merges, 1);
+    assert_eq!(first_stats.namespace_view_validations, 2);
+
+    // Changing only `team-b` composes `active` once and validates only
+    // `team-b`, skipping unchanged `ferrum` and its plugins.
+    let second = make_translation("/b2");
+    let (published, second_stats) = with_k8s_overlay_admission_stats(|| harness.publish(&second));
+    assert!(published.is_some());
+    assert_eq!(harness.live_path(TEAM_B_ROUTE).as_deref(), Some("/b2"));
+    assert_eq!(second_stats.active_merges, 1);
+    assert_eq!(second_stats.namespace_view_validations, 1);
+
+    // Republishing an identical translation composes `active` once and skips
+    // every namespace validation.
+    let (published, noop_stats) = with_k8s_overlay_admission_stats(|| harness.publish(&second));
+    assert!(published.is_none());
+    assert_eq!(noop_stats.active_merges, 1);
+    assert_eq!(noop_stats.namespace_view_validations, 0);
 }

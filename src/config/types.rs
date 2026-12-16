@@ -5119,24 +5119,7 @@ impl GatewayConfig {
     pub fn validate_listen_path_encodings(&self) -> Result<(), Vec<String>> {
         let mut errors = Vec::new();
         for proxy in &self.proxies {
-            if proxy.dispatch_kind.is_stream() {
-                continue;
-            }
-            let Some(path) = proxy.listen_path.as_deref() else {
-                continue;
-            };
-            if let Some(reason) = non_canonical_listen_path_reason(path) {
-                errors.push(format!(
-                    "Proxy {:?}: listen_path {:?} is not a canonical policy path ({}); request paths are canonicalized before route lookup, so a non-canonical listen_path is unreachable and creates a routing/auth bypass",
-                    proxy.id, path, reason
-                ));
-            }
-            if listen_path_requires_path_parameters(path) && !proxy.allow_path_parameters {
-                errors.push(format!(
-                    "Proxy {:?}: {LISTEN_PATH_PARAMETER_ERROR}",
-                    proxy.id
-                ));
-            }
+            validate_single_proxy_listen_path_encoding(proxy, &mut errors);
         }
         if errors.is_empty() {
             Ok(())
@@ -6696,81 +6679,12 @@ impl GatewayConfig {
         let mut port_proxies: HashMap<u16, Vec<&Proxy>> = HashMap::new();
 
         for proxy in &self.proxies {
-            if proxy.dispatch_kind.is_stream() {
-                match proxy.listen_port {
-                    None => {
-                        errors.push(format!(
-                            "Stream proxy {:?} (scheme {}) must have a listen_port",
-                            proxy.id,
-                            proxy.scheme_display()
-                        ));
-                    }
-                    Some(port) if port < 1 => {
-                        errors.push(format!(
-                            "Stream proxy {:?} has invalid listen_port \"{}\" (must be >= 1)",
-                            proxy.id, port
-                        ));
-                    }
-                    Some(port) => {
-                        port_proxies.entry(port).or_default().push(proxy);
-                    }
-                }
-                // `hosts` on a stream proxy is an SNI route predicate, and it
-                // is only readable on a listener that never terminates or
-                // re-originates crypto. Declaring it anywhere else used to be
-                // silently inert — the operator believed the listener admitted
-                // one hostname while it actually admitted every connection on
-                // the port. Reject with a field-specific diagnostic instead.
-                if !proxy.hosts.is_empty() && !proxy.joins_tls_sni_plane() {
-                    errors.push(format!(
-                        "Stream proxy {:?} (scheme {}) sets hosts but cannot route by SNI — \
-                         hosts is a TLS server_name predicate and requires a TLS SNI listener \
-                         (passthrough: true, backend_scheme tcp with frontend_tls: false, or \
-                         backend_scheme tcp/tcps with frontend_tls: true)",
-                        proxy.id,
-                        proxy.scheme_display()
-                    ));
-                }
-            } else if let Some(port) = proxy.listen_port
-                && port == 0
+            validate_single_stream_proxy_fields(proxy, &mut errors);
+            if proxy.dispatch_kind.is_stream()
+                && let Some(port) = proxy.listen_port
+                && port >= 1
             {
-                errors.push(format!(
-                    "HTTP proxy {:?} has invalid listen_port \"{}\" (must be >= 1)",
-                    proxy.id, port
-                ));
-            }
-            // `stream_proxy_protocol` is valid on every stream family, with two
-            // different framings: the connection-borne PROXY header on
-            // tcp/tcps, and the per-datagram PROXY v2 DGRAM envelope on
-            // udp/dtls (issue #3289). HTTP-family proxies share the global
-            // HTTP/HTTPS listeners, so one proxy cannot decide how a listener
-            // reads its first bytes: inbound PROXY protocol for those is the
-            // listener-level `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS`
-            // setting (issue #5768), and the per-proxy flag stays rejected.
-            if proxy.stream_proxy_protocol == Some(true) && !proxy.dispatch_kind.is_stream() {
-                errors.push(format!(
-                    "Proxy {:?} (scheme {}) sets stream_proxy_protocol but that field is only \
-                     valid for tcp/tcps/udp/dtls stream proxies — for HTTP-family proxies \
-                     enable inbound PROXY protocol on the listener with \
-                     FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP / FERRUM_FRONTEND_PROXY_PROTOCOL_HTTPS",
-                    proxy.id,
-                    proxy.scheme_display()
-                ));
-            }
-            // Outbound PROXY is likewise TCP-borne only.
-            if proxy.backend_proxy_protocol.is_some() {
-                let is_tcp_stream = matches!(
-                    proxy.dispatch_kind,
-                    DispatchKind::TcpRaw | DispatchKind::TcpTls
-                );
-                if !is_tcp_stream {
-                    errors.push(format!(
-                        "Proxy {:?} (scheme {}) sets backend_proxy_protocol but outbound PROXY \
-                         protocol is only valid for tcp/tcps stream proxies",
-                        proxy.id,
-                        proxy.scheme_display()
-                    ));
-                }
+                port_proxies.entry(port).or_default().push(proxy);
             }
         }
 
@@ -7080,6 +6994,104 @@ fn default_udp_idle_timeout() -> u64 {
     60
 }
 
+fn validate_single_proxy_listen_path_encoding(proxy: &Proxy, errors: &mut Vec<String>) {
+    if proxy.dispatch_kind.is_stream() {
+        return;
+    }
+    let Some(path) = proxy.listen_path.as_deref() else {
+        return;
+    };
+    if let Some(reason) = non_canonical_listen_path_reason(path) {
+        errors.push(format!(
+            "Proxy {:?}: listen_path {:?} is not a canonical policy path ({}); request paths are canonicalized before route lookup, so a non-canonical listen_path is unreachable and creates a routing/auth bypass",
+            proxy.id, path, reason
+        ));
+    }
+    if listen_path_requires_path_parameters(path) && !proxy.allow_path_parameters {
+        errors.push(format!(
+            "Proxy {:?}: {LISTEN_PATH_PARAMETER_ERROR}",
+            proxy.id
+        ));
+    }
+}
+
+fn validate_single_stream_proxy_fields(proxy: &Proxy, errors: &mut Vec<String>) {
+    if proxy.dispatch_kind.is_stream() {
+        match proxy.listen_port {
+            None => {
+                errors.push(format!(
+                    "Stream proxy {:?} (scheme {}) must have a listen_port",
+                    proxy.id,
+                    proxy.scheme_display()
+                ));
+            }
+            Some(port) if port < 1 => {
+                errors.push(format!(
+                    "Stream proxy {:?} has invalid listen_port \"{}\" (must be >= 1)",
+                    proxy.id, port
+                ));
+            }
+            Some(_) => {}
+        }
+        // `hosts` on a stream proxy is an SNI route predicate, and it
+        // is only readable on a listener that never terminates or
+        // re-originates crypto. Declaring it anywhere else used to be
+        // silently inert — the operator believed the listener admitted
+        // one hostname while it actually admitted every connection on
+        // the port. Reject with a field-specific diagnostic instead.
+        if !proxy.hosts.is_empty() && !proxy.joins_tls_sni_plane() {
+            errors.push(format!(
+                "Stream proxy {:?} (scheme {}) sets hosts but cannot route by SNI — \
+                 hosts is a TLS server_name predicate and requires a TLS SNI listener \
+                 (passthrough: true, backend_scheme tcp with frontend_tls: false, or \
+                 backend_scheme tcp/tcps with frontend_tls: true)",
+                proxy.id,
+                proxy.scheme_display()
+            ));
+        }
+    } else if let Some(port) = proxy.listen_port
+        && port == 0
+    {
+        errors.push(format!(
+            "HTTP proxy {:?} has invalid listen_port \"{}\" (must be >= 1)",
+            proxy.id, port
+        ));
+    }
+    // `stream_proxy_protocol` is valid on every stream family, with two
+    // different framings: the connection-borne PROXY header on
+    // tcp/tcps, and the per-datagram PROXY v2 DGRAM envelope on
+    // udp/dtls (issue #3289). HTTP-family proxies share the global
+    // HTTP/HTTPS listeners, so one proxy cannot decide how a listener
+    // reads its first bytes: inbound PROXY protocol for those is the
+    // listener-level `FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP` / `_HTTPS`
+    // setting (issue #5768), and the per-proxy flag stays rejected.
+    if proxy.stream_proxy_protocol == Some(true) && !proxy.dispatch_kind.is_stream() {
+        errors.push(format!(
+            "Proxy {:?} (scheme {}) sets stream_proxy_protocol but that field is only \
+             valid for tcp/tcps/udp/dtls stream proxies — for HTTP-family proxies \
+             enable inbound PROXY protocol on the listener with \
+             FERRUM_FRONTEND_PROXY_PROTOCOL_HTTP / FERRUM_FRONTEND_PROXY_PROTOCOL_HTTPS",
+            proxy.id,
+            proxy.scheme_display()
+        ));
+    }
+    // Outbound PROXY is likewise TCP-borne only.
+    if proxy.backend_proxy_protocol.is_some() {
+        let is_tcp_stream = matches!(
+            proxy.dispatch_kind,
+            DispatchKind::TcpRaw | DispatchKind::TcpTls
+        );
+        if !is_tcp_stream {
+            errors.push(format!(
+                "Proxy {:?} (scheme {}) sets backend_proxy_protocol but outbound PROXY \
+                 protocol is only valid for tcp/tcps stream proxies",
+                proxy.id,
+                proxy.scheme_display()
+            ));
+        }
+    }
+}
+
 /// Validate a single host entry.
 ///
 /// Valid formats:
@@ -7271,14 +7283,21 @@ pub(crate) fn ambiguous_path_host_overlap(a: &[String], b: &[String]) -> bool {
         return true;
     }
 
-    let a_set: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
-    let b_set: HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
-    if a_set.intersection(&b_set).next().is_some() {
-        return true;
+    // Avoid per-pair HashSet heap allocations for the common small-host-list
+    // case; the loop below checks exact equality directly.
+    if a.len().saturating_mul(b.len()) > 64 {
+        let a_set: HashSet<&str> = a.iter().map(|s| s.as_str()).collect();
+        let b_set: HashSet<&str> = b.iter().map(|s| s.as_str()).collect();
+        if a_set.intersection(&b_set).next().is_some() {
+            return true;
+        }
     }
 
     for host_a in a {
         for host_b in b {
+            if host_a == host_b {
+                return true;
+            }
             let wildcard_a = host_a.starts_with("*.");
             let wildcard_b = host_b.starts_with("*.");
             if wildcard_a != wildcard_b {
@@ -9633,6 +9652,40 @@ impl Proxy {
     /// are still checked.
     pub fn validate_fields_without_node_local_material(&self) -> Result<(), Vec<String>> {
         self.validate_fields_inner(None, crate::tls::DEFAULT_CERT_EXPIRY_WARNING_DAYS, false)
+    }
+
+    /// First per-proxy, node-independent snapshot error a data plane would
+    /// refuse this already-normalized proxy for, paired with its validator
+    /// stage order matching `grpc::dp_client`: `0` fields, `1` hosts, `3`
+    /// regex listen path, `4` listen path encoding, `6` single-proxy stream
+    /// fields. Cross-proxy stages (`2` resource IDs, `5` listen-path overlap,
+    /// and multi-proxy stream port sharing) run at the namespace-table level.
+    pub(crate) fn first_data_plane_field_error(&self) -> Option<(u8, String)> {
+        if let Err(errs) = self.validate_fields_without_node_local_material()
+            && let Some(first) = errs.into_iter().next()
+        {
+            return Some((0, format!("Proxy {:?}: {}", self.id, first)));
+        }
+        for host in &self.hosts {
+            if let Err(msg) = validate_host_entry(host) {
+                return Some((1, format!("Proxy {:?}: {}", self.id, msg)));
+            }
+        }
+        if !self.dispatch_kind.is_stream()
+            && let Some(path) = self.listen_path.as_deref()
+        {
+            if let Some(reason) = regex_listen_path_error(path) {
+                return Some((3, format!("Proxy {:?}: {reason}", self.id)));
+            }
+            let mut encoding_errors = Vec::new();
+            validate_single_proxy_listen_path_encoding(self, &mut encoding_errors);
+            if let Some(first) = encoding_errors.into_iter().next() {
+                return Some((4, first));
+            }
+        }
+        let mut stream_errors = Vec::new();
+        validate_single_stream_proxy_fields(self, &mut stream_errors);
+        stream_errors.into_iter().next().map(|first| (6, first))
     }
 
     fn validate_fields_inner(
