@@ -275,6 +275,46 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### Consistent hashing honours target weights (#8058)
+
+**Behaviour change.** `consistent_hashing` now sizes each target's share of
+the hash ring by its `weight` (see
+[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
+target got 150 ring points whatever its weight, so new keys were spread about
+evenly.
+
+**Who is affected.** Upstreams (or subsets / port overrides) whose effective
+algorithm is `consistent_hashing` and whose targets do not all have the same
+weight. That includes Gateway API routes with `sessionPersistence` and a
+weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
+target with `weight: 0`. Upstreams whose targets all share one weight build
+the same ring as 1.1.1 and see no change.
+
+**What changes on upgrade.**
+
+- New keys follow the configured weights: a 90/10 split now sends about 90% /
+  10% of new keys instead of about 50% / 50%.
+- Because the ring changes, some keys that hash (`hash_on: ip`,
+  `header:<name>`, or a `cookie:<name>` request without a valid session
+  token) map to a different target once, at the upgrade. Clients with a valid
+  sticky `cookie:<name>` session token stay on their bound target.
+- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
+  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
+  receives no new keys while any positive-weight candidate is eligible. It
+  keeps existing cookie sessions, and it still serves keys when every
+  positive-weight candidate is unhealthy.
+- Targets that share one `host:port` in the same upstream (for example two
+  `backendRefs` that resolve to one endpoint through different Services) now
+  each receive their share; on 1.1.1 the first such entry received every key.
+- Very uneven weights (beyond about 100:1) are approximated because each ring
+  is capped at 16,384 points (or 150 per positive-weight target, if larger).
+
+**How to prepare.** If an application depends on IP- or header-hashed
+affinity for unequal-weight upstreams, expect one remap at the upgrade, or
+set equal weights before upgrading and shift them afterwards. To keep a
+discovered endpoint in rotation for new keys, publish a positive weight for it
+instead of `0`.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
@@ -461,45 +501,42 @@ SSRF/scheme validation` instead of a repeated poll failure).
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
 
-### Consistent hashing honours target weights (#8058)
+### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
 
-**Behaviour change.** `consistent_hashing` now sizes each target's share of
-the hash ring by its `weight` (see
-[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
-target got 150 ring points whatever its weight, so new keys were spread about
-evenly.
+Not breaking. Three changes for data planes that serve Kubernetes Gateway API
+TLS listeners from a Kubernetes-controller control plane:
 
-**Who is affected.** Upstreams (or subsets / port overrides) whose effective
-algorithm is `consistent_hashing` and whose targets do not all have the same
-weight. That includes Gateway API routes with `sessionPersistence` and a
-weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
-target with `weight: 0`. Upstreams whose targets all share one weight build
-the same ring as 1.1.1 and see no change.
-
-**What changes on upgrade.**
-
-- New keys follow the configured weights: a 90/10 split now sends about 90% /
-  10% of new keys instead of about 50% / 50%.
-- Because the ring changes, some keys that hash (`hash_on: ip`,
-  `header:<name>`, or a `cookie:<name>` request without a valid session
-  token) map to a different target once, at the upgrade. Clients with a valid
-  sticky `cookie:<name>` session token stay on their bound target.
-- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
-  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
-  receives no new keys while any positive-weight candidate is eligible. It
-  keeps existing cookie sessions, and it still serves keys when every
-  positive-weight candidate is unhealthy.
-- Targets that share one `host:port` in the same upstream (for example two
-  `backendRefs` that resolve to one endpoint through different Services) now
-  each receive their share; on 1.1.1 the first such entry received every key.
-- Very uneven weights (beyond about 100:1) are approximated because each ring
-  is capped at 16,384 points (or 150 per positive-weight target, if larger).
-
-**How to prepare.** If an application depends on IP- or header-hashed
-affinity for unequal-weight upstreams, expect one remap at the upgrade, or
-set equal weights before upgrading and shift them afterwards. To keep a
-discovered endpoint in rotation for new keys, publish a positive weight for it
-instead of `0`.
+- **Chart RBAC.** The `ferrum-gateway` chart can now render the `get` grant a
+  data plane needs on its listener certificate Secrets:
+  `gatewayApi.secretReaderRbac.enabled=true` (mode `dp` only, off by default)
+  renders one `Role` and `RoleBinding` per `gatewayApi.secretReaderRbac.secrets`
+  entry. List the listener Secrets in each entry's `resourceNames`; an empty
+  list grants `get` on every Secret in that namespace. If you added this RBAC
+  by hand, you can keep it or move it to the chart; delete the hand-made objects
+  after the chart's are in place. The chart refuses the grant for the shared
+  `default` ServiceAccount, and an entry without a namespace while
+  `ferrumNamespace` is unset (it cannot see a `FERRUM_NAMESPACE` set through a
+  `ferrum.conf` or `extraEnv`).
+- **Withdrawn listeners are visible.** A data plane exports
+  `ferrum_frontend_tls_withdrawn_listeners{reason="retrying"|"invalid"}`, and
+  the chart's PrometheusRule adds `FerrumGatewayListenerCertificateWithdrawn`
+  (fires after 10 minutes above 0;
+  [runbook](runbooks/gateway.md#ferrumgatewaylistenercertificatewithdrawn)).
+  Gateway and listener status still report a withdrawn listener
+  `Programmed=True`: the control plane writes status, every control plane
+  replica writes the same status from the cluster objects it watches, and a
+  withdrawal belongs to one data plane pod.
+- **Retries continue while disconnected.** Background retries of a listener
+  withdrawn over a failed read used to stop when the data plane lost its
+  control plane and resume only with the next snapshot after it reconnected.
+  They now keep their schedule (about 2 seconds, backing off to once a minute)
+  while the data plane is disconnected, in the pause between connection
+  attempts, so a listener whose Secret becomes readable again recovers during
+  a control-plane outage.
+- **ConfigSync connection setup is bounded.** Establishing a connection to a
+  control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
+  so a control plane that stalls a handshake makes the data plane fail over
+  instead of waiting forever. No configuration change is needed.
 
 ## Upgrading to 1.1.1
 
@@ -1988,7 +2025,8 @@ What to check before upgrading:
   again. A certificate that is not valid yet is retried the same way. Material that was
   read but is invalid, expired or does not pair is not retried; it changes
   only with a new snapshot. Retries run while the data plane is connected to a
-  control plane. A background retry never
+  control plane (from the next release they also run while it is
+  disconnected; see #8061 above). A background retry never
   withdraws a serving listener over a failed read.
 - **Readiness.** A data plane becomes Ready once it applies a snapshot, even
   while a listener is withdrawn: one listener's unreadable Secret no longer
