@@ -645,7 +645,7 @@ fn custom_plugins_reporting_finalized_built_in_names_get_no_finalizer() {
 /// the registered type's built-in standing or decides nothing. A new lookup
 /// must go through `is_builtin_named` (or pair the name with standing the same
 /// way) and be listed here.
-const REPORTED_NAME_USES: [(&str, usize); 7] = [
+const REPORTED_NAME_USES: [(&str, usize); 8] = [
     // `is_builtin_named` itself.
     (
         "plugin.name() == name && crate::plugins::is_builtin_plugin(plugin.as_ref())",
@@ -675,6 +675,13 @@ const REPORTED_NAME_USES: [(&str, usize); 7] = [
     // (issue #6614). It only orders the chain; it grants no built-in standing
     // and keys no lookup.
     (".then_with(|| left.name().cmp(right.name()))", 2),
+    // `log_unprotected_custom_request_plugins` deduplicates its one-time
+    // warning per custom plugin (`!is_builtin_plugin` already proved it is
+    // custom); the name only keys the diagnostic map and grants no standing.
+    (
+        "let entry = warned.entry(plugin.name()).or_insert((false, false));",
+        1,
+    ),
 ];
 
 /// The byte offset of every `.name()` call in `source` outside comments and

@@ -29,7 +29,7 @@ use crate::scaffolding::ports::reserve_udp_port;
 fn header(name: &'static str, value: &str) -> (HeaderName, HeaderValue) {
     (
         HeaderName::from_static(name),
-        HeaderValue::from_str(value).expect("header value"),
+        HeaderValue::from_bytes(value.as_bytes()).expect("header value"),
     )
 }
 
@@ -136,7 +136,7 @@ fn host_that_is_not_one_usable_authority_keeps_the_path_only_target() {
 /// A scripted HTTP/3 backend answering `requests` requests on one connection,
 /// and a client TLS config trusting its CA.
 async fn authority_backend(requests: usize) -> (ScriptedH3Backend, u16, Arc<rustls::ClientConfig>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let ca = TestCa::new("h3-backend-authority").expect("test CA");
     let (cert, key) = ca.valid().expect("leaf cert");
@@ -162,13 +162,12 @@ async fn authority_backend(requests: usize) -> (ScriptedH3Backend, u16, Arc<rust
     for cert_der in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()).filter_map(|c| c.ok()) {
         roots.add(cert_der).expect("add CA cert");
     }
-    let mut client_tls = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .expect("TLS 1.3")
-    .with_root_certificates(roots)
-    .with_no_client_auth();
+    let mut client_tls =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .expect("TLS 1.3")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
     client_tls.alpn_protocols = vec![b"h3".to_vec()];
 
     (backend, port, Arc::new(client_tls))

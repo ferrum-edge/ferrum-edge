@@ -2832,9 +2832,7 @@ mod tests {
     /// not leave HTTP/3 up when that newer epoch reserved the UDP port.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn stale_quic_bind_is_fenced_after_udp_claim() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let (port, state, manager) = bind_manager_with_retry_state(|port| {
             let mut tls_https = port_scoped_config(port);
             tls_https
@@ -2916,7 +2914,7 @@ mod tests {
             config: crate::http3::config::Http3ServerConfig::default(),
             tls_policy: crate::tls::TlsPolicy {
                 protocol_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
-                crypto_provider: std::sync::Arc::new(rustls::crypto::ring::default_provider()),
+                crypto_provider: std::sync::Arc::new(crate::fips::ring_provider()),
                 prefer_server_cipher_order: true,
                 session_cache_size: 1024,
                 early_data_max_size: 0,
@@ -2935,9 +2933,7 @@ mod tests {
     /// would take H1/H2 offline and falsely report the port's TCP half down.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dead_quic_task_is_reaped_on_its_own_half_without_stopping_tcp() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let status = Arc::new(crate::proxy::gateway_listener_status::GatewayListenerStatus::new());
         let (port, manager) = bind_manager_with_retry(|port| {
             let mut config = port_scoped_config(port);
@@ -3081,9 +3077,7 @@ mod tests {
     /// lost race is reproduced instead of left to scheduler timing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dead_quic_task_rebind_waits_for_the_retired_socket_release() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let status = Arc::new(crate::proxy::gateway_listener_status::GatewayListenerStatus::new());
         let (port, manager) = bind_manager_with_retry(|port| {
             let mut config = port_scoped_config(port);
@@ -3209,9 +3203,7 @@ mod tests {
     /// active failure, and raw `bind_failures()` still reports the death.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dead_quic_task_failed_rebind_is_not_published_as_recovered() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let status = Arc::new(crate::proxy::gateway_listener_status::GatewayListenerStatus::new());
         let (port, manager) = bind_manager_with_retry(|port| {
             let mut config = port_scoped_config(port);
@@ -3429,9 +3421,7 @@ mod tests {
     /// reproduced instead of left to scheduler timing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_quic_bind_waits_for_an_in_process_udp_port_handoff() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         for attempt in 1..=MAX_PORT_BIND_ATTEMPTS {
             let Some(fixture) = manager_with_occupied_udp_port().await else {
                 continue;
@@ -3496,9 +3486,7 @@ mod tests {
     /// serving, and the pass returns instead of retrying indefinitely.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_quic_bind_reports_a_still_held_handoff_port_after_the_budget() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         for attempt in 1..=MAX_PORT_BIND_ATTEMPTS {
             let Some(fixture) = manager_with_occupied_udp_port().await else {
                 continue;
@@ -3561,9 +3549,7 @@ mod tests {
     /// `run` is spawned.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_stream_release_before_the_supervisor_starts_still_wakes_it() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         for attempt in 1..=MAX_PORT_BIND_ATTEMPTS {
             let Some(fixture) = manager_with_occupied_udp_port().await else {
                 continue;
@@ -3673,9 +3659,7 @@ mod tests {
     /// release instead of failing and waiting for the 30-second retry tick.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_udp_stream_claim_takes_over_a_live_quic_port() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let (port, state, manager) = bind_manager_with_retry_state(|port| {
             let state = udp_handoff_test_state(tls_listener_config(port, false));
             let manager = tls_h3_manager(state.clone());
@@ -3720,9 +3704,7 @@ mod tests {
     /// wait out the stream socket instead of reporting `BindFailed`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn withdrawing_a_udp_stream_claim_hands_the_port_back_to_quic() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::fips::ring_provider());
         let mut setup = None;
         for _ in 0..MAX_PORT_BIND_ATTEMPTS {
             let port = free_port().await;
@@ -3784,7 +3766,7 @@ mod tests {
         let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("read key");
         std::sync::Arc::new(
             rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::fips::ring_provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("versions")

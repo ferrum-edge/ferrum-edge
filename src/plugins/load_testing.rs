@@ -1856,7 +1856,7 @@ fn build_request(
     let method = reqwest::Method::from_bytes(method.as_bytes()).map_err(|_| ())?;
     let mut req = client.request(method, url);
     for (k, v) in headers {
-        req = req.header(k.as_str(), v.as_str());
+        req = req.header(k.as_str(), v.as_bytes());
     }
     Ok(crate::proxy::hop_limit::stamp_plugin_call_proxy_hops(
         req, proxy_hops,

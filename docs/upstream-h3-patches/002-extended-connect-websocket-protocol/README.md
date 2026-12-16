@@ -1,62 +1,54 @@
-# Patch 002 — h3 Extended CONNECT `:protocol = websocket`
+# Patch 002 — h3 case-insensitive Extended CONNECT `:protocol` tokens
 
 ## Status
 
 | Field | Value |
 |---|---|
-| Patch ID | 002-extended-connect-websocket-protocol |
+| Patch ID | 002-extended-connect-websocket-protocol (directory name kept from the original `:protocol = websocket` patch) |
 | Target crate | `h3` |
-| Target version | 0.0.8 — the vendored crate at `vendor/h3-0.0.8-ferrum-patched` is the supported, verified target. Forward-porting to master is **unverified**: inspected fork master `704b37a2e82cf4c8de379ec779dbc2a23bfcb9a1` already exposes `Protocol::WEBSOCKET` (and CONNECT-IP) while retaining the plain `InvalidProtocol`, so a master rebase needs separate review before this patch is applied there |
-| State | **Applied via vendored crate at `vendor/h3-0.0.8-ferrum-patched`** |
+| Target version | 0.0.9 — the vendored crate at `vendor/h3-0.0.9-ferrum-patched` |
+| State | **Applied via vendored crate at `vendor/h3-0.0.9-ferrum-patched`** |
 | Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
 | Upstream PR | _Deliberate fork — unfiled upstream; no published fork ref yet (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
-| Tracks | Ferrum Edge RFC 9220 (WebSocket-over-HTTP/3 Extended CONNECT) support |
+| Tracks | Ferrum Edge RFC 9220 (WebSocket-over-HTTP/3) and RFC 9298 (CONNECT-UDP) Extended CONNECT |
 
-## Why this directory exists
+## History: what h3 0.0.9 absorbed
 
-`h3` 0.0.8 already implements the wire-level machinery for HTTP/3 Extended
-CONNECT (RFC 9220 mirrors RFC 8441 § 4):
+On h3 0.0.8 this patch added the `websocket` value to `h3::ext::Protocol`
+(as `Protocol::WEB_SOCKET`). Without it, `:protocol = websocket` was refused at
+the HEADERS layer and RFC 9220 could not be reached. h3 0.0.9 ships that value
+upstream as `Protocol::WEBSOCKET`, alongside `CONNECT_IP`. Ferrum now uses the
+upstream constant, so the variant half of this patch is retired.
 
-- The server settings frame advertises `SETTINGS_ENABLE_CONNECT_PROTOCOL`
-  when `Builder::enable_extended_connect(true)` is called
-  (`src/config.rs`).
-- The HEADERS-frame decoder accepts the `:protocol` pseudo-header on
-  `CONNECT` requests and surfaces it as a `Protocol` extension on the
-  `http::Request` (`src/proto/headers.rs`, `src/server/request.rs`).
-- `RequestStream::recv_data` / `send_data` allow full-duplex DATA framing
-  on the CONNECT stream so an application can carry WebSocket frame
-  bytes over QUIC.
+## Why the patch still exists
 
-The one gap: the `Protocol` type only knows two values, `"webtransport"`
-and `"connect-udp"`. Its `FromStr` impl returns `InvalidProtocol` for
-anything else, and `proto/headers.rs::try_value` turns that into a
-`HeaderError::invalid_value`, so an incoming request with
-`:protocol = "websocket"` is rejected at the HEADERS-frame layer before
-the application ever sees it. That makes RFC 9220 unreachable from
-application code on stock `h3` 0.0.8.
+h3 0.0.9's `Protocol::from_str` matches tokens byte-exactly
+(`"websocket" => …`). `proto/headers.rs::try_value` turns a mismatch into
+`HeaderError::invalid_value`, and the request stream is reset with
+`H3_MESSAGE_ERROR` before the application ever sees the request. So
+`:protocol = WebSocket` or `:protocol = CONNECT-UDP` is refused as malformed.
 
-This patch adds `Protocol::WEB_SOCKET` (the third standardized value)
-and parses registered protocol tokens ASCII-case-insensitively, following
-the shape of the existing `WEB_TRANSPORT` / `CONNECT_UDP` constants
-without API breaking changes. Once the upstream issue + PR land and a
-registry release contains the variant, we retire the vendored crate per
-the "Retirement" section below.
+`:protocol` values are HTTP Upgrade Token Registry entries (RFC 8441 §4,
+RFC 9220 §3). RFC 9110 §7.8 says a protocol-name token is case-insensitive and
+recipients SHOULD compare it case-insensitively. Ferrum's HTTP/2 frontend
+already accepts the mixed-case token, so exact matching on HTTP/3 alone would
+be a protocol-parity regression.
+
+The remaining patch is a single function. `Protocol::from_str` compares each
+registered token (`webtransport`, `connect-udp`, `connect-ip`, `websocket`)
+with `eq_ignore_ascii_case` and yields the canonical constant, so the
+application always sees the lowercase token from `as_str()`. Unknown tokens
+are still refused exactly as upstream refuses them.
 
 ## Files
 
 | File | Purpose |
 |---|---|
-| `issue.md` | Bug report for hyperium/h3. Paste into a new GitHub issue verbatim. |
-| `pr-description.md` | PR description for the fix. Submit alongside the patch. |
-| `h3-ext-rs.patch` | Unified diff against `h3` 0.0.8 (`h3/src/ext.rs`), regenerated from the vendored crate so its tests use the vendored `match`-based parse helper (`InvalidProtocol` has no `Debug`, so `.expect()`/`.unwrap()` do not compile). Forward-port to master is unverified (see Status). |
+| `issue.md` | Bug report for hyperium/h3 (case-sensitive `:protocol` parsing). |
+| `pr-description.md` | PR description for the fix. |
+| `h3-ext-rs.patch` | Unified diff against stock `h3` 0.0.9 (`h3/src/ext.rs`), the first patch in the ordered 002–005 stack. Its tests use a `match`-based parse helper because `InvalidProtocol` has no `Debug`. |
 
 ## Hand-off — how to file the upstream issue + PR
-
-The patch is currently shipped via the vendored crate at
-`vendor/h3-0.0.8-ferrum-patched/` and wired in via `[patch.crates-io]`
-in the workspace `Cargo.toml`. The artifacts in this directory exist so
-we can submit the same fix upstream and ultimately retire the vendor
-copy. To file the upstream work:
 
 1. **Open the issue.** GitHub → hyperium/h3 → New issue → paste `issue.md`. Capture the issue number.
 2. **Update `pr-description.md`** — replace the `Fixes #NNN` placeholder with the real number.
@@ -64,81 +56,59 @@ copy. To file the upstream work:
    ```bash
    git clone https://github.com/jeremyjpj0916/h3.git
    cd h3
-   git checkout -b feat/extended-connect-websocket-protocol
-
+   git checkout -b fix/protocol-token-case-insensitive
    git apply <ferrum-edge>/docs/upstream-h3-patches/002-extended-connect-websocket-protocol/h3-ext-rs.patch
-
-   cargo test -p h3
-
-   git add -A
-   git commit -F <ferrum-edge>/docs/upstream-h3-patches/002-extended-connect-websocket-protocol/pr-description.md
-   git push origin feat/extended-connect-websocket-protocol
+   cargo test -p h3 ext::tests
+   git commit -am "ext: parse :protocol tokens case-insensitively"
+   git push origin fix/protocol-token-case-insensitive
    ```
-4. **Open the PR** at https://github.com/hyperium/h3/compare/master...jeremyjpj0916:feat/extended-connect-websocket-protocol — paste `pr-description.md` as the body. Link the issue.
-5. **Update this README** with the issue + PR numbers under "Status" so future readers can find them.
+4. **Open the PR** with `pr-description.md` as the body and link the issue.
+5. **Update this README**, `docs/vendored-patch-lifecycle.json`, and the
+   `docs/dependency-policy.md` inventory row with the issue and PR numbers.
 
-## Ferrum consumers of the patched `:protocol` decoding
+## Ferrum consumers of `:protocol` decoding
 
-Two frontend profiles now read the `Protocol` extension this patch makes
-reachable, so a retirement must keep both working:
+Two frontend profiles read the `Protocol` extension, so a retirement must keep
+both working:
 
-- **RFC 9220 WebSocket** (`src/http3/websocket.rs`) — the value this patch
-  adds, `Protocol::WEB_SOCKET`.
-- **RFC 9298 CONNECT-UDP** (`src/http3/connect_udp.rs`, issue #3282) — uses
-  the *stock* `Protocol::CONNECT_UDP` constant, so it does not depend on the
-  patch's new variant. It does depend on the surrounding stock behavior this
-  README documents: `:protocol` surfacing as an `http::Request` extension,
-  and an unregistered token being refused at the HEADERS-frame layer with
-  `H3_MESSAGE_ERROR`. Ferrum treats that refusal as the fail-closed path for
-  unknown Extended CONNECT protocols, so a retirement (or an upstream change
-  that starts surfacing unknown `:protocol` tokens to applications) must be
-  re-checked against
+- **RFC 9220 WebSocket** (`src/http3/websocket.rs`, H3 dispatch in
+  `src/http3/server.rs`): `Protocol::WEBSOCKET`.
+- **RFC 9298 CONNECT-UDP** (`src/http3/connect_udp.rs`, issue #3282):
+  `Protocol::CONNECT_UDP`. It also depends on an unregistered token being
+  refused at the HEADERS layer with `H3_MESSAGE_ERROR`. Ferrum treats that
+  refusal as the fail-closed path for unknown Extended CONNECT protocols. A
+  retirement, or an upstream change that starts surfacing unknown `:protocol`
+  tokens to applications, must therefore be re-checked against
   `tests/unit/gateway_core/http3_connect_udp_tests.rs` and
   `tests/functional/functional_http3_connect_udp_test.rs`.
 
-The vendored copy itself is unchanged by #3282 — no new patch hunks, no
-`vendor/VENDOR_INTEGRITY.sha256` movement.
+## Retirement — when upstream parses tokens case-insensitively
 
-## Retirement — when upstream merges
-
-Once `hyperium/h3` releases a version with the variant:
-
-1. **Update the registry floor.** Bump `h3 = "X.Y.Z"` in `Cargo.toml`
-   `[dependencies]` to the version that includes the variant.
-2. **Drop the vendored crate** — but ONLY if patches 001, 003, 004, and 005
-   have also been retired and the vendored copy contains no other Ferrum-only
-   changes:
-   - Remove the `h3 = { path = "vendor/h3-0.0.8-ferrum-patched" }` line
+1. **Update the registry floor.** Bump `h3 = "X.Y.Z"` in `Cargo.toml` to the
+   release whose `Protocol::from_str` matches ASCII-case-insensitively.
+2. **Drop the vendored crate** — but ONLY if patches 003, 004, and 005 have
+   also been retired (co-retirement group `h3-all`):
+   - Remove the `h3 = { path = "vendor/h3-0.0.9-ferrum-patched" }` line
      from the `[patch.crates-io]` block in `Cargo.toml` and its mirrors in
      `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`, and
      regenerate the three lockfiles before deleting the vendor copy.
-   - `git rm -r vendor/h3-0.0.8-ferrum-patched`.
-   - `cargo build` — confirm we're now pulling `h3` from crates.io.
-   - Run `tests/unit/gateway_core/http3_websocket_tests.rs`. It calls
-     `h3::ext::Protocol::WEB_SOCKET` directly and fails to compile if the
-     registry release doesn't include the variant under the same name.
-3. **Leave the gateway code in place** — the WebSocket-over-HTTP/3
-   handler in `src/http3/websocket.rs` doesn't depend on this patch
-   structurally, only on the `Protocol::WEB_SOCKET` symbol it adds.
+   - `git rm -r vendor/h3-0.0.9-ferrum-patched`.
+3. **Keep the Ferrum tests green:**
+   `tests/unit/gateway_core/http3_websocket_tests.rs` (including
+   `h3_protocol_connect_udp_parses_from_str_case_insensitive` and the
+   mixed-case WebSocket case) and the HTTP/3 Extended CONNECT cases in
+   `tests/functional/functional_websocket_test.rs`.
 4. **Move this directory** to
    `docs/upstream-h3-patches/_retired/002-extended-connect-websocket-protocol/`
    with a `STATUS.md` noting the merge commit and registry version.
 
-## Changing the patch design before submission
+## Alternatives considered
 
-If a reviewer wants a different API shape, two alternatives were
-considered and rejected:
-
-- **`Protocol::Other(Cow<'static, str>)`** — fully extensible, but
-  expands the public enum and forces every existing match arm in
-  downstream crates to add a wildcard. Larger surface area for a
-  single-variant addition.
-- **Make `Protocol` opaque + add `Protocol::from_str_unchecked`** —
-  bypasses the registry-of-known-values model, but reframes
-  `InvalidProtocol` as advisory rather than authoritative. Out of scope
-  for adding one IANA-registered value.
-
-The chosen shape — add `WEB_SOCKET` as a new const alongside the existing
-`WEB_TRANSPORT` / `CONNECT_UDP` — is the smallest possible change that
-unblocks RFC 9220 implementations without touching API surface for
-existing callers.
+- **Take upstream's exact match and drop the patch.** This is the smaller
+  vendor diff. But a client sending `:protocol = WebSocket`, which RFC 9110
+  §7.8 allows, would get a stream reset on HTTP/3 while the same request
+  succeeds on HTTP/2. Rejected: protocol correctness and frontend parity come
+  before a one-function vendor delta.
+- **Lowercase the token in Ferrum before parsing.** Impossible: h3 parses
+  `:protocol` inside the HEADERS decoder and refuses the request before
+  Ferrum sees it.

@@ -59,17 +59,16 @@ impl Fixture {
             .expect("leaf params")
             .signed_by(&leaf_key, &issuer)
             .expect("leaf cert");
-        let mut server = rustls::ServerConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_protocol_versions(&[version])
-        .expect("protocol version")
-        .with_no_client_auth()
-        .with_single_cert(
-            vec![leaf.der().clone()],
-            PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
-        )
-        .expect("server config");
+        let mut server =
+            rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+                .with_protocol_versions(&[version])
+                .expect("protocol version")
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![leaf.der().clone()],
+                    PrivatePkcs8KeyDer::from(leaf_key.serialize_der()).into(),
+                )
+                .expect("server config");
         if tickets {
             server.ticketer = rustls::crypto::ring::Ticketer::new().expect("ticket producer");
         }
@@ -141,7 +140,7 @@ impl Fixture {
         }
         let policy = TlsPolicy {
             protocol_versions: vec![version],
-            crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+            crypto_provider: Arc::new(crate::ring_provider::provider()),
             prefer_server_cipher_order: false,
             session_cache_size: 123,
             early_data_max_size: 0,
@@ -394,7 +393,7 @@ fn assert_resumes(fixture: &Fixture, config: Arc<rustls::ClientConfig>, clock: &
 #[test]
 fn cached_crl_enforcing_plugin_clients_reverify_expiry_on_reconnect() {
     // `tcp_logging` and `ws_logging` build through the process default provider.
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     for surface in CRL_ENFORCING_PLUGIN_SURFACES {
         for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
             for tickets in [false, true] {
@@ -409,7 +408,7 @@ fn cached_crl_enforcing_plugin_clients_reverify_expiry_on_reconnect() {
 
 #[test]
 fn plugin_clients_without_enforced_crls_keep_resumption() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     for version in [&rustls::version::TLS12, &rustls::version::TLS13] {
         let fixture = Fixture::new(version, true);
         let crls = fixture.crl(true);

@@ -948,7 +948,7 @@ mod negotiate_accept_tests {
         let mut h = hyper::HeaderMap::new();
         h.insert(
             "accept",
-            hyper::header::HeaderValue::from_str(accept).unwrap(),
+            crate::util::http_headers::header_value_from_text(accept).unwrap(),
         );
         h
     }
@@ -3479,11 +3479,11 @@ pub(crate) async fn exercise_spec_content_response_limits_for_test() -> Result<(
 
     let make_headers = |accept: &str, inm: Option<&str>| -> hyper::HeaderMap {
         let mut h = hyper::HeaderMap::new();
-        if let Ok(v) = hyper::header::HeaderValue::from_str(accept) {
+        if let Ok(v) = crate::util::http_headers::header_value_from_text(accept) {
             h.insert(hyper::header::ACCEPT, v);
         }
         if let Some(inm) = inm
-            && let Ok(v) = hyper::header::HeaderValue::from_str(inm)
+            && let Ok(v) = crate::util::http_headers::header_value_from_text(inm)
         {
             h.insert(hyper::header::IF_NONE_MATCH, v);
         }
@@ -4114,11 +4114,11 @@ pub(crate) fn check_spec_read_preflight_for_test(
         uncompressed_size,
     };
     let mut headers = hyper::HeaderMap::new();
-    if let Ok(val) = hyper::header::HeaderValue::from_str(accept) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(accept) {
         headers.insert(hyper::header::ACCEPT, val);
     }
     let check_inm = if let Some(inm) = if_none_match {
-        if let Ok(val) = hyper::header::HeaderValue::from_str(inm) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(inm) {
             headers.insert(hyper::header::IF_NONE_MATCH, val);
         }
         true
@@ -4675,7 +4675,9 @@ pub async fn handle_post_api_spec(
     // inject the `Location` header. This keeps body-serialisation and header
     // policy consistent with every other JSON response in this module.
     let mut resp = json_resp(StatusCode::CREATED, &resp_body);
-    if let Ok(hv) = hyper::header::HeaderValue::from_str(&format!("/api-specs/{}", spec_id)) {
+    if let Ok(hv) =
+        crate::util::http_headers::header_value_from_text(&format!("/api-specs/{}", spec_id))
+    {
         resp.headers_mut().insert("Location", hv);
     }
     Ok(state

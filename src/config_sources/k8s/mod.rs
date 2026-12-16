@@ -12,6 +12,7 @@ mod gateway_class;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
+pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
 pub mod udp_amplification_policy;
@@ -1849,6 +1850,36 @@ impl K8sAccumulator {
             .insert(proxy_key, attachments);
     }
 
+    /// Add `(parentRef, listener)` claims one route proxy serves without
+    /// having been built for them: hostnamed listeners sharing the slot of the
+    /// route's catch-all proxy (issue #7845). Call after
+    /// [`Self::record_gateway_api_route_proxy_attachments`] for the same proxy.
+    pub(crate) fn record_gateway_api_covered_route_proxy_attachments(
+        &mut self,
+        proxy_key: &NamespacedResourceId,
+        route: &K8sObject,
+        covered: &[(String, GatewayApiListenerKey)],
+    ) {
+        if covered.is_empty() {
+            return;
+        }
+        let route_key = K8sResourceKey::from_object(route);
+        let attachments = self
+            .gateway_api_route_proxy_attachments
+            .entry(proxy_key.clone())
+            .or_default();
+        for (parent_ref, listener) in covered {
+            let attachment = GatewayApiRouteAttachment {
+                route: route_key.clone(),
+                parent_ref: parent_ref.clone(),
+                listener: Some(listener.clone()),
+            };
+            if !attachments.contains(&attachment) {
+                attachments.push(attachment);
+            }
+        }
+    }
+
     /// Claim a route proxy id for `route`. `false` when a different route
     /// object already derived the same `(namespace, id)`.
     pub(crate) fn claim_gateway_api_route_proxy(
@@ -2308,6 +2339,22 @@ pub(crate) fn translate_k8s_objects_with_filter<F>(
 where
     F: Fn(&K8sObject) -> bool,
 {
+    translate_k8s_objects_pass(objects, options, include, &mut Vec::new())
+}
+
+/// One translation pass. When the route-table admission pass refuses several
+/// route objects, the first is returned as the error and the rest land in
+/// `further_refusals`, so the skip-collecting loop can exclude them all before
+/// it retranslates (issue #8052) instead of retranslating once per refusal.
+fn translate_k8s_objects_pass<F>(
+    objects: &[K8sObject],
+    options: K8sTranslationOptions,
+    include: F,
+    further_refusals: &mut Vec<K8sTranslateError>,
+) -> Result<K8sTranslation, K8sTranslateError>
+where
+    F: Fn(&K8sObject) -> bool,
+{
     // Borrow included objects in place. Each `K8sObject` carries arbitrary-size
     // `spec`/`status` JSON; deep-cloning the filtered set once per translate
     // (and historically once per status object) dominated large-cluster
@@ -2315,6 +2362,20 @@ where
     let included_objects: Vec<&K8sObject> =
         objects.iter().filter(|object| include(object)).collect();
     let mut acc = K8sAccumulator::new(options);
+
+    // A namespace stays observed while any in-scope object lives there, even
+    // one this pass excludes (a refused object being retranslated without).
+    // Otherwise refusing the only object of a namespace would also withdraw
+    // every public VirtualService L4 route projected into it, including the
+    // older route that won the conflict (issue #8052).
+    for object in objects {
+        if object.kind != "Namespace"
+            && object.kind != "GatewayClass"
+            && includes_object_namespace(&acc.options, object)
+        {
+            observe_object_namespace(&mut acc, object);
+        }
+    }
 
     for object in &included_objects {
         if object.kind == "Namespace" {
@@ -2558,6 +2619,20 @@ where
     // host-overlap rule so no overlapping pair can reach a data plane.
     gateway_api::refuse_overlapping_route_table_proxies(&mut acc, &included_objects);
 
+    // Then hold every namespace's translated proxies to the data plane's own
+    // route-table validators (issue #8052). Two VirtualServices sharing a
+    // host and path, two stream routes on one port, or any other pair the
+    // data plane would refuse as a whole snapshot refuses the newer route
+    // object here instead, so the published snapshot stays one every data
+    // plane of the namespace accepts.
+    let mut refusals =
+        route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
+            .into_iter();
+    if let Some(first) = refusals.next() {
+        further_refusals.extend(refusals);
+        return Err(first);
+    }
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from
@@ -2635,6 +2710,42 @@ impl SkippedObjectIdentities {
     }
 }
 
+/// The skip key of the object a translation error names, preferring an object
+/// that is not already skipped so an exact-version sibling can still be
+/// identified after its peer was filtered out (#2397).
+fn skipped_object_key(
+    objects: &[K8sObject],
+    skipped_identities: &SkippedObjectIdentities,
+    error: &K8sTranslateError,
+) -> K8sResourceKey {
+    objects
+        .iter()
+        .find(|object| {
+            if skipped_identities.contains_object(object) {
+                return false;
+            }
+            match error {
+                K8sTranslateError::Unsupported(resource) => {
+                    object.kind == resource.kind
+                        && object.metadata.namespace == resource.namespace
+                        && object.metadata.name == resource.name
+                }
+                K8sTranslateError::InvalidResource {
+                    kind,
+                    namespace,
+                    name,
+                    ..
+                } => {
+                    object.kind == *kind
+                        && object.metadata.namespace == *namespace
+                        && object.metadata.name == *name
+                }
+            }
+        })
+        .map(K8sResourceKey::from_object)
+        .unwrap_or_else(|| K8sResourceKey::from_error(error))
+}
+
 /// Translate the snapshot while collecting per-object failures that were
 /// skipped so a later object could succeed.
 ///
@@ -2654,9 +2765,20 @@ pub fn translate_k8s_objects_collecting_skips(
     let mut skipped_identities = SkippedObjectIdentities::new();
 
     loop {
-        let translation = translate_k8s_objects_with_filter(objects, options.clone(), |object| {
-            !skipped_identities.contains_object(object)
-        });
+        let mut further_refusals = Vec::new();
+        let translation = translate_k8s_objects_pass(
+            objects,
+            options.clone(),
+            |object| !skipped_identities.contains_object(object),
+            &mut further_refusals,
+        );
+        // Route objects refused together with the returned error (issue
+        // #8052). Each names an included object, so its key is new.
+        for refusal in further_refusals {
+            let key = skipped_object_key(objects, &skipped_identities, &refusal);
+            skipped_identities.insert_key(&key);
+            skipped.entry(key).or_insert(refusal);
+        }
 
         match translation {
             Ok(mut translation) => {
@@ -2664,35 +2786,7 @@ pub fn translate_k8s_objects_collecting_skips(
                 return Some((translation, skipped));
             }
             Err(error) => {
-                let key = objects
-                    .iter()
-                    .find(|object| {
-                        // Prefer an object that is not already skipped so an
-                        // exact-version sibling can still be identified after
-                        // its peer was filtered out (#2397).
-                        if skipped_identities.contains_object(object) {
-                            return false;
-                        }
-                        match &error {
-                            K8sTranslateError::Unsupported(resource) => {
-                                object.kind == resource.kind
-                                    && object.metadata.namespace == resource.namespace
-                                    && object.metadata.name == resource.name
-                            }
-                            K8sTranslateError::InvalidResource {
-                                kind,
-                                namespace,
-                                name,
-                                ..
-                            } => {
-                                object.kind == *kind
-                                    && object.metadata.namespace == *namespace
-                                    && object.metadata.name == *name
-                            }
-                        }
-                    })
-                    .map(K8sResourceKey::from_object)
-                    .unwrap_or_else(|| K8sResourceKey::from_error(&error));
+                let key = skipped_object_key(objects, &skipped_identities, &error);
                 skipped_identities.insert_key(&key);
                 if skipped.insert(key, error).is_some() {
                     return None;

@@ -726,7 +726,7 @@ fn rejects_content_length_overflowing_usize() {
     let overflowing = format!("{}0", usize::MAX);
     headers.insert(
         "content-length",
-        HeaderValue::from_str(&overflowing).unwrap(),
+        HeaderValue::from_bytes(overflowing.as_bytes()).unwrap(),
     );
     let result = check_protocol(&headers, hyper::Version::HTTP_11);
     assert!(result.is_some());
@@ -1557,7 +1557,7 @@ fn headers_with_authorization(values: &[&str]) -> hyper::HeaderMap {
     for value in values {
         headers.append(
             hyper::header::AUTHORIZATION,
-            HeaderValue::from_str(value).expect("authorization value"),
+            HeaderValue::from_bytes(value.as_bytes()).expect("authorization value"),
         );
     }
     headers
@@ -1670,7 +1670,7 @@ fn headers_with_content_type(values: &[&str]) -> hyper::HeaderMap {
     for value in values {
         headers.append(
             hyper::header::CONTENT_TYPE,
-            HeaderValue::from_str(value).expect("content-type value"),
+            HeaderValue::from_bytes(value.as_bytes()).expect("content-type value"),
         );
     }
     headers

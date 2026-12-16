@@ -94,6 +94,25 @@ pub fn sanitize_interface_name(value: impl Display) -> String {
     sanitize_startup_scalar(rendered)
 }
 
+/// Log a plugin name as is when it has a safe identifier shape (1–128 bytes of
+/// `[A-Za-z0-9_-]`, starting with ASCII alphanumeric or `_`), and withhold
+/// anything else through [`sanitize_startup_scalar`].
+pub fn sanitize_plugin_identifier(value: impl Display) -> String {
+    let rendered = value.to_string();
+    let shaped = (1..=128).contains(&rendered.len())
+        && rendered
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && rendered
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if shaped && !contains_registered_secret(&rendered) {
+        return rendered;
+    }
+    sanitize_startup_scalar(rendered)
+}
+
 /// [`sanitize_k8s_identifier`] for a value read from configuration variable
 /// `env_key` (for example the node name). Withholds it whenever that variable
 /// was resolved from an external secret, so no part of a secret-sourced value is

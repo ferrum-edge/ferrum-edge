@@ -6287,7 +6287,7 @@ fn is_media_type_or_range(base: &str) -> bool {
 }
 
 fn validate_concrete_media_type(value: &str, path: &str) -> Result<(), String> {
-    if value.parse::<http::HeaderValue>().is_err() {
+    if crate::util::http_headers::header_value_from_text(value).is_err() {
         return Err(format!(
             "{ERROR_PREFIX}`{path}` must be a valid HTTP header value"
         ));

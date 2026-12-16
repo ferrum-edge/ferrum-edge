@@ -2259,9 +2259,11 @@ impl MeshMtlsConnectionPool {
         //   No pod identity is pinned (the gateway LB-picks the workload). NOT
         //   unverified, and NOT any-federated.
         // The verifier refuses a chain once an enforced CRL passes its
-        // `nextUpdate`, so the CRL set's earliest expiry bounds the pooled
-        // session as much as either leaf does.
-        let crl_not_after = crate::proxy::hbone_pool::crl_list_not_after(&crls);
+        // `nextUpdate`, so the expiry of every CRL that could be enforced for
+        // the peer chain bounds the pooled session as much as either leaf does
+        // (issue #8054).
+        let crl_index = crate::proxy::hbone_pool::crl_deadline_index(&crls);
+        let dial_started_unix_secs = crate::proxy::hbone_pool::unix_secs();
         let tls_config = build_spiffe_outbound_config(
             self.gateway_svid.clone(),
             expected_peer.cloned(),
@@ -2301,6 +2303,7 @@ impl MeshMtlsConnectionPool {
             // its clone, so only an established connection keeps the slot.
             let conn_slot = conn_slot.clone();
             let trust_registry = trust_registry.clone();
+            let crl_index = std::sync::Arc::clone(&crl_index);
             async move {
                 let tcp = crate::socket_opts::connect_with_socket_opts(sock_addr)
                     .await
@@ -2338,15 +2341,12 @@ impl MeshMtlsConnectionPool {
                 // The verified peer leaf's `notAfter`, folded with the
                 // gateway's own and the CRL bound: past it the pool never
                 // hands this connection to a new request.
-                let peer_not_after = tls_stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|chain| chain.first())
-                    .map(|leaf| crate::proxy::hbone_pool::leaf_not_after_unix_secs(leaf.as_ref()))
-                    .unwrap_or(0);
-                let credential_not_after =
-                    peer_not_after.min(gateway_not_after).min(crl_not_after);
+                let credential_not_after = crate::proxy::hbone_pool::pooled_credential_not_after(
+                    tls_stream.get_ref().1.peer_certificates(),
+                    gateway_not_after,
+                    &crl_index,
+                    dial_started_unix_secs,
+                );
 
                 // The shared builder every H2 pool family uses: the DR stream
                 // cap this pool keys on bounds outbound streams from the first

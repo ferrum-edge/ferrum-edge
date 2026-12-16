@@ -143,6 +143,7 @@ fn mesh_slice_is_per_namespace_and_policy_scoped() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         waypoint_name: None,
     };
     let slice = MeshSlice::from_gateway_config(&gateway_config(), request);
@@ -282,6 +283,7 @@ fn service_entry_workload_selector_does_not_hide_visible_entry() {
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         waypoint_name: None,
     };
 
@@ -583,6 +585,7 @@ fn slice_with_extension_configs(configs: Vec<MeshExtensionConfig>) -> MeshSlice 
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         waypoint_name: None,
     };
     let config = GatewayConfig {

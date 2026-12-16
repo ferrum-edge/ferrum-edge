@@ -1560,7 +1560,7 @@ pub(crate) fn build_plain_request_builder(
                 host_sent = true;
                 if proxy.preserve_host_header {
                     let preserved = original_host_header.unwrap_or(v.as_str());
-                    req_builder = req_builder.header("Host", preserved);
+                    req_builder = req_builder.header("Host", preserved.as_bytes());
                 } else {
                     // The selected target's FULL authority, default port
                     // omitted, exactly as proxy core's reqwest dispatch and
@@ -1573,20 +1573,22 @@ pub(crate) fn build_plain_request_builder(
                         effective_port,
                         Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             // RFC 8470 §5.2: strip any client-supplied `Early-Data` header
             // — only the gateway is permitted to set it on a forwarded
             // request, and only when the inbound request actually arrived
             // over TLS 1.3 0-RTT. See the matching strip in
-            // `build_h3_backend_headers` (native H3 backend path).
-            _ if k.as_str() == "early-data" => {}
+            // `build_h3_backend_headers` (native H3 backend path). Every
+            // spelling a backend reads as `Early-Data` (`early_data`,
+            // `Early_Data`) goes too (issue #8053).
+            _ if crate::proxy::headers::is_early_data_request_header(k.as_str()) => {}
             _ if should_skip_cross_protocol_backend_header(k.as_str()) => {}
             _ if is_untrusted_real_ip_header(k.as_str(), peer_trusted) => {}
             "grpc-timeout" if remaining_grpc_timeout.is_some() => {}
             _ => {
-                req_builder = req_builder.header(k, v);
+                req_builder = req_builder.header(k, v.as_bytes());
             }
         }
     }
@@ -1605,7 +1607,7 @@ pub(crate) fn build_plain_request_builder(
             effective_port,
             Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     let xff_val = crate::proxy::build_xff_value_cow(
@@ -1615,18 +1617,19 @@ pub(crate) fn build_plain_request_builder(
         &state.trusted_proxies,
     );
     let request_scheme = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", request_scheme);
     if let Some(host) = original_host_header {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     if let Some(ref via) = state.via_header_http3 {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header),
+            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header)
+                .into_bytes(),
         );
     }
     // RFC 8470 §5.2: signal to the origin that this request was carried
@@ -7908,17 +7911,29 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
     let owned_grpc_web_response_content_type =
         crate::plugins::grpc_web::retained_response_content_type(ctx).map(str::to_owned);
     let grpc_web_response_content_type = owned_grpc_web_response_content_type.as_deref();
-    let (response_replaced, _) = crate::proxy::transform_buffered_response_body_with_deadline(
-        plugins,
-        ctx,
-        crate::proxy::buffered_response_representation_origin(response_body_rejected),
-        response_status,
-        response_headers,
-        response_body,
-        grpc_web_response_content_type,
-        initial_response_header_policy_plugins,
-    )
-    .await;
+    let (response_replaced, body_transformed) =
+        crate::proxy::transform_buffered_response_body_with_deadline(
+            plugins,
+            ctx,
+            crate::proxy::buffered_response_representation_origin(response_body_rejected),
+            response_status,
+            response_headers,
+            response_body,
+            grpc_web_response_content_type,
+            initial_response_header_policy_plugins,
+        )
+        .await;
+    if response_body_rejected && !response_replaced && body_transformed {
+        // A response-body transform rewrote an earlier `on_response_body`
+        // rejection without installing a gateway terminal: re-derive the
+        // logged `grpc_status` from the final transformed rejection (#7811).
+        crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
+        crate::proxy::record_final_rejection_grpc_status(
+            &mut ctx.metadata,
+            response_headers,
+            response_body,
+        );
+    }
     response_body_rejected |= response_replaced;
 
     if !response_body_rejected && !charged_backend_deadline_terminal {
@@ -7988,7 +8003,7 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
 /// is a `HashMap<String, String>` so we use `.get()` on the lowercase literal
 /// (single string compare, no alloc). Forwarding header *insertion* below uses
 /// the pre-interned constants to skip the name-parse on the hot path.
-fn build_h3_grpc_backend_headers(
+pub(crate) fn build_h3_grpc_backend_headers(
     state: &ProxyState,
     proxy_headers: &HashMap<String, String>,
     client_ip: &str,
@@ -8013,13 +8028,14 @@ fn build_h3_grpc_backend_headers(
         // RFC 8470 §5.2: `Early-Data` is set by the intermediary that
         // forwarded the request over 0-RTT, never by the originating
         // client. Strip any client-supplied value and let the
-        // `is_early_data` injection below produce the canonical form.
-        if k.as_str() == "early-data" {
+        // `is_early_data` injection below produce the canonical form. Every
+        // spelling a backend reads as `Early-Data` goes too (issue #8053).
+        if crate::proxy::headers::is_early_data_request_header(k.as_str()) {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             hmap.append(name, val);
         }
@@ -8030,7 +8046,7 @@ fn build_h3_grpc_backend_headers(
         xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(val) = HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         hmap.insert("x-forwarded-for", val);
     }
     let request_scheme = if request_is_secure { "https" } else { "http" };
@@ -8039,19 +8055,19 @@ fn build_h3_grpc_backend_headers(
         HeaderValue::from_static(request_scheme),
     );
     if let Some(host) = original_host_header
-        && let Ok(val) = HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         hmap.insert("x-forwarded-host", val);
     }
     if let Some(ref via) = state.via_header_http3
-        && let Ok(val) = HeaderValue::from_str(via)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(via)
     {
         hmap.insert(hyper::header::VIA, val);
     }
     if state.add_forwarded_header {
         let fwd =
             crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header);
-        if let Ok(val) = HeaderValue::from_str(&fwd) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&fwd) {
             hmap.insert(hyper::header::FORWARDED, val);
         }
     }
@@ -12220,6 +12236,7 @@ async fn apply_buffered_plain_plugin_reject(
         return;
     };
     let mut headers = reject.headers;
+    crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
     crate::proxy::apply_replaceable_after_proxy_hooks_to_rejection(
         plugins,
         ctx,
@@ -12234,6 +12251,7 @@ async fn apply_buffered_plain_plugin_reject(
     {
         headers.insert("content-type".to_string(), "application/json".to_string());
     }
+    crate::proxy::record_final_rejection_grpc_status(&mut ctx.metadata, &headers, &reject.body);
     *response_status = reject.status_code;
     *response_headers = headers;
     *response_body = reject.body;
@@ -14584,7 +14602,7 @@ where
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             resp_builder = resp_builder.header(name, val);
         }
@@ -15520,7 +15538,7 @@ mod pool_client_fault {
 }
 
 /// Keep H3 `grpc-message` header values builder-safe by normalizing CR/LF
-/// to spaces and dropping NUL bytes before trim. `HeaderValue::from_str`
+/// to spaces and dropping NUL bytes before trim. `header_value_from_text`
 /// accepts UTF-8 here, so we do not strip non-ASCII.
 fn sanitize_h3_grpc_message_for_header(message: &str) -> String {
     let trimmed = message.trim();

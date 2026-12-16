@@ -559,8 +559,7 @@ async fn wait_for_drops(counter: &AtomicU64, expected: u64) {
 
 #[tokio::test]
 async fn authenticated_envelope_drives_the_live_dtls_demux_and_binds_identity() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let mut server = None;
     let mut drops = Arc::new(AtomicU64::new(0));

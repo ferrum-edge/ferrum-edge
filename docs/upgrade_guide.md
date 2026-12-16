@@ -38,6 +38,27 @@ deploying a build from `main`.
 These changes are on `main` and ship in the next 1.x release. Some refuse a
 configuration that 1.1.1 accepted; check each section before upgrading.
 
+### Sidecars reach Services their egress admits in another namespace (#7859)
+
+With `FERRUM_MESH_SIDECAR_ENFORCED=true`, a Sidecar or Ambient data plane whose
+`Sidecar` egress admits another namespace (`*/*`, `backend/*`, ...) now
+receives the workloads of the admitted Services there, so requests to them are
+routed instead of answered `404`. The data plane asks for them with the new
+`egress_admitted_workload_import` capability (native `MeshSubscribe` field 13,
+xDS `Node.metadata`). An older data plane does not ask and keeps the previous
+namespace-local view (still `404`), so a control-plane-first upgrade changes
+nothing until each data plane is upgraded. The imported route answers only to
+namespace-qualified names (`server.backend`, `server.backend.svc`, the FQDN);
+the bare short name keeps meaning the client's own namespace. With
+`FERRUM_MESH_DNS_PROXY_ENABLED=true`, the qualified names of an imported
+Service now resolve to its workload addresses, as for a Service in the
+client's own namespace, instead of being forwarded to the upstream resolver
+(which answered the ClusterIP).
+
+**Operator action:** none. Clients that relied on the `404` to keep a
+cross-namespace Service unreachable should narrow the `Sidecar` egress hosts or
+use an AuthorizationPolicy on the destination.
+
 ### Mesh metrics gain a `reporter` label (#8057)
 
 **Breaking for saved queries.** Ten mesh families now carry
@@ -322,6 +343,49 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### Consistent hashing honours target weights (#8058)
+
+**Behaviour change.** `consistent_hashing` now sizes each target's share of
+the hash ring by its `weight` (see
+[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
+target got 150 ring points whatever its weight, so new keys were spread about
+evenly.
+
+**Who is affected.** Upstreams (or subsets / port overrides) whose effective
+algorithm is `consistent_hashing` and whose targets do not all have the same
+weight. That includes Gateway API routes with `sessionPersistence` and a
+weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
+target with `weight: 0`. Upstreams whose targets all share one weight build
+the same 150-point-per-target ring as 1.1.1; selection only differs for keys
+that cross the 128-position walk bound when eligible targets hold a small
+share of the ring (for example during wide outages or narrow locality
+groups), which now fall back to weighted rendezvous (HRW) hashing.
+
+**What changes on upgrade.**
+
+- New keys follow the configured weights: a 90/10 split now sends about 90% /
+  10% of new keys instead of about 50% / 50%.
+- Because the ring changes, some keys that hash (`hash_on: ip`,
+  `header:<name>`, or a `cookie:<name>` request without a valid session
+  token) map to a different target once, at the upgrade. Clients with a valid
+  sticky `cookie:<name>` session token stay on their bound target.
+- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
+  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
+  receives no new keys while any positive-weight candidate is eligible. It
+  keeps existing cookie sessions, and it still serves keys when every
+  positive-weight candidate is unhealthy.
+- Targets that share one `host:port` in the same upstream (for example two
+  `backendRefs` that resolve to one endpoint through different Services) now
+  each receive their share; on 1.1.1 the first such entry received every key.
+- Very uneven weights (beyond about 100:1) are approximated because each ring
+  is capped at 16,384 points (or 150 per positive-weight target, if larger).
+
+**How to prepare.** If an application depends on IP- or header-hashed
+affinity for unequal-weight upstreams, expect one remap at the upgrade, or
+set equal weights before upgrading and shift them afterwards. To keep a
+discovered endpoint in rotation for new keys, publish a positive weight for it
+instead of `0`.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
@@ -366,6 +430,33 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 **How to fix:** remove the key to use its default, or set a valid value (see
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
+
+### A hostless HTTPRoute is served on every listener it attaches to (#7845)
+
+**Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
+parentRef selects a whole Gateway attaches to every listener of that Gateway.
+In 1.1.1, when the Gateway also had a hostname-less listener, the route was
+served only on the hostname-less listener(s), while status reported it
+attached and `Programmed` on every listener. It is now served on each
+listener with that listener's own hostname: any host on a hostname-less
+listener, the listener hostname on a hostnamed one.
+
+**Who is affected.** Gateways that mix hostname-less and hostnamed listeners
+on different ports, such as a plain `http` listener next to an `https`
+listener with a hostname, with hostless routes attached to the whole Gateway.
+
+**What changes.** Those routes start serving the hostnamed listeners' ports.
+Each new claim is arbitrated against the routes already on that port and
+path in the same namespace: the older route (oldest `creationTimestamp`, then
+`{namespace}/{name}`) keeps the overlapping host+path, and the newer one is
+reported `Conflicted=True` for that claim only. A route that served a
+hostnamed port alone in 1.1.1 can therefore lose that path to an older
+hostless route on the same Gateway, and a GRPCRoute on such a listener can
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+routes of one kind making the same match on one listener now contend whatever
+their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
+parentRef a `sectionName` or `port`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -488,6 +579,41 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
+
+**Behaviour change.** A request field whose name is a non-exact spelling of a
+field the gateway strips before the backend (`Content_Length`,
+`Transfer_Encoding`, `Proxy_Authorization`, `Keep_Alive`, `Proxy_Connection`,
+`TE` in any case, `X_Grpc_Web_Mode`, `X_Ferrum_Original_Content_Encoding`,
+and the other hop-by-hop and framing names) is now removed too, on every
+protocol path, the request-trailer boundary and `request_mirror` /
+`load_testing` secondaries. On HTTP/3 every client `Early-Data` spelling
+(`early_data`, any case) is removed at ingress, and a 0-RTT request now carries
+`Early-Data: 1` on mesh dispatch, rotated retries and mirrors as well as the
+native and bridge paths. On every protocol, a plugin can no longer remove or
+contradict the `Early-Data: 1` marker of a request classified as early data. A
+backend WebSocket handshake drops `Sec_WebSocket_Key`-style spellings of the
+handshake fields.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses these spellings as it already refused the hyphenated names, so a
+configuration with, for example, a `proxy_authorization` or `TE` upstream
+header now fails plugin construction (the OpenAPI bridge already refused them).
+Headers that a `serverless_function` `pre_proxy` response asks to add to the
+backend request are dropped under such names, as the hyphenated names already
+were.
+
+**Who is affected.** Only a client or plugin that relied on sending such a
+field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
+spellings as the same variable as the hyphenated field, so before this change
+a client could put a value next to, or in place of, the one the gateway sent
+or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
+
+**How to fix:** for traffic, nothing to configure. Rename an `mcp_gateway`
+upstream header that uses one of these names to an application-specific name.
+If an application genuinely needs one of these values, send it under an
+application-specific name.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
@@ -544,6 +670,45 @@ TLS listeners from a Kubernetes-controller control plane:
   control plane (TCP, TLS and HTTP/2 handshakes) now fails after 20 seconds,
   so a control plane that stalls a handshake makes the data plane fail over
   instead of waiting forever. No configuration change is needed.
+
+### Conflicting Kubernetes routes are refused instead of published (#8052)
+
+**Breaking.** The Kubernetes controller now refuses route objects whose
+routes a data plane would refuse, instead of publishing them:
+
+- A VirtualService whose own routes a data plane refuses, such as a literal
+  `*` in `hosts` or more than 100 hosts, is refused with
+  `FerrumAccepted=False`.
+- Of two Istio VirtualServices whose `http` routes share a host and listen
+  path in one namespace, the newer one is refused with
+  `FerrumAccepted=False`. The same applies to a VirtualService
+  `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
+  port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
+  TLSRoute on one port (a refused route reports `Accepted=False`).
+- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
+  but opens nothing there: `Programmed=False` / `Conflicted`.
+- A TCPRoute with more than one rule on a Gateway listener is refused with
+  `Accepted=False` / `UnsupportedValue`.
+
+"Newer" means a later `metadata.creationTimestamp`, then namespace/name.
+
+**What 1.1.1 did.** It published these routes, and every data plane of the
+namespace refused the snapshot: it kept serving its previous configuration and
+applied no later change to that namespace, Kubernetes or not, until the
+conflict was removed. A namespace affected today is frozen already.
+
+**Who is affected.** Clusters where such a pair or a multi-rule TCPRoute
+exists. After the upgrade the older resource keeps serving, the newer one
+reports the refusal in its status, and the namespace's data planes apply
+changes again.
+
+**How to check.** Look for VirtualServices and routes that report
+`FerrumAccepted=False` or `Accepted=False` after the upgrade, and for CP
+errors containing `Kubernetes configuration rejected for namespace`.
+
+**How to fix.** Give the newer resource a distinct host, path or port, merge
+the two resources, or give each rule of a multi-rule TCPRoute its own
+TCPRoute and listener.
 
 ## Upgrading to 1.1.1
 

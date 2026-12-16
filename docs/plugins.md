@@ -8161,4 +8161,10 @@ Optionally set `FERRUM_CUSTOM_PLUGINS=plugin_a,plugin_b` at **build time** to in
 
 Custom plugins can also declare database migrations via `plugin_migrations()` for creating private tables; see [migrations.md](migrations.md#custom-plugin-migrations).
 
-See [CUSTOM_PLUGINS.md](../CUSTOM_PLUGINS.md) for the full developer guide, trait reference, and working examples.
+**Protocol views and request-admission gating:** Custom plugins default to `supported_protocols() = HTTP_ONLY_PROTOCOLS` and `gates_request_admission() = is_auth_plugin()` (`false`). Because clients select native gRPC and WebSocket flavors per request on an HTTP-family route, a custom request-phase policy plugin that keeps those defaults is skipped silently on gRPC and WebSocket views. At plugin-cache build (load and reload), Ferrum emits a one-time structured `WARN` per custom request-phase plugin that is not flagged as auth or admission-gating and omits gRPC and/or WebSocket support, naming the plugin and omitted protocols. The warning does not change which plugins run; opt in explicitly by:
+
+- overriding `supported_protocols()` (for example `HTTP_FAMILY_PROTOCOLS` or `ALL_PROTOCOLS`) when the plugin handles those flavors;
+- overriding `gates_request_admission()` to return `true` (or `is_auth_plugin()` for authentication plugins) so the gateway refuses unsupported client-selected flavors (`route_protocol_admission`) instead of skipping the plugin; or
+- narrowing `lifecycle_hooks()` and returning `false` from `is_authorize_plugin()` when the plugin only runs response or logging hooks and enforces no request policy.
+
+See [CUSTOM_PLUGINS.md](../CUSTOM_PLUGINS.md) and [plugin_execution_order.md](plugin_execution_order.md) for the full developer guide, trait reference, and working examples.

@@ -175,7 +175,7 @@ async fn backend_goaway_debug_data_does_not_make_boxed_failure_policy_neutral() 
 
 #[tokio::test]
 async fn backend_goaway_debug_data_does_not_make_reqwest_failure_policy_neutral() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let addr = spawn_goaway_backend().await;
     let client = reqwest::Client::builder()
         .http2_prior_knowledge()
@@ -223,7 +223,7 @@ async fn dns_cache_egress_denial_is_typed() {
 
 #[tokio::test]
 async fn reqwest_resolver_egress_denial_stays_dispatch_policy_rejected() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let cache = deny_loopback_dns_cache();
     let resolver = DnsCacheResolver::with_dns_override(cache, Some("127.0.0.1".to_string()));
     let client = reqwest::Client::builder()

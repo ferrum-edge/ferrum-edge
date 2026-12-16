@@ -593,7 +593,7 @@ fn frontend_tls_pair() -> (Arc<rustls::ServerConfig>, String) {
     let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())
         .expect("parse PROXY test leaf key");
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("PROXY test TLS protocol versions")
@@ -618,7 +618,7 @@ async fn tls_connect_after_header(
             .add(cert.expect("parse PROXY test CA certificate"))
             .expect("add PROXY test CA to roots");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("PROXY test client protocol versions")

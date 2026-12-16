@@ -333,7 +333,7 @@ impl Fixture {
         peer_max_streams: Option<u32>,
         proxy_stream_cap: Option<u32>,
     ) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let td = TrustDomain::new("cluster.local").expect("trust domain");
         let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
         let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").expect("gateway id");
@@ -606,7 +606,7 @@ async fn failed_growth_dial_backs_off_from_the_failure_not_the_dial_start() {
 /// fresh connection, whose handshake then refuses the expired certificate.
 #[tokio::test(flavor = "multi_thread")]
 async fn pooled_connection_is_never_reused_past_the_peer_certificate_expiry() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").expect("trust domain");
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").expect("gateway id");

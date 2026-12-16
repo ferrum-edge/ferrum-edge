@@ -445,7 +445,7 @@ pub(super) fn generate_hbone_mtls_certs(client_spiffe: &str) -> HboneMtlsCerts {
 /// verifies a client cert against the test CA and negotiates `h2` via ALPN so
 /// the HBONE CONNECT arrives as HTTP/2.
 pub(super) fn hbone_server_config(certs: &HboneMtlsCerts) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certs.ca_der.clone()).expect("add ca");
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
@@ -473,7 +473,7 @@ pub(super) fn hbone_server_config_with_client_verifier(
     certs: &HboneMtlsCerts,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut cfg = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(
@@ -487,7 +487,7 @@ pub(super) fn hbone_server_config_with_client_verifier(
 
 /// Client-side `ClientConfig` presenting the SPIFFE client cert. ALPN `h2`.
 pub(super) fn hbone_client_config(certs: &HboneMtlsCerts) -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certs.ca_der.clone()).expect("add ca");
     let mut cfg = rustls::ClientConfig::builder()
@@ -2564,7 +2564,7 @@ where
 /// and frames the reply back.
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_udp_source_side_route_relays_through_gateway_to_external_echo() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let gateway_id: ferrum_edge::identity::SpiffeId =
         "spiffe://cluster.local/ns/istio-system/sa/ferrum-egress"
@@ -2639,7 +2639,7 @@ async fn egress_udp_source_side_route_relays_through_gateway_to_external_echo() 
 /// is no plaintext or direct-dial fallback.
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_udp_source_side_refuses_a_gateway_with_the_wrong_identity() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let gateway_id: ferrum_edge::identity::SpiffeId =
         "spiffe://cluster.local/ns/istio-system/sa/ferrum-egress"

@@ -108,7 +108,7 @@ impl OpsgenieChannel {
             ));
         }
 
-        let mut auth_header = HeaderValue::from_str(&format!("GenieKey {api_key}")).map_err(
+        let mut auth_header = crate::util::http_headers::header_value_from_text(&format!("GenieKey {api_key}")).map_err(
             |_| {
                 format!(
                     "channel {name:?} (opsgenie): `api_key` cannot be encoded as an HTTP Authorization header"

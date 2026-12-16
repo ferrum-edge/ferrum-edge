@@ -1820,7 +1820,7 @@ fn expose_reference_header(headers: &mut http::HeaderMap) {
         merged.push_str(", ");
     }
     merged.push_str(DIAGNOSTIC_REF_HEADER);
-    if let Ok(merged) = http::HeaderValue::from_str(&merged) {
+    if let Ok(merged) = crate::util::http_headers::header_value_from_text(&merged) {
         headers.insert(http::header::ACCESS_CONTROL_EXPOSE_HEADERS, merged);
     }
 }
@@ -1858,7 +1858,7 @@ pub fn stamp_response_headers(
         return None;
     }
     let reference = store.mint_entry_at(Instant::now(), protocol, status, token, slot)?;
-    let value = http::HeaderValue::from_str(&reference).ok()?;
+    let value = crate::util::http_headers::header_value_from_text(&reference).ok()?;
     headers.insert(&DIAGNOSTIC_REF_HEADER_NAME, value);
     if is_grpc_web_response(headers) {
         expose_reference_header(headers);
@@ -1907,7 +1907,7 @@ impl DiagnosticRefLookup {
 pub fn insert_owner_hint(headers: &mut http::HeaderMap, owner: DiagnosticReplicaId) {
     // Eight lowercase hex digits always form a valid value; a failure would
     // only drop the hint, never change the miss.
-    if let Ok(value) = http::HeaderValue::from_str(&owner.to_hex()) {
+    if let Ok(value) = crate::util::http_headers::header_value_from_text(&owner.to_hex()) {
         headers.insert(&DIAGNOSTIC_REF_OWNER_REPLICA_HEADER_NAME, value);
     }
 }

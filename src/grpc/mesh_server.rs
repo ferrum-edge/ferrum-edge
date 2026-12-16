@@ -787,7 +787,8 @@ impl MeshConfigSync for MeshGrpcServer {
             .with_node_waypoint_capture_scoping(inner.node_waypoint_capture_scoping)
             .with_sidecar_http_routes(inner.sidecar_http_routes)
             .with_service_waypoint_http_routes(inner.service_waypoint_http_routes)
-            .with_service_waypoint_l7_termination(inner.service_waypoint_l7_termination);
+            .with_service_waypoint_l7_termination(inner.service_waypoint_l7_termination)
+            .with_egress_admitted_workload_import(inner.egress_admitted_workload_import);
         // Register the receiver before loading the initial snapshot so a
         // concurrent CP broadcast is either captured by this stream or already
         // reflected in the loaded snapshot.

@@ -90,12 +90,15 @@ const H3_BUFFERED_FRAME_LEN_HEADROOM: u64 = 2;
 /// `24_577` -> raw `32_769` -> `65_536` (refused). The ceiling is 24,576
 /// entries, NOT the 32,768 `MAX_SIZE` constant it is derived from.
 ///
-/// The vendored h3 builds every request and response head with
-/// `HeaderMap::with_capacity(headers.len())` on the RAW decoded field vector
-/// (`vendor/h3-0.0.8-ferrum-patched/src/proto/headers.rs`, `impl
+/// h3 sizes every request and response head from the RAW decoded field vector
+/// (`vendor/h3-0.0.9-ferrum-patched/src/proto/headers.rs`, `impl
 /// TryFrom<Vec<HeaderField>> for Header`), before any per-field validation and
-/// before Ferrum's own 431 check. A decoded field count above this ceiling
-/// therefore aborts the whole gateway process under `panic = "abort"`.
+/// before Ferrum's own 431 check. Through h3 0.0.8 that was
+/// `HeaderMap::with_capacity`, so a decoded field count above this ceiling
+/// aborted the whole gateway process under `panic = "abort"`. h3 0.0.9 uses
+/// `try_with_capacity` and refuses the section as malformed instead; the
+/// ceiling stays so the operator's field-section policy, not a library error,
+/// decides the limit.
 pub const H3_HEADER_MAP_MAX_FIELDS: u64 = 24_576;
 
 /// Margin, in fields, held below [`H3_HEADER_MAP_MAX_FIELDS`].
@@ -107,7 +110,7 @@ pub const H3_HEADER_MAP_MAX_FIELDS: u64 = 24_576;
 const H3_FIELD_COUNT_MARGIN: u64 = 576;
 
 /// QPACK `ESTIMATED_OVERHEAD_BYTES` — the RFC 9204 per-field accounting floor
-/// (`vendor/h3-0.0.8-ferrum-patched/src/qpack/field.rs`). The QPACK decoder
+/// (`vendor/h3-0.0.9-ferrum-patched/src/qpack/field.rs`). The QPACK decoder
 /// bounds only the accumulated `mem_size`, never the field count, and each
 /// field accounts `name.len() + value.len() + 32`, so the number of fields
 /// handed to `Header::try_from` is exactly bounded by `floor(max_size / 32)`.
@@ -147,8 +150,9 @@ const _: () = assert!(H3_MIN_FIELD_SECTION_SIZE as u64 <= H3_FIELD_SECTION_SIZE_
 /// so an unrepresentable one could not be advertised at all. Also capped at
 /// [`H3_FIELD_SECTION_SIZE_CAP`] so the decoded field count stays below
 /// [`H3_HEADER_MAP_MAX_FIELDS`] (issue #4538) — without that cap an
-/// unauthenticated client could drive the vendored h3 into
-/// `HeaderMap::with_capacity`'s `expect`, which is a process abort.
+/// unauthenticated client could drive h3 0.0.8 into
+/// `HeaderMap::with_capacity`'s `expect`, which is a process abort (0.0.9
+/// refuses the section instead, so the cap is now defence in depth).
 ///
 /// Both clamps only ever NARROW, never widen;
 /// [`validate_h3_field_section_limits`] refuses a configuration where either
@@ -166,10 +170,13 @@ pub fn h3_max_field_section_size(max_header_size_bytes: usize) -> u64 {
 ///
 /// Handed to the vendored h3 `server::builder().max_buffered_frame_len(...)`
 /// and to every production pooled H3 backend-client builder.
-/// A HEADERS, SETTINGS, GOAWAY, PUSH_PROMISE, or unknown frame declaring more
-/// than this is refused with `H3_EXCESSIVE_LOAD` as soon as its length varint
-/// is decoded, before any payload byte is buffered. `DATA` frames are never
-/// bounded by it — request bodies stream and keep their existing body policy.
+/// A HEADERS, PUSH_PROMISE, or SETTINGS frame declaring more than this is
+/// refused with `H3_EXCESSIVE_LOAD` as soon as its length varint is decoded,
+/// before any payload byte is buffered. It narrows h3's own fixed limits (1 MiB
+/// for HEADERS/PUSH_PROMISE, 64 KiB for SETTINGS) and never widens them.
+/// `DATA` frames are never bounded by it (request bodies stream and keep their
+/// existing body policy), and unknown frames are skipped without buffering
+/// under h3's per-connection ignored-frame budget.
 pub fn h3_max_buffered_frame_len(max_header_size_bytes: usize) -> u64 {
     h3_max_field_section_size(max_header_size_bytes)
         .saturating_mul(H3_BUFFERED_FRAME_LEN_HEADROOM)

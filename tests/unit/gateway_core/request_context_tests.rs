@@ -73,9 +73,11 @@ fn materialize_headers_keeps_non_ascii_utf8_values_byte_exact() {
     );
     // Non-vacuity: the exact bytes round-trip back onto the wire.
     assert_eq!(
-        http::HeaderValue::from_str(ctx.headers.get("x-api-key").unwrap())
-            .expect("materialized value must be representable on the wire")
-            .as_bytes(),
+        ferrum_edge::util::http_headers::header_value_from_text(
+            ctx.headers.get("x-api-key").unwrap()
+        )
+        .expect("materialized value must be representable on the wire")
+        .as_bytes(),
         "ユニコード-api-key-value-32chars-min".as_bytes()
     );
 }

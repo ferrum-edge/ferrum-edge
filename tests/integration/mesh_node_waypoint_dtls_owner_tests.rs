@@ -42,7 +42,7 @@ struct DtlsIdentity {
 }
 
 fn ensure_crypto_provider() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 }
 
 fn write_dtls_identity() -> DtlsIdentity {

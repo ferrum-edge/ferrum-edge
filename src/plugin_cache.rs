@@ -7094,6 +7094,123 @@ fn log_global_grpc_only_admission_plugins(globals: &[Arc<dyn Plugin>]) {
     );
 }
 
+/// Unwrap any cache-owned wrapper (`PluginInstanceWrapper`, `DeferredCorsPlugin`)
+/// so capability inspection reads the underlying plugin's own declarations
+/// (for example, a triggered response-only plugin's `lifecycle_hooks()` rather
+/// than the wrapper's `PluginHooks::ALL`).
+fn unwrap_cache_wrapper<'a>(mut plugin: &'a (dyn Plugin + 'static)) -> &'a (dyn Plugin + 'static) {
+    while let Some(CacheOwnedPlugin::Wraps(inner)) = cache_owned_plugin(plugin) {
+        plugin = inner;
+    }
+    plugin
+}
+
+/// If `plugin` is a custom plugin that runs in the request phase, is not
+/// flagged as auth or admission-gating, and runs on HTTP while omitting native
+/// gRPC and/or WebSocket, return `(omits_grpc, omits_websocket)`.
+///
+/// Built-in plugins, auth/admission-gating plugins, non-request-phase plugins
+/// (response/log-only), stream-only plugins, and plugins that already declare
+/// both gRPC and WebSocket support return `None` (#7811).
+fn unprotected_custom_request_plugin_omitted_protocols(
+    plugin: &(dyn Plugin + 'static),
+) -> Option<(bool, bool)> {
+    let inner = unwrap_cache_wrapper(plugin);
+    if crate::plugins::is_builtin_plugin(inner)
+        || inner.is_auth_plugin()
+        || inner.gates_request_admission()
+    {
+        return None;
+    }
+    let hooks = inner.lifecycle_hooks();
+    let runs_in_request_phase = inner.is_authorize_plugin()
+        || hooks.contains(crate::plugins::PluginHooks::ON_REQUEST_RECEIVED)
+        || hooks.contains(crate::plugins::PluginHooks::BEFORE_PROXY)
+        || inner.requires_grpc_deadline_preflight()
+        || inner.requires_request_body_buffering()
+        || inner.requires_request_body_before_authenticate()
+        || inner.requires_request_body_before_authorize()
+        || inner.requires_request_body_before_before_proxy()
+        || inner.normalizes_buffered_request_body_before_before_proxy()
+        || inner.validates_client_request_body_contract()
+        || inner.modifies_request_headers()
+        || inner.modifies_request_body()
+        || inner.enforces_finalized_request_policy()
+        || inner.requires_final_request_body_before_backend_dispatch()
+        || inner.needs_final_request_body_context()
+        || inner.dispatches_finalized_request_egress()
+        || inner.enforces_final_backend_header_policy()
+        || inner.requires_backend_path_resolution()
+        || inner.is_backend_admission_plugin()
+        || inner.enforced_request_body_limit().is_some();
+    if !runs_in_request_phase {
+        return None;
+    }
+    let protocols = inner.supported_protocols();
+    if !protocols.contains(&ProxyProtocol::Http) {
+        return None;
+    }
+    let omits_grpc = !protocols.contains(&ProxyProtocol::Grpc);
+    let omits_websocket = !protocols.contains(&ProxyProtocol::WebSocket);
+    (omits_grpc || omits_websocket).then_some((omits_grpc, omits_websocket))
+}
+
+/// Emit a one-time structured `WARN` per custom plugin in this cache build
+/// that runs in the request phase, is not flagged auth/admission-gating, and
+/// omits native gRPC and/or WebSocket support (#7811).
+///
+/// Does not change which plugins run in any view; only alerts operators once
+/// per cache build (not per request) and explains how to opt in.
+fn log_unprotected_custom_request_plugins<'a>(
+    globals: &'a [Arc<dyn Plugin>],
+    proxy_chains: impl IntoIterator<Item = &'a [Arc<dyn Plugin>]>,
+) {
+    let mut warned: std::collections::BTreeMap<&'a str, (bool, bool)> =
+        std::collections::BTreeMap::new();
+    for plugin in globals
+        .iter()
+        .chain(proxy_chains.into_iter().flat_map(|chain| chain.iter()))
+    {
+        let Some((omits_grpc, omits_websocket)) =
+            unprotected_custom_request_plugin_omitted_protocols(plugin.as_ref())
+        else {
+            continue;
+        };
+        let entry = warned.entry(plugin.name()).or_insert((false, false));
+        entry.0 |= omits_grpc;
+        entry.1 |= omits_websocket;
+    }
+    for (plugin_name, (omits_grpc, omits_websocket)) in warned {
+        let omitted_protocols = match (omits_grpc, omits_websocket) {
+            (true, true) => "grpc,websocket",
+            (true, false) => "grpc",
+            (false, true) => "websocket",
+            (false, false) => continue,
+        };
+        warn!(
+            plugin = %crate::startup::sanitize_plugin_identifier(plugin_name),
+            omitted_protocols,
+            "Custom request-phase plugin is not flagged as auth or admission-gating and \
+             does not declare gRPC/WebSocket support; it will be skipped silently on \
+             omitted client-selected protocol views. Override `supported_protocols()` \
+             (for example `HTTP_FAMILY_PROTOCOLS` or `ALL_PROTOCOLS`) if the plugin \
+             handles those flavors, override `gates_request_admission()` (or \
+             `is_auth_plugin()`) to return `true` so unsupported flavors are refused \
+             (`route_protocol_admission`), or narrow `lifecycle_hooks()` and \
+             `is_authorize_plugin()` if the plugin does not enforce request policy"
+        );
+    }
+}
+
+/// Test hook: invoke [`log_unprotected_custom_request_plugins`] directly over
+/// synthetic global and per-proxy chains (#7811).
+pub(crate) fn log_unprotected_custom_request_plugins_for_test(
+    globals: &[Arc<dyn Plugin>],
+    proxy_chains: &[&[Arc<dyn Plugin>]],
+) {
+    log_unprotected_custom_request_plugins(globals, proxy_chains.iter().copied());
+}
+
 /// Build the full protocol snapshot from the plugin map + global fallback.
 fn build_protocol_snapshot(
     config: &GatewayConfig,
@@ -7138,6 +7255,10 @@ fn build_protocol_snapshot(
     }
     log_undeclared_early_route_bound_plugin(None, globals);
     log_global_grpc_only_admission_plugins(globals);
+    log_unprotected_custom_request_plugins(
+        globals,
+        proxy_map.values().map(|plugins| plugins.as_slice()),
+    );
 
     let grpc_web_global = build_grpc_web_protocol_entry(globals);
 
@@ -8543,6 +8664,7 @@ impl PluginCache {
             }
             protocol_snapshot.proxy.insert(proxy_key.clone(), inner);
             grpc_web_proxy.insert(proxy_key.clone(), build_grpc_web_protocol_entry(plugins));
+            log_unprotected_custom_request_plugins(&[], [plugins.as_slice()]);
         }
         protocol_snapshot.grpc_web_proxy = grpc_web_proxy;
 
@@ -9599,6 +9721,7 @@ impl PluginCache {
             new_proxy_proto.remove(&key);
             new_grpc_web_proxy.remove(&key);
         }
+        let mut refreshed_proxy_chains: Vec<&[Arc<dyn Plugin>]> = Vec::new();
         for proxy in &config.proxies {
             let proxy_key = proxy_runtime_key(proxy);
             if proxy_keys_to_refresh.contains(&proxy_key)
@@ -9610,6 +9733,7 @@ impl PluginCache {
                 }
                 new_proxy_proto.insert(proxy_key.clone(), inner);
                 log_undeclared_early_route_bound_plugin(Some(proxy_key.as_str()), plugins);
+                refreshed_proxy_chains.push(plugins.as_slice());
                 new_grpc_web_proxy.insert(proxy_key, build_grpc_web_protocol_entry(plugins));
             }
         }
@@ -9625,6 +9749,14 @@ impl PluginCache {
         } else {
             current.protocol_snapshot.global.clone()
         };
+        if global_plugins_changed || !refreshed_proxy_chains.is_empty() {
+            let globals_to_check: &[Arc<dyn Plugin>] = if global_plugins_changed {
+                &new_globals
+            } else {
+                &[]
+            };
+            log_unprotected_custom_request_plugins(globals_to_check, refreshed_proxy_chains);
+        }
         let new_grpc_web_global = if global_plugins_changed {
             build_grpc_web_protocol_entry(&new_globals)
         } else {

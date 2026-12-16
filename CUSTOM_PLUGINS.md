@@ -147,7 +147,7 @@ function that lists example configs (see
 // custom_plugins/my_header_injector.rs
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -203,7 +203,9 @@ impl MyHeaderInjector {
                 "header_value must be at most {MAX_CUSTOM_HEADER_VALUE_BYTES} bytes"
             ));
         }
-        HeaderValue::from_str(&header_value)
+        // The gateway's own text-to-header-value builder: the RFC 9110 field
+        // value set, obs-text included (`HeaderValue::from_str` is ASCII-only).
+        crate::util::http_headers::header_value_from_text(&header_value)
             .map_err(|error| format!("header_value must be a valid HTTP header value: {error}"))?;
 
         Ok(Self {
@@ -572,7 +574,7 @@ Only plugins that read the body (GraphQL validation, body validation, AI request
 
 Use these constants in `supported_protocols()` to declare which proxy protocols your plugin supports:
 
-The default is `HTTP_ONLY_PROTOCOLS`. A plugin that enforces policy in `authenticate`, `authorize`, or `before_proxy` must either declare every HTTP-family flavor it handles or return `true` from `gates_request_admission()` (authentication plugins do by default). Otherwise a native gRPC or WebSocket request on the same route skips it without any refusal. [docs/plugin_execution_order.md](docs/plugin_execution_order.md) describes the refusal the gateway applies.
+The default is `HTTP_ONLY_PROTOCOLS`. A plugin that enforces policy in `authenticate`, `authorize`, or `before_proxy` must either declare every HTTP-family flavor it handles or return `true` from `gates_request_admission()` (authentication plugins do by default). Otherwise a native gRPC or WebSocket request on the same route skips it without any refusal, and the gateway emits a one-time structured `WARN` per custom plugin at plugin-cache build naming the plugin, omitted protocols, and how to opt in (or how to narrow `lifecycle_hooks()` / `is_authorize_plugin()` for response/logging-only plugins). [docs/plugin_execution_order.md](docs/plugin_execution_order.md) describes the refusal the gateway applies.
 
 | Constant | Protocols | Use Case |
 |----------|-----------|----------|

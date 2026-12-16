@@ -101,7 +101,7 @@ fn mock_federation_server_config(cert_pem: &str, key_pem: &str) -> rustls::Serve
         .collect();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse private key");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
