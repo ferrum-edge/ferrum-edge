@@ -7109,7 +7109,11 @@ fn unprotected_custom_request_plugin_omitted_protocols(
         || hooks.contains(crate::plugins::PluginHooks::ON_REQUEST_RECEIVED)
         || hooks.contains(crate::plugins::PluginHooks::BEFORE_PROXY)
         || inner.requires_request_body_buffering()
-        || inner.enforces_finalized_request_policy();
+        || inner.requires_request_body_before_before_proxy()
+        || inner.validates_client_request_body_contract()
+        || inner.enforces_finalized_request_policy()
+        || inner.requires_backend_path_resolution()
+        || inner.is_backend_admission_plugin();
     if !runs_in_request_phase {
         return None;
     }
@@ -7155,7 +7159,7 @@ fn log_unprotected_custom_request_plugins<'a>(
             (false, false) => continue,
         };
         warn!(
-            plugin = %crate::startup::sanitize_startup_scalar(plugin_name),
+            plugin = %crate::startup::sanitize_plugin_identifier(plugin_name),
             omitted_protocols,
             "Custom request-phase plugin is not flagged as auth or admission-gating and \
              does not declare gRPC/WebSocket support; it will be skipped silently on \

@@ -17608,7 +17608,8 @@ async fn an_owned_assertion_reaches_the_backend_as_one_field_across_spellings() 
 
 /// #7811: forging `ctx.metadata["grpc_web_mode"]` on an untranslated gRPC-Web
 /// request targeting a route with gateway-asserted headers must NOT bypass
-/// `refuse_untranslated_grpc_web_on_assertion_route`.
+/// `refuse_untranslated_grpc_web_on_assertion_route` before `before_proxy`
+/// hooks execute.
 #[tokio::test]
 async fn forged_grpc_web_mode_metadata_cannot_bypass_assertion_route_refusal() {
     use ferrum_edge::_test_support::{
@@ -17616,6 +17617,28 @@ async fn forged_grpc_web_mode_metadata_cannot_bypass_assertion_route_refusal() {
         set_request_wire_protocol_for_test,
     };
     use ferrum_edge::config::types::HttpWireTransport;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct BeforeProxySpy(Arc<AtomicBool>);
+
+    #[async_trait::async_trait]
+    impl Plugin for BeforeProxySpy {
+        fn name(&self) -> &str {
+            "before_proxy_spy"
+        }
+
+        async fn before_proxy(
+            &self,
+            _ctx: &mut RequestContext,
+            headers: &mut HashMap<String, String>,
+        ) -> PluginResult {
+            self.0.store(true, Ordering::SeqCst);
+            // Rewrite `content-type` away from gRPC-Web so the independent
+            // end-of-pass relabel check cannot mask a bypassed intake guard.
+            headers.insert("content-type".to_string(), "application/json".to_string());
+            PluginResult::Continue
+        }
+    }
 
     let plugin_configs = vec![claim_owning_jwks(true)];
     let ids: Vec<String> = plugin_configs.iter().map(|pc| pc.id.clone()).collect();
@@ -17626,7 +17649,9 @@ async fn forged_grpc_web_mode_metadata_cannot_bypass_assertion_route_refusal() {
     ))
     .unwrap();
     let view = cache.grpc_web_request_view("ferrum", "p1");
-    let plugins = view.plugins();
+    let before_proxy_ran = Arc::new(AtomicBool::new(false));
+    let mut plugins: Vec<Arc<dyn Plugin>> = view.plugins().iter().cloned().collect();
+    plugins.push(Arc::new(BeforeProxySpy(Arc::clone(&before_proxy_ran))));
 
     let mut ctx = RequestContext::new(
         "127.0.0.1".to_string(),
@@ -17650,6 +17675,10 @@ async fn forged_grpc_web_mode_metadata_cannot_bypass_assertion_route_refusal() {
         ),
         other => panic!("expected 415 refusal for untranslated gRPC-Web, got {other:?}"),
     }
+    assert!(
+        !before_proxy_ran.load(Ordering::SeqCst),
+        "intake refusal must reject before any before_proxy hook executes"
+    );
 }
 
 /// #7811: at plugin-cache build, emit a one-time structured WARN per custom
@@ -17675,6 +17704,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: bool,
         is_authorize: bool,
         hooks: PluginHooks,
+        backend_path_resolution: bool,
+        backend_admission: bool,
     }
 
     #[async_trait::async_trait]
@@ -17702,6 +17733,14 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         fn lifecycle_hooks(&self) -> PluginHooks {
             self.hooks
         }
+
+        fn requires_backend_path_resolution(&self) -> bool {
+            self.backend_path_resolution
+        }
+
+        fn is_backend_admission_plugin(&self) -> bool {
+            self.backend_admission
+        }
     }
 
     let http_only_default: Arc<dyn Plugin> = Arc::new(CustomProbe {
@@ -17711,6 +17750,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let http_grpc_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_http_grpc_policy",
@@ -17719,6 +17760,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: false,
         hooks: PluginHooks::BEFORE_PROXY,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let http_ws_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_http_ws_policy",
@@ -17727,6 +17770,38 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: false,
         hooks: PluginHooks::ON_REQUEST_RECEIVED,
+        backend_path_resolution: false,
+        backend_admission: false,
+    });
+    let backend_path_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        name: "custom_backend_path_policy",
+        protocols: HTTP_ONLY_PROTOCOLS,
+        is_auth: false,
+        gates_admission: false,
+        is_authorize: false,
+        hooks: PluginHooks::NONE,
+        backend_path_resolution: true,
+        backend_admission: false,
+    });
+    let backend_admission_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        name: "custom_backend_admission_policy",
+        protocols: HTTP_ONLY_PROTOCOLS,
+        is_auth: false,
+        gates_admission: false,
+        is_authorize: false,
+        hooks: PluginHooks::NONE,
+        backend_path_resolution: false,
+        backend_admission: true,
+    });
+    let hostile_name_plugin: Arc<dyn Plugin> = Arc::new(CustomProbe {
+        name: DIAGNOSTIC_PLUGIN_ID,
+        protocols: HTTP_ONLY_PROTOCOLS,
+        is_auth: false,
+        gates_admission: false,
+        is_authorize: true,
+        hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let impostor_cors: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "cors",
@@ -17735,6 +17810,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let gated_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_gated_acl",
@@ -17743,6 +17820,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: true,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let auth_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_auth",
@@ -17751,6 +17830,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: true,
         is_authorize: false,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let full_http_family: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_http_family",
@@ -17759,6 +17840,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let all_proto_custom: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_all_proto",
@@ -17767,6 +17850,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let response_and_log_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_response_observer",
@@ -17775,6 +17860,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: false,
         hooks: PluginHooks::AFTER_PROXY | PluginHooks::LOG,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let stream_only: Arc<dyn Plugin> = Arc::new(CustomProbe {
         name: "custom_tcp_gate",
@@ -17783,6 +17870,8 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
         gates_admission: false,
         is_authorize: true,
         hooks: PluginHooks::ALL,
+        backend_path_resolution: false,
+        backend_admission: false,
     });
     let builtin_cors = create_plugin("cors", &json!({"allowed_origins": ["*"]}))
         .unwrap()
@@ -17799,12 +17888,15 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
     let proxy_a = vec![
         Arc::clone(&http_only_default),
         Arc::clone(&http_grpc_only),
+        Arc::clone(&backend_path_only),
         Arc::clone(&full_http_family),
         Arc::clone(&response_and_log_only),
     ];
     let proxy_b = vec![
         Arc::clone(&http_only_default),
         Arc::clone(&http_ws_only),
+        Arc::clone(&backend_admission_only),
+        Arc::clone(&hostile_name_plugin),
         Arc::clone(&impostor_cors),
         Arc::clone(&all_proto_custom),
         Arc::clone(&stream_only),
@@ -17838,8 +17930,11 @@ fn custom_request_phase_plugins_omitting_grpc_or_ws_warn_once_per_cache_build() 
     assert_eq!(
         got,
         vec![
+            ("<redacted scalar>", "grpc,websocket"),
             ("cors", "grpc,websocket"),
             ("custom_acl_default", "grpc,websocket"),
+            ("custom_backend_admission_policy", "grpc,websocket"),
+            ("custom_backend_path_policy", "grpc,websocket"),
             ("custom_http_grpc_policy", "websocket"),
             ("custom_http_ws_policy", "grpc"),
         ],

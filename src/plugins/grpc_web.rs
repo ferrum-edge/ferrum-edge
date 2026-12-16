@@ -1174,9 +1174,11 @@ struct TrailerFrameProvenance<'a> {
 }
 
 pub struct GrpcWebPlugin {
-    /// Process-unique id for this constructed instance. Folded into namespaced
-    /// metadata keys and the request-scoped translation owner marker so two
-    /// co-located instances never share staging or suppress each other.
+    /// Process-unique id for this constructed instance. Stored in typed request
+    /// state (`PluginRequestState::grpc_web_owner_instance_id`) for ownership
+    /// checks and folded into namespaced metadata keys so two co-located
+    /// instances never share staging or suppress each other.
+    instance_id: u64,
     instance_id_str: String,
     /// `grpc_web.instance.{id}.mode` — per-instance copy of the claimed mode.
     instance_mode_key: String,
@@ -1219,6 +1221,7 @@ impl GrpcWebPlugin {
         let instance_native_ct_key = format!("{INSTANCE_META_PREFIX}{instance_id}.native_ct");
 
         Ok(Self {
+            instance_id,
             instance_id_str,
             instance_mode_key,
             instance_native_ct_key,
@@ -1236,9 +1239,9 @@ impl GrpcWebPlugin {
     }
 
     fn is_translation_owner(&self, ctx: &RequestContext) -> bool {
-        ctx.metadata
-            .get(META_GRPC_WEB_OWNER)
-            .is_some_and(|owner| owner == &self.instance_id_str)
+        ctx.plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+            == Some(self.instance_id)
     }
 
     /// Mode for the owned translation. Both the namespaced owner value and the
@@ -4980,11 +4983,14 @@ impl Plugin for GrpcWebPlugin {
         // First effective instance in configured order owns translation. A
         // later instance must not overwrite shared staging or re-claim when the
         // content-type is somehow still gRPC-Web (fail closed).
-        if let Some(owner) = ctx.metadata.get(META_GRPC_WEB_OWNER) {
+        if let Some(owner) = ctx
+            .plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+        {
             debug!(
                 plugin = "grpc_web",
                 instance = %self.instance_id_str,
-                owner = %owner,
+                owner,
                 "Skipping gRPC-Web claim; another instance already owns translation"
             );
             return PluginResult::Continue;
@@ -5041,11 +5047,16 @@ impl Plugin for GrpcWebPlugin {
             "Detected gRPC-Web request; claiming translation ownership"
         );
 
-        // Typed translation state for every runtime gate (assertion-route
-        // refusal, request buffering, trailer handling, H3 flavor promotion;
-        // #7811). `META_GRPC_WEB_MODE` below is retained as an informational
-        // value for logging and owner-staging consistency checks.
-        ctx.plugin_state_mut().grpc_web_translated = true;
+        // Typed translation state and ownership for every runtime gate
+        // (assertion-route refusal, request buffering, trailer handling, H3
+        // flavor promotion, and fail-closed owner hooks; #7811).
+        // `META_GRPC_WEB_OWNER` and `META_GRPC_WEB_MODE` below are retained as
+        // informational metadata for logging and staging consistency checks.
+        {
+            let state = ctx.plugin_state_mut();
+            state.grpc_web_translated = true;
+            state.grpc_web_owner_instance_id = Some(self.instance_id);
+        }
 
         // Canonical shared markers for proxy/H3 consumers, plus namespaced
         // per-instance staging so siblings cannot collide on mode state.
@@ -5374,7 +5385,7 @@ impl Plugin for GrpcWebPlugin {
         // types (H3 pass-through without this plugin's claim) must not be
         // rewritten by a co-located instance, and missing ownership is fail
         // closed rather than inferred from response content-type alone.
-        if !ctx.metadata.contains_key(META_GRPC_WEB_OWNER) {
+        if !request_was_translated(ctx) {
             return PluginResult::Continue;
         }
 

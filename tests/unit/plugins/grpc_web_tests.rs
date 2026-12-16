@@ -864,6 +864,51 @@ async fn test_removing_informational_grpc_web_mode_metadata_keeps_typed_translat
     assert!(plugin.should_buffer_request_body(&ctx));
 }
 
+#[tokio::test]
+async fn test_clearing_all_metadata_after_claim_keeps_owner_hooks_failing_closed() {
+    use ferrum_edge::plugins::grpc_web::request_is_grpc_web_translated;
+
+    let plugin = create_plugin_default();
+    let mut ctx = create_grpc_web_context("application/grpc-web-text");
+    assert!(matches!(
+        plugin.on_request_received(&mut ctx).await,
+        PluginResult::Continue
+    ));
+    assert!(request_is_grpc_web_translated(&ctx));
+
+    // Simulate a subsequent custom plugin wiping `ctx.metadata` (including
+    // `grpc_web.owner` and `grpc_web_mode`). Typed ownership must survive so
+    // the owner's `before_proxy` and `on_final_request_body_with_context`
+    // hooks still run and fail closed instead of skipping an undecoded body.
+    ctx.metadata.clear();
+    assert!(request_is_grpc_web_translated(&ctx));
+    assert!(plugin.should_buffer_request_body(&ctx));
+
+    let mut headers = ctx.headers.clone();
+    assert!(
+        matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Reject {
+                status_code: 400,
+                ..
+            }
+        ),
+        "before_proxy must still fail closed when metadata was wiped after claim"
+    );
+    assert!(
+        matches!(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, b"undecoded-base64")
+                .await,
+            PluginResult::Reject {
+                status_code: 400,
+                ..
+            }
+        ),
+        "on_final_request_body_with_context must still fail closed when metadata was wiped"
+    );
+}
+
 #[test]
 fn test_no_buffer_request_body_no_metadata() {
     let plugin = create_plugin_default();
