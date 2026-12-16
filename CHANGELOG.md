@@ -39,6 +39,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **gRPC-Web translation checks now use typed plugin state, buffered framing
+  records its emitted `grpc_status`, and HTTP-only custom request plugins warn
+  at cache build (#7811).** `grpc_web::request_is_grpc_web_translated`,
+  `GrpcWebPlugin::should_buffer_request_body`, and
+  `refuse_untranslated_grpc_web_on_assertion_route` now read the typed
+  `plugin_state.grpc_web_translated` flag (stamped when `on_request_received`
+  claims translation ownership) instead of plugin-writable
+  `ctx.metadata["grpc_web_mode"]`, which remains informational for logging.
+  `build_streaming_trailer_data` now builds a single `TrailerFramePlan` for
+  both the frame bytes and logged status, and
+  `GrpcWebPlugin::transform_response_body_with_context` records its emitted
+  `TrailerFramePlan` status onto `ctx.metadata["grpc_status"]` (with H3 plain
+  buffered rejections clearing and re-recording status on replacement), closing
+  remaining non-reframed buffered paths alongside #7986 and #8074. At
+  plugin-cache build, Ferrum now emits a one-time structured `WARN` per custom
+  request-phase plugin that is neither flagged auth/admission-gating nor
+  declares both gRPC and WebSocket support, naming the plugin, omitted
+  protocols, and how to opt in without changing which plugins run.
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -93,6 +111,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The comments and docs now describe how hostnames are screened: federation
   polls apply the backend egress policy to resolved addresses; the
   remote-discovery dial does not.
+- **Header values with non-ASCII bytes keep working on http 1.6 (#8064).**
+  http 1.6 limits `HeaderValue::from_str` and every other string conversion
+  to visible ASCII, while RFC 9110 field values may also carry obs-text bytes
+  (`0x80`-`0xFF`, which is how UTF-8 such as `café` reaches the wire). Every
+  place Ferrum builds a header value from text (forwarded client and backend
+  headers, `Host` / `X-Forwarded-*` / `Via` / `Forwarded`, plugin-configured
+  headers, and the values plugins send to their own endpoints) now goes
+  through one helper over `HeaderValue::from_bytes`, or passes bytes to the
+  request builder. A value the gateway accepted before the upgrade is still
+  accepted and forwarded byte for byte, and control characters (NUL, CR, LF,
+  DEL) are still refused. Ferrum now builds against http 1.6.0.
 - **A request-path HTTP/3 failure no longer moves a target onto a TCP path
   that has stopped answering.** The capability refresh carries a target's
   HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and
@@ -104,6 +133,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   an HTTP/2 probe that gets an answer, or request-path ALPN evidence, clears
   the mark. Dual-stack targets whose TCP side answers still move to TCP as
   before.
+- **rustls 0.23.48 no longer changes the TLS key-exchange order (#8063).**
+  rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider` and
+  reorders both providers' default groups: `ring` now lists `secp384r1`
+  before `X25519`, and AWS-LC lists `X25519MLKEM768` first. Ferrum stays on
+  `ring` for the ordinary build (the CPU-selected record-layer backend swaps
+  only that provider's cipher suites) and on the AWS-LC FIPS module for the
+  `fips` build, and now pins each base provider's group order to the one it
+  shipped with: `X25519, secp256r1, secp384r1` on the ordinary build and
+  `secp256r1, secp384r1, X25519MLKEM768` on the `fips` build. TLS policy
+  defaults and `FERRUM_TLS_KEY_EXCHANGE_GROUPS` are unchanged. The one
+  deprecated call lives in `fips::ring_provider()`; rustls is bumped to
+  0.23.48.
 - **Gateway API listeners withdrawn over an unreadable certificate are
   visible, retried while disconnected, and avoidable with chart RBAC (#8061).**
   A data plane that cannot read a listener's certificate Secret withdraws that
@@ -202,6 +243,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   client lost the completed response. The fingerprint now also excludes the
   exact value this request's `correlation_id` instance generated, proven by
   private provenance; a caller-supplied or rewritten value stays bound.
+
+- **`consistent_hashing` now splits new keys by target weight (#8058).**
+  The hash ring gave every target 150 virtual nodes and never read `weight`,
+  so a weighted `consistent_hashing` upstream, including a weighted Gateway
+  API `backendRefs` split with `sessionPersistence`, spread new sessions
+  about evenly (a 90/10 canary split served about 50/50). The lowest
+  positive weight on a ring now gets 150 virtual nodes and every other target
+  `round(150 × weight / lowest_weight)`; a weight-0 target gets none and
+  receives no new keys while a positive-weight candidate is eligible; an
+  all-zero ring keeps equal shares. Rings are capped at 16,384 points (or 150
+  per positive-weight target, if larger), so extreme ratios are approximate.
+  SRV-discovered upstreams size each priority tier separately, and a key
+  whose target is ineligible walks at most 128 ring positions before falling
+  back to weighted rendezvous (HRW) hashing over the eligible targets.
+  Equal-weight rings keep the same 150-point placement (only keys that cross
+  the 128-position walk bound when eligible targets hold a small share of
+  the ring take the rendezvous fallback). Targets that share one `host:port`
+  now get distinct ring points (before, the first such entry received every
+  key). Existing cookie sessions stay on their bound target. See the upgrade
+  guide: keys on unequal-weight upstreams remap once on upgrade.
 
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery
@@ -1541,6 +1602,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `admin.externalNetworkPolicy=true` acknowledges a NetworkPolicy managed outside
   the chart. **Upgrade note:** releases that relied on `allowInsecureHttp` alone
   must add one of the two before upgrading.
+
+- **A hostless HTTPRoute keeps serving the Gateway's hostnamed listeners when
+  a hostname-less listener is added (#7845).** The translator computed one
+  effective hostname set per parentRef and collapsed it to catch-all as soon as
+  one attached listener had no hostname, so the route was materialized only on
+  the hostname-less listener(s) while status still counted it attached and
+  `Programmed` on every listener. Each listener now materializes the route with
+  its own effective hostname, and each of those claims goes through the
+  per-claim host+path arbitration (#8022), so an overlap withdraws only the
+  losing claim (`Conflicted`). On a port that already carries the route's
+  catch-all claim, that single catch-all proxy keeps serving both listeners;
+  the hostnamed claim then neither wins nor loses arbitration on its own and
+  is reported `Conflicted` exactly when the catch-all claim loses. Same-kind
+  arbitration now identifies a claim by its resolved listener rather than the
+  parentRef spelling, so a whole-Gateway route and a `sectionName` route making
+  the same match on one listener contend (the older keeps it) instead of
+  merging, which let the younger route's rules take over the older route's
+  traffic, and a claim that lost its listener to the other route kind no longer
+  keeps a same-kind claim off it. A `RequestRedirect` with no `port` and no
+  `scheme` now keeps the port of the listener each proxy serves, a ListenerSet
+  listener no longer derives the same proxy id as a same-named Gateway
+  listener, and a route proxy id that would pass 254 characters falls back to
+  the bounded digest form instead of making data planes refuse the snapshot.
+  **Upgrade note:** a hostless route on a Gateway that mixes hostname-less and
+  hostnamed listeners now also claims the hostnamed listeners, so it can win or
+  lose arbitration against routes already serving them.
 
 - **Security: one failed request can no longer take an HTTP/3-only backend offline
   until the next capability refresh.** A transport-class failure on the

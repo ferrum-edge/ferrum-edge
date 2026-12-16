@@ -257,7 +257,10 @@ async fn unrouted_correlation_resolves_policy_and_logs_the_same_request_id() {
                 );
                 let mut raw = http::HeaderMap::new();
                 if let Some(value) = inbound {
-                    raw.insert("x-audit-id", http::HeaderValue::from_str(value).unwrap());
+                    raw.insert(
+                        "x-audit-id",
+                        http::HeaderValue::from_bytes(value.as_bytes()).unwrap(),
+                    );
                 }
                 ctx.set_raw_headers(raw);
                 let headers =

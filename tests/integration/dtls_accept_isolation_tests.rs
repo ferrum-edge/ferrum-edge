@@ -419,8 +419,7 @@ async fn spawn_dtls_gateway_with_retry(
 
 #[tokio::test]
 async fn dtls_accept_loop_progresses_while_first_stream_connect_is_blocked() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let backend = reserve_udp_port().await.expect("reserve backend UDP port");
     let backend_port = backend.port;
@@ -518,8 +517,7 @@ async fn dtls_accept_loop_progresses_while_first_stream_connect_is_blocked() {
 /// every later datagram on the session is not.
 #[tokio::test]
 async fn dtls_only_the_first_application_datagram_is_flagged_as_admission() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let backend = reserve_udp_port().await.expect("reserve backend UDP port");
     let backend_port = backend.port;

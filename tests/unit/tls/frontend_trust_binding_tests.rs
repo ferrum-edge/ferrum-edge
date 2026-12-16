@@ -59,7 +59,7 @@ const UNRELATED_SERIAL: u64 = 0xdead_beef;
 fn ensure_crypto_provider() {
     static INIT: OnceLock<()> = OnceLock::new();
     INIT.get_or_init(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -2096,7 +2096,7 @@ fn mtls_client_config_honoring_ca_hints(
         CertifiedKey::from_der(
             vec![CertificateDer::from(cert_der.to_vec())],
             parse_client_key(key_pem),
-            &rustls::crypto::ring::default_provider(),
+            &crate::ring_provider::provider(),
         )
         .expect("client certified key"),
     );

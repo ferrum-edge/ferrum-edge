@@ -1891,7 +1891,8 @@ fn ctx_with_client_accept_encoding(accept_encoding: Option<&str>) -> RequestCont
     if let Some(value) = accept_encoding {
         raw.insert(
             http::header::ACCEPT_ENCODING,
-            http::HeaderValue::from_str(value).expect("accept-encoding must be a valid header"),
+            http::HeaderValue::from_bytes(value.as_bytes())
+                .expect("accept-encoding must be a valid header"),
         );
     }
     ctx.set_raw_headers(raw);

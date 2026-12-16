@@ -1081,7 +1081,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::apply_outbound_h2_host(&mut headers, &mut uri, preserve_host_header);
@@ -1157,7 +1157,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::sync_outbound_h2_host_to_authority(&mut headers, &uri);
@@ -2573,6 +2573,15 @@ pub mod _test_support {
     /// The global gRPC-Web view is built from the global chain this way.
     pub fn grpc_web_view_omits_admission_policy_for_test(plugins: &[Arc<dyn Plugin>]) -> bool {
         crate::plugin_cache::grpc_web_view_omits_admission_policy_for_test(plugins)
+    }
+
+    /// Invoke the cache-build warning helper for custom request-phase plugins
+    /// that omit gRPC and/or WebSocket support without gating admission (#7811).
+    pub fn log_unprotected_custom_request_plugins_for_test(
+        globals: &[Arc<dyn Plugin>],
+        proxy_chains: &[&[Arc<dyn Plugin>]],
+    ) {
+        crate::plugin_cache::log_unprotected_custom_request_plugins_for_test(globals, proxy_chains);
     }
 
     /// The capability bits of the request view a dispatcher resolves for
@@ -9847,7 +9856,8 @@ pub mod _test_support {
         let mut map = http::HeaderMap::new();
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes()).expect("trailer name");
-            let value = http::HeaderValue::from_str(value).expect("trailer value");
+            let value =
+                crate::util::http_headers::header_value_from_text(value).expect("trailer value");
             map.append(name, value);
         }
         map
@@ -15513,7 +15523,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -15701,7 +15711,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -16685,6 +16695,12 @@ pub mod _test_support {
     ) {
         ctx.set_request_wire_protocol(crate::config::types::HttpWireTransport::Http2, true);
         ctx.set_request_grpc_web_text(text_mode);
+    }
+
+    /// Stamp the typed `grpc_web` translation state (`plugin_state.grpc_web_translated`)
+    /// without invoking `GrpcWebPlugin::on_request_received` (#7811).
+    pub fn mark_request_grpc_web_translated_for_test(ctx: &mut crate::plugins::RequestContext) {
+        ctx.plugin_state_mut().grpc_web_translated = true;
     }
 
     /// The authoritative request message count a complete buffered
@@ -17691,7 +17707,7 @@ pub mod _test_support {
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
                 .unwrap_or_else(|e| panic!("probe trailer name {name:?} is invalid: {e}"));
-            let value = http::HeaderValue::from_str(value)
+            let value = crate::util::http_headers::header_value_from_text(value)
                 .unwrap_or_else(|e| panic!("probe trailer value {value:?} is invalid: {e}"));
             map.append(name, value);
         }
@@ -19845,12 +19861,12 @@ pub mod _test_support {
         let mut builder = http::Response::builder().status(status);
         builder = apply_sanitized_response_headers(builder, &mut map, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             builder = builder.header(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             builder = builder.header(http::header::VIA, value);
         }
@@ -19861,12 +19877,12 @@ pub mod _test_support {
         let mut deferred = raw;
         sanitize_client_response_header_map_for_wire(&mut deferred, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             deferred.append(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             deferred.append(http::header::VIA, value);
         }

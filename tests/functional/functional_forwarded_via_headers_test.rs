@@ -344,7 +344,7 @@ async fn functional_forwarded_obs_text_xff_still_resolves_the_appended_client() 
     let response = client
         .get(harness.proxy_url())
         .header("host", "example.com")
-        .header("x-forwarded-for", "é, 203.0.113.50")
+        .header("x-forwarded-for", "é, 203.0.113.50".as_bytes())
         .send()
         .await
         .expect("gateway response");

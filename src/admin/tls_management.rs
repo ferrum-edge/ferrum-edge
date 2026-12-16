@@ -2615,7 +2615,8 @@ fn with_tls_record_etag<T: serde::Serialize>(
     }
     if let Some(key) = state.jwt_manager.resource_etag_key()
         && let Some(tag) = tls_record_etag(&key, resource_kind, id, record)
-        && let Ok(value) = hyper::header::HeaderValue::from_str(&preconditions::quoted(&tag))
+        && let Ok(value) =
+            crate::util::http_headers::header_value_from_text(&preconditions::quoted(&tag))
     {
         response.headers_mut().insert(hyper::header::ETAG, value);
     }

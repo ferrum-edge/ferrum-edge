@@ -218,7 +218,7 @@ fn admin_tls_pair() -> (Arc<rustls::ServerConfig>, String) {
     let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())
         .expect("parse admin test leaf key");
 
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("admin test TLS protocol versions")
@@ -240,7 +240,7 @@ async fn tls_connect(
         let cert = cert.expect("parse admin test CA certificate");
         roots.add(cert).expect("add admin test CA to roots");
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut client_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("admin test client protocol versions")

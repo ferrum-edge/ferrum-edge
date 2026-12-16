@@ -265,7 +265,7 @@ mod azure {
             let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())
                 .expect("parse fake leaf key");
             let mut server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-                rustls::crypto::ring::default_provider(),
+                crate::ring_provider::provider(),
             ))
             .with_safe_default_protocol_versions()
             .expect("fake TLS protocol versions")

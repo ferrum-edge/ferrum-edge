@@ -4023,7 +4023,7 @@ fn validate_vs_header_block(
                         format!("VirtualService {field}[{normalized:?}] must be a string"),
                     )
                 })?;
-                if http::header::HeaderValue::from_str(value).is_err() {
+                if crate::util::http_headers::header_value_from_text(value).is_err() {
                     return Err(invalid_resource(
                         object,
                         format!(

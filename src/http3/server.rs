@@ -12964,7 +12964,7 @@ fn build_h3_backend_headers(
                         Some("https"),
                     )
                 };
-                if let Ok(val) = http::header::HeaderValue::from_str(&host_val) {
+                if let Ok(val) = crate::util::http_headers::header_value_from_text(&host_val) {
                     h3_headers.push((http::header::HOST, val));
                 }
             }
@@ -12993,7 +12993,7 @@ fn build_h3_backend_headers(
             _ => {
                 if let (Ok(name), Ok(val)) = (
                     http::header::HeaderName::from_bytes(k.as_bytes()),
-                    http::header::HeaderValue::from_str(v),
+                    crate::util::http_headers::header_value_from_text(v),
                 ) {
                     h3_headers.push((name, val));
                 }
@@ -13012,7 +13012,7 @@ fn build_h3_backend_headers(
             effective_backend_port,
             Some("https"),
         );
-        if let Ok(val) = http::header::HeaderValue::from_str(&outbound_host) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&outbound_host) {
             h3_headers.push((http::header::HOST, val));
         }
     }
@@ -13038,7 +13038,7 @@ fn build_h3_backend_headers(
         xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(val) = http::header::HeaderValue::from_str(&xff) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff) {
         h3_headers.push((
             http::header::HeaderName::from_static("x-forwarded-for"),
             val,
@@ -13055,7 +13055,7 @@ fn build_h3_backend_headers(
 
     // X-Forwarded-Host
     if let Some(host) = original_host_header
-        && let Ok(val) = http::header::HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         h3_headers.push((
             http::header::HeaderName::from_static("x-forwarded-host"),
@@ -13065,7 +13065,7 @@ fn build_h3_backend_headers(
 
     // Via
     if let Some(ref via) = state.via_header_http3
-        && let Ok(val) = http::header::HeaderValue::from_str(via)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(via)
     {
         h3_headers.push((http::header::HeaderName::from_static("via"), val));
     }
@@ -13074,7 +13074,7 @@ fn build_h3_backend_headers(
     if state.add_forwarded_header {
         let fwd =
             crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header);
-        if let Ok(val) = http::header::HeaderValue::from_str(&fwd) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&fwd) {
             h3_headers.push((http::header::HeaderName::from_static("forwarded"), val));
         }
     }
@@ -20935,10 +20935,10 @@ where
     S: h3::quic::SendStream<Bytes>,
 {
     let mut trailers = http::HeaderMap::new();
-    if let Ok(value) = http::HeaderValue::from_str(&grpc_status.to_string()) {
+    if let Ok(value) = crate::util::http_headers::header_value_from_text(&grpc_status.to_string()) {
         trailers.insert("grpc-status", value);
     }
-    if let Ok(value) = http::HeaderValue::from_str(grpc_message) {
+    if let Ok(value) = crate::util::http_headers::header_value_from_text(grpc_message) {
         trailers.insert("grpc-message", value);
     }
     crate::http3::stream_util::await_terminal_response_write_before_deadline(
@@ -21028,18 +21028,18 @@ where
     match grpc_status {
         Some(status) => {
             let mut trailers = http::HeaderMap::new();
-            if let Ok(value) = http::HeaderValue::from_str(status) {
+            if let Ok(value) = crate::util::http_headers::header_value_from_text(status) {
                 trailers.insert("grpc-status", value);
             }
             if let Some(message) = grpc_message
-                && let Ok(value) = http::HeaderValue::from_str(message)
+                && let Ok(value) = crate::util::http_headers::header_value_from_text(message)
             {
                 trailers.insert("grpc-message", value);
             }
             // Preserve rich error details (base64 binary trailer) on the
             // synthesized Trailers-Only frame.
             if let Some(details) = grpc_status_details
-                && let Ok(value) = http::HeaderValue::from_str(details)
+                && let Ok(value) = crate::util::http_headers::header_value_from_text(details)
             {
                 trailers.insert("grpc-status-details-bin", value);
             }
@@ -21716,7 +21716,7 @@ where
         if k.eq_ignore_ascii_case("set-cookie") {
             // Newline-separated cookies must each become their own header line.
             for cookie_val in v.split('\n') {
-                if let Ok(val) = hyper::header::HeaderValue::from_str(cookie_val) {
+                if let Ok(val) = crate::util::http_headers::header_value_from_text(cookie_val) {
                     builder = builder.header(hyper::header::SET_COOKIE, val);
                 }
             }
@@ -21724,7 +21724,7 @@ where
         }
         if let (Ok(name), Ok(val)) = (
             hyper::header::HeaderName::from_bytes(k.as_bytes()),
-            hyper::header::HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             builder = builder.header(name, val);
         }
@@ -21736,7 +21736,7 @@ where
         for (name, value) in &authored.additional {
             if let (Ok(name), Ok(val)) = (
                 hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                hyper::header::HeaderValue::from_str(value),
+                crate::util::http_headers::header_value_from_text(value),
             ) {
                 builder = builder.header(name, val);
             }
@@ -21744,7 +21744,7 @@ where
     }
     builder = builder.header("grpc-status", grpc_status.to_string());
     if let Some(message) = grpc_message.as_deref().filter(|value| !value.is_empty()) {
-        builder = builder.header("grpc-message", message);
+        builder = builder.header("grpc-message", message.as_bytes());
     }
     let resp = builder
         .body(())

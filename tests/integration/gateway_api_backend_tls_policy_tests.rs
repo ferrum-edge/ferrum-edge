@@ -2721,7 +2721,7 @@ static INIT_PROBE_CRYPTO: Once = Once::new();
 
 fn ensure_crypto_provider() {
     INIT_PROBE_CRYPTO.call_once(|| {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
     });
 }
 
@@ -2782,7 +2782,7 @@ async fn start_h2_first_raw_h1_backend(cert_pem: &str, key_pem: &str) -> ProbeFi
         .collect::<Result<Vec<_>, _>>()
         .expect("parse backend cert");
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse backend key");
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")

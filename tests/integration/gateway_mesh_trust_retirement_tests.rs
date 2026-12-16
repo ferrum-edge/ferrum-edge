@@ -271,7 +271,7 @@ struct MeshFixture {
 }
 
 async fn mesh_fixture() -> MeshFixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let td = TrustDomain::new("cluster.local").unwrap();
     let (root_der, root_pem, root_key_pem) = synthetic_root(&td);
     let gateway_id = SpiffeId::from_parts(&td, "ns/edge/sa/gateway").unwrap();

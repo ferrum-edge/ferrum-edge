@@ -490,8 +490,13 @@ fn claims_refused_for_listener_ambiguity_do_not_take_the_slot_from_a_hostless_ro
     assert_eq!(condition(&default_site, "Accepted")["status"], "True");
 }
 
+/// `mixed` loses the listener to the older GRPCRoute (cross-kind arbitration
+/// is whole-route on a listener), so it is not on that listener at all and
+/// its identical `*.example.org` claim cannot keep `org` off it (issue #7845).
+/// `org` serves, and as the older route it keeps the overlapping nested
+/// wildcard from `shop`: every slot is lost only to a route that is served.
 #[test]
-fn an_identical_key_loser_behind_a_cross_kind_loser_does_not_block_another_route() {
+fn a_cross_kind_loser_does_not_keep_its_identical_claim_from_another_route() {
     let grpc = {
         let mut route = route(
             "team-a",
@@ -535,8 +540,20 @@ fn an_identical_key_loser_behind_a_cross_kind_loser_does_not_block_another_route
     assert!(
         !conflicts
             .iter()
-            .any(|conflict| conflict.loser.name == "shop" && conflict.winner.name == "org"),
-        "a route that never materializes cannot take the slot: {conflicts:?}"
+            .any(|conflict| conflict.loser.name == "org"),
+        "a cross-kind loser cannot keep `org` off the listener: {conflicts:?}"
+    );
+    assert!(
+        served_hosts(&translation.config).contains(&vec!["*.example.org".to_string()]),
+        "`org` serves *.example.org: {:?}",
+        translation.config.proxies
+    );
+    assert!(
+        conflicts
+            .iter()
+            .filter(|conflict| conflict.loser.name == "shop")
+            .all(|conflict| conflict.winner.name == "org"),
+        "`shop` loses its slot only to the served, older `org`: {conflicts:?}"
     );
 }
 

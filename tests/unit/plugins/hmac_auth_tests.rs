@@ -2736,17 +2736,20 @@ async fn repeated_valid_content_digest_field_lines_are_folded_and_verified() {
     let mut raw_headers = http::HeaderMap::new();
     raw_headers.append(
         "content-digest",
-        http::HeaderValue::from_str(&sha256).unwrap(),
+        http::HeaderValue::from_bytes(sha256.as_bytes()).unwrap(),
     );
     raw_headers.append(
         "content-digest",
-        http::HeaderValue::from_str(&sha512).unwrap(),
+        http::HeaderValue::from_bytes(sha512.as_bytes()).unwrap(),
     );
     raw_headers.insert(
         "authorization",
-        http::HeaderValue::from_str(&authorization).unwrap(),
+        http::HeaderValue::from_bytes(authorization.as_bytes()).unwrap(),
     );
-    raw_headers.insert("date", http::HeaderValue::from_str(&date).unwrap());
+    raw_headers.insert(
+        "date",
+        http::HeaderValue::from_bytes(date.as_bytes()).unwrap(),
+    );
 
     let mut ctx = make_ctx("POST", "/api/orders");
     ctx.headers.clear();
@@ -2770,7 +2773,7 @@ async fn non_utf8_duplicate_digest_field_line_fails_closed() {
     let mut raw_headers = http::HeaderMap::new();
     raw_headers.append(
         "content-digest",
-        http::HeaderValue::from_str(&digest).unwrap(),
+        http::HeaderValue::from_bytes(digest.as_bytes()).unwrap(),
     );
     raw_headers.append(
         "content-digest",
@@ -2778,9 +2781,12 @@ async fn non_utf8_duplicate_digest_field_line_fails_closed() {
     );
     raw_headers.insert(
         "authorization",
-        http::HeaderValue::from_str(&authorization).unwrap(),
+        http::HeaderValue::from_bytes(authorization.as_bytes()).unwrap(),
     );
-    raw_headers.insert("date", http::HeaderValue::from_str(&date).unwrap());
+    raw_headers.insert(
+        "date",
+        http::HeaderValue::from_bytes(date.as_bytes()).unwrap(),
+    );
 
     let mut ctx = make_ctx("POST", "/api/orders");
     ctx.headers.clear();

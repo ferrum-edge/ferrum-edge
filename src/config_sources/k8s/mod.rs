@@ -1849,6 +1849,36 @@ impl K8sAccumulator {
             .insert(proxy_key, attachments);
     }
 
+    /// Add `(parentRef, listener)` claims one route proxy serves without
+    /// having been built for them: hostnamed listeners sharing the slot of the
+    /// route's catch-all proxy (issue #7845). Call after
+    /// [`Self::record_gateway_api_route_proxy_attachments`] for the same proxy.
+    pub(crate) fn record_gateway_api_covered_route_proxy_attachments(
+        &mut self,
+        proxy_key: &NamespacedResourceId,
+        route: &K8sObject,
+        covered: &[(String, GatewayApiListenerKey)],
+    ) {
+        if covered.is_empty() {
+            return;
+        }
+        let route_key = K8sResourceKey::from_object(route);
+        let attachments = self
+            .gateway_api_route_proxy_attachments
+            .entry(proxy_key.clone())
+            .or_default();
+        for (parent_ref, listener) in covered {
+            let attachment = GatewayApiRouteAttachment {
+                route: route_key.clone(),
+                parent_ref: parent_ref.clone(),
+                listener: Some(listener.clone()),
+            };
+            if !attachments.contains(&attachment) {
+                attachments.push(attachment);
+            }
+        }
+    }
+
     /// Claim a route proxy id for `route`. `false` when a different route
     /// object already derived the same `(namespace, id)`.
     pub(crate) fn claim_gateway_api_route_proxy(

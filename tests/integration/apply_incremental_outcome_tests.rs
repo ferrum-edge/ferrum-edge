@@ -2749,7 +2749,7 @@ fn spawn_tls_echo_server(
         .expect("parse echo server cert");
     let key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse echo server key");
     let server_config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(
-        rustls::crypto::ring::default_provider(),
+        crate::ring_provider::provider(),
     ))
     .with_safe_default_protocol_versions()
     .expect("echo server protocol versions")
@@ -2888,7 +2888,7 @@ async fn start_tls_stream_proxy_with_retry(
 /// reconciled and the restarted listener rebuilt its cached config.
 #[tokio::test(flavor = "multi_thread")]
 async fn apply_incremental_upstream_only_tls_change_reconciles_stream_listeners() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
 
     let dir = tempfile::tempdir().expect("tempdir");
     let (ca_a_pem, _, _) = generate_ca_and_leaf("Upstream CA A", &["127.0.0.1"]);

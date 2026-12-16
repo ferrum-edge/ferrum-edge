@@ -33,7 +33,7 @@ fn init_crypto_provider() {
     // Try to install the crypto provider, but don't panic if it fails
     // This handles the case where tests run in isolation
     if let Err(e) =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider())
+        rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider())
     {
         tracing::warn!("Failed to install crypto provider: {:?}", e);
         // Try aws-lc-rs as fallback
@@ -1397,7 +1397,7 @@ async fn h3_buffered_response_survives_graceful_close_race() {
         .expect("spawn scripted H3 backend");
 
     // Build a rustls client config that trusts the test CA.
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1477,7 +1477,7 @@ async fn h3_stream_reset_after_partial_body_is_not_treated_as_graceful() {
         .spawn()
         .expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1550,7 +1550,7 @@ async fn h3_goaway_after_complete_body_is_treated_as_graceful() {
         .spawn()
         .expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())
@@ -1881,7 +1881,7 @@ struct H3MtlsFixture {
 }
 
 fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
+    Arc::new(crate::ring_provider::provider())
 }
 
 fn pkcs8(key: &rcgen::KeyPair) -> rustls::pki_types::PrivateKeyDer<'static> {
@@ -2510,7 +2510,7 @@ async fn capped_h3_backend(
     builder = builder.step(H3Step::StallFor(std::time::Duration::from_secs(60)));
     let backend = builder.spawn().expect("spawn scripted H3 backend");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut root_store = rustls::RootCertStore::empty();
     let ca_certs: Vec<_> = CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes())
         .filter_map(|c| c.ok())

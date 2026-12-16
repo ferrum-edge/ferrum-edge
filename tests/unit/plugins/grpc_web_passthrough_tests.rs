@@ -15,7 +15,8 @@ use bytes::Bytes;
 use ferrum_edge::_test_support::{
     GRPC_FRAME_TRAILER, grpc_web_passthrough_body_trailer_status_for_test,
     grpc_web_passthrough_messages_for_test, grpc_web_passthrough_response_text_mode_for_test,
-    grpc_web_trailer_outcome_for_test, grpc_web_trailer_status_for_test, parse_grpc_frames,
+    grpc_web_trailer_outcome_for_test, grpc_web_trailer_status_for_test,
+    mark_request_grpc_web_translated_for_test, parse_grpc_frames,
     proxy_body_into_grpc_web_passthrough_streaming_for_test,
     proxy_body_into_grpc_web_passthrough_streaming_with_counter_for_test,
     proxy_body_into_grpc_web_streaming_for_test, proxy_body_streaming_for_test,
@@ -200,8 +201,17 @@ fn passthrough_classification_excludes_translated_and_non_grpc_web_requests() {
         Some(false)
     );
 
+    // Forged plugin-writable `grpc_web_mode` metadata alone must NOT flip
+    // pass-through handling into translated mode (#7811).
     ctx.metadata
         .insert("grpc_web_mode".to_string(), "binary".to_string());
+    assert_eq!(
+        grpc_web_passthrough_response_text_mode_for_test(&ctx, Some("application/grpc-web+proto")),
+        Some(false),
+        "plugin-writable grpc_web_mode metadata alone must not mark a request translated"
+    );
+
+    mark_request_grpc_web_translated_for_test(&mut ctx);
     assert_eq!(
         grpc_web_passthrough_response_text_mode_for_test(&ctx, Some("application/grpc-web+proto")),
         None,
@@ -584,9 +594,7 @@ fn native_and_translated_request_messages_keep_the_native_scanner() {
     let translated_context = || {
         let mut translated = observing_request_context();
         set_request_grpc_web_upload_for_test(&mut translated, true);
-        translated
-            .metadata
-            .insert("grpc_web_mode".to_string(), "text".to_string());
+        mark_request_grpc_web_translated_for_test(&mut translated);
         translated
     };
     let translated = translated_context();

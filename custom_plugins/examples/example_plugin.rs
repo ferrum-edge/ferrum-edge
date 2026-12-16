@@ -15,7 +15,7 @@
 //! `custom_plugins/`).
 
 use async_trait::async_trait;
-use http::{HeaderName, HeaderValue};
+use http::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -72,7 +72,7 @@ impl ExamplePlugin {
                 "example_plugin.header_value must be at most {MAX_HEADER_VALUE_BYTES} bytes"
             ));
         }
-        HeaderValue::from_str(&header_value).map_err(|error| {
+        crate::util::http_headers::header_value_from_text(&header_value).map_err(|error| {
             format!("example_plugin.header_value must be a valid HTTP header value: {error}")
         })?;
 
@@ -300,11 +300,16 @@ impl Plugin for ExamplePlugin {
     // fn gates_request_admission(&self) -> bool {
     //     // Return `true` if this plugin refuses requests its routes must not
     //     // serve. Like an auth plugin, it then makes the gateway refuse a
-    //     // client-selected gRPC or WebSocket request it does not support.
-    //     // Defaults to `is_auth_plugin()`, so a plugin that enforces policy
-    //     // but is not an auth plugin, and keeps the HTTP-only protocol
-    //     // default, must return `true` here or gRPC and WebSocket requests
-    //     // skip it silently.
+    //     // client-selected gRPC or WebSocket request it does not support
+    //     // (`route_protocol_admission`). Defaults to `is_auth_plugin()`, so a
+    //     // request-phase policy plugin that is not an auth plugin and omits
+    //     // gRPC or WebSocket from `supported_protocols()` is skipped silently
+    //     // on those flavors, and plugin-cache build emits a one-time structured
+    //     // WARN naming the plugin and omitted protocols. Opt in by overriding
+    //     // `supported_protocols()` (for example `HTTP_FAMILY_PROTOCOLS` or
+    //     // `ALL_PROTOCOLS`), returning `true` here (or from `is_auth_plugin()`),
+    //     // or narrowing `lifecycle_hooks()` and `is_authorize_plugin() -> false`
+    //     // for response/logging-only plugins.
     //     self.is_auth_plugin()
     // }
     //

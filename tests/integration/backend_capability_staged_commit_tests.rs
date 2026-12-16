@@ -75,7 +75,7 @@ struct StagedProbeFixture {
 
 impl StagedProbeFixture {
     async fn start(name: &str) -> Self {
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::ring_provider::provider().install_default();
         let ca = TestCa::new(name).expect("backend CA");
         let (cert, key) = ca.valid().expect("backend leaf");
         let (tcp, udp) = reserve_colocated_tcp_udp()
@@ -436,7 +436,7 @@ async fn h2_downgrade_between_the_stages_survives_the_h3_stage() {
 /// never completes a TLS handshake, so the HTTP/2 probe times out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn carried_forward_tcp_verdict_does_not_move_an_h3_only_target_onto_tcp() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ca = TestCa::new("tcp-fallback-freshness").expect("backend CA");
     let (cert, key) = ca.valid().expect("backend leaf");
     let (tcp, udp) = reserve_colocated_tcp_udp()

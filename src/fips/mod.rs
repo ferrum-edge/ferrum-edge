@@ -335,7 +335,93 @@ pub fn base_crypto_provider() -> CryptoProvider {
 /// reachable through it.
 #[cfg(feature = "fips")]
 pub fn base_crypto_provider() -> CryptoProvider {
-    rustls::crypto::aws_lc_rs::default_provider()
+    fips_profile_provider()
+}
+
+/// Key-exchange group order of the ordinary (`crypto-ring`) profile's base
+/// provider: the order `ring`'s provider shipped with through rustls 0.23.47.
+///
+/// rustls 0.23.48 moved `secp384r1` ahead of `X25519` in `ring`'s defaults.
+/// A rustls patch release must not change the first key share every
+/// Ferrum-built ClientHello carries, nor the cost of a handshake, so the base
+/// provider pins its order here. `FERRUM_TLS_KEY_EXCHANGE_GROUPS` and the TLS
+/// policy defaults (`X25519,secp256r1`) still choose the groups a policy-built
+/// configuration offers; this order governs every configuration built straight
+/// from [`base_crypto_provider`] and the provider bootstrap installs as the
+/// process default.
+pub const ORDINARY_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
+    rustls::NamedGroup::X25519,
+    rustls::NamedGroup::secp256r1,
+    rustls::NamedGroup::secp384r1,
+];
+
+/// Key-exchange group order of the `fips` profile's base provider: the order
+/// the shipped FIPS build used through rustls 0.23.47 (the approved classical
+/// groups first, the post-quantum hybrid last).
+///
+/// rustls 0.23.48 made `X25519MLKEM768` the first group of AWS-LC's defaults
+/// whatever the crate features say, and moved `secp384r1` ahead of
+/// `secp256r1`. Before it, the order depended on feature unification: the
+/// optional `secrets-aws` backend turns on rustls's `prefer-post-quantum`
+/// through the AWS SDK, which put the hybrid first in that combination only.
+/// Leading every ClientHello with a post-quantum key share is a product
+/// decision of its own, not a side effect of a dependency patch or of an
+/// unrelated optional feature, so the FIPS base provider pins the order the
+/// plain `fips` build shipped with until that decision is made.
+pub const FIPS_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
+    rustls::NamedGroup::secp256r1,
+    rustls::NamedGroup::secp384r1,
+    rustls::NamedGroup::X25519MLKEM768,
+];
+
+/// Put `groups` in `preference` order.
+///
+/// Only the order changes: the set is the one the provider was built with, so
+/// a group the provider filtered out (a non-approved group on the FIPS module)
+/// is never added back, and a group `preference` does not name keeps its
+/// relative position after the named ones.
+pub fn order_kx_groups(
+    groups: &mut [&'static dyn rustls::crypto::SupportedKxGroup],
+    preference: &[rustls::NamedGroup],
+) {
+    groups.sort_by_key(|group| {
+        preference
+            .iter()
+            .position(|name| *name == group.name())
+            .unwrap_or(preference.len())
+    });
+}
+
+/// `ring`'s rustls provider with [`ORDINARY_PROFILE_KX_GROUP_ORDER`].
+///
+/// This is the one place Ferrum calls `rustls::crypto::ring::default_provider`,
+/// which rustls 0.23.48 deprecated because `ring` implements no post-quantum
+/// key exchange. Ferrum keeps `ring` on purpose: the CPU-selected record-layer
+/// backend in [`aead_backend`] swaps only the cipher suites of this provider,
+/// and the measurements behind that selection (and behind keeping QUIC packet
+/// protection on `ring`) were taken against it. rustls offers no other
+/// constructor for a `ring` provider (its random source and key provider are
+/// private), so the deprecation is allowed here and nowhere else in `src/`.
+/// Offering a post-quantum hybrid group on the ordinary profile is a separate
+/// change.
+///
+/// Also compiled for the crate's inline tests on the `fips` profile, where the
+/// dev-dependency on `rustls/ring` makes `ring` available to test fixtures only.
+#[cfg(any(all(feature = "crypto-ring", not(feature = "fips")), test))]
+pub(crate) fn ring_provider() -> CryptoProvider {
+    #[allow(deprecated)]
+    let mut provider = rustls::crypto::ring::default_provider();
+    order_kx_groups(&mut provider.kx_groups, ORDINARY_PROFILE_KX_GROUP_ORDER);
+    provider
+}
+
+/// The AWS-LC FIPS module's rustls provider with
+/// [`FIPS_PROFILE_KX_GROUP_ORDER`].
+#[cfg(feature = "fips")]
+pub(crate) fn fips_profile_provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    order_kx_groups(&mut provider.kx_groups, FIPS_PROFILE_KX_GROUP_ORDER);
+    provider
 }
 
 /// The provider bootstrap installs for a resolved record-layer selection.

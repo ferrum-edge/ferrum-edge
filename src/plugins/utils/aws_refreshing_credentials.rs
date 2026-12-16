@@ -49,7 +49,6 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwapOption;
 use futures_util::FutureExt as _;
 use futures_util::future::{BoxFuture, Shared};
-use http::HeaderValue;
 
 use super::aws_sigv4::AwsSigV4Config;
 use crate::plugins::utils::log_sampling::warn_sampled;
@@ -137,14 +136,17 @@ impl AwsCredentialSnapshot {
     /// answer that is not would fail every signed request. The reason names a
     /// field only, never a value.
     fn validate(&self) -> Result<(), &'static str> {
-        if self.access_key_id.is_empty() || HeaderValue::from_str(&self.access_key_id).is_err() {
+        if self.access_key_id.is_empty()
+            || crate::util::http_headers::header_value_from_text(&self.access_key_id).is_err()
+        {
             return Err("the credential provider returned an unusable access key id");
         }
         if self.secret_access_key.is_empty() {
             return Err("the credential provider returned an empty secret access key");
         }
         if let Some(token) = self.session_token.as_deref()
-            && (token.is_empty() || HeaderValue::from_str(token).is_err())
+            && (token.is_empty()
+                || crate::util::http_headers::header_value_from_text(token).is_err())
         {
             return Err("the credential provider returned an unusable session token");
         }

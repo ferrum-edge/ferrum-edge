@@ -5563,8 +5563,7 @@ async fn unadmitted_forwarded_origin_still_fails_closed_before_dispatch() {
 
 /// Mark the request the way `grpc_web` marks one it translated to native gRPC.
 fn mark_grpc_web_translated(ctx: &mut RequestContext) {
-    ctx.metadata
-        .insert("grpc_web_mode".to_string(), "binary".to_string());
+    ferrum_edge::_test_support::mark_request_grpc_web_translated_for_test(ctx);
 }
 
 #[tokio::test]

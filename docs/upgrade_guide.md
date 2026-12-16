@@ -296,6 +296,49 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### Consistent hashing honours target weights (#8058)
+
+**Behaviour change.** `consistent_hashing` now sizes each target's share of
+the hash ring by its `weight` (see
+[Consistent Hashing](load_balancing.md#consistent-hashing)). On 1.1.1 every
+target got 150 ring points whatever its weight, so new keys were spread about
+evenly.
+
+**Who is affected.** Upstreams (or subsets / port overrides) whose effective
+algorithm is `consistent_hashing` and whose targets do not all have the same
+weight. That includes Gateway API routes with `sessionPersistence` and a
+weighted `backendRefs` split, mesh upstreams with endpoint weights, and any
+target with `weight: 0`. Upstreams whose targets all share one weight build
+the same 150-point-per-target ring as 1.1.1; selection only differs for keys
+that cross the 128-position walk bound when eligible targets hold a small
+share of the ring (for example during wide outages or narrow locality
+groups), which now fall back to weighted rendezvous (HRW) hashing.
+
+**What changes on upgrade.**
+
+- New keys follow the configured weights: a 90/10 split now sends about 90% /
+  10% of new keys instead of about 50% / 50%.
+- Because the ring changes, some keys that hash (`hash_on: ip`,
+  `header:<name>`, or a `cookie:<name>` request without a valid session
+  token) map to a different target once, at the upgrade. Clients with a valid
+  sticky `cookie:<name>` session token stay on their bound target.
+- A weight-0 target (only discovery sources such as Istio `ServiceEntry` /
+  `WorkloadEntry` endpoints publish one; configured targets need 1 to 65535)
+  receives no new keys while any positive-weight candidate is eligible. It
+  keeps existing cookie sessions, and it still serves keys when every
+  positive-weight candidate is unhealthy.
+- Targets that share one `host:port` in the same upstream (for example two
+  `backendRefs` that resolve to one endpoint through different Services) now
+  each receive their share; on 1.1.1 the first such entry received every key.
+- Very uneven weights (beyond about 100:1) are approximated because each ring
+  is capped at 16,384 points (or 150 per positive-weight target, if larger).
+
+**How to prepare.** If an application depends on IP- or header-hashed
+affinity for unequal-weight upstreams, expect one remap at the upgrade, or
+set equal weights before upgrading and shift them afterwards. To keep a
+discovered endpoint in rotation for new keys, publish a positive weight for it
+instead of `0`.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
@@ -340,6 +383,33 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 **How to fix:** remove the key to use its default, or set a valid value (see
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
+
+### A hostless HTTPRoute is served on every listener it attaches to (#7845)
+
+**Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
+parentRef selects a whole Gateway attaches to every listener of that Gateway.
+In 1.1.1, when the Gateway also had a hostname-less listener, the route was
+served only on the hostname-less listener(s), while status reported it
+attached and `Programmed` on every listener. It is now served on each
+listener with that listener's own hostname: any host on a hostname-less
+listener, the listener hostname on a hostnamed one.
+
+**Who is affected.** Gateways that mix hostname-less and hostnamed listeners
+on different ports, such as a plain `http` listener next to an `https`
+listener with a hostname, with hostless routes attached to the whole Gateway.
+
+**What changes.** Those routes start serving the hostnamed listeners' ports.
+Each new claim is arbitrated against the routes already on that port and
+path in the same namespace: the older route (oldest `creationTimestamp`, then
+`{namespace}/{name}`) keeps the overlapping host+path, and the newer one is
+reported `Conflicted=True` for that claim only. A route that served a
+hostnamed port alone in 1.1.1 can therefore lose that path to an older
+hostless route on the same Gateway, and a GRPCRoute on such a listener can
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+routes of one kind making the same match on one listener now contend whatever
+their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
+parentRef a `sectionName` or `port`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 

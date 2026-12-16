@@ -569,7 +569,7 @@ async fn held_tenant_refusal_blocks_cache_population_until_the_watcher_sees_reco
         return;
     }
 
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let work = tempfile::tempdir().unwrap();
     let root = work.path().join("tenant");
     let outside = work.path().join("outside");

@@ -144,7 +144,7 @@ async fn start_tls_echo_server_on(listener: TcpListener) -> tokio::task::JoinHan
 
         let key = PrivateKeyDer::from_pem_slice(&key_pem[..]).expect("Failed to parse key PEM");
 
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .expect("protocol versions")
@@ -378,7 +378,7 @@ where
 
 /// Build a TLS client connector that trusts self-signed certs (for testing).
 fn insecure_tls_connector() -> tokio_rustls::TlsConnector {
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")

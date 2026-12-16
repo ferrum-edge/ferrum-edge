@@ -20,6 +20,12 @@
 #[path = "support/diagnostic_interest.rs"]
 pub(crate) mod diagnostic_test_interest;
 
+// `ring`'s rustls provider for fixtures; the one deprecated rustls call in the
+// test tree (see tests/support/ring_provider.rs).
+#[allow(dead_code)]
+#[path = "support/ring_provider.rs"]
+pub(crate) mod ring_provider;
+
 #[path = "common/isolated_audit_fallback.rs"]
 mod isolated_audit_fallback;
 pub use isolated_audit_fallback::isolated_audit_fallback_dir;

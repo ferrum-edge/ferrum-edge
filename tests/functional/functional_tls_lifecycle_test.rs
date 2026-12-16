@@ -307,7 +307,7 @@ async fn start_https_echo_on(
             .filter_map(|r| r.ok())
             .collect();
         let pk = PrivateKeyDer::from_pem_slice(key.as_bytes()).unwrap();
-        let provider = rustls::crypto::ring::default_provider();
+        let provider = crate::ring_provider::provider();
         let builder = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
             .with_safe_default_protocol_versions()
             .unwrap();
@@ -940,7 +940,7 @@ async fn fetch_server_cert_cn(port: u16) -> Option<String> {
     let verifier = Arc::new(CertCapturingVerifier {
         captured: captured.clone(),
     });
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .ok()?
@@ -1054,7 +1054,7 @@ fn mtls_client_config(
         .collect();
     let client_key =
         PrivateKeyDer::from_pem_slice(client.key_pem.as_bytes()).expect("read client key");
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::ring_provider::provider());
     let mut config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .expect("client protocol versions")

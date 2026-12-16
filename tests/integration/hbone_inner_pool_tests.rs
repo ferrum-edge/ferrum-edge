@@ -792,7 +792,7 @@ struct Fixture {
 }
 
 async fn fixture(behaviour: AppBehaviour, advertise: bool) -> Fixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ids = identities();
     let app = start_app(behaviour).await;
     let peer = start_peer(svid_slot(ids.peer), app.addr, advertise).await;
@@ -1656,7 +1656,7 @@ fn route_of(parts: &HboneInnerKeyParts<'_>) -> String {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn every_admission_component_partitions_the_key() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ids = identities();
     let pool = source_pool(ids.gateway);
     let credential = pool
@@ -1847,7 +1847,7 @@ async fn every_admission_component_partitions_the_key() {
 /// on them would fragment the pool without bounding anything.
 #[tokio::test(flavor = "multi_thread")]
 async fn per_request_policy_is_not_part_of_the_key() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ids = identities();
     let pool = source_pool(ids.gateway);
     let credential = pool
@@ -2060,7 +2060,7 @@ async fn gateway_fixture_with_cutoff(
     advertise: bool,
     response_buffer_cutoff_bytes: usize,
 ) -> GatewayFixture {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ids = gateway_identities();
     let app = start_app(behaviour).await;
     let peer = start_peer(ids.peer_slot, app.addr, advertise).await;
@@ -2674,7 +2674,7 @@ async fn source_material_that_moved_during_the_dial_refuses_the_nested_publicati
 
 #[tokio::test(flavor = "multi_thread")]
 async fn the_source_dial_fence_notices_a_gateway_svid_rotation() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let first = identities();
     let second = identities();
     let slot = svid_slot(first.gateway);
@@ -3024,7 +3024,7 @@ async fn a_publication_that_retires_nothing_does_not_fence_outstanding_leases() 
 /// future `notAfter` bound.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_source_credential_deadline_is_derived_once_per_svid_snapshot() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let ids = identities();
     let pool = source_pool(ids.gateway);
     let first = pool

@@ -4099,7 +4099,7 @@ fn validate_header_content_media_type_key(
     header_name: &str,
 ) -> Result<(), ExtractError> {
     let path = format!("encoding['{property}'].headers['{header_name}'].content['{value}']");
-    if value.parse::<http::HeaderValue>().is_err() {
+    if crate::util::http_headers::header_value_from_text(value).is_err() {
         return Err(ExtractError::MalformedExtension {
             which: "requestBody.content.encoding",
             error: format!("{path} must be a valid HTTP header value"),

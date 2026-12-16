@@ -41,8 +41,7 @@ use ferrum_edge::tls::{NoVerifier, TlsPolicy};
 const HOST: &str = "app.example.com";
 
 fn ensure_crypto_provider() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 fn port_scoped_https_proxy(id: &str, backend_port: u16, listen_port: u16) -> Proxy {
@@ -178,14 +177,13 @@ fn self_signed_server_config() -> Arc<rustls::ServerConfig> {
         .collect();
     let key_pem = key_pair.serialize_pem();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("read private key");
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, private_key)
-    .expect("server config");
+    let mut config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, private_key)
+            .expect("server config");
     config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     Arc::new(config)
 }
@@ -193,7 +191,7 @@ fn self_signed_server_config() -> Arc<rustls::ServerConfig> {
 fn test_tls_policy() -> TlsPolicy {
     TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS13, &rustls::version::TLS12],
-        crypto_provider: Arc::new(rustls::crypto::ring::default_provider()),
+        crypto_provider: Arc::new(crate::ring_provider::provider()),
         prefer_server_cipher_order: true,
         session_cache_size: 1024,
         early_data_max_size: 0,
@@ -201,14 +199,13 @@ fn test_tls_policy() -> TlsPolicy {
 }
 
 fn insecure_tls_connector(alpn: &[&[u8]]) -> TlsConnector {
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("protocol versions")
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(NoVerifier))
-    .with_no_client_auth();
+    let mut config =
+        rustls::ClientConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(NoVerifier))
+            .with_no_client_auth();
     config.alpn_protocols = alpn.iter().map(|p| p.to_vec()).collect();
     TlsConnector::from(Arc::new(config))
 }

@@ -422,7 +422,7 @@ fn parse_request_match(val: Option<&Value>) -> Result<Option<RequestMatch>, Stri
         let Value::String(value) = raw_value else {
             return Err("fault_injection: `match.headers` values must be strings".to_string());
         };
-        if http::HeaderValue::from_str(value).is_err() {
+        if crate::util::http_headers::header_value_from_text(value).is_err() {
             return Err(
                 "fault_injection: `match.headers` values must be valid HTTP header values"
                     .to_string(),

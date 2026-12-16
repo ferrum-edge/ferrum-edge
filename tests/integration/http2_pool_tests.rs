@@ -211,7 +211,7 @@ async fn start_tls_backend_on_counted(
         .collect();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -1347,7 +1347,7 @@ fn test_h2_tls_acceptor() -> tokio_rustls::TlsAcceptor {
         .collect();
     let private_key =
         PrivateKeyDer::from_pem_slice(include_bytes!("../certs/server.key")).expect("backend key");
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("protocol versions")
@@ -3108,7 +3108,7 @@ async fn start_h2_tls_host_echo_backend()
         .collect();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes())?;
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()?
         .with_no_client_auth()
@@ -3218,14 +3218,13 @@ async fn assert_unclassified_https_uploads(
         .expect("backend certificates");
     let key =
         PrivateKeyDer::from_pem_slice(include_bytes!("../certs/server.key")).expect("backend key");
-    let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("backend TLS versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("backend TLS config");
+    let mut tls_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("backend TLS versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("backend TLS config");
     tls_config.alpn_protocols = if h2_backend {
         vec![b"h2".to_vec(), b"http/1.1".to_vec()]
     } else {
@@ -5276,7 +5275,7 @@ async fn start_early_answer_h2_tls_backend(
         .filter_map(|cert| cert.ok())
         .collect();
     let private_key = PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("backend key");
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut tls_config = rustls::ServerConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("backend TLS versions")

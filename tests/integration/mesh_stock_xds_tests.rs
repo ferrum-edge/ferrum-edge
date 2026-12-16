@@ -1841,9 +1841,7 @@ mod tls_lifecycle {
     const THIRD_CLUSTER: &str = "outbound|9080||poison.default.svc.cluster.local";
 
     fn ensure_crypto_provider() {
-        let _ = rustls::crypto::CryptoProvider::install_default(
-            rustls::crypto::ring::default_provider(),
-        );
+        let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
     }
 
     /// One CA plus a server leaf and a client leaf issued from it.

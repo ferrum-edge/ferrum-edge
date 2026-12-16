@@ -483,7 +483,7 @@ pub fn is_non_utf8_fail_closed_forwarding_header(name: &str) -> bool {
 }
 
 /// True when `value` is non-blank and every byte is accepted by
-/// `http::HeaderValue::from_str` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
+/// `header_value_from_text` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
 /// with no CTLs or DEL `0x7F`).
 #[inline]
 pub fn is_wire_forwardable_header_value(value: &str) -> bool {
@@ -830,7 +830,7 @@ pub fn confine_connection_nominated_request_headers(
     }
     headers.remove(http::header::CONNECTION);
     if !retained.is_empty()
-        && let Ok(value) = http::HeaderValue::from_str(&retained)
+        && let Ok(value) = crate::util::http_headers::header_value_from_text(&retained)
     {
         headers.insert(http::header::CONNECTION, value);
     }
@@ -1245,7 +1245,7 @@ pub fn merge_proxy_headers_preserving_repeated(
         // pristine field set before parsing the replacement so invalid output
         // is dropped instead of resurrecting the client's original value.
         headers.remove(&name);
-        if let Ok(val) = http::HeaderValue::from_str(v) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(v) {
             headers.insert(name, val);
         }
     }
@@ -2679,7 +2679,7 @@ pub fn apply_sanitized_response_headers(
 /// Whether a backend `http::HeaderMap` can bypass the `HashMap<String, String>`
 /// round-trip on the streaming response-header passthrough path with 1:1 wire
 /// parity: every header name occurs once (or is `set-cookie`) and every value
-/// is visible ASCII/HTAB that `HeaderValue::from_str` accepts unchanged.
+/// is visible ASCII/HTAB that `header_value_from_text` accepts unchanged.
 #[inline]
 pub(crate) fn response_headers_passthrough_eligible(headers: &http::HeaderMap) -> bool {
     if headers.contains_key(http::header::CONNECTION) {
@@ -2766,7 +2766,9 @@ pub(crate) fn sanitize_client_response_header_map_for_wire(
         ClientResponseFraming::ExactBody { status, len } => {
             if status_forbids_response_body(status) {
                 headers.remove(http::header::CONTENT_LENGTH);
-            } else if let Ok(val) = http::HeaderValue::from_str(&len.to_string()) {
+            } else if let Ok(val) =
+                crate::util::http_headers::header_value_from_text(&len.to_string())
+            {
                 headers.insert(http::header::CONTENT_LENGTH, val);
             }
         }
@@ -2803,7 +2805,7 @@ pub fn append_set_cookie_header(
 /// `Set-Cookie` must not be folded into one value (RFC 6265), so the proxy keeps
 /// multiple cookies newline-joined in the response-header map (see
 /// `collect_response_headers_generic` and the sticky-session / OIDC
-/// rolling-session appends). `HeaderValue::from_str` rejects the embedded
+/// rolling-session appends). `header_value_from_text` rejects the embedded
 /// newline, so a joined value would otherwise drop the entire `set-cookie`
 /// header. Every protocol response builder (H1, H2/gRPC, H3) routes through this
 /// so they split cookies identically.
@@ -2814,13 +2816,13 @@ pub fn apply_response_headers(
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("set-cookie") {
             for cookie_val in v.split('\n') {
-                if let Ok(val) = http::HeaderValue::from_str(cookie_val) {
+                if let Ok(val) = crate::util::http_headers::header_value_from_text(cookie_val) {
                     builder = builder.header(http::header::SET_COOKIE, val);
                 }
             }
         } else if let (Ok(name), Ok(val)) = (
             http::HeaderName::from_bytes(k.as_bytes()),
-            http::HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             builder = builder.header(name, val);
         }

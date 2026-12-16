@@ -16565,7 +16565,10 @@ components:
           minimum: 1
           maximum: 65535
           default: 1
-          description: Relative weight for weighted round-robin
+          description: >-
+            Relative weight. Sets the target's share of picks for
+            weighted_round_robin and its share of new keys (hash-ring points)
+            for consistent_hashing.
         tags:
           type: object
           default: {}
