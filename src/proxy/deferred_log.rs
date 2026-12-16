@@ -584,12 +584,25 @@ impl DeferredTransactionLogger {
                 reason.to_string(),
             );
         } else if request_protocol_is_grpc {
-            // A gRPC stream that ends without terminal status is UNKNOWN, not
-            // an unqualified successful HTTP 200. Preserve a Trailers-Only
-            // header status when one was captured; otherwise seed code 2.
+            // A gRPC stream that ends without terminal status is not an
+            // unqualified successful HTTP 200. Preserve a Trailers-Only header
+            // status when one was captured. Otherwise an authorization lifetime
+            // that ended the stream is the gateway's UNAUTHENTICATED, a stream
+            // the client disconnected from is CANCELLED (issue #7826), and any
+            // other is UNKNOWN. A client deadline arrives as
+            // `outcome.grpc_status` above.
             ctx.metadata
                 .entry("grpc_status".to_string())
-                .or_insert_with(|| crate::proxy::grpc_proxy::grpc_status::UNKNOWN.to_string());
+                .or_insert_with(|| {
+                    if outcome.authorization_termination.is_some() {
+                        crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED
+                    } else {
+                        crate::proxy::client_abort::missing_post_header_grpc_status(
+                            outcome.client_disconnected,
+                        )
+                    }
+                    .to_string()
+                });
         }
 
         // Re-derive wall-clock total so streaming responses report the real

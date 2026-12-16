@@ -241,6 +241,9 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 - 011 — [flush HTTP/1 bytes buffered by the write re-check before yielding](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/README.md)
   (upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143),
   [patch](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch))
+- 012 — [stop re-polling the HTTP/1 write side once the dispatcher is closing](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/README.md)
+  (upstream [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086),
+  [patch](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch))
 
 ### h2
 

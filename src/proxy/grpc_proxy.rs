@@ -1846,10 +1846,20 @@ impl GrpcPoolManager {
             )
             .await
             .map_err(|e| {
-                GrpcProxyError::backend_unavailable(
-                    GrpcBackendUnavailableKind::DnsResolution,
-                    format!("DNS resolution failed for {}: {}", host, e),
-                )
+                let message = format!("DNS resolution failed for {}: {}", host, e);
+                // An egress-policy denial keeps its typed marker as the source,
+                // which is what classifies it (issue #7811).
+                match crate::dns::egress_policy_denial_in_chain(e.as_ref()) {
+                    Some(denial) => GrpcProxyError::backend_unavailable_with_source(
+                        GrpcBackendUnavailableKind::DnsResolution,
+                        message,
+                        denial.clone(),
+                    ),
+                    None => GrpcProxyError::backend_unavailable(
+                        GrpcBackendUnavailableKind::DnsResolution,
+                        message,
+                    ),
+                }
             })?;
         crate::plugins::otel_tracing::note_backend_dns_resolution_since(dns_started);
 
@@ -2961,8 +2971,9 @@ impl From<crate::pool::SharedPoolCreateError> for GrpcProxyError {
                 // ErrorClass lives on `err` and is restored via the source chain
                 // in `classify_grpc_proxy_error`. DispatchPolicyRejected creators
                 // use DnsResolution (egress denial before dial); preserve that
-                // shape so `message.contains("egress policy")` retry/CB guards
-                // stay aligned with the creator path.
+                // shape. The retry/CB guards read the captured class through
+                // `retry::grpc_error_is_egress_policy_denial`, so waiters and the
+                // creator stay aligned.
                 let kind = match err.error_class() {
                     ErrorClass::DnsLookupError | ErrorClass::DispatchPolicyRejected => {
                         GrpcBackendUnavailableKind::DnsResolution
@@ -5106,6 +5117,16 @@ fn mesh_mtls_pool_error_to_grpc(error: HbonePoolError) -> GrpcProxyError {
             kind: GrpcTimeoutKind::Connect,
             message: format!("sidecar mTLS connect timeout after {}ms", timeout_ms),
         },
+        // A mesh-mTLS resolve refused by the backend egress policy keeps its
+        // typed marker, which classifies it `DispatchPolicyRejected` (#7811).
+        E::DnsLookup {
+            egress_policy_denied: true,
+            ..
+        } => GrpcProxyError::backend_unavailable_with_source(
+            GrpcBackendUnavailableKind::DnsResolution,
+            message.clone(),
+            crate::dns::EgressPolicyDenied::new(message),
+        ),
         E::DnsLookup { .. } => GrpcProxyError::backend_unavailable_with_source(
             GrpcBackendUnavailableKind::DnsResolution,
             message,

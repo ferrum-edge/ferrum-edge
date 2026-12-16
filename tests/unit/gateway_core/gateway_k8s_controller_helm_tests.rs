@@ -107,6 +107,12 @@ fn opt_in_fails_render_and_points_at_ferrum_mesh() {
     );
 }
 
+/// The one RBAC template the chart ships: the opt-in, data-plane-only,
+/// namespaced Secret `get` grant for Gateway API listener certificates (issue
+/// #8061; pinned in `gateway_api_secret_reader_helm_tests`). It is never a
+/// controller grant and never renders in mode=cp.
+const GATEWAY_API_SECRET_READER_TEMPLATE: &str = "gateway-api-secret-reader.yaml";
+
 #[test]
 fn chart_does_not_render_controller_rbac() {
     let templates = chart_root().join("templates");
@@ -117,6 +123,18 @@ fn chart_does_not_render_controller_rbac() {
         let entry = entry.expect("read templates dirent");
         let name = entry.file_name();
         let name = name.to_string_lossy();
+        if name == GATEWAY_API_SECRET_READER_TEMPLATE {
+            let body = read(&format!("templates/{name}"));
+            assert!(
+                !body.contains("kind: ClusterRole") && !body.contains("kind: ClusterRoleBinding"),
+                "the Gateway API Secret reader must stay namespaced"
+            );
+            assert!(
+                body.contains("(eq .Values.mode \"dp\")"),
+                "the Gateway API Secret reader must never render outside mode=dp"
+            );
+            continue;
+        }
         assert!(
             !name.to_lowercase().contains("rbac"),
             "ferrum-gateway must not ship an RBAC template ({name}); \

@@ -1165,6 +1165,49 @@
       ]
     },
     {
+      "id": "hyper-012-h1-closing-dispatcher-releases-body",
+      "label": "hyper HTTP/1 dispatcher stops re-polling its write side once it is closing",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "In hyper 1.10.0 proto::h1::dispatch::Dispatcher::can_write_again returned true whenever body_rx was set, even after close() had set is_closing. When an HTTP/1.1 client connection's response future was dropped while its request body was still pending (Ferrum's dispatcher giving up at backend_read_timeout_ms on an unpumped streaming upload), poll_read_head saw the canceled callback and closed the dispatcher, but poll_write returned early on is_closing and poll_loop kept continuing and yielding without ever reaching is_done. The connection task never finished, so it never dropped the request body: the client's HTTP/1.1 connection and the backend connection both stayed open after the gateway's response (#8062). Backports upstream hyperium/hyper#4086 (shipped in hyper 1.10.1).",
+      "upstream": {
+        "filing": "filed",
+        "github_repo": "hyperium/hyper",
+        "pr_number": 4086,
+        "issue_number": 4085,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Retire when the vendored hyper 1.10.0 patch stack (patches 001-011) is rebased onto hyper >= 1.10.1 (which ships hyperium/hyper#4086), or when the vendored hyper crate is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "blocked",
+          "notes": "Reviewed 2026-12-15: upstream hyperium/hyper#4086 merged and shipped in hyper 1.10.1 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-011) and re-verifying the pinned crates.io archive manifest."
+        },
+        "merged_release_hold": {
+          "reviewed_on": "2026-12-15",
+          "expires_on": "2027-01-14",
+          "owner": "Ferrum Edge maintainers",
+          "latest_release": "1.13.1",
+          "merge_commit": "c6cb906fdcbc3df64fc3fb613be57430e0387e48",
+          "reason": "Upstream PR #4086 merged and shipped in hyper 1.10.1 (latest stable 1.13.1), but adopting a newer hyper requires rebasing the existing vendored hyper 1.10.0 patch stack (patches 001-011) and re-verifying the pinned crates.io archive manifest.",
+          "evidence": [
+            "https://github.com/hyperium/hyper/pull/4086",
+            "https://github.com/hyperium/hyper/releases/tag/v1.10.1"
+          ]
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/h1_closing_dispatcher_tests.rs",
+        "tests/functional/scripted_backend_tests.rs (h1_unpumped_stalled_upload_closes_the_client_connection_after_the_response)"
+      ]
+    },
+    {
       "id": "h2-001-coalesce-data-frame-writes",
       "label": "h2 writes several DATA frames per write call",
       "crate": "h2",

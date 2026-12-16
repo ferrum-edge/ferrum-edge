@@ -178,12 +178,12 @@ impl ReqwestPoolManager {
             && let Ok(ip) = dns_override.parse::<std::net::IpAddr>()
             && let Some(reason) = self.global_env_config.backend_allow_ips.deny_reason(&ip)
         {
-            anyhow::bail!(
-                "Proxy '{}': dns_override IP {} denied by backend egress policy: {}",
-                proxy.id,
-                ip,
-                reason
-            );
+            return Err(anyhow::Error::new(crate::dns::EgressPolicyDenied::new(
+                format!(
+                    "Proxy '{}': dns_override IP {} denied by backend egress policy: {}",
+                    proxy.id, ip, reason
+                ),
+            )));
         }
         let dns_resolver = Arc::new(DnsCacheResolver::with_dns_override(
             self.dns_cache.clone(),
