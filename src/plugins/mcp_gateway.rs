@@ -751,7 +751,7 @@ impl McpUpstreamHeaders {
     /// Add every configured header to a gateway-originated upstream request.
     fn apply_to_request(&self, mut request: reqwest::RequestBuilder) -> reqwest::RequestBuilder {
         for (name, value) in self.0.iter() {
-            request = request.header(name.as_str(), value.as_str());
+            request = request.header(name.as_str(), value.as_bytes());
         }
         request
     }
@@ -3108,7 +3108,8 @@ impl McpGateway {
             .header("accept", MCP_STREAMABLE_HTTP_ACCEPT)
             .header(
                 "mcp-protocol-version",
-                self.protocol_version_for_session(downstream_session_id),
+                self.protocol_version_for_session(downstream_session_id)
+                    .as_bytes(),
             )
             .json(&body);
         let request = server.headers.apply_to_request(request);
@@ -3288,9 +3289,12 @@ impl McpGateway {
             .post(upstream_url)
             .header("content-type", "application/json")
             .header("accept", MCP_STREAMABLE_HTTP_ACCEPT)
-            .header("mcp-protocol-version", protocol_version);
+            .header("mcp-protocol-version", protocol_version.as_bytes());
         if let Some(session_id) = upstream_session_id {
-            request = request.header(&self.sessions.upstream_session_header, session_id);
+            request = request.header(
+                &self.sessions.upstream_session_header,
+                session_id.as_bytes(),
+            );
         }
         request = server.headers.apply_to_request(request);
         request = stamp_upstream_proxy_hops(request, ctx);
@@ -3951,10 +3955,14 @@ impl McpGateway {
             .header("accept", MCP_STREAMABLE_HTTP_ACCEPT)
             .header(
                 "mcp-protocol-version",
-                self.protocol_version_for_upstream(downstream_session_id, &server.server_id),
+                self.protocol_version_for_upstream(downstream_session_id, &server.server_id)
+                    .as_bytes(),
             );
         if let Some(session_id) = upstream_session_id {
-            request = request.header(&self.sessions.upstream_session_header, session_id);
+            request = request.header(
+                &self.sessions.upstream_session_header,
+                session_id.as_bytes(),
+            );
         }
         request = server.headers.apply_to_request(request);
         request = stamp_upstream_proxy_hops(request, ctx);
@@ -8854,8 +8862,11 @@ async fn delete_upstream_session(
     };
     let request = client
         .delete(upstream_url)
-        .header(upstream_session_header, teardown.upstream_session_id)
-        .header("mcp-protocol-version", teardown.protocol_version);
+        .header(
+            upstream_session_header,
+            teardown.upstream_session_id.as_bytes(),
+        )
+        .header("mcp-protocol-version", teardown.protocol_version.as_bytes());
     let request = server.headers.apply_to_request(request);
     let request = crate::proxy::hop_limit::stamp_plugin_call_proxy_hops(request, hops);
     match http_client
@@ -11821,7 +11832,7 @@ fn parse_server_headers(
         if value.is_empty() {
             return Err(format!("{field} must not be empty"));
         }
-        if http::HeaderValue::from_str(&value).is_err() {
+        if crate::util::http_headers::header_value_from_text(&value).is_err() {
             return Err(format!("{field} is not a valid HTTP header value"));
         }
         resolved.push((lower, value));

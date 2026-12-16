@@ -21,6 +21,7 @@ use url::{Host, Url};
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
+use super::utils::json_sniff;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
 use super::utils::socket_host::is_loopback_ip_literal_endpoint;
@@ -2052,7 +2053,7 @@ impl FirewallEngine {
                     })
                 })
                 .await?;
-            request = request.header(provider.auth_header.as_str(), authorization.as_str());
+            request = request.header(provider.auth_header.as_str(), authorization.as_bytes());
         }
         // An embedding endpoint that resolves back to the gateway is refused at
         // the proxy hop limit like a looping route (issue #6128). The shared
@@ -2751,8 +2752,10 @@ impl Plugin for AiSemanticFirewall {
         }
 
         let Some(buffered) = ctx.metadata.get("request_body") else {
-            // A non-UTF-8 body under a non-JSON label is an ordinary binary
-            // upload, not a mislabeled prompt.
+            // A non-UTF-8 body under a non-JSON label has no text view here.
+            // The final-body hook sees its exact bytes and sniffs them: a
+            // possible JSON document (UTF-16 / UTF-32, for one) is held to the
+            // declared-JSON rules there, and a binary upload is left alone.
             if !json_content_type {
                 return PluginResult::Continue;
             }
@@ -2766,8 +2769,13 @@ impl Plugin for AiSemanticFirewall {
                 },
             );
         };
-        // Under a non-JSON label only a body that sniffs as JSON is in scope.
-        if !json_content_type && !looks_like_json(buffered.as_bytes()) {
+        // Under a non-JSON label only a body that may be a JSON document to
+        // some decoder is in scope (the shared sniff, which also leaves genuine
+        // gRPC-Web framing alone); once in scope it is held to exactly the
+        // declared-JSON rules below, including a strict-parse failure.
+        if !json_content_type
+            && !json_sniff::sniffed_body_may_be_json(content_type, buffered.as_bytes())
+        {
             return PluginResult::Continue;
         }
         // Enforce the inspection ceiling BEFORE copying, parsing, extracting,
@@ -2806,14 +2814,13 @@ impl Plugin for AiSemanticFirewall {
         // `ctx.metadata`, instead of copying the body to end that borrow
         // (issue #7132). The digest is computed only when request rules will
         // record it.
+        // A sniffed body reaches this parse only when it may be a JSON
+        // document: a lenient upstream decoder (`NaN`, comments, trailing
+        // commas, lone surrogates) may read a prompt the strict parser
+        // refuses, so a refusal here is uninspectable under every label.
         let json: Value = match serde_json::from_slice(strip_json_bom(buffered.as_bytes())) {
             Ok(json) => json,
             Err(_) => {
-                // A body that is not even JSON under a non-JSON label cannot be
-                // a JSON prompt to any backend; leave it alone.
-                if !json_content_type {
-                    return PluginResult::Continue;
-                }
                 return self.engine.handle_uninspectable_body(
                     ctx,
                     Direction::Request,
@@ -2852,7 +2859,10 @@ impl Plugin for AiSemanticFirewall {
 
         let was_governed = self.request_hash(ctx).is_some();
         let json_content_type = content_type.is_some_and(declares_json_document);
-        if !json_content_type && !looks_like_json(body) && !was_governed {
+        if !json_content_type
+            && !was_governed
+            && !json_sniff::sniffed_body_may_be_json(content_type, body)
+        {
             return PluginResult::Continue;
         }
 
@@ -2890,17 +2900,21 @@ impl Plugin for AiSemanticFirewall {
                 "ambiguous_json",
             );
         }
+        // In scope here means declared JSON, governed earlier, or a sniffed
+        // body that may be a JSON document: a strict-parse refusal is
+        // uninspectable in every case. Bytes that are not UTF-8 (UTF-16 /
+        // UTF-32 JSON, for one) are reported as such.
         let json: Value = match serde_json::from_slice(strip_json_bom(body)) {
             Ok(json) => json,
             Err(_) => {
-                if !json_content_type && !was_governed {
-                    return PluginResult::Continue;
-                }
-                return self.engine.handle_uninspectable_body(
-                    ctx,
-                    Direction::Request,
-                    "malformed_json",
-                );
+                let reason = if std::str::from_utf8(body).is_err() {
+                    "non_utf8_body"
+                } else {
+                    "malformed_json"
+                };
+                return self
+                    .engine
+                    .handle_uninspectable_body(ctx, Direction::Request, reason);
             }
         };
         // Reuse the digest the unchanged-body skip above already computed.

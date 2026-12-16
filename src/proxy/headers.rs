@@ -26,6 +26,14 @@
 /// Expand one closed header-name inventory into both a `&[&str]` const and the
 /// matching hot-path `matches!` predicate so documentation inventories cannot
 /// drift from the predicate arms.
+///
+/// The `backend_folded` form matches the way CGI-style backends read a field
+/// name ([`field_names_equivalent_for_backends`]: ASCII case-insensitive, `_`
+/// read as `-`), so `Transfer_Encoding` or `X_Grpc_Web_Mode` is in the set
+/// too. Its hot path stays the exact `matches!`: a lowercase hyphenated name
+/// that misses it costs one bit test against the set's compile-time length
+/// mask, and only a name of a member's length that carries an uppercase byte
+/// or an underscore is compared under the folding. Nothing allocates.
 macro_rules! define_header_name_set {
     (
         $(#[$const_meta:meta])*
@@ -43,6 +51,58 @@ macro_rules! define_header_name_set {
             matches!(name, $($name)|+)
         }
     };
+    (
+        $(#[$const_meta:meta])*
+        $const_vis:vis const $const_name:ident;
+        $(#[$fn_meta:meta])*
+        $fn_vis:vis fn $fn_name:ident;
+        backend_folded [$($name:literal),+ $(,)?]
+    ) => {
+        $(#[$const_meta])*
+        $const_vis const $const_name: &[&str] = &[$($name),+];
+
+        $(#[$fn_meta])*
+        #[inline]
+        $fn_vis fn $fn_name(name: &str) -> bool {
+            const LENGTH_MASK: u64 = header_name_length_mask($const_name);
+            matches!(name, $($name)|+)
+                || matches_backend_folded_member(name, $const_name, LENGTH_MASK)
+        }
+    };
+}
+
+/// Bit `n` is set when some member of `names` is `n` bytes long. Evaluated at
+/// compile time; a member of 64 bytes or more fails the build rather than
+/// silently escaping the folded comparison.
+const fn header_name_length_mask(names: &[&str]) -> u64 {
+    let mut mask = 0u64;
+    let mut index = 0;
+    while index < names.len() {
+        let len = names[index].len();
+        assert!(
+            len < 64,
+            "header name set members must be shorter than 64 bytes"
+        );
+        mask |= 1u64 << len;
+        index += 1;
+    }
+    mask
+}
+
+/// The folded half of a `backend_folded` name set: whether `name` is a
+/// non-exact spelling (uppercase byte or `_`) of a member of `names` under
+/// [`field_names_equivalent_for_backends`]. `length_mask` comes from
+/// [`header_name_length_mask`] over the same `names`, so a name of no member's
+/// length returns after one bit test, with no byte scan.
+#[inline]
+fn matches_backend_folded_member(name: &str, names: &[&str], length_mask: u64) -> bool {
+    let len = name.len();
+    len < 64
+        && length_mask & (1u64 << len) != 0
+        && name.bytes().any(|b| b == b'_' || b.is_ascii_uppercase())
+        && names
+            .iter()
+            .any(|member| field_names_equivalent_for_backends(name, member))
 }
 
 define_header_name_set! {
@@ -84,9 +144,18 @@ define_header_name_set! {
     ///   whenever retries force buffering. On H2/H3 frontends the header is
     ///   meaningless to forward at all (issue #4546).
     ///
-    /// `name` is expected to be lowercase.
+    /// Matching folds the way CGI-style backends (Rack, WSGI, PHP-FPM) read a
+    /// field name: ASCII case-insensitive, with `_` read as `-`
+    /// ([`field_names_equivalent_for_backends`]). Such a backend maps
+    /// `Transfer_Encoding` and `Transfer-Encoding` onto the same
+    /// `HTTP_TRANSFER_ENCODING` variable, so a client underscore spelling of a
+    /// stripped name (`Content_Length`, `Proxy_Authorization`,
+    /// `X_Grpc_Web_Mode`) would otherwise reach the backend as the field the
+    /// gateway removed or framed itself (issue #8053). Lowercase hyphenated
+    /// names take the exact arms; see `define_header_name_set!` for the folded
+    /// path's cost.
     pub fn is_backend_request_strip_header;
-    [
+    backend_folded [
         "connection",
         "content-length",
         "expect",
@@ -127,9 +196,12 @@ define_header_name_set! {
     ///   permessage-deflate elements (issue #5769).
     /// - **`x-geo-country`:** reserved gateway assertion header.
     ///
-    /// `name` is expected to be lowercase.
+    /// Folded like [`is_backend_request_strip_header`] (ASCII
+    /// case-insensitive, `_` read as `-`), so `Sec_WebSocket_Key` or
+    /// `x_geo_country` cannot reach a folding backend beside the handshake
+    /// fields the gateway's own client writes.
     pub fn is_websocket_handshake_strip_header;
-    [
+    backend_folded [
         "host",
         "proxy-authenticate",
         "sec-websocket-key",
@@ -231,6 +303,90 @@ fn fold_field_name_byte(byte: u8) -> u8 {
         b'_' => b'-',
         other => other.to_ascii_lowercase(),
     }
+}
+
+/// Returns `true` for any client spelling of the RFC 8470 `Early-Data`
+/// request field that a backend would read as it: ASCII case-insensitive,
+/// with `_` read as `-` ([`field_names_equivalent_for_backends`]).
+///
+/// On the HTTP/3 paths `Early-Data` is gateway-owned: the builders drop every
+/// client copy and write `Early-Data: 1` themselves only for a request that
+/// arrived in 0-RTT. A client `early_data` left beside it would reach a
+/// CGI-style backend as the same `HTTP_EARLY_DATA` variable, letting the client
+/// assert a replay-safety signal the gateway did not send (issue #8053).
+/// Allocation-free: a length compare, then one folded byte compare.
+#[inline]
+pub fn is_early_data_request_header(name: &str) -> bool {
+    field_names_equivalent_for_backends(name, "early-data")
+}
+
+/// Makes the HTTP/3 frontend the owner of `Early-Data` in a captured request
+/// block: every client spelling ([`is_early_data_request_header`]) is removed,
+/// and `early-data: 1` is written once when the request arrived in 0-RTT.
+///
+/// Runs at HTTP/3 ingress, before the block is stored on the request context,
+/// so every later consumer reads the gateway's value: the native, bridge and
+/// WebSocket builders (which also drop and re-write it themselves), the mesh
+/// and rotated-retry dispatches that go through the HTTP/1.1 / HTTP/2 backend
+/// boundary (which forwards `Early-Data` because there it is an upstream CDN's
+/// statement), and secondary requests such as `request_mirror` (issue #8053).
+/// Call it after `confine_connection_nominated_request_headers`, so a client
+/// `Connection: early-data` nomination cannot remove the gateway's value.
+/// Scans the field names once; collects only when a client copy is present.
+pub fn own_h3_early_data_request_header(headers: &mut http::HeaderMap, is_early_data: bool) {
+    if headers
+        .keys()
+        .any(|name| is_early_data_request_header(name.as_str()))
+    {
+        let client_copies: Vec<http::header::HeaderName> = headers
+            .keys()
+            .filter(|name| is_early_data_request_header(name.as_str()))
+            .cloned()
+            .collect();
+        for name in client_copies {
+            headers.remove(name);
+        }
+    }
+    if is_early_data {
+        headers.insert(
+            http::header::HeaderName::from_static("early-data"),
+            http::HeaderValue::from_static("1"),
+        );
+    }
+}
+
+/// Re-asserts the RFC 8470 marker on an outbound request map after plugins
+/// ran: for a request the gateway classified as early data, every spelling
+/// of `Early-Data` collapses to exactly one `early-data: 1`, so a plugin that
+/// removed the marker or added `early_data: 0` beside it cannot make a
+/// backend read a replayable request as safe. A request that is not early
+/// data is left alone (issue #8053).
+///
+/// Called from every gateway-assertion refresh and from the HTTP/3 ladder at
+/// its hop-limit re-assertion point. The common already-canonical map pays one
+/// scan of the key lengths and allocates nothing.
+pub fn reassert_early_data_request_header_in_map(
+    is_early_data: bool,
+    headers: &mut std::collections::HashMap<String, String>,
+) {
+    if !is_early_data {
+        return;
+    }
+    let mut spellings = 0usize;
+    let mut canonical = false;
+    for (name, value) in headers.iter() {
+        if is_early_data_request_header(name) {
+            spellings += 1;
+            canonical = name == "early-data" && value == "1";
+        }
+    }
+    if spellings == 1 && canonical {
+        return;
+    }
+    if spellings > 0 {
+        headers.retain(|name, _| !is_early_data_request_header(name));
+    }
+    headers.insert("early-data".to_string(), "1".to_string());
 }
 
 /// Returns `true` for a request header name a plugin-owned gateway assertion
@@ -483,7 +639,7 @@ pub fn is_non_utf8_fail_closed_forwarding_header(name: &str) -> bool {
 }
 
 /// True when `value` is non-blank and every byte is accepted by
-/// `http::HeaderValue::from_str` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
+/// `header_value_from_text` (HTAB, SP..=`~`, or obs-text `0x80..=0xFF`,
 /// with no CTLs or DEL `0x7F`).
 #[inline]
 pub fn is_wire_forwardable_header_value(value: &str) -> bool {
@@ -830,7 +986,7 @@ pub fn confine_connection_nominated_request_headers(
     }
     headers.remove(http::header::CONNECTION);
     if !retained.is_empty()
-        && let Ok(value) = http::HeaderValue::from_str(&retained)
+        && let Ok(value) = crate::util::http_headers::header_value_from_text(&retained)
     {
         headers.insert(http::header::CONNECTION, value);
     }
@@ -997,10 +1153,13 @@ pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
         // So this is not header/trailer parity — the header path deliberately
         // keeps `via`. Do not "fix" the inconsistency by adding `via` to
         // `is_backend_request_strip_header`.
+        //
+        // `early-data` is matched under the backend folding, so `early_data`
+        // cannot ride a trailer either (issue #8053).
+        || is_early_data_request_header(name)
         || matches!(
             name,
             "via"
-                | "early-data"
                 | "proxy-authenticate"
                 | "content-type"
                 | "content-encoding"
@@ -1245,7 +1404,7 @@ pub fn merge_proxy_headers_preserving_repeated(
         // pristine field set before parsing the replacement so invalid output
         // is dropped instead of resurrecting the client's original value.
         headers.remove(&name);
-        if let Ok(val) = http::HeaderValue::from_str(v) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(v) {
             headers.insert(name, val);
         }
     }
@@ -2679,7 +2838,7 @@ pub fn apply_sanitized_response_headers(
 /// Whether a backend `http::HeaderMap` can bypass the `HashMap<String, String>`
 /// round-trip on the streaming response-header passthrough path with 1:1 wire
 /// parity: every header name occurs once (or is `set-cookie`) and every value
-/// is visible ASCII/HTAB that `HeaderValue::from_str` accepts unchanged.
+/// is visible ASCII/HTAB that `header_value_from_text` accepts unchanged.
 #[inline]
 pub(crate) fn response_headers_passthrough_eligible(headers: &http::HeaderMap) -> bool {
     if headers.contains_key(http::header::CONNECTION) {
@@ -2766,7 +2925,9 @@ pub(crate) fn sanitize_client_response_header_map_for_wire(
         ClientResponseFraming::ExactBody { status, len } => {
             if status_forbids_response_body(status) {
                 headers.remove(http::header::CONTENT_LENGTH);
-            } else if let Ok(val) = http::HeaderValue::from_str(&len.to_string()) {
+            } else if let Ok(val) =
+                crate::util::http_headers::header_value_from_text(&len.to_string())
+            {
                 headers.insert(http::header::CONTENT_LENGTH, val);
             }
         }
@@ -2803,7 +2964,7 @@ pub fn append_set_cookie_header(
 /// `Set-Cookie` must not be folded into one value (RFC 6265), so the proxy keeps
 /// multiple cookies newline-joined in the response-header map (see
 /// `collect_response_headers_generic` and the sticky-session / OIDC
-/// rolling-session appends). `HeaderValue::from_str` rejects the embedded
+/// rolling-session appends). `header_value_from_text` rejects the embedded
 /// newline, so a joined value would otherwise drop the entire `set-cookie`
 /// header. Every protocol response builder (H1, H2/gRPC, H3) routes through this
 /// so they split cookies identically.
@@ -2814,13 +2975,13 @@ pub fn apply_response_headers(
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("set-cookie") {
             for cookie_val in v.split('\n') {
-                if let Ok(val) = http::HeaderValue::from_str(cookie_val) {
+                if let Ok(val) = crate::util::http_headers::header_value_from_text(cookie_val) {
                     builder = builder.header(http::header::SET_COOKIE, val);
                 }
             }
         } else if let (Ok(name), Ok(val)) = (
             http::HeaderName::from_bytes(k.as_bytes()),
-            http::HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             builder = builder.header(name, val);
         }

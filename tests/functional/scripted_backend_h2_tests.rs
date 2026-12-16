@@ -5857,7 +5857,7 @@ async fn grpc_early_response_upload_affinity(tls_frontend: bool, authenticated: 
         for cert in CertificateDer::pem_slice_iter(ca.cert_pem.as_bytes()) {
             roots.add(cert.expect("CA certificate")).expect("root");
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(crate::ring_provider::provider());
         let mut config = rustls::ClientConfig::builder_with_provider(provider)
             .with_safe_default_protocol_versions()
             .expect("TLS versions")
@@ -6639,7 +6639,9 @@ async fn grpc_affinity_with_queued_final_data(mode: QueuedGrpcUpload) {
                 connection_ids.next().is_none(),
                 "exactly one terminal connection ID"
             );
-            backend_ids.push(http::HeaderValue::from_str(connection_id).expect("connection ID"));
+            backend_ids.push(
+                http::HeaderValue::from_bytes(connection_id.as_bytes()).expect("connection ID"),
+            );
         } else {
             assert!(response_bytes.is_empty());
         }

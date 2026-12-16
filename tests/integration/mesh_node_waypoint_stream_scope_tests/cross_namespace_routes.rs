@@ -288,11 +288,14 @@ pub(super) fn ratings_source(prepared: &GatewayConfig) -> &Upstream {
     sources[0]
 }
 
-/// The clone a route-namespace reference to `other/ratings:8080` dials. With
-/// no independent backend on this data plane, the clone is admitted as the
-/// destination source (the Service port's lane) and dials the ratings Pod.
+/// The clone a route-namespace reference to `other/ratings:8080` dials. The
+/// Sidecar's `other/*` egress import gives the Service its own ordinary
+/// backends on this data plane (issue #7859), so the clone is admitted as the
+/// Service port's ordinary upstream (the lane every route to it shares) and
+/// dials the ratings Pod. The destination source is still built.
 fn assert_ratings_clone(prepared: &GatewayConfig, clone_id: &str) {
-    assert_ratings_clone_admission(prepared, clone_id, &ratings_source(prepared).id.clone());
+    ratings_source(prepared);
+    assert_ratings_clone_admission(prepared, clone_id, RATINGS_OTHER_UPSTREAM);
     assert_ratings_clone_targets(
         prepared,
         clone_id,
@@ -461,11 +464,20 @@ fn the_control_plane_carries_an_authorized_target_only_to_a_data_plane_that_sees
     }
     let withheld = slice_for(&unauthorized, &sidecar_runtime());
     assert!(withheld.http_routes.proxies.is_empty());
+    // The Sidecar's `other/*` egress import alone still carries the imported
+    // Service's workloads as ordinary records (issue #7859), never as
+    // grant-only destination records.
     assert!(
-        !withheld
+        withheld
             .workloads
             .iter()
             .any(|workload| workload.namespace == OTHER)
+    );
+    assert!(
+        withheld
+            .http_routes
+            .cross_namespace_destination_workloads
+            .is_empty()
     );
 }
 
@@ -548,14 +560,14 @@ fn sidecar_routes_an_authorized_cross_namespace_direct_destination() {
             .all(|proxy| proxy.upstream_id.as_deref() != Some(source.id.as_str())),
         "no route dials the destination source"
     );
-    // The Service has no backend of its own on this Sidecar, so it gets no
-    // ordinary upstream or route: only the authorized route reaches it.
+    // The Sidecar's `other/*` egress import gives the Service its ordinary
+    // upstream (issue #7859), the lane the clone is admitted under.
     assert!(
         prepared
             .upstreams
             .iter()
-            .all(|upstream| upstream.id != RATINGS_OTHER_UPSTREAM),
-        "no ordinary Service upstream"
+            .any(|upstream| upstream.id == RATINGS_OTHER_UPSTREAM),
+        "the imported Service's ordinary upstream"
     );
 }
 
@@ -665,31 +677,23 @@ fn a_cross_namespace_clone_shares_the_destination_active_request_lane() {
     let mut prepared =
         prepare_gateway_config_from_mesh_slice(&slice_for(&config, &runtime), &runtime)
             .expect("slice materializes");
-    // The granted Service gets no ordinary route on this Sidecar; stand in for
-    // any other route dialing the Service port's lane (the destination
-    // source, which carries the Service identity) with a route in its own
-    // namespace.
-    let carried = carried_routes(&prepared)[0].clone();
-    let source_id = ratings_source(&prepared).id.clone();
-    let mut plain = carried.clone();
-    plain.id = "plain-ratings".to_string();
-    plain.namespace = OTHER.to_string();
-    plain.plugins.clear();
-    plain.upstream_id = Some(source_id);
-    prepared.proxies.push(plain);
+    // The Sidecar's `other/*` egress import gives the granted Service its
+    // ordinary route on this Sidecar (issue #7859); it dials the Service
+    // port's lane.
+    let carried_id = carried_routes(&prepared)[0].id.clone();
     // Publication normalizes the prepared generation (`update_config`).
     prepared.normalize_fields();
     let carried = prepared
         .proxies
         .iter()
-        .find(|proxy| proxy.id == carried.id)
+        .find(|proxy| proxy.id == carried_id)
         .expect("carried route")
         .clone();
     let plain = prepared
         .proxies
         .iter()
-        .find(|proxy| proxy.id == "plain-ratings")
-        .expect("Service route")
+        .find(|proxy| proxy.namespace == OTHER && proxy.id == "__mesh-outbound-other-ratings-8080")
+        .expect("the ordinary Service route")
         .clone();
 
     let limiter = BackendActiveRequestLimiter::new();
@@ -1278,8 +1282,9 @@ fn a_grant_keeps_the_ordinary_route_of_a_service_with_its_own_backends() {
         .collect();
     assert_eq!(
         hosts,
-        vec!["10.0.0.50"],
-        "the ordinary Service upstream keeps its original backend set"
+        vec!["10.0.1.12", "10.0.0.50"],
+        "the ordinary Service upstream keeps the backend set it has without the grant: \
+         the Pod the Sidecar egress imports (issue #7859) and the subscriber's own entry"
     );
     assert_eq!(
         routed_outbound_proxy(&prepared, RATINGS_OTHER),
@@ -1365,11 +1370,11 @@ fn an_authorized_split_without_a_service_rule_is_dispatched_leg_by_leg() {
     assert_eq!(hosts, vec!["vm-a.example.com", "vm-b.example.com"]);
 }
 
-/// Review F2 (round 4): the workloads the control plane adds for an HTTP
-/// grant back the authorized route only. A Service with a raw TCP port next
-/// to its HTTP port gets no TCP upstream, no direct-workload upstream and no
-/// workload in the routing view from them, so the grant never makes it
-/// reachable through ordinary capture.
+/// Review F2 (round 4): an HTTP grant backs the authorized route only. A
+/// Service with a raw TCP port next to its HTTP port gets no TCP upstream, no
+/// direct-workload upstream and no workload in the routing view from the
+/// grant: what ordinary capture reaches is exactly what the Sidecar egress
+/// import gives it without the grant (issue #7859).
 #[test]
 fn a_grant_never_makes_the_target_reachable_through_ordinary_capture() {
     use ferrum_edge::modes::mesh::config::{AppProtocol, ServicePort};
@@ -1399,47 +1404,78 @@ fn a_grant_never_makes_the_target_reachable_through_ordinary_capture() {
     }
 
     let runtime = sidecar_runtime();
-    let slice = slice_for(&config, &runtime);
-    assert!(
-        slice
-            .workloads
-            .iter()
-            .any(|workload| workload.namespace == OTHER),
-        "the slice carries the destination workloads for the authorized route"
-    );
-    let prepared =
-        prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
-    assert_references_resolve(&prepared);
-    assert!(
-        prepared
+    let mut ungranted = config.clone();
+    for binding in &mut ungranted
+        .mesh
+        .as_mut()
+        .expect("mesh block")
+        .virtual_service_http_routes
+    {
+        binding.authorized_cross_namespace_targets.clear();
+    }
+    let ordinary_view = |config: &GatewayConfig| {
+        let slice = slice_for(config, &runtime);
+        let prepared =
+            prepare_gateway_config_from_mesh_slice(&slice, &runtime).expect("slice materializes");
+        assert_references_resolve(&prepared);
+        let mut upstreams: Vec<String> = prepared
             .upstreams
             .iter()
-            .filter(|upstream| upstream.namespace == OTHER)
-            .all(|upstream| upstream.id.starts_with(SOURCE_PREFIX)),
-        "no ordinary HTTP, TCP or direct-workload upstream of the target: {:?}",
-        prepared
-            .upstreams
+            .filter(|upstream| {
+                upstream.namespace == OTHER && !upstream.id.starts_with(SOURCE_PREFIX)
+            })
+            .map(|upstream| {
+                let mut targets: Vec<String> = upstream
+                    .targets
+                    .iter()
+                    .map(|target| format!("{}:{}", target.host, target.port))
+                    .collect();
+                targets.sort_unstable();
+                format!("{} {targets:?}", upstream.id)
+            })
+            .collect();
+        upstreams.sort_unstable();
+        let mut proxies: Vec<String> = prepared
+            .proxies
             .iter()
-            .filter(|upstream| upstream.namespace == OTHER)
-            .map(|upstream| upstream.id.as_str())
-            .collect::<Vec<_>>()
-    );
-    assert!(
-        prepared
+            .filter(|proxy| proxy.namespace == OTHER)
+            .map(|proxy| proxy.id.clone())
+            .collect();
+        proxies.sort_unstable();
+        let mut workloads: Vec<String> = prepared
             .mesh
             .as_ref()
             .expect("mesh block")
             .workloads
             .iter()
-            .all(|workload| workload.namespace != OTHER),
-        "the routing view holds no destination workload"
-    );
+            .filter(|workload| workload.namespace == OTHER)
+            .map(|workload| format!("{} {:?}", workload.spiffe_id, workload.addresses))
+            .collect();
+        workloads.sort_unstable();
+        (prepared, upstreams, proxies, workloads)
+    };
+    let (prepared, upstreams, proxies, workloads) = ordinary_view(&config);
+    let (_, ungranted_upstreams, ungranted_proxies, ungranted_workloads) =
+        ordinary_view(&ungranted);
+    // The Sidecar's `other/*` egress import alone makes the Service reachable
+    // through ordinary capture (issue #7859); the grant adds nothing to it.
     assert!(
-        prepared
-            .proxies
+        upstreams
             .iter()
-            .all(|proxy| proxy.namespace != OTHER),
-        "no ordinary route of the target"
+            .any(|upstream| upstream.contains("__mesh-out-tcp-upstream-other-ratings-9000")),
+        "{upstreams:?}"
+    );
+    assert_eq!(
+        upstreams, ungranted_upstreams,
+        "the grant adds no ordinary HTTP, TCP or direct-workload upstream"
+    );
+    assert_eq!(
+        proxies, ungranted_proxies,
+        "the grant adds no ordinary route"
+    );
+    assert_eq!(
+        workloads, ungranted_workloads,
+        "the grant adds no workload to the routing view"
     );
     // The authorized route still reaches the destination.
     let clone_id = carried_routes(&prepared)[0]
@@ -1585,10 +1621,10 @@ fn routed_outbound_proxy(prepared: &GatewayConfig, host: &str) -> Option<(String
     }
 }
 
-/// Review F2 (round 3): the granted Service of another namespace gets no
-/// ordinary Service route on the Sidecar, so its short name can never capture
-/// requests for the same-named Service of the Sidecar's own namespace,
-/// whatever order the Services arrive in.
+/// Review F2 (round 3): the granted Service of another namespace never
+/// captures requests for the same-named Service of the Sidecar's own
+/// namespace, whatever order the Services arrive in. Its ordinary route, from
+/// the Sidecar egress import (issue #7859), claims only qualified names.
 #[test]
 fn a_granted_target_never_captures_a_same_named_local_service() {
     let local = workload_for(
@@ -1612,12 +1648,15 @@ fn a_granted_target_never_captures_a_same_named_local_service() {
         let prepared =
             prepare_gateway_config_from_mesh_slice(&slice_for(&config, &runtime), &runtime)
                 .expect("slice materializes");
+        // The `other/*` egress import gives the granted Service an ordinary
+        // route (issue #7859), but only on its namespace-qualified names.
         assert!(
-            !prepared
+            prepared
                 .proxies
                 .iter()
-                .any(|proxy| proxy.namespace == OTHER),
-            "target first = {target_first}: the granted Service gets no ordinary route"
+                .filter(|proxy| proxy.namespace == OTHER)
+                .all(|proxy| !proxy.hosts.iter().any(|host| host == "ratings")),
+            "target first = {target_first}: the imported Service never claims the short name"
         );
         for host in [
             "ratings",
@@ -1635,9 +1674,11 @@ fn a_granted_target_never_captures_a_same_named_local_service() {
         }
         assert_eq!(
             routed_outbound_proxy(&prepared, "ratings.other.svc.cluster.local"),
-            None,
-            "target first = {target_first}: the granted Service is reachable only through \
-             the authorized route"
+            Some((
+                OTHER.to_string(),
+                "__mesh-outbound-other-ratings-8080".to_string()
+            )),
+            "target first = {target_first}: the imported Service keeps its qualified route"
         );
         // The authorized route still reaches it through its clone.
         let clone_id = carried_routes(&prepared)[0]

@@ -169,6 +169,37 @@ fn tcp_route_cross_namespace_parent_ref_materializes_in_gateway_namespace() {
 
 #[test]
 fn cross_namespace_l4_route_ids_do_not_collide_in_gateway_namespace() {
+    // Two distinct TCP listeners on one Gateway: each TCPRoute owns its own
+    // listener while both materialize into `infra` with colliding readable
+    // `{namespace}-{name}` strings (`team` + `prod-db` vs `team-prod` + `db`).
+    let gateway = object(
+        "Gateway",
+        "edge",
+        "infra",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [
+                {
+                    "name": "tcp-a",
+                    "port": 15432,
+                    "protocol": "TCP",
+                    "allowedRoutes": {
+                        "namespaces": {"from": "All"},
+                        "kinds": [{"kind": "TCPRoute"}]
+                    }
+                },
+                {
+                    "name": "tcp-b",
+                    "port": 15433,
+                    "protocol": "TCP",
+                    "allowedRoutes": {
+                        "namespaces": {"from": "All"},
+                        "kinds": [{"kind": "TCPRoute"}]
+                    }
+                }
+            ]
+        }),
+    );
     let victim = object(
         "TCPRoute",
         "prod-db",
@@ -177,7 +208,7 @@ fn cross_namespace_l4_route_ids_do_not_collide_in_gateway_namespace() {
             "parentRefs": [{
                 "name": "edge",
                 "namespace": "infra",
-                "sectionName": "tcp"
+                "sectionName": "tcp-a"
             }],
             "rules": [{"backendRefs": [{"name": "victim-db", "port": 5432}]}]
         }),
@@ -190,14 +221,14 @@ fn cross_namespace_l4_route_ids_do_not_collide_in_gateway_namespace() {
             "parentRefs": [{
                 "name": "edge",
                 "namespace": "infra",
-                "sectionName": "tcp"
+                "sectionName": "tcp-b"
             }],
             "rules": [{"backendRefs": [{"name": "attacker-db", "port": 5432}]}]
         }),
     );
 
     let result = translate_k8s_objects(
-        &[tcp_gateway("All"), victim, attacker],
+        &[gateway, victim, attacker],
         options().with_source_namespaces(vec![
             "infra".to_string(),
             "team".to_string(),

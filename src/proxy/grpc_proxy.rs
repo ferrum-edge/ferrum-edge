@@ -152,6 +152,107 @@ impl GrpcUploadByteAccounting {
     }
 }
 
+fn publish_grpc_upload_bytes(
+    request_bytes: &mut Option<GrpcUploadByteAccounting>,
+    bytes_seen: usize,
+) {
+    if let Some(acct) = request_bytes.as_mut() {
+        acct.publish(bytes_seen as u64);
+    }
+}
+
+/// Shared signal between `GrpcBody::Streaming` and `ProxyBody` for incremental
+/// native-gRPC framing validation. Wakes the response stream immediately when a
+/// late malformed client frame or truncated EOF is detected so a bidi/streaming
+/// RPC never hangs waiting on the backend.
+#[derive(Debug, Default)]
+pub struct GrpcRequestFramingSignal {
+    invalid: AtomicBool,
+    response_waker: futures_util::task::AtomicWaker,
+}
+
+impl GrpcRequestFramingSignal {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn mark_invalid(&self) {
+        self.invalid.store(true, Ordering::Release);
+        self.response_waker.wake();
+    }
+
+    pub(crate) fn is_invalid(&self) -> bool {
+        self.invalid.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn register_and_is_invalid(&self, cx: &std::task::Context<'_>) -> bool {
+        self.response_waker.register(cx.waker());
+        self.invalid.load(Ordering::Acquire)
+    }
+}
+
+/// Incremental native-gRPC framing validator and shared error signal attached
+/// to a streaming upload when a plugin requires frame validation without
+/// buffering the full request stream.
+pub struct GrpcStreamingFrameGuard {
+    validator: crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator,
+    signal: Arc<GrpcRequestFramingSignal>,
+}
+
+impl GrpcStreamingFrameGuard {
+    pub(crate) fn new(max_frame_bytes: usize) -> (Self, Arc<GrpcRequestFramingSignal>) {
+        let signal = Arc::new(GrpcRequestFramingSignal::new());
+        (
+            Self {
+                validator: crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+                    max_frame_bytes,
+                ),
+                signal: Arc::clone(&signal),
+            },
+            signal,
+        )
+    }
+
+    pub(crate) fn push(&mut self, data: &[u8]) -> Result<(), &'static str> {
+        if let Err(err) = self.validator.push(data) {
+            self.signal.mark_invalid();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn finish(&mut self) -> Result<(), &'static str> {
+        if let Err(err) = self.validator.finish() {
+            self.signal.mark_invalid();
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn is_clean_boundary(&self) -> bool {
+        self.validator.is_clean_boundary()
+    }
+}
+
+/// Optional bounded prefix bytes (read during pre-dispatch native-gRPC prefix
+/// inspection) and incremental framing validation toggle for
+/// [`proxy_grpc_request_streaming`].
+#[derive(Default)]
+pub struct GrpcStreamingPrefixOptions {
+    pub prefix: Option<Bytes>,
+    pub trailers: Option<hyper::HeaderMap>,
+    pub enforce_framing: bool,
+}
+
+/// Boxed state attached to [`GrpcBody::Streaming`] only when pre-dispatch
+/// native-gRPC prefix inspection or incremental framing validation is active,
+/// keeping the `GrpcBody` enum compact on the common path.
+pub struct GrpcStreamingNativePrefix {
+    prefix: Option<Bytes>,
+    trailers: Option<hyper::HeaderMap>,
+    framing_guard: Option<GrpcStreamingFrameGuard>,
+}
+
 /// Sum type for gRPC request bodies: either pre-buffered or streaming from the
 /// client. This allows a single pool type (`SendRequest<GrpcBody>`) to handle
 /// both buffered (retries, plugins) and streaming (zero-copy fast path) bodies.
@@ -225,6 +326,9 @@ pub enum GrpcBody {
         /// RST_STREAM — never a clean END_STREAM the backend could mistake for
         /// a complete request stream.
         incoming: crate::proxy::body::UploadSource,
+        /// Optional boxed state for pre-dispatch native-gRPC prefix replay and
+        /// incremental framing validation (`None` on the common path).
+        native_prefix: Option<Box<GrpcStreamingNativePrefix>>,
         /// Transport-side deadline guard. The pump owns the inbound body when
         /// hyper stops polling, while this guard prevents a frame already in
         /// the bounded bridge from crossing the authorization deadline.
@@ -529,6 +633,7 @@ impl http_body::Body for GrpcBody {
             GrpcBody::Streaming {
                 require_end_stream,
                 incoming,
+                native_prefix,
                 bytes_seen,
                 max_bytes,
                 exceeded,
@@ -561,6 +666,33 @@ impl http_body::Body for GrpcBody {
                         accounting.publish(*bytes_seen as u64);
                     }
                     return Poll::Ready(Some(Err(GRPC_UPLOAD_RPC_DEADLINE_MESSAGE.into())));
+                }
+                if let Some(state) = native_prefix.as_deref_mut()
+                    && let Some(data) = state.prefix.take()
+                    && !data.is_empty()
+                {
+                    *bytes_seen = bytes_seen.saturating_add(data.len());
+                    if *max_bytes > 0 && *bytes_seen > *max_bytes {
+                        exceeded.store(true, Ordering::Release);
+                        publish_grpc_upload_bytes(request_bytes, *bytes_seen);
+                        return Poll::Ready(Some(Err(format!(
+                            "gRPC request payload exceeds maximum of {} bytes",
+                            max_bytes
+                        )
+                        .into())));
+                    }
+                    if let Some(guard) = state.framing_guard.as_mut()
+                        && let Err(msg) = guard.push(&data)
+                    {
+                        publish_grpc_upload_bytes(request_bytes, *bytes_seen);
+                        return Poll::Ready(Some(Err(msg.into())));
+                    }
+                    if let (Some(messages), Some(scanner)) =
+                        (grpc_messages.as_ref(), grpc_scanner.as_mut())
+                    {
+                        scanner.push(&data, messages);
+                    }
+                    return Poll::Ready(Some(Ok(Frame::data(data))));
                 }
                 let polled = loop {
                     match incoming.poll_frame_with_trailer_credentials(
@@ -608,11 +740,25 @@ impl http_body::Body for GrpcBody {
                                 )
                                 .into())));
                             }
+                            if let Some(state) = native_prefix.as_deref_mut()
+                                && let Some(guard) = state.framing_guard.as_mut()
+                                && let Err(msg) = guard.push(data)
+                            {
+                                publish_grpc_upload_bytes(request_bytes, *bytes_seen);
+                                return Poll::Ready(Some(Err(msg.into())));
+                            }
                             if let (Some(messages), Some(scanner)) =
                                 (grpc_messages.as_ref(), grpc_scanner.as_mut())
                             {
                                 scanner.push(data, messages);
                             }
+                        } else if frame.trailers_ref().is_some()
+                            && let Some(state) = native_prefix.as_deref_mut()
+                            && let Some(guard) = state.framing_guard.as_mut()
+                            && let Err(msg) = guard.finish()
+                        {
+                            publish_grpc_upload_bytes(request_bytes, *bytes_seen);
+                            return Poll::Ready(Some(Err(msg.into())));
                         }
                         Poll::Ready(Some(Ok(frame)))
                     }
@@ -635,6 +781,22 @@ impl http_body::Body for GrpcBody {
                         if *require_end_stream && !incoming.is_end_stream() {
                             let reset = crate::proxy::body::h2_upload_reset_error();
                             return Poll::Ready(Some(Err(reset)));
+                        }
+                        if let Some(state) = native_prefix.as_deref_mut() {
+                            if let Some(guard) = state.framing_guard.as_mut()
+                                && let Err(msg) = guard.finish()
+                            {
+                                return Poll::Ready(Some(Err(msg.into())));
+                            }
+                            if let Some(trailers) = state.trailers.take()
+                                && let Some(trailers) =
+                                    crate::proxy::body::sanitize_peeked_request_trailers(
+                                        trailers,
+                                        trailer_credential_header_names,
+                                    )
+                            {
+                                return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+                            }
                         }
                         // Clean source EOF: h2 may still hold queued upload DATA.
                         Poll::Ready(None)
@@ -790,8 +952,21 @@ impl http_body::Body for GrpcBody {
             }
             GrpcBody::Pumped(source) => source.is_end_stream(),
             GrpcBody::Streaming {
-                incoming, exceeded, ..
-            } => incoming.is_end_stream() || exceeded.load(Ordering::Relaxed),
+                incoming,
+                native_prefix,
+                exceeded,
+                ..
+            } => {
+                let prefix_clear = native_prefix.as_deref().is_none_or(|state| {
+                    state.prefix.is_none()
+                        && state.trailers.is_none()
+                        && state
+                            .framing_guard
+                            .as_ref()
+                            .is_none_or(GrpcStreamingFrameGuard::is_clean_boundary)
+                });
+                prefix_clear && (incoming.is_end_stream() || exceeded.load(Ordering::Relaxed))
+            }
             // No cheap "channel closed" probe without polling; `false` is always
             // safe (hyper polls once more to observe `None`/overflow). The
             // `exceeded` short-circuit mirrors `Streaming`.
@@ -817,7 +992,20 @@ impl http_body::Body for GrpcBody {
             // The pump snapshotted the same exact DATA hint before the buffer
             // moved across the bridge, so `Content-Length` framing is unchanged.
             GrpcBody::Pumped(source) => source.size_hint(),
-            GrpcBody::Streaming { incoming, .. } => incoming.size_hint(),
+            GrpcBody::Streaming {
+                incoming,
+                native_prefix,
+                ..
+            } => {
+                if native_prefix
+                    .as_deref()
+                    .is_some_and(|state| state.prefix.is_some() || state.trailers.is_some())
+                {
+                    http_body::SizeHint::default()
+                } else {
+                    incoming.size_hint()
+                }
+            }
             GrpcBody::Channel { .. } => http_body::SizeHint::default(),
         }
     }
@@ -1941,10 +2129,20 @@ impl GrpcPoolManager {
             )
             .await
             .map_err(|e| {
-                GrpcProxyError::backend_unavailable(
-                    GrpcBackendUnavailableKind::DnsResolution,
-                    format!("DNS resolution failed for {}: {}", host, e),
-                )
+                let message = format!("DNS resolution failed for {}: {}", host, e);
+                // An egress-policy denial keeps its typed marker as the source,
+                // which is what classifies it (issue #7811).
+                match crate::dns::egress_policy_denial_in_chain(e.as_ref()) {
+                    Some(denial) => GrpcProxyError::backend_unavailable_with_source(
+                        GrpcBackendUnavailableKind::DnsResolution,
+                        message,
+                        denial.clone(),
+                    ),
+                    None => GrpcProxyError::backend_unavailable(
+                        GrpcBackendUnavailableKind::DnsResolution,
+                        message,
+                    ),
+                }
             })?;
         crate::plugins::otel_tracing::note_backend_dns_resolution_since(dns_started);
 
@@ -2804,6 +3002,10 @@ pub enum GrpcProxyError {
     /// before the backend produced response headers). Client-side — the
     /// circuit breaker treats this as neutral, like an HTTP client disconnect.
     ResourceExhausted(String),
+    /// The CLIENT request body carried malformed native gRPC framing (detected
+    /// incrementally on a streaming upload before backend response headers).
+    /// Client-side — health-neutral, maps to gRPC `INVALID_ARGUMENT`.
+    InvalidArgument(String),
     /// The BACKEND response payload exceeded `max_response_body_size_bytes`.
     /// Backend-side — the circuit breaker treats this as a 502-class failure,
     /// mirroring the HTTP path's `ErrorClass::ResponseBodyTooLarge`.
@@ -2994,6 +3196,7 @@ impl std::fmt::Display for GrpcProxyError {
         match self {
             Self::BackendUnavailable { message, .. }
             | Self::ResourceExhausted(message)
+            | Self::InvalidArgument(message)
             | Self::ResponseTooLarge(message)
             | Self::ResponseBufferCapacity(message)
             | Self::Internal(message) => write!(f, "{}", message),
@@ -3056,8 +3259,9 @@ impl From<crate::pool::SharedPoolCreateError> for GrpcProxyError {
                 // ErrorClass lives on `err` and is restored via the source chain
                 // in `classify_grpc_proxy_error`. DispatchPolicyRejected creators
                 // use DnsResolution (egress denial before dial); preserve that
-                // shape so `message.contains("egress policy")` retry/CB guards
-                // stay aligned with the creator path.
+                // shape. The retry/CB guards read the captured class through
+                // `retry::grpc_error_is_egress_policy_denial`, so waiters and the
+                // creator stay aligned.
                 let kind = match err.error_class() {
                     ErrorClass::DnsLookupError | ErrorClass::DispatchPolicyRejected => {
                         GrpcBackendUnavailableKind::DnsResolution
@@ -3079,6 +3283,7 @@ impl From<crate::pool::SharedPoolCreateError> for GrpcProxyError {
                     | ErrorClass::ResponseBodyTooLarge
                     | ErrorClass::GatewayBufferCapacity
                     | ErrorClass::RequestBodyTooLarge
+                    | ErrorClass::RequestHeaderTooLarge
                     | ErrorClass::GracefulRemoteClose
                     | ErrorClass::BackendConnectionLimit
                     | ErrorClass::RequestError => GrpcBackendUnavailableKind::Connect,
@@ -3145,6 +3350,7 @@ impl crate::pool::ShareablePoolCreateError for GrpcProxyError {
             ),
             Self::BackendUnavailable { message, .. }
             | Self::ResourceExhausted(message)
+            | Self::InvalidArgument(message)
             | Self::ResponseTooLarge(message)
             | Self::ResponseBufferCapacity(message) => {
                 let kind = match error_class {
@@ -5201,6 +5407,16 @@ fn mesh_mtls_pool_error_to_grpc(error: HbonePoolError) -> GrpcProxyError {
             kind: GrpcTimeoutKind::Connect,
             message: format!("sidecar mTLS connect timeout after {}ms", timeout_ms),
         },
+        // A mesh-mTLS resolve refused by the backend egress policy keeps its
+        // typed marker, which classifies it `DispatchPolicyRejected` (#7811).
+        E::DnsLookup {
+            egress_policy_denied: true,
+            ..
+        } => GrpcProxyError::backend_unavailable_with_source(
+            GrpcBackendUnavailableKind::DnsResolution,
+            message.clone(),
+            crate::dns::EgressPolicyDenied::new(message),
+        ),
         E::DnsLookup { .. } => GrpcProxyError::backend_unavailable_with_source(
             GrpcBackendUnavailableKind::DnsResolution,
             message,
@@ -5427,6 +5643,11 @@ pub struct GrpcStreamingResponse {
     /// this flag and abort the response if set — the backend received a
     /// truncated request so the response is likely invalid.
     pub request_body_exceeded: Option<Arc<AtomicBool>>,
+    /// Signaled if incremental native-gRPC framing validation failed on the
+    /// streaming request upload. The response body consumer should wake and
+    /// terminate the response with `INVALID_ARGUMENT` rather than hanging or
+    /// delivering a stale backend status.
+    pub request_framing_invalid: Option<Arc<GrpcRequestFramingSignal>>,
     /// Per-frame idle read timeout (ms) the response-body consumer applies to
     /// the streaming `body` in the FALLBACK regime (no client `grpc-timeout`):
     /// `backend_read_timeout_ms`, or `0` for unbounded. Ignored when
@@ -5588,6 +5809,7 @@ pub async fn proxy_grpc_request_streaming(
     grpc_request_messages: Option<crate::plugins::mesh::prometheus_helpers::GrpcMessageTap>,
     request_bytes: Option<GrpcUploadByteAccounting>,
     auth: Option<&crate::proxy::RequestAuthLifetimePlan>,
+    prefix_options: GrpcStreamingPrefixOptions,
     // The route's configured credential header locations, stripped from the
     // client's request trailers (`RequestContext::request_trailer_credential_header_names`).
     trailer_credential_header_names: Option<Arc<Vec<String>>>,
@@ -5610,6 +5832,10 @@ pub async fn proxy_grpc_request_streaming(
     // An upload with no authorization lifetime needs no pump: hyper's HTTP/2
     // pipe bounds the write itself (issue #5588).
     let require_end_stream = parts.version == hyper::Version::HTTP_2;
+    let has_prefix = prefix_options
+        .prefix
+        .as_ref()
+        .is_some_and(|prefix| !prefix.is_empty());
     let (body, upload_pump, body_write_timeout) =
         crate::proxy::body::UploadSource::for_streaming_grpc_upload(
             body,
@@ -5617,12 +5843,38 @@ pub async fn proxy_grpc_request_streaming(
             proxy.backend_write_timeout_ms,
             require_end_stream,
         );
+    let body_write_timeout = body_write_timeout.or_else(|| {
+        (has_prefix && auth.is_none() && proxy.backend_write_timeout_ms > 0).then(|| {
+            hyper::ext::Http2BodyWriteTimeout::new(std::time::Duration::from_millis(
+                proxy.backend_write_timeout_ms,
+            ))
+        })
+    });
+    let (framing_guard, framing_invalid) = if prefix_options.enforce_framing {
+        let (guard, flag) = GrpcStreamingFrameGuard::new(max_grpc_recv_size_bytes);
+        (Some(guard), Some(flag))
+    } else {
+        (None, None)
+    };
     let auth_deadline = auth.map(|(deadline, family, latch)| {
         crate::proxy::body::UploadAuthDeadline::new(*deadline, *family, latch.clone())
     });
+    let native_prefix = if prefix_options.prefix.is_some()
+        || prefix_options.trailers.is_some()
+        || framing_guard.is_some()
+    {
+        Some(Box::new(GrpcStreamingNativePrefix {
+            prefix: prefix_options.prefix,
+            trailers: prefix_options.trailers,
+            framing_guard,
+        }))
+    } else {
+        None
+    };
     let grpc_body = GrpcBody::Streaming {
         require_end_stream,
         incoming: body,
+        native_prefix,
         auth_deadline,
         rpc_deadline: streaming_upload_rpc_deadline(grpc_deadline_at),
         bytes_seen: 0,
@@ -5660,6 +5912,7 @@ pub async fn proxy_grpc_request_streaming(
         body_write_timeout,
         auth,
         None,
+        framing_invalid,
     )
     .await
 }
@@ -5744,6 +5997,7 @@ pub async fn proxy_grpc_request_streaming_channel(
         None,
         auth,
         Some(reader_waiting),
+        None,
     )
     .await
 }
@@ -6038,6 +6292,7 @@ async fn proxy_grpc_streaming_dispatch(
     body_write_timeout: Option<hyper::ext::Http2BodyWriteTimeout>,
     auth: Option<&crate::proxy::RequestAuthLifetimePlan>,
     channel_reader_waiting: Option<Arc<AtomicBool>>,
+    framing_invalid: Option<Arc<GrpcRequestFramingSignal>>,
 ) -> Result<GrpcResponseKind, GrpcProxyError> {
     // Build headers: merge plugin/proxy headers on top of the inbound
     // request's headers, then run the gRPC-specific strip on the union.
@@ -6278,6 +6533,14 @@ async fn proxy_grpc_streaming_dispatch(
         };
         send_result.map_err(|e| {
             map_grpc_dispatch_send_error(e, |e| {
+                if framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid())
+                {
+                    return GrpcProxyError::InvalidArgument(
+                        "gRPC request body is not a valid sequence of gRPC frames".to_string(),
+                    );
+                }
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return GrpcProxyError::ResourceExhausted(format!(
                         "gRPC request payload size exceeds maximum of {} bytes",
@@ -6378,6 +6641,14 @@ async fn proxy_grpc_streaming_dispatch(
             if let Some(pump) = upload_pump.take() {
                 pump.cancel_and_join().await;
             }
+            if framing_invalid
+                .as_ref()
+                .is_some_and(|signal| signal.is_invalid())
+            {
+                return Err(GrpcProxyError::InvalidArgument(
+                    "gRPC request body is not a valid sequence of gRPC frames".to_string(),
+                ));
+            }
             if body_size_exceeded.load(Ordering::Acquire) {
                 return Err(GrpcProxyError::ResourceExhausted(format!(
                     "gRPC request payload size exceeds maximum of {} bytes",
@@ -6397,6 +6668,14 @@ async fn proxy_grpc_streaming_dispatch(
 
     // Check if the request body already exceeded the limit before response
     // headers arrived. If so, fail immediately with a clear error.
+    if framing_invalid
+        .as_ref()
+        .is_some_and(|signal| signal.is_invalid())
+    {
+        return Err(GrpcProxyError::InvalidArgument(
+            "gRPC request body is not a valid sequence of gRPC frames".to_string(),
+        ));
+    }
     if body_size_exceeded.load(Ordering::Acquire) {
         return Err(GrpcProxyError::ResourceExhausted(format!(
             "gRPC request payload size exceeds maximum of {} bytes",
@@ -6446,6 +6725,7 @@ async fn proxy_grpc_streaming_dispatch(
         } else {
             None
         },
+        request_framing_invalid: framing_invalid,
         // The operator's per-frame idle bound applies beside any client
         // deadline (issue #7810); see `grpc_streaming_response_deadline`.
         response_read_timeout_ms: operator_read_timeout_ms.unwrap_or(0),
@@ -7081,6 +7361,7 @@ pub(crate) async fn proxy_grpc_request_core(
             // message-counted before dispatch, so there is no late overflow to
             // report even while a pumped upload is still crossing the bridge.
             request_body_exceeded: None,
+            request_framing_invalid: None,
             response_read_timeout_ms: streaming_response_read_timeout_ms,
             grpc_deadline_at: client_grpc_deadline_at,
         }));
@@ -7350,7 +7631,7 @@ pub(crate) fn collect_buffered_grpc_trailers(
 /// Append one buffered string-map trailer entry onto a native wire `HeaderMap`.
 ///
 /// [`collect_buffered_grpc_trailers`] joins duplicate metadata with LF.
-/// `HeaderValue::from_str` rejects embedded LF, so H2/H3 buffered emitters must
+/// `header_value_from_text` rejects embedded LF, so H2/H3 buffered emitters must
 /// split and [`HeaderMap::append`] each occurrence. A CR-bearing field is
 /// skipped entirely (matching gRPC-Web trailer-frame encoding) so injection
 /// cannot create an additional logical trailer line from a single map value.
@@ -7366,7 +7647,7 @@ pub(crate) fn append_buffered_grpc_trailer_entry(
         return;
     }
     for occurrence in joined_value.split('\n') {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(occurrence) {
+        if let Ok(value) = crate::util::http_headers::header_value_from_text(occurrence) {
             trailers.append(header_name.clone(), value);
         }
     }
@@ -7470,7 +7751,7 @@ pub(crate) fn remaining_grpc_timeout_header_value(
     // The shared formatter only emits ASCII digits plus one unit letter, all
     // accepted by HeaderValue. Avoid unwrap/expect on the request path anyway;
     // the minimum legal gRPC timeout is a safe fail-closed fallback.
-    hyper::header::HeaderValue::from_str(&timeout_val)
+    crate::util::http_headers::header_value_from_text(&timeout_val)
         .unwrap_or_else(|_| hyper::header::HeaderValue::from_static("1m"))
 }
 
@@ -8424,7 +8705,7 @@ mod tests {
     #[test]
     fn buffered_native_emit_splits_lf_joined_duplicates_including_grpc_status() {
         // Native H2/H3 buffered emit must append each LF-separated occurrence;
-        // HeaderValue::from_str would otherwise drop the entire multi-value.
+        // header_value_from_text would otherwise drop the entire multi-value.
         let joined = HashMap::from([
             ("grpc-status".to_string(), "0\n14".to_string()),
             ("request-id".to_string(), "first\nsecond".to_string()),

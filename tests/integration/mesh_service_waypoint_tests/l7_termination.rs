@@ -43,8 +43,8 @@ use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshPolicy, MeshRule, MeshService, MeshWaypointBinding, MeshWaypointServiceRef,
-    PolicyAction, PolicyScope, PolicyTargetAttachment, PrincipalMatch, ServicePort,
-    ServiceTargetPort, Workload, WorkloadPort, WorkloadRef,
+    NodeWaypointEndpoint, PolicyAction, PolicyScope, PolicyTargetAttachment, PrincipalMatch,
+    ServicePort, ServiceTargetPort, Workload, WorkloadPort, WorkloadRef,
 };
 use ferrum_edge::modes::mesh::slice::MeshSlice;
 use ferrum_edge::modes::mesh::{
@@ -80,6 +80,13 @@ const SERVICE_PORT: u16 = 8080;
 const STREAM_SERVICE_PORT: u16 = 9000;
 const UDP_SERVICE_PORT: u16 = 5353;
 const REVIEWS_VIP: &str = "10.96.0.11";
+/// The NodeWaypoint-enrolled pod (issue #7780): a TEST-NET-1 address, so a
+/// direct dial from the waypoint can never reach anything.
+const ENROLLED_POD_IP: &str = "192.0.2.10";
+const ENROLLED_POD_PORT: u16 = 9100;
+const ENROLLED_SERVICE_PORT: u16 = 9101;
+const NODE_WAYPOINT_SPIFFE: &str = "spiffe://cluster.local/ns/ferrum-system/sa/node-waypoint";
+const SERVICE_WAYPOINT_SPIFFE: &str = "spiffe://cluster.local/ns/default/sa/waypoint";
 const RATINGS_VIP: &str = "10.96.0.12";
 const DEADLINE: Duration = Duration::from_secs(10);
 /// The Istio root namespace of the fixture mesh (where a `GatewayClass`
@@ -402,6 +409,16 @@ struct Scenario {
     extra_source_namespaces: Vec<String>,
     /// Optional IPv6 ClusterIP appended to `reviews` (dual-stack VIP tests).
     reviews_ipv6_cluster_ip: Option<String>,
+    /// A bound stream-family Service whose one pod is enrolled behind a
+    /// NodeWaypoint (issue #7780).
+    enrolled_stream: Option<EnrolledStream>,
+}
+
+/// A bound `orders` Service whose pod sits at an address the waypoint cannot
+/// reach directly and whose `node_waypoint` names the HBONE terminator that
+/// owns it (issue #7780).
+struct EnrolledStream {
+    node_waypoint: NodeWaypointEndpoint,
 }
 
 fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
@@ -503,6 +520,25 @@ fn cp_config(backends: &Backends, scenario: &Scenario) -> GatewayConfig {
         bound.push("reviews-alias".to_string());
     }
     let mut workloads = vec![reviews, ratings];
+    if let Some(enrolled) = scenario.enrolled_stream.as_ref() {
+        let mut orders = workload_for("orders", NAMESPACE, [("app", "orders")], []);
+        orders.addresses = vec![ENROLLED_POD_IP.to_string()];
+        orders.ports = vec![workload_port(ENROLLED_POD_PORT, AppProtocol::Tcp, "tcp")];
+        orders.node_waypoint = Some(enrolled.node_waypoint.clone());
+        services.push(mesh_service(
+            "orders",
+            "10.96.0.15",
+            vec![service_port(
+                ENROLLED_SERVICE_PORT,
+                AppProtocol::Tcp,
+                "tcp",
+                ENROLLED_POD_PORT,
+            )],
+            &orders,
+        ));
+        bound.push("orders".to_string());
+        workloads.push(orders);
+    }
     if split_stream_backend {
         let mut reviews_stream =
             workload_for("reviews-stream", NAMESPACE, [("app", "reviews-stream")], []);
@@ -1558,6 +1594,317 @@ async fn l4_relay_refuses_a_bound_loopback_stream_workload() {
     waypoint.teardown().await;
 }
 
+// ── Issue #7780: stream CONNECTs to NodeWaypoint-enrolled pods ─────────────
+
+/// What a fake NodeWaypoint saw on one HBONE CONNECT.
+struct NodeWaypointHop {
+    authority: String,
+    asserted_source: Option<String>,
+}
+
+/// A fake NodeWaypoint HBONE terminator on `listener`: SPIFFE mTLS presenting
+/// `presented_spiffe` (issued by the fixture CA, which it also trusts for the
+/// client), answering each CONNECT `200` and echoing its bytes, and reporting
+/// the CONNECT authority and the asserted source principal. With
+/// `advertise_reuse` it grants inner-connection reuse on its `200`.
+fn spawn_fake_node_waypoint(
+    listener: TcpListener,
+    certs: &HboneMtlsCerts,
+    presented_spiffe: &str,
+    advertise_reuse: bool,
+) -> (
+    tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (leaf, key) = certs.issue_spiffe_svid(presented_spiffe);
+    let bundle = svid_bundle(presented_spiffe, leaf, key, certs.ca_der());
+    let slot: ferrum_edge::identity::SharedSvidBundle =
+        Arc::new(arc_swap::ArcSwap::new(Arc::new(Some(bundle))));
+    let server_config =
+        ferrum_edge::tls::spiffe::build_spiffe_inbound_config(slot, true, Arc::new(Vec::new()))
+            .expect("fake NodeWaypoint server config");
+    let acceptor = tokio_rustls::TlsAcceptor::from(server_config);
+    let (hops_tx, hops_rx) = tokio::sync::mpsc::unbounded_channel();
+    let handle = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                return;
+            };
+            let acceptor = acceptor.clone();
+            let hops_tx = hops_tx.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let Ok(mut h2) = h2::server::handshake(tls).await else {
+                    return;
+                };
+                while let Some(Ok((request, mut respond))) = h2.accept().await {
+                    let identity = ferrum_edge::modes::mesh::hbone::HboneIdentity::from_headers(
+                        request.headers(),
+                    );
+                    let _ = hops_tx.send(NodeWaypointHop {
+                        authority: request.uri().to_string(),
+                        asserted_source: identity
+                            .source_principal
+                            .as_ref()
+                            .map(|id| id.as_str().to_string()),
+                    });
+                    tokio::spawn(async move {
+                        let mut recv = request.into_body();
+                        let mut response = hyper::Response::builder().status(StatusCode::OK);
+                        if advertise_reuse {
+                            response = response.header(
+                                ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_HEADER,
+                                ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_FENCED,
+                            );
+                        }
+                        let response = response.body(()).expect("CONNECT response");
+                        let Ok(mut send) = respond.send_response(response, false) else {
+                            return;
+                        };
+                        while let Some(Ok(chunk)) = recv.data().await {
+                            let _ = recv.flow_control().release_capacity(chunk.len());
+                            if send.send_data(chunk, false).is_err() {
+                                return;
+                            }
+                        }
+                        let _ = send.send_data(Bytes::new(), true);
+                    });
+                }
+            });
+        }
+    });
+    (hops_rx, handle)
+}
+
+fn svid_bundle(
+    spiffe_id: &str,
+    leaf_der: Vec<u8>,
+    key_der: Vec<u8>,
+    ca_der: Vec<u8>,
+) -> ferrum_edge::identity::SvidBundle {
+    let id = ferrum_edge::identity::spiffe::SpiffeId::new(spiffe_id).expect("SPIFFE ID");
+    ferrum_edge::identity::SvidBundle {
+        spiffe_id: id.clone(),
+        cert_chain_der: vec![leaf_der],
+        private_key_pkcs8_der: key_der.into(),
+        trust_bundles: ferrum_edge::identity::TrustBundleSet::local_only(
+            ferrum_edge::identity::TrustBundle {
+                trust_domain: id.trust_domain().clone(),
+                x509_authorities: vec![ca_der],
+                jwt_authorities: Vec::new(),
+                refresh_hint_seconds: None,
+            },
+        ),
+    }
+}
+
+/// A ServiceWaypoint with the enrolled `orders` Service bound, its own
+/// gateway SVID installed, and a fake NodeWaypoint that presents
+/// `presented_spiffe` while the slice pins `NODE_WAYPOINT_SPIFFE`.
+async fn start_enrolled_stream_waypoint(
+    presented_spiffe: &str,
+) -> (
+    Waypoint,
+    tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
+    tokio::task::JoinHandle<()>,
+) {
+    start_enrolled_stream_waypoint_with(presented_spiffe, CLIENT_SPIFFE, false).await
+}
+
+async fn start_enrolled_stream_waypoint_with(
+    presented_spiffe: &str,
+    client_spiffe: &str,
+    node_waypoint_advertises_reuse: bool,
+) -> (
+    Waypoint,
+    tokio::sync::mpsc::UnboundedReceiver<NodeWaypointHop>,
+    tokio::task::JoinHandle<()>,
+) {
+    let node_waypoint_listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind fake NodeWaypoint");
+    let node_waypoint_addr = node_waypoint_listener
+        .local_addr()
+        .expect("fake NodeWaypoint addr");
+    let scenario = Scenario {
+        enrolled_stream: Some(EnrolledStream {
+            node_waypoint: NodeWaypointEndpoint {
+                address: node_waypoint_addr.ip().to_string(),
+                hbone_port: node_waypoint_addr.port(),
+                spiffe_id: ferrum_edge::identity::spiffe::SpiffeId::new(NODE_WAYPOINT_SPIFFE)
+                    .expect("NodeWaypoint SPIFFE ID"),
+                node_name: Some("node-a".to_string()),
+                node_uid: None,
+                network: None,
+                cluster: None,
+            },
+        }),
+        ..Scenario::default()
+    };
+    let waypoint = Waypoint::start_with(start_backends().await, scenario, client_spiffe).await;
+    // The ServiceWaypoint's own SVID, from the same CA the client and the
+    // NodeWaypoint chain to: the identity it originates the hop with.
+    let (leaf, key) = waypoint.certs.issue_spiffe_svid(SERVICE_WAYPOINT_SPIFFE);
+    waypoint
+        .state
+        .install_gateway_runtime_svid_bundle(svid_bundle(
+            SERVICE_WAYPOINT_SPIFFE,
+            leaf,
+            key,
+            waypoint.certs.ca_der(),
+        ));
+    let (hops, handle) = spawn_fake_node_waypoint(
+        node_waypoint_listener,
+        &waypoint.certs,
+        presented_spiffe,
+        node_waypoint_advertises_reuse,
+    );
+    (waypoint, hops, handle)
+}
+
+/// Issue #7780: a byte-stream CONNECT on a bound stream-family port whose pod
+/// is NodeWaypoint-enrolled rides HBONE mTLS to that pod's NodeWaypoint (the
+/// path the L7 path already takes), with the pod's address as the inner
+/// CONNECT authority and the original client asserted as the source. It is
+/// never dialed directly: the pod's address here is unroutable, so a direct
+/// dial would end in `504 hbone_connect_timeout`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_connect_to_a_node_waypoint_enrolled_pod_rides_hbone_through_its_node_waypoint() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint(NODE_WAYPOINT_SPIFFE).await;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let (response, mut send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the L4 relay admits the enrolled pod and reaches it through its NodeWaypoint"
+    );
+    let mut recv = response.into_body();
+    send.send_data(Bytes::from_static(b"raw\x00stream"), false)
+        .expect("send raw bytes");
+    let echoed = tokio::time::timeout(DEADLINE, recv.data())
+        .await
+        .expect("echo within the deadline")
+        .expect("echo chunk")
+        .expect("echo bytes");
+    assert_eq!(&echoed[..], b"raw\x00stream", "relayed verbatim at L4");
+
+    let hop = tokio::time::timeout(DEADLINE, hops.recv())
+        .await
+        .expect("the NodeWaypoint saw the hop")
+        .expect("hop record");
+    assert_eq!(
+        hop.authority, authority,
+        "the inner CONNECT names the pod, not the NodeWaypoint"
+    );
+    assert_eq!(
+        hop.asserted_source.as_deref(),
+        Some(CLIENT_SPIFFE),
+        "the hop asserts the original client, as the L7 path does"
+    );
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #7780: the hop pins the NodeWaypoint's SPIFFE ID. A terminator
+/// presenting any other identity is refused, and the relay fails closed
+/// rather than falling back to a direct dial of the pod.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stream_connect_to_an_enrolled_pod_refuses_an_unpinned_node_waypoint() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint("spiffe://cluster.local/ns/ferrum-system/sa/impostor").await;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let (response, _send) = waypoint.connect_with(&authority, &[]).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_GATEWAY,
+        "an identity mismatch on the hop fails closed, never a direct dial"
+    );
+    assert!(
+        hops.try_recv().is_err(),
+        "no CONNECT reached the impostor terminator"
+    );
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #7780 (review): when a trusted assertor (ztunnel) fronts the caller,
+/// the hop asserts the caller the waypoint honored and authorized, never the
+/// asserting transport peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_hop_asserts_the_honored_source_not_the_assertor() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint_with(NODE_WAYPOINT_SPIFFE, ZTUNNEL_SPIFFE, false).await;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let baggage = format!("source.principal={FRONTEND_SPIFFE}");
+    let (response, _send) = waypoint
+        .connect_with(&authority, &[("baggage", baggage.as_str())])
+        .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let hop = tokio::time::timeout(DEADLINE, hops.recv())
+        .await
+        .expect("the NodeWaypoint saw the hop")
+        .expect("hop record");
+    assert_eq!(
+        hop.asserted_source.as_deref(),
+        Some(FRONTEND_SPIFFE),
+        "the honored caller rides the hop, not the ztunnel that asserted it"
+    );
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
+/// Issue #7780 (review): the relay never promises inner-connection reuse its
+/// NodeWaypoint hop withheld, so the hop's own admission sees every inner
+/// operation; it passes the grant on when the hop gave it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_relay_advertises_reuse_only_when_the_hop_does() {
+    let reuse = ferrum_edge::modes::mesh::hbone::TUNNEL_REUSE_HEADER;
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    for hop_grants in [true, false] {
+        let (mut waypoint, _hops, node_waypoint) =
+            start_enrolled_stream_waypoint_with(NODE_WAYPOINT_SPIFFE, CLIENT_SPIFFE, hop_grants)
+                .await;
+        let (response, _send) = waypoint.connect_with(&authority, &[]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response.headers().contains_key(reuse),
+            hop_grants,
+            "reuse advertised iff the NodeWaypoint hop advertised it (hop_grants={hop_grants})"
+        );
+        node_waypoint.abort();
+        waypoint.teardown().await;
+    }
+}
+
+/// Issue #7780 (review): the hop originates with the ADMITTED generation's
+/// gateway trust. While that trust is not live (here: an unresolved trust
+/// authority), the relay fails closed before any CONNECT reaches the
+/// NodeWaypoint, and never falls back to a direct dial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn enrolled_pod_hop_fails_closed_without_a_live_gateway_trust_generation() {
+    let (mut waypoint, mut hops, node_waypoint) =
+        start_enrolled_stream_waypoint(NODE_WAYPOINT_SPIFFE).await;
+    waypoint.state.mark_gateway_trust_authority_unresolved();
+    let authority = format!("{ENROLLED_POD_IP}:{ENROLLED_POD_PORT}");
+    let (response, _send) = waypoint.connect_with(&authority, &[]).await;
+    assert_ne!(
+        response.status(),
+        StatusCode::OK,
+        "no hop without a live gateway trust generation"
+    );
+    assert!(
+        hops.try_recv().is_err(),
+        "no CONNECT reached the NodeWaypoint"
+    );
+    assert_eq!(waypoint.state.hbone_admission_fence.live_tunnels(), 0);
+    node_waypoint.abort();
+    waypoint.teardown().await;
+}
+
 /// Acceptance: per-branch AuthorizationPolicy. A DENY attached to the
 /// ratings Service (`targetRefs`) refuses the header-dispatched branch to
 /// ratings while the route's own destination keeps serving; an ALLOW
@@ -1689,7 +2036,7 @@ async fn outer_baggage_principal_is_honored_and_inner_baggage_is_ignored() {
     let mut forged = get("/", &host("reviews"));
     forged.headers_mut().insert(
         "baggage",
-        hyper::header::HeaderValue::from_str(&baggage).expect("baggage value"),
+        hyper::header::HeaderValue::from_bytes(baggage.as_bytes()).expect("baggage value"),
     );
     let response = send_h1(&mut inner, forged).await;
     assert_eq!(
@@ -2293,7 +2640,7 @@ async fn request_authentication_follows_the_destination_service() {
 
 /// A loopback HTTPS backend with a self-signed certificate for `hostname`.
 async fn start_tls_backend(hostname: &str) -> (SocketAddr, tokio::task::JoinHandle<()>) {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let key = rcgen::KeyPair::generate().expect("tls backend key");
     let params = rcgen::CertificateParams::new(vec![hostname.to_string()]).expect("params");
     let cert = params

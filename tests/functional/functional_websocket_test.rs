@@ -1033,7 +1033,7 @@ plugin_configs: []
 fn insecure_tls_client_config() -> tokio_tungstenite::Connector {
     use std::sync::Arc;
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let config = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
         .with_safe_default_protocol_versions()
         .expect("Failed to set protocol versions")
@@ -1079,7 +1079,7 @@ impl rustls::client::danger::ServerCertVerifier for NoVerifier {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        crate::ring_provider::provider()
             .signature_verification_algorithms
             .supported_schemes()
     }

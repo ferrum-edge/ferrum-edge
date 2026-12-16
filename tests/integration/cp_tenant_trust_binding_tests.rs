@@ -460,6 +460,7 @@ fn mesh_subscribe_request(
         sidecar_http_routes: false,
         service_waypoint_http_routes: false,
         service_waypoint_l7_termination: false,
+        egress_admitted_workload_import: false,
         remote_discovery,
     }
 }
@@ -1371,6 +1372,7 @@ async fn mesh_subscribe_refuses_tenant_a_credential_signing_a_tenant_b_claim() {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
                 remote_discovery: false,
             },
         ))
@@ -2018,6 +2020,7 @@ async fn mesh_subscribe_rejects_trust_bundle_token_with_kid_but_no_ns_claim() {
                 sidecar_http_routes: false,
                 service_waypoint_http_routes: false,
                 service_waypoint_l7_termination: false,
+                egress_admitted_workload_import: false,
                 remote_discovery: false,
             },
         ))

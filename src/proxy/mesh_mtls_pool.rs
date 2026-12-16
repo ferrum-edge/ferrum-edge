@@ -48,7 +48,7 @@ use crate::config::types::{Proxy, UpstreamTarget};
 use crate::dns::DnsCache;
 use crate::identity::{SharedSvidBundle, SpiffeId, SvidBundle, TrustDomain};
 use crate::pool::{SharedCreationRole, SharedCreationSlot};
-use crate::proxy::body::{ReplayableRequestBody, SizeLimitedIncoming};
+use crate::proxy::body::{NativeGrpcStreamingBody, ReplayableRequestBody, SizeLimitedIncoming};
 use crate::proxy::mesh_trust_registry::{
     MESH_TRUST_WITHDRAWN_MESSAGE, MeshTransportGate, MeshTransportKind, MeshTransportRegistration,
     MeshTrustRegistry,
@@ -152,6 +152,7 @@ pub const MESH_CROSS_CLUSTER_TAG: &str = "mesh.cross_cluster";
 /// one shared error type hyper needs.
 pub enum MeshMtlsRequestBody {
     Streaming(SizeLimitedIncoming),
+    StreamingNativeGrpc(Box<NativeGrpcStreamingBody>),
     Replayable(ReplayableRequestBody),
     Grpc(crate::proxy::grpc_proxy::GrpcBody),
 }
@@ -166,6 +167,9 @@ impl http_body::Body for MeshMtlsRequestBody {
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
         match self.get_mut() {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::poll_frame(Pin::new(body), cx),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => {
+                http_body::Body::poll_frame(Pin::new(&mut **body), cx)
+            }
             // `ReplayableRequestBody` already speaks the shared boxed error:
             // its DATA can now cross a gateway-owned upload pump, whose
             // terminal (`backend_write_timeout_ms`, cancellation) is delivered
@@ -180,6 +184,9 @@ impl http_body::Body for MeshMtlsRequestBody {
     fn is_end_stream(&self) -> bool {
         match self {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::is_end_stream(body),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => {
+                http_body::Body::is_end_stream(&**body)
+            }
             MeshMtlsRequestBody::Replayable(body) => http_body::Body::is_end_stream(body),
             MeshMtlsRequestBody::Grpc(body) => http_body::Body::is_end_stream(body),
         }
@@ -188,6 +195,7 @@ impl http_body::Body for MeshMtlsRequestBody {
     fn size_hint(&self) -> http_body::SizeHint {
         match self {
             MeshMtlsRequestBody::Streaming(body) => http_body::Body::size_hint(body),
+            MeshMtlsRequestBody::StreamingNativeGrpc(body) => http_body::Body::size_hint(&**body),
             MeshMtlsRequestBody::Replayable(body) => http_body::Body::size_hint(body),
             MeshMtlsRequestBody::Grpc(body) => http_body::Body::size_hint(body),
         }
@@ -2242,6 +2250,7 @@ impl MeshMtlsConnectionPool {
             .map_err(|e| HbonePoolError::DnsLookup {
                 host: target_host.to_string(),
                 message: e.to_string(),
+                egress_policy_denied: crate::dns::is_egress_policy_denial(&e),
             })?;
         // Plain mesh HTTP over mTLS speaks h2 to the peer sidecar's frontend
         // (which advertises h2 and preface-sniffs via `auto`), so advertise h2
@@ -2258,9 +2267,11 @@ impl MeshMtlsConnectionPool {
         //   No pod identity is pinned (the gateway LB-picks the workload). NOT
         //   unverified, and NOT any-federated.
         // The verifier refuses a chain once an enforced CRL passes its
-        // `nextUpdate`, so the CRL set's earliest expiry bounds the pooled
-        // session as much as either leaf does.
-        let crl_not_after = crate::proxy::hbone_pool::crl_list_not_after(&crls);
+        // `nextUpdate`, so the expiry of every CRL that could be enforced for
+        // the peer chain bounds the pooled session as much as either leaf does
+        // (issue #8054).
+        let crl_index = crate::proxy::hbone_pool::crl_deadline_index(&crls);
+        let dial_started_unix_secs = crate::proxy::hbone_pool::unix_secs();
         let tls_config = build_spiffe_outbound_config(
             self.gateway_svid.clone(),
             expected_peer.cloned(),
@@ -2300,6 +2311,7 @@ impl MeshMtlsConnectionPool {
             // its clone, so only an established connection keeps the slot.
             let conn_slot = conn_slot.clone();
             let trust_registry = trust_registry.clone();
+            let crl_index = std::sync::Arc::clone(&crl_index);
             async move {
                 let tcp = crate::socket_opts::connect_with_socket_opts(sock_addr)
                     .await
@@ -2337,15 +2349,12 @@ impl MeshMtlsConnectionPool {
                 // The verified peer leaf's `notAfter`, folded with the
                 // gateway's own and the CRL bound: past it the pool never
                 // hands this connection to a new request.
-                let peer_not_after = tls_stream
-                    .get_ref()
-                    .1
-                    .peer_certificates()
-                    .and_then(|chain| chain.first())
-                    .map(|leaf| crate::proxy::hbone_pool::leaf_not_after_unix_secs(leaf.as_ref()))
-                    .unwrap_or(0);
-                let credential_not_after =
-                    peer_not_after.min(gateway_not_after).min(crl_not_after);
+                let credential_not_after = crate::proxy::hbone_pool::pooled_credential_not_after(
+                    tls_stream.get_ref().1.peer_certificates(),
+                    gateway_not_after,
+                    &crl_index,
+                    dial_started_unix_secs,
+                );
 
                 // The shared builder every H2 pool family uses: the DR stream
                 // cap this pool keys on bounds outbound streams from the first

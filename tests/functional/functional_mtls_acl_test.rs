@@ -439,7 +439,7 @@ async fn tcp_mtls_send(
         .collect();
     let key = PrivateKeyDer::from_pem_slice(cli.key_pem.as_bytes())
         .map_err(|e| format!("parse key: {e}"))?;
-    let prov = rustls::crypto::ring::default_provider();
+    let prov = crate::ring_provider::provider();
     let tls = rustls::ClientConfig::builder_with_provider(Arc::new(prov))
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("rustls builder: {e}"))?
@@ -655,8 +655,7 @@ async fn dtls_send(
 #[tokio::test]
 async fn test_udp_dtls_mtls_auth_with_acl() {
     // dimpl/rustls expect ring's CryptoProvider — install once.
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 
     let td = TempDir::new().unwrap();
     let ca = generate_ca("MTLS-ACL-DTLS-CA");

@@ -10,26 +10,14 @@ license = "PolyForm-Noncommercial-1.0.0"
 # `ferrum-ebpf-common` path dependency (see deny.toml [bans]).
 publish = false
 
-# The vendored h3 crate lives at `vendor/h3-0.0.8-ferrum-patched/` and is
+# The vendored h3 crate lives at `vendor/h3-0.0.9-ferrum-patched/` and is
 # patched in via `[patch.crates-io]` below. Cargo treats vendored deps under
-# `[patch.crates-io]` as fully built, but `cargo test -p h3 --lib frame` does
-# not run their tests because they aren't workspace members. The patch's
-# regression coverage is the unit tests in
-# `vendor/h3-0.0.8-ferrum-patched/src/frame.rs::tests`. Only a QUIC connection
-# error is deferred behind buffered bytes, stored until they drain, and
-# surfaced once: `poll_next_drains_buffered_headers_before_quic_close`,
-# `poll_next_drains_a_buffered_frame_when_it_reads_the_quic_close`,
-# `poll_data_drains_buffered_body_before_quic_close`, and
-# `poll_data_surfaces_quic_close_over_a_truncated_buffered_body`. Every
-# stream-level error surfaces immediately:
-# `poll_data_surfaces_stream_reset_over_a_truncated_buffered_body`,
-# `poll_data_surfaces_stream_reset_over_a_buffered_frame`,
-# `poll_next_surfaces_stream_reset_over_a_buffered_frame`,
-# `poll_data_surfaces_unknown_stream_error_over_a_buffered_body`, and
-# `poll_next_surfaces_unknown_stream_error_over_a_buffered_frame`. To run them
-# locally, invoke
-# `cargo test --manifest-path vendor/h3-0.0.8-ferrum-patched/Cargo.toml --lib frame`.
-# hyperium/h3#339 carries the same fix and its tests against upstream master.
+# `[patch.crates-io]` as fully built, but `cargo test -p h3 --lib` does not run
+# their tests because they aren't workspace members. The patches' regression
+# coverage is the unit tests in the vendored crate itself (`ext::tests` for
+# patch 002, the `ferrum_*` tests in `src/frame.rs` for patch 005). To run
+# them locally, invoke
+# `cargo test --manifest-path vendor/h3-0.0.9-ferrum-patched/Cargo.toml --lib`.
 #
 # The vendored tungstenite/tokio-tungstenite crates live at
 # `vendor/tungstenite-0.29.0-ferrum-patched/` and
@@ -236,8 +224,8 @@ futures-util = "0.3"
 # default features (`log`, `platform-verifier`, `runtime-tokio`, `bloom`) are
 # re-enabled explicitly; the provider arm comes from `crypto-ring` / `fips`.
 quinn = { version = "0.11.9", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
-h3 = "0.0.8"
-h3-quinn = "0.0.10"
+h3 = "0.0.9"
+h3-quinn = "0.0.12"
 
 # Time/date (timestamps use `time` through `src/time_compat.rs`; issue #7419)
 httpdate = "1"
@@ -691,27 +679,21 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # uses the upstream API as proposed in the PR, so it stays intact.
 # See `docs/upstream-reqwest-patches/001-per-request-connect-timeout/README.md`.
 #
-# We also carry a vendored copy of h3 0.0.8 with the frame-drain-on-quic-close
-# fix applied (hyperium/h3#339, tracking issue hyperium/h3#338). Without the
-# patch, `FrameStream::try_recv` propagates a QUIC `CONNECTION_CLOSE` via `?`
-# before the frame decoder gets to consume bytes already buffered from a prior
-# wake. When io_uring batches `STREAM(FIN)` + `CONNECTION_CLOSE(H3_NO_ERROR)`
-# into one recv (common for fast backends doing graceful shutdown), the
-# buffered HEADERS frame is silently discarded and `recv_response` returns
-# `StreamError::ConnectionError` — the gateway surfaces a 502 to the client
-# even though the response was on the wire. The patch defers only connection
-# errors; a stream reset or any other stream-level error (including a rejected
-# 0-RTT read) surfaces ahead of buffered bytes, as in stock h3.
+# We also carry a vendored copy of h3 0.0.9 with four Ferrum patches that the
+# release does not contain: 002 matches registered Extended CONNECT
+# `:protocol` tokens case-insensitively (RFC 9110 section 7.8), 003 adds
+# `peek_recv_trailers()`, 004 adds the `SendStreamStopped` watch, and 005 adds
+# the configurable `max_buffered_frame_len` ceiling production installs. Patches
+# 001 (frame drain on QUIC close) and 006 (malformed header sections) shipped in
+# h3 0.0.9 and are retired under `docs/upstream-h3-patches/_retired/`.
 #
-# Retirement plan: when h3 ships a release with the fix, bump the `h3` floor.
-# The vendor copy also carries h3 patches 002-006 (co-retirement group
-# `h3-all`; production uses patch 005's `max_buffered_frame_len`), so only once
-# all of them are upstream remove the `h3` entry from every `[patch.crates-io]`
-# table (here, in `fuzz/Cargo.toml` and in `tests/performance/mesh/Cargo.toml`),
-# update the three lockfiles, then drop `vendor/h3-0.0.8-ferrum-patched/`. The gateway-side
-# suppression in PR #506 stays — it is correct independently of whether the
-# underlying h3 library can recover the response.
-# See `docs/upstream-h3-patches/001-recv-frame-drain-on-quic-close/README.md`.
+# Retirement plan: the copy is one co-retirement group (`h3-all`). Once every
+# active patch is available upstream, bump the `h3` floor, remove the `h3`
+# entry from every `[patch.crates-io]` table (here, in `fuzz/Cargo.toml` and in
+# `tests/performance/mesh/Cargo.toml`), update the three lockfiles, then drop
+# `vendor/h3-0.0.9-ferrum-patched/`. The gateway-side graceful-close
+# suppression in PR #506 stays: it is correct independently of the library.
+# See `docs/upstream-h3-patches/README.md`.
 #
 # We also carry vendored copies of tungstenite 0.29.0 and tokio-tungstenite
 # 0.29.0 with the upstream-proposed lossless raw-takeover APIs:
@@ -742,25 +724,25 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # (issue #7646). See
 # `docs/upstream-dimpl-patches/002-optional-use-srtp-offer/README.md`.
 #
-# We also carry a vendored copy of h3-quinn 0.0.10 whose `RecvStream` owns its
+# We also carry a vendored copy of h3-quinn 0.0.12 whose `RecvStream` owns its
 # `quinn::RecvStream` inline instead of moving it into a `ReusableBoxFuture` for
-# the duration of a pending read. Upstream leaves the field as `None` while
-# `poll_data` is `Pending`, so `stop_sending` unwraps that `None` — a process
-# abort under `panic = "abort"` — exactly when an HTTP/3 server needs it most:
-# retiring a request-body read to send `STOP_SENDING(H3_NO_ERROR)` after the
-# response is complete. Working around it gateway-side is not possible (quinn
-# exposes no connection-level STOP_SENDING and the parked stream is
-# unreachable), and skipping the call downgrades the wire signal to
-# `quinn::RecvStream::drop`'s `STOP_SENDING(0)`, which is not an HTTP/3 error
-# code. `quinn::RecvStream::read_chunk` is documented cancel-safe, so building
-# it per poll is equivalent — and allocation-free.
+# the duration of a pending read (patch 001). 0.0.12 no longer panics when
+# `stop_sending` is called mid-read, but it only records the code and applies
+# it when a later `poll_data` resolves the read. The H3 upload pumps cancel the
+# read, call `stop_sending(H3_NO_ERROR)` and drop the stream without polling
+# again, so upstream's deferred code is lost and `quinn::RecvStream::drop`
+# sends `STOP_SENDING(0)`, which is not an HTTP/3 error code.
+# `quinn::RecvStream::read_chunk` is documented cancel-safe, so building it per
+# poll is equivalent, and allocation-free. Patch 002 implements h3's
+# `SendStreamStopped` watch (h3 patch 004) for `SendStream` and `BidiStream`.
 #
-# Retirement plan: when h3-quinn ships a release whose `stop_sending` is
-# correct while a read is in flight *and* whose `SendStream`/`BidiStream`
-# expose an equivalent `&self` + `'static` `stopped` watch, bump the `h3-quinn`
-# floor, remove the `h3-quinn` entry from every `[patch.crates-io]` table (here,
-# in `fuzz/Cargo.toml` and in `tests/performance/mesh/Cargo.toml`), update the
-# three lockfiles, then drop `vendor/h3-quinn-0.0.10-ferrum-patched/`. See `docs/upstream-h3-quinn-patches/`.
+# Retirement plan: when h3-quinn ships a release whose `stop_sending` takes
+# effect immediately while a read is in flight *and* whose
+# `SendStream`/`BidiStream` expose an equivalent `&self` + `'static` `stopped`
+# watch, bump the `h3-quinn` floor, remove the `h3-quinn` entry from every
+# `[patch.crates-io]` table (here, in `fuzz/Cargo.toml` and in
+# `tests/performance/mesh/Cargo.toml`), update the three lockfiles, then drop
+# `vendor/h3-quinn-0.0.12-ferrum-patched/`. See `docs/upstream-h3-quinn-patches/`.
 #
 # We also carry a vendored copy of sqlx-core 0.9.1 whose rustls connector
 # treats a configured root CA as EXCLUSIVE and builds the verify-ca verifier
@@ -809,7 +791,7 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 #
 # Retirement plan: when a hyper release can reset an upgraded HTTP/2 stream
 # with a chosen error code, move the HBONE relays to the upstream API and drop
-# only patch 001's hunks. The vendored copy also carries hyper patches 002-011
+# only patch 001's hunks. The vendored copy also carries hyper patches 002-012
 # (`docs/upstream-hyper-patches/series`), so remove the `hyper` line below (and
 # its fuzz and mesh mirrors), update the three lockfiles, and drop
 # `vendor/hyper-1.10.0-ferrum-patched/` only once every one of them has an
@@ -840,8 +822,8 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 [patch.crates-io]
 sqlx-core = { path = "vendor/sqlx-core-0.9.1-ferrum-patched" }
 reqwest = { path = "vendor/reqwest-0.13.4-ferrum-patched" }
-h3 = { path = "vendor/h3-0.0.8-ferrum-patched" }
-h3-quinn = { path = "vendor/h3-quinn-0.0.10-ferrum-patched" }
+h3 = { path = "vendor/h3-0.0.9-ferrum-patched" }
+h3-quinn = { path = "vendor/h3-quinn-0.0.12-ferrum-patched" }
 tungstenite = { path = "vendor/tungstenite-0.29.0-ferrum-patched" }
 tokio-tungstenite = { path = "vendor/tokio-tungstenite-0.29.0-ferrum-patched" }
 dimpl = { path = "vendor/dimpl-0.6.1-ferrum-patched" }

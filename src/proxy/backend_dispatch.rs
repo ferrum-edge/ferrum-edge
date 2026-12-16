@@ -1202,8 +1202,10 @@ pub(crate) fn record_backend_outcome_no_conn_end(
 /// accounting must treat it as neutral (no failure ding, no permit shrink, no
 /// latency sample):
 ///
-/// * `ClientDisconnect` / `RequestBodyTooLarge` — client/gateway-side terminals;
-///   the client gave up or over-sent, which says nothing about the backend.
+/// * `ClientDisconnect` / `RequestBodyTooLarge` / `RequestHeaderTooLarge` —
+///   client/gateway-side terminals; the client gave up or exceeded a request
+///   body or backend header-section size limit, which says nothing about
+///   backend health.
 /// * `DispatchPolicyRejected` — a gateway-side dispatch-policy shed BEFORE the
 ///   backend was dialed (backend-TLS-SNI reject, or the
 ///   `http1MaxPendingRequests` in-flight-overflow 503). The request never
@@ -1244,6 +1246,7 @@ pub(crate) fn client_side_no_backend_signal(error_class: Option<ErrorClass>) -> 
         Some(
             ErrorClass::ClientDisconnect
                 | ErrorClass::RequestBodyTooLarge
+                | ErrorClass::RequestHeaderTooLarge
                 | ErrorClass::DispatchPolicyRejected
                 | ErrorClass::GatewayBufferCapacity
                 | ErrorClass::BackendConnectionLimit

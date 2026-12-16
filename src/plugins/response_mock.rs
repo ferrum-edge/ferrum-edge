@@ -139,10 +139,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use http::{
-    Method,
-    header::{HeaderName, HeaderValue},
-};
+use http::{Method, header::HeaderName};
 use regex::{Regex, RegexSet};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
@@ -419,7 +416,7 @@ impl ResponseMock {
                                  {RESPONSE_MOCK_MAX_HEADER_VALUE_BYTES} bytes"
                             ));
                         }
-                        HeaderValue::from_str(s).map_err(|_| {
+                        crate::util::http_headers::header_value_from_text(s).map_err(|_| {
                             format!("response_mock: `rule[{i}]` header {k:?} value is invalid")
                         })?;
                         let lower = k.to_ascii_lowercase();
@@ -617,7 +614,7 @@ fn parse_request_match(
                 ));
             }
             let value = condition_value(raw_value, rule_idx, "headers")?;
-            if HeaderValue::from_str(value).is_err() {
+            if crate::util::http_headers::header_value_from_text(value).is_err() {
                 return Err(format!(
                     "response_mock: `rule[{rule_idx}]` `match.headers` values must be valid HTTP \
                      header values"

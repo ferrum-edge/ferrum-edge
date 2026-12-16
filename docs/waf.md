@@ -1215,7 +1215,13 @@ the request or response is refused (`waf.action=blocked`,
 (`waf.body_uninspected=grpc_compressed`, `grpc_malformed_framing`, or
 `grpc_message_count`, with
 `waf.body_uninspected_target`) while the uncompressed messages are still
-scanned. Clients of routes under enforcing body rules must therefore send
+scanned. A gRPC-Web text body is base64-decoded before its messages are read,
+and the decoded size is charged first: to the request-decode budget for a
+request, to the retained-response budget for a response. When the budget
+cannot admit it, nothing is decoded, and under an enforcing body policy the
+gateway answers with its capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`),
+not a WAF block; otherwise it is recorded as
+`waf.body_uninspected=grpc_decode_capacity`. Clients of routes under enforcing body rules must therefore send
 uncompressed messages (`grpc-encoding: identity`). A governed gRPC body is
 never scanned as one document: every complete message before a **framing
 defect** — an unknown frame flag, a truncated header, a frame overrunning the
@@ -1630,7 +1636,7 @@ logging sinks are configured (stdout, http, tcp, kafka, loki, …):
 [Detection paranoia level](#detection-paranoia-level)), plus `waf.scan_truncated` / `waf.scan_timed_out` /
 `waf.body_too_large` / `waf.body_too_large_target` (`request_body` or
 `response_body`) / `waf.body_uninspected` (`content_type`, `grpc_compressed`,
-`grpc_malformed_framing`, or `grpc_message_count`) /
+`grpc_malformed_framing`, `grpc_message_count`, or `grpc_decode_capacity`) /
 `waf.body_uninspected_target` (`request_body` or `response_body`) /
 `waf.response_stream_uninspectable`. All of these are
 fixed-cardinality; body bytes are never logged.

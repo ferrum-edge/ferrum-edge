@@ -1215,14 +1215,13 @@ fn tls_materials(san: &str) -> (NamedTempFile, TlsAcceptor) {
         .expect("parse leaf certificate");
     let key =
         PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).expect("parse leaf key");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("server protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("server config");
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("server config");
 
     (ca_file, TlsAcceptor::from(Arc::new(server_config)))
 }

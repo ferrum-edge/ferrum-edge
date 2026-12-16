@@ -26,9 +26,11 @@ mode: file
 #
 # The binary defaults FERRUM_K8S_CONTROLLER_ENABLED and
 # FERRUM_K8S_POD_DISCOVERY_ENABLED to true whenever KUBERNETES_SERVICE_HOST is
-# set (every in-cluster pod). This chart does not render ClusterRole / Role /
-# RoleBinding, so those core watches (namespaces, services, secrets, configmaps,
-# endpointslices) 403-retry for the life of the process. The ferrum-mesh chart
+# set (every in-cluster pod). This chart does not render the controller's
+# ClusterRole / Role / RoleBinding (its only RBAC is the opt-in, mode=dp
+# gatewayApi.secretReaderRbac Secret grant below), so those core watches
+# (namespaces, services, secrets, configmaps, endpointslices) 403-retry for the
+# life of the process. The ferrum-mesh chart
 # is the designated Kubernetes CRD controller and already ships matching RBAC
 # (charts/ferrum-mesh/templates/control-plane-rbac.yaml).
 #
@@ -385,6 +387,44 @@ dp:
   # Accepted values: fail_closed (default) or readiness_only. "" (or null)
   # omits the env and takes the binary's fail_closed default.
   configStaleAction: ""
+
+# -----------------------------------------------------------------------------
+# Kubernetes Gateway API listener certificates (mode=dp). Default off.
+#
+# A data plane behind a Kubernetes-controller control plane (ferrum-mesh)
+# receives Gateway listener certificates as k8s://<namespace>/<secret>
+# references and reads each referenced Secret from the Kubernetes API with this
+# release's ServiceAccount (`get` on that Secret only; never list or watch).
+# Without that permission every Gateway TLS listener it serves is withdrawn:
+# handshakes for the listener's hostname are refused, the data plane logs a
+# warning naming the listener, and
+# ferrum_frontend_tls_withdrawn_listeners{reason="retrying"} stays above 0
+# while it retries the read in the background. Gateway status still reports
+# the listener Programmed (see docs/frontend_tls.md).
+#
+# secretReaderRbac.enabled=true renders, for each `secrets` entry, one Role and
+# RoleBinding in that entry's namespace granting this release's ServiceAccount
+# `get` on Secrets there:
+#   namespace      - "" (the default) is ferrumNamespace, the namespace this
+#                    data plane serves: the Gateway's namespace. With
+#                    ferrumNamespace unset the chart refuses an empty one
+#                    (it cannot see a FERRUM_NAMESPACE from a ferrum.conf or
+#                    extraEnv), so name it here. Add an entry for each other
+#                    namespace a ReferenceGrant lets a listener take its
+#                    Secret from.
+#   resourceNames  - the listener Secrets to grant (least privilege, and
+#                    recommended). Empty grants `get` on EVERY Secret in the
+#                    namespace, including ones that have nothing to do with
+#                    Gateway listeners.
+# Each namespace may appear once. The chart refuses to render the grant for the
+# shared `default` ServiceAccount (serviceAccount.create=false without a name).
+# -----------------------------------------------------------------------------
+gatewayApi:
+  secretReaderRbac:
+    enabled: false
+    secrets:
+      - namespace: ""
+        resourceNames: []
 
 # -----------------------------------------------------------------------------
 # TLS material. Each enabled surface mounts a Secret (standard tls.crt/tls.key/

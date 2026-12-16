@@ -308,7 +308,8 @@ pub(super) async fn snapshot(
         Value::Array(api_spec_contents),
     );
     let mut response = json_response(StatusCode::OK, &Value::Object(body));
-    let Ok(value) = hyper::header::HeaderValue::from_str(&preconditions::quoted(&tag)) else {
+    let Ok(value) = crate::util::http_headers::header_value_from_text(&preconditions::quoted(&tag))
+    else {
         return unavailable("not_started");
     };
     response.headers_mut().insert(hyper::header::ETAG, value);

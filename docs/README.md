@@ -182,11 +182,7 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 ### h3
 
 - [Overview](upstream-h3-patches/README.md)
-- 001 — [recv frame drain on QUIC close](upstream-h3-patches/001-recv-frame-drain-on-quic-close/README.md)
-  ([issue](upstream-h3-patches/001-recv-frame-drain-on-quic-close/issue.md),
-  [PR text](upstream-h3-patches/001-recv-frame-drain-on-quic-close/pr-description.md),
-  [patch](upstream-h3-patches/001-recv-frame-drain-on-quic-close/h3-frame-rs.patch))
-- 002 — [Extended CONNECT `:protocol = websocket`](upstream-h3-patches/002-extended-connect-websocket-protocol/README.md)
+- 002 — [case-insensitive Extended CONNECT `:protocol` tokens](upstream-h3-patches/002-extended-connect-websocket-protocol/README.md)
   ([issue](upstream-h3-patches/002-extended-connect-websocket-protocol/issue.md),
   [PR text](upstream-h3-patches/002-extended-connect-websocket-protocol/pr-description.md),
   [patch](upstream-h3-patches/002-extended-connect-websocket-protocol/h3-ext-rs.patch))
@@ -198,12 +194,10 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([issue](upstream-h3-patches/004-send-stream-stopped-watch/issue.md),
   [PR text](upstream-h3-patches/004-send-stream-stopped-watch/pr-description.md),
   [patch](upstream-h3-patches/004-send-stream-stopped-watch/h3-send-stream-stopped-watch.patch))
-- 005 — [buffered non-`DATA` frame ceiling](upstream-h3-patches/005-max-buffered-frame-len/README.md)
+- 005 — [configurable HEADERS/SETTINGS frame ceiling](upstream-h3-patches/005-max-buffered-frame-len/README.md)
   ([issue](upstream-h3-patches/005-max-buffered-frame-len/issue.md),
   [PR text](upstream-h3-patches/005-max-buffered-frame-len/pr-description.md),
   [patch](upstream-h3-patches/005-max-buffered-frame-len/h3-max-buffered-frame-len.patch))
-- 006 — [refuse repeated and late pseudo-headers](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/README.md)
-  ([patch](upstream-h3-patches/006-reject-malformed-pseudo-header-sections/h3-reject-malformed-pseudo-header-sections.patch))
 
 ### h3-quinn
 
@@ -247,6 +241,9 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 - 011 — [flush HTTP/1 bytes buffered by the write re-check before yielding](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/README.md)
   (upstream [hyperium/hyper#4143](https://github.com/hyperium/hyper/pull/4143),
   [patch](upstream-hyper-patches/011-h1-flush-buffered-write-before-yield/hyper-h1-flush-buffered-write-before-yield.patch))
+- 012 — [stop re-polling the HTTP/1 write side once the dispatcher is closing](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/README.md)
+  (upstream [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086),
+  [patch](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch))
 
 ### h2
 

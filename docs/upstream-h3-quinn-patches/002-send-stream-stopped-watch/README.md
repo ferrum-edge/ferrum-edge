@@ -6,8 +6,8 @@
 |---|---|
 | Patch ID | 002-send-stream-stopped-watch |
 | Target crate | `h3-quinn` |
-| Target version | 0.0.10 (latest published as of 2026-08-06) |
-| State | **Applied via vendored crate at `vendor/h3-quinn-0.0.10-ferrum-patched`** |
+| Target version | 0.0.12 (first written against 0.0.10; re-applied unchanged in substance) |
+| State | **Applied via vendored crate at `vendor/h3-quinn-0.0.12-ferrum-patched`** |
 | Upstream issue | _Deliberate fork — unfiled upstream (see hand-off below + [policy](../../dependency-policy.md#deliberate-fork-policy-and-sla))_ |
 | Upstream PR | _Deliberate fork — unfiled_ |
 | Tracks | Ferrum Edge H3 destination-permit release on per-stream cancel (#3775) |
@@ -15,7 +15,7 @@
 ## Why this directory exists
 
 Quinn's `SendStream::stopped` is `&self` and returns a `'static` future. Stock
-`h3-quinn` 0.0.10 does not implement h3's `SendStreamStopped` trait (added in
+`h3-quinn` 0.0.10 and 0.0.12 do not implement h3's `SendStreamStopped` trait (added in
 the sibling h3 patch 004), so a server cannot observe peer `STOP_SENDING` on
 the response direction without exclusive send-stream access.
 
@@ -51,7 +51,7 @@ equivalent `&self` + `'static` `stopped` watch:
 3. When both active h3-quinn patches are available upstream, remove the
    `h3-quinn` `[patch.crates-io]` entry (root, `fuzz/Cargo.toml` and
    `tests/performance/mesh/Cargo.toml`), regenerate the three lockfiles, and
-   then delete `vendor/h3-quinn-0.0.10-ferrum-patched`.
+   then delete `vendor/h3-quinn-0.0.12-ferrum-patched`.
 4. Move this directory under
    `docs/upstream-h3-quinn-patches/_retired/002-send-stream-stopped-watch/`
    with a `STATUS.md` noting the upstream merge and release.

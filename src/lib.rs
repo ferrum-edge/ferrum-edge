@@ -99,6 +99,19 @@ pub use router_cache::RouterCache;
 /// The leading underscore signals that this module is not part of the public API.
 #[doc(hidden)]
 pub mod _test_support {
+    /// The CRL part of a pooled mesh connection's deadline for a peer that
+    /// presented `peer_chain` on a dial started at `dial_started_unix_secs`
+    /// (issue #8054): `nextUpdate - 1` of the earliest CRL that could be
+    /// enforced for that chain, `u64::MAX` when none could.
+    pub fn mesh_pool_crl_not_after_for_test(
+        crls: &crate::tls::CrlList,
+        peer_chain: &[rustls::pki_types::CertificateDer<'static>],
+        dial_started_unix_secs: u64,
+    ) -> u64 {
+        crate::proxy::hbone_pool::crl_deadline_index(crls)
+            .not_after_for_peer_chain(peer_chain, dial_started_unix_secs)
+    }
+
     /// Local Service ports that forward to a Sidecar `ingress[]` listener
     /// (issue #7813), as mesh preparation computes them.
     pub fn mesh_ingress_listener_service_port_aliases_for_test(
@@ -1081,7 +1094,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::apply_outbound_h2_host(&mut headers, &mut uri, preserve_host_header);
@@ -1157,7 +1170,7 @@ pub mod _test_support {
         if let Some(host) = client_host {
             headers.insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(host).ok()?,
+                crate::util::http_headers::header_value_from_text(host).ok()?,
             );
         }
         crate::proxy::sync_outbound_h2_host_to_authority(&mut headers, &uri);
@@ -2573,6 +2586,15 @@ pub mod _test_support {
     /// The global gRPC-Web view is built from the global chain this way.
     pub fn grpc_web_view_omits_admission_policy_for_test(plugins: &[Arc<dyn Plugin>]) -> bool {
         crate::plugin_cache::grpc_web_view_omits_admission_policy_for_test(plugins)
+    }
+
+    /// Invoke the cache-build warning helper for custom request-phase plugins
+    /// that omit gRPC and/or WebSocket support without gating admission (#7811).
+    pub fn log_unprotected_custom_request_plugins_for_test(
+        globals: &[Arc<dyn Plugin>],
+        proxy_chains: &[&[Arc<dyn Plugin>]],
+    ) {
+        crate::plugin_cache::log_unprotected_custom_request_plugins_for_test(globals, proxy_chains);
     }
 
     /// The capability bits of the request view a dispatcher resolves for
@@ -9427,6 +9449,27 @@ pub mod _test_support {
         )
     }
 
+    /// The mesh-mTLS translated gRPC-Web buffered reconcile: syncs the body
+    /// trailer frame from the bridged backend trailers and records its
+    /// `grpc-status` (#8060). Returns `true` when a capacity terminal replaced
+    /// the body.
+    pub fn reconcile_mesh_translated_grpc_web_body_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        response_status: &mut u16,
+        response_body: &mut bytes::Bytes,
+        response_headers: &mut HashMap<String, String>,
+        split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    ) -> bool {
+        crate::proxy::reconcile_mesh_translated_grpc_web_body(
+            ctx,
+            response_status,
+            response_body,
+            response_headers,
+            split,
+            &[],
+        )
+    }
+
     /// Ceiling-bounded final trailer reconciliation (GHSA-pwcm-6rh8-f2gh).
     ///
     /// `Ok(None)` means the existing body already matched. `Ok(Some(bytes))` is a
@@ -9826,7 +9869,8 @@ pub mod _test_support {
         let mut map = http::HeaderMap::new();
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes()).expect("trailer name");
-            let value = http::HeaderValue::from_str(value).expect("trailer value");
+            let value =
+                crate::util::http_headers::header_value_from_text(value).expect("trailer value");
             map.append(name, value);
         }
         map
@@ -10185,6 +10229,63 @@ pub mod _test_support {
         is_early_data: bool,
     ) -> Vec<(String, String)> {
         crate::http3::websocket::collect_forwardable_h3_headers(headers, is_early_data)
+    }
+
+    /// The native HTTP/3 backend request headers
+    /// (`http3::server::build_h3_backend_headers`) for `headers` on a proxy
+    /// without an upstream, from an untrusted client `203.0.113.1` over TLS,
+    /// as `(lowercase name, value)` pairs.
+    pub fn h3_native_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::server::build_h3_backend_headers(
+            proxy,
+            None,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            state,
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .into_iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
+    }
+
+    /// The HTTP/3-to-gRPC bridge's backend request headers
+    /// (`http3::cross_protocol::build_h3_grpc_backend_headers`) for `headers`
+    /// from an untrusted client `203.0.113.1` over TLS, as
+    /// `(lowercase name, value)` pairs.
+    pub fn h3_grpc_bridge_backend_headers_for_test(
+        state: &crate::proxy::ProxyState,
+        headers: &HashMap<String, String>,
+        is_early_data: bool,
+    ) -> Vec<(String, String)> {
+        crate::http3::cross_protocol::build_h3_grpc_backend_headers(
+            state,
+            headers,
+            "203.0.113.1",
+            "203.0.113.1",
+            /* request_is_secure = */ true,
+            is_early_data,
+        )
+        .iter()
+        .map(|(name, value)| {
+            (
+                name.as_str().to_string(),
+                String::from_utf8_lossy(value.as_bytes()).into_owned(),
+            )
+        })
+        .collect()
     }
 
     /// Forward a `permessage-deflate` offer the way a passthrough proxy does;
@@ -10986,6 +11087,7 @@ pub mod _test_support {
     pub enum H3GrpcUploadFaultKind {
         ClientAbort,
         MalformedTrailers,
+        RequestTrailersTooLarge,
         MalformedBody,
         GatewayTerminated,
         Oversize,
@@ -11002,6 +11104,9 @@ pub mod _test_support {
             }
             H3GrpcUploadFaultKind::MalformedTrailers => {
                 crate::http3::server::H3GrpcUploadFault::MalformedTrailers
+            }
+            H3GrpcUploadFaultKind::RequestTrailersTooLarge => {
+                crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge
             }
             H3GrpcUploadFaultKind::MalformedBody => {
                 crate::http3::server::H3GrpcUploadFault::MalformedBody
@@ -11081,6 +11186,9 @@ pub mod _test_support {
             Some(crate::http3::server::H3GrpcUploadFault::MalformedTrailers) => {
                 H3GrpcUploadFaultKind::MalformedTrailers
             }
+            Some(crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge) => {
+                H3GrpcUploadFaultKind::RequestTrailersTooLarge
+            }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedBody) => {
                 H3GrpcUploadFaultKind::MalformedBody
             }
@@ -11116,6 +11224,9 @@ pub mod _test_support {
             }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedTrailers) => {
                 H3GrpcUploadFaultKind::MalformedTrailers
+            }
+            Some(crate::http3::server::H3GrpcUploadFault::RequestTrailersTooLarge) => {
+                H3GrpcUploadFaultKind::RequestTrailersTooLarge
             }
             Some(crate::http3::server::H3GrpcUploadFault::MalformedBody) => {
                 H3GrpcUploadFaultKind::MalformedBody
@@ -11332,6 +11443,26 @@ pub mod _test_support {
         backend_url: &str,
         grpc_deadline_at: Option<tokio::time::Instant>,
     ) -> Result<reqwest::Request, reqwest::Error> {
+        h3_plain_bridge_backend_request_with_early_data_for_test(
+            state,
+            proxy,
+            proxy_headers,
+            backend_url,
+            grpc_deadline_at,
+            false,
+        )
+    }
+
+    /// [`h3_plain_bridge_backend_request_for_test`] for a request that did
+    /// (`is_early_data == true`) or did not arrive in TLS 1.3 0-RTT.
+    pub fn h3_plain_bridge_backend_request_with_early_data_for_test(
+        state: &crate::proxy::ProxyState,
+        proxy: &crate::config::types::Proxy,
+        proxy_headers: &HashMap<String, String>,
+        backend_url: &str,
+        grpc_deadline_at: Option<tokio::time::Instant>,
+        is_early_data: bool,
+    ) -> Result<reqwest::Request, reqwest::Error> {
         let client = reqwest::Client::new();
         crate::http3::cross_protocol::build_plain_request_builder(
             &client,
@@ -11345,7 +11476,7 @@ pub mod _test_support {
             "203.0.113.1",
             "203.0.113.1",
             /* request_is_secure = */ true,
-            /* is_early_data = */ false,
+            is_early_data,
             grpc_deadline_at,
         )
         .build()
@@ -14654,6 +14785,67 @@ pub mod _test_support {
         .await
     }
 
+    /// The native-H3 pool's streaming dispatch of an HTTP/1.1 or HTTP/2
+    /// client's `Incoming` upload, on the proxy's own backend or an explicit
+    /// `(host, port, policy_port)` target, with no lifetime bound: the
+    /// production entry points the H1/H2 frontend takes for a streamed upload
+    /// to a native-H3 backend.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn h3_pool_streaming_incoming_body_request_for_test<F>(
+        pool: &crate::http3::client::Http3ConnectionPool,
+        proxy: &crate::config::types::Proxy,
+        target: Option<(&str, u16, u16)>,
+        method: &str,
+        url: &str,
+        headers: &[(http::header::HeaderName, http::header::HeaderValue)],
+        body: hyper::body::Incoming,
+        max_request_body_size: usize,
+        tls_config: F,
+    ) -> crate::http3::client::H3PoolResult<crate::http3::client::H3StreamingResponse>
+    where
+        F: std::future::Future<Output = Result<Arc<rustls::ClientConfig>, anyhow::Error>>,
+    {
+        let bytes_seen = Arc::new(AtomicU64::new(0));
+        let auth = crate::http3::client::H3Authorization::new(None, None);
+        match target {
+            Some((host, port, policy_port)) => {
+                pool.request_with_target_streaming_incoming_body_under_authorization(
+                    proxy,
+                    host,
+                    port,
+                    policy_port,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    false,
+                    max_request_body_size,
+                    bytes_seen,
+                    None,
+                    auth,
+                    || tls_config,
+                )
+                .await
+            }
+            None => {
+                pool.request_streaming_incoming_body_under_authorization(
+                    proxy,
+                    method,
+                    url,
+                    headers,
+                    body,
+                    false,
+                    max_request_body_size,
+                    bytes_seen,
+                    None,
+                    auth,
+                    || tls_config,
+                )
+                .await
+            }
+        }
+    }
+
     /// Open the production native-H3 backend's independently driven halves.
     /// The fixture owns protocol/authorization bounds for this unbounded call.
     #[allow(clippy::too_many_arguments)]
@@ -15421,7 +15613,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -15609,7 +15801,7 @@ pub mod _test_support {
                 for (name, value) in trailers {
                     let name = http::header::HeaderName::from_bytes(name.as_bytes())
                         .expect("test trailer name is a valid header name");
-                    let value = http::header::HeaderValue::from_str(value)
+                    let value = crate::util::http_headers::header_value_from_text(value)
                         .expect("test trailer value is a valid header value");
                     map.append(name, value);
                 }
@@ -16105,6 +16297,7 @@ pub mod _test_support {
         let mut body = Box::pin(crate::proxy::grpc_proxy::GrpcBody::Streaming {
             require_end_stream: false,
             incoming: crate::proxy::body::UploadSource::Pumped(source),
+            native_prefix: None,
             auth_deadline: None,
             rpc_deadline: crate::proxy::grpc_proxy::streaming_upload_rpc_deadline(deadline),
             bytes_seen: 0,
@@ -16595,6 +16788,12 @@ pub mod _test_support {
         ctx.set_request_grpc_web_text(text_mode);
     }
 
+    /// Stamp the typed `grpc_web` translation state (`plugin_state.grpc_web_translated`)
+    /// without invoking `GrpcWebPlugin::on_request_received` (#7811).
+    pub fn mark_request_grpc_web_translated_for_test(ctx: &mut crate::plugins::RequestContext) {
+        ctx.plugin_state_mut().grpc_web_translated = true;
+    }
+
     /// The authoritative request message count a complete buffered
     /// backend-visible body records, for a transaction that observes gRPC
     /// messages.
@@ -16649,6 +16848,20 @@ pub mod _test_support {
         ctx: &crate::plugins::RequestContext,
     ) -> bool {
         crate::plugins::grpc_web::request_uploads_passthrough_grpc_web_text(ctx)
+    }
+
+    /// The gRPC-Web text representation check, paired with the reference
+    /// verdict it must equal: decode the whole body, then parse the binary
+    /// frame grammar over the decoded bytes (issue #7811).
+    pub fn grpc_web_text_frames_verdicts_for_test(data: &[u8]) -> (bool, bool) {
+        use crate::plugins::grpc_web::{
+            decode_grpc_web_text_body, grpc_web_binary_frames_are_complete_for_test,
+            grpc_web_text_frames_are_complete_for_test,
+        };
+        let streamed = grpc_web_text_frames_are_complete_for_test(data);
+        let reference = decode_grpc_web_text_body(data)
+            .is_some_and(|decoded| grpc_web_binary_frames_are_complete_for_test(&decoded));
+        (streamed, reference)
     }
 
     /// Feed `chunks`, in order, to the pass-through gRPC-Web trailer observer
@@ -17585,7 +17798,7 @@ pub mod _test_support {
         for (name, value) in trailers {
             let name = http::HeaderName::from_bytes(name.as_bytes())
                 .unwrap_or_else(|e| panic!("probe trailer name {name:?} is invalid: {e}"));
-            let value = http::HeaderValue::from_str(value)
+            let value = crate::util::http_headers::header_value_from_text(value)
                 .unwrap_or_else(|e| panic!("probe trailer value {value:?} is invalid: {e}"));
             map.append(name, value);
         }
@@ -18779,6 +18992,45 @@ pub mod _test_support {
         }
     }
 
+    /// Charge a gRPC-Web plugin's text-mode request decode to `probe` instead
+    /// of the process-global request-decode budget, so a test can drive the
+    /// production capacity refusal without exhausting a shared budget.
+    pub fn bind_grpc_web_request_decode_budget_for_test(
+        plugin: &mut crate::plugins::grpc_web::GrpcWebPlugin,
+        probe: &'static ResponseBufferBudgetProbe,
+    ) {
+        plugin.bind_request_decode_budget_for_test(probe.0.handle());
+    }
+
+    /// Charge a WAF's gRPC-Web text decodes (both directions) to `probe`.
+    pub fn bind_waf_grpc_decode_budget_for_test(
+        plugin: &mut crate::plugins::waf::Waf,
+        probe: &'static ResponseBufferBudgetProbe,
+    ) {
+        plugin.bind_grpc_decode_budget_for_test(probe.0.handle());
+    }
+
+    /// A decode charge a plugin handed to the replacement scope; released when
+    /// this drops, as the transform chain drops it after covering the
+    /// replacement.
+    pub struct ReplacementDecodeChargeForTest(
+        #[allow(dead_code)] crate::proxy::response_buffer_budget::DecodeChargeHold,
+    );
+
+    /// Run `future` inside the PRODUCTION replacement-decode scope the request
+    /// transform chain wraps every transform in, returning its output and the
+    /// decode charge it handed off, if any.
+    pub async fn with_replacement_decode_charge_for_test<F>(
+        future: F,
+    ) -> (F::Output, Option<ReplacementDecodeChargeForTest>)
+    where
+        F: std::future::Future,
+    {
+        let (output, charge) =
+            crate::proxy::response_buffer_budget::with_replacement_decode_charge(future).await;
+        (output, charge.map(ReplacementDecodeChargeForTest))
+    }
+
     /// What the shared REQUEST representation gate decided for one finalized
     /// backend-visible body, projected so external tests can assert on it
     /// without reaching into the crate-private posture.
@@ -19700,12 +19952,12 @@ pub mod _test_support {
         let mut builder = http::Response::builder().status(status);
         builder = apply_sanitized_response_headers(builder, &mut map, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             builder = builder.header(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             builder = builder.header(http::header::VIA, value);
         }
@@ -19716,12 +19968,12 @@ pub mod _test_support {
         let mut deferred = raw;
         sanitize_client_response_header_map_for_wire(&mut deferred, framing);
         if let Some(alt_svc) = alt_svc
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc)
         {
             deferred.append(http::header::ALT_SVC, value);
         }
         if let Some(via) = via
-            && let Ok(value) = http::HeaderValue::from_str(via)
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via)
         {
             deferred.append(http::header::VIA, value);
         }
@@ -20040,6 +20292,15 @@ pub mod _test_support {
 
     // ── CP overlay / poll isolation (#2982–#2984) ───────────────────────────
 
+    #[cfg(feature = "test-support")]
+    pub use crate::config_sources::k8s::route_table_admission::{
+        RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
+        compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+    };
+    #[cfg(feature = "test-support")]
+    pub use crate::k8s_controller::reconciler::{
+        K8sOverlayAdmissionStats, with_k8s_overlay_admission_stats,
+    };
     pub use crate::k8s_controller::reconciler::{
         merge_k8s_translation, publish_k8s_reconcile, store_accepted_k8s_overlay,
         swap_merged_k8s_translation,

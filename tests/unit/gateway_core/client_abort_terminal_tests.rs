@@ -215,6 +215,19 @@ fn a_remote_application_close_is_a_client_abort_whatever_its_code() {
             "remote ApplicationClose {error_code:#x} is the client's close"
         );
     }
+    // h3-quinn 0.0.12 reports a peer's QUIC transport-level CONNECTION_CLOSE
+    // as a typed `ConnectionClosed` (earlier releases folded it into
+    // `Undefined(quinn::ConnectionError::ConnectionClosed)`), with any
+    // transport code: still the client's close.
+    for error_code in [0x0_u64, 0x1, 0xa] {
+        assert_eq!(
+            h3_connection_error_incoming_failure_for_test(
+                &ConnectionErrorIncoming::ConnectionClosed { error_code }
+            ),
+            H3RequestReadFailureKind::ClientAbort,
+            "remote QUIC ConnectionClosed {error_code:#x} is the client's close"
+        );
+    }
     // A stateless reset only the peer can send.
     assert_eq!(
         h3_connection_error_incoming_failure_for_test(&ConnectionErrorIncoming::Undefined(
@@ -814,6 +827,125 @@ fn native_h3_grpc_post_header_abort_logs_the_status_the_client_got() {
         "record_h3_backend_admission_outcome(",
     );
     assert!(!admission.contains("gateway_grpc_terminal"));
+}
+
+// ── Post-header client cancellation (issue #7826) ──────────────────────────
+
+#[test]
+fn a_missing_post_header_status_is_cancelled_only_for_a_departed_client() {
+    use ferrum_edge::proxy::client_abort::missing_post_header_grpc_status;
+    assert_eq!(
+        missing_post_header_grpc_status(true),
+        grpc_status::CANCELLED
+    );
+    assert_eq!(
+        missing_post_header_grpc_status(true),
+        CLIENT_ABORT_GRPC_STATUS
+    );
+    assert_eq!(missing_post_header_grpc_status(false), grpc_status::UNKNOWN);
+}
+
+/// The HTTP/3 relays mark `client_disconnected` on any failed write; only a
+/// write the client failed (connection still open, or closed by the client)
+/// is its cancellation. A connection the gateway closed is not.
+#[test]
+fn an_h3_write_failure_is_a_cancellation_only_when_the_client_caused_it() {
+    use ferrum_edge::proxy::client_abort::h3_post_header_disconnect_is_client_cancel as cancel;
+    assert!(cancel(true, None));
+    assert!(
+        cancel(true, Some(&peer(false, false))),
+        "STOP_SENDING / reset"
+    );
+    assert!(cancel(true, Some(&peer(true, true))), "client closed");
+    assert!(
+        !cancel(true, Some(&peer(true, false))),
+        "gateway close (idle timeout, shutdown) is not the client's cancellation"
+    );
+    assert!(!cancel(false, None));
+    assert!(!cancel(false, Some(&peer(true, true))));
+}
+
+/// Every terminal that records a native gRPC status after the response head
+/// falls back through the one shared rule, keyed on the record's own client
+/// disconnect, never on a bare `UNKNOWN`: the H1/H2 deferred logger, the
+/// HTTP/3 to gRPC streaming bridge, and the native HTTP/3 gRPC relay.
+#[test]
+fn every_post_header_grpc_terminal_falls_back_through_the_shared_rule() {
+    let deferred = compact(include_str!("../../../src/proxy/deferred_log.rs"));
+    assert!(deferred.contains(
+        "ifoutcome.authorization_termination.is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(outcome.client_disconnected,)}"
+    ));
+    assert!(!deferred.contains("or_insert_with(||crate::proxy::grpc_proxy::grpc_status::UNKNOWN"));
+
+    // The native gRPC streaming arm seeds only a header-borne status, so the
+    // deferred logger's fallback is reachable (a provisional UNKNOWN would
+    // pre-empt the client's cancellation).
+    let seed = compact(region(
+        PROXY,
+        "// Seed deferred metadata from the final client-visible headers.",
+        "// Gateway API session persistence on the FULLY-STREAMING native",
+    ));
+    assert!(!seed.contains("refresh_grpc_status_metadata("));
+    assert!(seed.contains(
+        "ifletSome(grpc_status)=grpc_proxy::grpc_status_from_maps(&EMPTY_HEADERS,&response_headers)"
+    ));
+    assert!(seed.contains("ctx.metadata.remove(\"grpc_status\");"));
+
+    let bridge = compact(region(
+        CROSS_PROTOCOL,
+        "async fn handle_h3_grpc_streaming_response<S>(",
+        "\nfn resolve_h3_grpc_transport<'a>(",
+    ));
+    assert!(bridge.contains(
+        "grpc_trailer_status.or(undelivered_trailer_status).or(client_header_grpc_status).unwrap_or_else(||{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(final_client_disconnected&&!trailers_refused_locally,ctx.peer_connection.as_ref(),),)})"
+    ));
+    // Only a client that went away keeps an undelivered backend trailer: a
+    // gateway-ended relay (size limit, read timeout) keeps its own terminal.
+    assert!(
+        bridge
+            .contains("letundelivered_trailer_status=(!body_completed&&client_disconnected).then(")
+    );
+    assert!(bridge.contains(
+        "trailers_refused_locally=crate::http3::stream_util::h3_trailer_write_refused_locally(&error);"
+    ));
+    assert!(!bridge.contains("unwrap_or(grpc_proxy::grpc_status::UNKNOWN)"));
+
+    let server = compact(SERVER);
+    assert!(server.contains(
+        "ifctx.authorization_termination().is_some(){crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED}else{crate::proxy::client_abort::missing_post_header_grpc_status(crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(client_disconnected&&!trailers_refused_locally,ctx.peer_connection.as_ref(),),)}"
+    ));
+    // A trailer section the gateway's own h3 encoder refused (larger than the
+    // client's field-section limit) is never the client's cancellation.
+    assert!(server.contains(
+        "Err(error)ifcrate::http3::stream_util::h3_trailer_write_refused_locally(&error)=>{returnH3GrpcResponseFinish::TrailersRefused;}"
+    ));
+    assert_eq!(
+        server
+            .matches("trailers_refused_locally|=finish==H3GrpcResponseFinish::TrailersRefused;")
+            .count(),
+        3
+    );
+    let refusal = compact(region(
+        include_str!("../../../src/http3/stream_util.rs"),
+        "pub(crate) fn h3_trailer_write_refused_locally(",
+        "\npub(crate) fn h3_request_read_error_is_client_abort(",
+    ));
+    assert!(
+        refusal.contains("H3ResponseWriteError::Write(h3::error::StreamError::HeaderTooBig{..})")
+    );
+
+    // A client gRPC deadline hyper drops before polling its terminal keeps
+    // DEADLINE_EXCEEDED instead of reading as the client's cancellation; an
+    // authorization terminal is left to the logger, which maps it for gRPC
+    // requests only.
+    let drop_arm = compact(region(
+        include_str!("../../../src/proxy/body.rs"),
+        "} else if !outcome.body_completed\n                && auth_deadline_termination.is_none()",
+        "} else {",
+    ));
+    assert!(drop_arm.contains(".client_grpc_deadline"));
+    assert!(drop_arm.contains("grpc_status::DEADLINE_EXCEEDED"));
+    assert!(!drop_arm.contains("UNAUTHENTICATED"));
 }
 
 // ── HTTP/3 to HTTP bridge ──────────────────────────────────────────────────

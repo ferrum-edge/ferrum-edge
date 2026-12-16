@@ -313,11 +313,12 @@ pub(crate) fn collect_forwardable_h3_headers(
     headers: &HashMap<String, String>,
     is_early_data: bool,
 ) -> Vec<(String, String)> {
-    /// H3-only names: never forwarded from the client.
+    /// H3-only names: never forwarded from the client. RFC 8470 §5.2
+    /// `early-data` is the other H3-only arm: clients do not set it, so the
+    /// gateway strips every inbound spelling a backend reads as it
+    /// (`headers::is_early_data_request_header`, issue #8053) and injects its
+    /// authoritative value below.
     const H3_ONLY: &[&str] = &[
-        // RFC 8470 §5.2: clients do not set this. The gateway strips any
-        // inbound value and injects its authoritative value below.
-        "early-data",
         // H3 pseudo-headers that may still be present in the
         // header map produced upstream — never forward.
         ":method",
@@ -333,6 +334,7 @@ pub(crate) fn collect_forwardable_h3_headers(
         .filter_map(|(name, value)| {
             let lower = name.to_ascii_lowercase();
             if crate::proxy::headers::is_websocket_backend_request_strip_header(&lower)
+                || crate::proxy::headers::is_early_data_request_header(&lower)
                 || H3_ONLY.contains(&lower.as_str())
             {
                 return None;
@@ -629,9 +631,91 @@ async fn send_h3_deadline_rejection<S>(
     .await;
 }
 
-/// H3 WebSocket entry point. Called from `handle_h3_request` when
-/// `HttpFlavor::WebSocket` is detected on an HTTP/3 request and
-/// `FERRUM_HTTP3_WEBSOCKET_ENABLED` is true.
+/// One HTTP/3 WebSocket bridge future, heap-allocated so it is not a frame
+/// slot in `handle_h3_request`. See [`boxed_handle_h3_websocket`].
+pub(crate) type BoxedH3WebSocketFuture =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), anyhow::Error>> + Send>>;
+
+/// The RFC 9220 WebSocket bridge, CONSTRUCTED OUT OF LINE and returned boxed.
+///
+/// Same stack-budget invariant as `boxed_handle_h3_connect_udp` and
+/// `boxed_proxy_to_backend_h3_streaming`: `handle_h3_request` is the single
+/// generic H3 request future, and at `opt-level = 0` awaiting the full
+/// WebSocket bridge inline charges its entire state machine to every H3
+/// request, including plain HTTP/3 cross-protocol bridge requests on a 2 MiB
+/// Tokio test worker. Boxing the thin `async move` trampoline keeps the
+/// concrete WebSocket future off `handle_h3_request`'s frame until polled; the
+/// allocation only happens on requests already classified as WebSocket. Do not
+/// fold this back into `handle_h3_request` without re-measuring that generic
+/// future's stack frame.
+#[allow(clippy::too_many_arguments)]
+#[inline(never)]
+pub(crate) fn boxed_handle_h3_websocket(
+    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    state: Arc<ProxyState>,
+    request_guard: crate::overload::RequestGuard,
+    per_ip_guard: Option<crate::proxy::PerIpRequestGuard>,
+    epoch: Arc<RequestEpoch>,
+    proxy: Arc<Proxy>,
+    ctx: RequestContext,
+    plugins: Arc<Vec<Arc<dyn Plugin>>>,
+    initial_response_header_policy_plugins: Arc<Vec<Arc<dyn Plugin>>>,
+    backend_admission_plugins: Arc<Vec<Arc<dyn Plugin>>>,
+    plugin_execution_ns: u64,
+    upstream_target: Option<Arc<UpstreamTarget>>,
+    upstream_balancer: Option<Arc<LoadBalancer>>,
+    lb_hash_key: Option<String>,
+    sticky_cookie_needed: bool,
+    start_time: Instant,
+    cb_target_key: Option<String>,
+    cb_probe: crate::proxy::HalfOpenProbeGuard,
+    backend_url: String,
+    query_string: String,
+    proxy_headers: HashMap<String, String>,
+    requires_websocket_framing: bool,
+    is_early_data: bool,
+    strip_len: usize,
+    backend_path_is_policy_bound: bool,
+    original_request_path: String,
+    request_host: Option<String>,
+) -> BoxedH3WebSocketFuture {
+    Box::pin(async move {
+        handle_h3_websocket(
+            stream,
+            state,
+            request_guard,
+            per_ip_guard,
+            epoch,
+            proxy,
+            ctx,
+            plugins,
+            initial_response_header_policy_plugins,
+            backend_admission_plugins,
+            plugin_execution_ns,
+            upstream_target,
+            upstream_balancer,
+            lb_hash_key,
+            sticky_cookie_needed,
+            start_time,
+            cb_target_key,
+            cb_probe,
+            backend_url,
+            query_string,
+            proxy_headers,
+            requires_websocket_framing,
+            is_early_data,
+            strip_len,
+            backend_path_is_policy_bound,
+            original_request_path,
+            request_host,
+        )
+        .await
+    })
+}
+
+/// H3 WebSocket entry point. Called from `handle_h3_request` through
+/// [`boxed_handle_h3_websocket`] when `HttpFlavor::WebSocket` is detected on an
+/// HTTP/3 request and `FERRUM_HTTP3_WEBSOCKET_ENABLED` is true.
 ///
 /// Consumes the full `RequestStream` because we need to `split()` it
 /// into independent send/recv halves to drive the bridge pumps from

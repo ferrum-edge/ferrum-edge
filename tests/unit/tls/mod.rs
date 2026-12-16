@@ -10,6 +10,7 @@ mod client_trust_stream_setup_tests;
 mod client_trust_tests;
 mod crl_policy_tests;
 mod fips_key_admission_tests;
+mod fips_kx_group_order_tests;
 mod fips_policy_tests;
 mod frontend_live_reload_arming_tests;
 mod frontend_trust_binding_tests;

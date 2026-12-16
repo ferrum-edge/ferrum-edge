@@ -408,7 +408,7 @@ fn h3_frontend_exposes_retry_capped_base_proxy_to_plugins() {
 fn h3_websocket_bridge_keeps_unresolved_base_proxy_for_retries() {
     let source = include_str!("../../../src/http3/server.rs");
     let websocket_call = source
-        .find("crate::http3::websocket::handle_h3_websocket(")
+        .find("crate::http3::websocket::boxed_handle_h3_websocket(")
         .expect("H3 WebSocket bridge call must remain present");
     let websocket_args = &source[websocket_call..];
     let proxy_arg = websocket_args

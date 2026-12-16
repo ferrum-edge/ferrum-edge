@@ -221,12 +221,12 @@ fn header_stays_coarse_while_metrics_and_logs_stay_granular() {
 fn http_metrics_cardinality_is_error_class_all_plus_six_gateway_tokens() {
     assert_eq!(HTTP_OBSERVABILITY_ERROR_CLASSES.len(), 9);
     assert_eq!(HTTP_METRICS_GATEWAY_ERROR_CLASSES.len(), 6);
-    assert_eq!(ErrorClass::ALL.len(), 19);
+    assert_eq!(ErrorClass::ALL.len(), 20);
     assert_eq!(
         ErrorClass::ALL.len() + HTTP_METRICS_GATEWAY_ERROR_CLASSES.len(),
         HTTP_METRICS_ERROR_CLASS_BOUND
     );
-    assert_eq!(HTTP_METRICS_ERROR_CLASS_BOUND, 25);
+    assert_eq!(HTTP_METRICS_ERROR_CLASS_BOUND, 26);
 
     let mut header_seen = std::collections::HashSet::new();
     for token in HTTP_OBSERVABILITY_ERROR_CLASSES {

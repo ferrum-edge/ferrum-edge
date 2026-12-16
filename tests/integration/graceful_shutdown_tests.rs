@@ -566,7 +566,7 @@ fn build_h3_test_tls_config(ca: &crate::scaffolding::certs::TestCa) -> Arc<rustl
     let key: PrivateKeyDer<'static> =
         PrivateKeyDer::from_pem_slice(key_pem.as_bytes()).expect("parse key");
 
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = crate::ring_provider::provider();
     let mut config = rustls::ServerConfig::builder_with_provider(std::sync::Arc::new(provider))
         .with_protocol_versions(&[&rustls::version::TLS13])
         .expect("TLS 1.3")
@@ -578,7 +578,7 @@ fn build_h3_test_tls_config(ca: &crate::scaffolding::certs::TestCa) -> Arc<rustl
 }
 
 fn build_h3_test_tls_policy() -> ferrum_edge::tls::TlsPolicy {
-    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    let provider = std::sync::Arc::new(crate::ring_provider::provider());
     ferrum_edge::tls::TlsPolicy {
         protocol_versions: vec![&rustls::version::TLS13],
         crypto_provider: provider,
@@ -589,8 +589,7 @@ fn build_h3_test_tls_policy() -> ferrum_edge::tls::TlsPolicy {
 }
 
 fn ensure_crypto_provider_installed() {
-    let _ =
-        rustls::crypto::CryptoProvider::install_default(rustls::crypto::ring::default_provider());
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
 }
 
 /// Verify the HTTP/3 listener exits promptly (well under

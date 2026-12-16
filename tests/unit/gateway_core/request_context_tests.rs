@@ -73,9 +73,11 @@ fn materialize_headers_keeps_non_ascii_utf8_values_byte_exact() {
     );
     // Non-vacuity: the exact bytes round-trip back onto the wire.
     assert_eq!(
-        http::HeaderValue::from_str(ctx.headers.get("x-api-key").unwrap())
-            .expect("materialized value must be representable on the wire")
-            .as_bytes(),
+        ferrum_edge::util::http_headers::header_value_from_text(
+            ctx.headers.get("x-api-key").unwrap()
+        )
+        .expect("materialized value must be representable on the wire")
+        .as_bytes(),
         "ユニコード-api-key-value-32chars-min".as_bytes()
     );
 }
@@ -601,6 +603,27 @@ const PLUGIN_STATE_MUT_CALL_SITES: &[(&str, Option<&str>, &str)] = &[
         Some("if self.plugin_state.is_none()"),
         "the final-request-body hook adopt returns before materializing when \
          the live context has no state and all four adopted families are empty",
+    ),
+    (
+        "set_native_grpc_prefix_outcome",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
+    ),
+    (
+        "set_native_grpc_peeked_prefix",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
+    ),
+    (
+        "set_native_grpc_incremental_framing_check",
+        None,
+        "reached only from the pre-before_proxy bounded native-gRPC prefix peek, \
+         which is gated on `PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX` and a \
+         configured plugin returning true from `sniffs_native_grpc_request_prefix`",
     ),
     (
         "stage_published_rate_limit_header",

@@ -1449,7 +1449,7 @@ fn optional_string_vec(config: &Value, field: &str) -> Result<Option<Vec<String>
 /// resolution — turns an operator typo into a configuration error. The value
 /// itself is never echoed, because `api_key` is a live credential.
 fn validate_provider_header_value(provider: &str, field: &str, value: &str) -> Result<(), String> {
-    if reqwest::header::HeaderValue::from_str(value).is_err() {
+    if crate::util::http_headers::header_value_from_text(value).is_err() {
         return Err(format!(
             "ai_stream_router: provider {provider:?} `{field}` is not a valid HTTP header value"
         ));

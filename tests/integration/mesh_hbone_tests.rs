@@ -31,8 +31,9 @@ use ferrum_edge::identity::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, InboundRelayDenial, MeshConfig, MeshEgressUdpDestination,
     MeshEgressUdpDialEndpoint, MeshInboundRelayDestination, MeshInboundRelayHost,
-    MeshWaypointBinding, MeshWaypointServiceRef, MultiClusterConfig, ResolvedIngressListener,
-    Workload, WorkloadPort, WorkloadSelector, inbound_relay_destinations_from_workloads,
+    MeshWaypointBinding, MeshWaypointServiceRef, MultiClusterConfig, NodeWaypointEndpoint,
+    ResolvedIngressListener, Workload, WorkloadPort, WorkloadSelector,
+    inbound_relay_destinations_from_workloads, inbound_relay_node_waypoint_hops_from_workloads,
     inbound_relay_resolved_ip_is_loopback_namespace, own_address_port_bounds_from_workloads,
 };
 use ferrum_edge::modes::mesh::enrolled_destinations::{
@@ -304,6 +305,34 @@ impl HboneMtlsCerts {
         self.client_cert_der.to_vec()
     }
 
+    /// A SPIFFE SVID (leaf DER, PKCS#8 key DER) for `spiffe_id`, issued by this
+    /// fixture's CA, usable as a client and a server identity. A sibling suite
+    /// uses it for a gateway's own outbound SVID and for a peer HBONE
+    /// terminator, so both chain to the same anchor as the client leaf
+    /// (issue #7780).
+    pub(super) fn issue_spiffe_svid(&self, spiffe_id: &str) -> (Vec<u8>, Vec<u8>) {
+        use rcgen::{
+            CertificateParams, ExtendedKeyUsagePurpose, KeyPair, KeyUsagePurpose, SanType,
+            string::Ia5String,
+        };
+        let key = KeyPair::generate().expect("svid key");
+        let mut params = CertificateParams::new(Vec::<String>::new()).expect("svid params");
+        params.subject_alt_names.push(SanType::URI(
+            Ia5String::try_from(spiffe_id.to_string()).expect("spiffe uri san"),
+        ));
+        params.key_usages = vec![
+            KeyUsagePurpose::DigitalSignature,
+            KeyUsagePurpose::KeyEncipherment,
+        ];
+        params.extended_key_usages = vec![
+            ExtendedKeyUsagePurpose::ServerAuth,
+            ExtendedKeyUsagePurpose::ClientAuth,
+        ];
+        params.not_after = time::OffsetDateTime::now_utc() + time::Duration::days(365);
+        let cert = params.signed_by(&key, &self.issuer).expect("svid leaf");
+        (cert.der().to_vec(), key.serialize_der())
+    }
+
     /// An in-window CRL from this fixture's own CA revoking `serials`, for the
     /// mesh inbound enforced CRL set (issue #5574).
     ///
@@ -416,7 +445,7 @@ pub(super) fn generate_hbone_mtls_certs(client_spiffe: &str) -> HboneMtlsCerts {
 /// verifies a client cert against the test CA and negotiates `h2` via ALPN so
 /// the HBONE CONNECT arrives as HTTP/2.
 pub(super) fn hbone_server_config(certs: &HboneMtlsCerts) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certs.ca_der.clone()).expect("add ca");
     let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
@@ -444,7 +473,7 @@ pub(super) fn hbone_server_config_with_client_verifier(
     certs: &HboneMtlsCerts,
     verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
 ) -> Arc<rustls::ServerConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut cfg = rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(
@@ -458,7 +487,7 @@ pub(super) fn hbone_server_config_with_client_verifier(
 
 /// Client-side `ClientConfig` presenting the SPIFFE client cert. ALPN `h2`.
 pub(super) fn hbone_client_config(certs: &HboneMtlsCerts) -> Arc<rustls::ClientConfig> {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let mut roots = rustls::RootCertStore::empty();
     roots.add(certs.ca_der.clone()).expect("add ca");
     let mut cfg = rustls::ClientConfig::builder()
@@ -2535,7 +2564,7 @@ where
 /// and frames the reply back.
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_udp_source_side_route_relays_through_gateway_to_external_echo() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let gateway_id: ferrum_edge::identity::SpiffeId =
         "spiffe://cluster.local/ns/istio-system/sa/ferrum-egress"
@@ -2610,7 +2639,7 @@ async fn egress_udp_source_side_route_relays_through_gateway_to_external_echo() 
 /// is no plaintext or direct-dial fallback.
 #[tokio::test(flavor = "multi_thread")]
 async fn egress_udp_source_side_refuses_a_gateway_with_the_wrong_identity() {
-    let _ = rustls::crypto::ring::default_provider().install_default();
+    let _ = crate::ring_provider::provider().install_default();
     let (root_der, root_pem, root_key_pem) = spiffe_root();
     let gateway_id: ferrum_edge::identity::SpiffeId =
         "spiffe://cluster.local/ns/istio-system/sa/ferrum-egress"
@@ -2815,6 +2844,115 @@ fn ambient_terminator_mesh() -> MeshConfig {
             relay_guard_workload("app", &["10.244.1.7", "127.0.0.1"], &[8080]),
         ]),
         ..MeshConfig::default()
+    }
+}
+
+// ── Issue #7780: ServiceWaypoint L4 next hop toward enrolled pods ──────────
+
+fn node_waypoint_endpoint(address: &str, spiffe: &str) -> NodeWaypointEndpoint {
+    NodeWaypointEndpoint {
+        address: address.to_string(),
+        hbone_port: 15008,
+        spiffe_id: SpiffeId::new(spiffe).expect("NodeWaypoint SPIFFE id"),
+        node_name: None,
+        node_uid: None,
+        network: None,
+        cluster: None,
+    }
+}
+
+fn enrolled_behind(mut workload: Workload, endpoint: NodeWaypointEndpoint) -> Workload {
+    workload.node_waypoint = Some(endpoint);
+    workload
+}
+
+const NW_A: &str = "spiffe://cluster.local/ns/ferrum-system/sa/nw-a";
+const NW_B: &str = "spiffe://cluster.local/ns/ferrum-system/sa/nw-b";
+
+/// No enrolled backing workload: no index, every destination dials directly.
+#[test]
+fn node_waypoint_next_hop_index_is_empty_without_enrolled_workloads() {
+    let workloads = [relay_guard_workload("app", &["10.244.1.7"], &[8080])];
+    assert!(inbound_relay_node_waypoint_hops_from_workloads(&workloads).is_empty());
+    let mesh = MeshConfig::default();
+    assert_eq!(
+        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7"),
+        Ok(None)
+    );
+}
+
+/// An enrolled pod resolves to its NodeWaypoint on every address spelling;
+/// a non-enrolled sibling stays direct.
+#[test]
+fn node_waypoint_next_hop_names_the_enrolled_pods_node_waypoint() {
+    let endpoint = node_waypoint_endpoint("10.0.0.5", NW_A);
+    let workloads = [
+        enrolled_behind(
+            relay_guard_workload("orders", &["10.244.1.7", "fd00:10:244:1::7"], &[9100]),
+            endpoint.clone(),
+        ),
+        relay_guard_workload("plain", &["10.244.1.8"], &[9100]),
+    ];
+    let mesh = MeshConfig {
+        inbound_relay_node_waypoint_hops: inbound_relay_node_waypoint_hops_from_workloads(
+            &workloads,
+        ),
+        ..MeshConfig::default()
+    };
+    for host in ["10.244.1.7", "::ffff:10.244.1.7", "[fd00:10:244:1::7]"] {
+        assert_eq!(
+            mesh.inbound_relay_node_waypoint_next_hop(host),
+            Ok(Some(&endpoint)),
+            "{host}"
+        );
+    }
+    assert_eq!(
+        mesh.inbound_relay_node_waypoint_next_hop("10.244.1.8"),
+        Ok(None)
+    );
+}
+
+/// One address claimed by two NodeWaypoints, or by an enrolled and a direct
+/// record, cannot be attributed to one path: refused, never guessed. The
+/// decision is per address whatever port each record declares, because
+/// enrollment (and the node-agent's direct-pod guard) is pod-wide.
+#[test]
+fn node_waypoint_next_hop_refuses_contested_addresses() {
+    let two_node_waypoints = [
+        enrolled_behind(
+            relay_guard_workload("a", &["10.244.1.7"], &[9100]),
+            node_waypoint_endpoint("10.0.0.5", NW_A),
+        ),
+        enrolled_behind(
+            relay_guard_workload("b", &["10.244.1.7"], &[9100]),
+            node_waypoint_endpoint("10.0.0.6", NW_B),
+        ),
+    ];
+    let mixed = [
+        enrolled_behind(
+            relay_guard_workload("a", &["10.244.1.7"], &[9100]),
+            node_waypoint_endpoint("10.0.0.5", NW_A),
+        ),
+        relay_guard_workload("b", &["10.244.1.7"], &[9100]),
+    ];
+    let mixed_ports = [
+        enrolled_behind(
+            relay_guard_workload("a", &["10.244.1.7"], &[8080]),
+            node_waypoint_endpoint("10.0.0.5", NW_A),
+        ),
+        relay_guard_workload("b", &["10.244.1.7"], &[9100]),
+    ];
+    for workloads in [&two_node_waypoints[..], &mixed[..], &mixed_ports[..]] {
+        let mesh = MeshConfig {
+            inbound_relay_node_waypoint_hops: inbound_relay_node_waypoint_hops_from_workloads(
+                workloads,
+            ),
+            ..MeshConfig::default()
+        };
+        assert_eq!(
+            mesh.inbound_relay_node_waypoint_next_hop("10.244.1.7"),
+            Err(InboundRelayDenial::AddressNotTerminated)
+        );
     }
 }
 

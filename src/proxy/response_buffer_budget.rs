@@ -577,6 +577,18 @@ enum BudgetTarget<'a> {
 #[derive(Clone, Copy)]
 pub(crate) struct BudgetRef<'a>(BudgetTarget<'a>);
 
+impl std::fmt::Debug for BudgetRef<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let target = match self.0 {
+            BudgetTarget::RetainedResponse => "retained_response",
+            BudgetTarget::RequestDecode => "request_decode",
+            BudgetTarget::RequestBuffer => "request_buffer",
+            BudgetTarget::Bound(_) => "bound",
+        };
+        f.debug_tuple("BudgetRef").field(&target).finish()
+    }
+}
+
 impl<'a> BudgetRef<'a> {
     /// The process-global retained-response budget.
     pub(crate) const fn global() -> Self {
@@ -1059,6 +1071,16 @@ impl ChargedRequestCollector {
     /// Bytes collected so far.
     pub(crate) fn len(&self) -> usize {
         self.data.len()
+    }
+
+    /// Whether no bytes have been collected yet.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Borrow the bytes collected so far.
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.data
     }
 
     /// Capacity the charge currently covers. External-test seam.

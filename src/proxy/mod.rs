@@ -1061,6 +1061,10 @@ struct H2TlsProbeTarget<'a> {
     previous_h2_tls: Option<ProtocolSupport>,
     previous_grpc_h2_tls: Option<ProtocolSupport>,
     previous_h1: Option<ProtocolSupport>,
+    /// The previous record's `plain_http.tcp_verdict_unconfirmed`, carried
+    /// over a probe refused by the gateway's own `maxConnections` ceiling,
+    /// which says nothing about the target either way.
+    previous_tcp_verdict_unconfirmed: Option<bool>,
 }
 
 struct HboneProbeTarget<'a> {
@@ -1282,6 +1286,7 @@ fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
                 | retry::ErrorClass::TrustWithdrawn
                 | retry::ErrorClass::RequestError
                 | retry::ErrorClass::RequestBodyTooLarge
+                | retry::ErrorClass::RequestHeaderTooLarge
         )
     )
 }
@@ -3806,9 +3811,9 @@ fn mark_hbone_unsupported_for_backend_target(
 /// True when an `ErrorClass` represents an H3 / QUIC transport-level
 /// failure that should downgrade the cached H3 capability to
 /// `Unsupported`. Excludes application-layer / client-side errors
-/// (`ClientDisconnect`, `RequestBodyTooLarge`, `ResponseBodyTooLarge`,
-/// `RequestError`) and backend response read timeouts, which do not prove
-/// the backend has lost H3 capability.
+/// (`ClientDisconnect`, `RequestBodyTooLarge`, `RequestHeaderTooLarge`,
+/// `ResponseBodyTooLarge`, `RequestError`) and backend response read timeouts,
+/// which do not prove the backend has lost H3 capability.
 pub(crate) fn is_h3_transport_error_class(class: retry::ErrorClass) -> bool {
     matches!(
         class,
@@ -4186,6 +4191,13 @@ pub(crate) fn remove_owned_assertion_field_lines(headers: &mut hyper::HeaderMap,
 /// consume.
 enum MeshClientRequestBody {
     Streaming(Request<Incoming>),
+    /// Streaming native gRPC upload carrying peeked prefix bytes/trailers
+    /// and/or incremental gRPC framing validation on the mesh-mTLS /
+    /// Unix-socket h2c fall-through path.
+    StreamingNativeGrpc {
+        request: Request<Incoming>,
+        prefix_options: Box<grpc_proxy::GrpcStreamingPrefixOptions>,
+    },
     Replayable {
         body: Bytes,
         headers: hyper::HeaderMap,
@@ -4786,6 +4798,377 @@ pub(crate) async fn buffer_request_body_for_before_proxy(
             budget: Some(collected.permit),
         },
     )))
+}
+
+/// Outcome of inspecting a bounded prefix of a native non-`+json` gRPC `POST`
+/// request before `before_proxy`.
+enum NativeGrpcPrefixPeek {
+    /// The stream ended with zero DATA bytes (valid empty native gRPC body),
+    /// preserving any request trailers observed before EOF.
+    Empty {
+        request: Box<Request<Incoming>>,
+        trailers: Option<hyper::HeaderMap>,
+    },
+    /// No request-body byte arrived within
+    /// [`crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE`]:
+    /// dispatch on the streaming path with incremental framing validation
+    /// active from byte 0 so server-first bidirectional RPCs do not stall.
+    GraceExpired {
+        request: Box<Request<Incoming>>,
+        trailers: Option<hyper::HeaderMap>,
+    },
+    /// The body did not open with a valid native gRPC DATA frame header (or
+    /// ended mid-frame before the first frame completed), so the entire body
+    /// was collected under the request-buffer budget for normal JSON inspection.
+    NotGrpcBuffered(Box<BufferedClientRequestBody>),
+    /// The first frame header was valid and the complete first frame decoded
+    /// strictly into a complete JSON value. The prefix is still retained so
+    /// compatibility mode (`fail_on_uninspectable_body: false`) can replay it.
+    StrictJsonInFirstFrame {
+        request: Box<Request<Incoming>>,
+        prefix: Bytes,
+        trailers: Option<hyper::HeaderMap>,
+        is_utf8: bool,
+    },
+    /// The first frame header was valid and the bounded prefix did not decode
+    /// strictly as JSON: replay `prefix` ahead of `request` on the streaming
+    /// path with incremental frame validation.
+    ValidGrpcStream {
+        request: Box<Request<Incoming>>,
+        prefix: Bytes,
+        trailers: Option<hyper::HeaderMap>,
+    },
+}
+
+/// Peek at most the first frame (capped at
+/// [`crate::plugins::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP`])
+/// of a native non-`+json` gRPC `POST` request to decide whether it is genuine
+/// gRPC framing (which streams without full buffering) or a non-gRPC body
+/// (which is buffered under the request-buffer budget for normal JSON
+/// inspection).
+#[allow(clippy::too_many_arguments)]
+async fn peek_native_grpc_prefix_for_before_proxy(
+    request: Request<Incoming>,
+    headers: &HashMap<String, String>,
+    max_grpc_recv_size_bytes: usize,
+    request_body_read_timeout_ms: u64,
+    grpc_deadline_at: Option<tokio::time::Instant>,
+    route_deadline_at: Option<tokio::time::Instant>,
+) -> Result<NativeGrpcPrefixPeek, RequestBodyBufferError> {
+    if hyper::body::Body::is_end_stream(request.body()) {
+        return Ok(NativeGrpcPrefixPeek::Empty {
+            request: Box::new(request),
+            trailers: None,
+        });
+    }
+    if max_grpc_recv_size_bytes > 0
+        && declared_request_content_length_over_limit(headers, max_grpc_recv_size_bytes)
+    {
+        return Err(RequestBodyBufferError::TooLarge);
+    }
+
+    let ceiling = response_buffer_budget::buffered_request_body_ceiling(max_grpc_recv_size_bytes);
+    let inspect_cap =
+        crate::plugins::utils::json_sniff::NATIVE_GRPC_FIRST_FRAME_INSPECT_CAP.min(ceiling);
+    let (parts, incoming) = request.into_parts();
+    let require_end_stream = parts.version == hyper::Version::HTTP_2;
+    let mut body = body::H2EndStreamGated::new(incoming, require_end_stream);
+    let mut collector = response_buffer_budget::ChargedRequestCollector::new(ceiling);
+
+    let peek = async {
+        let mut target_prefix_len: Option<usize> = None;
+        let mut declared_first_frame_total: Option<usize> = None;
+        let mut trailers: Option<hyper::HeaderMap> = None;
+        let mut is_not_grpc = false;
+        let mut hit_eof = false;
+        let mut grace_expired = false;
+        let first_byte_grace_deadline = tokio::time::Instant::now()
+            + crate::plugins::utils::json_sniff::NATIVE_GRPC_PREFIX_PEEK_FIRST_BYTE_GRACE;
+
+        loop {
+            if !is_not_grpc
+                && let Some(target) = target_prefix_len
+                && collector.len() >= target
+            {
+                break;
+            }
+            let next_frame = if collector.is_empty() {
+                tokio::select! {
+                    biased;
+                    frame = http_body_util::BodyExt::frame(&mut body) => frame,
+                    _ = tokio::time::sleep_until(first_byte_grace_deadline) => {
+                        grace_expired = true;
+                        break;
+                    }
+                }
+            } else {
+                http_body_util::BodyExt::frame(&mut body).await
+            };
+            match next_frame {
+                Some(Ok(frame)) => {
+                    if let Some(data) = frame.data_ref() {
+                        if data.is_empty() {
+                            continue;
+                        }
+                        if let Err(rejection) = collector.append(data) {
+                            return Err(match rejection {
+                                response_buffer_budget::RetainRejection::TooLarge => {
+                                    RequestBodyBufferError::TooLarge
+                                }
+                                response_buffer_budget::RetainRejection::BudgetExhausted => {
+                                    RequestBodyBufferError::BufferCapacityExceeded
+                                }
+                            });
+                        }
+                        if !is_not_grpc && target_prefix_len.is_none() {
+                            let buf = collector.as_slice();
+                            if !matches!(buf[0], 0x00 | 0x01) {
+                                is_not_grpc = true;
+                            } else if buf.len()
+                                >= crate::plugins::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN
+                            {
+                                let header = [buf[0], buf[1], buf[2], buf[3], buf[4]];
+                                match crate::plugins::utils::json_sniff::parse_native_grpc_frame_header(
+                                    header,
+                                    max_grpc_recv_size_bytes,
+                                ) {
+                                    Some((_compressed, declared_len)) => {
+                                        let total = crate::plugins::utils::json_sniff::NATIVE_GRPC_FRAME_HEADER_LEN
+                                            .saturating_add(declared_len as usize);
+                                        declared_first_frame_total = Some(total);
+                                        target_prefix_len = Some(total.min(inspect_cap));
+                                    }
+                                    None => {
+                                        is_not_grpc = true;
+                                    }
+                                }
+                            }
+                        }
+                    } else if let Ok(frame_trailers) = frame.into_trailers() {
+                        trailers = Some(frame_trailers);
+                    }
+                }
+                Some(Err(err)) => {
+                    return Err(RequestBodyBufferError::ClientDisconnected(err.to_string()));
+                }
+                None => {
+                    hit_eof = true;
+                    break;
+                }
+            }
+        }
+
+        let incoming = body.into_inner();
+        let request = Request::from_parts(parts, incoming);
+        if grace_expired {
+            return Ok(NativeGrpcPrefixPeek::GraceExpired {
+                request: Box::new(request),
+                trailers,
+            });
+        }
+        if hit_eof && collector.is_empty() {
+            return Ok(NativeGrpcPrefixPeek::Empty {
+                request: Box::new(request),
+                trailers,
+            });
+        }
+        let truncated_first_frame =
+            hit_eof && declared_first_frame_total.is_none_or(|total| collector.len() < total);
+        if is_not_grpc || truncated_first_frame {
+            let (parts, _) = request.into_parts();
+            let (data, permit) = collector.finish();
+            return Ok(NativeGrpcPrefixPeek::NotGrpcBuffered(Box::new(
+                BufferedClientRequestBody {
+                    method: parts.method,
+                    headers: parts.headers,
+                    body: data,
+                    trailers,
+                    budget: Some(permit),
+                },
+            )));
+        }
+
+        let strict_json = declared_first_frame_total.and_then(|total| {
+            (total <= inspect_cap)
+                .then(|| collector.as_slice().get(..total))
+                .flatten()
+                .and_then(crate::plugins::utils::json_sniff::strict_framed_prefix_is_json_document)
+        });
+        let (data, permit) = collector.finish();
+        let Some(prefix) = permit.into_charged_bytes(data) else {
+            return Err(RequestBodyBufferError::BufferCapacityExceeded);
+        };
+        if let Some(is_utf8) = strict_json {
+            Ok(NativeGrpcPrefixPeek::StrictJsonInFirstFrame {
+                request: Box::new(request),
+                prefix,
+                trailers,
+                is_utf8,
+            })
+        } else {
+            Ok(NativeGrpcPrefixPeek::ValidGrpcStream {
+                request: Box::new(request),
+                prefix,
+                trailers,
+            })
+        }
+    };
+
+    match route_deadline_at {
+        None => {
+            collect_request_body_with_deadline(peek, grpc_deadline_at, request_body_read_timeout_ms)
+                .await?
+        }
+        Some(route_at) => {
+            let (at, expiry) =
+                early_route_bound(grpc_deadline_at, route_at, request_body_read_timeout_ms);
+            crate::plugins::await_deadline_first(Some(at), peek)
+                .await
+                .map_err(|()| expiry)?
+        }
+    }
+}
+
+/// Prepend peeked native-gRPC prefix bytes (and preserve any peeked trailers)
+/// onto a `ClientRequestBody` collected after the prefix peek.
+fn prepend_native_grpc_prefix_to_client_body(
+    body: ClientRequestBody,
+    prefix: Option<Bytes>,
+    prefix_trailers: Option<hyper::HeaderMap>,
+    limit: usize,
+) -> Result<ClientRequestBody, RequestBodyBufferError> {
+    let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+        return Ok(match (body, prefix_trailers) {
+            (ClientRequestBody::Buffered(mut buffered), Some(trailers)) => {
+                if buffered.trailers.is_none() {
+                    buffered.trailers = Some(trailers);
+                }
+                ClientRequestBody::Buffered(buffered)
+            }
+            (ClientRequestBody::Streaming(request), Some(trailers)) => {
+                let (parts, _) = request.into_parts();
+                ClientRequestBody::Buffered(Box::new(BufferedClientRequestBody {
+                    method: parts.method,
+                    headers: parts.headers,
+                    body: Vec::new(),
+                    trailers: Some(trailers),
+                    budget: None,
+                }))
+            }
+            (other, _) => other,
+        });
+    };
+    match body {
+        ClientRequestBody::Buffered(mut buffered) => {
+            let total = prefix.len().saturating_add(buffered.body.len());
+            if limit > 0 && total > limit {
+                return Err(RequestBodyBufferError::TooLarge);
+            }
+            if !charge_covers(buffered.budget.as_mut(), total) {
+                return Err(RequestBodyBufferError::BufferCapacityExceeded);
+            }
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&buffered.body);
+            buffered.body = combined;
+            if buffered.trailers.is_none() {
+                buffered.trailers = prefix_trailers;
+            }
+            Ok(ClientRequestBody::Buffered(buffered))
+        }
+        ClientRequestBody::Streaming(request) => {
+            let ceiling = response_buffer_budget::buffered_request_body_ceiling(limit);
+            let mut collector = response_buffer_budget::ChargedRequestCollector::new(ceiling);
+            if let Err(rejection) = collector.append(&prefix) {
+                return Err(match rejection {
+                    response_buffer_budget::RetainRejection::TooLarge => {
+                        RequestBodyBufferError::TooLarge
+                    }
+                    response_buffer_budget::RetainRejection::BudgetExhausted => {
+                        RequestBodyBufferError::BufferCapacityExceeded
+                    }
+                });
+            }
+            let (data, permit) = collector.finish();
+            let (parts, _) = request.into_parts();
+            Ok(ClientRequestBody::Buffered(Box::new(
+                BufferedClientRequestBody {
+                    method: parts.method,
+                    headers: parts.headers,
+                    body: data,
+                    trailers: prefix_trailers,
+                    budget: Some(permit),
+                },
+            )))
+        }
+    }
+}
+
+/// Prepend peeked native-gRPC prefix bytes onto a collected gRPC `Vec<u8>`.
+fn prepend_native_grpc_prefix_to_grpc_vec(
+    body: Vec<u8>,
+    charge: &mut Option<response_buffer_budget::RequestBufferPermit>,
+    prefix: Option<Bytes>,
+    limit: usize,
+) -> Result<Vec<u8>, grpc_proxy::GrpcRequestBodyCollectError> {
+    let Some(prefix) = prefix.filter(|p| !p.is_empty()) else {
+        return Ok(body);
+    };
+    let total = prefix.len().saturating_add(body.len());
+    if limit > 0 && total > limit {
+        return Err(grpc_proxy::GrpcRequestBodyCollectError::ResourceExhausted(
+            format!("gRPC request payload size exceeds maximum of {limit} bytes"),
+        ));
+    }
+    if !charge_covers(charge.as_mut(), total) {
+        return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
+    }
+    let mut combined = Vec::with_capacity(total);
+    combined.extend_from_slice(&prefix);
+    combined.extend_from_slice(&body);
+    Ok(combined)
+}
+
+/// Prepend peeked native-gRPC prefix bytes onto a collected gRPC `Vec<u8>` and
+/// publish the result as charged [`Bytes`] covered by the shared request-buffer
+/// budget.
+fn prepend_native_grpc_prefix_to_grpc_bytes(
+    body: Vec<u8>,
+    mut permit: response_buffer_budget::RequestBufferPermit,
+    prefix: Option<Bytes>,
+    limit: usize,
+) -> Result<Bytes, grpc_proxy::GrpcRequestBodyCollectError> {
+    let body = match prefix.filter(|p| !p.is_empty()) {
+        None => body,
+        Some(prefix) if body.is_empty() => {
+            // `prefix` already carries its own charged `Bytes` owner from the
+            // pre-before_proxy peek; drop the empty collect permit and reuse it
+            // directly without copying.
+            drop(permit);
+            return Ok(prefix);
+        }
+        Some(prefix) => {
+            let total = prefix.len().saturating_add(body.len());
+            if limit > 0 && total > limit {
+                return Err(grpc_proxy::GrpcRequestBodyCollectError::ResourceExhausted(
+                    format!("gRPC request payload size exceeds maximum of {limit} bytes"),
+                ));
+            }
+            if !charge_covers(Some(&mut permit), total) {
+                return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
+            }
+            let mut combined = Vec::with_capacity(total);
+            combined.extend_from_slice(&prefix);
+            combined.extend_from_slice(&body);
+            drop(body);
+            drop(prefix);
+            combined
+        }
+    };
+    let Some(published) = permit.into_charged_bytes(body) else {
+        return Err(grpc_proxy::GrpcRequestBodyCollectError::BufferCapacityExceeded);
+    };
+    Ok(published)
 }
 
 /// Finalize a request body for HBONE or sidecar mTLS dispatch.
@@ -5773,7 +6156,7 @@ fn insert_outbound_header_or_warn(
             return;
         }
     };
-    let header_value = match hyper::header::HeaderValue::from_str(value) {
+    let header_value = match crate::util::http_headers::header_value_from_text(value) {
         Ok(value) => value,
         Err(e) => {
             warn!(
@@ -7195,13 +7578,13 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
             out.insert(name.clone(), value.clone());
         } else if let (Ok(name), Ok(value)) = (
             hyper::header::HeaderName::from_bytes(entry.name.as_bytes()),
-            hyper::header::HeaderValue::from_str(entry.value),
+            crate::util::http_headers::header_value_from_text(entry.value),
         ) {
             out.insert(name, value);
         }
     }
 
-    if let Ok(val) = hyper::header::HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         out.insert(
             hyper::header::HeaderName::from_static("x-forwarded-for"),
             val,
@@ -7212,7 +7595,7 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
         hyper::header::HeaderValue::from_static(scheme),
     );
     if let Some(host) = original_host
-        && let Ok(val) = hyper::header::HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         out.insert(
             hyper::header::HeaderName::from_static("x-forwarded-host"),
@@ -7220,7 +7603,7 @@ pub(crate) fn build_direct_grpc_passthrough_headers(
         );
     }
     if let Some(forwarded) = forwarded
-        && let Ok(val) = hyper::header::HeaderValue::from_str(&forwarded)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(&forwarded)
     {
         out.insert(hyper::header::FORWARDED, val);
     }
@@ -7890,6 +8273,9 @@ pub(crate) fn run_final_backend_header_policy_hooks(
             hop_limit::effective_outbound_proxy_hops(ctx),
             headers,
         );
+        // The final header policy cannot drop an early-data request's RFC 8470
+        // marker either (issue #8053).
+        headers_mod::reassert_early_data_request_header_in_map(ctx.is_early_data, headers);
     }
 }
 
@@ -12063,6 +12449,7 @@ impl ProxyState {
             Arc::clone(&mesh_inbound_tls_policy),
             Arc::clone(&mesh_inbound_admission),
             pool_shard_amount,
+            env_config_arc.authenticated_stream_max_lifetime_seconds,
         ));
 
         let state = Self {
@@ -12972,6 +13359,8 @@ impl ProxyState {
         let previous_h2_tls = previous.map(|record| record.plain_http.h2_tls);
         let previous_grpc_h2_tls = previous.map(|record| record.grpc_transport.h2_tls);
         let previous_h1 = previous.map(|record| record.plain_http.h1);
+        let previous_tcp_verdict_unconfirmed =
+            previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
         let previous_h3 = previous.map(|record| record.plain_http.h3);
 
         match scheme {
@@ -13029,6 +13418,7 @@ impl ProxyState {
                             previous_h2_tls,
                             previous_grpc_h2_tls,
                             previous_h1,
+                            previous_tcp_verdict_unconfirmed,
                         },
                         &mut record,
                     );
@@ -13193,6 +13583,7 @@ impl ProxyState {
             previous_h2_tls,
             previous_grpc_h2_tls,
             previous_h1,
+            previous_tcp_verdict_unconfirmed,
         } = target;
         match tokio::time::timeout(
             probe_timeout,
@@ -13203,11 +13594,13 @@ impl ProxyState {
             Ok(Ok(_)) => {
                 record.plain_http.h2_tls = ProtocolSupport::Supported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Supported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(http2_pool::Http2PoolError::BackendSelectedHttp1 { .. })) => {
                 record.plain_http.h1 = ProtocolSupport::Supported;
                 record.plain_http.h2_tls = ProtocolSupport::Unsupported;
                 record.grpc_transport.h2_tls = ProtocolSupport::Unsupported;
+                record.plain_http.tcp_verdict_unconfirmed = false;
             }
             Ok(Err(err)) => {
                 // We need to collect this error for `last_probe_error`, but
@@ -13242,6 +13635,16 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     preserve,
                 );
+                // The probe got no verdict from the target, so a carried
+                // TCP verdict no longer proves a fallback for a request-path
+                // HTTP/3 downgrade (`has_proven_tcp_fallback`). The gateway's
+                // own `maxConnections` refusal says nothing about the target:
+                // it keeps the previous freshness.
+                record.plain_http.tcp_verdict_unconfirmed = if refused_by_cap {
+                    previous_tcp_verdict_unconfirmed.unwrap_or(false)
+                } else {
+                    true
+                };
                 append_probe_error(
                     record,
                     format!("HTTP/2 probe failed for {host}:{port}: {err}"),
@@ -13268,6 +13671,8 @@ impl ProxyState {
                     ProtocolSupport::Unknown,
                     true,
                 );
+                // No answer from the target: see the arm above.
+                record.plain_http.tcp_verdict_unconfirmed = true;
                 append_probe_error(
                     record,
                     format!(
@@ -19938,7 +20343,7 @@ pub(crate) fn permessage_deflate_answer_from(
     answer: &hyper::header::HeaderValue,
 ) -> Option<hyper::header::HeaderValue> {
     let answer = retain_permessage_deflate_extensions(answer.to_str().ok()?)?;
-    hyper::header::HeaderValue::from_str(&answer).ok()
+    crate::util::http_headers::header_value_from_text(&answer).ok()
 }
 
 fn push_forwardable_header_override(
@@ -19983,6 +20388,9 @@ pub fn refresh_backend_gateway_assertion_headers(
         hop_limit::effective_outbound_proxy_hops(ctx),
         headers,
     );
+    // RFC 8470: a plugin pass cannot remove or contradict the early-data
+    // marker of a request classified as early data (issue #8053).
+    headers_mod::reassert_early_data_request_header_in_map(ctx.is_early_data, headers);
     let principal_username = ctx.backend_consumer_username().map(str::to_string);
     let external_identity = ctx.backend_authenticated_identity().map(str::to_string);
     let principal_custom_id = principal_username
@@ -20130,6 +20538,14 @@ pub(crate) fn refresh_initial_backend_gateway_assertion_headers(
     // Even an anonymous request with no gateway assertions needs the same
     // duplicate-field reading authorization used before any builder sees it.
     headers_mod::canonicalize_request_header_map(
+        owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
+    );
+    // An early-data request keeps exactly one RFC 8470 marker after the
+    // request-phase plugins whether or not it carries a principal, so the
+    // fast return below cannot skip it (issue #8053).
+    let is_early_data = ctx.is_early_data;
+    headers_mod::reassert_early_data_request_header_in_map(
+        is_early_data,
         owned_proxy_headers.as_mut().unwrap_or(&mut ctx.headers),
     );
     let has_principal =
@@ -20851,10 +21267,9 @@ pub(crate) fn websocket_backend_dial_refusal(
         if let Some(ip) = literal_ip
             && let Some(reason) = env_config.backend_allow_ips.deny_reason(&ip)
         {
-            return Some(
-                format!("backend egress policy denied literal-IP WebSocket backend {ip}: {reason}")
-                    .into(),
-            );
+            return Some(Box::new(crate::dns::EgressPolicyDenied::new(format!(
+                "backend egress policy denied literal-IP WebSocket backend {ip}: {reason}"
+            ))));
         }
     }
 
@@ -20929,13 +21344,13 @@ pub(crate) async fn connect_websocket_backend(
     if let Some(host) = preserved_host {
         ws_request.headers_mut().insert(
             hyper::header::HOST,
-            hyper::header::HeaderValue::from_str(host)?,
+            crate::util::http_headers::header_value_from_text(host)?,
         );
     }
     for (name, value) in client_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
-            hyper::header::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             ws_request.headers_mut().append(header_name, header_value);
         }
@@ -20990,7 +21405,14 @@ pub(crate) async fn connect_websocket_backend(
             )
             .await
             .map_err(|e| -> Box<dyn std::error::Error + Send + Sync> {
-                format!("WebSocket backend resolution failed for {dial_host}: {e}").into()
+                let message = format!("WebSocket backend resolution failed for {dial_host}: {e}");
+                // An egress-policy denial stays typed so it classifies as
+                // `DispatchPolicyRejected` (issue #7811).
+                if crate::dns::is_egress_policy_denial(&e) {
+                    Box::new(crate::dns::EgressPolicyDenied::new(message))
+                } else {
+                    message.into()
+                }
             })?;
         crate::dns::connect_candidates(&candidates, dial_port, connect_timeout, |addr| {
             let request = ws_request.clone();
@@ -21200,12 +21622,12 @@ async fn connect_unix_websocket_backend(
     let mut ws_request = ws_url.into_client_request()?;
     ws_request.headers_mut().insert(
         hyper::header::HOST,
-        hyper::header::HeaderValue::from_str(host)?,
+        crate::util::http_headers::header_value_from_text(host)?,
     );
     for (name, value) in client_headers {
         if let (Ok(header_name), Ok(header_value)) = (
             hyper::header::HeaderName::from_bytes(name.as_bytes()),
-            hyper::header::HeaderValue::from_str(value),
+            crate::util::http_headers::header_value_from_text(value),
         ) {
             ws_request.headers_mut().append(header_name, header_value);
         }
@@ -21456,7 +21878,7 @@ fn unix_websocket_validated_authority(value: &str) -> Option<&str> {
     // survive a URI parse.
     let trimmed = value.trim();
     if split_request_authority(trimmed).is_some()
-        && hyper::header::HeaderValue::from_str(trimmed).is_ok()
+        && crate::util::http_headers::header_value_from_text(trimmed).is_ok()
     {
         Some(trimmed)
     } else {
@@ -21873,12 +22295,12 @@ pub(crate) async fn connect_mesh_websocket_backend(
             // forms and to mirror the HTTP relay's preserved Host).
             ws_request.headers_mut().insert(
                 hyper::header::HOST,
-                hyper::header::HeaderValue::from_str(&inner_host)?,
+                crate::util::http_headers::header_value_from_text(&inner_host)?,
             );
             for (name, value) in client_headers {
                 if let (Ok(header_name), Ok(header_value)) = (
                     hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                    hyper::header::HeaderValue::from_str(value),
+                    crate::util::http_headers::header_value_from_text(value),
                 ) {
                     ws_request.headers_mut().append(header_name, header_value);
                 }
@@ -28614,6 +29036,15 @@ fn replace_rejection_with_gateway_deadline(
         &[],
     );
     ctx.sync_deadline_response_terminal_headers(response_headers);
+    // The replaced response may already have recorded the backend's own
+    // status (a buffered gRPC-Web reframe records the trailer frame's status,
+    // #8060). Logs and metrics follow the terminal the client receives, as the
+    // authorization terminal above records its own.
+    insert_grpc_error_metadata(
+        &mut ctx.metadata,
+        grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
+        GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
+    );
 }
 
 pub(crate) const DETACHED_REJECTION_CLEANUP_TIMEOUT: Duration = Duration::from_secs(5);
@@ -29394,6 +29825,58 @@ fn rebuild_plugin_rejection_response_headers(
     reject.body
 }
 
+/// A response-phase plugin rejection replaces a response whose gRPC status
+/// may already be recorded (a buffered gRPC-Web reframe records the rebuilt
+/// trailer frame's status, #8060). That status describes a response the client
+/// no longer receives, so it is dropped as soon as the rejection is selected.
+pub(crate) fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+) {
+    metadata.remove("grpc_status");
+    metadata.remove("grpc_message");
+    metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
+}
+
+/// Record the gRPC status the FINAL rejection carries, after every reject-path
+/// hook has run, so logs and metrics follow what the client receives. A
+/// gRPC-Web body's final trailer frame is authoritative over a `grpc-status`
+/// header (the gRPC-Web writer strips that header); otherwise a trailers-only
+/// `grpc-status` header names it. A rejection that names neither keeps
+/// whatever the reject-path hooks recorded (none, unless a gateway terminal
+/// replaced it).
+pub(crate) fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
+    metadata: &mut HashMap<String, String, MS>,
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) {
+    let already_recorded = |metadata: &HashMap<String, String, MS>, grpc_status: u32| {
+        metadata
+            .get("grpc_status")
+            .is_some_and(|recorded| recorded.parse::<u32>().ok() == Some(grpc_status))
+    };
+    if let Some(grpc_status) =
+        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
+            .and_then(crate::plugins::grpc_web::PassthroughGrpcStatus::status)
+    {
+        // A terminal that already recorded this status (with its message)
+        // keeps its record.
+        if !already_recorded(metadata, grpc_status) {
+            insert_grpc_error_metadata(metadata, grpc_status, "");
+        }
+    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers)
+        && !already_recorded(metadata, grpc_status)
+    {
+        insert_grpc_error_metadata(
+            metadata,
+            grpc_status,
+            response_headers
+                .get("grpc-message")
+                .map(String::as_str)
+                .unwrap_or(""),
+        );
+    }
+}
+
 pub(crate) async fn apply_plugin_rejection_response(
     plugins: &[Arc<dyn Plugin>],
     ctx: &mut RequestContext,
@@ -29403,6 +29886,7 @@ pub(crate) async fn apply_plugin_rejection_response(
 ) -> Bytes {
     let mut body =
         rebuild_plugin_rejection_response_headers(ctx, response_status, response_headers, reject);
+    clear_replaced_response_grpc_status(&mut ctx.metadata);
     // Seed, then re-assert over the final map, the `WWW-Authenticate`
     // guarantee for a gateway `401` (issue #6774); see
     // `apply_reject_after_proxy_and_synthetic_body_hooks`.
@@ -29416,6 +29900,7 @@ pub(crate) async fn apply_plugin_rejection_response(
     )
     .await;
     ensure_unauthorized_response_challenge(plugins, ctx, *response_status, response_headers);
+    record_final_rejection_grpc_status(&mut ctx.metadata, response_headers, &body);
     body
 }
 
@@ -36880,7 +37365,7 @@ fn check_service_waypoint_routed_path_parameters(
 fn refuse_untranslated_grpc_web_on_assertion_route(ctx: &RequestContext) -> Option<PluginResult> {
     if !ctx.request_is_grpc_web()
         || !ctx.route_owns_request_assertion_headers()
-        || crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
+        || crate::plugins::grpc_web::request_was_translated(ctx)
     {
         return None;
     }
@@ -37710,7 +38195,7 @@ fn boxed_service_waypoint_route_miss_response<'a>(
             for (name, value) in &headers {
                 if let (Ok(name), Ok(value)) = (
                     hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                    hyper::header::HeaderValue::from_str(value),
+                    crate::util::http_headers::header_value_from_text(value),
                 ) {
                     response.headers_mut().insert(name, value);
                 }
@@ -38305,6 +38790,7 @@ pub mod request_stack_test_support {
                     hyper::Version::HTTP_11,
                     started,
                     handoff,
+                    None,
                 )
             }),
         ]
@@ -38803,7 +39289,11 @@ fn boxed_handle_proxy_request_inner(
 ) -> impl std::future::Future<Output = Result<Response<ProxyBody>, hyper::Error>> + Send {
     Box::pin(async move {
         let mut client_abort = client_abort_scope::ClientAbortScope::new();
-        let response = handle_proxy_request_inner(
+        let http1 = matches!(
+            req.version(),
+            hyper::Version::HTTP_10 | hyper::Version::HTTP_11
+        );
+        let mut response = handle_proxy_request_inner(
             req,
             state,
             remote_addr,
@@ -38815,9 +39305,36 @@ fn boxed_handle_proxy_request_inner(
             &mut client_abort,
         )
         .await;
+        if http1
+            && client_abort
+                .context()
+                .is_some_and(RequestContext::client_upload_released)
+        {
+            apply_released_upload_connection_close(&mut response);
+        }
         client_abort.complete();
         response
     })
+}
+
+/// An HTTP/1.1 request whose unfinished upload a backend dispatcher released
+/// (issue #8062): the gateway answered without reading the rest of the body,
+/// so the connection cannot carry another request. Saying so in the response
+/// (RFC 9112 §9.6) makes the close deterministic for the client; the
+/// connection itself ends once the released body is dropped, because hyper's
+/// server then stops reading it. Out of line: only a released upload reaches
+/// it.
+#[cold]
+#[inline(never)]
+fn apply_released_upload_connection_close(
+    response: &mut Result<Response<ProxyBody>, hyper::Error>,
+) {
+    if let Ok(response) = response {
+        response.headers_mut().insert(
+            hyper::header::CONNECTION,
+            hyper::header::HeaderValue::from_static("close"),
+        );
+    }
 }
 
 /// Inner implementation of [`handle_proxy_request`] — separated so the outer
@@ -40306,7 +40823,7 @@ async fn handle_proxy_request_inner(
                         for (name, value) in &headers {
                             if let (Ok(name), Ok(value)) = (
                                 hyper::header::HeaderName::from_bytes(name.as_bytes()),
-                                hyper::header::HeaderValue::from_str(value),
+                                crate::util::http_headers::header_value_from_text(value),
                             ) {
                                 response.headers_mut().insert(name, value);
                             }
@@ -41842,6 +42359,179 @@ async fn handle_proxy_request_inner(
                 ClientRequestBody::Buffered(buffered)
             }
         };
+    } else if !is_hbone_connect_any
+        && allows_request_body_buffering
+        && is_grpc_request
+        && !grpc_web_request
+        && !crate::plugins::grpc_web::request_is_grpc_web_translated(&ctx)
+        && matches!(client_request_body, ClientRequestBody::Streaming(_))
+        && capabilities.has(PluginCapabilities::SNIFFS_NATIVE_GRPC_PREFIX)
+        && plugins
+            .iter()
+            .any(|plugin| plugin.sniffs_native_grpc_request_prefix(&ctx))
+    {
+        let body_limit = effective_max_grpc_recv_size_bytes;
+        let (upload_rpc_deadline_at, early_route_at) = early_upload_deadlines(
+            ctx.grpc_deadline_at(),
+            plugin_cache_view.early_route_total_at(&ctx, true),
+            true,
+        );
+        let request = match client_request_body {
+            ClientRequestBody::Streaming(request) => *request,
+            ClientRequestBody::Buffered(_) => unreachable!(),
+        };
+        match peek_native_grpc_prefix_for_before_proxy(
+            request,
+            &ctx.headers,
+            body_limit,
+            proxy.backend_read_timeout_ms,
+            upload_rpc_deadline_at,
+            early_route_at,
+        )
+        .await
+        {
+            Ok(NativeGrpcPrefixPeek::Empty { request, trailers }) => {
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+                client_request_body = ClientRequestBody::Streaming(request);
+            }
+            Ok(NativeGrpcPrefixPeek::GraceExpired { request, trailers }) => {
+                if let Some(trailers) = trailers.filter(|t| !t.is_empty()) {
+                    ctx.set_native_grpc_peeked_prefix(Bytes::new(), Some(trailers));
+                }
+                ctx.set_native_grpc_incremental_framing_check(true);
+                client_request_body = ClientRequestBody::Streaming(request);
+            }
+            Ok(NativeGrpcPrefixPeek::NotGrpcBuffered(buffered)) => {
+                store_request_body_metadata(&mut ctx, &buffered.body, true, false, false);
+                ctx.bytes_sent_observed.fetch_max(
+                    buffered.body.len() as u64,
+                    std::sync::atomic::Ordering::Release,
+                );
+                ctx.set_native_grpc_prefix_outcome(
+                    crate::plugins::NativeGrpcPrefixOutcome::UnframedBuffered,
+                );
+                client_request_body = ClientRequestBody::Buffered(buffered);
+            }
+            Ok(NativeGrpcPrefixPeek::StrictJsonInFirstFrame {
+                request,
+                prefix,
+                trailers,
+                is_utf8,
+            }) => {
+                ctx.set_native_grpc_prefix_outcome(
+                    crate::plugins::NativeGrpcPrefixOutcome::StrictJsonInFirstFrame { is_utf8 },
+                );
+                ctx.set_native_grpc_peeked_prefix(prefix, trailers);
+                ctx.set_native_grpc_incremental_framing_check(true);
+                client_request_body = ClientRequestBody::Streaming(request);
+            }
+            Ok(NativeGrpcPrefixPeek::ValidGrpcStream {
+                request,
+                prefix,
+                trailers,
+            }) => {
+                ctx.set_native_grpc_peeked_prefix(prefix, trailers);
+                ctx.set_native_grpc_incremental_framing_check(true);
+                client_request_body = ClientRequestBody::Streaming(request);
+            }
+            Err(RequestBodyBufferError::TooLarge) => {
+                return Ok(boxed_finalize_request_body_read_refusal(
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    RequestBodyReadRefusal::TooLarge { limit: body_limit },
+                    true,
+                    grpc_web_response_content_type,
+                    start_time,
+                    plugin_execution_ns,
+                    &original_request_path,
+                    "request_body_refused_before_before_proxy",
+                )
+                .await);
+            }
+            Err(RequestBodyBufferError::ClientDisconnected(error_message)) => {
+                error!(
+                    proxy_id = %proxy.id,
+                    path = %ctx.path,
+                    error_kind = "client_disconnect",
+                    error = %error_message,
+                    "Client disconnected while inspecting native gRPC request prefix before before_proxy"
+                );
+                boxed_log_client_disconnect_rejection_with_path(
+                    &plugins,
+                    &ctx,
+                    client_abort::CLIENT_CLOSED_REQUEST_STATUS,
+                    start_time,
+                    "client_disconnect_upload_before_before_proxy",
+                    plugin_execution_ns,
+                    Some(&original_request_path),
+                )
+                .await;
+                ctx.terminal_record.mark_counted();
+                record_request(&state, client_abort::CLIENT_CLOSED_REQUEST_STATUS);
+                return Ok(build_response(
+                    StatusCode::from_u16(client_abort::CLIENT_CLOSED_REQUEST_STATUS)
+                        .unwrap_or(StatusCode::BAD_REQUEST),
+                    client_abort::CLIENT_ABORT_HTTP_BODY,
+                ));
+            }
+            Err(RequestBodyBufferError::BufferCapacityExceeded) => {
+                return Ok(boxed_finalize_request_body_read_refusal(
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    RequestBodyReadRefusal::BufferCapacity,
+                    true,
+                    grpc_web_response_content_type,
+                    start_time,
+                    plugin_execution_ns,
+                    &original_request_path,
+                    "request_body_refused_before_before_proxy",
+                )
+                .await);
+            }
+            Err(RequestBodyBufferError::TimedOut) => {
+                return Ok(boxed_finalize_request_body_read_refusal(
+                    &state,
+                    &plugins,
+                    &mut ctx,
+                    RequestBodyReadRefusal::TimedOut,
+                    true,
+                    grpc_web_response_content_type,
+                    start_time,
+                    plugin_execution_ns,
+                    &original_request_path,
+                    "request_body_refused_before_before_proxy",
+                )
+                .await);
+            }
+            Err(RequestBodyBufferError::DeadlineExceeded) => {
+                return Ok(boxed_finalize_upload_deadline_rejection(
+                    &plugins,
+                    &mut ctx,
+                    &state,
+                    start_time,
+                    "grpc_deadline_upload_before_before_proxy",
+                    plugin_execution_ns,
+                    Some(&original_request_path),
+                    grpc_web_response_content_type,
+                )
+                .await);
+            }
+            Err(RequestBodyBufferError::RouteDeadlineExceeded) => {
+                return Ok(boxed_finalize_early_route_upload_timeout(
+                    &plugins,
+                    &mut ctx,
+                    &state,
+                    start_time,
+                    plugin_execution_ns,
+                    Some(&original_request_path),
+                )
+                .await);
+            }
+        }
     }
 
     // Pre-`before_proxy` buffered-body phases, in fixed order:
@@ -41875,6 +42565,8 @@ async fn handle_proxy_request_inner(
                 .has(PluginCapabilities::NORMALIZES_BUFFERED_REQUEST_BODY_BEFORE_BEFORE_PROXY)
             {
                 let mut tmp_headers = std::mem::take(&mut ctx.headers);
+                let normalize_needs_text = before_proxy_body_requirements.needs_text
+                    || ctx.native_grpc_prefix_outcome().is_some();
                 let normalize_result =
                     apply_buffered_request_body_normalization_before_before_proxy(
                         &plugins,
@@ -41882,7 +42574,7 @@ async fn handle_proxy_request_inner(
                         &mut tmp_headers,
                         &mut buffered.body,
                         buffered.budget.as_mut(),
-                        before_proxy_body_requirements.needs_text,
+                        normalize_needs_text,
                         before_proxy_body_requirements.needs_bytes,
                     )
                     .await;
@@ -42880,6 +43572,7 @@ async fn handle_proxy_request_inner(
         let hook_headers = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers).clone();
         client_request_body = match client_request_body {
             ClientRequestBody::Streaming(request) => {
+                let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
                 match buffer_request_body_for_before_proxy(
                     *request,
                     &method,
@@ -42890,7 +43583,14 @@ async fn handle_proxy_request_inner(
                     None,
                 )
                 .await
-                {
+                .and_then(|body| {
+                    prepend_native_grpc_prefix_to_client_body(
+                        body,
+                        grpc_prefix,
+                        grpc_prefix_trailers,
+                        effective_max_request_body_size_bytes,
+                    )
+                }) {
                     Ok(body) => body,
                     Err(RequestBodyBufferError::TooLarge) => {
                         return Ok(finalize_terminal_request_body_read_rejection(
@@ -43443,6 +44143,7 @@ async fn handle_proxy_request_inner(
         let hook_headers = owned_proxy_headers.as_ref().unwrap_or(&ctx.headers).clone();
         client_request_body = match client_request_body {
             ClientRequestBody::Streaming(request) => {
+                let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
                 match buffer_request_body_for_before_proxy(
                     *request,
                     &method,
@@ -43453,7 +44154,14 @@ async fn handle_proxy_request_inner(
                     None,
                 )
                 .await
-                {
+                .and_then(|body| {
+                    prepend_native_grpc_prefix_to_client_body(
+                        body,
+                        grpc_prefix,
+                        grpc_prefix_trailers,
+                        effective_max_request_body_size_bytes,
+                    )
+                }) {
                     Ok(body) => body,
                     Err(RequestBodyBufferError::TooLarge) => {
                         // The same reject pipeline, header policy, gRPC
@@ -44301,12 +45009,14 @@ async fn handle_proxy_request_inner(
             Some(&*ctx),
             state.env_config.authenticated_stream_max_lifetime_seconds,
         );
+        let mut grpc_native_request_trailers: Option<hyper::HeaderMap> = None;
         let (mut grpc_result, grpc_body_bytes) = if grpc_needs_request_body_hooks {
             // Split path: collect body → run plugin hooks → dispatch
             // The body keeps its buffered-request charge through the transform
             // below and is published with it afterwards.
             let grpc_upload = match client_request_body {
                 ClientRequestBody::Streaming(request) => {
+                    let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
                     match grpc_proxy::collect_grpc_request_body(
                         *request,
                         effective_max_grpc_recv_size_bytes,
@@ -44315,13 +45025,23 @@ async fn handle_proxy_request_inner(
                         grpc_buffered_upload_auth_deadline.as_ref(),
                     )
                     .await
-                    {
-                        Ok(collected) => (
+                    .and_then(|collected| {
+                        let mut charge = Some(collected.charge);
+                        let body = prepend_native_grpc_prefix_to_grpc_vec(
+                            collected.body,
+                            &mut charge,
+                            grpc_prefix,
+                            effective_max_grpc_recv_size_bytes,
+                        )?;
+                        Ok((
                             collected.method,
                             collected.headers,
-                            collected.body,
-                            Some(collected.charge),
-                        ),
+                            body,
+                            charge,
+                            grpc_prefix_trailers,
+                        ))
+                    }) {
+                        Ok(upload) => upload,
                         Err(grpc_proxy::GrpcRequestBodyCollectError::TimedOut) => {
                             // `cb_probe` remains armed: returning drops it and
                             // releases the admitted HALF_OPEN slot exactly once,
@@ -44459,10 +45179,26 @@ async fn handle_proxy_request_inner(
                         buffered.headers,
                         buffered.body,
                         buffered.budget,
+                        ctx.native_grpc_prefix_outcome()
+                            .is_some()
+                            .then_some(buffered.trailers)
+                            .flatten(),
                     )
                 }
             };
-            let (grpc_method, grpc_headers, grpc_req_body, mut grpc_body_charge) = grpc_upload;
+            let (
+                grpc_method,
+                grpc_headers,
+                grpc_req_body,
+                mut grpc_body_charge,
+                raw_native_trailers,
+            ) = grpc_upload;
+            grpc_native_request_trailers = raw_native_trailers.and_then(|trailers| {
+                body::sanitize_peeked_request_trailers(
+                    trailers,
+                    &ctx.request_trailer_credential_header_names(),
+                )
+            });
 
             // Store body metadata for plugins that read via ctx.metadata
             let request_body_size_bytes = grpc_req_body.len().to_string();
@@ -44711,7 +45447,8 @@ async fn handle_proxy_request_inner(
                         grpc_req_body.clone(),
                         crate::plugins::grpc_web::staged_request_trailers(
                             &ctx.grpc_web_request_trailers,
-                        ),
+                        )
+                        .or_else(|| grpc_native_request_trailers.clone()),
                         grpc_dispatch_proxy,
                         &grpc_backend_url,
                         // The transport materialized for THIS target before any dial:
@@ -44919,6 +45656,12 @@ async fn handle_proxy_request_inner(
                         owned_proxy_headers.as_ref().unwrap_or(&ctx.headers),
                     )
                 };
+                let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
+                let grpc_prefix_options = grpc_proxy::GrpcStreamingPrefixOptions {
+                    prefix: grpc_prefix,
+                    trailers: grpc_prefix_trailers,
+                    enforce_framing: ctx.native_grpc_incremental_framing_check(),
+                };
                 let result = {
                     let streaming_headers = match prebuilt_grpc_headers {
                         Some(prebuilt) => {
@@ -44981,6 +45724,7 @@ async fn handle_proxy_request_inner(
                             // the fully-streamed upload gets the gateway-owned pump
                             // instead of a bounded collect.
                             grpc_buffered_upload_auth_deadline.as_ref(),
+                            grpc_prefix_options,
                             ctx.request_trailer_credential_header_names(),
                         )
                     });
@@ -44995,7 +45739,9 @@ async fn handle_proxy_request_inner(
                 // trailers reach the client immediately when safe.
                 let collected = match client_request_body {
                     ClientRequestBody::Streaming(request) => {
-                        grpc_proxy::collect_grpc_request_body_published(
+                        let (grpc_prefix, grpc_prefix_trailers) =
+                            ctx.take_native_grpc_peeked_prefix();
+                        grpc_proxy::collect_grpc_request_body(
                             *request,
                             effective_max_grpc_recv_size_bytes,
                             proxy.backend_read_timeout_ms,
@@ -45003,6 +45749,20 @@ async fn handle_proxy_request_inner(
                             grpc_buffered_upload_auth_deadline.as_ref(),
                         )
                         .await
+                        .and_then(|collected| {
+                            let body = prepend_native_grpc_prefix_to_grpc_bytes(
+                                collected.body,
+                                collected.charge,
+                                grpc_prefix,
+                                effective_max_grpc_recv_size_bytes,
+                            )?;
+                            Ok((
+                                collected.method,
+                                collected.headers,
+                                body,
+                                grpc_prefix_trailers,
+                            ))
+                        })
                     }
                     ClientRequestBody::Buffered(buffered) => {
                         let buffered = *buffered;
@@ -45037,12 +45797,52 @@ async fn handle_proxy_request_inner(
                                 )
                                 .await);
                             };
-                            Ok((buffered.method, buffered.headers, grpc_req_body))
+                            let raw_trailers = ctx
+                                .native_grpc_prefix_outcome()
+                                .is_some()
+                                .then_some(buffered.trailers)
+                                .flatten();
+                            Ok((
+                                buffered.method,
+                                buffered.headers,
+                                grpc_req_body,
+                                raw_trailers,
+                            ))
                         }
                     }
                 };
                 match collected {
-                    Ok((grpc_method, grpc_headers, grpc_req_body)) => {
+                    Ok((grpc_method, grpc_headers, grpc_req_body, raw_native_trailers)) => {
+                        grpc_native_request_trailers = raw_native_trailers.and_then(|trailers| {
+                            body::sanitize_peeked_request_trailers(
+                                trailers,
+                                &ctx.request_trailer_credential_header_names(),
+                            )
+                        });
+                        if ctx.native_grpc_incremental_framing_check() {
+                            let mut validator =
+                                crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+                                    effective_max_grpc_recv_size_bytes,
+                                );
+                            if validator.push(&grpc_req_body).is_err()
+                                || validator.finish().is_err()
+                            {
+                                cb_probe.release_neutral();
+                                drop(preacquired_backend_admission.take_if_acquired());
+                                ctx.terminal_record.mark_counted();
+                                record_request(&state, 200);
+                                return Ok(build_native_grpc_branch_error_response(
+                                    &ctx,
+                                    grpc_web_response_content_type,
+                                    grpc_request_is_web_translated,
+                                    grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                                    "gRPC request body is not a valid sequence of gRPC frames",
+                                    plugin_cache_view
+                                        .initial_response_header_policy_plugins()
+                                        .as_ref(),
+                                ));
+                            }
+                        }
                         ctx.bytes_sent_observed.fetch_max(
                             grpc_req_body.len() as u64,
                             std::sync::atomic::Ordering::Release,
@@ -45116,7 +45916,8 @@ async fn handle_proxy_request_inner(
                                     grpc_req_body.clone(),
                                     crate::plugins::grpc_web::staged_request_trailers(
                                         &ctx.grpc_web_request_trailers,
-                                    ),
+                                    )
+                                    .or_else(|| grpc_native_request_trailers.clone()),
                                     grpc_dispatch_proxy,
                                     &grpc_backend_url,
                                     // The same materialized transport as the split-path
@@ -45272,10 +46073,10 @@ async fn handle_proxy_request_inner(
                 // previously here let post-wire errors bypass
                 // `retry_on_methods`.
                 let is_connection_error = match &grpc_result {
-                    // A gateway-side egress denial (DnsResolution kind whose message
-                    // carries "egress policy") dialed no backend → not connect-class.
-                    Err(GrpcProxyError::BackendUnavailable { kind, message, .. }) => {
-                        kind.is_connect_class() && !message.contains("egress policy")
+                    // A gateway-side egress denial (DnsResolution kind with the typed
+                    // egress marker) dialed no backend → not connect-class.
+                    Err(e @ GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                        kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     }
                     Err(GrpcProxyError::BackendTimeout {
                         kind: grpc_proxy::GrpcTimeoutKind::Connect,
@@ -45767,7 +46568,8 @@ async fn handle_proxy_request_inner(
                             // A retry replays the complete request, trailers included.
                             crate::plugins::grpc_web::staged_request_trailers(
                                 &ctx.grpc_web_request_trailers,
-                            ),
+                            )
+                            .or_else(|| grpc_native_request_trailers.clone()),
                             grpc_retry_effective_proxy.as_ref(),
                             &grpc_backend_url,
                             // The transport re-materialized for THIS attempt's target:
@@ -45878,6 +46680,7 @@ async fn handle_proxy_request_inner(
                 Err(
                     GrpcProxyError::ClientDeadlineExceeded(_)
                     | GrpcProxyError::ResourceExhausted(_)
+                    | GrpcProxyError::InvalidArgument(_)
                     | GrpcProxyError::ResponseBufferCapacity(_)
                     | GrpcProxyError::Internal(_)
                     | GrpcProxyError::AuthorizationExpired { .. },
@@ -45888,11 +46691,11 @@ async fn handle_proxy_request_inner(
                     let grpc_final_probe_slot = cb_probe.take_slot();
                     let connection_error = matches!(
                         e,
-                        GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                        GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(e)
                     ) || matches!(
                         e,
                         GrpcProxyError::BackendTimeout {
@@ -46235,17 +47038,13 @@ async fn handle_proxy_request_inner(
                 // Seed deferred metadata from the final client-visible headers.
                 // The snapshot restore above protects a true Trailers-Only status;
                 // a later real trailer on an open stream remains authoritative.
-                // A pass-through gRPC-Web status rides the body's own trailer
-                // frame, read when the body ends, so only a header-borne status
-                // is seeded for it: a provisional UNKNOWN would outlive a final
-                // frame that is present but unreadable.
-                if grpc_web_passthrough_framing.is_none() {
-                    grpc_proxy::refresh_grpc_status_metadata(
-                        &mut ctx.metadata,
-                        &EMPTY_HEADERS,
-                        &response_headers,
-                    );
-                } else if let Some(grpc_status) =
+                // Only a header-borne status is seeded. Without one the deferred
+                // logger decides the missing status at the body's terminal:
+                // `CANCELLED` for a client that cancelled the call, `UNKNOWN`
+                // otherwise (issue #7826). A provisional UNKNOWN seeded here
+                // would outlive both that client cancellation and a pass-through
+                // gRPC-Web final frame that is present but unreadable.
+                if let Some(grpc_status) =
                     grpc_proxy::grpc_status_from_maps(&EMPTY_HEADERS, &response_headers)
                 {
                     ctx.metadata
@@ -46297,23 +47096,36 @@ async fn handle_proxy_request_inner(
                 }
 
                 // Check if the streaming request body exceeded the size limit
-                // BEFORE logging — otherwise the transaction summary captures a
-                // success status while we're about to return RESOURCE_EXHAUSTED.
-                let body_exceeded =
-                    grpc_request_body_limit_exceeded(&grpc_streaming.request_body_exceeded);
+                // or failed incremental framing validation BEFORE logging —
+                // otherwise the transaction summary captures a success status
+                // while we're about to return RESOURCE_EXHAUSTED /
+                // INVALID_ARGUMENT.
+                let body_framing_invalid = grpc_streaming
+                    .request_framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid());
+                let body_exceeded = !body_framing_invalid
+                    && grpc_request_body_limit_exceeded(&grpc_streaming.request_body_exceeded);
 
                 // Determine the final status for logging and metrics.
-                let final_status = if body_exceeded {
+                let final_status = if body_exceeded || body_framing_invalid {
                     200_u16
                 } else {
                     grpc_streaming.status
                 };
-                let final_error_class: Option<retry::ErrorClass> = if body_exceeded {
+                let final_error_class: Option<retry::ErrorClass> = if body_framing_invalid {
+                    Some(retry::ErrorClass::RequestError)
+                } else if body_exceeded {
                     Some(retry::ErrorClass::RequestBodyTooLarge)
                 } else {
                     None
                 };
-                if body_exceeded {
+                if body_framing_invalid {
+                    ctx.metadata.insert(
+                        "grpc_status".to_string(),
+                        grpc_proxy::grpc_status::INVALID_ARGUMENT.to_string(),
+                    );
+                } else if body_exceeded {
                     ctx.metadata.insert(
                         "grpc_status".to_string(),
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED.to_string(),
@@ -46330,7 +47142,7 @@ async fn handle_proxy_request_inner(
                 // work is complete at the abort so total == TTFB. Otherwise the body is
                 // still flowing at log time, so backend total is unknown
                 // (`LATENCY_UNKNOWN_MS` per schema).
-                let streamed = !body_exceeded;
+                let streamed = !body_exceeded && !body_framing_invalid;
                 let grpc_backend_total_ms = if streamed {
                     crate::plugins::LATENCY_UNKNOWN_MS
                 } else {
@@ -46518,6 +47330,20 @@ async fn handle_proxy_request_inner(
                     )
                 });
 
+                if body_framing_invalid {
+                    drop(backend_admission_permits.take());
+                    drop(grpc_lb_connection_guard.take());
+                    ctx.terminal_record.mark_counted();
+                    record_request(&state, 200);
+                    return Ok(build_native_grpc_branch_error_response(
+                        &ctx,
+                        grpc_web_response_content_type,
+                        grpc_request_is_web_translated,
+                        grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                        "gRPC request body is not a valid sequence of gRPC frames",
+                        initial_response_header_policy_plugins,
+                    ));
+                }
                 if body_exceeded {
                     drop(backend_admission_permits.take());
                     drop(grpc_lb_connection_guard.take());
@@ -46815,6 +47641,11 @@ async fn handle_proxy_request_inner(
                         .with_deferred_admission_request_body_exceeded_flag(
                             grpc_streaming.request_body_exceeded.clone(),
                         );
+                }
+                if grpc_streaming.request_framing_invalid.is_some() {
+                    body = body.with_request_framing_invalid_flag(
+                        grpc_streaming.request_framing_invalid.clone(),
+                    );
                 }
                 // Attach BEFORE the optional gRPC-Web adapter so the scanner sees
                 // the backend's native length-prefixed DATA frames. The adapter
@@ -47836,11 +48667,11 @@ async fn handle_proxy_request_inner(
                 );
                 let grpc_backend_connection_error = matches!(
                     &e,
-                    GrpcProxyError::BackendUnavailable { kind, message, .. }
-                        // A gateway-side egress denial (DnsResolution kind whose
-                        // message carries "egress policy") dialed no backend, so it
-                        // is NOT a connect-class failure even though the kind is.
-                        if kind.is_connect_class() && !message.contains("egress policy")
+                    GrpcProxyError::BackendUnavailable { kind, .. }
+                        // A gateway-side egress denial (DnsResolution kind with the
+                        // typed egress marker) dialed no backend, so it is NOT a
+                        // connect-class failure even though the kind is.
+                        if kind.is_connect_class() && !retry::grpc_error_is_egress_policy_denial(&e)
                 ) || matches!(
                     &e,
                     GrpcProxyError::BackendTimeout {
@@ -47852,6 +48683,7 @@ async fn handle_proxy_request_inner(
                     &e,
                     GrpcProxyError::ClientDeadlineExceeded(_)
                         | GrpcProxyError::ResourceExhausted(_)
+                        | GrpcProxyError::InvalidArgument(_)
                         // Gateway-local retention capacity: the backend did
                         // nothing wrong, so it trains no backend accounting.
                         | GrpcProxyError::ResponseBufferCapacity(_)
@@ -47870,6 +48702,7 @@ async fn handle_proxy_request_inner(
                         &e,
                         GrpcProxyError::ClientDeadlineExceeded(_)
                             | GrpcProxyError::ResourceExhausted(_)
+                            | GrpcProxyError::InvalidArgument(_)
                             | GrpcProxyError::ResponseBufferCapacity(_)
                             | GrpcProxyError::Internal(_)
                     )
@@ -47904,6 +48737,7 @@ async fn handle_proxy_request_inner(
                     GrpcProxyError::ResourceExhausted(_) | GrpcProxyError::ResponseTooLarge(_) => {
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED
                     }
+                    GrpcProxyError::InvalidArgument(_) => grpc_proxy::grpc_status::INVALID_ARGUMENT,
                     GrpcProxyError::ResponseBufferCapacity(_) => {
                         response_buffer_budget::RESPONSE_BUFFER_OVERLOAD_GRPC_STATUS
                     }
@@ -47921,6 +48755,7 @@ async fn handle_proxy_request_inner(
                 // internal backend details (hostnames, DNS errors, etc.).
                 let msg = match &e {
                     GrpcProxyError::ClientDeadlineExceeded(_) => GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
+                    GrpcProxyError::InvalidArgument(_) => "Invalid gRPC framing",
                     GrpcProxyError::Internal(_) => GRPC_INTERNAL_GATEWAY_ERROR_MESSAGE,
                     // Fixed, redaction-safe, and deliberately distinguishable
                     // from the backend's own "payload too large" refusal.
@@ -48366,6 +49201,179 @@ async fn handle_proxy_request_inner(
             r#"{"error":"Bad Gateway","message":"Sidecar mTLS dispatch required for this backend target"}"#,
         ));
     }
+    // If a native gRPC request peeked a bounded prefix/trailers or armed
+    // incremental framing validation before `before_proxy` and fell through
+    // onto the generic mesh-mTLS / Unix-socket h2c path, keep it streaming
+    // through `NativeGrpcStreamingBody` when request-body streaming is active
+    // (preserving server-first bidirectional RPCs, streaming framing checks
+    // from byte 0, and empty-body peeked trailers). Only when buffering is
+    // already required (retries, body plugins, or a non-mesh-H2 dispatch) do
+    // we collect the remainder, prepend any peeked state, and validate framing
+    // upfront.
+    let native_grpc_streaming_prefix =
+        if matches!(client_request_body, ClientRequestBody::Streaming(_))
+            && (ctx.has_native_grpc_peeked_state() || ctx.native_grpc_incremental_framing_check())
+        {
+            let (grpc_prefix, grpc_prefix_trailers) = ctx.take_native_grpc_peeked_prefix();
+            let enforce_framing = ctx.native_grpc_incremental_framing_check();
+            let can_stream_mesh_h2 = stream_request_body
+                && (current_dispatch_mesh_mtls
+                    || upstream_target.as_deref().is_some_and(|target| {
+                        matches!(
+                            grpc_proxy::classify_grpc_mesh_dispatch(target),
+                            grpc_proxy::GrpcMeshDispatch::UnixSocketH2c
+                        )
+                    }));
+            if can_stream_mesh_h2 {
+                Some(Box::new(grpc_proxy::GrpcStreamingPrefixOptions {
+                    prefix: grpc_prefix,
+                    trailers: grpc_prefix_trailers,
+                    enforce_framing,
+                }))
+            } else {
+                let request = match client_request_body {
+                    ClientRequestBody::Streaming(request) => request,
+                    ClientRequestBody::Buffered(_) => unreachable!(),
+                };
+                ctx.end_request_header_passthrough();
+                let collect_headers = owned_proxy_headers_ref.unwrap_or(&ctx.headers);
+                match buffer_request_body_for_before_proxy(
+                    *request,
+                    &method,
+                    collect_headers,
+                    effective_max_grpc_recv_size_bytes,
+                    proxy.backend_read_timeout_ms,
+                    ctx.grpc_deadline_at(),
+                    None,
+                )
+                .await
+                .and_then(|body| {
+                    prepend_native_grpc_prefix_to_client_body(
+                        body,
+                        grpc_prefix,
+                        grpc_prefix_trailers,
+                        effective_max_grpc_recv_size_bytes,
+                    )
+                }) {
+                    Ok(body) => {
+                        if enforce_framing && let ClientRequestBody::Buffered(buffered) = &body {
+                            let mut validator =
+                            crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+                                effective_max_grpc_recv_size_bytes,
+                            );
+                            if validator.push(&buffered.body).is_err()
+                                || validator.finish().is_err()
+                            {
+                                cb_probe.release_neutral();
+                                drop(preacquired_backend_admission.take_if_acquired());
+                                ctx.terminal_record.mark_counted();
+                                record_request(&state, 200);
+                                return Ok(build_native_grpc_branch_error_response(
+                                    &ctx,
+                                    grpc_web_response_content_type,
+                                    grpc_request_is_web_translated,
+                                    grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                                    "gRPC request body is not a valid sequence of gRPC frames",
+                                    plugin_cache_view
+                                        .initial_response_header_policy_plugins()
+                                        .as_ref(),
+                                ));
+                            }
+                        }
+                        client_request_body = body;
+                        None
+                    }
+                    Err(RequestBodyBufferError::TooLarge) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::TooLarge {
+                                limit: effective_max_grpc_recv_size_bytes,
+                            },
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::BufferCapacityExceeded) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::BufferCapacity,
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::TimedOut) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_request_body_read_refusal(
+                            &state,
+                            &plugins,
+                            &mut ctx,
+                            RequestBodyReadRefusal::TimedOut,
+                            is_grpc_request,
+                            grpc_web_response_content_type,
+                            start_time,
+                            plugin_execution_ns,
+                            &original_request_path,
+                            "request_body_refused_before_dispatch",
+                        )
+                        .await);
+                    }
+                    Err(
+                        RequestBodyBufferError::DeadlineExceeded
+                        | RequestBodyBufferError::RouteDeadlineExceeded,
+                    ) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_upload_deadline_rejection(
+                            &plugins,
+                            &mut ctx,
+                            &state,
+                            start_time,
+                            "grpc_deadline_upload_before_dispatch",
+                            plugin_execution_ns,
+                            Some(&original_request_path),
+                            grpc_web_response_content_type,
+                        )
+                        .await);
+                    }
+                    Err(RequestBodyBufferError::ClientDisconnected(_)) => {
+                        cb_probe.release_neutral();
+                        drop(preacquired_backend_admission.take_if_acquired());
+                        return Ok(boxed_finalize_grpc_upload_client_disconnect(
+                            &plugins,
+                            &mut ctx,
+                            &state,
+                            start_time,
+                            GRPC_UPLOAD_CLIENT_DISCONNECT_PHASE,
+                            plugin_execution_ns,
+                            Some(&original_request_path),
+                            grpc_web_response_content_type,
+                        )
+                        .await);
+                    }
+                }
+            }
+        } else {
+            None
+        };
     // The native H3 backend path does not yet bound DNS/connect, response
     // headers, retry dispatch, and body drains by the client RPC deadline.
     // Keep deadline-bound untranslated gRPC-Web on the reqwest path, whose
@@ -48510,6 +49518,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &initial_attempt_handoff,
+                        None,
                     )
                 }),
             )
@@ -49413,6 +50422,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &dispatch_attempt_handoff,
+                        native_grpc_streaming_prefix,
                     )
                 }),
             )
@@ -49498,6 +50508,12 @@ async fn handle_proxy_request_inner(
         ctx.mark_route_request_timeout_exceeded(phase);
         // No backend answered within the rule deadline, so the response below
         // is gateway-authored and must not mint session affinity.
+        sticky_dispatch_refused = true;
+    }
+    if backend_resp.error_class == Some(retry::ErrorClass::RequestHeaderTooLarge) {
+        // Refused locally against the backend's advertised field-section limit
+        // (initial headers or request trailers), so it must not mint or rebind
+        // session affinity.
         sticky_dispatch_refused = true;
     }
     // Client end-to-end gRPC deadline for any gRPC-flavored request riding the
@@ -50363,57 +51379,15 @@ async fn handle_proxy_request_inner(
         response_body_rejected |= response_replaced;
         // Mesh translated gRPC-Web: reconcile bridged trailers with policy state
         // and rewrite the body trailer frame so it matches native H2/H3 semantics.
-        if let Some(crate::plugins::grpc_web::BridgedTrailerSplit {
-            mut trailers,
-            initial_headers,
-            shadowed_keys,
-        }) = mesh_grpc_web_trailer_reconcile.take()
-        {
-            ctx.record_buffered_initial_response_header_later_mutations(&mut response_headers);
-            let policy_state = ctx.take_buffered_initial_response_header_policy();
-            grpc_proxy::reconcile_grpc_trailers_from_view(
-                &mut trailers,
-                &response_headers,
-                &initial_headers,
-                &shadowed_keys,
-                policy_state.as_deref(),
-            );
-            let http_status = ctx
-                .metadata
-                .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
-                .and_then(|value| value.parse::<u16>().ok());
-            // Owned: the reframe runs inside a call that also takes
-            // `&mut response_headers`, so the content type cannot stay borrowed
-            // from that map.
-            let content_type = response_headers.get("content-type").cloned();
-            // Keep the charged original body alive while the covering window
-            // builds any replacement through a bounded sink; a refusal fails
-            // closed with the neutral gRPC capacity terminal
-            // (GHSA-pwcm-6rh8-f2gh).
-            let retained_ceiling = ctx.retained_response_body_ceiling();
-            let stored = store_charged_grpc_web_reframed_body(
+        if let Some(split) = mesh_grpc_web_trailer_reconcile.take() {
+            if reconcile_mesh_translated_grpc_web_body(
                 &mut ctx,
                 &mut response_status,
                 data,
                 &mut response_headers,
-                retained_ceiling,
-                content_type.as_deref(),
-                &trailers,
-                http_status,
+                split,
                 initial_response_header_policy_plugins,
-            );
-            if let Some((synced_len, true)) = stored {
-                response_headers.insert("content-length".to_string(), synced_len.to_string());
-                // Mirror H1/H2/H3: after body-framing trailers, retire
-                // trailer-only application metadata from initial headers while
-                // preserving shadowed collisions and reserved terminal keys.
-                grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
-                    &mut response_headers,
-                    &mut trailers,
-                    &shadowed_keys,
-                );
-            }
-            if stored.is_none() {
+            ) {
                 // The shared gRPC-Web body-framed capacity terminal replaced
                 // the body, so no later final-body validator may overwrite it.
                 response_body_rejected = true;
@@ -51142,7 +52116,7 @@ async fn handle_proxy_request_inner(
             );
         }
         if let Some(alt_svc) = state.alt_svc_for_frontend_port(ctx.frontend_listen_port)
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc.as_ref())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc.as_ref())
         {
             raw.append(http::header::ALT_SVC, value);
         }
@@ -51153,7 +52127,7 @@ async fn handle_proxy_request_inner(
             );
         }
         if let Some(via) = resp_via
-            && let Ok(value) = http::HeaderValue::from_str(via.as_str())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via.as_str())
         {
             raw.append(http::header::VIA, value);
         }
@@ -51188,7 +52162,7 @@ async fn handle_proxy_request_inner(
         // the 500 fallback below unreachable and the summary already logged above
         // truthful (#6775).
         if let Some(alt_svc) = state.alt_svc_for_frontend_port(ctx.frontend_listen_port)
-            && let Ok(value) = http::HeaderValue::from_str(alt_svc.as_ref())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(alt_svc.as_ref())
         {
             resp_builder = resp_builder.header(http::header::ALT_SVC, value);
         }
@@ -51217,7 +52191,7 @@ async fn handle_proxy_request_inner(
         // `FERRUM_VIA_PSEUDONYM` is validated at startup; the typed conversion
         // keeps a hand-built configuration from poisoning the builder (#6775).
         if let Some(via) = resp_via
-            && let Ok(value) = http::HeaderValue::from_str(via.as_str())
+            && let Ok(value) = crate::util::http_headers::header_value_from_text(via.as_str())
         {
             resp_builder = resp_builder.header(http::header::VIA, value);
         }
@@ -51501,6 +52475,9 @@ async fn handle_proxy_request_inner(
                     .remove::<crate::proxy::body::PooledBackendLeaseSlot>()
                     .and_then(|slot| slot.take())
             });
+            let request_framing_invalid = resp
+                .extensions_mut()
+                .remove::<Arc<grpc_proxy::GrpcRequestFramingSignal>>();
             // `cl` is the trusted backend-observed length (size-limit adapter
             // selection and the large-response coalescer bypass). `advertised_cl`
             // is the only one the body may expose as an exact size hint, which
@@ -51784,6 +52761,9 @@ async fn handle_proxy_request_inner(
                 if streaming_h2_native_grpc {
                     body = body.with_grpc_trailer_backend_dispatch_classification();
                 }
+            }
+            if request_framing_invalid.is_some() {
+                body = body.with_request_framing_invalid_flag(request_framing_invalid);
             }
             body
         }
@@ -53166,7 +54146,7 @@ pub(crate) async fn proxy_to_backend_retry(
                 if proxy.preserve_host_header {
                     req_builder = match entry.wire() {
                         Some((_, value)) => req_builder.header("Host", value.clone()),
-                        None => req_builder.header("Host", entry.value),
+                        None => req_builder.header("Host", entry.value.as_bytes()),
                     };
                 } else {
                     // Use the upstream target's FULL authority when load
@@ -53181,7 +54161,7 @@ pub(crate) async fn proxy_to_backend_retry(
                         effective_port,
                         Some(backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             n if headers_mod::is_backend_request_strip_header(n) => continue,
@@ -53196,7 +54176,7 @@ pub(crate) async fn proxy_to_backend_retry(
             _ => {
                 req_builder = match entry.wire() {
                     Some((name, value)) => req_builder.header(name.clone(), value.clone()),
-                    None => req_builder.header(entry.name, entry.value),
+                    None => req_builder.header(entry.name, entry.value.as_bytes()),
                 };
             }
         }
@@ -53219,7 +54199,7 @@ pub(crate) async fn proxy_to_backend_retry(
             effective_port,
             Some(backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     // Add proxy-managed forwarding metadata.
@@ -53230,19 +54210,19 @@ pub(crate) async fn proxy_to_backend_retry(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     let via = via_header_for_inbound_version(state, inbound_version);
     if let Some(via) = via {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            build_forwarded_value(client_ip, proto_str, headers.get("host")),
+            build_forwarded_value(client_ip, proto_str, headers.get("host")).into_bytes(),
         );
     }
 
@@ -54334,7 +55314,7 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
         let Ok(header_name) = hyper::header::HeaderName::from_bytes(name.as_bytes()) else {
             continue;
         };
-        let Ok(header_value) = hyper::header::HeaderValue::from_str(value) else {
+        let Ok(header_value) = crate::util::http_headers::header_value_from_text(value) else {
             continue;
         };
         replay_headers.append(header_name, header_value);
@@ -54869,9 +55849,18 @@ pub(crate) fn http_backend_failure_status_and_body(
             (504, r#"{"error":"Backend timeout"}"#)
         }
         retry::ErrorClass::BackendConnectionLimit => (503, BACKEND_CONNECTION_LIMIT_ERROR_BODY),
+        retry::ErrorClass::RequestHeaderTooLarge => {
+            (431, REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY)
+        }
         _ => (502, r#"{"error":"Backend unavailable"}"#),
     }
 }
+
+/// Fixed client-visible body for a request whose header section exceeded the
+/// backend's advertised field-section limit (HTTP/3
+/// `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2).
+pub(crate) const REQUEST_HEADER_FIELDS_TOO_LARGE_ERROR_BODY: &str =
+    r#"{"error":"Request header fields too large"}"#;
 
 /// Fixed client-visible body for a dispatch the gateway refused because the
 /// destination is at its DestinationRule `maxConnections` ceiling. Shared by
@@ -55531,6 +56520,9 @@ async fn proxy_to_backend(
     // with it so a retry can replay it after the budget cancels this future.
     // Left unmarked on paths that answer without a backend.
     backend_attempt_handoff: &BackendAttemptHandoff,
+    // Optional peeked native-gRPC prefix/trailers and incremental framing
+    // validation state for the mesh-mTLS / Unix-socket h2c streaming path.
+    native_grpc_streaming_prefix: Option<Box<grpc_proxy::GrpcStreamingPrefixOptions>>,
 ) -> BackendDispatchResult {
     // Honor DestinationRule per-port `connect_timeout_ms` overrides for this
     // dispatch. Borrowed when no override applies (zero-alloc hot path);
@@ -55826,6 +56818,15 @@ async fn proxy_to_backend(
             Ok(prepared) => prepared,
             Err(response) => return backend_dispatch_response(response, None, None),
         };
+        let unix_request_body = match (unix_h2c, native_grpc_streaming_prefix, unix_request_body) {
+            (true, Some(prefix_options), MeshClientRequestBody::Streaming(request)) => {
+                MeshClientRequestBody::StreamingNativeGrpc {
+                    request,
+                    prefix_options,
+                }
+            }
+            (_, _, body) => body,
+        };
         backend_admission_permits = match preacquired_backend_admission.take_or_run(
             state,
             backend_admission_plugins,
@@ -56081,6 +57082,15 @@ async fn proxy_to_backend(
         {
             Ok(prepared) => prepared,
             Err(response) => return backend_dispatch_response(response, None, None),
+        };
+        let mesh_request_body = match (native_grpc_streaming_prefix, mesh_request_body) {
+            (Some(prefix_options), MeshClientRequestBody::Streaming(request)) => {
+                MeshClientRequestBody::StreamingNativeGrpc {
+                    request,
+                    prefix_options,
+                }
+            }
+            (_, body) => body,
         };
         backend_admission_permits = match preacquired_backend_admission.take_or_run(
             state,
@@ -56873,7 +57883,7 @@ async fn proxy_to_backend(
                 if proxy.preserve_host_header {
                     req_builder = match entry.wire() {
                         Some((_, value)) => req_builder.header("Host", value.clone()),
-                        None => req_builder.header("Host", entry.value),
+                        None => req_builder.header("Host", entry.value.as_bytes()),
                     };
                 } else {
                     // Use the upstream target's FULL authority when load
@@ -56888,7 +57898,7 @@ async fn proxy_to_backend(
                         effective_port,
                         Some(backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             n if headers_mod::is_backend_request_strip_header(n) => continue,
@@ -56903,7 +57913,7 @@ async fn proxy_to_backend(
             _ => {
                 req_builder = match entry.wire() {
                     Some((name, value)) => req_builder.header(name.clone(), value.clone()),
-                    None => req_builder.header(entry.name, entry.value),
+                    None => req_builder.header(entry.name, entry.value.as_bytes()),
                 };
             }
         }
@@ -56926,7 +57936,7 @@ async fn proxy_to_backend(
             effective_port,
             Some(backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     // Add proxy-managed forwarding metadata.
@@ -56937,19 +57947,19 @@ async fn proxy_to_backend(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", proto_str);
     if let Some(host) = headers.get("host") {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     let via = via_header_for_inbound_version(state, inbound_version);
     if let Some(via) = via {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            build_forwarded_value(client_ip, proto_str, headers.get("host")),
+            build_forwarded_value(client_ip, proto_str, headers.get("host")).into_bytes(),
         );
     }
 
@@ -57646,6 +58656,10 @@ async fn proxy_to_backend(
     let mut write_watermark_expired = false;
     let header_deadline_at = absolute_response_header_read_bound(proxy.backend_read_timeout_ms);
     let send_bound_at = send_bound.at;
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let bounded = send_buffered_upload_with_protocol_nack_replay(
         req_builder,
         buffered_replay.take(),
@@ -57768,6 +58782,7 @@ async fn proxy_to_backend(
     drop(conn_lane_lease);
     let response = match send_result {
         Ok(response) => {
+            unpumped_upload_release.defuse();
             // A streaming request body that overran `max_request_body_size_bytes`
             // is authoritative regardless of how the send/receive race resolved.
             // `SizeLimitedIncoming` forwards bytes up to the limit before it
@@ -58803,7 +59818,9 @@ async fn proxy_to_backend_direct_h1(
                 } else {
                     let outbound_host =
                         outbound_host_header_value(effective_host, effective_port, Some(scheme));
-                    if let Ok(val) = hyper::header::HeaderValue::from_str(&outbound_host) {
+                    if let Ok(val) =
+                        crate::util::http_headers::header_value_from_text(&outbound_host)
+                    {
                         out_headers.insert(hyper::header::HOST, val);
                     } else {
                         insert_outbound_header_or_warn(
@@ -58845,7 +59862,7 @@ async fn proxy_to_backend_direct_h1(
         // reqwest derives Host from the request URL when the map carries none.
         let outbound_host =
             outbound_host_header_value(effective_host, effective_port, Some(scheme));
-        if let Ok(val) = hyper::header::HeaderValue::from_str(&outbound_host) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&outbound_host) {
             out_headers.insert(hyper::header::HOST, val);
         } else {
             insert_outbound_header_or_warn(
@@ -58865,7 +59882,7 @@ async fn proxy_to_backend_direct_h1(
         &state.trusted_proxies,
     );
     let proto_str = if request_is_secure { "https" } else { "http" };
-    if let Ok(val) = hyper::header::HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         out_headers.insert(
             hyper::header::HeaderName::from_static("x-forwarded-for"),
             val,
@@ -58885,7 +59902,7 @@ async fn proxy_to_backend_direct_h1(
         hyper::header::HeaderValue::from_static(proto_str),
     );
     if let Some(host) = headers.get("host") {
-        if let Ok(val) = hyper::header::HeaderValue::from_str(host) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(host) {
             out_headers.insert(
                 hyper::header::HeaderName::from_static("x-forwarded-host"),
                 val,
@@ -59109,6 +60126,13 @@ async fn proxy_to_backend_direct_h1(
     *backend_admission_started_at = Instant::now();
     backend_attempt_handoff.mark_handed_to_backend(retained_body.as_ref());
 
+    // From the checkout on, every exit that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062): a checkout that
+    // times out or fails abandons the upload as surely as a backend that never
+    // answers. Admission refusals above stay outside it, like every other
+    // pre-dispatch rejection.
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     // ── Connection checkout ───────────────────────────────────────────────
     let conn_effective_proxy = resolve_backend_connection_proxy_for_target(proxy, upstream_target);
     let conn_proxy = conn_effective_proxy.as_ref();
@@ -59339,7 +60363,10 @@ async fn proxy_to_backend_direct_h1(
             }
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded
                     .as_ref()
@@ -60381,7 +61408,7 @@ const BACKEND_RESPONSE_NON_UTF8_WARN_WINDOW_MS: u64 = 60_000;
 /// visible ASCII, so a raw UTF-8 `Content-Disposition` filename or a `Set-Cookie`
 /// with a UTF-8 byte used to vanish from the client response
 /// (GHSA-j26x-88q2-wq5m). Any valid UTF-8 value is kept byte for byte; the
-/// downstream `HeaderValue::from_str` builders accept obs-text, so the client
+/// downstream `header_value_from_text` builders accept obs-text, so the client
 /// receives the exact bytes the backend sent.
 ///
 /// A value that is not valid UTF-8 (for example ISO-8859-1 bytes) cannot be
@@ -60911,7 +61938,7 @@ pub(crate) fn sync_outbound_h2_host_to_authority(headers: &mut hyper::HeaderMap,
     let Some(authority) = outbound_h2_authority(uri) else {
         return;
     };
-    let Ok(value) = hyper::header::HeaderValue::from_str(authority) else {
+    let Ok(value) = crate::util::http_headers::header_value_from_text(authority) else {
         return;
     };
     headers.insert(hyper::header::HOST, value);
@@ -60952,7 +61979,7 @@ pub(crate) fn apply_outbound_h2_host(
             .and_then(validated_outbound_host)
         && align_outbound_h2_uri_authority(uri, host)
     {
-        if let Ok(value) = hyper::header::HeaderValue::from_str(host) {
+        if let Ok(value) = crate::util::http_headers::header_value_from_text(host) {
             headers.insert(hyper::header::HOST, value);
         }
         return;
@@ -62384,6 +63411,81 @@ pub(crate) fn store_charged_grpc_web_reframed_body(
     }
 }
 
+/// Mesh-mTLS translated gRPC-Web (`transform_response_body` phase): reconcile
+/// the bridged backend trailers with response-header policy state, rewrite the
+/// body trailer frame so it matches native H2/H3 semantics, and record the
+/// frame's `grpc-status` for logs and metrics (issue #8060).
+///
+/// Returns `true` when the reframe was refused and the shared gRPC-Web
+/// body-framed capacity terminal replaced the body (it records its own status).
+pub(crate) fn reconcile_mesh_translated_grpc_web_body(
+    ctx: &mut RequestContext,
+    response_status: &mut u16,
+    data: &mut Bytes,
+    response_headers: &mut HashMap<String, String>,
+    split: crate::plugins::grpc_web::BridgedTrailerSplit,
+    initial_response_header_policy_plugins: &[Arc<dyn Plugin>],
+) -> bool {
+    let crate::plugins::grpc_web::BridgedTrailerSplit {
+        mut trailers,
+        initial_headers,
+        shadowed_keys,
+    } = split;
+    ctx.record_buffered_initial_response_header_later_mutations(response_headers);
+    let policy_state = ctx.take_buffered_initial_response_header_policy();
+    grpc_proxy::reconcile_grpc_trailers_from_view(
+        &mut trailers,
+        response_headers,
+        &initial_headers,
+        &shadowed_keys,
+        policy_state.as_deref(),
+    );
+    let http_status = ctx
+        .metadata
+        .get(crate::plugins::grpc_web::META_GRPC_WEB_HTTP_STATUS)
+        .and_then(|value| value.parse::<u16>().ok());
+    // Owned: the reframe runs inside a call that also takes
+    // `&mut response_headers`, so the content type cannot stay borrowed
+    // from that map.
+    let content_type = response_headers.get("content-type").cloned();
+    // Keep the charged original body alive while the covering window
+    // builds any replacement through a bounded sink; a refusal fails
+    // closed with the neutral gRPC capacity terminal
+    // (GHSA-pwcm-6rh8-f2gh).
+    let retained_ceiling = ctx.retained_response_body_ceiling();
+    let stored = store_charged_grpc_web_reframed_body(
+        ctx,
+        response_status,
+        data,
+        response_headers,
+        retained_ceiling,
+        content_type.as_deref(),
+        &trailers,
+        http_status,
+        initial_response_header_policy_plugins,
+    );
+    if let Some((synced_len, true)) = stored {
+        // The body's trailer frame now is exactly the one built from these
+        // trailers: record its status for logs and metrics, as the direct
+        // gRPC and H3 bridge buffered reframes do (#7811, #8060).
+        ctx.metadata.insert(
+            "grpc_status".to_string(),
+            crate::plugins::grpc_web::translated_trailer_frame_grpc_status(&trailers, http_status)
+                .to_string(),
+        );
+        response_headers.insert("content-length".to_string(), synced_len.to_string());
+        // Mirror H1/H2/H3: after body-framing trailers, retire
+        // trailer-only application metadata from initial headers while
+        // preserving shadowed collisions and reserved terminal keys.
+        grpc_proxy::discard_grpc_application_trailers_after_body_rewrite(
+            response_headers,
+            &mut trailers,
+            &shadowed_keys,
+        );
+    }
+    stored.is_none()
+}
+
 /// Install the shared, protocol-aware capacity terminal for a refused reframe.
 ///
 /// The warning and client body are fixed and redaction-safe. The shared builder
@@ -62568,6 +63670,34 @@ fn mesh_mtls_request_body_too_large_response(
         )
     } else {
         sidecar_mtls_request_body_too_large_response(proxy, resolved_ip, None, max_size)
+    }
+}
+
+/// Trailers-Only gRPC `INVALID_ARGUMENT` refusal for a native-gRPC streaming
+/// upload on the sidecar mesh-mTLS / Unix-socket h2c path whose incremental
+/// frame validator rejected malformed or truncated request framing.
+fn mesh_grpc_invalid_request_framing_response(
+    resolved_ip: Option<String>,
+) -> retry::BackendResponse {
+    let mut headers = HashMap::with_capacity(3);
+    headers.insert("content-type".to_string(), "application/grpc".to_string());
+    headers.insert(
+        "grpc-status".to_string(),
+        grpc_proxy::grpc_status::INVALID_ARGUMENT.to_string(),
+    );
+    headers.insert(
+        "grpc-message".to_string(),
+        "gRPC request body is not a valid sequence of gRPC frames".to_string(),
+    );
+    retry::BackendResponse {
+        status_code: 200,
+        body: ResponseBody::buffered(Vec::new()),
+        headers,
+        connection_error: false,
+        backend_resolved_ip: resolved_ip,
+        error_class: Some(retry::ErrorClass::RequestError),
+        request_on_wire: true,
+        buffered_trailers: None,
     }
 }
 
@@ -64664,6 +65794,17 @@ pub(crate) fn apply_precommit_authorization_terminal(
     *response_status = terminal_status;
     *response_headers = terminal_headers;
     *response_body = terminal_body;
+    // Every gRPC-family terminal rides HTTP 200 with UNAUTHENTICATED; the
+    // plain-HTTP terminal is the `401`. The replaced response may already have
+    // recorded its own gRPC status (a buffered gRPC-Web reframe does, #8060),
+    // so logs and metrics take the terminal's, as the buffered builder does.
+    if terminal_status != StatusCode::UNAUTHORIZED.as_u16() {
+        insert_grpc_error_metadata(
+            &mut ctx.metadata,
+            grpc_proxy::grpc_status::UNAUTHENTICATED,
+            termination.grpc_message(),
+        );
+    }
     // Bounded class into the transaction summary through the ordinary latch.
     // First writer wins, so a relay that already classified this request keeps
     // its classification.
@@ -65808,7 +66949,8 @@ async fn proxy_to_backend_hbone_after_ready(
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
-        MeshClientRequestBody::Streaming(request) => {
+        MeshClientRequestBody::Streaming(request)
+        | MeshClientRequestBody::StreamingNativeGrpc { request, .. } => {
             let (parts, body) = request.into_parts();
             // Read before `parts.version` is rewritten for the backend: an
             // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -66033,6 +67175,10 @@ async fn proxy_to_backend_hbone_after_ready(
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
     let authorization_at = send_auth_deadline.as_ref().map(|(plan, _, _)| plan.at);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -66196,7 +67342,10 @@ async fn proxy_to_backend_hbone_after_ready(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -66978,7 +68127,8 @@ async fn proxy_to_backend_unix(
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch) = match client_request_body {
-        MeshClientRequestBody::Streaming(request) => {
+        MeshClientRequestBody::Streaming(request)
+        | MeshClientRequestBody::StreamingNativeGrpc { request, .. } => {
             let (parts, body) = request.into_parts();
             // Read before `parts.version` is rewritten for the backend: an
             // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -67190,6 +68340,10 @@ async fn proxy_to_backend_unix(
     };
     let send_bound = compose_dispatch_phase_auth_bound(read_deadline, send_auth_deadline.as_ref());
     let handoff_bound = compose_backend_handoff_bound(None, send_bound);
+    // Every exit from this loop that is not the backend's own response
+    // releases an unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), ctx);
     let (response, checkout) = loop {
         // Fail closed BEFORE the handoff (GHSA-xcg4-wj3x-gjj2):
         // `try_send_request` enqueues synchronously, before the bounded
@@ -67350,7 +68504,10 @@ async fn proxy_to_backend_unix(
             );
         };
         match send_result {
-            Ok(response) => break (response, lease),
+            Ok(response) => {
+                unpumped_upload_release.defuse();
+                break (response, lease);
+            }
             Err(mut try_err) => {
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
@@ -68709,9 +69866,19 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     // A streaming upload with NO pump records its client-upload stall
     // evidence here instead; see `attach_unpumped_upload_wait`.
     let mut unpumped_upload_wait: Option<Arc<upload_pump::UnpumpedUploadWait>> = None;
+    let mut framing_invalid: Option<Arc<grpc_proxy::GrpcRequestFramingSignal>> = None;
     let (mut parts, body, mut upload_pump, client_fault_latch, pipe_write_timeout) =
         match client_request_body {
-            MeshClientRequestBody::Streaming(request) => {
+            streaming @ (MeshClientRequestBody::Streaming(_)
+            | MeshClientRequestBody::StreamingNativeGrpc { .. }) => {
+                let (request, native_grpc_prefix) = match streaming {
+                    MeshClientRequestBody::Streaming(request) => (request, None),
+                    MeshClientRequestBody::StreamingNativeGrpc {
+                        request,
+                        prefix_options,
+                    } => (request, Some(prefix_options)),
+                    MeshClientRequestBody::Replayable { .. } => unreachable!(),
+                };
                 let (parts, body) = request.into_parts();
                 // Read before `parts.version` is rewritten for the backend: an
                 // HTTP/2 client's upload EOF must be its own END_STREAM (issue
@@ -68748,14 +69915,6 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 } else {
                     0
                 };
-                let pipe_write_timeout = (upload_auth.is_none()
-                    && proxy.backend_write_timeout_ms > 0
-                    && !http_body::Body::is_end_stream(&body))
-                .then(|| {
-                    hyper::ext::Http2BodyWriteTimeout::new(Duration::from_millis(
-                        proxy.backend_write_timeout_ms,
-                    ))
-                });
                 // An unpumped adapter reads the client body itself, so it records
                 // why that body failed (issue #6776); a pump records it instead.
                 let client_fault_latch =
@@ -68770,20 +69929,55 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     pumped_write_timeout_ms,
                 );
                 unpumped_upload_wait = wait;
-                let grpc_tap =
-                    crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
-                let body = match grpc_tap {
-                    Some(tap) => body.with_grpc_message_tap(tap),
-                    None => body,
-                };
                 let body = match mesh_upload_end.as_ref() {
                     Some(signal) => body
                         .with_upload_end_guard(grpc_proxy::UploadEndGuard::new(Arc::clone(signal))),
                     None => body,
                 };
+                let grpc_tap =
+                    crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
+                let body = match native_grpc_prefix {
+                    Some(prefix_options) => {
+                        let (framing_guard, framing_signal) = if prefix_options.enforce_framing {
+                            let (guard, signal) =
+                                grpc_proxy::GrpcStreamingFrameGuard::new(request_body_limit);
+                            (Some(guard), Some(signal))
+                        } else {
+                            (None, None)
+                        };
+                        framing_invalid = framing_signal;
+                        let body = body::NativeGrpcStreamingBody::new(
+                            body,
+                            prefix_options.prefix,
+                            prefix_options.trailers,
+                            framing_guard,
+                            max_request_body_size,
+                            Arc::clone(ctx_bytes_sent_observed),
+                            Arc::clone(&body_size_exceeded),
+                            request_ctx.request_trailer_credential_header_names(),
+                            grpc_tap,
+                        );
+                        mesh_mtls_pool::MeshMtlsRequestBody::StreamingNativeGrpc(Box::new(body))
+                    }
+                    None => {
+                        let body = match grpc_tap {
+                            Some(tap) => body.with_grpc_message_tap(tap),
+                            None => body,
+                        };
+                        mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body)
+                    }
+                };
+                let pipe_write_timeout = (upload_auth.is_none()
+                    && proxy.backend_write_timeout_ms > 0
+                    && !http_body::Body::is_end_stream(&body))
+                .then(|| {
+                    hyper::ext::Http2BodyWriteTimeout::new(Duration::from_millis(
+                        proxy.backend_write_timeout_ms,
+                    ))
+                });
                 (
                     parts,
-                    mesh_mtls_pool::MeshMtlsRequestBody::Streaming(body),
+                    body,
                     upload_pump,
                     client_fault_latch,
                     pipe_write_timeout,
@@ -68979,6 +70173,10 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         response.request_on_wire = false;
         return (response, None, None);
     }
+    // Every exit below that is not the backend's own response releases an
+    // unpumped streaming upload (issue #8062).
+    let mut unpumped_upload_release =
+        upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
         Ok(fut) => fut,
         Err(err) => {
@@ -69060,6 +70258,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         match bounded {
             Ok(Ok(result)) => Some(result),
             Ok(Err(_)) => {
+                if framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid())
+                {
+                    return (
+                        mesh_grpc_invalid_request_framing_response(resolved_ip),
+                        None,
+                        None,
+                    );
+                }
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
                         mesh_mtls_request_body_too_large_response(
@@ -69166,6 +70374,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         if let Some(pump) = upload_pump.take() {
             pump.cancel_and_join().await;
         }
+        if framing_invalid
+            .as_ref()
+            .is_some_and(|signal| signal.is_invalid())
+        {
+            return (
+                mesh_grpc_invalid_request_framing_response(resolved_ip),
+                None,
+                None,
+            );
+        }
         if body_size_exceeded.load(Ordering::Acquire) {
             return (
                 mesh_mtls_request_body_too_large_response(
@@ -69197,9 +70415,22 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             None,
         );
     };
-    let response = match send_result {
-        Ok(response) => response,
+    let mut response = match send_result {
+        Ok(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         Err(err) => {
+            if framing_invalid
+                .as_ref()
+                .is_some_and(|signal| signal.is_invalid())
+            {
+                return (
+                    mesh_grpc_invalid_request_framing_response(resolved_ip),
+                    None,
+                    None,
+                );
+            }
             if body_size_exceeded.load(Ordering::Acquire) {
                 return (
                     mesh_mtls_request_body_too_large_response(
@@ -69313,6 +70544,17 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
         }
     };
 
+    if framing_invalid
+        .as_ref()
+        .is_some_and(|signal| signal.is_invalid())
+    {
+        return (
+            mesh_grpc_invalid_request_framing_response(resolved_ip),
+            None,
+            None,
+        );
+    }
+
     let status = response.status().as_u16();
     let mut resp_headers = HashMap::with_capacity(response.headers().keys_len());
     collect_hyper_response_headers(response.headers(), &mut resp_headers);
@@ -69391,6 +70633,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     }
 
     if stream_response {
+        if let Some(signal) = framing_invalid {
+            response.extensions_mut().insert(signal);
+        }
         (
             retry::BackendResponse {
                 status_code: status,
@@ -69506,6 +70751,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 );
             }
             Err(HyperBodyCollectError::Read(err)) => {
+                if framing_invalid
+                    .as_ref()
+                    .is_some_and(|signal| signal.is_invalid())
+                {
+                    return (
+                        mesh_grpc_invalid_request_framing_response(resolved_ip),
+                        None,
+                        None,
+                    );
+                }
                 if body_size_exceeded.load(Ordering::Acquire) {
                     return (
                         mesh_mtls_request_body_too_large_response(
@@ -69944,6 +71199,11 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
+            if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -70172,6 +71432,14 @@ async fn proxy_to_backend_http2(
             None,
         );
     }
+    // Every exit below that is not the backend's own response records the
+    // released upload (issue #8062). The cancel channel already resets it;
+    // the guard makes the HTTP/1.1 frontend close the connection.
+    let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
+        unpumped_upload_wait.as_ref(),
+        passthrough_upload_latch.as_ref(),
+        ctx,
+    );
     // Send to backend with read timeout (0 = no timeout)
     let h2_send_fut = sender.send_request(backend_req);
     let request_body_too_large = || {
@@ -70423,7 +71691,10 @@ async fn proxy_to_backend_http2(
     // downstream, and the authoritative 413 still wins over a transport
     // classification.
     let response = match response {
-        Some(response) => response,
+        Some(response) => {
+            unpumped_upload_release.defuse();
+            response
+        }
         None => {
             debug_assert!(header_write_watermark_expired);
             if let Some(cancel_tx) = body_cancel_tx.take() {
@@ -70964,7 +72235,7 @@ fn build_http3_backend_headers(
                         Some("https"),
                     )
                 };
-                if let Ok(hv) = host_value.parse::<hyper::header::HeaderValue>() {
+                if let Ok(hv) = crate::util::http_headers::header_value_from_text(&host_value) {
                     http3_headers.push((hyper::header::HOST, hv));
                 }
             }
@@ -70988,7 +72259,10 @@ fn build_http3_backend_headers(
             }
             n if n.starts_with(':') => continue,
             _ => {
-                if let (Ok(header_name), Ok(header_value)) = (name.parse(), value.parse()) {
+                if let (Ok(header_name), Ok(header_value)) = (
+                    name.parse::<hyper::header::HeaderName>(),
+                    crate::util::http_headers::header_value_from_text(value),
+                ) {
                     http3_headers.push((header_name, header_value));
                 } else {
                     debug!("Skipping invalid HTTP/3 header: {}={}", name, value);
@@ -71005,7 +72279,7 @@ fn build_http3_backend_headers(
     if !host_sent {
         let outbound_host =
             outbound_host_header_value(ctx.effective_host, ctx.effective_port, Some("https"));
-        if let Ok(hv) = outbound_host.parse::<hyper::header::HeaderValue>() {
+        if let Ok(hv) = crate::util::http_headers::header_value_from_text(&outbound_host) {
             http3_headers.push((hyper::header::HOST, hv));
         }
     }
@@ -71022,7 +72296,7 @@ fn build_http3_backend_headers(
         ctx.xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(v) = xff.parse() {
+    if let Ok(v) = crate::util::http_headers::header_value_from_text(&xff) {
         http3_headers.push((hyper::header::HeaderName::from_static("x-forwarded-for"), v));
     }
     let proto = if ctx.request_is_secure {
@@ -71037,7 +72311,7 @@ fn build_http3_backend_headers(
         ));
     }
     if let Some(host) = original_host_header
-        && let Ok(v) = host.parse()
+        && let Ok(v) = crate::util::http_headers::header_value_from_text(host)
     {
         http3_headers.push((
             hyper::header::HeaderName::from_static("x-forwarded-host"),
@@ -71045,13 +72319,13 @@ fn build_http3_backend_headers(
         ));
     }
     if let Some(via) = via_header_for_inbound_version(state, ctx.inbound_version)
-        && let Ok(v) = via.parse()
+        && let Ok(v) = crate::util::http_headers::header_value_from_text(via)
     {
         http3_headers.push((hyper::header::HeaderName::from_static("via"), v));
     }
     if state.add_forwarded_header {
         let fwd = build_forwarded_value(ctx.client_ip, proto, original_host_header);
-        if let Ok(v) = fwd.parse() {
+        if let Ok(v) = crate::util::http_headers::header_value_from_text(&fwd) {
             http3_headers.push((hyper::header::HeaderName::from_static("forwarded"), v));
         }
     }
@@ -71472,22 +72746,34 @@ async fn proxy_to_backend_http3(
                             // `retry_on_connect_failure` for those cases.
                             // Trust the pool's typed signal.
                             let (error_kind, error_class) = classify_h3_pool_error(&e);
-                            // A gateway-side egress denial (DispatchPolicyRejected)
-                            // dialed no backend — override the pre-wire signal to
-                            // keep it non-retryable + backend-health-neutral.
-                            let is_conn_error = !e.request_on_wire()
+                            // A gateway-side egress denial (DispatchPolicyRejected) or an
+                            // oversized request header section (RequestHeaderTooLarge) is
+                            // not a backend connect failure — override the pre-wire signal
+                            // so it stays non-retryable and backend-health-neutral.
+                            let is_conn_error = e.connection_error()
                                 && !matches!(
                                     error_class,
                                     retry::ErrorClass::DispatchPolicyRejected
+                                        | retry::ErrorClass::RequestHeaderTooLarge
                                 );
                             record_port_exhaustion_if_class(&state.overload, error_class);
-                            error!(
-                                proxy_id = %proxy.id,
-                                backend_url = %strip_query_params(backend_url),
-                                error_kind = error_kind,
-                                error = %e,
-                                "HTTP/3 backend streaming request failed"
-                            );
+                            if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                                debug!(
+                                    proxy_id = %proxy.id,
+                                    backend_url = %strip_query_params(backend_url),
+                                    error_kind = error_kind,
+                                    error = %e,
+                                    "HTTP/3 backend streaming request refused: request header section too large"
+                                );
+                            } else {
+                                error!(
+                                    proxy_id = %proxy.id,
+                                    backend_url = %strip_query_params(backend_url),
+                                    error_kind = error_kind,
+                                    error = %e,
+                                    "HTTP/3 backend streaming request failed"
+                                );
+                            }
                             (
                                 h3_pool_failure_backend_response(
                                     error_class,
@@ -71834,21 +73120,34 @@ async fn proxy_to_backend_http3(
                 // streaming-incoming-body branch above for why we drop
                 // the error-class contribution here.
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend streaming request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming request failed"
+                    );
+                }
                 (
                     h3_pool_failure_backend_response(
                         error_class,
@@ -71992,21 +73291,34 @@ async fn proxy_to_backend_http3(
                 // Trust the pool's body-on-wire signal — see the streaming
                 // H3 branch above for why we drop the class contribution.
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend request failed"
+                    );
+                }
                 (
                     h3_pool_failure_backend_response(
                         error_class,
@@ -72295,13 +73607,19 @@ fn classify_h3_pool_error(
     e: &crate::http3::client::H3PoolError,
 ) -> (&'static str, retry::ErrorClass) {
     // A DnsCacheResolver egress-policy denial (hostname resolving/rebinding to a
-    // blocked IP) surfaces in the pool error message as "...denied by backend
-    // egress policy...". Classify it as the non-retryable, health-neutral
+    // blocked IP) carries the typed `dns::EgressPolicyDenied` marker in the pool
+    // error's chain. Classify it as the non-retryable, health-neutral
     // DispatchPolicyRejected — the dispatch sites pair this with a
     // `request_on_wire`-based `is_conn_error` override so it is neither retried
-    // nor charged to backend health (no backend was dialed).
-    if format!("{e:?}").contains("egress policy") {
+    // nor charged to backend health (no backend was dialed). The marker is a
+    // type: the error's text can carry a backend's QUIC CONNECTION_CLOSE reason
+    // and must not be able to claim this class (issue #7811).
+    if crate::dns::error_chain_is_egress_policy_denial(e.as_ref()) {
         let class = retry::ErrorClass::DispatchPolicyRejected;
+        return (retry::error_class_log_kind(class), class);
+    }
+    if e.is_request_header_section_too_large() {
+        let class = retry::ErrorClass::RequestHeaderTooLarge;
         return (retry::error_class_log_kind(class), class);
     }
     if e.is_graceful_close() {
@@ -72675,22 +73993,36 @@ pub(crate) async fn proxy_to_backend_http3_retry(
                     return h3_read_timeout_backend_response(resolved_ip);
                 }
                 let (error_kind, error_class) = classify_h3_pool_error(&e);
-                // A gateway-side egress denial (DispatchPolicyRejected) dialed no
-                // backend, so override the pool's pre-wire signal to keep it
-                // non-retryable + backend-health-neutral. This is the ONE class
-                // safe to AND with the typed `request_on_wire` signal — it is a
-                // gateway rejection, not a transport class that could disagree.
-                let is_conn_error = !e.request_on_wire()
-                    && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+                // A gateway-side egress denial (DispatchPolicyRejected) or an
+                // oversized request header section (RequestHeaderTooLarge) is
+                // not a backend connect failure — keep it non-retryable and
+                // backend-health-neutral.
+                let is_conn_error = e.connection_error()
+                    && !matches!(
+                        error_class,
+                        retry::ErrorClass::DispatchPolicyRejected
+                            | retry::ErrorClass::RequestHeaderTooLarge
+                    );
                 record_port_exhaustion_if_class(&state.overload, error_class);
-                error!(
-                    proxy_id = %proxy.id,
-                    backend_url = %strip_query_params(backend_url),
-                    target = %format!("{}:{}", effective_host, effective_port),
-                    error_kind = error_kind,
-                    error = %e,
-                    "HTTP/3 backend streaming retry request failed"
-                );
+                if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                    debug!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        target = %format!("{}:{}", effective_host, effective_port),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming retry request refused: request header section too large"
+                    );
+                } else {
+                    error!(
+                        proxy_id = %proxy.id,
+                        backend_url = %strip_query_params(backend_url),
+                        target = %format!("{}:{}", effective_host, effective_port),
+                        error_kind = error_kind,
+                        error = %e,
+                        "HTTP/3 backend streaming retry request failed"
+                    );
+                }
                 h3_pool_failure_backend_response(
                     error_class,
                     is_conn_error,
@@ -72831,20 +74163,36 @@ pub(crate) async fn proxy_to_backend_http3_retry(
             // Trust the pool's body-on-wire signal — see the streaming
             // H3 branch above for why we drop the class contribution.
             let (error_kind, error_class) = classify_h3_pool_error(&e);
-            // …except a gateway-side egress denial (DispatchPolicyRejected) dialed
-            // no backend, so keep it non-retryable + backend-health-neutral even
-            // on the retry path (matches the other H3 dispatch sites).
-            let is_conn_error = !e.request_on_wire()
-                && !matches!(error_class, retry::ErrorClass::DispatchPolicyRejected);
+            // …except a gateway-side egress denial (DispatchPolicyRejected) or
+            // an oversized request header section (RequestHeaderTooLarge) is
+            // not a backend connect failure, so keep it non-retryable and
+            // backend-health-neutral even on the retry path.
+            let is_conn_error = e.connection_error()
+                && !matches!(
+                    error_class,
+                    retry::ErrorClass::DispatchPolicyRejected
+                        | retry::ErrorClass::RequestHeaderTooLarge
+                );
             record_port_exhaustion_if_class(&state.overload, error_class);
-            error!(
-                proxy_id = %proxy.id,
-                backend_url = %strip_query_params(backend_url),
-                target = %format!("{}:{}", effective_host, effective_port),
-                error_kind = error_kind,
-                error = %e,
-                "HTTP/3 backend retry request failed"
-            );
+            if error_class == retry::ErrorClass::RequestHeaderTooLarge {
+                debug!(
+                    proxy_id = %proxy.id,
+                    backend_url = %strip_query_params(backend_url),
+                    target = %format!("{}:{}", effective_host, effective_port),
+                    error_kind = error_kind,
+                    error = %e,
+                    "HTTP/3 backend retry request refused: request header section too large"
+                );
+            } else {
+                error!(
+                    proxy_id = %proxy.id,
+                    backend_url = %strip_query_params(backend_url),
+                    target = %format!("{}:{}", effective_host, effective_port),
+                    error_kind = error_kind,
+                    error = %e,
+                    "HTTP/3 backend retry request failed"
+                );
+            }
             h3_pool_failure_backend_response(
                 error_class,
                 is_conn_error,
@@ -77212,6 +78560,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut backend_start,
             &BackendAttemptHandoff::default(),
+            None,
         )
         .await;
 
@@ -77280,6 +78629,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                None,
             )
             .await;
             let resp = match dispatch {
@@ -77406,6 +78756,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                None,
             )
             .await;
             let resp = match dispatch {
@@ -77584,6 +78935,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut std::time::Instant::now(),
             &BackendAttemptHandoff::default(),
+            None,
         )
         .await;
         let initial_response = match initial {
@@ -80206,6 +81558,7 @@ mod tests {
         for class in [
             retry::ErrorClass::ClientDisconnect,
             retry::ErrorClass::RequestBodyTooLarge,
+            retry::ErrorClass::RequestHeaderTooLarge,
             retry::ErrorClass::ResponseBodyTooLarge,
             retry::ErrorClass::GracefulRemoteClose,
             retry::ErrorClass::ReadWriteTimeout,
@@ -80343,6 +81696,62 @@ mod tests {
     }
 
     #[test]
+    fn classify_h3_pool_error_short_circuits_on_request_header_section_too_large() {
+        let e = crate::http3::client::H3PoolError::request_header_section_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(!e.request_on_wire());
+        assert!(!e.connection_error());
+        let (kind, class) = super::classify_h3_pool_error(&e);
+        assert_eq!(class, retry::ErrorClass::RequestHeaderTooLarge);
+        assert_eq!(kind, "request_header_too_large");
+        assert!(
+            !super::is_h3_transport_error_class(class),
+            "oversized request header section must not trigger mark_h3_unsupported"
+        );
+        let resp = super::h3_pool_failure_backend_response(
+            class,
+            e.connection_error(),
+            e.request_on_wire(),
+            None,
+        );
+        assert_eq!(resp.status_code, 431);
+        assert!(!resp.connection_error);
+        assert!(!resp.request_on_wire);
+        assert_eq!(
+            resp.error_class,
+            Some(retry::ErrorClass::RequestHeaderTooLarge)
+        );
+    }
+
+    #[test]
+    fn classify_h3_pool_error_short_circuits_on_request_trailers_too_large() {
+        let e = crate::http3::client::H3PoolError::request_trailers_too_large_for_test();
+        assert!(e.is_request_header_section_too_large());
+        assert!(e.request_on_wire());
+        assert!(!e.connection_error());
+        let (kind, class) = super::classify_h3_pool_error(&e);
+        assert_eq!(class, retry::ErrorClass::RequestHeaderTooLarge);
+        assert_eq!(kind, "request_header_too_large");
+        assert!(
+            !super::is_h3_transport_error_class(class),
+            "oversized request trailers must not trigger mark_h3_unsupported"
+        );
+        let resp = super::h3_pool_failure_backend_response(
+            class,
+            e.connection_error(),
+            e.request_on_wire(),
+            None,
+        );
+        assert_eq!(resp.status_code, 431);
+        assert!(!resp.connection_error);
+        assert!(resp.request_on_wire);
+        assert_eq!(
+            resp.error_class,
+            Some(retry::ErrorClass::RequestHeaderTooLarge)
+        );
+    }
+
+    #[test]
     fn h3_read_timeout_backend_response_maps_to_504_backend_timeout() {
         // The H3 read-timeout arms must produce the same client-visible
         // outcome as the direct-H2 / HBONE / sidecar-mTLS read-timeout arms:
@@ -80439,6 +81848,7 @@ mod tests {
             retry::ErrorClass::ReadWriteTimeout,
             retry::ErrorClass::ClientDisconnect,
             retry::ErrorClass::RequestBodyTooLarge,
+            retry::ErrorClass::RequestHeaderTooLarge,
             retry::ErrorClass::ResponseBodyTooLarge,
             retry::ErrorClass::GracefulRemoteClose,
             retry::ErrorClass::DispatchPolicyRejected,

@@ -112,6 +112,10 @@ use crate::proxy::headers::{
     is_backend_response_strip_header, is_forbidden_backend_request_trailer_name,
     parse_connection_listed_from_str_map,
 };
+use crate::proxy::response_buffer_budget::{
+    self as response_budget, BudgetRef, DecodeChargeHold, ResponseBufferReservation,
+    hand_off_replacement_decode_charge,
+};
 use crate::util::unknown_keys::reject_unknown_keys;
 
 use super::{
@@ -393,6 +397,19 @@ fn binary_frames_are_complete(data: &[u8], trailer_frame_allowed: bool) -> bool 
     frames > 0
 }
 
+/// [`binary_frames_are_complete`] with a trailer frame allowed, for the
+/// text-mode parity test in `_test_support`.
+#[doc(hidden)]
+pub(crate) fn grpc_web_binary_frames_are_complete_for_test(data: &[u8]) -> bool {
+    binary_frames_are_complete(data, true)
+}
+
+/// The incremental text-mode frame check, for the same parity test.
+#[doc(hidden)]
+pub(crate) fn grpc_web_text_frames_are_complete_for_test(data: &[u8]) -> bool {
+    bytes_are_grpc_web_text_frames(data)
+}
+
 /// Validate the complete backend-bound gRPC-Web request envelope.
 ///
 /// Request bodies may contain one or more native gRPC DATA frames. By the time
@@ -484,6 +501,30 @@ fn grpc_encoding_allows_compressed_frames(headers: &HashMap<String, String>) -> 
         })
 }
 
+/// The gateway-local request-inspection capacity terminal for a text body whose
+/// decode the aggregate request-decode budget could not admit: `503` /
+/// `RESOURCE_EXHAUSTED`, the same answer `compression` and `body_validator`
+/// give. Nothing is wrong with the client's bytes, so it is never a `400`.
+fn request_decode_capacity_refusal(ctx: &mut RequestContext) -> PluginResult {
+    // Typed provenance so the response finalizer publishes this fixed gateway
+    // terminal as written instead of re-deciding it.
+    ctx.mark_gateway_capacity_response_selected();
+    let mut headers = grpc_content_type_header();
+    headers.insert(
+        "grpc-status".to_string(),
+        response_budget::REQUEST_DECODE_OVERLOAD_GRPC_STATUS.to_string(),
+    );
+    headers.insert(
+        "grpc-message".to_string(),
+        response_budget::REQUEST_DECODE_OVERLOAD_GRPC_MESSAGE.to_string(),
+    );
+    PluginResult::Reject {
+        status_code: response_budget::REQUEST_DECODE_OVERLOAD_STATUS,
+        body: response_budget::REQUEST_DECODE_OVERLOAD_BODY.to_string(),
+        headers,
+    }
+}
+
 fn invalid_grpc_web_request(error: &str) -> PluginResult {
     // The diagnostics are gateway-authored constants, but the trailer-frame
     // failure travels through plugin-writable `ctx.metadata` before it lands
@@ -550,6 +591,10 @@ const ERR_TRAILER_TOO_MANY_ENTRIES: &str = "too many gRPC-Web request trailer en
 const ERR_TRAILER_STAGING_FAILED: &str = "failed to stage validated gRPC-Web request trailers";
 const ERR_TEXT_BODY_NOT_BASE64: &str = "gRPC-Web text request body is not valid base64";
 const ERR_TRANSLATION_STATE_INVALID: &str = "gRPC-Web translation state is missing or malformed";
+/// Latched (never sent to the client) when the request-decode budget cannot
+/// admit a text body's decoded size; the final hook answers it with the
+/// gateway's request-inspection capacity terminal, not a client `400`.
+const ERR_TEXT_DECODE_CAPACITY: &str = "gRPC-Web text request decode refused by the decode budget";
 
 /// A validated terminal trailer frame split off a gRPC-Web request body.
 pub(crate) struct RequestTrailerFrame {
@@ -856,7 +901,7 @@ fn validated_request_trailer_map(trailers: Vec<(String, String)>) -> Option<http
             return None;
         }
         let header_name = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let header_value = http::HeaderValue::from_str(&value).ok()?;
+        let header_value = crate::util::http_headers::header_value_from_text(&value).ok()?;
         map.append(header_name, header_value);
     }
     Some(map)
@@ -873,16 +918,140 @@ fn validated_request_trailer_map(trailers: Vec<(String, String)>) -> Option<http
 /// that base64-decodes to valid frames is not a JSON document a field rule could
 /// have redacted.
 ///
-/// The encoding is decoded segment-wise by [`decode_grpc_web_text_body`] because
-/// a text-mode producer may flush — and therefore pad — at frame or chunk
-/// boundaries, so in-stream `=` is valid rather than a defect.
+/// The encoding is walked segment-wise, with the same grammar as
+/// [`decode_grpc_web_text_body`], because a text-mode producer may flush — and
+/// therefore pad — at frame or chunk boundaries, so in-stream `=` is valid
+/// rather than a defect.
 ///
 /// Reachable ONLY through [`GrpcFramingRepresentation::WebText`]. A native or
 /// binary gRPC-Web response body is not base64, so base64-shaped bytes there are
 /// an unprovable representation rather than framing.
+///
+/// The check never materializes the decoded body: each base64 segment is decoded
+/// a bounded chunk at a time into a stack buffer and fed to an incremental copy
+/// of the [`binary_frames_are_complete`] grammar (issue #7811). Decoding the
+/// whole body first allocated three quarters of its size outside any buffer
+/// budget just to answer yes or no.
 fn bytes_are_grpc_web_text_frames(data: &[u8]) -> bool {
-    decode_grpc_web_text_body(data)
-        .is_some_and(|decoded| binary_frames_are_complete(&decoded, true))
+    let mut frames = IncrementalFrameGrammar::new(true);
+    let mut chunk_out = [0u8; GRPC_WEB_TEXT_VALIDATE_CHUNK / 4 * 3];
+    let walked = walk_grpc_web_text_segments(data, |segment| {
+        for chunk in segment.chunks(GRPC_WEB_TEXT_VALIDATE_CHUNK) {
+            let decoded_len = BASE64.decode_slice(chunk, &mut chunk_out).ok()?;
+            if !frames.feed(chunk_out.get(..decoded_len)?) {
+                return None;
+            }
+        }
+        Some(())
+    });
+    walked.is_some() && frames.is_complete()
+}
+
+/// Base64 characters decoded per step by [`bytes_are_grpc_web_text_frames`].
+/// A multiple of four, so every chunk but a segment's last is whole unpadded
+/// groups and decodes exactly as the same bytes would inside the segment.
+const GRPC_WEB_TEXT_VALIDATE_CHUNK: usize = 4096;
+
+/// [`binary_frames_are_complete`] over input that arrives in pieces.
+///
+/// Same grammar and verdicts: every frame needs a flag byte the mode admits and
+/// a length that the remaining bytes cover, a trailer frame must be the final
+/// byte of input, and at least one frame is required. `feed` answers `false` as
+/// soon as the bytes seen so far can no longer be a valid sequence.
+struct IncrementalFrameGrammar {
+    trailer_frame_allowed: bool,
+    header: [u8; 5],
+    header_len: usize,
+    /// Payload bytes still owed by the current frame, once its header is read.
+    payload_remaining: Option<u64>,
+    current_is_trailer: bool,
+    frames: usize,
+    /// A trailer frame completed: nothing may follow it.
+    terminated: bool,
+}
+
+impl IncrementalFrameGrammar {
+    fn new(trailer_frame_allowed: bool) -> Self {
+        Self {
+            trailer_frame_allowed,
+            header: [0; 5],
+            header_len: 0,
+            payload_remaining: None,
+            current_is_trailer: false,
+            frames: 0,
+            terminated: false,
+        }
+    }
+
+    fn feed(&mut self, mut bytes: &[u8]) -> bool {
+        while !bytes.is_empty() {
+            if self.terminated {
+                return false;
+            }
+            match self.payload_remaining {
+                Some(remaining) => {
+                    let available = bytes.len() as u64;
+                    let take = remaining.min(available);
+                    // `take <= bytes.len()`, so the conversion cannot fail.
+                    let take_usize = usize::try_from(take).unwrap_or(bytes.len());
+                    bytes = &bytes[take_usize..];
+                    let left = remaining - take;
+                    if left == 0 {
+                        self.finish_frame();
+                    } else {
+                        self.payload_remaining = Some(left);
+                    }
+                }
+                None => {
+                    let need = 5 - self.header_len;
+                    let take = need.min(bytes.len());
+                    self.header[self.header_len..self.header_len + take]
+                        .copy_from_slice(&bytes[..take]);
+                    self.header_len += take;
+                    bytes = &bytes[take..];
+                    if self.header_len < 5 {
+                        continue;
+                    }
+                    let is_trailer = match self.header[0] {
+                        GRPC_FRAME_DATA | GRPC_FRAME_DATA_COMPRESSED => false,
+                        GRPC_FRAME_TRAILER | GRPC_FRAME_TRAILER_COMPRESSED => true,
+                        _ => return false,
+                    };
+                    if is_trailer && !self.trailer_frame_allowed {
+                        return false;
+                    }
+                    let length = u32::from_be_bytes([
+                        self.header[1],
+                        self.header[2],
+                        self.header[3],
+                        self.header[4],
+                    ]);
+                    self.header_len = 0;
+                    self.current_is_trailer = is_trailer;
+                    if length == 0 {
+                        self.finish_frame();
+                    } else {
+                        self.payload_remaining = Some(u64::from(length));
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    fn finish_frame(&mut self) {
+        self.payload_remaining = None;
+        self.frames += 1;
+        if self.current_is_trailer {
+            self.terminated = true;
+        }
+    }
+
+    /// Whether the input fed so far ends exactly on a frame boundary after at
+    /// least one frame.
+    fn is_complete(&self) -> bool {
+        self.frames > 0 && self.header_len == 0 && self.payload_remaining.is_none()
+    }
 }
 
 fn is_base64_alphabet(byte: u8) -> bool {
@@ -920,6 +1089,28 @@ pub(crate) fn decode_grpc_web_text_body(data: &[u8]) -> Option<Vec<u8>> {
     // per-segment allocation — only the linear decode itself.
     let mut decoded = vec![0u8; data.len() / 4 * 3];
     let mut written = 0usize;
+    walk_grpc_web_text_segments(data, |segment| {
+        written = decode_grpc_web_text_segment(segment, &mut decoded, written)?;
+        Some(())
+    })?;
+    decoded.truncate(written);
+    Some(decoded)
+}
+
+/// Split a gRPC-Web text body into its independently padded base64 segments,
+/// calling `on_segment` with each in order, or `None` when the bytes are not a
+/// total parse (see [`decode_grpc_web_text_body`] for the grammar) or
+/// `on_segment` refuses one.
+///
+/// The structural checks run here; `on_segment` is responsible for decoding the
+/// segment and surfaces a decode failure as `None`.
+fn walk_grpc_web_text_segments(
+    data: &[u8],
+    mut on_segment: impl FnMut(&[u8]) -> Option<()>,
+) -> Option<()> {
+    if data.is_empty() || !data.len().is_multiple_of(4) {
+        return None;
+    }
     let mut segment_start = 0usize;
     let mut pos = 0usize;
     while pos < data.len() {
@@ -940,16 +1131,14 @@ pub(crate) fn decode_grpc_web_text_body(data: &[u8]) -> Option<Vec<u8>> {
         if padded {
             // Padding closes this flush. Decode it on its own so the next group,
             // if any, is read as a fresh segment rather than as trailing garbage.
-            written =
-                decode_grpc_web_text_segment(&data[segment_start..pos], &mut decoded, written)?;
+            on_segment(&data[segment_start..pos])?;
             segment_start = pos;
         }
     }
     if segment_start < data.len() {
-        written = decode_grpc_web_text_segment(&data[segment_start..], &mut decoded, written)?;
+        on_segment(&data[segment_start..])?;
     }
-    decoded.truncate(written);
-    Some(decoded)
+    Some(())
 }
 
 /// Decode one base64 segment into `output[written..]`, returning the new
@@ -985,9 +1174,11 @@ struct TrailerFrameProvenance<'a> {
 }
 
 pub struct GrpcWebPlugin {
-    /// Process-unique id for this constructed instance. Folded into namespaced
-    /// metadata keys and the request-scoped translation owner marker so two
-    /// co-located instances never share staging or suppress each other.
+    /// Process-unique id for this constructed instance. Stored in typed request
+    /// state (`PluginRequestState::grpc_web_owner_instance_id`) for ownership
+    /// checks and folded into namespaced metadata keys so two co-located
+    /// instances never share staging or suppress each other.
+    instance_id: u64,
     instance_id_str: String,
     /// `grpc_web.instance.{id}.mode` — per-instance copy of the claimed mode.
     instance_mode_key: String,
@@ -997,6 +1188,10 @@ pub struct GrpcWebPlugin {
     instance_native_ct_key: String,
     expose_headers: Vec<String>,
     expose_headers_value: String,
+    /// Budget the text-mode request decode is charged to before it allocates.
+    /// Production binds the process-global request-decode budget; tests bind
+    /// an isolated one.
+    request_decode_budget: BudgetRef<'static>,
 }
 
 impl GrpcWebPlugin {
@@ -1026,18 +1221,27 @@ impl GrpcWebPlugin {
         let instance_native_ct_key = format!("{INSTANCE_META_PREFIX}{instance_id}.native_ct");
 
         Ok(Self {
+            instance_id,
             instance_id_str,
             instance_mode_key,
             instance_native_ct_key,
             expose_headers,
             expose_headers_value,
+            request_decode_budget: BudgetRef::request_decode(),
         })
     }
 
+    /// Charge this instance's text-mode request decode to `budget` instead of
+    /// the process-global request-decode budget. Test-only binding.
+    #[doc(hidden)]
+    pub(crate) fn bind_request_decode_budget_for_test(&mut self, budget: BudgetRef<'static>) {
+        self.request_decode_budget = budget;
+    }
+
     fn is_translation_owner(&self, ctx: &RequestContext) -> bool {
-        ctx.metadata
-            .get(META_GRPC_WEB_OWNER)
-            .is_some_and(|owner| owner == &self.instance_id_str)
+        ctx.plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+            == Some(self.instance_id)
     }
 
     /// Mode for the owned translation. Both the namespaced owner value and the
@@ -1123,15 +1327,15 @@ impl GrpcWebPlugin {
         response_headers: &HashMap<String, String>,
         provenance: TrailerFrameProvenance,
         ceiling: usize,
-    ) -> crate::plugins::BoundedResponseBodyConstruction {
+    ) -> (crate::plugins::BoundedResponseBodyConstruction, Option<u32>) {
         use crate::plugins::BoundedResponseBodyConstruction;
 
         // Only transform if response content-type is gRPC-Web (set by after_proxy)
         let Some(ct) = response_headers.get("content-type") else {
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         };
         if !is_grpc_web_content_type(ct) {
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         }
 
         let is_text = is_grpc_web_text(ct);
@@ -1146,7 +1350,7 @@ impl GrpcWebPlugin {
                 instance = %self.instance_id_str,
                 "Refusing gRPC-Web translation: backend body carries a trailer frame"
             );
-            return BoundedResponseBodyConstruction::Unchanged;
+            return (BoundedResponseBodyConstruction::Unchanged, None);
         }
 
         // Build the gRPC-Web response:
@@ -1181,7 +1385,7 @@ impl GrpcWebPlugin {
             .checked_sub(body.len())
             .and_then(|room| room.checked_sub(GRPC_FRAME_HEADER_BYTES))
         else {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         };
         // Select, order, and resolve the trailer fields once; the counting and
         // writing passes both replay this plan, so they emit identical bytes
@@ -1193,13 +1397,14 @@ impl GrpcWebPlugin {
             provenance.shadowed_trailers,
             provenance.policy_state,
         );
+        let emitted_grpc_status = trailer_plan.emitted_grpc_status();
         let mut counted = CountingTrailerPayloadSink::with_ceiling(payload_ceiling);
         if !trailer_plan.write(&mut counted) {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         }
         let payload_len_usize = counted.len;
         let Some(payload_len) = u32::try_from(payload_len_usize).ok() else {
-            return BoundedResponseBodyConstruction::CapacityRefused;
+            return (BoundedResponseBodyConstruction::CapacityRefused, None);
         };
         let mut frame_header = [0u8; GRPC_FRAME_HEADER_BYTES];
         frame_header[0] = GRPC_FRAME_TRAILER;
@@ -1217,26 +1422,26 @@ impl GrpcWebPlugin {
                 use std::io::Write;
                 let mut encoder = base64::write::EncoderWriter::new(&mut output, &engine);
                 if encoder.write_all(body).is_err() || encoder.write_all(&frame_header).is_err() {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
                 if !trailer_plan.write(&mut WriterTrailerPayloadSink(&mut encoder)) {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
                 if encoder.finish().is_err() {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
             }
             let Some(encoded) = output.finish() else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             // Padded standard base64 is a pure function of the preimage length,
             // so this proves the writing pass emitted exactly the payload the
             // counting pass declared in the frame header.
             let Some(expected_len) = binary_len.div_ceil(3).checked_mul(4) else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             if encoded.len() != expected_len {
-                return BoundedResponseBodyConstruction::Unchanged;
+                return (BoundedResponseBodyConstruction::Unchanged, None);
             }
             debug!(
                 plugin = "grpc_web",
@@ -1245,21 +1450,24 @@ impl GrpcWebPlugin {
                 encoded_len = encoded.len(),
                 "Base64-encoded gRPC-Web text response body"
             );
-            BoundedResponseBodyConstruction::Replaced(encoded)
+            (
+                BoundedResponseBodyConstruction::Replaced(encoded),
+                Some(emitted_grpc_status),
+            )
         } else {
             for segment in [body, &frame_header[..]] {
                 if !output.push(segment) {
-                    return BoundedResponseBodyConstruction::CapacityRefused;
+                    return (BoundedResponseBodyConstruction::CapacityRefused, None);
                 }
             }
             if !trailer_plan.write(&mut output) {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             }
             if output.len() != binary_len {
-                return BoundedResponseBodyConstruction::Unchanged;
+                return (BoundedResponseBodyConstruction::Unchanged, None);
             }
             let Some(framed) = output.finish() else {
-                return BoundedResponseBodyConstruction::CapacityRefused;
+                return (BoundedResponseBodyConstruction::CapacityRefused, None);
             };
             debug!(
                 plugin = "grpc_web",
@@ -1267,7 +1475,10 @@ impl GrpcWebPlugin {
                 body_len = framed.len(),
                 "Built gRPC-Web binary response with trailer frame"
             );
-            BoundedResponseBodyConstruction::Replaced(framed)
+            (
+                BoundedResponseBodyConstruction::Replaced(framed),
+                Some(emitted_grpc_status),
+            )
         }
     }
 }
@@ -2033,25 +2244,29 @@ pub(crate) fn response_entity_is_unframed_backend_error(ctx: &RequestContext) ->
 }
 
 /// True when the `grpc_web` plugin translated this request from gRPC-Web to
-/// native gRPC framing. The marker is stamped only by `on_request_received`
-/// after verifying the ORIGINAL client content-type is `application/grpc-web*`
-/// (the spoofable inbound `x-grpc-web-mode` header is stripped there first),
-/// so a client cannot inject it.
+/// native gRPC framing.
+///
+/// Backed by the typed [`request_was_translated`] plugin-state flag stamped
+/// when `on_request_received` claims translation ownership (never the
+/// plugin-writable `ctx.metadata["grpc_web_mode"]` key, which is kept only as
+/// an informational value for logging; #7811).
 ///
 /// Dispatch paths use this to tell a translated gRPC-Web request apart from
 /// native gRPC: by dispatch time both carry `content-type: application/grpc`
-/// (rewritten in `before_proxy`), but a translated response must convert the
-/// backend's terminal trailers (`grpc-status` / `grpc-message`) into one
-/// gRPC-Web body frame while native gRPC relays them on the wire.
+/// (rewritten in `on_request_received` / `before_proxy`), but a translated
+/// response must convert the backend's terminal trailers (`grpc-status` /
+/// `grpc-message`) into one gRPC-Web body frame while native gRPC relays them
+/// on the wire.
 pub fn request_is_grpc_web_translated(ctx: &RequestContext) -> bool {
-    ctx.metadata.contains_key(META_GRPC_WEB_MODE)
+    request_was_translated(ctx)
 }
 
-/// Whether the translation owner's own `before_proxy` rewrote THIS request to
-/// native gRPC. Typed request state, never metadata: the gateway-assertion
-/// boundary (`proxy::enforce_route_owned_request_assertions`) and the
-/// relabel refusal trust only this, not the mere presence of a translator on
-/// the route.
+/// Whether the `grpc_web` translation owner claimed and translated THIS request
+/// to native gRPC. Typed request state, never metadata: stamped in
+/// `on_request_received` when translation ownership is claimed (and kept in
+/// `before_proxy`), so every runtime gate — assertion-route refusals, request
+/// buffering, trailer handling, and H3 flavor promotion — trusts only typed
+/// state rather than plugin-writable metadata (#7811).
 pub(crate) fn request_was_translated(ctx: &RequestContext) -> bool {
     ctx.plugin_state()
         .is_some_and(|state| state.grpc_web_translated)
@@ -2162,13 +2377,13 @@ pub(crate) fn client_uses_grpc_web(ctx: &RequestContext) -> bool {
 /// The ordering is load-bearing, and it is about WHEN the representation gate
 /// runs relative to this plugin's own re-encoding:
 ///
-/// * A **translated** gRPC-Web request (`META_GRPC_WEB_MODE` present) reached the
+/// * A **translated** gRPC-Web request ([`request_was_translated`] true) reached the
 ///   backend as `application/grpc`, so the backend answered in NATIVE framing.
 ///   This plugin appends the trailer frame and base64-encodes in
 ///   `transform_response_body` — plugin phase 9, AFTER the gate — so at gate time
 ///   the bytes are still native, in text mode exactly as in binary mode.
 /// * A **retained-only** gRPC-Web request (`META_GRPC_WEB_ORIGINAL_CT` without
-///   the mode marker) is the pass-through deployment that intentionally omits
+///   typed translation state) is the pass-through deployment that intentionally omits
 ///   this plugin's translation: the backend saw the client's own gRPC-Web type
 ///   and answered in that representation, so the retained type — text or binary
 ///   — is the grammar of the bytes the gate is looking at.
@@ -2669,13 +2884,13 @@ pub(crate) fn build_streaming_trailer_data(
     http_status: u16,
     text_mode: bool,
 ) -> (Bytes, u32) {
-    // The recorded status is the one the frame carries: the same plan, the
-    // same per-occurrence value checks (#7811). A looser parse here let a
-    // backend's `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13
-    // while the client received 0.
-    let grpc_status =
-        TrailerFramePlan::new(trailers, Some(http_status), None, None, None).emitted_grpc_status();
-    let frame = build_trailer_frame(trailers, Some(http_status));
+    // Derive both the emitted frame bytes and the recorded status from one
+    // `TrailerFramePlan` (#7811). A looser parse here let a backend's
+    // `grpc-status: \t13` / `grpc-status: 0` pair be logged as 13 while the
+    // client received 0.
+    let plan = TrailerFramePlan::new(trailers, Some(http_status), None, None, None);
+    let grpc_status = plan.emitted_grpc_status();
+    let frame = encode_trailer_frame_from_plan(&plan);
     let data = if text_mode {
         Bytes::from(BASE64.encode(frame))
     } else {
@@ -3775,6 +3990,25 @@ pub(crate) fn passthrough_body_trailer_status(
     observer.outcome()
 }
 
+/// The terminal status the final trailer frame of a complete gRPC-Web body
+/// names, read in the framing its own `content-type` declares, whether the
+/// exchange is pass-through or translated. `None` when the headers do not
+/// declare gRPC-Web or the body has no final trailer frame naming a status.
+pub(crate) fn grpc_web_body_trailer_status(
+    response_headers: &HashMap<String, String>,
+    body: &[u8],
+) -> Option<PassthroughGrpcStatus> {
+    let content_type = response_headers.get("content-type")?;
+    if !is_grpc_web_content_type(content_type) {
+        return None;
+    }
+    let mut observer =
+        PassthroughFraming::from_response(is_grpc_web_text(content_type), response_headers)
+            .observer();
+    observer.push(body);
+    observer.outcome()
+}
+
 /// Record the authoritative response message count for a complete, buffered
 /// backend body, when the transaction observes gRPC messages.
 ///
@@ -4318,6 +4552,19 @@ impl<W: std::io::Write> TrailerPayloadSink for WriterTrailerPayloadSink<'_, W> {
 /// big-endian message length.
 const GRPC_FRAME_HEADER_BYTES: usize = 5;
 
+fn encode_trailer_frame_from_plan(plan: &TrailerFramePlan<'_>) -> Vec<u8> {
+    let mut payload: Vec<u8> = Vec::new();
+    // A `Vec` sink never refuses, so this is total for the gateway-authored
+    // callers; the bounded producer paths build a `TrailerFramePlan` and
+    // replay it against a ceiling-bounded sink.
+    let _ = plan.write(&mut payload);
+    let mut frame = Vec::with_capacity(GRPC_FRAME_HEADER_BYTES + payload.len());
+    frame.push(GRPC_FRAME_TRAILER);
+    frame.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    frame.extend(payload);
+    frame
+}
+
 fn build_trailer_frame_with_full_provenance(
     response_headers: &HashMap<String, String>,
     http_status: Option<u16>,
@@ -4675,16 +4922,14 @@ impl Plugin for GrpcWebPlugin {
         // gRPC-Web does not support client/request streaming. Buffer both
         // owned modes so binary passthrough and decoded text traverse the same
         // complete-envelope validation boundary before backend dispatch.
-        // Native gRPC requests have no owner marker and remain streaming.
+        // Native gRPC requests have no translation state and remain streaming.
         //
-        // A request this instance claimed is buffered even when its shared mode
-        // staging no longer reads as a mode: the owner's final request-body hook
-        // must still run so corrupted staging fails closed rather than
-        // streaming an unvalidated (possibly still base64) envelope.
-        ctx.metadata
-            .get(META_GRPC_WEB_MODE)
-            .is_some_and(|mode| mode == "text" || mode == "binary")
-            || self.is_translation_owner(ctx)
+        // Keyed on typed plugin state (`request_was_translated`), never on
+        // plugin-writable `ctx.metadata["grpc_web_mode"]` (#7811): a custom
+        // plugin writing that metadata key cannot force buffering, and a
+        // claimed request whose metadata staging was later corrupted still
+        // buffers so the owner's final request-body hook can fail closed.
+        request_was_translated(ctx)
     }
 
     fn requires_response_body_buffering(&self) -> bool {
@@ -4738,11 +4983,14 @@ impl Plugin for GrpcWebPlugin {
         // First effective instance in configured order owns translation. A
         // later instance must not overwrite shared staging or re-claim when the
         // content-type is somehow still gRPC-Web (fail closed).
-        if let Some(owner) = ctx.metadata.get(META_GRPC_WEB_OWNER) {
+        if let Some(owner) = ctx
+            .plugin_state()
+            .and_then(|state| state.grpc_web_owner_instance_id)
+        {
             debug!(
                 plugin = "grpc_web",
                 instance = %self.instance_id_str,
-                owner = %owner,
+                owner,
                 "Skipping gRPC-Web claim; another instance already owns translation"
             );
             return PluginResult::Continue;
@@ -4798,6 +5046,17 @@ impl Plugin for GrpcWebPlugin {
             response_ct = %response_ct,
             "Detected gRPC-Web request; claiming translation ownership"
         );
+
+        // Typed translation state and ownership for every runtime gate
+        // (assertion-route refusal, request buffering, trailer handling, H3
+        // flavor promotion, and fail-closed owner hooks; #7811).
+        // `META_GRPC_WEB_OWNER` and `META_GRPC_WEB_MODE` below are retained as
+        // informational metadata for logging and staging consistency checks.
+        {
+            let state = ctx.plugin_state_mut();
+            state.grpc_web_translated = true;
+            state.grpc_web_owner_instance_id = Some(self.instance_id);
+        }
 
         // Canonical shared markers for proxy/H3 consumers, plus namespaced
         // per-instance staging so siblings cannot collide on mode state.
@@ -4898,8 +5157,25 @@ impl Plugin for GrpcWebPlugin {
 
         // Decode from owner-scoped metadata so sibling instances never collide.
         let decoded = if is_text {
+            // Charge the decoded size (at most three quarters of the base64
+            // input) to the request-decode budget BEFORE the decoder allocates
+            // it, as `body_validator` does. The charge is handed to the
+            // transform chain, which keeps it until the buffered-request
+            // charge covers the replacement (`with_replacement_decode_charge`).
+            let mut decode_charge = ResponseBufferReservation::new();
+            if !decode_charge.reserve_in(self.request_decode_budget, body.len() / 4 * 3) {
+                crate::warn_sampled!(
+                    plugin = "grpc_web",
+                    "Request-decode budget refused a gRPC-Web text request decode"
+                );
+                // Latched like a decode failure so the final hook refuses the
+                // request instead of forwarding untranslated base64.
+                self.latch_request_translation_error(ctx, ERR_TEXT_DECODE_CAPACITY);
+                return None;
+            }
             match decode_grpc_web_text_body(body) {
                 Some(decoded) => {
+                    hand_off_replacement_decode_charge(DecodeChargeHold::new(decode_charge));
                     debug!(
                         plugin = "grpc_web",
                         instance = %self.instance_id_str,
@@ -4985,17 +5261,24 @@ impl Plugin for GrpcWebPlugin {
                     };
                     ctx.grpc_web_request_trailers = staged;
                 }
-                Some(framed[..data_end].to_vec())
+                Some(data_end)
             }
             None => None,
         };
         // `framed` borrows `decoded`; that borrow ends above so the text-mode
         // decode can be moved out below.
-        let output = match stripped {
-            Some(output) => output,
+        let output = match (stripped, decoded) {
+            // Text mode: drop the trailer frame from the decoded buffer in place
+            // rather than copying its message frames into a second buffer that
+            // nothing charges until the transform returns (issue #7811).
+            (Some(data_end), Some(mut decoded)) => {
+                decoded.truncate(data_end);
+                decoded
+            }
+            (Some(data_end), None) => body.get(..data_end)?.to_vec(),
             // Nothing to strip: forward the decoded bytes in text mode, and
             // leave a binary body untouched.
-            None => decoded?,
+            (None, decoded) => decoded?,
         };
 
         ctx.metadata.insert(
@@ -5030,7 +5313,12 @@ impl Plugin for GrpcWebPlugin {
         // trailer frame that failed validation, an undecodable text body, or
         // missing staging) is a terminal client error: reject with its
         // field-specific diagnostic before the request can reach the backend.
+        // A text decode the request-decode budget refused is the gateway's
+        // capacity terminal instead.
         if let Some(error) = ctx.metadata.get(META_GRPC_WEB_REQUEST_TRAILER_ERROR) {
+            if error == ERR_TEXT_DECODE_CAPACITY {
+                return request_decode_capacity_refusal(ctx);
+            }
             return invalid_grpc_web_request(error);
         }
         validate_grpc_web_request_frames(body, headers)
@@ -5097,7 +5385,7 @@ impl Plugin for GrpcWebPlugin {
         // types (H3 pass-through without this plugin's claim) must not be
         // rewritten by a co-located instance, and missing ownership is fail
         // closed rather than inferred from response content-type alone.
-        if !ctx.metadata.contains_key(META_GRPC_WEB_OWNER) {
+        if !request_was_translated(ctx) {
             return PluginResult::Continue;
         }
 
@@ -5244,7 +5532,7 @@ impl Plugin for GrpcWebPlugin {
         } else {
             body
         };
-        let translated = match self.transform_grpc_web_response_body(
+        let (translated, emitted_grpc_status) = match self.transform_grpc_web_response_body(
             body,
             content_type,
             response_headers,
@@ -5256,10 +5544,11 @@ impl Plugin for GrpcWebPlugin {
             },
             ctx.retained_response_body_ceiling(),
         ) {
-            crate::plugins::BoundedResponseBodyConstruction::Replaced(bytes) => bytes,
-            crate::plugins::BoundedResponseBodyConstruction::Unchanged
-            | crate::plugins::BoundedResponseBodyConstruction::CapacityRefused
-            | crate::plugins::BoundedResponseBodyConstruction::SizeLimitExceeded(_) => {
+            (
+                crate::plugins::BoundedResponseBodyConstruction::Replaced(bytes),
+                Some(emitted_grpc_status),
+            ) => (bytes, emitted_grpc_status),
+            _ => {
                 // Once this instance owns the translation, every construction
                 // failure is fail-closed. `after_proxy` has already relabelled
                 // the representation as gRPC-Web, so treating a missing live
@@ -5270,6 +5559,14 @@ impl Plugin for GrpcWebPlugin {
                 return None;
             }
         };
+        // Record the exact status emitted in the trailer frame built above
+        // (#7811), so buffered translated paths without a subsequent trailer
+        // reframe (Trailers-Only mesh, native H3, generic buffered) log the
+        // same status the client receives. Later reframes (`store_charged_*` /
+        // `reconcile_mesh_translated_grpc_web_body`) and replacement terminals
+        // update this key if they rewrite or replace the response.
+        ctx.metadata
+            .insert("grpc_status".to_string(), emitted_grpc_status.to_string());
         ctx.metadata.insert(
             META_GRPC_WEB_RESPONSE_TRANSLATED.to_string(),
             self.instance_id_str.clone(),

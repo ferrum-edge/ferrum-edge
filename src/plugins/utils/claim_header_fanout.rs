@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::{Map, Value};
 
 use crate::plugins::RequestContext;
@@ -310,7 +310,7 @@ fn output_claim_value_for_header(claims: &Value, claim_path: &str) -> Option<Str
     // The same complete `HeaderValue` gate the outbound adapters apply, so a
     // claim carrying CR/LF or other control bytes can never be spliced into
     // the backend-bound request.
-    HeaderValue::from_str(&rendered).ok()?;
+    crate::util::http_headers::header_value_from_text(&rendered).ok()?;
     Some(rendered)
 }
 
@@ -543,7 +543,7 @@ fn claim_value_for_header(claims: &Value, claim_path: &str, separator: &str) -> 
     if value.trim().is_empty() {
         return None;
     }
-    HeaderValue::from_str(&value).ok()?;
+    crate::util::http_headers::header_value_from_text(&value).ok()?;
     Some(value)
 }
 

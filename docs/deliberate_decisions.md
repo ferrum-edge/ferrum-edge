@@ -86,6 +86,20 @@ request when the decision itself changes.
   those tests are not shipping behavior. Operators must run a process
   supervisor (systemd, Kubernetes `restartPolicy`). Pinned by
   `tests/unit/gateway_core/build_profile_panic_strategy_tests.rs`.
+- **Gateway listener status does not reflect a data plane's certificate
+  withdrawal**: a data plane that cannot load a Gateway listener's certificate
+  (for example a forbidden Secret `get`) withdraws that listener, but Gateway
+  and listener status keep `Programmed=True` (issue #8061). Status is written by
+  the control plane, and every control plane replica writes the same status
+  from the cluster objects it watches; a withdrawal is per data plane pod, and
+  a report of it could reach only the replica that pod is connected to, so
+  driving `Programmed` from such reports would make replicas overwrite each
+  other's status. The signal is the
+  data plane's fixed-cardinality `ferrum_frontend_tls_withdrawn_listeners`
+  gauge (alerted on by the `ferrum-gateway` chart) and its warning log, which
+  names the listener. Pinned by
+  `tests/unit/gateway_core/gateway_api_secret_reader_helm_tests.rs` and the
+  gauge tests in `tests/unit/gateway_core/frontend_tls_retry_tests.rs`.
 - Other intentional trade-offs, documented with their subsystems: WAF body gates, JWKS retain guard,
   dedup try_lock eviction, MCP stale-template serving, H3 streaming-trailer limitation,
   kTLS KeyUpdate userspace fallback, mcp_gateway V1 tool-result rejection.

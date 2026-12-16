@@ -1560,7 +1560,7 @@ pub(crate) fn build_plain_request_builder(
                 host_sent = true;
                 if proxy.preserve_host_header {
                     let preserved = original_host_header.unwrap_or(v.as_str());
-                    req_builder = req_builder.header("Host", preserved);
+                    req_builder = req_builder.header("Host", preserved.as_bytes());
                 } else {
                     // The selected target's FULL authority, default port
                     // omitted, exactly as proxy core's reqwest dispatch and
@@ -1573,20 +1573,22 @@ pub(crate) fn build_plain_request_builder(
                         effective_port,
                         Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
                     );
-                    req_builder = req_builder.header("Host", &*outbound_host);
+                    req_builder = req_builder.header("Host", outbound_host.as_bytes());
                 }
             }
             // RFC 8470 §5.2: strip any client-supplied `Early-Data` header
             // — only the gateway is permitted to set it on a forwarded
             // request, and only when the inbound request actually arrived
             // over TLS 1.3 0-RTT. See the matching strip in
-            // `build_h3_backend_headers` (native H3 backend path).
-            _ if k.as_str() == "early-data" => {}
+            // `build_h3_backend_headers` (native H3 backend path). Every
+            // spelling a backend reads as `Early-Data` (`early_data`,
+            // `Early_Data`) goes too (issue #8053).
+            _ if crate::proxy::headers::is_early_data_request_header(k.as_str()) => {}
             _ if should_skip_cross_protocol_backend_header(k.as_str()) => {}
             _ if is_untrusted_real_ip_header(k.as_str(), peer_trusted) => {}
             "grpc-timeout" if remaining_grpc_timeout.is_some() => {}
             _ => {
-                req_builder = req_builder.header(k, v);
+                req_builder = req_builder.header(k, v.as_bytes());
             }
         }
     }
@@ -1605,7 +1607,7 @@ pub(crate) fn build_plain_request_builder(
             effective_port,
             Some(crate::proxy::backend_url_scheme_for_dispatch(proxy)),
         );
-        req_builder = req_builder.header("Host", &*outbound_host);
+        req_builder = req_builder.header("Host", outbound_host.as_bytes());
     }
 
     let xff_val = crate::proxy::build_xff_value_cow(
@@ -1615,18 +1617,19 @@ pub(crate) fn build_plain_request_builder(
         &state.trusted_proxies,
     );
     let request_scheme = if request_is_secure { "https" } else { "http" };
-    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_ref());
+    req_builder = req_builder.header("X-Forwarded-For", xff_val.as_bytes());
     req_builder = req_builder.header("X-Forwarded-Proto", request_scheme);
     if let Some(host) = original_host_header {
-        req_builder = req_builder.header("X-Forwarded-Host", host);
+        req_builder = req_builder.header("X-Forwarded-Host", host.as_bytes());
     }
     if let Some(ref via) = state.via_header_http3 {
-        req_builder = req_builder.header("Via", via.as_str());
+        req_builder = req_builder.header("Via", via.as_str().as_bytes());
     }
     if state.add_forwarded_header {
         req_builder = req_builder.header(
             "Forwarded",
-            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header),
+            crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header)
+                .into_bytes(),
         );
     }
     // RFC 8470 §5.2: signal to the origin that this request was carried
@@ -7908,17 +7911,29 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
     let owned_grpc_web_response_content_type =
         crate::plugins::grpc_web::retained_response_content_type(ctx).map(str::to_owned);
     let grpc_web_response_content_type = owned_grpc_web_response_content_type.as_deref();
-    let (response_replaced, _) = crate::proxy::transform_buffered_response_body_with_deadline(
-        plugins,
-        ctx,
-        crate::proxy::buffered_response_representation_origin(response_body_rejected),
-        response_status,
-        response_headers,
-        response_body,
-        grpc_web_response_content_type,
-        initial_response_header_policy_plugins,
-    )
-    .await;
+    let (response_replaced, body_transformed) =
+        crate::proxy::transform_buffered_response_body_with_deadline(
+            plugins,
+            ctx,
+            crate::proxy::buffered_response_representation_origin(response_body_rejected),
+            response_status,
+            response_headers,
+            response_body,
+            grpc_web_response_content_type,
+            initial_response_header_policy_plugins,
+        )
+        .await;
+    if response_body_rejected && !response_replaced && body_transformed {
+        // A response-body transform rewrote an earlier `on_response_body`
+        // rejection without installing a gateway terminal: re-derive the
+        // logged `grpc_status` from the final transformed rejection (#7811).
+        crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
+        crate::proxy::record_final_rejection_grpc_status(
+            &mut ctx.metadata,
+            response_headers,
+            response_body,
+        );
+    }
     response_body_rejected |= response_replaced;
 
     if !response_body_rejected && !charged_backend_deadline_terminal {
@@ -7988,7 +8003,7 @@ pub(crate) async fn run_plain_buffered_response_plugin_pipeline(
 /// is a `HashMap<String, String>` so we use `.get()` on the lowercase literal
 /// (single string compare, no alloc). Forwarding header *insertion* below uses
 /// the pre-interned constants to skip the name-parse on the hot path.
-fn build_h3_grpc_backend_headers(
+pub(crate) fn build_h3_grpc_backend_headers(
     state: &ProxyState,
     proxy_headers: &HashMap<String, String>,
     client_ip: &str,
@@ -8013,13 +8028,14 @@ fn build_h3_grpc_backend_headers(
         // RFC 8470 §5.2: `Early-Data` is set by the intermediary that
         // forwarded the request over 0-RTT, never by the originating
         // client. Strip any client-supplied value and let the
-        // `is_early_data` injection below produce the canonical form.
-        if k.as_str() == "early-data" {
+        // `is_early_data` injection below produce the canonical form. Every
+        // spelling a backend reads as `Early-Data` goes too (issue #8053).
+        if crate::proxy::headers::is_early_data_request_header(k.as_str()) {
             continue;
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             hmap.append(name, val);
         }
@@ -8030,7 +8046,7 @@ fn build_h3_grpc_backend_headers(
         xff_append_ip,
         &state.trusted_proxies,
     );
-    if let Ok(val) = HeaderValue::from_str(&xff_val) {
+    if let Ok(val) = crate::util::http_headers::header_value_from_text(&xff_val) {
         hmap.insert("x-forwarded-for", val);
     }
     let request_scheme = if request_is_secure { "https" } else { "http" };
@@ -8039,19 +8055,19 @@ fn build_h3_grpc_backend_headers(
         HeaderValue::from_static(request_scheme),
     );
     if let Some(host) = original_host_header
-        && let Ok(val) = HeaderValue::from_str(host)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(host)
     {
         hmap.insert("x-forwarded-host", val);
     }
     if let Some(ref via) = state.via_header_http3
-        && let Ok(val) = HeaderValue::from_str(via)
+        && let Ok(val) = crate::util::http_headers::header_value_from_text(via)
     {
         hmap.insert(hyper::header::VIA, val);
     }
     if state.add_forwarded_header {
         let fwd =
             crate::proxy::build_forwarded_value(client_ip, request_scheme, original_host_header);
-        if let Ok(val) = HeaderValue::from_str(&fwd) {
+        if let Ok(val) = crate::util::http_headers::header_value_from_text(&fwd) {
             hmap.insert(hyper::header::FORWARDED, val);
         }
     }
@@ -8635,6 +8651,9 @@ where
 
     let mut final_body_completed = body_completed;
     let mut final_client_disconnected = client_disconnected;
+    // The gateway's own h3 encoder refused the trailer section: the client
+    // did not cancel, whatever the disconnect accounting says.
+    let mut trailers_refused_locally = false;
     // Late client-upload overflow (codex P2): on a bidi/early-response RPC the
     // channel body can trip `max_grpc_recv_size_bytes` AFTER the response headers
     // were forwarded, so `proxy_grpc_request_streaming_channel` could not surface
@@ -8654,6 +8673,15 @@ where
     // stripped/forwarded, so the admission sample below reflects a backend
     // gRPC failure (e.g. 14 -> 503) instead of the HTTP 200 status line.
     let mut grpc_trailer_status: Option<u32> = None;
+    // The backend's terminal status when its trailers arrived but the client
+    // went away before the relay finished delivering the body. A gateway-ended
+    // relay (response size limit, read timeout) keeps its own terminal.
+    // Recorded in the log only; backend health keeps reading
+    // `grpc_trailer_status` exactly as before.
+    let undelivered_trailer_status = (!body_completed && client_disconnected)
+        .then(|| trailers.as_ref()?.get("grpc-status")?.to_str().ok())
+        .flatten()
+        .map(crate::proxy::grpc_proxy::parse_grpc_status_value);
     if request_overflowed_late {
         // Suppress the (possibly successful) backend status on an oversized upload.
         crate::http3::stream_util::abort_response_stream(stream);
@@ -8894,6 +8922,8 @@ where
                     crate::http3::stream_util::abort_response_stream(stream);
                 } else {
                     final_client_disconnected = true;
+                    trailers_refused_locally =
+                        crate::http3::stream_util::h3_trailer_write_refused_locally(&error);
                     warn!("H3 gRPC streaming send_trailers failed");
                 }
                 final_body_completed = false;
@@ -9034,9 +9064,22 @@ where
             .pre_header_terminal()
             .grpc_status
     } else {
+        // A backend trailer the relay received but could not deliver (the
+        // final DATA flush failed) still reached the gateway first. With no
+        // status at all, a client that went away after the response head (the
+        // request already half-closed, so no upload fault was relayed)
+        // cancelled the call (issue #7826).
         grpc_trailer_status
+            .or(undelivered_trailer_status)
             .or(client_header_grpc_status)
-            .unwrap_or(grpc_proxy::grpc_status::UNKNOWN)
+            .unwrap_or_else(|| {
+                crate::proxy::client_abort::missing_post_header_grpc_status(
+                    crate::proxy::client_abort::h3_post_header_disconnect_is_client_cancel(
+                        final_client_disconnected && !trailers_refused_locally,
+                        ctx.peer_connection.as_ref(),
+                    ),
+                )
+            })
     };
     ctx.metadata
         .insert("grpc_status".to_string(), terminal_grpc_status.to_string());
@@ -9419,6 +9462,27 @@ where
     } else {
         body.len() as u64
     };
+    if ctx.native_grpc_incremental_framing_check() {
+        let mut validator = crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+            effective_max_grpc_recv_size_bytes,
+        );
+        if validator.push(&body).is_err() || validator.finish().is_err() {
+            drop(body);
+            drop(bridge_upload_charge);
+            cb_probe.release_neutral();
+            drop(preacquired_backend_admission.take_if_acquired());
+            return write_grpc_error_for_request(
+                stream,
+                ctx,
+                grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                "gRPC request body is not a valid sequence of gRPC frames",
+                backend_start,
+                bytes_sent,
+                initial_response_header_policy_plugins,
+            )
+            .await;
+        }
+    }
     // `body` is already the backend-visible native representation: a prebuffered
     // body went through `apply_request_body_plugins_with_context` in
     // `cross_protocol::run` (that is where gRPC-Web text base64 is decoded and
@@ -9534,6 +9598,12 @@ where
     let grpc_connection_proxy =
         crate::proxy::resolve_backend_connection_proxy_for_target(proxy, current_target.as_deref());
     let grpc_dispatch_proxy = grpc_connection_proxy.as_ref();
+    let peeked_native_trailers = ctx.take_native_grpc_peeked_prefix().1.and_then(|trailers| {
+        crate::proxy::body::sanitize_peeked_request_trailers(
+            trailers,
+            &ctx.request_trailer_credential_header_names(),
+        )
+    });
     // The attempt's `otel_tracing` CLIENT span (issue #5867).
     let attempt_span = ctx.begin_backend_attempt_span(&current_url, &merge_proxy_headers);
     let mut result = {
@@ -9541,7 +9611,8 @@ where
             hyper_method.clone(),
             initial_hmap,
             initial_body,
-            crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers),
+            crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers)
+                .or_else(|| peeked_native_trailers.clone()),
             grpc_dispatch_proxy,
             &current_url,
             &initial_grpc_transport,
@@ -9588,8 +9659,11 @@ where
             // predicate here cannot drift from the unified wire boundary in
             // [`crate::retry::request_reached_wire`].
             let is_connection_error = match &result {
-                Err(grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
-                    kind.is_connect_class()
+                // A gateway-side egress denial dialed no backend, so it is not a
+                // connect-class failure even though its kind is (issue #7811;
+                // the H1/H2 native-gRPC loops apply the same exclusion).
+                Err(e @ grpc_proxy::GrpcProxyError::BackendUnavailable { kind, .. }) => {
+                    kind.is_connect_class() && !crate::retry::grpc_error_is_egress_policy_denial(e)
                 }
                 Err(grpc_proxy::GrpcProxyError::BackendTimeout {
                     kind: grpc_proxy::GrpcTimeoutKind::Connect,
@@ -9864,7 +9938,8 @@ where
                     // A retry replays the complete request, trailers included.
                     crate::plugins::grpc_web::staged_request_trailers(
                         &ctx.grpc_web_request_trailers,
-                    ),
+                    )
+                    .or_else(|| peeked_native_trailers.clone()),
                     grpc_retry_dispatch_proxy,
                     &current_url,
                     &grpc_retry_transport,
@@ -10926,6 +11001,10 @@ where
                     grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                     "Request payload exceeded backend limit",
                 ),
+                grpc_proxy::GrpcProxyError::InvalidArgument(_) => (
+                    grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                    "Invalid gRPC framing",
+                ),
                 grpc_proxy::GrpcProxyError::ResponseTooLarge(_) => (
                     grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                     "Response payload exceeded limit",
@@ -11418,6 +11497,12 @@ pub(crate) async fn dispatch_grpc_streaming(
     // stream instead of ending it.
     let mut pump_declared_length =
         crate::http3::stream_util::H3RequestBodyLength::new(ctx.h3_wire_request_content_length());
+    let (mut pump_peeked_prefix, mut pump_peeked_trailers) = ctx.take_native_grpc_peeked_prefix();
+    let mut pump_framing = ctx.native_grpc_incremental_framing_check().then(|| {
+        crate::plugins::utils::json_sniff::NativeGrpcStreamFrameValidator::new(
+            effective_max_grpc_recv_size_bytes,
+        )
+    });
     // `true` only while this pump is waiting on the CLIENT for its next DATA
     // frame or trailers. Read when the response-header bound fires, together
     // with the channel body's own "found the queue empty" flag: both must hold
@@ -11430,124 +11515,49 @@ pub(crate) async fn dispatch_grpc_streaming(
         let mut cancelled_before_eof = false;
         let upload = async {
             loop {
-                pump_reader_waiting.store(true, Ordering::Release);
-                tokio::select! {
-                    biased;
-                    _ = pump_shutdown_signal.notified() => {
-                        cancelled_before_eof = true;
-                        break;
-                    },
-                    recv = recv_half.recv_data() => {
-                        pump_reader_waiting.store(false, Ordering::Release);
-                        match recv {
-                            Ok(Some(mut chunk)) => {
-                                let len = chunk.remaining();
-                                // Before the chunk is handed on: an overrun of the
-                                // declared length is a malformed body.
-                                if pump_declared_length.on_data(len).is_err() {
-                                    pump_frontend_content_length_fault(
-                                        &mut recv_half,
-                                        &pump_frontend_fault,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                        }
-                                        _ = tx.send(Err(())) => {}
+                let body_bytes = if let Some(prefix) =
+                    pump_peeked_prefix.take().filter(|p| !p.is_empty())
+                {
+                    prefix
+                } else {
+                    pump_reader_waiting.store(true, Ordering::Release);
+                    tokio::select! {
+                        biased;
+                        _ = pump_shutdown_signal.notified() => {
+                            cancelled_before_eof = true;
+                            break;
+                        },
+                        recv = recv_half.recv_data() => {
+                            pump_reader_waiting.store(false, Ordering::Release);
+                            match recv {
+                                Ok(Some(mut chunk)) => {
+                                    let len = chunk.remaining();
+                                    if len == 0 {
+                                        continue;
                                     }
-                                    break;
+                                    // `Buf::copy_to_bytes` is zero-copy when the buffer is
+                                    // already `bytes::Bytes` (always true with h3-quinn).
+                                    chunk.copy_to_bytes(len)
                                 }
-                                if len == 0 {
-                                    continue;
-                                }
-                                // `Buf::copy_to_bytes` is zero-copy when the buffer is
-                                // already `bytes::Bytes` (always true with h3-quinn).
-                                let body_bytes = chunk.copy_to_bytes(len);
-                                // The send MUST stay cancellable (codex P1): on
-                                // bounded-channel backpressure, a bidi backend that
-                                // finished its response and stopped polling the request
-                                // body would otherwise park us forever inside
-                                // `tx.send(...).await`, and the post-response
-                                // `pump_shutdown.notify_one()` (observed only by this
-                                // select) could never unblock the awaited `pump`.
-                                let send_result = tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
-                                        break;
-                                    },
-                                    res = tx.send(Ok(http_body::Frame::data(body_bytes))) => res,
-                                };
-                                if send_result.is_err() {
-                                    // Backend dropped the request body (RPC done / RST):
-                                    // nothing left to feed.
-                                    break;
-                                }
-                            }
-                            // DATA EOF may be followed by one trailers HEADERS block.
-                            // Preserve it as an H2 trailers frame so client-streaming
-                            // gRPC metadata is not silently dropped at the protocol
-                            // bridge. Malformed trailers fail the upload closed.
-                            // `recv_trailers` reads on to the stream's own end, so a
-                            // reset or lost connection after the trailers fails the
-                            // upload as a client abort (issue #6022), never as a
-                            // clean END_STREAM to the backend.
-                            Ok(None) => {
-                                // The DATA frames have ended: a body short of its
-                                // declared length is malformed too.
-                                if pump_declared_length.on_end().is_err() {
-                                    pump_frontend_content_length_fault(
-                                        &mut recv_half,
-                                        &pump_frontend_fault,
-                                    );
-                                    tokio::select! {
-                                        biased;
-                                        _ = pump_shutdown_signal.notified() => {
-                                            cancelled_before_eof = true;
-                                        }
-                                        _ = tx.send(Err(())) => {}
-                                    }
-                                    break;
-                                }
-                                // Waiting on the client for its trailers or
-                                // the end of the stream.
-                                pump_reader_waiting.store(true, Ordering::Release);
-                                let trailer_result = tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
-                                        break;
-                                    },
-                                    result = recv_half.recv_trailers() => result,
-                                };
-                                pump_reader_waiting.store(false, Ordering::Release);
-                                match trailer_result {
-                                    Ok(Some(mut trailers)) if !trailers.is_empty() => {
-                                        sanitize_backend_request_trailers(&mut trailers);
-                                        crate::proxy::headers::strip_configured_credential_request_trailers(
-                                            &mut trailers,
-                                            crate::proxy::body::trailer_credential_names(
-                                                &pump_trailer_credential_header_names,
-                                            ),
-                                        );
-                                        if !trailers.is_empty() {
-                                            tokio::select! {
-                                                biased;
-                                                _ = pump_shutdown_signal.notified() => {
-                                                    cancelled_before_eof = true;
-                                                }
-                                                _ = tx.send(Ok(http_body::Frame::trailers(
-                                                    trailers,
-                                                ))) => {}
-                                            }
-                                        }
-                                    }
-                                    Ok(_) => {}
-                                    Err(e) => {
-                                        pump_frontend_fault.store(
-                                            grpc_bridge_upload_fault(&e, true),
-                                            Ordering::Release,
+                                // DATA EOF may be followed by one trailers HEADERS block.
+                                // Preserve it as an H2 trailers frame so client-streaming
+                                // gRPC metadata is not silently dropped at the protocol
+                                // bridge. Malformed trailers fail the upload closed.
+                                // `recv_trailers` reads on to the stream's own end, so a
+                                // reset or lost connection after the trailers fails the
+                                // upload as a client abort (issue #6022), never as a
+                                // clean END_STREAM to the backend.
+                                Ok(None) => {
+                                    // The DATA frames have ended: a body short of its
+                                    // declared length is malformed too.
+                                    if pump_declared_length.on_end().is_err()
+                                        || pump_framing
+                                            .as_mut()
+                                            .is_some_and(|validator| validator.finish().is_err())
+                                    {
+                                        pump_frontend_content_length_fault(
+                                            &mut recv_half,
+                                            &pump_frontend_fault,
                                         );
                                         tokio::select! {
                                             biased;
@@ -11556,32 +11566,127 @@ pub(crate) async fn dispatch_grpc_streaming(
                                             }
                                             _ = tx.send(Err(())) => {}
                                         }
+                                        break;
                                     }
-                                }
-                                break;
-                            }
-                            Err(e) => {
-                                // Frontend upload failure: flag it (so the dispatch Err
-                                // arm records a client abort, not a backend fault) and
-                                // best-effort signal the channel body to RST the backend
-                                // instead of sending a clean END_STREAM. The send stays
-                                // cancellable for the same reason as the data send above.
-                                // The cause is classified positively (issue #6772).
-                                pump_frontend_fault.store(
-                                    grpc_bridge_upload_fault(&e, false),
-                                    Ordering::Release,
-                                );
-                                tokio::select! {
-                                    biased;
-                                    _ = pump_shutdown_signal.notified() => {
-                                        cancelled_before_eof = true;
+                                    // Waiting on the client for its trailers or
+                                    // the end of the stream (unless an empty
+                                    // pre-dispatch prefix peek already read and
+                                    // verified the trailers before EOF).
+                                    let trailer_result = if let Some(trailers) =
+                                        pump_peeked_trailers.take()
+                                    {
+                                        Ok(Some(trailers))
+                                    } else {
+                                        pump_reader_waiting.store(true, Ordering::Release);
+                                        let result = tokio::select! {
+                                            biased;
+                                            _ = pump_shutdown_signal.notified() => {
+                                                cancelled_before_eof = true;
+                                                break;
+                                            },
+                                            result = recv_half.recv_trailers() => result,
+                                        };
+                                        pump_reader_waiting.store(false, Ordering::Release);
+                                        result
+                                    };
+                                    match trailer_result {
+                                        Ok(Some(mut trailers)) if !trailers.is_empty() => {
+                                            sanitize_backend_request_trailers(&mut trailers);
+                                            crate::proxy::headers::strip_configured_credential_request_trailers(
+                                                &mut trailers,
+                                                crate::proxy::body::trailer_credential_names(
+                                                    &pump_trailer_credential_header_names,
+                                                ),
+                                            );
+                                            if !trailers.is_empty() {
+                                                tokio::select! {
+                                                    biased;
+                                                    _ = pump_shutdown_signal.notified() => {
+                                                        cancelled_before_eof = true;
+                                                    }
+                                                    _ = tx.send(Ok(http_body::Frame::trailers(
+                                                        trailers,
+                                                    ))) => {}
+                                                }
+                                            }
+                                        }
+                                        Ok(_) => {}
+                                        Err(e) => {
+                                            pump_frontend_fault.store(
+                                                grpc_bridge_upload_fault(&e, true),
+                                                Ordering::Release,
+                                            );
+                                            tokio::select! {
+                                                biased;
+                                                _ = pump_shutdown_signal.notified() => {
+                                                    cancelled_before_eof = true;
+                                                }
+                                                _ = tx.send(Err(())) => {}
+                                            }
+                                        }
                                     }
-                                    _ = tx.send(Err(())) => {}
+                                    break;
                                 }
-                                break;
+                                Err(e) => {
+                                    // Frontend upload failure: flag it (so the dispatch Err
+                                    // arm records a client abort, not a backend fault) and
+                                    // best-effort signal the channel body to RST the backend
+                                    // instead of sending a clean END_STREAM. The send stays
+                                    // cancellable for the same reason as the data send above.
+                                    // The cause is classified positively (issue #6772).
+                                    pump_frontend_fault.store(
+                                        grpc_bridge_upload_fault(&e, false),
+                                        Ordering::Release,
+                                    );
+                                    tokio::select! {
+                                        biased;
+                                        _ = pump_shutdown_signal.notified() => {
+                                            cancelled_before_eof = true;
+                                        }
+                                        _ = tx.send(Err(())) => {}
+                                    }
+                                    break;
+                                }
                             }
                         }
                     }
+                };
+                let len = body_bytes.len();
+                // Before the chunk is handed on: an overrun of the declared
+                // length or a malformed native-gRPC frame header is a malformed body.
+                if pump_declared_length.on_data(len).is_err()
+                    || pump_framing
+                        .as_mut()
+                        .is_some_and(|validator| validator.push(&body_bytes).is_err())
+                {
+                    pump_frontend_content_length_fault(&mut recv_half, &pump_frontend_fault);
+                    tokio::select! {
+                        biased;
+                        _ = pump_shutdown_signal.notified() => {
+                            cancelled_before_eof = true;
+                        }
+                        _ = tx.send(Err(())) => {}
+                    }
+                    break;
+                }
+                // The send MUST stay cancellable (codex P1): on bounded-channel
+                // backpressure, a bidi backend that finished its response and
+                // stopped polling the request body would otherwise park us
+                // forever inside `tx.send(...).await`, and the post-response
+                // `pump_shutdown.notify_one()` (observed only by this select)
+                // could never unblock the awaited `pump`.
+                let send_result = tokio::select! {
+                    biased;
+                    _ = pump_shutdown_signal.notified() => {
+                        cancelled_before_eof = true;
+                        break;
+                    },
+                    res = tx.send(Ok(http_body::Frame::data(body_bytes))) => res,
+                };
+                if send_result.is_err() {
+                    // Backend dropped the request body (RPC done / RST):
+                    // nothing left to feed.
+                    break;
                 }
             }
         };
@@ -11880,6 +11985,10 @@ pub(crate) async fn dispatch_grpc_streaming(
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                         "Request payload exceeded backend limit",
                     ),
+                    grpc_proxy::GrpcProxyError::InvalidArgument(_) => (
+                        grpc_proxy::grpc_status::INVALID_ARGUMENT,
+                        "Invalid gRPC framing",
+                    ),
                     grpc_proxy::GrpcProxyError::ResponseTooLarge(_) => (
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED,
                         "Response payload exceeded limit",
@@ -11920,13 +12029,14 @@ pub(crate) async fn dispatch_grpc_streaming(
             // wire-boundary derivation so a real backend failure still trains the
             // limiter.
             let request_overflow = matches!(&err, grpc_proxy::GrpcProxyError::ResourceExhausted(_));
+            let framing_invalid = matches!(&err, grpc_proxy::GrpcProxyError::InvalidArgument(_));
             let client_deadline =
                 matches!(&err, grpc_proxy::GrpcProxyError::ClientDeadlineExceeded(_));
             let error_class = if request_overflow {
                 ErrorClass::RequestBodyTooLarge
-            } else if malformed_upload {
-                // Client-side malformed metadata: backend-health neutral. The
-                // distinct INVALID_ARGUMENT status above is the wire signal.
+            } else if malformed_upload || framing_invalid {
+                // Client-side malformed metadata/framing: backend-health neutral.
+                // The distinct INVALID_ARGUMENT status above is the wire signal.
                 ErrorClass::ClientDisconnect
             } else if frontend_aborted {
                 ErrorClass::ClientDisconnect
@@ -11936,6 +12046,7 @@ pub(crate) async fn dispatch_grpc_streaming(
             let connection_error = !client_deadline
                 && !request_overflow
                 && !malformed_upload
+                && !framing_invalid
                 && !frontend_aborted
                 && !crate::retry::request_reached_wire(error_class);
             let (health_status, health_class) = grpc_bridge_failure_health(&err, error_class);
@@ -12125,6 +12236,7 @@ async fn apply_buffered_plain_plugin_reject(
         return;
     };
     let mut headers = reject.headers;
+    crate::proxy::clear_replaced_response_grpc_status(&mut ctx.metadata);
     crate::proxy::apply_replaceable_after_proxy_hooks_to_rejection(
         plugins,
         ctx,
@@ -12139,6 +12251,7 @@ async fn apply_buffered_plain_plugin_reject(
     {
         headers.insert("content-type".to_string(), "application/json".to_string());
     }
+    crate::proxy::record_final_rejection_grpc_status(&mut ctx.metadata, &headers, &reject.body);
     *response_status = reject.status_code;
     *response_headers = headers;
     *response_body = reject.body;
@@ -14491,7 +14604,7 @@ where
         }
         if let (Ok(name), Ok(val)) = (
             HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(v),
+            crate::util::http_headers::header_value_from_text(v),
         ) {
             resp_builder = resp_builder.header(name, val);
         }
@@ -15427,7 +15540,7 @@ mod pool_client_fault {
 }
 
 /// Keep H3 `grpc-message` header values builder-safe by normalizing CR/LF
-/// to spaces and dropping NUL bytes before trim. `HeaderValue::from_str`
+/// to spaces and dropping NUL bytes before trim. `header_value_from_text`
 /// accepts UTF-8 here, so we do not strip non-ASCII.
 fn sanitize_h3_grpc_message_for_header(message: &str) -> String {
     let trimmed = message.trim();
@@ -17222,7 +17335,8 @@ mod tests {
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20hyper_method.clone(),\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20initial_hmap,\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20initial_body,\n\
-                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers),\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20crate::plugins::grpc_web::staged_request_trailers(&ctx.grpc_web_request_trailers)\n\
+                 \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20.or_else(|| peeked_native_trailers.clone()),\n\
                  \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20grpc_dispatch_proxy,"
             ),
             "initial gRPC dispatch must move the prepared headers/body and use the \

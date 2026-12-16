@@ -1529,14 +1529,13 @@ async fn test_ldaps_keeps_configured_hostname_for_certificate_verification() {
         .expect("parse LDAP leaf certificate");
     let key = PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes())
         .expect("parse LDAP leaf key");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("LDAP TLS protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("LDAP TLS server config");
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("LDAP TLS protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("LDAP TLS server config");
 
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
@@ -4891,14 +4890,13 @@ fn ldaps_test_server_material(
         .expect("parse leaf certificate");
     let key =
         PrivateKeyDer::from_pem_slice(leaf_key.serialize_pem().as_bytes()).expect("parse leaf key");
-    let server_config = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_safe_default_protocol_versions()
-    .expect("TLS protocol versions")
-    .with_no_client_auth()
-    .with_single_cert(certs, key)
-    .expect("TLS server config");
+    let server_config =
+        rustls::ServerConfig::builder_with_provider(Arc::new(crate::ring_provider::provider()))
+            .with_safe_default_protocol_versions()
+            .expect("TLS protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(certs, key)
+            .expect("TLS server config");
     (ca_file, Arc::new(server_config))
 }
 

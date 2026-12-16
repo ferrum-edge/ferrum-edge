@@ -142,7 +142,7 @@
 //! stricter than this enforcer is the safe direction.
 
 use async_trait::async_trait;
-use http::header::{HeaderName, HeaderValue};
+use http::header::HeaderName;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -697,7 +697,7 @@ impl ResponseTransformer {
                 }
 
                 if let Some(ref v) = value {
-                    HeaderValue::from_str(v).map_err(|_| {
+                    crate::util::http_headers::header_value_from_text(v).map_err(|_| {
                         format!(
                             "response_transformer: `rule[{idx}]`: header `value` must be a valid HTTP HeaderValue"
                         )

@@ -14,7 +14,9 @@ use ferrum_edge::proxy::http2_pool::{
     BackendUnavailableSource, Http2PoolError, InternalSource, classify_http2_pool_error,
 };
 use ferrum_edge::proxy::unix_backend::UnixBackendError;
-use ferrum_edge::retry::{ErrorClass, classify_boxed_setup_error, request_reached_wire};
+use ferrum_edge::retry::{
+    ErrorClass, classify_boxed_setup_error, request_reached_wire, transport_failure_reached_wire,
+};
 use std::io;
 
 // ── HTTP/2 pool classifier — typed source chain ─────────────────────────
@@ -507,7 +509,7 @@ fn test_h3_fallback_classes_and_wire_boundary() {
             ErrorClass::ConnectionRefused,
             false,
         ),
-        // h3 0.0.8 renders quinn's ApplicationClose as a bare token.
+        // h3 (0.0.8, 0.0.9) renders quinn's ApplicationClose as a bare token.
         (
             "h3 connection closed: ApplicationClose code=0x100",
             ErrorClass::ConnectionClosed,
@@ -599,10 +601,40 @@ fn test_boxed_hbone_dns_lookup_is_pre_wire_dns_error() {
     let err: Box<dyn std::error::Error + Send + Sync> = Box::new(HbonePoolError::DnsLookup {
         host: "svc-b.ferrum.svc.cluster.local".to_string(),
         message: "no addresses".to_string(),
+        egress_policy_denied: false,
     });
     let class = classify_boxed_setup_error(err.as_ref());
     assert_eq!(class, ErrorClass::DnsLookupError);
     assert!(!request_reached_wire(class));
+}
+
+#[test]
+fn test_boxed_hbone_egress_denial_is_dispatch_policy_rejected() {
+    // A mesh destination whose resolved address the backend egress policy
+    // refuses never dialed: the same neutral, non-retryable class the direct
+    // pools report, so the WebSocket handshake loop neither retries it nor
+    // charges the breaker (#7811). The class comes from the typed flag only.
+    let denied: Box<dyn std::error::Error + Send + Sync> = Box::new(HbonePoolError::DnsLookup {
+        host: "svc-b.ferrum.svc.cluster.local".to_string(),
+        message: "Backend IP 10.0.0.5 denied by backend egress policy".to_string(),
+        egress_policy_denied: true,
+    });
+    let class = classify_boxed_setup_error(denied.as_ref());
+    assert_eq!(class, ErrorClass::DispatchPolicyRejected);
+    // Grouped with post-wire classes so it is never replayed, but no dial
+    // happened.
+    assert!(request_reached_wire(class));
+    assert!(!transport_failure_reached_wire(class));
+
+    let spoofed: Box<dyn std::error::Error + Send + Sync> = Box::new(HbonePoolError::DnsLookup {
+        host: "svc-b.ferrum.svc.cluster.local".to_string(),
+        message: "Backend IP 10.0.0.5 denied by backend egress policy".to_string(),
+        egress_policy_denied: false,
+    });
+    assert_eq!(
+        classify_boxed_setup_error(spoofed.as_ref()),
+        ErrorClass::DnsLookupError
+    );
 }
 
 #[test]

@@ -3134,17 +3134,37 @@ async fn mcp_tool_calls_refuse_bodies_strict_json_cannot_read() {
         .chars()
         .flat_map(|ch| (ch as u32).to_le_bytes())
         .collect();
-    let cases: [(&str, Vec<u8>); 6] = [
-        ("UTF-16LE with a BOM", utf16le_with_bom(&call)),
-        ("UTF-32LE without a BOM", utf32le),
-        ("UTF-8 with a BOM", utf8_bom),
-        ("NaN argument", nan_call.as_bytes().to_vec()),
+    let mut cases: Vec<(String, Vec<u8>)> = vec![
+        ("UTF-16LE with a BOM".to_string(), utf16le_with_bom(&call)),
+        ("UTF-32LE without a BOM".to_string(), utf32le),
+        ("UTF-8 with a BOM".to_string(), utf8_bom),
+        ("NaN argument".to_string(), nan_call.as_bytes().to_vec()),
         (
-            "comment before the document",
+            "comment before the document".to_string(),
             format!("// x\n{call}").into_bytes(),
         ),
-        ("invalid UTF-8 inside a string", latin1),
+        ("invalid UTF-8 inside a string".to_string(), latin1),
     ];
+    for whitespace in [
+        '\u{0085}', '\u{00A0}', '\u{1680}', '\u{2001}', '\u{2002}', '\u{2003}', '\u{2004}',
+        '\u{2005}', '\u{2006}', '\u{2007}', '\u{2008}', '\u{2028}', '\u{2029}', '\u{205F}',
+        '\u{3000}',
+    ] {
+        let mut nul_led = vec![0u8];
+        nul_led.extend(format!("{whitespace}{call}").into_bytes());
+        cases.push((
+            format!("NUL + U+{:04X} UTF-8", u32::from(whitespace)),
+            nul_led,
+        ));
+        let utf16le_ws: Vec<u8> = format!("{whitespace}{call}")
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        cases.push((
+            format!("UTF-16LE U+{:04X} lead", u32::from(whitespace)),
+            utf16le_ws,
+        ));
+    }
     for (label, body) in cases {
         let (mut ctx, mut headers) = mcp_post_bytes(&body);
         let result = plugin.before_proxy(&mut ctx, &mut headers).await;

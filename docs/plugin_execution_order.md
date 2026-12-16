@@ -945,7 +945,9 @@ before the trailer section reaches a backend:
 Removed from the trailer section: RFC 9110 §7.6.1 request-direction hop-by-hop
 and framing fields (`connection`, `expect`, `keep-alive`, `proxy-authorization`,
 `proxy-connection`, `te`, `trailer`, `transfer-encoding`, `upgrade`,
-`content-length`); reserved gateway assertions (the whole `x-consumer-*`
+`content-length`, in every ASCII case and `_` spelling a CGI-style backend
+reads as the same field, such as `Transfer_Encoding`, exactly as on the
+initial header block); reserved gateway assertions (the whole `x-consumer-*`
 namespace and `x-geo-country`, matched with the same ASCII-case-insensitive,
 `_`-equals-`-` predicate as the initial header block, so `x_geo_country`,
 `x_geo-country`, and `x-geo_country` are removed too); Ferrum-owned names
@@ -2245,7 +2247,11 @@ trailers-only `PERMISSION_DENIED` for native gRPC, logged with rejection phase
 `is_auth_plugin()`, so every authentication plugin participates, including a
 custom one that keeps the HTTP-only default. A custom enforcement plugin that
 is not an authentication plugin must override `gates_request_admission()` or
-declare the flavors it supports; otherwise those flavors skip it. Among
+declare the flavors it supports; otherwise those flavors skip it. To make that
+gap visible without silently changing which plugins run, the gateway emits a
+one-time structured `WARN` per plugin-cache build for each custom request-phase
+plugin that is neither flagged auth/admission-gating nor declares both gRPC and
+WebSocket support (naming the plugin, omitted protocols, and how to opt in). Among
 built-ins the refusal applies on both flavors to `soap_ws_security` in every
 configuration (timestamp-only included), `openapi_validator` in `block` mode,
 `mcp_gateway`, `request_deduplication` with `enforce_required`,

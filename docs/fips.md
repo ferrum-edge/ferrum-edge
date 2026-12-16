@@ -294,6 +294,15 @@ reload, which rebuilds through the same constructor.
   (ECDH over Curve25519 is not an approved SP 800-56A scheme). An explicitly
   configured non-approved suite or group is rejected with a bounded diagnostic
   naming it — never silently dropped from the list.
+- The base provider (`fips::base_crypto_provider`, also the process default)
+  offers the module's approved groups in a pinned order: `secp256r1`,
+  `secp384r1`, then the `X25519MLKEM768` hybrid. rustls 0.23.48 made the
+  hybrid AWS-LC's first default group; Ferrum keeps it last, as the FIPS build
+  shipped before that release, so a dependency update does not change which
+  key share a FIPS ClientHello leads with. The order no longer depends on
+  optional features either: before the pin, building with `secrets-aws` (or
+  `cloud-secrets`) enabled rustls's `prefer-post-quantum` through the AWS SDK
+  and put the hybrid first in that combination only.
 - Peer certificate verification cannot be disabled on any surface; see
   §"Peer verification" below for the complete list.
 
