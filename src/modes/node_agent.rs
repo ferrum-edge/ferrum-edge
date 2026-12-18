@@ -117,6 +117,12 @@ const VERIFIED_UDP_HANDSHAKE_RETENTION_MULTIPLIER: u32 = 20;
 
 static FAILED_POD_ENROLLMENT_ATTEMPTS: LazyLock<DashMap<String, FailedPodEnrollmentAttempt>> =
     LazyLock::new(DashMap::new);
+/// Pod UIDs whose adopted (earlier-generation) link release was decided —
+/// re-enrollment, removal, or absence from the relist — but failed, so the
+/// retry tick retries it even when no pod state is left to say so
+/// (GHSA-7q68-vc4h-r27x).
+static ADOPTED_POD_LINK_RELEASES_PENDING: LazyLock<DashMap<String, ()>> =
+    LazyLock::new(DashMap::new);
 /// Pods (keyed by `pod_state_key`) whose hostNetwork enrollment skip was
 /// already logged at `WARN` (issue #7818). Every watcher `Apply` event and
 /// every relist re-evaluates enrollment, so without this the WARN repeated for
@@ -2739,6 +2745,11 @@ where
                                 &metrics,
                                 &seen,
                             );
+                            release_adopted_pod_links_absent_from_relist(
+                                owner.backend_mut(),
+                                metrics.as_ref(),
+                                &seen,
+                            );
                         }
                         if let Some(generation) = udp_migration_generation.as_deref() {
                             publish_udp_migration_registry_sync_with_recovery(
@@ -3037,6 +3048,11 @@ where
                         resolve_this_node_uid(&client, &node_name).await
                     }));
                 }
+                // Independent of the UDP registry proof, so it runs before the
+                // deferrals below: a pod already re-enrolled by this generation
+                // must not keep a failed-to-release earlier generation's hooks
+                // stacked on its own (GHSA-7q68-vc4h-r27x).
+                retry_adopted_pod_link_releases(owner.backend_mut(), &pod_states, metrics.as_ref());
                 if node_identity_fenced && readiness.udp_proof.retraction_pending() {
                     warn!(
                         "Deferring capture retry tick until node identity and Ambient UDP registry proof retraction recover"
@@ -7689,8 +7705,11 @@ fn handle_pod_added_inner(
         // A prior sandbox-replacement pass removed live state but could not
         // durably retire the old CNI claim. Re-drive that teardown before any
         // replacement enrollment can publish new state under the old
-        // generation's ownership.
-        handle_pod_removed(backend, pod_states, config, metrics, pod_uid);
+        // generation's ownership. After a restart this also matches a running
+        // pod whose first re-enrollment failed (rehydrated claim plus a failed
+        // attempt), so the earlier generation's pinned links are kept: only
+        // this pod's own successful enrollment or a real removal releases them.
+        handle_pod_removed_inner(backend, pod_states, config, metrics, pod_uid, false);
         if has_pending_removal_blocking_failure(&state_key)
             || !cni_owned_claims_for_pod(pod_states, pod_uid).is_empty()
         {
@@ -8336,6 +8355,10 @@ fn handle_pod_added_inner(
         }
         clear_partial_capture_state_if_recovered(pod_states, metrics);
         pod_states.insert(pod_uid.to_string(), state);
+        // This generation's own capture hooks, guard, and pod maps are live,
+        // so the links an earlier generation pinned to keep the pod enforced
+        // across the restart can go (GHSA-7q68-vc4h-r27x).
+        release_adopted_pod_links(backend, metrics, pod_uid, "pod re-enrolled");
         if let Err(error) = refresh_cni_owned_cleanup_snapshot(pod_states, pod_uid) {
             warn!(
                 pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
@@ -9594,12 +9617,95 @@ fn verify_failed_enrollment_cleanup_on_removal(
 /// disabled reconciler independently verifies the same closed pod-map posture,
 /// so removed pods must not lose their producer close handoff solely because
 /// the current process is no longer arming UDP capture.
+/// Release the per-pod links an earlier node-agent generation pinned for
+/// `pod_uid` (GHSA-7q68-vc4h-r27x). A failure keeps them attached — the pod
+/// stays captured and guarded by the previous generation's programs — and is
+/// counted; the backend keeps the adoption and the retry tick retries it
+/// (`retry_adopted_pod_link_releases`).
+fn release_adopted_pod_links(
+    backend: &mut dyn EbpfBackend,
+    metrics: &NodeAgentMetrics,
+    pod_uid: &str,
+    context: &'static str,
+) {
+    let result = backend.release_adopted_pod_links(pod_uid);
+    if result.is_ok() {
+        ADOPTED_POD_LINK_RELEASES_PENDING.remove(pod_uid);
+    } else {
+        ADOPTED_POD_LINK_RELEASES_PENDING.insert(pod_uid.to_string(), ());
+    }
+    if let Err(e) = result {
+        warn!(
+            pod_uid = %crate::startup::sanitize_k8s_identifier(pod_uid),
+            error = %crate::startup::sanitize_startup_scalar(&e),
+            context,
+            "Failed to release the previous node-agent generation's pinned links for pod"
+        );
+        metrics.record_attach_error();
+    }
+}
+
+/// The authoritative relist named every pod on this node. Links an earlier
+/// generation pinned for any OTHER pod belong to a pod deleted while no
+/// node-agent ran, so they are released (GHSA-7q68-vc4h-r27x). Pods that are
+/// present but not yet re-enrolled (a failing enrollment keeps retrying) keep
+/// their adopted enforcement.
+fn release_adopted_pod_links_absent_from_relist(
+    backend: &mut dyn EbpfBackend,
+    metrics: &NodeAgentMetrics,
+    seen: &HashSet<String>,
+) {
+    for pod_uid in backend.adopted_pod_uids() {
+        if !seen.contains(&pod_uid) {
+            release_adopted_pod_links(backend, metrics, &pod_uid, "pod absent from relist");
+        }
+    }
+}
+
+/// Retry releasing the earlier generation's pinned links of every pod this
+/// generation has already re-enrolled (its own guard is attached), and of
+/// every pod whose release was decided but failed (removed, or absent from the
+/// relist). Without this, a failed release would never be retried: later
+/// updates of an unchanged pod are no-ops, a removed pod has no state left,
+/// and the relist sweep runs once per relist. Both generations' capture hooks
+/// would stay stacked and break the pod's outbound connects. Pods neither
+/// re-enrolled nor removed keep their adopted enforcement.
+fn retry_adopted_pod_link_releases(
+    backend: &mut dyn EbpfBackend,
+    pod_states: &DashMap<String, PodAttachmentState>,
+    metrics: &NodeAgentMetrics,
+) {
+    for pod_uid in backend.adopted_pod_uids() {
+        if ADOPTED_POD_LINK_RELEASES_PENDING.contains_key(&pod_uid)
+            || pod_states.get(&pod_uid).is_some_and(|state| state.attached)
+        {
+            release_adopted_pod_links(backend, metrics, &pod_uid, "retry after failed release");
+        }
+    }
+}
+
 pub fn handle_pod_removed(
     backend: &mut dyn EbpfBackend,
     pod_states: &DashMap<String, PodAttachmentState>,
     config: &NodeAgentConfig,
     metrics: &NodeAgentMetrics,
     pod_uid: &str,
+) {
+    handle_pod_removed_inner(backend, pod_states, config, metrics, pod_uid, true);
+}
+
+/// `release_adopted_links: false` is for a teardown that is NOT evidence the
+/// pod is gone (re-driving an unconfirmed sandbox-replacement teardown before
+/// re-enrolling the same, still-running pod): the links an earlier generation
+/// pinned keep enforcing until this generation's own enrollment succeeds or a
+/// real removal arrives (GHSA-7q68-vc4h-r27x).
+fn handle_pod_removed_inner(
+    backend: &mut dyn EbpfBackend,
+    pod_states: &DashMap<String, PodAttachmentState>,
+    config: &NodeAgentConfig,
+    metrics: &NodeAgentMetrics,
+    pod_uid: &str,
+    release_adopted_links: bool,
 ) {
     let state_key = pod_state_key(pod_states, pod_uid);
     // Snapshot before teardown: a failed attempt may have written partial
@@ -9628,6 +9734,12 @@ pub fn handle_pod_removed(
         // the proxy's ~2s reconcile window cannot observe a stale `ready` for the
         // torn-down listener.
         remove_pod_ready_marker(dir, pod_uid);
+    }
+    // A removal (pod deleted, left the mesh, sandbox replaced, or absent from
+    // the relist) also ends the enforcement an earlier node-agent generation
+    // pinned for this pod and this generation never re-enrolled.
+    if release_adopted_links {
+        release_adopted_pod_links(backend, metrics, pod_uid, "pod removed");
     }
 
     let removed = pod_states.remove(pod_uid);
@@ -10689,6 +10801,20 @@ impl Drop for InitializedBackendOwner<'_> {
     }
 }
 
+/// Shutdown half of the per-pod teardown: drop each enrolled pod's registry
+/// entry and readiness markers, and hand its BPF links over to the next
+/// generation instead of detaching them (GHSA-7q68-vc4h-r27x).
+///
+/// A shutdown is not a removal. A DaemonSet rollout, config change, or upgrade
+/// stops this process while every enrolled pod keeps running, and detaching
+/// here used to turn each of them into a plain pod — reachable in plaintext by
+/// any caller, past `PeerAuthentication STRICT` and every `AuthorizationPolicy`
+/// — until the next generation re-enrolled it. Pinned links stay attached
+/// instead: the direct-pod guard keeps dropping non-relay inbound connections,
+/// and the capture hooks keep steering outbound TCP at an in-netns listener
+/// that is closed while the registry entry is gone, so connects are refused
+/// rather than leaving uncaptured. The next generation adopts the pins and
+/// releases each once it has re-enrolled that pod or proven it removed.
 fn detach_enrolled_pods(
     backend: &mut dyn EbpfBackend,
     pod_states: &DashMap<String, PodAttachmentState>,
@@ -10697,22 +10823,25 @@ fn detach_enrolled_pods(
     for entry in pod_states.iter() {
         let state = entry.value();
         // Drop the in-netns registry entry + readiness marker so a mesh proxy
-        // that keeps running after this node-agent stops/restarts does not keep a
-        // dead in-netns listener open for a pod that is no longer enrolled.
+        // that keeps running after this node-agent stops/restarts closes the
+        // pod's in-netns listener: the still-attached capture hook then fails
+        // the pod's outbound connects closed until the next generation
+        // re-enrolls the pod and republishes the entry.
         if let Some(dir) = &config.node_waypoint_pod_registry_dir {
             remove_pod_registry(dir, &state.pod_uid);
             remove_pod_ready_marker(dir, &state.pod_uid);
         }
         if state.attached
-            && let Err(e) = backend.detach_pod(&state.pod_uid)
+            && let Err(e) = backend.retain_pod_for_restart(&state.pod_uid)
         {
-            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(&state.pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach BPF programs during shutdown");
+            warn!(pod_uid = %crate::startup::sanitize_k8s_identifier(&state.pod_uid), error = %crate::startup::sanitize_startup_scalar(&e), "Failed to detach unpinned BPF programs during shutdown");
         }
     }
 }
 
-/// Ordered node-agent teardown: per-pod detach first (dropping each enrolled
-/// pod's registry entry and readiness markers), then the node-global
+/// Ordered node-agent teardown: per-pod handover first (dropping each enrolled
+/// pod's registry entry and readiness markers, and leaving its pinned links
+/// attached — see [`detach_enrolled_pods`]), then the node-global
 /// `cleanup_all`.
 ///
 /// This is the whole body of the normal shutdown path;
@@ -10722,11 +10851,13 @@ fn detach_enrolled_pods(
 /// against the real production code rather than a test-local copy (the owner
 /// takes the backend by value, so a consumed mock is no longer observable).
 ///
-/// Deliberately does NOT write the `.udp-not-ready` ack. By this point
-/// `cleanup_all()` has detached the tc classifier and torn down the pod-IP
-/// registry, so the host-veth gate that normally drops pod-originated UDP is
-/// *gone*, not closed. If a mesh proxy keeps running across a node-agent
-/// DaemonSet restart, publishing the ack would tell its still-live per-netns
+/// Deliberately does NOT write the `.udp-not-ready` ack. By this point this
+/// process has given up the tc classifier and its pod-IP maps: a pinned guard
+/// keeps enforcing the last published UDP readiness (open for a ready pod),
+/// and an unpinned one is detached, so the host-veth gate that normally drops
+/// pod-originated UDP is not *closed* in either case. If a mesh proxy keeps
+/// running across a node-agent DaemonSet restart, publishing the ack would
+/// tell its still-live per-netns
 /// producer that the host gate is closed (`retain_guard = false`) and let it
 /// tear its in-netns DROP guard down into plaintext — enrolled pods would then
 /// egress UDP uncaptured/unauthorized until the new node-agent re-enrolls and
@@ -12704,7 +12835,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_backend_state_detaches_attached() {
+    fn shutdown_backend_state_hands_attached_pods_to_the_next_generation() {
         let mut backend = MockEbpfBackend::default();
         let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
         pod_states.insert(
@@ -12757,9 +12888,303 @@ mod tests {
         };
         shutdown_backend_state(&mut backend, &pod_states, &config);
 
-        assert_eq!(backend.detached_pods.len(), 1);
-        assert_eq!(backend.detached_pods[0], "pod-1");
+        // GHSA-7q68-vc4h-r27x: a shutdown is not a removal. The attached pod's
+        // links are handed over (left pinned) instead of detached, so the pod
+        // stays captured and guarded while no node-agent runs.
+        assert_eq!(backend.retained_for_restart_pods, vec!["pod-1".to_string()]);
+        assert!(
+            backend.detached_pods.is_empty(),
+            "shutdown must not detach enrolled pods: {:?}",
+            backend.detached_pods
+        );
         assert!(backend.cleaned_up);
+    }
+
+    /// Enrollment event for the GHSA-7q68-vc4h-r27x handover tests.
+    fn adopted_handover_test_config(cgroup_root: &std::path::Path) -> NodeAgentConfig {
+        NodeAgentConfig {
+            node_name: "test-node".to_string(),
+            capture_config: CaptureConfig::explicit(15006, 15001),
+            cgroup_root: cgroup_root.to_string_lossy().to_string(),
+            bpf_fs_path: "/nonexistent".to_string(),
+            fallback_mode: FallbackMode::Fail,
+            excluded_namespaces: HashSet::new(),
+            capture_contract: CaptureContract::local_pod_defaults(),
+            trust_domain: "cluster.local".to_string(),
+            node_waypoint_pod_registry_dir: None,
+        }
+    }
+
+    #[test]
+    fn re_enrollment_releases_adopted_links_only_after_its_own_guard_is_attached() {
+        let _veth_guard = crate::ebpf::veth::tests::TestOverrideGuard::new("veth_test");
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        // A previous generation pinned this pod's links before it stopped.
+        backend.adopted_pods.insert("pod-adopted-1".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cgroup_root.path().join("kubepods/podpod-adopted-1")).unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+        let labels = HashMap::from([("ferrum.io/mesh".to_string(), "enabled".to_string())]);
+        let annotations = HashMap::new();
+        let event = PodEvent {
+            pod_uid: "pod-adopted-1",
+            pod_name: "test-pod",
+            namespace: "default",
+            service_account: None,
+            labels: &labels,
+            annotations: &annotations,
+            pod_ip_str: Some("10.0.0.41"),
+            pod_source_ips: PodSourceIps::from_primary_str(Some("10.0.0.41")),
+            node_probe_ports: Vec::new(),
+            inbound_redirect_ports: Vec::new(),
+            veth_iface_override: Some("veth-mock"),
+            host_network: false,
+        };
+
+        handle_pod_added(&mut backend, &pod_states, &config, &metrics, &event);
+
+        assert!(pod_states.contains_key("pod-adopted-1"));
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-adopted-1".to_string()]
+        );
+        assert!(backend.adopted_pods.is_empty());
+        // Both guard directions were attached before the old links went, so
+        // the pod is never without a guard during the handover.
+        assert!(
+            backend
+                .operations
+                .contains(&"release_adopted_pod_links:pod-adopted-1:tc=2".to_string()),
+            "{:?}",
+            backend.operations
+        );
+        assert!(
+            backend
+                .pod_ips
+                .contains_key(&std::net::Ipv4Addr::new(10, 0, 0, 41)),
+            "the new generation's pod map entry precedes the release"
+        );
+    }
+
+    #[test]
+    fn failed_re_enrollment_keeps_the_adopted_links_enforcing() {
+        let _veth_guard = crate::ebpf::veth::tests::TestOverrideGuard::new("veth_test");
+        let mut backend = MockEbpfBackend {
+            fail_attach_tc: true,
+            ..MockEbpfBackend::default()
+        };
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-adopted-2".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(cgroup_root.path().join("kubepods/podpod-adopted-2")).unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+        let labels = HashMap::from([("ferrum.io/mesh".to_string(), "enabled".to_string())]);
+        let annotations = HashMap::new();
+        let event = PodEvent {
+            pod_uid: "pod-adopted-2",
+            pod_name: "test-pod",
+            namespace: "default",
+            service_account: None,
+            labels: &labels,
+            annotations: &annotations,
+            pod_ip_str: Some("10.0.0.42"),
+            pod_source_ips: PodSourceIps::from_primary_str(Some("10.0.0.42")),
+            node_probe_ports: Vec::new(),
+            inbound_redirect_ports: Vec::new(),
+            veth_iface_override: Some("veth-mock"),
+            host_network: false,
+        };
+
+        handle_pod_added(&mut backend, &pod_states, &config, &metrics, &event);
+
+        assert!(!pod_states.contains_key("pod-adopted-2"));
+        // The partial enrollment is rolled back, but the previous generation's
+        // links are not: they keep the pod captured and guarded until a retry
+        // succeeds or the pod is removed.
+        assert!(backend.released_adopted_pods.is_empty());
+        assert!(backend.adopted_pods.contains("pod-adopted-2"));
+    }
+
+    #[test]
+    fn removal_releases_adopted_links_of_a_pod_never_re_enrolled() {
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-adopted-3".to_string());
+        backend.adopted_pods.insert("pod-adopted-keep".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+
+        handle_pod_removed(
+            &mut backend,
+            &pod_states,
+            &config,
+            &metrics,
+            "pod-adopted-3",
+        );
+
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-adopted-3".to_string()]
+        );
+        assert!(backend.adopted_pods.contains("pod-adopted-keep"));
+    }
+
+    #[test]
+    fn sandbox_replacement_redrive_keeps_adopted_links() {
+        // Re-driving an unconfirmed sandbox-replacement teardown before
+        // re-enrolling the same pod is not evidence the pod is gone: after a
+        // restart it also matches a running pod whose first re-enrollment
+        // failed, which must stay guarded by the earlier generation's links.
+        let mut backend = MockEbpfBackend::default();
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-redrive".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+
+        handle_pod_removed_inner(
+            &mut backend,
+            &pod_states,
+            &config,
+            &metrics,
+            "pod-redrive",
+            false,
+        );
+
+        assert!(backend.released_adopted_pods.is_empty());
+        assert!(backend.adopted_pods.contains("pod-redrive"));
+    }
+
+    #[test]
+    fn relist_releases_adopted_links_only_for_pods_no_longer_on_the_node() {
+        let mut backend = MockEbpfBackend::default();
+        backend.adopted_pods.insert("pod-gone".to_string());
+        backend.adopted_pods.insert("pod-still-here".to_string());
+        let metrics = NodeAgentMetrics::default();
+        let seen = HashSet::from(["pod-still-here".to_string()]);
+
+        release_adopted_pod_links_absent_from_relist(&mut backend, &metrics, &seen);
+
+        assert_eq!(backend.released_adopted_pods, vec!["pod-gone".to_string()]);
+        // A pod still present (its re-enrollment may be retrying) keeps the
+        // previous generation's enforcement.
+        assert!(backend.adopted_pods.contains("pod-still-here"));
+    }
+
+    #[test]
+    fn failed_adopted_link_release_is_counted_and_kept_for_retry() {
+        let mut backend = MockEbpfBackend {
+            fail_release_adopted_pod_links: true,
+            ..MockEbpfBackend::default()
+        };
+        backend.adopted_pods.insert("pod-stuck".to_string());
+        let metrics = NodeAgentMetrics::default();
+
+        release_adopted_pod_links_absent_from_relist(&mut backend, &metrics, &HashSet::new());
+
+        assert!(backend.adopted_pods.contains("pod-stuck"));
+        assert_eq!(metrics.attach_errors.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn retry_tick_releases_adopted_links_only_for_re_enrolled_pods() {
+        fn state(pod_uid: &str, attached: bool) -> PodAttachmentState {
+            PodAttachmentState {
+                pod_uid: pod_uid.to_string(),
+                pod_name: "test-pod".to_string(),
+                namespace: "default".to_string(),
+                pod_ip: None,
+                pod_ip6: None,
+                cgroup_path: None,
+                veth_iface: Some("veth-mock".to_string()),
+                attached,
+                include_ports_cgroup_ids: Vec::new(),
+                include_ports_policy: None,
+                workload_identity_cgroup_ids: Vec::new(),
+                node_probe_ports: Vec::new(),
+                inbound_redirect_ports: Vec::new(),
+            }
+        }
+        // The release after re-enrollment failed once: the pod is attached by
+        // this generation but still has the earlier generation's links.
+        let mut backend = MockEbpfBackend {
+            fail_release_adopted_pod_links: true,
+            ..MockEbpfBackend::default()
+        };
+        for uid in ["pod-re-enrolled", "pod-not-yet-enrolled", "pod-unknown"] {
+            backend.adopted_pods.insert(uid.to_string());
+        }
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        pod_states.insert(
+            "pod-re-enrolled".to_string(),
+            state("pod-re-enrolled", true),
+        );
+        pod_states.insert(
+            "pod-not-yet-enrolled".to_string(),
+            state("pod-not-yet-enrolled", false),
+        );
+        let metrics = NodeAgentMetrics::default();
+
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+        assert!(backend.adopted_pods.contains("pod-re-enrolled"));
+        assert_eq!(metrics.attach_errors.load(Ordering::Relaxed), 1);
+
+        backend.fail_release_adopted_pod_links = false;
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-re-enrolled".to_string()]
+        );
+        // Without this generation's own guard attached, the adopted links stay.
+        assert!(backend.adopted_pods.contains("pod-not-yet-enrolled"));
+        assert!(backend.adopted_pods.contains("pod-unknown"));
+    }
+
+    #[test]
+    fn retry_tick_retries_a_failed_release_of_a_removed_pod() {
+        let mut backend = MockEbpfBackend {
+            fail_release_adopted_pod_links: true,
+            ..MockEbpfBackend::default()
+        };
+        backend.load_programs().unwrap();
+        backend.adopted_pods.insert("pod-removed-retry".to_string());
+        backend
+            .adopted_pods
+            .insert("pod-present-not-enrolled".to_string());
+        let pod_states: DashMap<String, PodAttachmentState> = DashMap::new();
+        let metrics = NodeAgentMetrics::default();
+        let cgroup_root = tempfile::tempdir().unwrap();
+        let config = adopted_handover_test_config(cgroup_root.path());
+
+        handle_pod_removed(
+            &mut backend,
+            &pod_states,
+            &config,
+            &metrics,
+            "pod-removed-retry",
+        );
+        assert!(backend.adopted_pods.contains("pod-removed-retry"));
+
+        backend.fail_release_adopted_pod_links = false;
+        retry_adopted_pod_link_releases(&mut backend, &pod_states, &metrics);
+
+        // No pod state is left for the removed pod; the failed release itself
+        // schedules the retry.
+        assert_eq!(
+            backend.released_adopted_pods,
+            vec!["pod-removed-retry".to_string()]
+        );
+        assert!(!ADOPTED_POD_LINK_RELEASES_PENDING.contains_key("pod-removed-retry"));
+        assert!(backend.adopted_pods.contains("pod-present-not-enrolled"));
     }
 
     #[test]

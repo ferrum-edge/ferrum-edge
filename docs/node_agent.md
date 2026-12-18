@@ -53,7 +53,24 @@ correlate a new socket with stale evidence. In-flight samples across reload are 
 not reconstructed. These hooks are observability-only and always pass traffic;
 capture identity and its fail-closed readiness contract remain authoritative.
 
-Ordering on the normal shutdown path is per-pod first, then node-global: enrolled pods are detached (dropping their registry entries and readiness markers) before `cleanup_all` tears down the shared maps and pins. The `Drop` safety net has no access to the pod table, so it performs the node-global `cleanup_all` only; it exists to guarantee the pins are released, not to substitute for an orderly shutdown.
+Ordering on the normal shutdown path is per-pod first, then node-global: each enrolled pod is handed over to the next generation (its registry entry and readiness markers are dropped, its pinned per-pod links are left attached — see below) before `cleanup_all` tears down the shared maps and node-level pins. The `Drop` safety net has no access to the pod table, so it performs the node-global `cleanup_all` only; it exists to guarantee the node-level pins are released, not to substitute for an orderly shutdown.
+
+### Enforcement while the node-agent is not running (GHSA-7q68-vc4h-r27x)
+
+A node-agent that is not running must not turn enrolled pods into plain pods. Every per-pod hook the agent attaches through a kernel `bpf_link` is therefore pinned at `/sys/fs/bpf/ferrum/pods/<pod uid>/<hook>-<kernel link id>` on the host bpffs (the chart mounts `nodeAgent.bpfFsPath` there): the cgroup capture hooks (`connect4`/`connect6`, `getpeername4`/`getpeername6`) and the host-veth direct-pod guard (`ferrum_tc_inbound`, both directions). A pinned link stays attached after its process exits, so a DaemonSet rollout, a config change, SIGKILL, an OOM kill, a crash, or an agent that fails at startup and crash-loops leaves every enrolled pod captured and guarded, running the last generation's programs against its last published maps:
+
+- **Inbound.** Direct TCP connection attempts to an enrolled pod are still dropped unless they come from a trusted node source with the relay mark (the NodeWaypoint relay) or are kubelet probes on the pod's probe ports. Plaintext and `DENY`-listed callers stay out; traffic through the waypoint keeps working.
+- **Outbound.** TCP from an enrolled pod is still steered at its capture listener. On a graceful shutdown the pod's registry entry is removed, the mesh proxy closes that pod's in-netns listener, and the pod's outbound connects are refused until the next generation re-enrolls it. They never leave uncaptured.
+- **UDP** keeps its existing fail-closed restart behaviour (see "Ambient UDP" below).
+
+The next generation adopts the pins it finds at load. For each pod it attaches and pins its own links next to the adopted ones, writes the pod's map entries, and only then unpins the adopted links, so the guard is never absent. While both sets are attached (one enrollment pass), the pod's new outbound connects can fail; they cannot bypass capture. A pod whose re-enrollment fails keeps the previous generation's links until a retry succeeds or the pod is removed. A pod that left the mesh or was deleted while no agent ran is released when the agent sees the removal, or at the end of its initial pod relist (every pin for a pod UID the relist did not name). Only removals (pod deletion, leaving the mesh, sandbox replacement, CNI DEL/GC) unpin and detach a pod's links; a shutdown never does.
+
+What this does **not** cover:
+
+- **Kernels below 6.6.** The guard is then a legacy netlink/`clsact` filter, which is not a `bpf_link` and cannot be pinned; a graceful shutdown still detaches it, so direct inbound connections reach the pod until the next generation re-enrolls it. Cgroup capture hooks are pinned from 5.7. Run kernel 6.6 or newer for the full guarantee.
+- **Pin failures.** For a pod that still has an earlier generation's pinned links, a link that cannot be pinned fails the enrollment (it is retried) and the pinned links keep enforcing; an unpinned link never replaces a pinned one. For any other pod, a link that cannot be pinned (logged as a warning) stays attached for the life of the process only.
+- **New and changed pods.** Pods created while no node-agent runs are not enrolled (with the CNI chain installed, their sandbox creation fails instead), and label, policy-map, and pod-IP changes are applied only when an agent runs. Treat node-agent readiness as a security signal and alert on it.
+- **Removing Ferrum from a node.** Because a shutdown is not a removal, uninstalling the chart, setting `nodeAgent.enabled=false`, or switching away from eBPF capture leaves running enrolled pods captured and guarded with no agent: their outbound connects are refused and direct inbound connections are dropped. Un-mesh the pods while the node-agent is still running, by the pod-level opt-in that enrollment reads: drop the `ferrum.io/mesh` label and `ferrum.io/inject` annotation from the workload's pod template (which replaces the pods) or from the running pods themselves. A namespace label does not un-enroll running pods. Otherwise delete `/sys/fs/bpf/ferrum/pods` on the node after the agent is gone, which detaches everything. Restarting the workloads instead restores their connectivity (new pods get new cgroups and veths), but the old pods' pins stay in bpffs, keeping their now-inert links and programs loaded until that directory is deleted, the node reboots, or a later node-agent releases them at its first relist.
 
 ## Pod Lifecycle Events
 
@@ -750,7 +767,10 @@ host-veth UDP gate; producers rewrite readiness on their next registry poll
 (at most two seconds) and the node-agent reopens the gate on its next readiness
 reconcile (at most 250 ms). Budget roughly 2.5 seconds of fail-closed UDP
 unavailability per node-agent restart; traffic is dropped during the interval,
-not allowed to bypass capture.
+not allowed to bypass capture. TCP fails closed across a restart too: the
+pinned capture hooks and direct-pod guard stay attached while no node-agent
+runs (see "Enforcement while the node-agent is not running"; kernel 6.6 or
+newer for the guard).
 
 #### Ambient UDP placement migration (enforced hard-upgrade guard)
 

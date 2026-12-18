@@ -97,7 +97,13 @@ async fn shutdown_requested_cleans_up_and_returns_ok() {
         backend.cleanup_all_calls, 1,
         "the borrowed cleanup owner must clean up exactly once (shutdown_pods latches Drop)"
     );
-    assert_eq!(backend.detached_pods, vec!["pod-shutdown".to_string()]);
+    // GHSA-7q68-vc4h-r27x: a node-agent exit hands attached pods to the next
+    // generation (their pinned links stay attached); it never detaches them.
+    assert_eq!(
+        backend.retained_for_restart_pods,
+        vec!["pod-shutdown".to_string()]
+    );
+    assert!(backend.detached_pods.is_empty());
 }
 
 #[tokio::test]
@@ -137,7 +143,13 @@ async fn shutdown_signalled_while_parked_returns_ok() {
     );
     assert!(backend.cleaned_up);
     assert_eq!(backend.cleanup_all_calls, 1);
-    assert_eq!(backend.detached_pods, vec!["pod-parked".to_string()]);
+    // GHSA-7q68-vc4h-r27x: a node-agent exit hands attached pods to the next
+    // generation (their pinned links stay attached); it never detaches them.
+    assert_eq!(
+        backend.retained_for_restart_pods,
+        vec!["pod-parked".to_string()]
+    );
+    assert!(backend.detached_pods.is_empty());
 }
 
 #[tokio::test]
@@ -177,7 +189,13 @@ async fn shutdown_requested_wins_over_a_racing_exhausted_stream() {
     assert!(*shutdown_tx.borrow());
     assert!(backend.cleaned_up);
     assert_eq!(backend.cleanup_all_calls, 1);
-    assert_eq!(backend.detached_pods, vec!["pod-shutdown-race".to_string()]);
+    // GHSA-7q68-vc4h-r27x: a node-agent exit hands attached pods to the next
+    // generation (their pinned links stay attached); it never detaches them.
+    assert_eq!(
+        backend.retained_for_restart_pods,
+        vec!["pod-shutdown-race".to_string()]
+    );
+    assert!(backend.detached_pods.is_empty());
 }
 
 #[tokio::test]
@@ -216,7 +234,13 @@ async fn watcher_exhaustion_cleans_up_and_returns_err() {
         backend.cleanup_all_calls, 1,
         "the error path must not double-clean via Drop after shutdown_pods"
     );
-    assert_eq!(backend.detached_pods, vec!["pod-exhausted".to_string()]);
+    // GHSA-7q68-vc4h-r27x: a node-agent exit hands attached pods to the next
+    // generation (their pinned links stay attached); it never detaches them.
+    assert_eq!(
+        backend.retained_for_restart_pods,
+        vec!["pod-exhausted".to_string()]
+    );
+    assert!(backend.detached_pods.is_empty());
 }
 
 #[tokio::test]
