@@ -2870,6 +2870,186 @@ fn refused_root_namespace_gateway_class_typo_policy_applies_to_nothing() {
 }
 
 #[test]
+fn refused_existing_non_waypoint_gateway_target_ref_reports_namespace_scope() {
+    let service = object(
+        "v1",
+        "Service",
+        "srva",
+        json!({ "ports": [{ "name": "http", "port": 80 }] }),
+    );
+    let ingress_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "public-ingress-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    let mixed = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-mixed-ingress",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                { "kind": "Service", "group": "", "name": "srva" },
+                {
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": "public-ingress-gw"
+                }
+            ],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let solo = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-solo-ingress",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "Gateway",
+                "group": "gateway.networking.k8s.io",
+                "name": "public-ingress-gw"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let absent = object(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "deny-missing-gw",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "Gateway",
+                "group": "gateway.networking.k8s.io",
+                "name": "missing-gw"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let updates =
+        plan_istio_status_updates(&[service, ingress_gateway, mixed, solo, absent], options());
+
+    for name in ["deny-mixed-ingress", "deny-solo-ingress"] {
+        let (translation, message) =
+            refused_translation(update_for(&updates, "AuthorizationPolicy", name));
+        assert_eq!(translation["enforcement"].as_str(), Some("deny_all"));
+        assert_eq!(translation["enforcement_scope"].as_str(), Some("namespace"));
+        assert!(
+            message.contains("non-waypoint gatewayClassName")
+                && message.contains("every workload in namespace \"default\"")
+                && !message.contains("a target that does not exist matches nothing"),
+            "{name}: {message}"
+        );
+    }
+
+    let (missing_translation, missing_message) = refused_translation(update_for(
+        &updates,
+        "AuthorizationPolicy",
+        "deny-missing-gw",
+    ));
+    assert_eq!(
+        missing_translation["enforcement"].as_str(),
+        Some("deny_all")
+    );
+    assert_eq!(
+        missing_translation["enforcement_scope"].as_str(),
+        Some("target_refs")
+    );
+    assert!(
+        missing_message.contains("a target that does not exist matches nothing")
+            && missing_message.contains("sidecars are not affected"),
+        "{missing_message}"
+    );
+}
+
+#[test]
+fn refused_root_namespace_existing_non_waypoint_gateway_class_reports_mesh_scope() {
+    let options = K8sTranslationOptions::new(
+        "istio-system".to_string(),
+        TrustDomain::new("cluster.local").expect("test trust domain"),
+    )
+    .with_istio_root_namespace("istio-system".to_string());
+    let ferrum_class = object_in(
+        "gateway.networking.k8s.io/v1",
+        "GatewayClass",
+        "",
+        "ferrum",
+        json!({ "controllerName": "ferrum.io/gateway-controller" }),
+    );
+    let existing = object_in(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "istio-system",
+        "deny-ingress-class",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "GatewayClass",
+                "group": "gateway.networking.k8s.io",
+                "name": "ferrum"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let typo = object_in(
+        "security.istio.io/v1",
+        "AuthorizationPolicy",
+        "istio-system",
+        "deny-typo-class",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{
+                "kind": "GatewayClass",
+                "group": "gateway.networking.k8s.io",
+                "name": "typo-class"
+            }],
+            "rules": [{ "to": [{ "operation": { "paths": ["/admin"] } }] }]
+        }),
+    );
+    let updates = plan_istio_status_updates(&[ferrum_class, existing, typo], options);
+
+    let (existing_translation, existing_message) = refused_translation(update_for(
+        &updates,
+        "AuthorizationPolicy",
+        "deny-ingress-class",
+    ));
+    assert_eq!(
+        existing_translation["enforcement"].as_str(),
+        Some("deny_all")
+    );
+    assert_eq!(
+        existing_translation["enforcement_scope"].as_str(),
+        Some("mesh")
+    );
+    assert!(
+        existing_message.contains("exists but is not a waypoint GatewayClass")
+            && existing_message.contains("every workload in the mesh"),
+        "{existing_message}"
+    );
+
+    let (typo_translation, typo_message) = refused_translation(update_for(
+        &updates,
+        "AuthorizationPolicy",
+        "deny-typo-class",
+    ));
+    assert_eq!(typo_translation["enforcement"].as_str(), Some("none"));
+    assert!(typo_translation.get("enforcement_scope").is_none());
+    assert!(
+        typo_message.contains("is unsupported") && typo_message.contains("applies to nothing"),
+        "{typo_message}"
+    );
+}
+
+#[test]
 fn refused_selector_authorization_policy_keeps_its_selector_reach() {
     let policy = object(
         "security.istio.io/v1",

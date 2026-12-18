@@ -1092,3 +1092,241 @@ fn missing_target_marker_follows_a_target_the_native_layer_supplies() {
         "a waypoint not bound to the target does not carry the marker"
     );
 }
+
+/// An existing non-waypoint ingress Gateway beside a resolved Service is an
+/// unplaceable target, not a missing Gateway: the whole policy must be
+/// refused and keep the namespace-wide fail-closed marker instead of being
+/// accepted with the ingress Gateway silently unenforced.
+#[test]
+fn mixed_target_refs_with_existing_non_waypoint_gateway_is_refused_fail_closed() {
+    let ingress_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "public-ingress-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    let policy = authorization_policy(
+        "deny-mixed-ingress",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": "public-ingress-gw"
+                }
+            ],
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    );
+    let (translation, refused_names) =
+        translate_with_pods(&[service("srva"), ingress_gateway, policy]);
+    assert_eq!(
+        refused_names,
+        vec!["deny-mixed-ingress".to_string()],
+        "existing non-waypoint Gateway must never be deferred as Missing"
+    );
+    let marker = published_policy(&translation, "deny-mixed-ingress").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::Namespace {
+            namespace: "default".to_string()
+        },
+        "unplaceable non-waypoint Gateway target must keep the namespace-wide marker"
+    );
+    assert!(
+        is_deny(&decide_for(
+            &workload_slice(&translation, "default", "srva"),
+            &http("/x")
+        )),
+        "namespace-wide marker fails closed"
+    );
+    assert_admitted(&translation);
+}
+
+/// A solo existing non-waypoint Gateway (with a non-waypoint class or without
+/// `gatewayClassName`) fails closed with the namespace-wide marker, whereas a
+/// genuinely absent Gateway stays waypoint-only and matches nothing.
+#[test]
+fn solo_existing_non_waypoint_gateway_fails_closed_while_absent_gateway_matches_nothing() {
+    let ingress_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "public-ingress-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    let classless_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "classless-gw",
+        json!({}),
+    );
+    let gateway_policy = |name: &str, gw: &str| {
+        authorization_policy(
+            name,
+            json!({
+                "action": "DENY",
+                "targetRefs": [{
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": gw
+                }],
+                "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+            }),
+        )
+    };
+    let (translation, refused_names) = translate(&[
+        ingress_gateway,
+        classless_gateway,
+        gateway_policy("deny-ingress-gw", "public-ingress-gw"),
+        gateway_policy("deny-classless-gw", "classless-gw"),
+        gateway_policy("deny-missing-gw", "missing-gw"),
+    ]);
+    assert_eq!(
+        refused_names,
+        vec![
+            "deny-classless-gw".to_string(),
+            "deny-ingress-gw".to_string(),
+            "deny-missing-gw".to_string(),
+        ]
+    );
+    for name in ["deny-ingress-gw", "deny-classless-gw"] {
+        let marker = published_policy(&translation, name).expect("marker published");
+        assert_eq!(
+            marker.scope,
+            PolicyScope::Namespace {
+                namespace: "default".to_string()
+            },
+            "{name} targets an existing non-waypoint Gateway and must keep the namespace-wide marker"
+        );
+    }
+    let missing_marker =
+        published_policy(&translation, "deny-missing-gw").expect("missing marker published");
+    assert_eq!(
+        missing_marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![PolicyTargetAttachment::Gateway {
+                namespace: "default".to_string(),
+                name: "missing-gw".to_string(),
+            }]
+        },
+        "a genuinely absent Gateway keeps the waypoint-only attachment"
+    );
+
+    // Alone, the genuinely absent Gateway marker does not deny sidecars, and
+    // beside a valid Service sibling it stays accepted.
+    let (missing_only, refused_missing) =
+        translate(&[gateway_policy("deny-missing-gw", "missing-gw")]);
+    assert_eq!(refused_missing, vec!["deny-missing-gw".to_string()]);
+    assert_eq!(
+        decide_for(
+            &workload_slice(&missing_only, "default", "web"),
+            &http("/x")
+        ),
+        MeshAuthzDecision::Allow,
+        "absent Gateway marker must not reach sidecars"
+    );
+
+    let mixed_missing = authorization_policy(
+        "deny-mixed-missing-gw",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": "missing-gw"
+                }
+            ],
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    );
+    let (accepted_mixed, refused_mixed) = translate_with_pods(&[service("srva"), mixed_missing]);
+    assert!(
+        refused_mixed.is_empty(),
+        "genuinely absent Gateway beside a valid Service stays accepted: {refused_mixed:?}"
+    );
+    assert_admitted(&accepted_mixed);
+}
+
+/// A root-namespace policy targeting an existing non-waypoint `GatewayClass`
+/// (e.g. `ferrum` present in the snapshot) is unplaceable and must keep the
+/// mesh-wide fail-closed marker, whereas an absent/typo `GatewayClass` still
+/// publishes no marker.
+#[test]
+fn refused_root_existing_non_waypoint_gateway_class_fails_closed_mesh_wide() {
+    let ferrum_class = object(
+        "gateway.networking.k8s.io/v1",
+        "GatewayClass",
+        "",
+        "ferrum",
+        json!({ "controllerName": "ferrum.io/gateway-controller" }),
+    );
+    let class_policy = |name: &str, class: &str| {
+        object(
+            "security.istio.io/v1",
+            "AuthorizationPolicy",
+            ROOT_NS,
+            name,
+            json!({
+                "action": "DENY",
+                "targetRefs": [{
+                    "kind": "GatewayClass",
+                    "group": "gateway.networking.k8s.io",
+                    "name": class
+                }],
+                "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+            }),
+        )
+    };
+    let (translation, refused_names) = translate(&[
+        ferrum_class,
+        class_policy("deny-ingress-class", "ferrum"),
+        class_policy("deny-typo-class", "typo-class"),
+    ]);
+    assert_eq!(
+        refused_names,
+        vec![
+            "deny-ingress-class".to_string(),
+            "deny-typo-class".to_string(),
+        ]
+    );
+    let ingress_marker =
+        published_policy(&translation, "deny-ingress-class").expect("marker published");
+    assert_eq!(
+        ingress_marker.scope,
+        PolicyScope::MeshWide,
+        "existing non-waypoint GatewayClass must keep the mesh-wide fail-closed marker"
+    );
+    assert!(
+        is_deny(&decide_for(
+            &workload_slice(&translation, "default", "web"),
+            &l4()
+        )),
+        "mesh-wide fail-closed marker denies traffic across namespaces"
+    );
+    assert!(
+        published_policy(&translation, "deny-typo-class").is_none(),
+        "absent/typo GatewayClass publishes no marker"
+    );
+    assert_admitted(&translation);
+}

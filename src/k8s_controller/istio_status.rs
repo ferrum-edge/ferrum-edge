@@ -874,7 +874,7 @@ fn refused_marker_reach(
 
 /// The reach of a refused `targetRefs` AuthorizationPolicy's marker once the
 /// translator placed its targets (issue #7863): `(enforcement_scope, reach)`,
-/// or `None` when every arm names a class no Ferrum waypoint carries and no
+/// or `None` when every arm names an absent unsupported `GatewayClass` and no
 /// marker is published.
 fn refused_target_refs_marker_reach(
     target_reach: &RefusedTargetRefsReach,
@@ -1026,9 +1026,9 @@ fn authorization_policy_status(
             //
             // Issue #7863: the marker's reach is stated from the scope the
             // translator gives it: the targets of a `targetRefs` policy at
-            // their waypoints, nothing when every arm names a class no Ferrum
-            // waypoint carries, or
-            // the whole namespace (or mesh) when its targets cannot be placed.
+            // their waypoints, nothing when every arm names an absent
+            // unsupported `GatewayClass`, or the whole namespace (or mesh)
+            // when its targets cannot be placed.
             let action_value = object.spec.get("action");
             let (enforcement_scope, reach, note) = match target_reach {
                 Some(target_reach) => match refused_target_refs_marker_reach(target_reach) {
@@ -1042,8 +1042,9 @@ fn authorization_policy_status(
                 Some(Some("AUDIT")) => ("none", String::new()),
                 _ if applies_to_nothing => (
                     "none",
-                    "; none of its targetRefs names a waypoint class Ferrum serves, so like \
-                     Istio it applies to nothing and no fail-closed marker is published."
+                    "; none of its targetRefs names an existing GatewayClass or a waypoint class \
+                     Ferrum serves, so like Istio it applies to nothing and no fail-closed marker \
+                     is published."
                         .to_string(),
                 ),
                 None | Some(Some("ALLOW")) => (

@@ -86,15 +86,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   policy still named, or mistyping a root-namespace `GatewayClass`, denied
   all mesh traffic there. The marker now carries the policy's own targets,
   so it applies at their waypoints only; a target that does not exist
-  matches nothing, as in Istio. A policy whose every target names a waypoint
-  class no Ferrum waypoint carries publishes no marker. A targetRefs list
-  that mixes a missing Service or Gateway with a valid target stays accepted,
-  as native and file validation already allowed; the missing arm matches
-  nothing. Policies whose targets Ferrum cannot place (`ServiceEntry`,
+  matches nothing, as in Istio. A policy whose every target names an absent
+  unsupported `GatewayClass` (such as a typo) publishes no marker. A
+  targetRefs list that mixes a missing Service or Gateway with a valid target
+  stays accepted, as native and file validation already allowed; the missing
+  arm matches nothing. Policies whose targets Ferrum cannot place (an
+  existing non-waypoint `Gateway` or `GatewayClass`, `ServiceEntry`,
   unsupported kinds, malformed or cross-namespace entries) keep the
-  namespace-wide marker. Status reports the new reach as
-  `enforcement_scope: target_refs`, or `enforcement: none` for a policy that
-  applies to nothing.
+  namespace-wide (or mesh-wide from the root namespace) marker. Status
+  reports the new reach as `enforcement_scope: target_refs`, or
+  `enforcement: none` for a policy that applies to nothing.
 
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as

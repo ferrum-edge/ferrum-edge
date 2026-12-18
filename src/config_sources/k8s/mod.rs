@@ -1319,6 +1319,14 @@ pub(crate) struct K8sAccumulator {
         std::collections::BTreeMap<GatewayApiListenerKey, GatewayApiListenerKey>,
     /// Gateway `(namespace, name)` → `spec.gatewayClassName` for in-scope Gateways.
     pub(crate) gateway_class_name_by_gateway: HashMap<(String, String), String>,
+    /// In-scope non-waypoint `Gateway` objects observed in the snapshot,
+    /// keyed as `namespace -> name -> spec.gatewayClassName`.
+    ///
+    /// Populated from `objects` (not only `included_objects`) so an existing
+    /// non-waypoint Gateway — including one without `gatewayClassName` or
+    /// skipped for a listener error — is never misclassified as absent by
+    /// `AuthorizationPolicy` `targetRefs` resolution.
+    observed_non_waypoint_gateways: HashMap<String, HashMap<String, Option<String>>>,
     /// GatewayClass name → namespaced `UDPResponseAmplificationPolicy` referenced
     /// by `spec.parametersRef` when the referent is Ferrum's CRD.
     pub(crate) gateway_class_parameters_ref: HashMap<String, (String, String)>,
@@ -1418,6 +1426,7 @@ impl K8sAccumulator {
             gateway_api_frontend_tls_hostname_conflicts: std::collections::BTreeMap::new(),
             gateway_api_gateway_classes: HashMap::new(),
             gateway_class_name_by_gateway: HashMap::new(),
+            observed_non_waypoint_gateways: HashMap::new(),
             gateway_class_parameters_ref: HashMap::new(),
             namespace_labels: HashMap::new(),
             gateway_api_route_conflicts: Vec::new(),
@@ -1633,6 +1642,16 @@ impl K8sAccumulator {
             .waypoint_bindings
             .iter()
             .any(|binding| binding.namespace == namespace && binding.name == name)
+    }
+
+    /// Returns `Some(gateway_class_name)` when an in-scope non-waypoint
+    /// `Gateway` `(namespace, name)` exists in the snapshot, or `None` when
+    /// no such non-waypoint `Gateway` was observed.
+    pub(crate) fn non_waypoint_gateway(&self, namespace: &str, name: &str) -> Option<Option<&str>> {
+        self.observed_non_waypoint_gateways
+            .get(namespace)
+            .and_then(|by_name| by_name.get(name))
+            .map(Option::as_deref)
     }
 
     fn observe_namespace(&mut self, namespace: &str) {
@@ -2494,6 +2513,24 @@ where
             if object.kind == "WorkloadEntry" && includes_object_namespace(&acc.options, object) {
                 collect_explicit_workload_service(&mut acc, object);
             }
+        }
+    }
+
+    for object in objects {
+        if object.kind == "Gateway"
+            && includes_object_namespace(&acc.options, object)
+            && !gateway_api::is_waypoint_gateway(object)
+        {
+            let class_name = object
+                .spec
+                .get("gatewayClassName")
+                .and_then(Value::as_str)
+                .filter(|class| !class.trim().is_empty())
+                .map(ToOwned::to_owned);
+            acc.observed_non_waypoint_gateways
+                .entry(object.metadata.namespace.clone())
+                .or_default()
+                .insert(object.metadata.name.clone(), class_name);
         }
     }
 
