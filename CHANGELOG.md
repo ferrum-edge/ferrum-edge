@@ -1610,6 +1610,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   status, a client deadline, an authorization expiry), and a stream that ends
   without a status while the client is still connected stays `UNKNOWN`.
 
+- **Gateway API: a ListenerSet in another namespace now serves its routes on
+  the parent Gateway (#7847).** Routes attached through a ListenerSet listener
+  were materialized in the ListenerSet's namespace, which the Gateway's data
+  plane (scoped to the Gateway namespace) never loads, so a cross-namespace
+  ListenerSet's HTTP, TCP, UDP and TLS Passthrough listeners served nothing
+  while the ListenerSet, its listeners and the routes all reported
+  `Programmed=True`. Only terminating TLSRoutes were aligned. Every route kind
+  now materializes in the parent Gateway's namespace, while the ListenerSet and
+  route namespaces still govern attachment, Secret / ReferenceGrant resolution
+  and status. Host-overlap arbitration now compares such a route against the
+  Gateway namespace's route table, as it already did for a same-namespace
+  ListenerSet. A `RequestRedirect` without a port now takes the port of the
+  listener each proxy serves, so a route attached to listeners on two ports in
+  one namespace no longer drops the port from both redirects.
+
 - **eBPF: `ferrum_mesh_bpf_srtt_microseconds` records correct samples on every supported kernel.** The SOCK_OPS program read the smoothed RTT from the `RTT_CB` callback's second argument. Kernels before 6.10 (for example 6.8), inside the documented >= 5.7 range, pass 0 there, so every sample was dropped and the histogram stayed empty. On 6.10+ that argument is in the kernel's `<< 3` scale and was recorded unshifted, 8x too large. The program now uses the argument when the kernel passes it and otherwise the `bpf_sock_ops.srtt_us` field, shifted to microseconds in both cases. (#7821)
 
 - **Injected sidecars can hold a workload identity and present a JWT key id

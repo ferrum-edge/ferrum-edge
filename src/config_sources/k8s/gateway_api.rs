@@ -3047,7 +3047,7 @@ pub(crate) fn route_conflicts<'a>(
     // catch-all claims covering them (`covered_claim_conflicts` below).
     let covered_claims: Vec<CoveredRouteClaims> = route_entries
         .iter_mut()
-        .filter_map(strip_covered_route_claims)
+        .filter_map(|entry| strip_covered_route_claims(acc, entry))
         .collect();
 
     let mut conflicts = cross_kind_route_conflicts(&route_entries);
@@ -3068,7 +3068,8 @@ pub(crate) fn route_conflicts<'a>(
                 .push((entry.candidate.clone(), key.clone()));
         }
     }
-    let host_overlap_conflicts = host_overlap_route_conflicts(&route_entries, &cross_kind_losses);
+    let host_overlap_conflicts =
+        host_overlap_route_conflicts(acc, &route_entries, &cross_kind_losses);
     conflicts.extend(host_overlap_conflicts);
     conflicts.extend(udp_route_conflicts(&udp_entries));
     conflicts.extend(udp_route_conflicts(&tcp_entries));
@@ -3165,13 +3166,27 @@ struct RouteTableSlotDomain {
 
 impl RouteTableSlotDomain {
     /// HTTPRoute / GRPCRoute proxies materialize in their parent listener's
-    /// namespace (the parentless legacy shape in the route's own namespace) and
-    /// carry the listener's numeric port.
-    fn of(route: &K8sResourceKey, key: &GatewayApiRouteConflictKey) -> Self {
+    /// serving namespace ([`route_effective_serving_namespace`]: the parent
+    /// Gateway's namespace for a ListenerSet listener; the parentless legacy
+    /// shape in the route's own namespace) and carry the listener's numeric
+    /// port.
+    fn of(
+        acc: Option<&K8sAccumulator>,
+        route: &K8sResourceKey,
+        key: &GatewayApiRouteConflictKey,
+    ) -> Self {
         Self {
             namespace: key.listener.as_ref().map_or_else(
                 || route.namespace.clone(),
-                |listener| listener.namespace.clone(),
+                |listener| {
+                    acc.and_then(|acc| acc.gateway_api_listener_policies.get(listener))
+                        .map_or_else(
+                            || listener.namespace.clone(),
+                            |policy| {
+                                gateway_frontend_tls_slot_namespace(listener, policy).to_string()
+                            },
+                        )
+                },
             ),
             listen_port: key.listen_port,
             listen_path: key.listen_path.clone(),
@@ -3279,7 +3294,10 @@ struct CoveredRouteClaims {
 /// every catch-all claim covering it lost. Coverage is decided per
 /// `(route table, match)`, the same `(namespace, port)` slot materialization
 /// suppresses.
-fn strip_covered_route_claims(entry: &mut CrossKindRouteEntry) -> Option<CoveredRouteClaims> {
+fn strip_covered_route_claims(
+    acc: Option<&K8sAccumulator>,
+    entry: &mut CrossKindRouteEntry,
+) -> Option<CoveredRouteClaims> {
     let route = &entry.candidate.resource;
     let mut catch_all: HashMap<(RouteTableSlotDomain, &str), Vec<&GatewayApiRouteConflictKey>> =
         HashMap::new();
@@ -3287,7 +3305,7 @@ fn strip_covered_route_claims(entry: &mut CrossKindRouteEntry) -> Option<Covered
         if key.hostname == "*" && key.listener.is_some() {
             catch_all
                 .entry((
-                    RouteTableSlotDomain::of(route, key),
+                    RouteTableSlotDomain::of(acc, route, key),
                     key.match_signature.as_str(),
                 ))
                 .or_default()
@@ -3304,7 +3322,7 @@ fn strip_covered_route_claims(entry: &mut CrossKindRouteEntry) -> Option<Covered
         .filter_map(|key| {
             catch_all
                 .get(&(
-                    RouteTableSlotDomain::of(route, key),
+                    RouteTableSlotDomain::of(acc, route, key),
                     key.match_signature.as_str(),
                 ))
                 .map(|covering| {
@@ -3405,6 +3423,7 @@ fn claims_gateway_route_table(key: &GatewayApiRouteConflictKey) -> bool {
 /// identical-key or cross-kind conflict is never materialized, so it cannot
 /// block a third route here.
 fn host_overlap_route_conflicts(
+    acc: Option<&K8sAccumulator>,
     entries: &[CrossKindRouteEntry],
     cross_kind_losses: &HashSet<(&K8sResourceKey, &GatewayApiRouteConflictKey)>,
 ) -> Vec<GatewayApiRouteConflict> {
@@ -3444,7 +3463,7 @@ fn host_overlap_route_conflicts(
             {
                 continue;
             }
-            let domain = RouteTableSlotDomain::of(route, key);
+            let domain = RouteTableSlotDomain::of(acc, route, key);
             let hosts = conflict_hostname_proxy_hosts(&key.hostname);
             claims.push((route, key, domain, hosts));
         }
@@ -4004,7 +4023,8 @@ pub(super) fn refuse_oversized_mesh_route_dispatch_owners(
                         // duplicate-match conflicts only unblock additive rules
                         // on the same proxy, so freeze its budget lower bound
                         // instead of stopping batching.
-                        let loser_domain = RouteTableSlotDomain::of(&conflict.loser, &conflict.key);
+                        let loser_domain =
+                            RouteTableSlotDomain::of(Some(acc), &conflict.loser, &conflict.key);
                         let loser_hosts: Vec<String> =
                             conflict_hostname_proxy_hosts(&conflict.key.hostname)
                                 .into_iter()
@@ -4439,6 +4459,10 @@ fn udp_route_conflict_key(
 pub(crate) struct UdpListenerClaim {
     pub parent_ref: String,
     pub listener: GatewayApiListenerKey,
+    /// Namespace whose data plane serves the listener and so receives the
+    /// route's proxy ([`route_effective_serving_namespace`]): the parent
+    /// Gateway's namespace for a ListenerSet listener.
+    pub serving_namespace: String,
     pub port: u16,
 }
 
@@ -4477,6 +4501,13 @@ pub(crate) fn udp_route_listener_claims(
                 claims.push(UdpListenerClaim {
                     parent_ref: parent_ref_key.clone(),
                     listener: key.clone(),
+                    serving_namespace: route_effective_serving_namespace(
+                        object,
+                        key,
+                        policy,
+                        parent_namespace,
+                    )
+                    .to_string(),
                     port,
                 });
             }
@@ -4824,8 +4855,9 @@ fn route_conflict_key_set(object: &K8sObject, acc: Option<&K8sAccumulator>) -> R
     // claims. A declared Gateway that resolves nothing invents no ownership
     // domain. Parentless legacy and `acc: None` keep listener-less keys.
     //
-    // A parentRef key carries its namespace and each scope only resolves the
-    // parentRefs of its own namespace, so the listener map below is a disjoint
+    // A parentRef selects one parent (Gateway or ListenerSet), whose listeners
+    // all serve in one namespace, and each scope only resolves the listeners
+    // serving in its own namespace, so the listener map below is a disjoint
     // union across scopes.
     // (conflict hostnames, conflict hostname -> parentRef keys) per scope.
     type ScopedParentRefs = (Vec<String>, HashMap<String, Vec<String>>);
@@ -6327,9 +6359,7 @@ fn route_allowed_parent_listeners_for_hostname(
         };
         let gateway_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
-        if namespace_filter.is_some_and(|namespace| namespace != gateway_namespace)
-            || route_parent_ref_disallow_error(acc, object, parent_ref).is_some()
-        {
+        if route_parent_ref_disallow_error(acc, object, parent_ref).is_some() {
             continue;
         }
 
@@ -6344,6 +6374,13 @@ fn route_allowed_parent_listeners_for_hostname(
                         object,
                         gateway_namespace,
                         policy,
+                    )
+                    && listener_serves_in_namespace(
+                        object,
+                        key,
+                        policy,
+                        gateway_namespace,
+                        namespace_filter,
                     )
                     && route_hostnames.iter().any(|route_hostname| {
                         intersect_hostnames(
@@ -6455,28 +6492,56 @@ fn route_parent_ref_key_for_parent(object: &K8sObject, parent_ref: &Value) -> St
     format!("{group}/{kind}/{namespace}/{name}/{section}/{port}")
 }
 
-/// Effective namespace where a route's materialized proxy/upstream must live
-/// so they ride alongside the listener's serving TLS certificate set on CP
-/// namespace filtering.
+/// Effective namespace where a route's materialized proxy/upstream for one
+/// attached listener must live: the namespace whose data plane serves that
+/// listener.
 ///
-/// For a terminating `TLSRoute` attached to a cross-namespace `ListenerSet`,
-/// the certificate is published in the parent Gateway's serving namespace
-/// (`gateway_frontend_tls_slot_namespace`), so the terminating stream proxy
-/// must materialize in that same serving namespace while keeping the
-/// ListenerSet's own namespace for attachment authorization, Secret resolution,
-/// and status.
+/// A Ferrum data plane loads exactly one namespace (`FERRUM_NAMESPACE`), the
+/// namespace of the Gateway it serves, and Gateway API binds a ListenerSet's
+/// listeners on its parent Gateway's addresses. Every route attached through a
+/// ListenerSet listener (any route kind, terminating or not) therefore
+/// materializes in the parent Gateway's serving namespace
+/// (`gateway_frontend_tls_slot_namespace`), the same slot that carries the
+/// listener's frontend TLS certificates. Materializing it in a cross-namespace
+/// ListenerSet's own namespace published it to no data plane while status
+/// reported it Programmed (#7847). The ListenerSet's own namespace (kept in
+/// `key`) and the parentRef namespace still govern attachment authorization,
+/// Secret / ReferenceGrant resolution, and status. A Gateway listener serves
+/// in its parentRef namespace.
+///
+/// The mapping is route-kind independent; `_object` stays in the signature so
+/// every route-kind call site passes the same context.
 #[inline]
 fn route_effective_serving_namespace<'a>(
-    object: &K8sObject,
+    _object: &K8sObject,
     key: &'a GatewayApiListenerKey,
     policy: &'a GatewayApiListenerPolicy,
     parent_namespace: &'a str,
 ) -> &'a str {
-    if object.kind == "TLSRoute" && policy.requires_frontend_tls {
-        gateway_frontend_tls_slot_namespace(key, policy)
-    } else {
-        parent_namespace
+    match key.parent_kind {
+        GatewayApiListenerParentKind::ListenerSet => {
+            gateway_frontend_tls_slot_namespace(key, policy)
+        }
+        GatewayApiListenerParentKind::Gateway => parent_namespace,
     }
+}
+
+/// Whether a route's claim on this listener materializes in `namespace_filter`
+/// (every namespace when `None`), per [`route_effective_serving_namespace`].
+///
+/// Serving-namespace scopes are per listener, not per parentRef namespace: a
+/// cross-namespace ListenerSet parentRef names the ListenerSet's namespace but
+/// serves in its parent Gateway's namespace.
+fn listener_serves_in_namespace(
+    object: &K8sObject,
+    key: &GatewayApiListenerKey,
+    policy: &GatewayApiListenerPolicy,
+    parent_namespace: &str,
+    namespace_filter: Option<&str>,
+) -> bool {
+    namespace_filter.is_none_or(|filter| {
+        route_effective_serving_namespace(object, key, policy, parent_namespace) == filter
+    })
 }
 
 fn route_materialized_parent_ref_keys_for_namespace(
@@ -7068,14 +7133,18 @@ fn route_effective_hostnames(
         };
         let gateway_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
-        if parent_namespace_filter.is_some_and(|namespace| namespace != gateway_namespace) {
-            continue;
-        }
 
         for (key, policy) in &acc.gateway_api_listener_policies {
             if !listener_key_matches_parent_ref(key, gateway_namespace, parent_ref)
                 || !parent_ref_matches_listener_policy(parent_ref, key, policy)
                 || !route_listener_policy_materializes_route(acc, object, gateway_namespace, policy)
+                || !listener_serves_in_namespace(
+                    object,
+                    key,
+                    policy,
+                    gateway_namespace,
+                    parent_namespace_filter,
+                )
             {
                 continue;
             }
@@ -7136,14 +7205,18 @@ fn route_redirect_default_listener_port(
         };
         let gateway_namespace =
             string_field(parent_ref, "namespace").unwrap_or(&object.metadata.namespace);
-        if parent_namespace_filter.is_some_and(|namespace| namespace != gateway_namespace) {
-            continue;
-        }
 
         for (key, policy) in &acc.gateway_api_listener_policies {
             if !listener_key_matches_parent_ref(key, gateway_namespace, parent_ref)
                 || !parent_ref_matches_listener_policy(parent_ref, key, policy)
                 || !route_listener_policy_materializes_route(acc, object, gateway_namespace, policy)
+                || !listener_serves_in_namespace(
+                    object,
+                    key,
+                    policy,
+                    gateway_namespace,
+                    parent_namespace_filter,
+                )
             {
                 continue;
             }
@@ -8844,8 +8917,8 @@ fn http_route_resources(
                     );
                     // A redirect with no port and no scheme keeps the port of
                     // the listener the request arrived on. One route can serve
-                    // listeners on several ports (issue #7845), so derive it
-                    // from this proxy's own listener.
+                    // listeners on several ports (issues #7845, #7847), so
+                    // derive it from this proxy's own listener.
                     let scope_redirect = match (redirect.as_ref(), host_scope.listen_port) {
                         (Some(_), Some(port)) => {
                             gateway_request_redirect_value(object, rule, Some(port))?
@@ -10986,9 +11059,10 @@ pub(crate) fn udp_route_surviving_listener_claims(
         .collect()
 }
 
-/// Namespaces a UDPRoute materializes in: the namespace of every Gateway
-/// whose listener the route still owns after conflict arbitration (the
-/// Gateway's namespace owns the stream listener, as for TCPRoute/TLSRoute).
+/// Namespaces a UDPRoute materializes in: the serving namespace of every
+/// listener the route still owns after conflict arbitration (the Gateway's
+/// namespace owns the stream listener, including one contributed by a
+/// ListenerSet, as for TCPRoute/TLSRoute).
 ///
 /// A route that owns no listener anywhere falls back to its own namespace so
 /// the rule backends are still validated and the fail-closed "no listener was
@@ -10996,7 +11070,7 @@ pub(crate) fn udp_route_surviving_listener_claims(
 fn udp_route_materialization_namespaces(object: &K8sObject, acc: &K8sAccumulator) -> Vec<String> {
     let mut namespaces: Vec<String> = udp_route_surviving_listener_claims(object, acc)
         .into_iter()
-        .map(|claim| claim.listener.namespace)
+        .map(|claim| claim.serving_namespace)
         .collect();
     namespaces.sort();
     namespaces.dedup();
@@ -11020,7 +11094,7 @@ fn udp_route_surviving_materialization(
 ) -> (Vec<u16>, Vec<String>) {
     let claims: Vec<UdpListenerClaim> = udp_route_surviving_listener_claims(object, acc)
         .into_iter()
-        .filter(|claim| claim.listener.namespace == config_namespace)
+        .filter(|claim| claim.serving_namespace == config_namespace)
         .collect();
     let mut ports: Vec<u16> = claims.iter().map(|claim| claim.port).collect();
     let mut parent_refs: Vec<String> = claims.into_iter().map(|claim| claim.parent_ref).collect();

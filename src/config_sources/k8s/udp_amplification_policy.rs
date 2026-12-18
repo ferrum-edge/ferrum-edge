@@ -733,7 +733,7 @@ fn resolve_for_route(
 ) -> (Option<f32>, UdpAmplificationPosture, Vec<String>) {
     let matching: Vec<_> = gateway_api::udp_route_surviving_listener_claims(object, acc)
         .into_iter()
-        .filter(|claim| claim.port == listen_port && claim.listener.namespace == proxy_namespace)
+        .filter(|claim| claim.port == listen_port && claim.serving_namespace == proxy_namespace)
         .collect();
     if matching.is_empty() {
         return (
