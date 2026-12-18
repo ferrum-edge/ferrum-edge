@@ -78,6 +78,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request-phase plugin that is neither flagged auth/admission-gating nor
   declares both gRPC and WebSocket support, naming the plugin, omitted
   protocols, and how to opt in without changing which plugins run.
+
+- **Kubernetes mesh: a refused `targetRefs` AuthorizationPolicy no longer
+  cuts off every sidecar in its namespace (#7863).** Its fail-closed marker
+  used to cover the policy's whole namespace (the whole mesh from the Istio
+  root namespace), sidecars included, so deleting a Service an old waypoint
+  policy still named, or mistyping a root-namespace `GatewayClass`, denied
+  all mesh traffic there. The marker now carries the policy's own targets,
+  so it applies at their waypoints only; a target that does not exist
+  matches nothing, as in Istio. A policy whose every target names an absent
+  unsupported `GatewayClass` (such as a typo) publishes no marker. A
+  targetRefs list that mixes a missing Service or Gateway with a valid target
+  stays accepted, as native and file validation already allowed; the missing
+  arm matches nothing. Policies whose targets Ferrum cannot place (an
+  existing non-waypoint `Gateway` or `GatewayClass`, `ServiceEntry`,
+  unsupported kinds, malformed or cross-namespace entries) keep the
+  namespace-wide (or mesh-wide from the root namespace) marker. Status
+  reports the new reach as `enforcement_scope: target_refs`, or
+  `enforcement: none` for a policy that applies to nothing.
+
 - **An empty `FERRUM_MODE=` environment variable no longer hides the
   configured mode (#7914).** An exported but empty `FERRUM_MODE` counted as
   set, so it overrode the mode in `ferrum.conf` and suppressed the file-mode
@@ -426,11 +445,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Kubernetes mesh: the status of a refused AuthorizationPolicy or
   RequestAuthentication now names who its fail-closed marker applies to, and
-  `status.ferrum.translation.enforcement_scope` reports it. A refused
-  `targetRefs` policy (for example one whose target Service was deleted) is
-  enforced across its whole namespace, or the whole mesh from the Istio root
-  namespace, on sidecars too; the message previously said only "the workloads
-  it selects" (#7863). Enforcement is unchanged.
+  `status.ferrum.translation.enforcement_scope` reports it; the message
+  previously said only "the workloads it selects" (#7863). See the entry
+  above for the narrowed reach of a refused `targetRefs` policy.
 
 - **Security: `ai_request_guard`, `ai_prompt_shield` and `ai_semantic_firewall` judge
   an untranslated gRPC-Web request body by its bytes.** On a route without the

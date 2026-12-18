@@ -64,6 +64,7 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 pub(crate) use istio::virtual_service_binds_mesh;
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
+pub use istio::RefusedTargetRefsReach;
 pub(crate) use istio::refused_policy_scope;
 // Issue #7499: the status writer classifies a refused cross-namespace
 // VirtualService destination with the translator's own marker.
@@ -614,6 +615,14 @@ pub struct K8sTranslation {
     /// tracing provider, or an inline provider of an unrecognised type. The
     /// Istio status writer lists them in the Telemetry's `deferred_fields`.
     pub telemetry_skipped_tracing_providers: HashMap<(String, String), SkippedTracingProviders>,
+    /// Where the fail-closed marker of each `targetRefs` AuthorizationPolicy
+    /// this translation left out applies, computed against this snapshot's
+    /// Services and waypoint bindings (issue #7863). Keyed by the excluded
+    /// object's exact identity. A policy absent from the map keeps the
+    /// namespace-wide (mesh-wide in the Istio root namespace) marker. The
+    /// marker builder and the Istio status writer both read it, so status
+    /// names the reach that is enforced.
+    pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -1310,6 +1319,14 @@ pub(crate) struct K8sAccumulator {
         std::collections::BTreeMap<GatewayApiListenerKey, GatewayApiListenerKey>,
     /// Gateway `(namespace, name)` → `spec.gatewayClassName` for in-scope Gateways.
     pub(crate) gateway_class_name_by_gateway: HashMap<(String, String), String>,
+    /// In-scope non-waypoint `Gateway` objects observed in the snapshot,
+    /// keyed as `namespace -> name -> spec.gatewayClassName`.
+    ///
+    /// Populated from `objects` (not only `included_objects`) so an existing
+    /// non-waypoint Gateway — including one without `gatewayClassName` or
+    /// skipped for a listener error — is never misclassified as absent by
+    /// `AuthorizationPolicy` `targetRefs` resolution.
+    observed_non_waypoint_gateways: HashMap<String, HashMap<String, Option<String>>>,
     /// GatewayClass name → namespaced `UDPResponseAmplificationPolicy` referenced
     /// by `spec.parametersRef` when the referent is Ferrum's CRD.
     pub(crate) gateway_class_parameters_ref: HashMap<String, (String, String)>,
@@ -1409,6 +1426,7 @@ impl K8sAccumulator {
             gateway_api_frontend_tls_hostname_conflicts: std::collections::BTreeMap::new(),
             gateway_api_gateway_classes: HashMap::new(),
             gateway_class_name_by_gateway: HashMap::new(),
+            observed_non_waypoint_gateways: HashMap::new(),
             gateway_class_parameters_ref: HashMap::new(),
             namespace_labels: HashMap::new(),
             gateway_api_route_conflicts: Vec::new(),
@@ -1624,6 +1642,16 @@ impl K8sAccumulator {
             .waypoint_bindings
             .iter()
             .any(|binding| binding.namespace == namespace && binding.name == name)
+    }
+
+    /// Returns `Some(gateway_class_name)` when an in-scope non-waypoint
+    /// `Gateway` `(namespace, name)` exists in the snapshot, or `None` when
+    /// no such non-waypoint `Gateway` was observed.
+    pub(crate) fn non_waypoint_gateway(&self, namespace: &str, name: &str) -> Option<Option<&str>> {
+        self.observed_non_waypoint_gateways
+            .get(namespace)
+            .and_then(|by_name| by_name.get(name))
+            .map(Option::as_deref)
     }
 
     fn observe_namespace(&mut self, namespace: &str) {
@@ -2169,6 +2197,9 @@ impl K8sAccumulator {
             gamma_route_parents: self.gamma_route_parents,
             gamma_route_scoped_conflicts: self.gamma_route_scoped_conflicts,
             telemetry_skipped_tracing_providers: self.telemetry_skipped_tracing_providers,
+            // Filled by `translate_k8s_objects_with_filter` once the
+            // accumulator's inventory is complete.
+            refused_authorization_policy_reach: HashMap::new(),
         }
     }
 }
@@ -2485,6 +2516,24 @@ where
         }
     }
 
+    for object in objects {
+        if object.kind == "Gateway"
+            && includes_object_namespace(&acc.options, object)
+            && !gateway_api::is_waypoint_gateway(object)
+        {
+            let class_name = object
+                .spec
+                .get("gatewayClassName")
+                .and_then(Value::as_str)
+                .filter(|class| !class.trim().is_empty())
+                .map(ToOwned::to_owned);
+            acc.observed_non_waypoint_gateways
+                .entry(object.metadata.namespace.clone())
+                .or_default()
+                .insert(object.metadata.name.clone(), class_name);
+        }
+    }
+
     for object in &included_objects {
         if object.kind == "Gateway" && includes_object_namespace(&acc.options, object) {
             // Collect waypoint bindings before Istio AuthorizationPolicy
@@ -2680,7 +2729,28 @@ where
         core::finalize(&mut acc)?;
     }
 
-    Ok(acc.finish())
+    // Issue #7863: place the targets of every AuthorizationPolicy this pass
+    // left out (the refused ones, when called from
+    // `translate_k8s_objects_collecting_skips`) against the complete Service
+    // and waypoint inventory, so its fail-closed marker keeps the policy's own
+    // waypoint-only reach instead of covering every sidecar in its namespace.
+    let refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach> =
+        objects
+            .iter()
+            .filter(|object| {
+                object.kind == "AuthorizationPolicy"
+                    && !include(object)
+                    && includes_object_namespace(&acc.options, object)
+            })
+            .filter_map(|object| {
+                istio::refused_target_refs_reach(&acc, object)
+                    .map(|reach| (K8sResourceKey::from_object(object), reach))
+            })
+            .collect();
+
+    let mut translation = acc.finish();
+    translation.refused_authorization_policy_reach = refused_authorization_policy_reach;
+    Ok(translation)
 }
 
 /// O(1)-average skipped-object membership that preserves
@@ -2893,7 +2963,10 @@ fn carry_refused_security_resources(
                 request_authentications.push(istio::refused_request_authentication(options, object))
             }
             "AuthorizationPolicy" => {
-                mesh_policies.extend(istio::refused_authorization_policy(options, object));
+                let reach = translation
+                    .refused_authorization_policy_reach
+                    .get(&K8sResourceKey::from_object(object));
+                mesh_policies.extend(istio::refused_authorization_policy(options, object, reach));
             }
             "PeerAuthentication" => {
                 peer_authentications.push(istio::refused_peer_authentication(options, object));

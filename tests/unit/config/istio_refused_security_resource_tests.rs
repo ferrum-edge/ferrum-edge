@@ -20,7 +20,8 @@ use ferrum_edge::config_sources::k8s::{
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::modes::mesh::config::{
-    MeshConfig, MtlsMode, OutboundTrafficPolicy, PolicyAction, PolicyScope,
+    MeshConfig, MeshPolicy, MtlsMode, OutboundTrafficPolicy, PolicyAction, PolicyScope,
+    PolicyTargetAttachment,
 };
 use ferrum_edge::modes::mesh::policy::{
     MeshAuthzDecision, MeshAuthzProtocol, MeshAuthzRequest, evaluate_mesh_authorization_policies,
@@ -303,8 +304,9 @@ fn refused_policy_with_unknown_action_denies() {
     assert!(is_deny(&decide(mesh(&translation), &http("/"))));
 }
 
-/// A refused `targetRefs` policy's attachment cannot be trusted to resolve, so
-/// its marker covers the policy's namespace (the mesh in the root namespace).
+/// A refused `targetRefs` policy whose targets Ferrum cannot place (here a
+/// `ServiceEntry`, which has no waypoint association) keeps the marker on the
+/// policy's namespace (the mesh in the root namespace).
 #[test]
 fn refused_target_refs_policy_covers_its_namespace() {
     let refused = authorization_policy(
@@ -743,4 +745,588 @@ fn refused_peer_authentication_marker_reaches_only_selected_workloads() {
         workload_slice(&translation, "default", "web").resolve_inbound_mtls_mode_fail_closed(8080),
         MtlsMode::Permissive
     );
+}
+
+// ── Issue #7863: a refused targetRefs policy keeps its waypoint-only reach ──
+//
+// A valid `targetRefs` policy applies at the waypoints of its targets and
+// never on a sidecar. Its fail-closed marker used to cover the whole namespace
+// (the mesh from the root namespace), so deleting a targeted Service or
+// mistyping a waypoint class denied every sidecar there.
+
+fn service(name: &str) -> K8sObject {
+    object(
+        "v1",
+        "Service",
+        "default",
+        name,
+        json!({
+            "selector": {"app": name},
+            "ports": [{"name": "http", "port": 80, "targetPort": 8080}]
+        }),
+    )
+}
+
+fn translate_with_pods(objects: &[K8sObject]) -> (K8sTranslation, Vec<String>) {
+    let (translation, skipped) =
+        translate_k8s_objects_collecting_skips(objects, options().with_pod_discovery_enabled(true))
+            .expect("translation completes with refused resources skipped");
+    let mut refused: Vec<String> = skipped.keys().map(|key| key.name.clone()).collect();
+    refused.sort();
+    (translation, refused)
+}
+
+fn published_policy<'a>(translation: &'a K8sTranslation, name: &str) -> Option<&'a MeshPolicy> {
+    translation
+        .config
+        .mesh
+        .as_deref()
+        .and_then(|mesh| mesh.mesh_policies.iter().find(|policy| policy.name == name))
+}
+
+fn service_attachment(name: &str) -> PolicyTargetAttachment {
+    PolicyTargetAttachment::Service {
+        namespace: "default".to_string(),
+        name: name.to_string(),
+    }
+}
+
+/// The issue's first case: the only targeted Service is deleted. The marker
+/// keeps the policy's own attachment, which matches nothing in this snapshot
+/// (like Istio) but still covers a Service the native/file mesh layer may
+/// supply; sidecars in the namespace keep serving.
+#[test]
+fn refused_target_refs_policy_whose_target_is_gone_reaches_no_sidecar() {
+    let policy = authorization_policy(
+        "deny-legacy-admin",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{"kind": "Service", "group": "", "name": "legacy"}],
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate(&[service("srva"), policy]);
+    assert_eq!(refused_names, vec!["deny-legacy-admin".to_string()]);
+    let marker = published_policy(&translation, "deny-legacy-admin").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![service_attachment("legacy")]
+        },
+        "the marker keeps the policy's waypoint-only attachment"
+    );
+    for app in ["srva", "client"] {
+        assert_eq!(
+            decide_for(&workload_slice(&translation, "default", app), &http("/x")),
+            MeshAuthzDecision::Allow,
+            "sidecar {app} must not be denied by a policy that targets nothing"
+        );
+    }
+}
+
+/// The issue's second case: one of several targets is missing. The missing
+/// arm can never match, so it is retained beside the valid one (as native and
+/// file validation do) and the policy stays accepted.
+#[test]
+fn target_refs_policy_with_one_missing_target_stays_accepted() {
+    let policy = authorization_policy(
+        "tr-mixed",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {"kind": "Service", "group": "", "name": "does-not-exist"}
+            ],
+            "rules": [{"to": [{"operation": {"paths": ["/mixed"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate_with_pods(&[service("srva"), policy]);
+    assert!(refused_names.is_empty(), "refused: {refused_names:?}");
+    let published = published_policy(&translation, "tr-mixed").expect("policy published");
+    assert_eq!(
+        published.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![
+                service_attachment("srva"),
+                service_attachment("does-not-exist")
+            ]
+        }
+    );
+    assert!(
+        published.rules.iter().all(|rule| !rule.to.is_empty()),
+        "the operator's rule is published, not a deny-all marker: {:?}",
+        published.rules
+    );
+    assert_admitted(&translation);
+    assert_eq!(
+        decide_for(
+            &workload_slice(&translation, "default", "srva"),
+            &http("/x")
+        ),
+        MeshAuthzDecision::Allow,
+        "a targetRefs policy never applies on a sidecar"
+    );
+}
+
+/// A policy refused for its rules while a target exists keeps failing closed,
+/// but only where it applies: the marker carries the same attachments the
+/// valid policy would (the missing arm retained beside the resolved one, so a
+/// target the native/file mesh layer supplies is still covered), and sidecars
+/// are untouched.
+#[test]
+fn refused_target_refs_policy_marker_is_scoped_to_its_resolvable_targets() {
+    let policy = authorization_policy(
+        "deny-bad-port",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {"kind": "Service", "group": "", "name": "retired"}
+            ],
+            "rules": [{"to": [{"operation": {"ports": ["not-a-port"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate_with_pods(&[service("srva"), policy]);
+    assert_eq!(refused_names, vec!["deny-bad-port".to_string()]);
+    let marker = published_policy(&translation, "deny-bad-port").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![service_attachment("srva"), service_attachment("retired")]
+        },
+        "the marker keeps the policy's waypoint-only reach"
+    );
+    assert!(
+        marker
+            .rules
+            .iter()
+            .all(|rule| rule.action == PolicyAction::Deny && rule.to.is_empty()),
+        "a refused DENY denies everything at its targets: {:?}",
+        marker.rules
+    );
+    assert_admitted(&translation);
+    assert_eq!(
+        decide_for(
+            &workload_slice(&translation, "default", "srva"),
+            &http("/x")
+        ),
+        MeshAuthzDecision::Allow,
+        "the marker must not reach a sidecar"
+    );
+}
+
+/// A refused ALLOW keeps its allow-nothing floor at its targets only.
+#[test]
+fn refused_target_refs_allow_marker_keeps_the_floor_at_its_targets_only() {
+    let policy = authorization_policy(
+        "allow-bad",
+        json!({
+            "action": "ALLOW",
+            "targetRefs": [{"kind": "Service", "group": "", "name": "srva"}],
+            "rules": [{"from": [{"source": {"ipBlocks": ["10.0.0.0/40"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate_with_pods(&[service("srva"), policy]);
+    assert_eq!(refused_names, vec!["allow-bad".to_string()]);
+    let marker = published_policy(&translation, "allow-bad").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![service_attachment("srva")]
+        }
+    );
+    assert!(
+        marker
+            .rules
+            .iter()
+            .all(|rule| rule.never_matches && rule.action == PolicyAction::Allow)
+    );
+    assert_admitted(&translation);
+}
+
+/// The issue's third case: a root-namespace policy naming a waypoint class no
+/// Ferrum waypoint carries is refused, and its marker no longer denies every
+/// sidecar in the mesh. A supported class whose GatewayClass object is absent
+/// keeps a marker on that class's waypoints.
+#[test]
+fn refused_root_gateway_class_policy_marker_stays_on_waypoints() {
+    let class_policy = |name: &str, class: &str| {
+        object(
+            "security.istio.io/v1",
+            "AuthorizationPolicy",
+            ROOT_NS,
+            name,
+            json!({
+                "action": "DENY",
+                "targetRefs": [{
+                    "kind": "GatewayClass",
+                    "group": "gateway.networking.k8s.io",
+                    "name": class
+                }],
+                "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+            }),
+        )
+    };
+    let (translation, refused_names) = translate(&[
+        class_policy("deny-typo-class", "missing-class"),
+        class_policy("deny-absent-class", "istio-waypoint"),
+    ]);
+    assert_eq!(
+        refused_names,
+        vec![
+            "deny-absent-class".to_string(),
+            "deny-typo-class".to_string()
+        ]
+    );
+    assert!(
+        published_policy(&translation, "deny-typo-class").is_none(),
+        "a class no Ferrum waypoint carries reaches nothing"
+    );
+    let marker = published_policy(&translation, "deny-absent-class").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![PolicyTargetAttachment::GatewayClass {
+                name: "istio-waypoint".to_string()
+            }]
+        }
+    );
+    assert_admitted(&translation);
+    for namespace in ["default", "other"] {
+        assert_eq!(
+            decide_for(&workload_slice(&translation, namespace, "web"), &l4()),
+            MeshAuthzDecision::Allow,
+            "no refused class policy reaches the {namespace} sidecars"
+        );
+    }
+}
+
+/// Review follow-up: the marker of a policy whose only target is missing from
+/// the Kubernetes snapshot still covers that target when the native/file mesh
+/// layer supplies it (the overlay is composed after translation), and a slice
+/// carries it only at the waypoint bound to that target. The waypoint accepts
+/// the slice.
+#[test]
+fn missing_target_marker_follows_a_target_the_native_layer_supplies() {
+    use ferrum_edge::modes::mesh::config::{
+        MeshService, MeshWaypointBinding, MeshWaypointServiceRef,
+    };
+
+    let policy = authorization_policy(
+        "deny-payments",
+        json!({
+            "action": "DENY",
+            "targetRefs": [{"kind": "Service", "group": "", "name": "payments"}],
+            "rules": [{"to": [{"operation": {"ports": ["not-a-port"]}}]}]
+        }),
+    );
+    let (translation, refused_names) = translate(&[policy]);
+    assert_eq!(refused_names, vec!["deny-payments".to_string()]);
+
+    // Compose a native layer holding Service `payments` behind `waypoint-a`
+    // and Service `orders` behind `waypoint-b`.
+    let mut mesh = translation.config.mesh.clone().expect("marker published");
+    let service = |name: &str| MeshService {
+        name: name.to_string(),
+        namespace: "default".to_string(),
+        ports: Vec::new(),
+        workloads: Vec::new(),
+        protocol_overrides: HashMap::new(),
+        cluster_ips: Vec::new(),
+        uid: None,
+        allow_path_parameters: false,
+    };
+    let binding = |waypoint: &str, bound: &str| MeshWaypointBinding {
+        name: waypoint.to_string(),
+        namespace: "default".to_string(),
+        waypoint_for: "service".to_string(),
+        gateway_class_name: Some("istio-waypoint".to_string()),
+        services: vec![MeshWaypointServiceRef {
+            namespace: "default".to_string(),
+            name: bound.to_string(),
+        }],
+    };
+    mesh.services
+        .extend([service("payments"), service("orders")]);
+    mesh.waypoint_bindings.extend([
+        binding("waypoint-a", "payments"),
+        binding("waypoint-b", "orders"),
+    ]);
+    let config = GatewayConfig {
+        mesh: Some(mesh),
+        ..GatewayConfig::default()
+    };
+    let waypoint_slice = |waypoint: &str| {
+        MeshSlice::from_gateway_config(
+            &config,
+            MeshSliceRequest {
+                node_id: format!("{waypoint}-node"),
+                namespace: "default".to_string(),
+                waypoint_name: Some(waypoint.to_string()),
+                ..MeshSliceRequest::default()
+            },
+        )
+    };
+
+    let payments_waypoint = waypoint_slice("waypoint-a");
+    assert!(
+        payments_waypoint
+            .mesh_policies
+            .iter()
+            .any(|policy| policy.name == "deny-payments"),
+        "the waypoint bound to the target keeps the marker"
+    );
+    let accepted = ferrum_edge::plugins::mesh::authz::MeshAuthz::new(&serde_json::json!({
+        "mesh_slice": &payments_waypoint,
+    }));
+    assert!(
+        accepted.is_ok(),
+        "the waypoint accepts the slice: {:?}",
+        accepted.err()
+    );
+    assert!(
+        waypoint_slice("waypoint-b")
+            .mesh_policies
+            .iter()
+            .all(|policy| policy.name != "deny-payments"),
+        "a waypoint not bound to the target does not carry the marker"
+    );
+}
+
+/// An existing non-waypoint ingress Gateway beside a resolved Service is an
+/// unplaceable target, not a missing Gateway: the whole policy must be
+/// refused and keep the namespace-wide fail-closed marker instead of being
+/// accepted with the ingress Gateway silently unenforced.
+#[test]
+fn mixed_target_refs_with_existing_non_waypoint_gateway_is_refused_fail_closed() {
+    let ingress_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "public-ingress-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    let policy = authorization_policy(
+        "deny-mixed-ingress",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": "public-ingress-gw"
+                }
+            ],
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    );
+    let (translation, refused_names) =
+        translate_with_pods(&[service("srva"), ingress_gateway, policy]);
+    assert_eq!(
+        refused_names,
+        vec!["deny-mixed-ingress".to_string()],
+        "existing non-waypoint Gateway must never be deferred as Missing"
+    );
+    let marker = published_policy(&translation, "deny-mixed-ingress").expect("marker published");
+    assert_eq!(
+        marker.scope,
+        PolicyScope::Namespace {
+            namespace: "default".to_string()
+        },
+        "unplaceable non-waypoint Gateway target must keep the namespace-wide marker"
+    );
+    assert!(
+        is_deny(&decide_for(
+            &workload_slice(&translation, "default", "srva"),
+            &http("/x")
+        )),
+        "namespace-wide marker fails closed"
+    );
+    assert_admitted(&translation);
+}
+
+/// A solo existing non-waypoint Gateway (with a non-waypoint class or without
+/// `gatewayClassName`) fails closed with the namespace-wide marker, whereas a
+/// genuinely absent Gateway stays waypoint-only and matches nothing.
+#[test]
+fn solo_existing_non_waypoint_gateway_fails_closed_while_absent_gateway_matches_nothing() {
+    let ingress_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "public-ingress-gw",
+        json!({
+            "gatewayClassName": "ferrum",
+            "listeners": [{
+                "name": "http",
+                "port": 80,
+                "protocol": "HTTP"
+            }]
+        }),
+    );
+    let classless_gateway = object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "default",
+        "classless-gw",
+        json!({}),
+    );
+    let gateway_policy = |name: &str, gw: &str| {
+        authorization_policy(
+            name,
+            json!({
+                "action": "DENY",
+                "targetRefs": [{
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": gw
+                }],
+                "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+            }),
+        )
+    };
+    let (translation, refused_names) = translate(&[
+        ingress_gateway,
+        classless_gateway,
+        gateway_policy("deny-ingress-gw", "public-ingress-gw"),
+        gateway_policy("deny-classless-gw", "classless-gw"),
+        gateway_policy("deny-missing-gw", "missing-gw"),
+    ]);
+    assert_eq!(
+        refused_names,
+        vec![
+            "deny-classless-gw".to_string(),
+            "deny-ingress-gw".to_string(),
+            "deny-missing-gw".to_string(),
+        ]
+    );
+    for name in ["deny-ingress-gw", "deny-classless-gw"] {
+        let marker = published_policy(&translation, name).expect("marker published");
+        assert_eq!(
+            marker.scope,
+            PolicyScope::Namespace {
+                namespace: "default".to_string()
+            },
+            "{name} targets an existing non-waypoint Gateway and must keep the namespace-wide marker"
+        );
+    }
+    let missing_marker =
+        published_policy(&translation, "deny-missing-gw").expect("missing marker published");
+    assert_eq!(
+        missing_marker.scope,
+        PolicyScope::TargetRefs {
+            attachments: vec![PolicyTargetAttachment::Gateway {
+                namespace: "default".to_string(),
+                name: "missing-gw".to_string(),
+            }]
+        },
+        "a genuinely absent Gateway keeps the waypoint-only attachment"
+    );
+
+    // Alone, the genuinely absent Gateway marker does not deny sidecars, and
+    // beside a valid Service sibling it stays accepted.
+    let (missing_only, refused_missing) =
+        translate(&[gateway_policy("deny-missing-gw", "missing-gw")]);
+    assert_eq!(refused_missing, vec!["deny-missing-gw".to_string()]);
+    assert_eq!(
+        decide_for(
+            &workload_slice(&missing_only, "default", "web"),
+            &http("/x")
+        ),
+        MeshAuthzDecision::Allow,
+        "absent Gateway marker must not reach sidecars"
+    );
+
+    let mixed_missing = authorization_policy(
+        "deny-mixed-missing-gw",
+        json!({
+            "action": "DENY",
+            "targetRefs": [
+                {"kind": "Service", "group": "", "name": "srva"},
+                {
+                    "kind": "Gateway",
+                    "group": "gateway.networking.k8s.io",
+                    "name": "missing-gw"
+                }
+            ],
+            "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+        }),
+    );
+    let (accepted_mixed, refused_mixed) = translate_with_pods(&[service("srva"), mixed_missing]);
+    assert!(
+        refused_mixed.is_empty(),
+        "genuinely absent Gateway beside a valid Service stays accepted: {refused_mixed:?}"
+    );
+    assert_admitted(&accepted_mixed);
+}
+
+/// A root-namespace policy targeting an existing non-waypoint `GatewayClass`
+/// (e.g. `ferrum` present in the snapshot) is unplaceable and must keep the
+/// mesh-wide fail-closed marker, whereas an absent/typo `GatewayClass` still
+/// publishes no marker.
+#[test]
+fn refused_root_existing_non_waypoint_gateway_class_fails_closed_mesh_wide() {
+    let ferrum_class = object(
+        "gateway.networking.k8s.io/v1",
+        "GatewayClass",
+        "",
+        "ferrum",
+        json!({ "controllerName": "ferrum.io/gateway-controller" }),
+    );
+    let class_policy = |name: &str, class: &str| {
+        object(
+            "security.istio.io/v1",
+            "AuthorizationPolicy",
+            ROOT_NS,
+            name,
+            json!({
+                "action": "DENY",
+                "targetRefs": [{
+                    "kind": "GatewayClass",
+                    "group": "gateway.networking.k8s.io",
+                    "name": class
+                }],
+                "rules": [{"to": [{"operation": {"paths": ["/admin"]}}]}]
+            }),
+        )
+    };
+    let (translation, refused_names) = translate(&[
+        ferrum_class,
+        class_policy("deny-ingress-class", "ferrum"),
+        class_policy("deny-typo-class", "typo-class"),
+    ]);
+    assert_eq!(
+        refused_names,
+        vec![
+            "deny-ingress-class".to_string(),
+            "deny-typo-class".to_string(),
+        ]
+    );
+    let ingress_marker =
+        published_policy(&translation, "deny-ingress-class").expect("marker published");
+    assert_eq!(
+        ingress_marker.scope,
+        PolicyScope::MeshWide,
+        "existing non-waypoint GatewayClass must keep the mesh-wide fail-closed marker"
+    );
+    assert!(
+        is_deny(&decide_for(
+            &workload_slice(&translation, "default", "web"),
+            &l4()
+        )),
+        "mesh-wide fail-closed marker denies traffic across namespaces"
+    );
+    assert!(
+        published_policy(&translation, "deny-typo-class").is_none(),
+        "absent/typo GatewayClass publishes no marker"
+    );
+    assert_admitted(&translation);
 }
