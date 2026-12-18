@@ -2820,19 +2820,22 @@ fn grpc_mesh_fall_through_mesh_mtls_accepts_replayable_request_body() {
 //
 // `grpc_streaming_response_deadline` is shared by the direct gRPC pool's
 // streaming arm and the mesh-mTLS StreamingH2 relay: a client `grpc-timeout`
-// becomes an ABSOLUTE deadline anchored at request receipt with the per-frame
-// idle guard disabled; without one the operator read timeout applies per
-// frame.
+// becomes an ABSOLUTE deadline anchored at request receipt, and the operator
+// read timeout applies per frame with or without it (issue #7810).
 
 #[test]
-fn grpc_streaming_response_deadline_reuses_typed_absolute_and_disables_per_frame() {
+fn grpc_streaming_response_deadline_reuses_typed_absolute_and_keeps_per_frame() {
     let absolute = tokio::time::Instant::now() + std::time::Duration::from_secs(4);
     let (per_frame_ms, deadline) =
         grpc_proxy::grpc_streaming_response_deadline(Some(absolute), 30_000);
     assert_eq!(
-        per_frame_ms, 0,
-        "a client deadline replaces the per-frame idle regime"
+        per_frame_ms, 30_000,
+        "a client deadline must not disarm the operator's per-frame idle bound (#7810)"
     );
+    assert_eq!(deadline, Some(absolute));
+    // `0` is still the operator's explicit opt-out.
+    let (per_frame_ms, deadline) = grpc_proxy::grpc_streaming_response_deadline(Some(absolute), 0);
+    assert_eq!(per_frame_ms, 0);
     assert_eq!(deadline, Some(absolute));
 }
 
@@ -2843,7 +2846,7 @@ fn grpc_streaming_response_deadline_preserves_already_elapsed_instant() {
         .expect("one minute before now is representable");
     let (per_frame_ms, deadline) =
         grpc_proxy::grpc_streaming_response_deadline(Some(expired), 30_000);
-    assert_eq!(per_frame_ms, 0);
+    assert_eq!(per_frame_ms, 30_000);
     assert_eq!(deadline, Some(expired));
 }
 

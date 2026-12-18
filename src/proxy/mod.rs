@@ -2334,9 +2334,9 @@ pub(crate) struct StreamingH2BodyRegime {
 
 /// Decide the streaming regime for a `StreamingH2` response body.
 ///
-/// HTTP/2 and native-gRPC bodies keep `grpc_streaming_response_deadline`: under
-/// a client deadline the absolute deadline replaces the per-frame bound, and no
-/// coalesce window applies. An HTTP/1.x backend body on this arm — the direct
+/// HTTP/2 and native-gRPC bodies keep `grpc_streaming_response_deadline`: the
+/// per-frame bound stays armed and a client deadline adds an absolute ceiling
+/// (issue #7810), and no coalesce window applies. An HTTP/1.x backend body on this arm — the direct
 /// HTTP/1.1 pool, Unix-socket and HBONE inner dispatch — keeps what the reqwest
 /// HTTP/1.1 arm does (#5588) while `FERRUM_POOL_HTTP1_DIRECT` is on: the
 /// per-frame bound stays armed beside the absolute deadline, and the operator's
@@ -47465,10 +47465,10 @@ async fn handle_proxy_request_inner(
                 // gRPC streaming body deadline (issue #1649): a client
                 // `grpc-timeout` is an end-to-end RPC deadline, honored as an
                 // ABSOLUTE deadline (`grpc_total_deadline`) anchored at request
-                // receipt (`start_time`); without one, `response_read_timeout_ms`
-                // applies per frame. See `grpc_streaming_response_deadline` —
-                // shared with the mesh-mTLS `StreamingH2` relay so the two
-                // regimes cannot drift.
+                // receipt (`start_time`); `response_read_timeout_ms` applies per
+                // frame with or without one (issue #7810). See
+                // `grpc_streaming_response_deadline` — shared with the mesh-mTLS
+                // `StreamingH2` relay so the two regimes cannot drift.
                 //
                 // Seal the native-gRPC trailer boundary captured before
                 // `after_proxy` ran. `response_headers` above is exactly the map
@@ -52543,12 +52543,11 @@ async fn handle_proxy_request_inner(
             // idle (`backend_read_timeout_ms`) regime — no client end-to-end
             // gRPC deadline applies (issue #1649). A NATIVE-gRPC response
             // (the mesh-mTLS relay — the only native-gRPC route into this
-            // arm) instead honors the request's typed ABSOLUTE deadline,
-            // anchored at receipt before plugin work, with per-frame idle
-            // disabled — `grpc_streaming_response_deadline` is the same
-            // helper the direct gRPC pool's streaming arm uses, falling back
-            // to the effective per-target `backend_read_timeout_ms` when the
-            // client set no deadline.
+            // arm) also honors the request's typed ABSOLUTE deadline,
+            // anchored at receipt before plugin work, beside the per-frame idle
+            // bound (issue #7810) — `grpc_streaming_response_deadline` is the
+            // same helper the direct gRPC pool's streaming arm uses, with the
+            // effective per-target `backend_read_timeout_ms` as the idle bound.
             let effective_h2_read_timeout_ms =
                 streaming_h2_read_timeout_ms.unwrap_or(proxy.backend_read_timeout_ms);
             // See `streaming_h2_body_regime`: an HTTP/1.x backend body keeps the
@@ -69237,12 +69236,12 @@ async fn proxy_to_backend_mesh_mtls(
     // `grpc_deadline` plugin is installed). Do NOT re-parse the relative
     // header here — that would re-arm a fresh full budget after gateway
     // elapsed time and on every retry. Timeout regimes mirror the direct pool:
-    //  * NATIVE gRPC (streams) — `streaming_effective_timeout_ms` semantics
-    //    for `send_request` (upload + response-header wait): the client
-    //    deadline UNCAPPED (it is the end-to-end budget, explicitly covering
-    //    large uploads), falling back to `backend_read_timeout_ms` when the
-    //    client set none. The response-BODY absolute deadline is applied by
-    //    the caller's `StreamingH2` arm via `grpc_streaming_response_deadline`.
+    //  * NATIVE gRPC (streams) — for `send_request` (upload + response-header
+    //    wait): the client deadline UNCAPPED (it is the end-to-end budget,
+    //    explicitly covering large uploads), falling back to
+    //    `backend_read_timeout_ms` when the client set none. The response-BODY
+    //    absolute deadline and per-frame idle bound are applied by the
+    //    caller's `StreamingH2` arm via `grpc_streaming_response_deadline`.
     //  * TRANSLATED gRPC-Web selected for buffering by another response policy
     //    — the buffered-path regime (F11): the client deadline is CAPPED by
     //    `backend_read_timeout_ms`, as ONE absolute deadline shared by
@@ -69758,6 +69757,16 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     let buffered_grpc_shared_deadline_is_client = client_grpc_deadline_at.is_some_and(|client| {
         buffered_grpc_shared_deadline.is_some_and(|effective| client <= effective)
     });
+    // The uncapped client deadline above covers a still-open upload. Once the
+    // upload has ended, the rest of the header wait is the backend's, so
+    // `backend_read_timeout_ms` bounds it from that moment (issue #7810), as on
+    // the direct native-gRPC streaming dispatch.
+    let post_upload_read_ms = (is_grpc_flavored
+        && !translated_grpc_web_may_buffer
+        && client_grpc_deadline_at.is_some()
+        && proxy.backend_read_timeout_ms > 0)
+        .then_some(proxy.backend_read_timeout_ms);
+    let mesh_upload_end = post_upload_read_ms.map(|_| grpc_proxy::GrpcUploadEndSignal::new());
 
     let uri: hyper::Uri = match backend_url.parse() {
         Ok(uri) => uri,
@@ -69920,6 +69929,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     pumped_write_timeout_ms,
                 );
                 unpumped_upload_wait = wait;
+                let body = match mesh_upload_end.as_ref() {
+                    Some(signal) => body
+                        .with_upload_end_guard(grpc_proxy::UploadEndGuard::new(Arc::clone(signal))),
+                    None => body,
+                };
                 let grpc_tap =
                     crate::plugins::grpc_web::request_stream_grpc_message_tap(request_ctx);
                 let body = match native_grpc_prefix {
@@ -69990,6 +70004,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                     trailers,
                     proxy.backend_write_timeout_ms,
                 );
+                // Already collected: nothing is left for the client to send, so
+                // the post-upload read bound starts now.
+                if let Some(signal) = mesh_upload_end.as_ref() {
+                    drop(grpc_proxy::UploadEndGuard::new(Arc::clone(signal)));
+                }
                 (
                     parts,
                     mesh_mtls_pool::MeshMtlsRequestBody::Replayable(body),
@@ -70184,21 +70203,44 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             );
         }
     };
+    let mut post_upload_read_fired = false;
     let send_result = if let Some(deadline) = send_bound.at {
+        // Gateway-caused upload errors (a client abort or malformed upload,
+        // issue #6776) and the pipe write watermark keep their typed terminals
+        // in the error arm below, whichever bound a late failure lands on.
+        let backend_send_failure = |err: &hyper::Error| {
+            !pipe_write_timeout
+                .as_ref()
+                .is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)
+                && !crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(err)
+        };
+        let send_fut = grpc_proxy::send_with_post_upload_read_bound(
+            send_fut,
+            mesh_upload_end,
+            post_upload_read_ms,
+            deadline,
+            |result: &Result<_, hyper::Error>| {
+                result.as_ref().err().is_some_and(backend_send_failure)
+            },
+        );
         let bounded = await_upload_write_watermark_first(
             crate::plugins::await_deadline_first(Some(deadline), send_fut),
             upload_pump.as_mut(),
         )
         .await;
+        // The post-upload operator read bound (issue #7810) fired, or a late
+        // backend failure landed on it: the same arm as the composed bound's
+        // timer, attributed to the operator bound.
         // A send failure observed at/after the composed bound, before its timer
         // fired, settles exactly as that timer's arm below: the request-size
         // terminal first, then the authorization lifetime, then the client or
         // operator deadline (issue #6976).
-        // Gateway-caused upload errors (a client abort or malformed upload,
-        // issue #6776) and the pipe write watermark keep their typed terminals
-        // in the error arm below.
         let bounded = match bounded {
-            Ok(Ok(Err(err)))
+            Ok(Ok(Err(_read_timeout_ms))) => {
+                post_upload_read_fired = true;
+                Ok(Err(()))
+            }
+            Ok(Ok(Ok(Err(err))))
                 if tokio::time::Instant::now() >= deadline
                     && !pipe_write_timeout
                         .as_ref()
@@ -70209,7 +70251,9 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
             {
                 Ok(Err(()))
             }
-            other => other,
+            Ok(Ok(Ok(result))) => Ok(Ok(result)),
+            Ok(Err(())) => Ok(Err(())),
+            Err(()) => Err(()),
         };
         match bounded {
             Ok(Ok(result)) => Some(result),
@@ -70284,6 +70328,11 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                                 .as_millis()
                         })
                         .unwrap_or(0),
+                    post_upload_read_bound_ms = if post_upload_read_fired {
+                        post_upload_read_ms.unwrap_or(0)
+                    } else {
+                        0
+                    },
                     is_grpc_flavored,
                     "sidecar mTLS timeout waiting for backend response"
                 );
@@ -70292,7 +70341,7 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
                 // DEADLINE_EXCEEDED); plain HTTP keeps the JSON 504.
                 if is_grpc_flavored {
                     return (
-                        if grpc_send_deadline_is_client {
+                        if grpc_send_deadline_is_client && !post_upload_read_fired {
                             client_grpc_deadline_exceeded_response_for_request(
                                 request_ctx,
                                 headers,

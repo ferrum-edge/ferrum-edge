@@ -1555,24 +1555,35 @@ proxies it has three roles:
   uploads.
 
 On native gRPC, a client RPC deadline (the `grpc-timeout` the client sends, or
-the budget a `grpc_deadline` policy sets) is not capped by
-`backend_read_timeout_ms` in two places:
+the budget a `grpc_deadline` policy sets) is an absolute ceiling added to
+`backend_read_timeout_ms`, not a replacement for it (issue #7810):
 
 - When the request upload is streamed (no retry and no request body
-  buffering), the deadline alone bounds the upload and the header wait
-  together, so a client that budgeted time for a large upload is not cut at
-  `backend_read_timeout_ms`. A buffered request's header wait takes the
-  earlier of the two.
-- Whenever the response body is streamed, the deadline replaces the
-  per-frame idle bound: no idle bound applies, whether the request was
-  streamed or buffered. Only a buffered response collects its body under the
-  earlier of the two.
+  buffering), the deadline alone bounds the wait for response headers while
+  the client is still uploading, so a client that budgeted time for a large
+  upload is not cut at `backend_read_timeout_ms`. Once the upload has ended,
+  the rest of the header wait is the backend's, and `backend_read_timeout_ms`
+  bounds it from that moment, whichever of the two ends first. A buffered
+  request's header wait takes the earlier of the two from the start.
+- Whenever the response body is streamed, `backend_read_timeout_ms` stays the
+  per-frame idle bound and the deadline bounds the whole body on top of it. A
+  buffered response collects its body under the earlier of the two.
 
-As a result, a client that sends a very long `grpc-timeout` (the wire format
-allows up to `99999999H`) keeps a stalled backend stream open until that
-deadline. To keep an operator ceiling on gRPC, configure the `grpc_deadline`
-plugin with `max_deadline_ms` (and `default_deadline_ms` for clients that send
-no deadline); authenticated streams are also bounded by
+The operator bound is read from the route alone: a `grpc-timeout` the gateway
+did not accept as the RPC deadline (for example a repeated header, whose folded
+value does not parse) never replaces it. A client that sends a very long
+`grpc-timeout` (the wire format allows up to `99999999H`) therefore cannot keep
+a stalled backend stream open past `backend_read_timeout_ms` of inactivity.
+`0` still disables the operator bound, leaving only the deadline. Long-lived
+server or bidirectional streams whose responses idle for longer than
+`backend_read_timeout_ms` need a larger value (or `0`) on their route, whether
+or not the client sets a deadline.
+
+The same rule holds on every native gRPC dispatcher: the direct HTTP/2 pool
+(from HTTP/1.1, HTTP/2 and HTTP/3 clients), sidecar mesh-mTLS and Unix-socket
+h2c targets, and HTTP/3 backends. The `grpc_deadline` plugin's
+`max_deadline_ms` still caps how long a client deadline may keep a request
+whose upload is still open; authenticated streams are also bounded by
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`.
 
 `backend_write_timeout_ms` defaults to `30000` (30 seconds) and is the

@@ -1133,6 +1133,77 @@ async fn grpc_stall_after_headers_is_bounded_by_backend_read_timeout() {
     );
 }
 
+// #7810 — on the fully streamed native gRPC path a client `grpc-timeout` is an
+// absolute ceiling, never a replacement for `backend_read_timeout_ms`. With a
+// one-hour client deadline, a backend that stalls before its response headers
+// (after the unary upload ended) or after them must still be cut at the
+// operator's read bound, not held open until the client's deadline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn grpc_long_client_deadline_keeps_backend_read_timeout_on_streamed_rpc() {
+    let cases = [
+        ("before-headers", GrpcStep::Sleep(Duration::from_secs(30))),
+        (
+            "after-headers",
+            GrpcStep::StallAfterHeaders(Duration::from_secs(30)),
+        ),
+    ];
+    for (case, stall) in cases {
+        let reservation = reserve_port().await.expect("reserve port");
+        let backend_port = reservation.port;
+        let backend = ScriptedGrpcBackend::builder_plain(reservation.into_listener())
+            .step(GrpcStep::AcceptRpc(MatchRpc::any()))
+            .step(stall)
+            .spawn()
+            .expect("spawn backend");
+        let harness = GatewayHarness::builder()
+            .mode_in_process()
+            .file_config(grpc_file_config(
+                backend_port,
+                json!({ "backend_read_timeout_ms": 300 }),
+            ))
+            .pool_warmup_enabled(false)
+            .spawn()
+            .await
+            .expect("spawn gateway");
+        let gw_port = harness
+            .proxy_base_url()
+            .rsplit_once(':')
+            .and_then(|(_, p)| p.parse::<u16>().ok())
+            .expect("gateway port");
+        let client = GrpcClient::h2c(format!("127.0.0.1:{gw_port}"));
+        let started = Instant::now();
+        let response = tokio::time::timeout(
+            Duration::from_secs(3),
+            client.unary_with_headers(
+                "/grpc/ferrum.Echo/Ping",
+                Bytes::new(),
+                &[("grpc-timeout", "1H".to_string())],
+            ),
+        )
+        .await
+        .unwrap_or_else(|_| {
+            panic!("{case}: backend_read_timeout_ms must bound the stall despite the 1H client deadline")
+        })
+        .unwrap_or_else(|error| panic!("{case}: timeout response failed: {error}"));
+        let elapsed = started.elapsed();
+
+        assert!(
+            response.effective_grpc_status() != 0 || response.stream_error.is_some(),
+            "{case}: a stalled backend must not become a successful RPC; response={response:?}"
+        );
+        assert!(
+            elapsed >= Duration::from_millis(250),
+            "{case}: cut by the read bound, not before it; elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            backend.received_stream_count(),
+            1,
+            "{case}: backend attempts"
+        );
+    }
+}
+
 // #2498 / #2497 — an end-to-end grpc_deadline expiry after the backend's
 // initial HEADERS must terminate a no-DATA H2 stream with an explicit
 // DEADLINE_EXCEEDED trailers frame. A body error or missing grpc-status is not

@@ -585,12 +585,12 @@ async fn streaming_h2_body_regime_keeps_reqwest_h1_semantics_only_for_h1_backend
         streaming_h2_body_regime_for_test(Version::HTTP_10, true, None, 100, 400),
         (100, None, Some(Duration::from_millis(50)), true)
     );
-    // HTTP/2 backend: the absolute deadline replaces the per-frame bound and no
-    // window applies, flag or not.
+    // HTTP/2 backend: the absolute deadline is added beside the per-frame bound
+    // (issue #7810) and no window applies, flag or not.
     for flag in [true, false] {
         assert_eq!(
             streaming_h2_body_regime_for_test(Version::HTTP_2, flag, Some(deadline), 5_000, 40),
-            (0, Some(deadline), None, false)
+            (5_000, Some(deadline), None, false)
         );
         assert_eq!(
             streaming_h2_body_regime_for_test(Version::HTTP_2, flag, None, 5_000, 40),
@@ -600,7 +600,7 @@ async fn streaming_h2_body_regime_keeps_reqwest_h1_semantics_only_for_h1_backend
     // Flag off: an HTTP/1.1 body falls back to the HTTP/2 regime.
     assert_eq!(
         streaming_h2_body_regime_for_test(Version::HTTP_11, false, Some(deadline), 5_000, 40),
-        (0, Some(deadline), None, false)
+        (5_000, Some(deadline), None, false)
     );
     assert_eq!(
         streaming_h2_body_regime_for_test(Version::HTTP_11, false, None, 5_000, 40),

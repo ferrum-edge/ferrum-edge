@@ -429,7 +429,102 @@ pub enum GrpcBody {
     },
 }
 
+/// Latch for the end of a streaming gRPC request upload (issue #7810).
+///
+/// Installed as the body's [`GrpcUploadTerminationObserver`] (wrapping any
+/// observer already there), or held by an [`UploadEndGuard`] inside another
+/// request-body type, so it fires from the same `Drop` that ends the upload:
+/// clean EOF, an error, or hyper abandoning the body. A streaming dispatch's
+/// response-header wait starts the operator read bound from it.
+pub(crate) struct GrpcUploadEndSignal {
+    inner: Option<Arc<dyn GrpcUploadTerminationObserver>>,
+    /// When the upload terminated: the post-upload bound counts from here,
+    /// not from when a waiter observed it.
+    ended_at: std::sync::OnceLock<tokio::time::Instant>,
+    notify: tokio::sync::Notify,
+}
+
+impl GrpcUploadEndSignal {
+    /// A signal with no chained observer.
+    pub(crate) fn new() -> Arc<Self> {
+        Arc::new(Self {
+            inner: None,
+            ended_at: std::sync::OnceLock::new(),
+            notify: tokio::sync::Notify::new(),
+        })
+    }
+
+    fn fire(&self) {
+        let _ = self.ended_at.set(tokio::time::Instant::now());
+        self.notify.notify_waiters();
+    }
+
+    /// Resolves once the upload has terminated, including before the first
+    /// poll.
+    pub(crate) async fn ended(&self) {
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if self.ended_at.get().is_some() {
+                return;
+            }
+            notified.await;
+        }
+    }
+}
+
+impl GrpcUploadTerminationObserver for GrpcUploadEndSignal {
+    fn on_upload_terminated(&self) {
+        if let Some(inner) = self.inner.as_ref() {
+            inner.on_upload_terminated();
+        }
+        self.fire();
+    }
+}
+
+/// Fires a [`GrpcUploadEndSignal`] when dropped, for request-body types that
+/// carry no upload observer (the sidecar mesh-mTLS upload adapter).
+pub(crate) struct UploadEndGuard(Arc<GrpcUploadEndSignal>);
+
+impl UploadEndGuard {
+    pub(crate) fn new(signal: Arc<GrpcUploadEndSignal>) -> Self {
+        Self(signal)
+    }
+}
+
+impl Drop for UploadEndGuard {
+    fn drop(&mut self) {
+        self.0.fire();
+    }
+}
+
 impl GrpcBody {
+    /// Install a [`GrpcUploadEndSignal`] on a streaming upload, chaining any
+    /// existing upload observer. `None` for a body that is not a streaming
+    /// upload (it is already complete).
+    pub(crate) fn attach_upload_end_signal(&mut self) -> Option<Arc<GrpcUploadEndSignal>> {
+        let observer = match self {
+            GrpcBody::Streaming {
+                upload_observer, ..
+            }
+            | GrpcBody::Channel {
+                upload_observer, ..
+            } => upload_observer,
+            GrpcBody::Buffered(_) | GrpcBody::BufferedWithTrailers { .. } | GrpcBody::Pumped(_) => {
+                return None;
+            }
+        };
+        let signal = Arc::new(GrpcUploadEndSignal {
+            inner: observer.take(),
+            ended_at: std::sync::OnceLock::new(),
+            notify: tokio::sync::Notify::new(),
+        });
+        let chained: Arc<dyn GrpcUploadTerminationObserver> = signal.clone();
+        *observer = Some(chained);
+        Some(signal)
+    }
+
     /// The streaming upload's "transport is waiting on the client" evidence.
     /// `None` for a buffered body, and for a streaming body a gateway-owned
     /// upload pump carries (the pump keeps that evidence itself).
@@ -5386,16 +5481,19 @@ fn mesh_mtls_pool_error_to_grpc(error: HbonePoolError) -> GrpcProxyError {
 /// The typed absolute deadline was established once at request receipt, before
 /// plugin work. Consumers must pass it through unchanged; reconstructing it
 /// from the relative upstream header would deduct gateway elapsed time twice
-/// and re-arm every retry. Without an RPC deadline, the operator fallback is a
-/// per-frame idle timeout (`0` = unbounded).
+/// and re-arm every retry.
+///
+/// The operator's `backend_read_timeout_ms` per-frame idle bound (`0` =
+/// unbounded) applies whether or not the client set an RPC deadline (issue
+/// #7810). The client deadline is an additional absolute ceiling, never a
+/// replacement for the operator's stall guard: otherwise a client-chosen
+/// `grpc-timeout` (up to `99999999H`) would decide how long a backend that
+/// sent headers and then stalled keeps the stream open.
 pub fn grpc_streaming_response_deadline(
     request_deadline: Option<tokio::time::Instant>,
-    fallback_read_timeout_ms: u64,
+    operator_read_timeout_ms: u64,
 ) -> (u64, Option<tokio::time::Instant>) {
-    match request_deadline {
-        Some(deadline) => (0, Some(deadline)),
-        None => (fallback_read_timeout_ms, None),
-    }
+    (operator_read_timeout_ms, request_deadline)
 }
 
 const GRPC_ERROR_TRANSPORT_MANAGED_HEADERS: [&str; 13] = [
@@ -6267,21 +6365,27 @@ async fn proxy_grpc_streaming_dispatch(
     // instantly so backend_read_timeout_ms ≈ response wait), the streaming
     // timeout must account for upload time.
     //
-    // When a gRPC deadline is set: use it directly WITHOUT capping by
-    // backend_read_timeout_ms. The client's deadline covers the entire RPC
-    // lifecycle including upload — capping it would penalize large uploads
-    // that the client explicitly budgeted time for.
+    // When a gRPC deadline is set: it bounds the whole wait, upload included,
+    // WITHOUT being capped by backend_read_timeout_ms there. The client's
+    // deadline covers the entire RPC lifecycle including upload — capping the
+    // upload phase would penalize large uploads that the client explicitly
+    // budgeted time for. Once the upload has ended, though, the rest of the
+    // wait is the backend's alone, so backend_read_timeout_ms bounds it from
+    // that moment (`post_upload_read_timeout_ms`, issue #7810): a client
+    // deadline never removes the operator's stall guard, as on the buffered
+    // path, which takes the earlier of the two.
     //
     // When no gRPC deadline is set: fall back to backend_read_timeout_ms
     // as a safety net against indefinitely stalled backends. Slow uploads
     // without deadlines should be bounded.
-    // The absolute client deadline is consumed directly by the first branch
-    // below. Compute the relative operator fallback only when no client policy
-    // exists; storing a remaining client duration here is dead because
-    // `response_read_timeout_ms` is intentionally ignored whenever the
-    // absolute deadline is present.
+    let operator_read_timeout_ms = streaming_operator_read_timeout_ms(proxy);
     let effective_timeout_ms = if grpc_deadline_at.is_none() {
-        streaming_effective_timeout_ms(&headers, proxy)
+        operator_read_timeout_ms
+    } else {
+        None
+    };
+    let post_upload_read_timeout_ms = if grpc_deadline_at.is_some() {
+        operator_read_timeout_ms
     } else {
         None
     };
@@ -6329,6 +6433,11 @@ async fn proxy_grpc_streaming_dispatch(
     // Read when the response-header bound fires; the body itself moves into
     // hyper's pipe below.
     let client_wait = grpc_body.client_wait_flag();
+    // Latched by the upload's own termination (EOF, error, or hyper dropping
+    // it), so the post-upload operator read bound can start then. Only a
+    // client-deadline wait with an operator bound needs it.
+    let mut grpc_body = grpc_body;
+    let upload_end = post_upload_read_timeout_ms.and_then(|_| grpc_body.attach_upload_end_signal());
     let grpc_body = dispatch_bounds.admit_upload_handoff(auth, grpc_body, held_frontend_upload)?;
     let mut backend_req = Request::new(grpc_body);
     *backend_req.method_mut() = method;
@@ -6365,16 +6474,47 @@ async fn proxy_grpc_streaming_dispatch(
         // Gated above, before the upload was moved into `backend_req`.
         let send_fut = sender.send_request(backend_req, &handed_to_backend);
         let send_result = if let Some(deadline) = grpc_deadline_at {
-            tokio::time::timeout_at(deadline, send_fut)
-                .await
-                .map_err(|_| {
+            let bounded = send_with_post_upload_read_bound(
+                send_fut,
+                upload_end,
+                post_upload_read_timeout_ms,
+                deadline,
+                |result| match result {
+                    // The gateway's own upload terminals keep their shape in
+                    // the error mapping below.
+                    Err(GrpcDispatchSendError::Hyper(err)) => {
+                        !body_size_exceeded.load(Ordering::Acquire)
+                            && !body_write_timeout
+                                .as_ref()
+                                .is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)
+                            && !crate::proxy::upload_pump::hyper_send_error_ended_by_gateway_upload(
+                                err,
+                            )
+                    }
+                    Err(GrpcDispatchSendError::TrustWithdrawn) | Ok(_) => false,
+                },
+            );
+            match tokio::time::timeout_at(deadline, bounded).await {
+                Ok(Ok(result)) => result,
+                Ok(Err(timeout_ms)) => {
+                    warn_sampled!(
+                        "gRPC: timeout ({}ms after the upload ended) waiting for streaming RPC response headers",
+                        timeout_ms
+                    );
+                    return Err(GrpcProxyError::BackendTimeout {
+                        kind: GrpcTimeoutKind::Read,
+                        message: format!("gRPC streaming RPC timeout after {}ms", timeout_ms),
+                    });
+                }
+                Err(_) => {
                     warn_sampled!(
                         "gRPC deadline exceeded waiting for streaming RPC response headers"
                     );
-                    GrpcProxyError::ClientDeadlineExceeded(
+                    return Err(GrpcProxyError::ClientDeadlineExceeded(
                         GrpcDeadlinePhase::StreamingResponseHeaders,
-                    )
-                })?
+                    ));
+                }
+            }
         } else if let Some(timeout_ms) = effective_timeout_ms {
             tokio::time::timeout(Duration::from_millis(timeout_ms), send_fut)
                 .await
@@ -6586,9 +6726,76 @@ async fn proxy_grpc_streaming_dispatch(
             None
         },
         request_framing_invalid: framing_invalid,
-        response_read_timeout_ms: effective_timeout_ms.unwrap_or(0),
+        // The operator's per-frame idle bound applies beside any client
+        // deadline (issue #7810); see `grpc_streaming_response_deadline`.
+        response_read_timeout_ms: operator_read_timeout_ms.unwrap_or(0),
         grpc_deadline_at,
     }))
+}
+
+/// Await a streaming dispatch's response headers, bounded by the operator read
+/// timeout once the request upload has ended (issue #7810).
+///
+/// Under a client RPC deadline the caller bounds the whole wait by that
+/// deadline, upload included, so a large upload the client budgeted time for is
+/// not cut at `backend_read_timeout_ms`. After the upload ends, the remaining
+/// wait is on the backend alone: `read_timeout_ms` arms then, as it would for a
+/// buffered request, so a long client deadline cannot hold a stalled backend
+/// stream open. A bound that would land at or after `client_deadline` is not
+/// armed, so the client deadline keeps its own terminal.
+///
+/// `Err(timeout_ms)` is the post-upload bound firing. A send outcome that
+/// `backend_failure` accepts, observed at/after that bound but before its timer
+/// fired (a lagged timer wheel), settles as the bound too (the issue #6976
+/// cutoff rule), unless the client deadline has also passed and owns it.
+/// `backend_failure` must reject the gateway's own typed terminals (a request
+/// size or upload-write cutoff, a client abort) so they keep their shape.
+pub(crate) async fn send_with_post_upload_read_bound<F, T>(
+    send_fut: F,
+    upload_end: Option<Arc<GrpcUploadEndSignal>>,
+    read_timeout_ms: Option<u64>,
+    client_deadline: tokio::time::Instant,
+    backend_failure: impl FnOnce(&T) -> bool,
+) -> Result<T, u64>
+where
+    F: std::future::Future<Output = T>,
+{
+    let (Some(upload_end), Some(read_timeout_ms)) = (upload_end, read_timeout_ms) else {
+        return Ok(send_fut.await);
+    };
+    // Counted from the upload's own end, not from when this waiter observed
+    // it; `None` while the upload is open or when it would land at or after
+    // the client deadline.
+    let read_at = || {
+        upload_end
+            .ended_at
+            .get()?
+            .checked_add(Duration::from_millis(read_timeout_ms))
+            .filter(|read_at| *read_at < client_deadline)
+    };
+    tokio::pin!(send_fut);
+    let observed = tokio::select! {
+        biased;
+        result = &mut send_fut => Some(result),
+        () = upload_end.ended() => None,
+    };
+    let result = match observed {
+        Some(result) => result,
+        None => match read_at() {
+            Some(read_at) => tokio::time::timeout_at(read_at, send_fut)
+                .await
+                .map_err(|_| read_timeout_ms)?,
+            None => send_fut.await,
+        },
+    };
+    let now = tokio::time::Instant::now();
+    if now < client_deadline
+        && read_at().is_some_and(|read_at| now >= read_at)
+        && backend_failure(&result)
+    {
+        return Err(read_timeout_ms);
+    }
+    Ok(result)
 }
 
 /// Collect the incoming gRPC request body and split the `Request<Incoming>` into
@@ -6881,17 +7088,13 @@ pub(crate) async fn proxy_grpc_request_core(
             None
         };
 
-    // Effective per-frame idle read timeout for the STREAMING response body,
-    // computed before `headers` is moved into the backend request below. Same
-    // post-plugin grpc-timeout (uncapped) / backend_read_timeout_ms-fallback
-    // rule as the streaming dispatch's header-wait deadline, so a backend that
-    // streams headers then stalls cannot pin the streaming guards until the
-    // client disconnects. Unused on the buffered path. 0 = unbounded.
-    let streaming_response_read_timeout_ms = if client_grpc_deadline_at.is_some() {
-        0
-    } else {
-        streaming_effective_timeout_ms(&headers, proxy).unwrap_or(0)
-    };
+    // Per-frame idle read timeout for the STREAMING response body: the
+    // operator's backend_read_timeout_ms, whether or not the client set an RPC
+    // deadline (issue #7810), so a backend that streams headers then stalls
+    // cannot pin the streaming guards until a client-chosen deadline or the
+    // client disconnects. The client deadline still applies as the absolute
+    // ceiling beside it. Unused on the buffered path. 0 = unbounded.
+    let streaming_response_read_timeout_ms = streaming_operator_read_timeout_ms(proxy).unwrap_or(0);
 
     // The admitted request's authorization lifetime, composed ONCE and BEFORE
     // sender acquisition with the client deadline (GHSA-xcg4-wj3x-gjj2). The
@@ -7572,41 +7775,19 @@ pub(crate) fn parse_grpc_timeout_value(val: &str) -> Option<u64> {
         .and_then(crate::plugins::grpc_deadline::duration_millis_ceil_saturating)
 }
 
-/// Effective timeout for the fully streaming gRPC path.
+/// The operator's `backend_read_timeout_ms` stall guard for a streaming gRPC
+/// dispatch (`None` when `0` disables it).
 ///
-/// Client-supplied `grpc-timeout` is an end-to-end RPC deadline and is used
-/// directly. `backend_read_timeout_ms` is only a fallback when the client did
-/// not set a deadline.
-pub(crate) fn streaming_effective_timeout_ms(
-    headers: &hyper::HeaderMap,
-    proxy: &Proxy,
-) -> Option<u64> {
-    match parse_grpc_timeout_ms(headers) {
-        Some(grpc_ms) => Some(grpc_ms),
-        None if proxy.backend_read_timeout_ms > 0 => Some(proxy.backend_read_timeout_ms),
-        None => None,
-    }
-}
-
-/// Build the same post-plugin header view that [`proxy_grpc_request_streaming`]
-/// uses, then derive its effective streaming timeout.
-///
-/// Test-only: production dispatch derives the timeout from the already-merged
-/// streaming headers via [`streaming_effective_timeout_ms`], and the HALF_OPEN
-/// probe guard uses
-/// [`streaming_post_header_upload_timeout_ms_after_proxy_headers`]. This wrapper
-/// is retained solely to assert — in contrast to the capped guard helper — that
-/// the end-to-end streaming RPC timeout is NOT capped by
-/// `backend_read_timeout_ms`.
-#[cfg(test)]
-pub(crate) fn streaming_effective_timeout_ms_after_proxy_headers(
-    request_headers: &hyper::HeaderMap,
-    proxy_headers: &HashMap<String, String>,
-    proxy: &Proxy,
-) -> Option<u64> {
-    let mut headers = request_headers.clone();
-    merge_proxy_headers_and_strip_for_grpc(&mut headers, proxy_headers);
-    streaming_effective_timeout_ms(&headers, proxy)
+/// It never reads the request's `grpc-timeout` header (issue #7810). The
+/// client's deadline is honored only through the typed absolute budget that
+/// `prepare_request_deadline` anchors at receipt (`grpc_deadline_at`), which a
+/// `grpc_deadline` policy can cap. A header the gateway did not accept as that
+/// budget must not loosen the operator bound either: a repeated `grpc-timeout`
+/// folds to an unparseable value, so no budget is set, yet `HeaderMap::get`
+/// still returns the first raw line.
+#[inline]
+pub(crate) fn streaming_operator_read_timeout_ms(proxy: &Proxy) -> Option<u64> {
+    (proxy.backend_read_timeout_ms > 0).then_some(proxy.backend_read_timeout_ms)
 }
 
 /// Timeout for the post-header upload guard used by HALF_OPEN streaming probes.
@@ -7896,27 +8077,182 @@ mod tests {
         );
     }
 
+    /// Issue #7810: under a client deadline the operator read bound starts
+    /// only once the upload has ended, and never lands at or after the client
+    /// deadline (which keeps its own terminal).
+    #[tokio::test(start_paused = true)]
+    async fn post_upload_read_bound_arms_only_after_the_upload_ends() {
+        let far = tokio::time::Instant::now() + Duration::from_secs(3_600);
+
+        // Upload still open: the bound never arms.
+        let open = GrpcUploadEndSignal::new();
+        let waited = tokio::time::timeout(
+            Duration::from_secs(60),
+            send_with_post_upload_read_bound(
+                std::future::pending::<()>(),
+                Some(Arc::clone(&open)),
+                Some(100),
+                far,
+                |_| true,
+            ),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "an open upload keeps the client deadline alone"
+        );
+
+        // Upload ended (signal fired before the first poll, through the guard):
+        // cut 100 ms after.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let started = tokio::time::Instant::now();
+        let result = send_with_post_upload_read_bound(
+            std::future::pending::<()>(),
+            Some(ended),
+            Some(100),
+            far,
+            |_| true,
+        )
+        .await;
+        assert_eq!(result, Err(100));
+        assert_eq!(started.elapsed(), Duration::from_millis(100));
+
+        // A ready response wins.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let result = send_with_post_upload_read_bound(
+            std::future::ready(7),
+            Some(ended),
+            Some(100),
+            far,
+            |_| true,
+        )
+        .await;
+        assert_eq!(result, Ok(7));
+
+        // A bound at/after the client deadline is not armed.
+        let near = tokio::time::Instant::now() + Duration::from_millis(50);
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        let waited = tokio::time::timeout(
+            Duration::from_secs(60),
+            send_with_post_upload_read_bound(
+                std::future::pending::<()>(),
+                Some(ended),
+                Some(100),
+                near,
+                |_| true,
+            ),
+        )
+        .await;
+        assert!(
+            waited.is_err(),
+            "the client deadline owns an earlier expiry"
+        );
+
+        // A send outcome that lands at the bound, before the timer's own arm is
+        // polled (a lagged timer wheel), settles as the bound when the caller
+        // calls it a backend failure (the issue #6976 cutoff rule); a success
+        // at that instant, or one of the gateway's own terminals, keeps its
+        // shape.
+        for (outcome, backend, expected) in [
+            (Err(()), true, Err(100)),
+            (Ok(()), true, Ok(Ok(()))),
+            (Err(()), false, Ok(Err(()))),
+        ] {
+            let ended = GrpcUploadEndSignal::new();
+            drop(UploadEndGuard::new(Arc::clone(&ended)));
+            let at = tokio::time::Instant::now() + Duration::from_millis(100);
+            let send = std::future::poll_fn(move |_| {
+                if tokio::time::Instant::now() >= at {
+                    std::task::Poll::Ready(outcome)
+                } else {
+                    std::task::Poll::Pending
+                }
+            });
+            let result = send_with_post_upload_read_bound(
+                send,
+                Some(ended),
+                Some(100),
+                far,
+                |result: &Result<(), ()>| backend && result.is_err(),
+            )
+            .await;
+            assert_eq!(result, expected, "outcome {outcome:?}, backend {backend}");
+        }
+
+        // The bound counts from the upload's own end, not from when the waiter
+        // first observed it.
+        let ended = GrpcUploadEndSignal::new();
+        drop(UploadEndGuard::new(Arc::clone(&ended)));
+        tokio::time::advance(Duration::from_millis(60)).await;
+        let started = tokio::time::Instant::now();
+        let result = send_with_post_upload_read_bound(
+            std::future::pending::<()>(),
+            Some(ended),
+            Some(100),
+            far,
+            |_| true,
+        )
+        .await;
+        assert_eq!(result, Err(100));
+        assert_eq!(started.elapsed(), Duration::from_millis(40));
+    }
+
+    /// The signal chained onto a streaming body's upload observer fires from
+    /// the body's `Drop` and still runs the observer it wrapped.
+    #[tokio::test]
+    async fn upload_end_signal_chains_the_existing_upload_observer() {
+        struct Count(AtomicUsize);
+        impl GrpcUploadTerminationObserver for Count {
+            fn on_upload_terminated(&self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        let (_tx, receiver) = tokio::sync::mpsc::channel(1);
+        let count = Arc::new(Count(AtomicUsize::new(0)));
+        let observer: Arc<dyn GrpcUploadTerminationObserver> = count.clone();
+        let mut body = GrpcBody::Channel {
+            auth_deadline: None,
+            grpc_deadline_at: None,
+            receiver,
+            bytes_seen: 0,
+            max_bytes: 0,
+            exceeded: Arc::new(AtomicBool::new(false)),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            cancelled_terminal: false,
+            forwarded_bytes: Arc::new(AtomicU64::new(0)),
+            frontend_failure_relayed: None,
+            upload_observer: Some(observer),
+            grpc_messages: None,
+            grpc_scanner: None,
+            client_wait: Arc::new(AtomicBool::new(false)),
+        };
+        let signal = body.attach_upload_end_signal().expect("streaming body");
+        drop(body);
+        assert_eq!(count.0.load(Ordering::SeqCst), 1);
+        tokio::time::timeout(Duration::from_secs(1), signal.ended())
+            .await
+            .expect("the upload-end signal fired on drop");
+        assert!(
+            GrpcBody::Buffered(Full::new(Bytes::new()))
+                .attach_upload_end_signal()
+                .is_none()
+        );
+    }
+
     #[test]
-    fn streaming_effective_timeout_uses_post_plugin_headers_without_backend_cap() {
+    fn streaming_operator_read_timeout_is_the_operator_bound_alone() {
         let mut proxy = grpc_pool_test_proxy();
         proxy.backend_read_timeout_ms = 250;
-        let mut request_headers = hyper::HeaderMap::new();
-        request_headers.insert(
-            "grpc-timeout",
-            hyper::header::HeaderValue::from_static("10S"),
-        );
-        let mut proxy_headers = HashMap::new();
-        proxy_headers.insert("grpc-timeout".to_string(), "3S".to_string());
-
         assert_eq!(
-            streaming_effective_timeout_ms_after_proxy_headers(
-                &request_headers,
-                &proxy_headers,
-                &proxy,
-            ),
-            Some(3_000),
-            "the streaming RPC timeout uses the same post-plugin grpc-timeout as dispatch and must not cap it by backend_read_timeout_ms"
+            streaming_operator_read_timeout_ms(&proxy),
+            Some(250),
+            "the streaming stall guard is backend_read_timeout_ms, whatever grpc-timeout the request carries (#7810)"
         );
+        proxy.backend_read_timeout_ms = 0;
+        assert_eq!(streaming_operator_read_timeout_ms(&proxy), None);
     }
 
     #[test]
