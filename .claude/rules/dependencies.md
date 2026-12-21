@@ -23,7 +23,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 ## Vendored, Patched Crates
 
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
-  `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1`, `reqwest 0.13.4`,
+  `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1` (patches 001 and 003), `reqwest 0.13.4`,
   `h3 0.0.9` (patches 002–005), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
   `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–002), `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–012), and `h2 0.4.20` (coalescing,
@@ -217,6 +217,21 @@ sections:
   any name, so the store must start from `RootCertStore::empty()` whenever a CA is
   configured. `EnvConfig::validate` additionally refuses
   `FERRUM_DB_TLS_MODE=verify-ca` with no configured CA.
+- SQL process-default rustls `CryptoProvider` (sqlx-core patch 003, issue
+  #8098): the vendored `--lib tls_rustls::tests` cases
+  (`connector_prefers_installed_process_default_provider`,
+  `connector_falls_back_to_feature_provider_when_no_default_is_installed`,
+  `connector_errors_without_panicking_when_installed_provider_has_no_suites`)
+  run by the `test-vendor-patches` job, plus
+  `tests/unit/tls/fips_kx_group_order_tests.rs`
+  (`sqlx_postgres_and_mysql_tls_use_process_default_provider_order`,
+  `sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run`,
+  `fips_sqlx_tls_refuses_non_fips_process_default_provider`), which run on both
+  ordinary CI and the FIPS Build & Test lane's `tls::fips_` filter. Upstream
+  constructs `ring::default_provider()` / `aws_lc_rs::default_provider()`
+  directly and ignores `CryptoProvider::get_default()`, bypassing Ferrum's
+  pinned key-exchange order and record-layer backend; on a `fips` build the
+  patch also refuses a non-FIPS process-default provider fail-closed.
 - hyper-util HTTP/1 sender release (issue #5714): the vendored
   `--lib ferrum_release_on_close_tests` in
   `vendor/hyper-util-0.1.21-ferrum-patched/src/client/legacy/client.rs` plus

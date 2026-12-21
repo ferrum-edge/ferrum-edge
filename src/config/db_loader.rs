@@ -766,6 +766,14 @@ pub(crate) async fn connect_any_pool_with_timeout(
     db_type: &str,
     connect_timeout_seconds: u64,
 ) -> Result<AnyPool, sqlx::Error> {
+    if matches!(db_type, "postgres" | "mysql") {
+        // Ensure vendored `sqlx-core` (patch 003) observes Ferrum's pinned
+        // process-default rustls CryptoProvider even when a library consumer
+        // connects without running binary bootstrap, and fail closed if a
+        // non-FIPS provider was installed while FIPS mode is enforced.
+        crate::fips::ensure_internal_client_crypto_provider()
+            .map_err(|err| sqlx::Error::Tls(Box::new(err)))?;
+    }
     await_pool_connect_with_timeout(
         effective_pool_connect_timeout_seconds(db_type, connect_timeout_seconds),
         async {
@@ -2130,6 +2138,9 @@ impl DatabaseStore {
         failover_urls: &[String],
         pool_config: DbPoolConfig,
     ) -> Result<Self, anyhow::Error> {
+        if matches!(db_type, "postgres" | "mysql") {
+            crate::fips::ensure_internal_client_crypto_provider()?;
+        }
         sqlx::any::install_default_drivers();
 
         // `connect_lazy` does not attempt a connection — the pool is ready to

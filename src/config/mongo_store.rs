@@ -1806,6 +1806,19 @@ mod inner {
 
                 // Build TlsOptions using the typed-state builder. Each method
                 // consumes the builder, so we chain conditionally.
+                //
+                // Driver limitation (#8098): `mongodb::options::TlsOptions`
+                // (checked through `mongodb` 3.10.2 and 3.11.0) exposes no
+                // custom `rustls::ClientConfig` or `CryptoProvider` hook, and
+                // `mongodb::runtime::tls_rustls` unconditionally constructs
+                // `provider::default_provider()` instead of consulting
+                // `rustls::crypto::CryptoProvider::get_default()`. MongoDB TLS
+                // therefore does not inherit Ferrum's pinned key-exchange
+                // group order or `FERRUM_TLS_AEAD_BACKEND`. On a `fips` build
+                // `mongodb/rustls-tls-aws-lc` + `rustls/fips` still routes
+                // MongoDB TLS through the AWS-LC FIPS module (unpinned group
+                // order), and `FERRUM_FIPS_MODE=enforce` refuses
+                // `FERRUM_DB_TYPE=mongodb` outright in `fips::policy`.
                 let tls_opts = Self::build_tls_options(ca_path, cert_key_path, tls_insecure);
 
                 client_options.tls = Some(Tls::Enabled(tls_opts));
@@ -2001,6 +2014,13 @@ mod inner {
         /// The MongoDB `TlsOptions` builder uses a typed-state pattern where each
         /// method consumes the builder and returns a new type. This makes conditional
         /// chaining impossible, so we handle the 8 possible combinations explicitly.
+        ///
+        /// Note (#8098): `mongodb`'s `TlsOptions` (verified on 3.10.2 and 3.11.0)
+        /// does not accept a custom `rustls::ClientConfig` or `CryptoProvider`, and
+        /// the driver ignores `CryptoProvider::get_default()` in favor of calling
+        /// its feature-selected `default_provider()` directly (`ring` on
+        /// `crypto-ring`, AWS-LC FIPS on `fips` via `mongodb/rustls-tls-aws-lc` +
+        /// `rustls/fips`). See `docs/database_tls.md` and `docs/mongodb.md`.
         fn build_tls_options(
             ca: Option<PathBuf>,
             cert_key: Option<PathBuf>,

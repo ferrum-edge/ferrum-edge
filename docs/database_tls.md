@@ -70,6 +70,38 @@ admin-read replica connections. MongoDB's supported modes remain `disable`,
 
 SQLite is an embedded, file-based database. Because there is no network connection to secure, `FERRUM_DB_TLS_MODE=disable` is accepted as a no-op, while certificate paths and every other TLS mode are rejected when `FERRUM_DB_TYPE=sqlite`.
 
+### Rustls CryptoProvider and Key-Exchange Order
+
+PostgreSQL and MySQL TLS handshakes (`sqlx-core` vendored patch 003) resolve
+their rustls `CryptoProvider` from `CryptoProvider::get_default()`, so they
+inherit Ferrum's bootstrapped provider:
+
+- **Ordinary (`crypto-ring`) builds:** Ferrum's pinned key-exchange group order
+  (`X25519`, `secp256r1`, `secp384r1`) and CPU-selected TLS record-layer cipher
+  suites (`FERRUM_TLS_AEAD_BACKEND`).
+- **`fips` builds:** Ferrum's pinned FIPS key-exchange group order
+  (`secp256r1`, `secp384r1`, `X25519MLKEM768`) over the AWS-LC FIPS module. On
+  a `fips` build, `sqlx-core` also fails closed if a non-FIPS process-default
+  provider is installed instead of silently downgrading SQL TLS outside the
+  module.
+
+**MongoDB driver limitation:** the Rust `mongodb` driver (checked on 3.10.2 and
+3.11.0) does not accept a custom `rustls::ClientConfig` or `CryptoProvider` in
+`TlsOptions` and ignores `CryptoProvider::get_default()`, constructing its
+feature-selected `default_provider()` directly on every client build. MongoDB
+TLS handshakes therefore do not inherit Ferrum's pinned key-exchange group
+order or `FERRUM_TLS_AEAD_BACKEND`:
+
+- On ordinary (`crypto-ring`) builds (`mongodb` 3.10.2 with `rustls-tls`),
+  MongoDB calls `rustls::crypto::ring::default_provider()`, which on rustls
+  0.23.48 leads TLS 1.3 ClientHellos with `secp384r1` ahead of `X25519`.
+- On `fips` builds with `FERRUM_FIPS_MODE=off` (`mongodb/rustls-tls-aws-lc`
+  unified with `rustls/fips`), MongoDB still uses the AWS-LC FIPS module rather
+  than `ring`, but offers rustls 0.23.48's unpinned AWS-LC default order
+  (`X25519MLKEM768` first rather than `secp256r1`). Under
+  `FERRUM_FIPS_MODE=enforce`, MongoDB config stores are refused outright
+  ([`docs/fips.md`](fips.md)).
+
 ## Live Reload
 
 Database and CP modes can opt in to DB TLS live reload:
