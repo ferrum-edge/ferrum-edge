@@ -455,8 +455,15 @@ hostless route on the same Gateway, and a GRPCRoute on such a listener can
 lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
-it, where 1.1.1 could merge them. To keep a route off a listener, give its
-parentRef a `sectionName` or `port`.
+it, where 1.1.1 could merge them. Because the route now produces multiple
+scopes on a mixed-port Gateway instead of collapsing to one, and only
+single-scope routes omit the `-host0-listener-<digest>` suffix, the existing
+hostname-less listener's proxy ID also changes from
+`gwapi-route-<ns>-<name>-http-r0` (or `-grpc-r0` for `GRPCRoute`) to
+`...-host0-listener-<digest>`. That changes Prometheus `proxy` labels, log
+`proxy_id` fields, and per-proxy runtime state (such as circuit breakers,
+passive health, and rate-limit buckets) for that route across the upgrade. To
+keep a route off a listener, give its parentRef a `sectionName` or `port`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -597,8 +604,9 @@ handshake fields.
 
 **Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
 refuses these spellings as it already refused the hyphenated names, so a
-configuration with, for example, a `proxy_authorization` or `TE` upstream
-header now fails plugin construction (the OpenAPI bridge already refused them).
+configuration with, for example, a `proxy_authorization` or `transfer_encoding`
+upstream header now fails plugin construction (the OpenAPI bridge already
+refused them).
 Headers that a `serverless_function` `pre_proxy` response asks to add to the
 backend request are dropped under such names, as the hyphenated names already
 were.
