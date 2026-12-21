@@ -455,15 +455,17 @@ hostless route on the same Gateway, and a GRPCRoute on such a listener can
 lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
-it, where 1.1.1 could merge them. Because the route now produces multiple
-scopes on a mixed-port Gateway instead of collapsing to one, and only
-single-scope routes omit the `-host0-listener-<digest>` suffix, the existing
-hostname-less listener's proxy ID also changes from
-`gwapi-route-<ns>-<name>-httproute-0` (or `-grpcroute-0` for `GRPCRoute`) to
-`...-host0-listener-<digest>`. That changes Prometheus `proxy` labels, log
-`proxy_id` fields, and per-proxy runtime state (such as circuit breakers,
-passive health, and rate-limit buckets) for that route across the upgrade. To
-keep a route off a listener, give its parentRef a `sectionName` or `port`.
+it, where 1.1.1 could merge them. To keep a route off a listener, give its
+parentRef a `sectionName` or `port`.
+
+**Proxy IDs change.** Such a route also gets a new proxy ID on the listener it
+already served. A route served on one listener uses the short ID
+`gwapi-route-<ns>-<name>-httproute-<rule>` (`grpcroute` for a GRPCRoute, plus
+the match index when a rule has several matches). A route served on several
+listeners adds `-host<n>-listener-<digest>` for each one, including the first.
+Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
+label and log field) need the new one, and per-proxy runtime state such as
+circuit breakers and passive health starts fresh under it.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -606,10 +608,9 @@ handshake fields.
 refuses these spellings as it already refused the hyphenated names, so a
 configuration with, for example, a `proxy_authorization` or `transfer_encoding`
 upstream header now fails plugin construction (the OpenAPI bridge already
-refused them).
-Headers that a `serverless_function` `pre_proxy` response asks to add to the
-backend request are dropped under such names, as the hyphenated names already
-were.
+refused them). Headers that a `serverless_function` `pre_proxy` response asks to
+add to the backend request are dropped under such names, as the hyphenated names
+already were.
 
 **Who is affected.** Only a client or plugin that relied on sending such a
 field to the backend. CGI-style backends (Rack, WSGI, PHP-FPM) read these
