@@ -74,6 +74,9 @@ fn reqwest_builder_accepts_obs_text_passed_as_bytes() {
 enum TokenKind<'a> {
     Ident(&'a str),
     ColonColon,
+    Arrow,
+    Colon,
+    Eq,
     Dot,
     Lt,
     Gt,
@@ -295,7 +298,17 @@ fn tokenize_rust_source(source: &str) -> Vec<Token<'_>> {
             i += 2;
             continue;
         }
+        if byte == b'-' && bytes.get(i + 1) == Some(&b'>') {
+            tokens.push(Token {
+                kind: TokenKind::Arrow,
+                line,
+            });
+            i += 2;
+            continue;
+        }
         let kind = match byte {
+            b':' => TokenKind::Colon,
+            b'=' => TokenKind::Eq,
             b'.' => TokenKind::Dot,
             b'<' => TokenKind::Lt,
             b'>' => TokenKind::Gt,
@@ -350,6 +363,207 @@ fn is_string_type_args(tokens: &[Token<'_>]) -> bool {
     saw_string_type
 }
 
+fn let_has_explicit_non_header_value_type(stmt: &[Token<'_>]) -> bool {
+    if !matches!(
+        stmt.first().map(|token| token.kind),
+        Some(TokenKind::Ident("let"))
+    ) {
+        return false;
+    }
+    let Some(eq_index) = stmt
+        .iter()
+        .position(|token| matches!(token.kind, TokenKind::Eq))
+    else {
+        return false;
+    };
+    let lhs = &stmt[1..eq_index];
+    lhs.iter()
+        .any(|token| matches!(token.kind, TokenKind::Colon))
+        && !has_ident(lhs, "HeaderValue")
+}
+
+fn check_statement_spellings(
+    stmt: &[Token<'_>],
+    inherited_header_value_ctx: bool,
+    offenders: &mut Vec<(usize, &'static str)>,
+) {
+    if stmt.is_empty() {
+        return;
+    }
+    let mentions_header_value = has_ident(stmt, "HeaderValue");
+    let in_header_value_ctx = mentions_header_value
+        || (inherited_header_value_ctx && !let_has_explicit_non_header_value_type(stmt));
+    let mut index = 0;
+
+    while index < stmt.len() {
+        if matches!(stmt[index].kind, TokenKind::Ident("HeaderValue"))
+            && matches!(
+                stmt.get(index + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && let Some(TokenKind::Ident(method @ ("from_str" | "try_from"))) =
+                stmt.get(index + 2).map(|token| token.kind)
+        {
+            let label = if method == "from_str" {
+                "HeaderValue::from_str"
+            } else {
+                "HeaderValue::try_from"
+            };
+            offenders.push((stmt[index].line, label));
+            index += 3;
+            continue;
+        }
+
+        if matches!(stmt[index].kind, TokenKind::Ident("parse"))
+            && matches!(
+                stmt.get(index + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && matches!(
+                stmt.get(index + 2).map(|token| token.kind),
+                Some(TokenKind::Lt)
+            )
+            && let Some(end) = matching_angle_end(stmt, index + 2)
+            && has_ident(&stmt[index + 3..end], "HeaderValue")
+        {
+            offenders.push((stmt[index].line, "parse::<HeaderValue>()"));
+            index = end + 1;
+            continue;
+        }
+
+        if matches!(stmt[index].kind, TokenKind::Lt)
+            && let Some(end) = matching_angle_end(stmt, index)
+            && matches!(
+                stmt.get(end + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && let Some(TokenKind::Ident(method @ ("from_str" | "try_from" | "try_into"))) =
+                stmt.get(end + 2).map(|token| token.kind)
+            && has_ident(&stmt[index + 1..end], "as")
+            && has_ident(&stmt[index + 1..end], "HeaderValue")
+        {
+            let label = match method {
+                "from_str" => "<HeaderValue as FromStr>::from_str",
+                "try_from" => "<HeaderValue as TryFrom>::try_from",
+                _ => "<_ as TryInto<HeaderValue>>::try_into",
+            };
+            offenders.push((stmt[index].line, label));
+            index = end + 3;
+            continue;
+        }
+
+        if matches!(stmt[index].kind, TokenKind::Ident("TryInto"))
+            && matches!(
+                stmt.get(index + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && matches!(
+                stmt.get(index + 2).map(|token| token.kind),
+                Some(TokenKind::Lt)
+            )
+            && let Some(end) = matching_angle_end(stmt, index + 2)
+            && matches!(
+                stmt.get(end + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && matches!(
+                stmt.get(end + 2).map(|token| token.kind),
+                Some(TokenKind::Ident("try_into"))
+            )
+            && (has_ident(&stmt[index + 3..end], "HeaderValue")
+                || (in_header_value_ctx && has_ident(&stmt[index + 3..end], "_")))
+        {
+            offenders.push((stmt[index].line, "TryInto::<HeaderValue>::try_into"));
+            index = end + 3;
+            continue;
+        }
+
+        if matches!(stmt[index].kind, TokenKind::Ident("TryFrom"))
+            && matches!(
+                stmt.get(index + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && matches!(
+                stmt.get(index + 2).map(|token| token.kind),
+                Some(TokenKind::Lt)
+            )
+            && let Some(end) = matching_angle_end(stmt, index + 2)
+            && matches!(
+                stmt.get(end + 1).map(|token| token.kind),
+                Some(TokenKind::ColonColon)
+            )
+            && matches!(
+                stmt.get(end + 2).map(|token| token.kind),
+                Some(TokenKind::Ident("try_from"))
+            )
+            && (is_string_type_args(&stmt[index + 3..end])
+                || (in_header_value_ctx && has_ident(&stmt[index + 3..end], "_")))
+        {
+            offenders.push((stmt[index].line, "TryFrom::<...>::try_from"));
+            index = end + 3;
+            continue;
+        }
+
+        if in_header_value_ctx {
+            if matches!(stmt[index].kind, TokenKind::Dot | TokenKind::ColonColon)
+                && matches!(
+                    stmt.get(index + 1).map(|token| token.kind),
+                    Some(TokenKind::Ident("parse"))
+                )
+                && matches!(
+                    stmt.get(index + 2).map(|token| token.kind),
+                    Some(TokenKind::LParen)
+                )
+            {
+                offenders.push((stmt[index + 1].line, "inferred parse() into HeaderValue"));
+                index += 3;
+                continue;
+            }
+            if matches!(stmt[index].kind, TokenKind::Dot)
+                && matches!(
+                    stmt.get(index + 1).map(|token| token.kind),
+                    Some(TokenKind::Ident("try_into"))
+                )
+                && matches!(
+                    stmt.get(index + 2).map(|token| token.kind),
+                    Some(TokenKind::LParen)
+                )
+            {
+                offenders.push((
+                    stmt[index + 1].line,
+                    "inferred .try_into() into HeaderValue",
+                ));
+                index += 3;
+                continue;
+            }
+            if let TokenKind::Ident(trait_name @ ("FromStr" | "TryFrom" | "TryInto")) =
+                stmt[index].kind
+                && matches!(
+                    stmt.get(index + 1).map(|token| token.kind),
+                    Some(TokenKind::ColonColon)
+                )
+                && let Some(TokenKind::Ident(method @ ("from_str" | "try_from" | "try_into"))) =
+                    stmt.get(index + 2).map(|token| token.kind)
+                && matches!(
+                    (trait_name, method),
+                    ("FromStr", "from_str") | ("TryFrom", "try_from") | ("TryInto", "try_into")
+                )
+            {
+                let label = match trait_name {
+                    "FromStr" => "FromStr::from_str into HeaderValue",
+                    "TryFrom" => "TryFrom::try_from into HeaderValue",
+                    _ => "TryInto::try_into into HeaderValue",
+                };
+                offenders.push((stmt[index].line, label));
+                index += 3;
+                continue;
+            }
+        }
+
+        index += 1;
+    }
+}
+
 /// Find spellings in Rust source that convert a `str` / `String` to a
 /// `HeaderValue` through http's string path, which is visible-ASCII only from
 /// http 1.6.
@@ -359,191 +573,51 @@ fn is_string_type_args(tokens: &[Token<'_>]) -> bool {
 /// `<_ as TryInto<HeaderValue>>::try_into`, `TryInto::<HeaderValue>::try_into`),
 /// `TryFrom::<&str/String>::try_from`, and type-inferred `.parse()`,
 /// `.try_into()`, `FromStr::from_str`, `TryFrom::try_from`, and
-/// `TryInto::try_into` in statements mentioning `HeaderValue`.
+/// `TryInto::try_into` in statements mentioning `HeaderValue` or inside blocks
+/// whose return type or `let` binding mentions `HeaderValue`.
 fn string_conversion_spellings(source: &str) -> Vec<(usize, &'static str)> {
     let tokens = tokenize_rust_source(source);
     let mut offenders = Vec::new();
+    let mut brace_stack: Vec<bool> = Vec::new();
+    let mut stmt_start = 0usize;
 
-    for stmt in tokens.split(|token| {
-        matches!(
-            token.kind,
-            TokenKind::Semi | TokenKind::LBrace | TokenKind::RBrace
-        )
-    }) {
-        if stmt.is_empty() {
-            continue;
-        }
-        let mentions_header_value = has_ident(stmt, "HeaderValue");
-        let mut index = 0;
-
-        while index < stmt.len() {
-            if matches!(stmt[index].kind, TokenKind::Ident("HeaderValue"))
-                && matches!(
-                    stmt.get(index + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && let Some(TokenKind::Ident(method @ ("from_str" | "try_from"))) =
-                    stmt.get(index + 2).map(|token| token.kind)
-            {
-                let label = if method == "from_str" {
-                    "HeaderValue::from_str"
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::Semi => {
+                let inherited = brace_stack.last().copied().unwrap_or(false);
+                check_statement_spellings(&tokens[stmt_start..index], inherited, &mut offenders);
+                stmt_start = index + 1;
+            }
+            TokenKind::LBrace => {
+                let header = &tokens[stmt_start..index];
+                let inherited = brace_stack.last().copied().unwrap_or(false);
+                check_statement_spellings(header, inherited, &mut offenders);
+                let block_ctx = if let Some(arrow_pos) = header
+                    .iter()
+                    .rposition(|token| matches!(token.kind, TokenKind::Arrow))
+                {
+                    has_ident(&header[arrow_pos + 1..], "HeaderValue")
+                } else if matches!(header.last().map(|token| token.kind), Some(TokenKind::Eq))
+                    && has_ident(header, "HeaderValue")
+                {
+                    true
                 } else {
-                    "HeaderValue::try_from"
+                    inherited
                 };
-                offenders.push((stmt[index].line, label));
-                index += 3;
-                continue;
+                brace_stack.push(block_ctx);
+                stmt_start = index + 1;
             }
-
-            if matches!(stmt[index].kind, TokenKind::Ident("parse"))
-                && matches!(
-                    stmt.get(index + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && matches!(
-                    stmt.get(index + 2).map(|token| token.kind),
-                    Some(TokenKind::Lt)
-                )
-                && let Some(end) = matching_angle_end(stmt, index + 2)
-                && has_ident(&stmt[index + 3..end], "HeaderValue")
-            {
-                offenders.push((stmt[index].line, "parse::<HeaderValue>()"));
-                index = end + 1;
-                continue;
+            TokenKind::RBrace => {
+                let inherited = brace_stack.last().copied().unwrap_or(false);
+                check_statement_spellings(&tokens[stmt_start..index], inherited, &mut offenders);
+                brace_stack.pop();
+                stmt_start = index + 1;
             }
-
-            if matches!(stmt[index].kind, TokenKind::Lt)
-                && let Some(end) = matching_angle_end(stmt, index)
-                && matches!(
-                    stmt.get(end + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && let Some(TokenKind::Ident(method @ ("from_str" | "try_from" | "try_into"))) =
-                    stmt.get(end + 2).map(|token| token.kind)
-                && has_ident(&stmt[index + 1..end], "as")
-                && has_ident(&stmt[index + 1..end], "HeaderValue")
-            {
-                let label = match method {
-                    "from_str" => "<HeaderValue as FromStr>::from_str",
-                    "try_from" => "<HeaderValue as TryFrom>::try_from",
-                    _ => "<_ as TryInto<HeaderValue>>::try_into",
-                };
-                offenders.push((stmt[index].line, label));
-                index = end + 3;
-                continue;
-            }
-
-            if matches!(stmt[index].kind, TokenKind::Ident("TryInto"))
-                && matches!(
-                    stmt.get(index + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && matches!(
-                    stmt.get(index + 2).map(|token| token.kind),
-                    Some(TokenKind::Lt)
-                )
-                && let Some(end) = matching_angle_end(stmt, index + 2)
-                && matches!(
-                    stmt.get(end + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && matches!(
-                    stmt.get(end + 2).map(|token| token.kind),
-                    Some(TokenKind::Ident("try_into"))
-                )
-                && (has_ident(&stmt[index + 3..end], "HeaderValue")
-                    || (mentions_header_value && has_ident(&stmt[index + 3..end], "_")))
-            {
-                offenders.push((stmt[index].line, "TryInto::<HeaderValue>::try_into"));
-                index = end + 3;
-                continue;
-            }
-
-            if matches!(stmt[index].kind, TokenKind::Ident("TryFrom"))
-                && matches!(
-                    stmt.get(index + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && matches!(
-                    stmt.get(index + 2).map(|token| token.kind),
-                    Some(TokenKind::Lt)
-                )
-                && let Some(end) = matching_angle_end(stmt, index + 2)
-                && matches!(
-                    stmt.get(end + 1).map(|token| token.kind),
-                    Some(TokenKind::ColonColon)
-                )
-                && matches!(
-                    stmt.get(end + 2).map(|token| token.kind),
-                    Some(TokenKind::Ident("try_from"))
-                )
-                && (is_string_type_args(&stmt[index + 3..end])
-                    || (mentions_header_value && has_ident(&stmt[index + 3..end], "_")))
-            {
-                offenders.push((stmt[index].line, "TryFrom::<...>::try_from"));
-                index = end + 3;
-                continue;
-            }
-
-            if mentions_header_value {
-                if matches!(stmt[index].kind, TokenKind::Dot | TokenKind::ColonColon)
-                    && matches!(
-                        stmt.get(index + 1).map(|token| token.kind),
-                        Some(TokenKind::Ident("parse"))
-                    )
-                    && matches!(
-                        stmt.get(index + 2).map(|token| token.kind),
-                        Some(TokenKind::LParen)
-                    )
-                {
-                    offenders.push((stmt[index + 1].line, "inferred parse() into HeaderValue"));
-                    index += 3;
-                    continue;
-                }
-                if matches!(stmt[index].kind, TokenKind::Dot)
-                    && matches!(
-                        stmt.get(index + 1).map(|token| token.kind),
-                        Some(TokenKind::Ident("try_into"))
-                    )
-                    && matches!(
-                        stmt.get(index + 2).map(|token| token.kind),
-                        Some(TokenKind::LParen)
-                    )
-                {
-                    offenders.push((
-                        stmt[index + 1].line,
-                        "inferred .try_into() into HeaderValue",
-                    ));
-                    index += 3;
-                    continue;
-                }
-                if let TokenKind::Ident(trait_name @ ("FromStr" | "TryFrom" | "TryInto")) =
-                    stmt[index].kind
-                    && matches!(
-                        stmt.get(index + 1).map(|token| token.kind),
-                        Some(TokenKind::ColonColon)
-                    )
-                    && let Some(TokenKind::Ident(method @ ("from_str" | "try_from" | "try_into"))) =
-                        stmt.get(index + 2).map(|token| token.kind)
-                    && matches!(
-                        (trait_name, method),
-                        ("FromStr", "from_str") | ("TryFrom", "try_from") | ("TryInto", "try_into")
-                    )
-                {
-                    let label = match trait_name {
-                        "FromStr" => "FromStr::from_str into HeaderValue",
-                        "TryFrom" => "TryFrom::try_from into HeaderValue",
-                        _ => "TryInto::try_into into HeaderValue",
-                    };
-                    offenders.push((stmt[index].line, label));
-                    index += 3;
-                    continue;
-                }
-            }
-
-            index += 1;
+            _ => {}
         }
     }
+    let inherited = brace_stack.last().copied().unwrap_or(false);
+    check_statement_spellings(&tokens[stmt_start..], inherited, &mut offenders);
 
     offenders
 }
@@ -617,6 +691,10 @@ fn the_guard_recognizes_every_string_spelling() {
         "let v = TryInto::<http::HeaderValue>::try_into(text)?;",
         "let v: http::HeaderValue = TryInto::<_>::try_into(text)?;",
         "let v: http::HeaderValue = TryFrom::<_>::try_from(text)?;",
+        "fn convert(s: &str) -> Result<HeaderValue, InvalidHeaderValue> { s.parse() }",
+        "fn convert(s: &str) -> Result<HeaderValue, InvalidHeaderValue> { s.try_into() }",
+        "fn convert(s: &str) -> Result<http::HeaderValue, E> { if ok { return s.parse(); } s.try_into() }",
+        "let v: http::HeaderValue = { text.parse()? };",
     ] {
         assert!(
             !string_conversion_spellings(snippet).is_empty(),
@@ -641,6 +719,8 @@ fn the_guard_recognizes_every_string_spelling() {
         "let doc = \"HeaderValue::from_str(s)\";",
         "let raw = r#\"let v: HeaderValue = text.try_into()?;\"#;",
         "fn parse_header(s: &str) -> Result<HeaderValue, E> { let _ = port.parse::<u16>()?; header_value_from_text(s) }",
+        "fn parse_header(s: &str) -> Result<HeaderValue, E> { let port: u16 = raw.parse()?; header_value_from_text(s) }",
+        "fn outer(s: &str) -> Result<HeaderValue, E> { fn inner(p: &str) -> Result<u16, E> { p.parse() } header_value_from_text(s) }",
     ] {
         assert!(
             string_conversion_spellings(snippet).is_empty(),

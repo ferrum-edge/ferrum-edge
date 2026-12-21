@@ -459,7 +459,7 @@ it, where 1.1.1 could merge them. Because the route now produces multiple
 scopes on a mixed-port Gateway instead of collapsing to one, and only
 single-scope routes omit the `-host0-listener-<digest>` suffix, the existing
 hostname-less listener's proxy ID also changes from
-`gwapi-route-<ns>-<name>-http-r0` (or `-grpc-r0` for `GRPCRoute`) to
+`gwapi-route-<ns>-<name>-httproute-0` (or `-grpcroute-0` for `GRPCRoute`) to
 `...-host0-listener-<digest>`. That changes Prometheus `proxy` labels, log
 `proxy_id` fields, and per-proxy runtime state (such as circuit breakers,
 passive health, and rate-limit buckets) for that route across the upgrade. To
