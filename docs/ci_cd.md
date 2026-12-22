@@ -1313,6 +1313,43 @@ validation at its exact SHA before any justified retry. Production release
 recovery is separate: inspect the version-tag release workflow and its artifacts;
 a main-CI rerun cannot finish a version release.
 
+### Lost runners on snapshot-root hosts
+
+GitHub serves `ubuntu-26.04` from more than one kind of host. On the ones in
+AWS, `/` is `/dev/mapper/cow-root`, a persistent device-mapper snapshot with
+4 KiB chunks. The first write to each chunk makes the kernel allocate memory for
+a new snapshot exception. A swap file made with `fallocate` has no written
+blocks, so its first swap-outs need new kernel memory exactly when there is none
+left. The whole host stalls, runner agent included, and the job ends about 55
+minutes later as "The hosted runner lost communication with the server", or as
+`cancelled` when its own time limit comes first. There is no job log. The compile
+does not have to be too large for the host for this to happen.
+
+`setup-rust-ci` therefore starts with `prewrite-snapshot-swap.sh`: it fills every
+active swap file that sits on a snapshot device with zeros and enables it again.
+Later writes to those chunks are plain redirects. This takes about a minute for
+12 GiB on those hosts and does nothing on the others. `Lint` adds its swap file
+after the action, so its swap step calls the script itself. **A job that adds a
+swap file after `setup-rust-ci`, or without it, must run the script after
+`swapon`.**
+
+Evidence (2026-12-22, two AWS hosts, a program that allocates 20 GiB on the
+16 GB host, the swap layouts tried in this order on each):
+
+| Swap layout | Result |
+|---|---|
+| 12 GiB file, written out | both hosts finished, about 8 GB paged out |
+| 12 GiB file, written out, plus the image's 3 GiB zram swap | both hosts finished, about 10 GB paged out |
+| 12 GiB file from `fallocate` | both hosts stopped answering when paging began |
+
+Of the 12 jobs lost between 2026-12-15 and 2026-12-22, nine needed two or three
+seconds for `Set up job`. So did 16 of 19 passing `Unit Tests (lib)` jobs on AWS
+hosts, and none of 77 on Azure hosts.
+
+To tell the host kind from a job log, read `Cloud:` in the `Hosted Compute Agent`
+group at the top. A stall on an Azure host has another cause: look at
+`MemAvailable` and swap traffic in the compile samples first.
+
 ### Jobs
 
 #### 1. CI Plan Static Checks
@@ -1615,7 +1652,8 @@ stripped of newlines and backticks before they are written.
 
 Enforces code quality. Before running Clippy, the job adds a best-effort
 12 GiB `/mnt/ferrum-swapfile` for paging headroom (continuing with a warning
-on image swap if allocation fails). Clippy omits DWARF (`profile.test.debug=0`
+on image swap if allocation fails), prepared for
+[snapshot-root hosts](#lost-runners-on-snapshot-root-hosts). Clippy omits DWARF (`profile.test.debug=0`
 and `profile.dev.debug=0`) and compiles with a single job (`CARGO_BUILD_JOBS=1`)
 so large integration targets stay within hosted-runner memory: even two
 parallel jobs could overlap two large integration-target clippy processes on
