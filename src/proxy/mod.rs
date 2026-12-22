@@ -8124,7 +8124,7 @@ pub(crate) fn rebase_route_override_path(
     // equal the original path. Backend base-path composition is independent.
     *strip_len = 0;
     ctx.matched_path_strip_len = 0;
-    ctx.path.clone_from(&rewritten);
+    ctx.rewrite_path_for_route(rewritten.clone());
     rewritten
 }
 
