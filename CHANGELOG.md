@@ -1149,6 +1149,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admitted under the old class after the retirement; only the documented
   client outcome changed.
 
+- **A request has one `Content-Type` and one `Content-Encoding` spelling, for
+  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
+  read `content_encoding` and `Content-Encoding` as the same field, while the
+  gateway reads only the hyphenated name. Every frontend now removes the
+  underscore spellings of these two fields before the first plugin runs, so the
+  gateway and the backend describe the request body by the same fields. The
+  hyphenated fields and every other header with an underscore are forwarded
+  unchanged. See the
+  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-of-content-type-and-content-encoding-are-no-longer-forwarded).
+- **The HTTP/1.1 and HTTP/2 early-data gate reads every form of `Early-Data`.**
+  With `FERRUM_TLS_EARLY_DATA_METHODS` set, only a first field line of exactly
+  `1` was recognized. The field now marks a request as early data whatever its
+  value or spelling and however often it is repeated, as RFC 8470 section 5.1
+  asks, and an admitted request reaches the backend with exactly one
+  `Early-Data: 1`. A `Connection` header can no longer remove the field. See the
+  [upgrade guide](docs/upgrade_guide.md#any-early-data-field-marks-an-http11-or-http2-request-as-early-data).
+
 - **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
   stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
   `application/vnd.amazon.eventstream` response (Bedrock `ConverseStream` /
