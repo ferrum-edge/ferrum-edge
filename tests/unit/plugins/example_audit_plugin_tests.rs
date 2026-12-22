@@ -278,7 +278,7 @@ fn test_effective_sql_backend_appends_mysql_tls_params() {
     assert_eq!(backend.db_type, "mysql");
     assert_eq!(
         backend.effective_url,
-        "mysql://user:s3cret@db.example.com/ferrum?ssl-mode=VERIFY_CA&ssl-ca=/certs/ca.pem"
+        "mysql://user:s3cret@db.example.com/ferrum?ssl-mode=VERIFY_CA&ssl-ca=%2Fcerts%2Fca.pem"
     );
 }
 
@@ -345,7 +345,7 @@ fn test_effective_sql_backend_resolve_from_env_matches_gateway_tls_source_preced
     assert_eq!(backend.db_type, "postgres");
     assert_eq!(
         backend.effective_url,
-        "postgres://user:env-secret@db.example.com/ferrum?sslmode=verify-ca&sslrootcert=/certs/source-ca.pem"
+        "postgres://user:env-secret@db.example.com/ferrum?sslmode=verify-ca&sslrootcert=%2Fcerts%2Fsource-ca.pem"
     );
 }
 

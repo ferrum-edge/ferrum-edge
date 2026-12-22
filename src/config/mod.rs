@@ -20,6 +20,7 @@
 //! - `plugin_trigger` — Declarative per-plugin-instance execution triggers
 //! - `policy_graph_scope` — The proxies/plugin configs one plugin-graph write affects
 //! - `pool_config` — Connection pool configuration (global defaults + per-proxy overrides)
+//! - `sql_store_url` — What the SQL drivers make of a config-store URL
 
 // The fault-injection seam is driven by external tests through the lib target's
 // `_test_support` shim.
@@ -60,6 +61,7 @@ pub mod public_env_inventory;
 /// In-process database-mode admin write live-apply coordinator (issue #3926).
 #[allow(dead_code)]
 pub mod runtime_config_apply;
+pub mod sql_store_url;
 pub mod store_policy;
 /// TEST-ONLY debug-build database outage control for functional fixtures.
 /// See the module docs — not a production configuration surface.

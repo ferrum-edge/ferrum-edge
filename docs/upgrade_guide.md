@@ -675,6 +675,42 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### PostgreSQL and MySQL URLs with ineffective TLS parameters are refused
+
+**Breaking.** Startup and `ferrum-edge validate` now refuse a PostgreSQL or MySQL
+URL when the driver would not use the TLS settings that the URL or
+`FERRUM_DB_TLS_MODE` asks for. Earlier releases started, and the connection used
+the driver's default for the setting that was missing.
+
+**Who is affected.** A deployment that uses `FERRUM_DB_TYPE=postgres` or `mysql`
+and has one of these in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+`FERRUM_DB_READ_REPLICA_URL`:
+
+- a TLS query parameter under a name the driver does not read, for example
+  `SSLMode`, `ssl_mode`, `ssl_ca`, `ssl=true` or `sslcrl`;
+- a `#`; or
+- with `FERRUM_DB_TLS_MODE` set, a scheme that does not match `FERRUM_DB_TYPE`, a
+  `FERRUM_DB_TYPE` in other letters (`POSTGRES`), or a query parameter with a
+  value the driver cannot read.
+
+SQLite and MongoDB URLs are not affected.
+
+**How to check before upgrading.** Run the new binary's `ferrum-edge validate`
+with the production settings. The message names the setting and the parameter.
+
+**How to fix.** Use the spelling from the message, or remove the parameter if the
+driver has no equivalent. [How the drivers read the
+URL](database_tls.md#how-the-drivers-read-the-url) lists the names. Write a `#`
+that belongs to a value as `%23`. Set `FERRUM_DB_TYPE` to `postgres` or `mysql`.
+From then on the connection uses the TLS mode you configured, so check first that
+the database server supports it and, for `verify-ca` and `verify-full`, that its
+certificate is one the gateway accepts.
+
+**Also changed.** Startup logs a warning with the PostgreSQL URL parameters that
+the driver ignores, such as `connect_timeout`. The driver's own warnings about
+such a parameter, and about a malformed line in the password file, are no longer
+logged at any level, because they contain the value.
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`

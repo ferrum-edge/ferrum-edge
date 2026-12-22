@@ -260,8 +260,8 @@ fn redact_url_matches_sensitive_query_keys_case_insensitively() {
 #[test]
 fn redact_url_hides_mongodb_keyfile_password_alias() {
     // MongoDB's `tlsCertificateKeyFilePassword` carries the private key file's
-    // passphrase; it is recognized as a DB TLS URL option and logged via
-    // `redact_url` on the FERRUM_DB_TLS_MODE warning path, so it must be
+    // passphrase; it is recognized as a DB TLS URL option and shown via
+    // `redact_url` in the FERRUM_DB_TLS_MODE conflict error, so it must be
     // redacted even though it is not in the exact-key list.
     let redacted = redact_url(concat!(
         "mongodb://mongo.example.com:27017/ferrum?",

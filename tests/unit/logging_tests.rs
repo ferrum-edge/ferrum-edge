@@ -559,6 +559,87 @@ fn credential_dumping_filter_never_raises_verbosity() {
     }
 }
 
+/// The PostgreSQL driver's own events, not copies: if a driver update renames
+/// the target or the field, the unfiltered control below still finds the value
+/// and the filtered output shows it.
+#[test]
+fn postgres_driver_records_with_credentials_stay_off() {
+    use tracing_subscriber::layer::SubscriberExt as _;
+
+    const PARAMETER: &str = "url-parameter-canary";
+    const LINE: &str = "password-file-line-canary";
+    const VISIBLE: &str = "missing-password-file-visible";
+
+    let env = crate::unit::env_lock::EnvGuard::new(&["PGPASSWORD", "PGPASSFILE"]);
+    env.unset("PGPASSWORD");
+    let mut file = tempfile::NamedTempFile::new().expect("create password file");
+    writeln!(file, "{LINE}").expect("write a line without separators");
+    let password_file = file.path().to_str().expect("UTF-8 path").to_string();
+    let connect_options = || {
+        for path in [password_file.as_str(), VISIBLE] {
+            env.set("PGPASSFILE", path);
+            format!("postgres://ferrum@db.example/ferrum?unknown={PARAMETER}")
+                .parse::<sqlx::postgres::PgConnectOptions>()
+                .expect("neither problem stops the driver");
+        }
+    };
+
+    for directives in [
+        "trace",
+        "sqlx_postgres=trace",
+        "error,sqlx_postgres::options=trace",
+        "error,sqlx_postgres::options::parse[{value}]=trace,sqlx_postgres::options::pgpass=trace",
+        "error,sqlx_postgres::options::parse=trace,sqlx_postgres::options::pgpass[{line}]=trace,sqlx_postgres::options::pgpass[{path}]=trace",
+    ] {
+        let render = |filtered: bool| {
+            let writer = FilterCapture::default();
+            let layer = tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .without_time()
+                .with_writer(writer.clone());
+            // As in `init_logging`, where a reload replaces the level filter.
+            let (level, reload) =
+                tracing_subscriber::reload::Layer::new(tracing_subscriber::EnvFilter::new("error"));
+            crate::diagnostic_test_interest::ensure_interest_floor();
+            if filtered {
+                let layer = ferrum_edge::logging::filter_output_layer(layer, level);
+                let subscriber = tracing_subscriber::registry().with(layer);
+                tracing::subscriber::with_default(subscriber, || {
+                    reload
+                        .reload(tracing_subscriber::EnvFilter::new(directives))
+                        .expect("reload the level filter");
+                    connect_options();
+                });
+            } else {
+                use tracing_subscriber::Layer as _;
+                let subscriber = tracing_subscriber::registry().with(layer.with_filter(level));
+                tracing::subscriber::with_default(subscriber, || {
+                    reload
+                        .reload(tracing_subscriber::EnvFilter::new(directives))
+                        .expect("reload the level filter");
+                    connect_options();
+                });
+            }
+            writer.contents()
+        };
+
+        let unfiltered = render(false);
+        for value in [PARAMETER, LINE, VISIBLE] {
+            assert!(
+                unfiltered.contains(value),
+                "{directives}: the driver no longer logs {value}, so this test proves nothing: \
+                 {unfiltered}"
+            );
+        }
+
+        let output = render(true);
+        for value in [PARAMETER, LINE] {
+            assert!(!output.contains(value), "{directives}: {output}");
+        }
+        assert!(output.contains(VISIBLE), "{directives}: {output}");
+    }
+}
+
 /// Every output layer the binary installs must go through
 /// `filter_output_layer`: a layer without the credential filter would let any
 /// directive or RTDS reload re-enable the records, and a layer that nests the

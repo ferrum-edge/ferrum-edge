@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use ferrum_edge::cli::{ValidateArgs, execute_validate};
 use ferrum_edge::config::env_config::{DbTlsMode, EnvConfig};
+use ferrum_edge::config::sql_store_url::{SqlDriver, UnreadableUrl};
 use ferrum_edge::fips::inventory;
 use ferrum_edge::fips::policy::check_env_config_enforced;
 use ferrum_edge::fips::sql_client_auth::{
-    PasswordSource, SqlDriver, UnreadableUrl, password_source, without_ambient_password,
+    PasswordSource, password_source, without_ambient_password,
 };
 
 use crate::unit::env_lock::EnvGuard;

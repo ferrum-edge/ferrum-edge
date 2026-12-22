@@ -144,6 +144,7 @@ paths:
 - Canonical envs are `FERRUM_DB_TLS_MODE`, `FERRUM_DB_TLS_CA_CERT_PATH`, `FERRUM_DB_TLS_CLIENT_CERT_PATH`, and `FERRUM_DB_TLS_CLIENT_KEY_PATH`.
 - SQL modes support `disable`, `allow`, `prefer`, `require`, `verify-ca`, and `verify-full` subject to backend limits.
 - MySQL rejects `allow`.
+- What a PostgreSQL/MySQL URL means is the driver's decision. Read its TLS mode and parameter names only through `src/config/sql_store_url.rs`, and build store URLs only through `EnvConfig::effective_db_*_url*` (`append_db_tls_params_to_url`), which refuses a URL the driver would open with another mode than `FERRUM_DB_TLS_MODE`. Diagnostics name the setting and the parameter, never a value.
 - MongoDB supports only `disable`, `require`, and `verify-full`.
 - SQLite accepts only `disable` and rejects cert paths and other TLS modes.
 - Keep `docs/database_tls.md`, `docs/configuration.md`, and env parsing synchronized.
