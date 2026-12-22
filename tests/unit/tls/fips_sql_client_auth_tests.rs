@@ -506,7 +506,11 @@ fn startup_and_validate_reach_the_same_verdict_under_enforcement() {
     }
 
     let with_password = |url: &str| url.replacen("ferrum@", &format!("ferrum:{SECRET}@"), 1);
-    let without_key = |url: &str| url.replacen("key=", "charset=", 1);
+    let without_key = |url: &str| {
+        let (rest, key) = url.rsplit_once('&').expect("the key is the last parameter");
+        assert!(key.contains("key="), "{key}");
+        rest.to_string()
+    };
     env.unset("FERRUM_DB_FAILOVER_URLS");
     env.unset("FERRUM_DB_READ_REPLICA_URL");
     for (db_type, url, reason) in [
