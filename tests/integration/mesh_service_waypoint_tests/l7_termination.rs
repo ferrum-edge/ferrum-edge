@@ -2023,10 +2023,15 @@ async fn connect_udp_to_an_enrolled_pod_rides_hbone_through_its_node_waypoint() 
     assert_eq!(hop.asserted_source.as_deref(), Some(CLIENT_SPIFFE));
 
     send.send_data(Bytes::new(), true).expect("end the tunnel");
-    let end = tokio::time::timeout(DEADLINE, recv.data())
+    // END_STREAM arrives on an empty DATA frame, which reads as an empty chunk
+    // before the end of the body. A reset would read as an error.
+    while let Some(chunk) = tokio::time::timeout(DEADLINE, recv.data())
         .await
-        .expect("the relay ends with the client");
-    assert!(end.is_none(), "a clean END_STREAM, got {end:?}");
+        .expect("the relay ends with the client")
+    {
+        let chunk = chunk.expect("a clean END_STREAM, not a reset");
+        assert!(chunk.is_empty(), "no bytes after the last datagram");
+    }
     wait_until(
         || waypoint.state.hbone_admission_fence.live_tunnels() == 0,
         "the relay to deregister",
