@@ -430,7 +430,14 @@ After response headers are committed, the committed status stands and a client
 abort only sets `client_disconnected` and leaves the body incomplete. A gRPC
 status is committed with the trailers, so a native gRPC RPC whose client aborts
 its upload or cancels the call mid-response still ends `CANCELLED`, on every
-frontend protocol, unless a terminal status already reached the gateway. See
+frontend protocol, unless the frontend response path had already observed a
+terminal status. On HTTP/1.1 and HTTP/2 a backend trailer counts as observed
+only when the response body yields it to the frontend connection: one still
+queued behind flow-controlled DATA when the client cancels is not, so that call
+is recorded `CANCELLED`. After the request has ended, an HTTP/3 relay observes
+the cancellation when its next response write fails, so a client that cancels
+while the backend sends nothing is recorded when the backend next writes or a
+timeout ends the stream. See
 [request lifetime → client-abort terminal convention](request_lifetime_dispatch.md#client-abort-terminal-convention)
 for the per-path behavior.
 

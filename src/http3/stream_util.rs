@@ -770,8 +770,6 @@ pub(crate) fn classify_h3_request_read_error(
     }
 }
 
-/// Whether a failed request-stream read is the client's own abort (see
-/// [`classify_h3_request_read_error`]).
 /// Whether a failed trailer write was refused by the gateway's own h3
 /// encoder (a field section over the client's `SETTINGS_MAX_FIELD_SECTION_SIZE`)
 /// rather than failed by the client. Nothing reached the client, so it is never
@@ -785,6 +783,8 @@ pub(crate) fn h3_trailer_write_refused_locally(
     )
 }
 
+/// Whether a failed request-stream read is the client's own abort (see
+/// [`classify_h3_request_read_error`]).
 pub(crate) fn h3_request_read_error_is_client_abort(error: &h3::error::StreamError) -> bool {
     classify_h3_request_read_error(error) == H3RequestReadFailure::ClientAbort
 }

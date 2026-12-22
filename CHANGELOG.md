@@ -39,6 +39,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **The HTTP/3 to HTTP/2 gRPC bridge ends a failed call like the native HTTP/3
+  relay (#8104).** When the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` made the
+  gateway refuse to send the response trailers, the bridge ended the stream
+  with a clean FIN and no `grpc-status`; it now resets it. A malformed request
+  body or trailer section refused after the response headers is now logged with
+  `grpc_status` `INVALID_ARGUMENT` instead of `UNKNOWN`.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
