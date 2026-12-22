@@ -763,18 +763,29 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
-### VirtualService L4 routes only listen on free ports, and only in the pod
+### VirtualService L4 routes only listen where they apply, on free ports
 
 **Breaking.** A mesh data plane now decides per VirtualService `tcp[]` /
 `tls[]` route whether it may open the route's port:
 
+- A route for the `mesh` gateway reaches only the VirtualService's own
+  namespace, and a route for a named gateway only that gateway's namespace.
+  `exportTo` can narrow this but no longer carries a `mesh` route into another
+  namespace.
+- A route opens a listener only where its `gateways` include
+  `FERRUM_STREAM_GATEWAY_REF`, in mesh and `dp` mode. Only a Sidecar has a
+  default binding (`mesh`).
+- A route on a port that a stream listener from another source uses (an external
+  ServiceEntry port, a UDP Service, a Sidecar `ingress[]` bind) is left out with
+  a warning, and so is a `tls` route next to an earlier `tcp` route on one port,
+  or the reverse.
 - A route on a port the data plane uses itself (capture, mTLS, HBONE, DNS,
   admin, application probes, ...) is left out with a warning, in every topology.
 - In a Sidecar, a route on a port the sidecar's own workload serves is left out
-  with a warning, also when the route is from the same namespace.
+  with a warning.
 - In a Sidecar, the listener of a route binds `127.0.0.1` instead of
-  `FERRUM_STREAM_PROXY_BIND_ADDRESS`, unless the port has a route for the named
-  gateway in `FERRUM_STREAM_GATEWAY_REF`.
+  `FERRUM_STREAM_PROXY_BIND_ADDRESS`, unless `FERRUM_STREAM_GATEWAY_REF` names a
+  gateway other than `mesh`.
 - A sidecar that does not know which ports its workload serves opens no such
   route until it does.
 - At startup, a stream listener from the slice that cannot bind is degraded and
@@ -782,18 +793,27 @@ TCPRoute and listener.
   fatal. A VirtualService L4 listener that cannot bind no longer makes
   `/health` report `ready: false`.
 
-**What 1.1.1 did.** It opened a listener for every projected route without
-checking the port first, on the configured stream bind address.
+**What 1.1.1 did.** It projected a `mesh` route into every namespace `exportTo`
+includes (all of them by default) and opened a listener for every projected
+route without checking the port or the gateway binding first, on the configured
+stream bind address.
 
-**Who is affected.** Clients that reached a sidecar's VirtualService L4 listener
-at the Pod IP, and sidecars that the injector does not manage.
+**Who is affected.** Workloads that use a `tcp[]` / `tls[]` route of a
+VirtualService in another namespace, clients that reached a sidecar's
+VirtualService L4 listener at the Pod IP, and sidecars that the injector does
+not manage. `http[]` routes are unchanged.
 
-**How to check.** Look for the warning `Leaving out VirtualService L4 routes`.
+**How to check.** List the VirtualServices with `tcp[]` or `tls[]` routes for
+`mesh` (the default) that serve workloads of another namespace. On the data
+planes, look for `Leaving out VirtualService L4 routes`.
 
-**How to fix.** Connect to `127.0.0.1:<port>` from the application. Restart
-injected workloads so the injector sets the new `FERRUM_MESH_WORKLOAD_PORTS`,
-and set it by hand on a sidecar that is not injected (`none` when the workload
-serves no port). Give a route that is left out another port. See
+**How to fix.** Create the VirtualService in the namespace that uses it, with
+fully qualified destination hosts. Set `FERRUM_STREAM_GATEWAY_REF` on a gateway
+or waypoint that serves such routes. Connect to `127.0.0.1:<port>` from the
+application. Restart injected workloads so the injector sets the new
+`FERRUM_MESH_WORKLOAD_PORTS`, and set it by hand on a sidecar that is not
+injected (`none` when the workload serves no port). Give a route that is left
+out another port. See
 [VirtualService L4 route listeners](mesh.md#virtualservice-l4-route-listeners).
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs

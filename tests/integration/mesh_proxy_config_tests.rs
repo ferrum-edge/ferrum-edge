@@ -39,6 +39,7 @@ fn test_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::Sidecar,
+        stream_gateway_ref: Some("mesh".into()),
         inbound_listen_addr: test_addr("127.0.0.1:15006"),
         outbound_listen_addr: test_addr("127.0.0.1:15001"),
         hbone_listen_addr: test_addr("127.0.0.1:15008"),

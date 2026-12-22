@@ -117,6 +117,7 @@ fn plan_for(proxies: Vec<Proxy>) -> GatewayListenerPlan {
         &BTreeMap::new(),
         DEFAULT_BIND,
         false,
+        None,
     )
 }
 
@@ -131,6 +132,7 @@ fn plan_with_frontends(
         &existing_frontends,
         DEFAULT_BIND,
         false,
+        None,
     )
 }
 
@@ -149,6 +151,7 @@ fn tls_plan_for(proxies: Vec<Proxy>, http3_enabled: bool) -> GatewayListenerPlan
         &BTreeMap::new(),
         DEFAULT_BIND,
         http3_enabled,
+        None,
     )
 }
 
@@ -192,6 +195,48 @@ fn http_and_dtls_stream_may_share_numeric_port() {
         plan.refused
     );
     assert!(plan.quic_refused.is_empty());
+}
+
+/// A VirtualService L4 route for another gateway opens no stream listener, so
+/// it does not take the port from an HTTP Gateway listener.
+#[test]
+fn an_unselectable_virtual_service_route_does_not_claim_the_port() {
+    let mut route = stream_proxy(
+        "istio-vs-l4_tcp__default__db__0-0",
+        BackendScheme::Tcp,
+        PORT,
+    );
+    route.stream_match = Some(
+        serde_json::from_value(serde_json::json!({"arms": [{"gateways": ["infra/edge"]}]}))
+            .expect("stream match"),
+    );
+    let mut config = GatewayConfig {
+        proxies: vec![http_proxy("http-gw", PORT), route],
+        ..GatewayConfig::default()
+    };
+    config.resolve_dispatch_kind();
+    let plan = |binding: Option<&str>| {
+        GatewayListenerPlan::from_config(
+            &config,
+            &HashSet::new(),
+            &BTreeMap::new(),
+            DEFAULT_BIND,
+            false,
+            binding,
+        )
+    };
+
+    for binding in [None, Some("mesh"), Some("infra/other")] {
+        let plan = plan(binding);
+        assert!(plan.ports.contains_key(&PORT), "{binding:?}");
+        assert!(!plan.refused.contains_key(&PORT), "{binding:?}");
+    }
+    let selected = plan(Some("infra/edge"));
+    assert!(!selected.ports.contains_key(&PORT));
+    assert_eq!(
+        selected.refused.get(&PORT).map(|refusal| refusal.category),
+        Some(GatewayListenerFailureCategory::StreamPortCollision)
+    );
 }
 
 #[test]
@@ -344,8 +389,14 @@ fn process_global_same_class_frontend_is_already_served_with_udp_present() {
     let mut existing = BTreeMap::new();
     existing.insert(PORT, GatewayListenerClass::Tls);
 
-    let plan =
-        GatewayListenerPlan::from_config(&config, &HashSet::new(), &existing, DEFAULT_BIND, true);
+    let plan = GatewayListenerPlan::from_config(
+        &config,
+        &HashSet::new(),
+        &existing,
+        DEFAULT_BIND,
+        true,
+        None,
+    );
 
     assert!(
         plan.ports.is_empty(),

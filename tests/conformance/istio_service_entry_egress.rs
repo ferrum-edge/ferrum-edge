@@ -68,6 +68,7 @@ fn egress_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::EgressGateway,
+        stream_gateway_ref: None,
         inbound_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         outbound_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         hbone_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),

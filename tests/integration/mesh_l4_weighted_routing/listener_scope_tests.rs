@@ -1,9 +1,10 @@
 //! Which local ports the VirtualService `tcp[]` / `tls[]` routes of a mesh
 //! slice may listen on.
 //!
-//! A route on a port this process or its workload already uses is left out on
-//! its own: the rest of the slice, policy included, still applies, and a route
-//! on a free port still relays.
+//! A route this process can never select opens nothing. A route on a port that
+//! this process, its workload or another source already uses is left out on its
+//! own: the rest of the slice, policy included, still applies, and a route on a
+//! free port still relays.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -19,7 +20,8 @@ use ferrum_edge::config_sources::k8s::{
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::modes::mesh::config::{
-    AppProtocol, MeshService, PolicyScope, ServicePort, ServiceTargetPort, Workload, WorkloadPort,
+    AppProtocol, MeshService, PolicyScope, Resolution, ServiceEntry, ServiceEntryLocation,
+    ServicePort, ServiceTargetPort, Workload, WorkloadPort,
 };
 use ferrum_edge::modes::mesh::l4_listener_scope::workload_served_ports;
 use ferrum_edge::modes::mesh::slice::MeshSlice;
@@ -52,6 +54,9 @@ const HBONE_PORT: u16 = 15008;
 const EGRESS_PORT: u16 = 15009;
 const DNS_PORT: u16 = 15053;
 const EAST_WEST_PORT: u16 = 15443;
+
+/// The gateway a non-Sidecar process answers for in these tests.
+const GATEWAY: &str = "infra/edge";
 
 /// The published reserved ports are process-global, so tests that prepare a
 /// slice take turns. The guard restores the empty set.
@@ -86,6 +91,8 @@ fn runtime(topology: MeshTopology) -> MeshRuntimeConfig {
         |port: u16| -> SocketAddr { format!("127.0.0.1:{port}").parse().expect("listen address") };
     MeshRuntimeConfig {
         topology,
+        // `EnvConfig::stream_gateway_ref`: only a Sidecar is bound implicitly.
+        stream_gateway_ref: (topology == MeshTopology::Sidecar).then(|| "mesh".into()),
         inbound_listen_addr: addr(INBOUND_PORT),
         outbound_listen_addr: addr(OUTBOUND_PORT),
         hbone_listen_addr: addr(HBONE_PORT),
@@ -97,7 +104,33 @@ fn runtime(topology: MeshTopology) -> MeshRuntimeConfig {
     }
 }
 
+/// [`runtime`] with `FERRUM_STREAM_GATEWAY_REF` set to [`GATEWAY`].
+fn gateway_runtime(topology: MeshTopology) -> MeshRuntimeConfig {
+    MeshRuntimeConfig {
+        stream_gateway_ref: Some(GATEWAY.into()),
+        ..runtime(topology)
+    }
+}
+
+/// A `tcp[]` route for the `mesh` gateway.
 fn l4_route(port: u16, backend_port: u16) -> serde_json::Value {
+    l4_route_for("mesh", port, backend_port)
+}
+
+/// The `tls[]` counterpart of a `tcp[]` route.
+fn as_tls_route(mut route: serde_json::Value) -> serde_json::Value {
+    route["id"] = serde_json::json!(
+        route["id"]
+            .as_str()
+            .expect("route id")
+            .replace("_tcp__", "_tls__")
+    );
+    route["passthrough"] = serde_json::json!(true);
+    route["hosts"] = serde_json::json!(["db.example.com"]);
+    route
+}
+
+fn l4_route_for(gateway: &str, port: u16, backend_port: u16) -> serde_json::Value {
     serde_json::json!({
         "id": format!("istio-vs-l4_tcp__default__route-{port}__0-0"),
         "namespace": DEFAULT_NAMESPACE,
@@ -105,7 +138,7 @@ fn l4_route(port: u16, backend_port: u16) -> serde_json::Value {
         "backend_host": "127.0.0.1",
         "backend_port": backend_port,
         "listen_port": port,
-        "stream_match": {"arms": [{"gateways": ["mesh"]}]}
+        "stream_match": {"arms": [{"gateways": [gateway]}]}
     })
 }
 
@@ -117,6 +150,17 @@ fn slice_with_routes(runtime: &MeshRuntimeConfig, ports: &[u16]) -> MeshSlice {
     MeshSlice {
         virtual_service_l4_proxies: ports.iter().map(|port| l4_route(*port, 9)).collect(),
         ..mesh_slice_with(runtime, vec![app], vec![service], Vec::new())
+    }
+}
+
+/// [`slice_with_routes`], with the routes for [`GATEWAY`].
+fn slice_with_gateway_routes(runtime: &MeshRuntimeConfig, ports: &[u16]) -> MeshSlice {
+    MeshSlice {
+        virtual_service_l4_proxies: ports
+            .iter()
+            .map(|port| l4_route_for(GATEWAY, *port, 9))
+            .collect(),
+        ..slice_with_routes(runtime, &[])
     }
 }
 
@@ -143,10 +187,16 @@ fn inbound_route_ids(config: &GatewayConfig) -> BTreeSet<String> {
 }
 
 fn proxy_state(config: GatewayConfig, admin_http_port: u16) -> ProxyState {
-    let env_config = EnvConfig {
-        admin_http_port,
-        ..mesh_env_config()
-    };
+    proxy_state_with(
+        config,
+        EnvConfig {
+            admin_http_port,
+            ..mesh_env_config()
+        },
+    )
+}
+
+fn proxy_state_with(config: GatewayConfig, env_config: EnvConfig) -> ProxyState {
     ProxyState::new(
         config,
         DnsCache::new(DnsConfig::default()),
@@ -250,10 +300,13 @@ fn each_topology_leaves_out_routes_on_the_ports_it_listens_on() {
         ),
         (MeshTopology::EgressGateway, vec![EGRESS_PORT, DNS_PORT]),
     ] {
-        let runtime = MeshRuntimeConfig {
-            dns_enabled: true,
-            ..runtime(topology)
+        let is_sidecar = topology == MeshTopology::Sidecar;
+        let mut runtime = if is_sidecar {
+            runtime(topology)
+        } else {
+            gateway_runtime(topology)
         };
+        runtime.dns_enabled = true;
         let process_ports = runtime.process_listener_ports();
         for listener in runtime.listener_plan() {
             assert!(
@@ -265,7 +318,12 @@ fn each_topology_leaves_out_routes_on_the_ports_it_listens_on() {
 
         let mut ports = own_ports.clone();
         ports.push(DB_PORT);
-        let prepared = prepare(&slice_with_routes(&runtime, &ports), &runtime);
+        let slice = if is_sidecar {
+            slice_with_routes(&runtime, &ports)
+        } else {
+            slice_with_gateway_routes(&runtime, &ports)
+        };
+        let prepared = prepare(&slice, &runtime);
         assert_eq!(
             route_ports(&prepared),
             BTreeSet::from([DB_PORT]),
@@ -274,8 +332,7 @@ fn each_topology_leaves_out_routes_on_the_ports_it_listens_on() {
 
         // A Sidecar route serves its own pod. Elsewhere the configured stream
         // bind address stays in force.
-        let expected_bind =
-            (topology == MeshTopology::Sidecar).then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let expected_bind = is_sidecar.then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
         let mesh = prepared.mesh.as_deref().expect("mesh block");
         assert_eq!(mesh.stream_bind_override(DB_PORT), expected_bind);
         assert_eq!(
@@ -287,6 +344,295 @@ fn each_topology_leaves_out_routes_on_the_ports_it_listens_on() {
             "{topology:?}"
         );
     }
+}
+
+/// A route opens a listener only where the configured gateway binding can
+/// select it. Without a binding, which is the default outside a Sidecar, no
+/// route can be selected.
+#[test]
+fn a_route_opens_only_where_the_gateway_binding_selects_it() {
+    let _reserved = ReservedPorts::none();
+    const MESH_ROUTE: u16 = DB_PORT;
+    const GATEWAY_ROUTE: u16 = DB_PORT + 1;
+    const OTHER_GATEWAY_ROUTE: u16 = DB_PORT + 2;
+    let served = |topology: MeshTopology, binding: Option<&str>| {
+        let runtime = MeshRuntimeConfig {
+            stream_gateway_ref: binding.map(Into::into),
+            ..runtime(topology)
+        };
+        let mut slice = slice_with_routes(&runtime, &[MESH_ROUTE]);
+        slice.virtual_service_l4_proxies.extend([
+            l4_route_for(GATEWAY, GATEWAY_ROUTE, 9),
+            l4_route_for("infra/other", OTHER_GATEWAY_ROUTE, 9),
+        ]);
+        let prepared = prepare(&slice, &runtime);
+        let ports = route_ports(&prepared);
+        let listeners: BTreeSet<u16> = prepared
+            .mesh
+            .as_deref()
+            .expect("mesh block")
+            .virtual_service_l4_listeners
+            .keys()
+            .copied()
+            .collect();
+        assert_eq!(listeners, ports, "{topology:?} {binding:?}");
+        ports
+    };
+
+    for topology in [
+        MeshTopology::Ambient,
+        MeshTopology::NodeWaypoint,
+        MeshTopology::ServiceWaypoint,
+        MeshTopology::EastWestGateway,
+        MeshTopology::EgressGateway,
+    ] {
+        assert!(served(topology, None).is_empty(), "{topology:?}");
+        assert_eq!(
+            served(topology, Some(GATEWAY)),
+            BTreeSet::from([GATEWAY_ROUTE]),
+            "{topology:?}"
+        );
+    }
+    assert_eq!(
+        served(MeshTopology::Sidecar, Some("mesh")),
+        BTreeSet::from([MESH_ROUTE])
+    );
+    assert_eq!(
+        served(MeshTopology::Sidecar, Some(GATEWAY)),
+        BTreeSet::from([GATEWAY_ROUTE])
+    );
+    assert!(served(MeshTopology::Sidecar, None).is_empty());
+}
+
+/// The external TCP listener of an egress gateway terminates TLS, so neither a
+/// `tcp[]` nor a `tls[]` route can share its port.
+#[test]
+fn an_external_service_keeps_its_port_on_an_egress_gateway() {
+    let _reserved = ReservedPorts::none();
+    const FREE_PORT: u16 = 3306;
+    let runtime = MeshRuntimeConfig {
+        egress_stream_enabled: true,
+        ..gateway_runtime(MeshTopology::EgressGateway)
+    };
+    let tcp = l4_route_for(GATEWAY, DB_PORT, 9);
+    let tls = as_tls_route(tcp.clone());
+    for routes in [vec![tcp.clone()], vec![tls.clone()], vec![tcp, tls]] {
+        let mut slice = slice_with_gateway_routes(&runtime, &[FREE_PORT]);
+        slice.virtual_service_l4_proxies.extend(routes.clone());
+        slice.service_entries.push(ServiceEntry {
+            name: "external-db".to_string(),
+            namespace: DEFAULT_NAMESPACE.to_string(),
+            hosts: vec!["db.external.example".to_string()],
+            endpoints: Vec::new(),
+            resolution: Resolution::Dns,
+            location: ServiceEntryLocation::MeshExternal,
+            ports: vec![ServicePort {
+                port: DB_PORT,
+                protocol: AppProtocol::Tcp,
+                name: Some("tcp".to_string()),
+                target_port: None,
+            }],
+            export_to: Vec::new(),
+            workload_selector: None,
+        });
+
+        let prepared = prepare(&slice, &runtime);
+        prepared
+            .validate_stream_proxies()
+            .expect("the slice stays valid");
+        assert_eq!(route_ports(&prepared), BTreeSet::from([FREE_PORT]));
+        let on_port: Vec<&Proxy> = prepared
+            .proxies
+            .iter()
+            .filter(|proxy| proxy.listen_port == Some(DB_PORT))
+            .collect();
+        assert_eq!(on_port.len(), 1, "the external listener stays");
+        assert!(on_port[0].frontend_tls);
+        assert_eq!(
+            prepared
+                .mesh
+                .as_deref()
+                .expect("mesh block")
+                .virtual_service_l4_listeners
+                .keys()
+                .copied()
+                .collect::<Vec<_>>(),
+            vec![FREE_PORT],
+            "a port another source owns is not a route listener"
+        );
+
+        // Control: next to the external listener, any of the routes makes the
+        // whole candidate invalid.
+        for route in routes {
+            let mut conflicting = prepared.clone();
+            conflicting
+                .proxies
+                .push(serde_json::from_value(route).expect("route proxy"));
+            conflicting.normalize_fields();
+            assert!(conflicting.validate_stream_proxies().is_err());
+        }
+    }
+}
+
+/// `tcp[]` and `tls[]` routes cannot share a port. The first one keeps it.
+#[test]
+fn a_tcp_route_and_a_tls_route_on_one_port_do_not_refuse_the_slice() {
+    let _reserved = ReservedPorts::none();
+    let runtime = runtime(MeshTopology::Sidecar);
+    let tcp = l4_route(DB_PORT, 9);
+    let mut second_tcp = tcp.clone();
+    second_tcp["id"] = serde_json::json!("istio-vs-l4_tcp__default__second__0-0");
+    let tls = as_tls_route(tcp.clone());
+    for (routes, passthrough, kept) in [
+        (vec![tcp.clone(), tls.clone(), second_tcp.clone()], false, 2),
+        (vec![tls, tcp, second_tcp], true, 1),
+    ] {
+        let mut slice = slice_with_routes(&runtime, &[3306]);
+        slice.virtual_service_l4_proxies.extend(routes);
+        let prepared = prepare(&slice, &runtime);
+        prepared
+            .validate_stream_proxies()
+            .expect("the slice stays valid");
+        assert_eq!(route_ports(&prepared), BTreeSet::from([3306, DB_PORT]));
+        let on_port: Vec<&Proxy> = prepared
+            .proxies
+            .iter()
+            .filter(|proxy| proxy.listen_port == Some(DB_PORT))
+            .collect();
+        assert_eq!(on_port.len(), kept);
+        assert!(on_port.iter().all(|proxy| proxy.passthrough == passthrough));
+    }
+}
+
+/// A carried route that configuration validation would refuse is left out
+/// before that validation sees it.
+#[test]
+fn a_route_that_cannot_be_served_does_not_refuse_the_slice() {
+    let _reserved = ReservedPorts::none();
+    let runtime = runtime(MeshTopology::Sidecar);
+    let with = |field: &str, value: serde_json::Value| {
+        let mut route = l4_route(DB_PORT, 9);
+        route[field] = value;
+        route
+    };
+    for (case, route) in [
+        (
+            "an id over the length limit",
+            with(
+                "id",
+                serde_json::json!(format!("istio-vs-l4_tcp__default__{}", "a".repeat(253))),
+            ),
+        ),
+        ("no port", with("listen_port", serde_json::Value::Null)),
+        ("port 0", with("listen_port", serde_json::json!(0))),
+        (
+            "a datagram scheme",
+            with("backend_scheme", serde_json::json!("udp")),
+        ),
+        (
+            "frontend TLS termination",
+            with("frontend_tls", serde_json::json!(true)),
+        ),
+        (
+            "passthrough without hosts",
+            with("passthrough", serde_json::json!(true)),
+        ),
+        (
+            "an unknown plugin",
+            with(
+                "plugins",
+                serde_json::json!([{"plugin_config_id": "missing"}]),
+            ),
+        ),
+        (
+            "an unusable match",
+            with(
+                "stream_match",
+                serde_json::json!({"arms": [{
+                    "gateways": ["mesh"],
+                    "destination_subnets": ["not-a-subnet"]
+                }]}),
+            ),
+        ),
+    ] {
+        let mut slice = slice_with_routes(&runtime, &[3306]);
+        slice.virtual_service_l4_proxies.push(route);
+        let prepared = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert_eq!(route_ports(&prepared), BTreeSet::from([3306]), "{case}");
+        assert_eq!(
+            prepared
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.id.starts_with("istio-vs-l4_"))
+                .count(),
+            1,
+            "{case}"
+        );
+        prepared
+            .validate_stream_proxies()
+            .unwrap_or_else(|errors| panic!("{case}: {errors:?}"));
+    }
+}
+
+/// A data plane without mesh mode receives every VirtualService L4 route of
+/// its namespace. One it can never select opens no listener, so a port that is
+/// taken does not withdraw the readiness of the gateway.
+#[tokio::test]
+async fn a_data_plane_stays_ready_when_an_unselectable_route_cannot_bind() {
+    let (echo_port, echo) = start_echo().await;
+    let held = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("hold a port");
+    let held_port = held.local_addr().expect("held address").port();
+
+    for (binding, selects_held_route) in [
+        (None, false),
+        (Some(GATEWAY), false),
+        (Some("infra/other"), true),
+    ] {
+        let good_port = free_port().await;
+        let mut config = GatewayConfig {
+            proxies: [
+                l4_route_for("infra/other", held_port, echo_port),
+                l4_route_for(GATEWAY, good_port, echo_port),
+            ]
+            .into_iter()
+            .map(|route| serde_json::from_value(route).expect("route proxy"))
+            .collect(),
+            ..GatewayConfig::default()
+        };
+        config.normalize_fields();
+        let state = proxy_state_with(
+            config,
+            EnvConfig {
+                mode: OperatingMode::DataPlane,
+                stream_gateway_ref: binding.map(Arc::from),
+                stream_proxy_bind_address: "127.0.0.1".to_string(),
+                ..mesh_env_config()
+            },
+        );
+        let manager = &state.stream_listener_manager;
+
+        let started = state.initial_reconcile_stream_listeners().await;
+        assert_eq!(started.is_err(), selects_held_route, "{binding:?}");
+        assert_eq!(manager.is_ready(), !selects_held_route, "{binding:?}");
+        if !selects_held_route {
+            manager
+                .wait_until_started(Duration::from_secs(10))
+                .await
+                .expect("no listener is waited for in vain");
+            assert!(manager.stream_bind_failures().is_empty(), "{binding:?}");
+        }
+        assert_eq!(
+            relays(good_port).await,
+            binding == Some(GATEWAY),
+            "{binding:?}: a route relays only where its gateway is the binding"
+        );
+        manager.shutdown_all().await;
+    }
+    drop(held);
+    echo.abort();
 }
 
 /// A disabled DNS proxy and an unused east-west port are not listeners, so a
@@ -489,6 +835,7 @@ fn a_route_never_takes_a_port_the_local_workload_serves() {
     );
 }
 
+/// A VirtualService `db` with one `mesh` route per port.
 fn virtual_service(namespace: &str, export_to: &[&str], ports: &[u16]) -> K8sObject {
     let tcp: Vec<serde_json::Value> = ports
         .iter()
@@ -524,14 +871,20 @@ fn virtual_service(namespace: &str, export_to: &[&str], ports: &[u16]) -> K8sObj
     }
 }
 
-/// From the Kubernetes object to the prepared Sidecar: `exportTo` keeps
-/// carrying the route into another namespace, and in both namespaces only the
-/// route on the workload's own port is left out.
+/// From the Kubernetes object to the prepared Sidecar: a `mesh` route is for
+/// the VirtualService's own namespace, however widely `exportTo` shows it, and
+/// there only the route on the workload's own port is left out.
 #[test]
-fn exported_and_same_namespace_routes_follow_the_same_port_rule() {
+fn a_mesh_route_reaches_only_its_own_namespace() {
     let _reserved = ReservedPorts::none();
-    let runtime = runtime(MeshTopology::Sidecar);
-    for (namespace, export_to) in [(DEFAULT_NAMESPACE, "."), ("payments", DEFAULT_NAMESPACE)] {
+    for (namespace, export_to, carried) in [
+        (DEFAULT_NAMESPACE, ".", 2),
+        (DEFAULT_NAMESPACE, "*", 2),
+        ("payments", "*", 0),
+        ("payments", DEFAULT_NAMESPACE, 0),
+    ] {
+        let case = format!("VirtualService in {namespace}, exportTo {export_to}");
+        let runtime = runtime(MeshTopology::Sidecar);
         let options = K8sTranslationOptions::new(
             DEFAULT_NAMESPACE.to_string(),
             TrustDomain::new("cluster.local").expect("trust domain"),
@@ -548,21 +901,17 @@ fn exported_and_same_namespace_routes_follow_the_same_port_rule() {
         .expect("the VirtualService translates");
         let mut slice =
             MeshSlice::from_gateway_config(&translated.config, runtime.mesh_slice_request());
-        assert_eq!(
-            slice.virtual_service_l4_proxies.len(),
-            2,
-            "{namespace}: the slice still carries every visible route"
-        );
+        assert_eq!(slice.virtual_service_l4_proxies.len(), carried, "{case}");
         let local = slice_with_routes(&runtime, &[]);
         slice.workloads = local.workloads;
         slice.services = local.services;
 
-        let prepared = prepare(&slice, &runtime);
-        assert_eq!(
-            route_ports(&prepared),
-            BTreeSet::from([DB_PORT]),
-            "{namespace}"
-        );
+        let expected = if carried == 0 {
+            BTreeSet::new()
+        } else {
+            BTreeSet::from([DB_PORT])
+        };
+        assert_eq!(route_ports(&prepare(&slice, &runtime)), expected, "{case}");
     }
 }
 
@@ -581,7 +930,9 @@ fn routes_wait_until_the_workload_ports_are_known() {
     assert!(route_ports(&prepare(&slice, &runtime)).is_empty());
 
     // A gateway topology fronts no co-located workload, so nothing is unknown.
-    let waypoint = self::runtime(MeshTopology::NodeWaypoint);
+    let waypoint = gateway_runtime(MeshTopology::NodeWaypoint);
+    slice.virtual_service_l4_proxies =
+        slice_with_gateway_routes(&waypoint, &[APP_PORT, DB_PORT]).virtual_service_l4_proxies;
     assert_eq!(
         route_ports(&prepare(&slice, &waypoint)),
         BTreeSet::from([APP_PORT, DB_PORT])
@@ -717,8 +1068,7 @@ fn passthrough_routes_follow_the_same_port_rule() {
     let runtime = runtime(MeshTopology::Sidecar);
     let mut slice = slice_with_routes(&runtime, &[APP_PORT, INBOUND_PORT, DB_PORT]);
     for route in &mut slice.virtual_service_l4_proxies {
-        route["passthrough"] = serde_json::json!(true);
-        route["hosts"] = serde_json::json!(["db.example.com"]);
+        *route = as_tls_route(route.clone());
     }
     let prepared = prepare(&slice, &runtime);
     assert_eq!(route_ports(&prepared), BTreeSet::from([DB_PORT]));

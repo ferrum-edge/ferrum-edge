@@ -539,6 +539,11 @@ pub struct MeshRuntimeConfig {
     /// typed mesh model.
     pub stock_xds_limits: crate::xds::stock::StockXdsLimits,
     pub topology: MeshTopology,
+    /// The gateway this process answers for in VirtualService L4 `gateways`
+    /// predicates. Copied from [`EnvConfig::stream_gateway_ref`], the value the
+    /// stream listeners match with, so slice preparation and the listeners
+    /// cannot disagree on which routes apply here.
+    pub stream_gateway_ref: Option<Arc<str>>,
     pub inbound_listen_addr: SocketAddr,
     pub outbound_listen_addr: SocketAddr,
     pub hbone_listen_addr: SocketAddr,
@@ -1051,6 +1056,7 @@ impl MeshRuntimeConfig {
             stock_xds_allow_plaintext,
             stock_xds_limits,
             topology,
+            stream_gateway_ref: env_config.stream_gateway_ref.clone(),
             inbound_listen_addr,
             outbound_listen_addr,
             hbone_listen_addr,
@@ -1828,6 +1834,8 @@ fn prepare_normalized_gateway_config_for_mesh(
     mesh_slice
         .validate_node_waypoint_capture_inventory()
         .map_err(|error| anyhow::anyhow!("Mesh slice validation failed: {error}"))?;
+    // First of all, so that no check below refuses the slice for one route.
+    l4_listener_scope::drop_unservable_virtual_service_l4_routes(&mut config, runtime);
     // This is the untrusted/operator boundary. Reserved mesh IDs are invalid
     // here exactly like every other leading-underscore ID. Only after this
     // strict gate succeeds may the trusted materializers below create reserved
@@ -1933,6 +1941,8 @@ fn prepare_normalized_gateway_config_for_mesh(
     // path as every other NodeWaypoint UDP/DTLS surface.
     materialize_node_waypoint_udp_listeners(&mut config, runtime, mesh_slice);
     fail_closed_node_waypoint_udp_dtls_scoped_policies(&mut config, runtime);
+    // Every stream proxy of this generation exists now.
+    l4_listener_scope::yield_claimed_ports(&mut config, runtime);
     // A cross-namespace destination clone (issue #7499) stays in place while
     // rules apply, but rule matching skips it (it takes its policy from the
     // destination source it is refreshed from below, which rules match as the
@@ -3171,7 +3181,8 @@ fn node_waypoint_udp_resource_id(
 /// - a port the stream-proxy validator reserves for the gateway's own
 ///   proxy/admin/CP gRPC listeners (`publish_gateway_reserved_ports`, issue
 ///   #7855): materializing it would fail validation for the whole slice,
-/// - a port already claimed by another stream proxy in this generation,
+/// - a port already claimed by another stream proxy in this generation (a
+///   VirtualService L4 route gives way instead),
 /// - a port whose claimants disagree on frontend posture (`udp` beside `dtls`):
 ///   a shared socket is built from ONE posture before any route can be
 ///   selected, so EVERY claimant on that port is refused rather than letting
@@ -3258,11 +3269,14 @@ fn materialize_node_waypoint_udp_listeners(
     // the Service went away. Skipping only that claimant keeps the rest of the
     // slice applying.
     let mut reserved_ports = runtime.process_listener_ports();
-    // Ports already claimed by a stream proxy in THIS generation (VirtualService
-    // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
-    // win; a datagram listener never shares a port with them.
+    // Ports already claimed by a stream proxy in THIS generation (sidecar
+    // ingress binds, …). Those were materialized earlier and win; a datagram
+    // listener never shares a port with them. A VirtualService L4 route claims
+    // nothing here: it gives way to every other source afterwards
+    // (`l4_listener_scope::yield_claimed_ports`).
     for proxy in &config.proxies {
         if proxy.dispatch_kind.is_stream()
+            && !l4_listener_scope::is_virtual_service_l4(proxy)
             && let Some(port) = proxy.listen_port
             && port != 0
         {
@@ -12661,6 +12675,7 @@ fn ingress_owner_allows_path_parameters(
 
 /// Ports already owned by Gateway/stream proxies or the fixed mesh listener
 /// plan. Dedicated Sidecar ingress binds must not steal these (issue #3266).
+/// A VirtualService L4 route owns none: it gives way to every other source.
 fn sidecar_ingress_claimed_ports(
     config: &GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -12674,6 +12689,7 @@ fn sidecar_ingress_claimed_ports(
     for proxy in &config.proxies {
         if let Some(port) = proxy.listen_port
             && port != 0
+            && !l4_listener_scope::is_virtual_service_l4(proxy)
         {
             ports.insert(port);
         }
@@ -29186,6 +29202,7 @@ pub mod startup_rollback_test_seams {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31225,6 +31242,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31354,6 +31372,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),

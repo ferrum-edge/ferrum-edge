@@ -88,6 +88,19 @@ impl StreamMatchCriteria {
         self.arms.is_empty()
     }
 
+    /// Whether a listener with this gateway binding can ever select these
+    /// criteria. The binding is fixed for the life of the process, so `false`
+    /// means that no connection to such a listener matches, whatever other
+    /// evidence it carries. [`CompiledStreamMatch::matches`] evaluates the same
+    /// rule per connection.
+    pub fn admits_gateway_binding(&self, binding: Option<&str>) -> bool {
+        self.arms.is_empty()
+            || self
+                .arms
+                .iter()
+                .any(|arm| gateways_admit_binding(&arm.gateways, binding))
+    }
+
     /// Compile into the allocation-free hot-path matcher. Fails closed on any
     /// unrepresentable CIDR / empty gateway token that slipped past admission.
     pub fn compile(&self) -> Result<CompiledStreamMatch, String> {
@@ -434,17 +447,10 @@ impl CompiledStreamMatchArm {
                 return false;
             }
         }
-        if self.requires_gateway {
-            let Some(binding) = evidence.trusted_gateway_ref else {
-                return false;
-            };
-            if !self
-                .gateways
-                .iter()
-                .any(|g| gateway_names_equal(g, binding))
-            {
-                return false;
-            }
+        if self.requires_gateway
+            && !gateways_admit_binding(&self.gateways, evidence.trusted_gateway_ref)
+        {
+            return false;
         }
         true
     }
@@ -570,6 +576,33 @@ fn parse_workload_ip(address: &str) -> Option<IpAddr> {
         .parse::<IpAddr>()
         .ok()
         .map(crate::util::client_identity::canonical_ip)
+}
+
+/// The gateway predicate of one arm. An empty list is unconstrained; otherwise
+/// the listener must be bound to one of the named gateways.
+#[inline]
+fn gateways_admit_binding(gateways: &[String], binding: Option<&str>) -> bool {
+    gateways.is_empty()
+        || binding.is_some_and(|binding| {
+            gateways
+                .iter()
+                .any(|gateway| gateway_names_equal(gateway, binding))
+        })
+}
+
+/// Whether `proxy` is a VirtualService L4 route that a process with this
+/// gateway binding can never select. Such a route opens no listener and holds
+/// no port. Hand-authored stream proxies are never reported, so a listener an
+/// operator configured stays visible.
+pub fn is_unselectable_virtual_service_l4_route(
+    proxy: &crate::config::types::Proxy,
+    binding: Option<&str>,
+) -> bool {
+    proxy.id.starts_with(ISTIO_VS_L4_PROXY_ID_PREFIX)
+        && proxy
+            .stream_match
+            .as_ref()
+            .is_some_and(|criteria| !criteria.admits_gateway_binding(binding))
 }
 
 /// Compare Istio gateway name spellings. `mesh` is exact. Named gateways compare

@@ -2,8 +2,9 @@
 
 use ferrum_edge::proxy::stream_match::{
     CompiledStreamMatch, StreamMatchArm, StreamMatchCriteria, StreamMatchEvidence,
-    canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch, source_namespace_from_spiffe,
-    trustworthy_source_labels, validate_canonical_gateway_ref,
+    canonicalize_gateway_name, is_unselectable_virtual_service_l4_route,
+    resolve_shared_stream_proxy_in_epoch, source_namespace_from_spiffe, trustworthy_source_labels,
+    validate_canonical_gateway_ref,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -141,6 +142,71 @@ fn gateway_canonicalize_and_validate_binding() {
         source_namespace_from_spiffe("spiffe://cluster.local/ns/prod/sa/web").as_deref(),
         Some("prod")
     );
+}
+
+/// The predicate that decides whether a route opens a listener agrees with the
+/// matcher that listener runs per connection.
+#[test]
+fn gateway_binding_predicate_agrees_with_the_runtime_matcher() {
+    // Every arm needs a predicate to compile, so each also names a subnet.
+    let arm = |gateways: &[&str]| StreamMatchArm {
+        source_subnets: vec!["10.0.0.0/8".to_string()],
+        gateways: gateways.iter().map(|gateway| gateway.to_string()).collect(),
+        ..StreamMatchArm::default()
+    };
+    for arms in [
+        vec![arm(&[])],
+        vec![arm(&["mesh"])],
+        vec![arm(&["infra/edge"])],
+        vec![arm(&["mesh", "infra/edge"])],
+        vec![arm(&["mesh"]), arm(&["infra/edge"])],
+        vec![arm(&["infra/other"]), arm(&[])],
+    ] {
+        let criteria = StreamMatchCriteria { arms };
+        let compiled = criteria.compile().expect("criteria compile");
+        for binding in [None, Some("mesh"), Some("infra/edge"), Some("infra/Edge")] {
+            // Every other predicate is met, so the binding alone decides.
+            let evidence = StreamMatchEvidence {
+                source_ip: Some("10.0.0.1".parse().expect("source address")),
+                destination_ip: None,
+                source_namespace: None,
+                source_labels: None,
+                trusted_gateway_ref: binding,
+            };
+            assert_eq!(
+                criteria.admits_gateway_binding(binding),
+                compiled.matches(&evidence),
+                "{criteria:?} with binding {binding:?}"
+            );
+        }
+    }
+}
+
+/// Only a VirtualService L4 route is ever reported as unselectable. A
+/// hand-authored listener stays visible whatever its criteria name.
+#[test]
+fn only_virtual_service_routes_are_unselectable() {
+    let criteria = StreamMatchCriteria {
+        arms: vec![StreamMatchArm {
+            gateways: vec!["infra/edge".to_string()],
+            ..StreamMatchArm::default()
+        }],
+    };
+    let route = passthrough_proxy("istio-vs-l4_tls__default__db__0-0", criteria.clone());
+    assert!(is_unselectable_virtual_service_l4_route(&route, None));
+    assert!(is_unselectable_virtual_service_l4_route(
+        &route,
+        Some("mesh")
+    ));
+    assert!(!is_unselectable_virtual_service_l4_route(
+        &route,
+        Some("infra/edge")
+    ));
+    let operator_owned = passthrough_proxy("db", criteria);
+    assert!(!is_unselectable_virtual_service_l4_route(
+        &operator_owned,
+        None
+    ));
 }
 
 #[test]

@@ -2541,6 +2541,18 @@ impl StreamListenerManager {
             .is_some_and(|mesh| mesh.virtual_service_l4_listeners.contains_key(&port))
     }
 
+    /// Whether `proxy` is served by a listener of this manager. A
+    /// VirtualService L4 route for a gateway this process is not bound to can
+    /// never be selected, so it opens none: it takes no port from another
+    /// listener, and a port it could not have bound does not affect readiness.
+    fn wants_listener(&self, proxy: &Proxy) -> bool {
+        proxy.dispatch_kind.is_stream()
+            && !crate::proxy::stream_match::is_unselectable_virtual_service_l4_route(
+                proxy,
+                self.stream_gateway_ref.as_deref(),
+            )
+    }
+
     /// Any recorded degradation or exited task, including non-fatal frontend
     /// TLS/DTLS deferrals. Pending binds alone are not degraded. Used for the
     /// admin health status and recovery retries independently of readiness.
@@ -2608,7 +2620,7 @@ impl StreamListenerManager {
         // wrong namespace (issue #3094).
         let mut desired = std::collections::HashMap::new();
         for (declaration_order, proxy) in current_config.proxies.iter().enumerate() {
-            if !proxy.dispatch_kind.is_stream() {
+            if !self.wants_listener(proxy) {
                 continue;
             }
             let Some(port) = proxy.listen_port else {
@@ -4492,7 +4504,7 @@ impl StreamListenerManager {
             let candidates: Vec<StreamListenerKeyCandidate> = current_config
                 .proxies
                 .iter()
-                .filter(|p| p.dispatch_kind.is_stream())
+                .filter(|p| self.wants_listener(p))
                 .filter_map(|p| {
                     p.listen_port.map(|port| StreamListenerKeyCandidate {
                         identity: NamespacedResourceId::new(p.namespace.clone(), p.id.clone()),

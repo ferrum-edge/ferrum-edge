@@ -35,6 +35,7 @@ fn runtime_for(topology: MeshTopology) -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology,
+        stream_gateway_ref: (topology == MeshTopology::Sidecar).then(|| "mesh".into()),
         inbound_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         outbound_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),
         hbone_listen_addr: "127.0.0.1:0".parse::<SocketAddr>().unwrap(),

@@ -5,27 +5,32 @@
 //! is the boundary between the carried routes and the sockets this process
 //! opens.
 //!
+//! - A route that this process can never select, because it names other
+//!   gateways than the configured one, opens no listener and holds no port.
 //! - A route never claims a port this process already listens on or reserves
 //!   ([`MeshRuntimeConfig::process_listener_ports`]).
 //! - In a Sidecar, a route never claims a port the co-located workload serves
 //!   ([`workload_served_ports`]), and its listener accepts connections from
 //!   inside the pod only (loopback bind).
+//! - A route never shares a port with a listener from another source, nor a
+//!   `tcp[]` route with a `tls[]` route.
 //!
-//! Only the conflicting routes are left out, with a warning. The rest of the
-//! slice, policy included, applies unchanged.
+//! Only the affected routes are left out. The rest of the slice, policy
+//! included, applies unchanged.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::net::{IpAddr, Ipv4Addr};
 
-use tracing::warn;
+use tracing::{info, warn};
 
 use super::config::{MeshService, Workload};
 use super::slice::{MeshSlice, resolve_local_workloads, workload_has_local_identity};
 use super::{MeshRuntimeConfig, MeshTopology};
 use crate::config::conf_file::resolve_ferrum_var;
-use crate::config::types::{GatewayConfig, Proxy};
+use crate::config::types::{DispatchKind, GatewayConfig, Proxy, validate_resource_id};
 use crate::proxy::stream_match::{
     ISTIO_VS_L4_PROXY_ID_PREFIX, ISTIO_VS_L4_UPSTREAM_ID_PREFIX, MESH_GATEWAY_TOKEN,
+    is_unselectable_virtual_service_l4_route,
 };
 use crate::startup::{quoted_config_value, sanitize_startup_scalar};
 
@@ -247,30 +252,108 @@ fn add_undeclared_service_targets(
 /// Why the routes on one port were left out.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Withheld {
+    Unservable,
     ProcessPort,
     WorkloadPort,
     UnknownWorkload,
+    MixedRouteKinds,
+    OtherSource,
 }
 
 impl Withheld {
     const fn reason(self) -> &'static str {
         match self {
+            Self::Unservable => "a data plane cannot serve a route of this shape",
             Self::ProcessPort => "this process already listens on or reserves the port",
             Self::WorkloadPort => "the workload behind this sidecar serves the port",
             Self::UnknownWorkload => {
                 "the ports of the workload behind this sidecar are not known; set \
                  FERRUM_MESH_WORKLOAD_PORTS, or wait until the workload is published"
             }
+            Self::MixedRouteKinds => {
+                "a tcp route and a tls route cannot share a port, and the first one keeps it"
+            }
+            Self::OtherSource => "a listener from another source owns the port",
         }
     }
 }
 
-fn is_virtual_service_l4(proxy: &Proxy) -> bool {
+/// The routes one pass left out, grouped for one warning per port and reason.
+#[derive(Default)]
+struct WithheldRoutes(BTreeMap<(u16, Withheld), (usize, String)>);
+
+impl WithheldRoutes {
+    fn add(&mut self, proxy: &Proxy, reason: Withheld) {
+        self.0
+            .entry((proxy.listen_port.unwrap_or_default(), reason))
+            .or_insert_with(|| (0, proxy.id.clone()))
+            .0 += 1;
+    }
+
+    /// Report what was left out and drop the upstreams only it used.
+    fn finish(self, config: &mut GatewayConfig, runtime: &MeshRuntimeConfig) {
+        for ((port, reason), (routes, first_route)) in &self.0 {
+            warn!(
+                listen_port = %sanitize_startup_scalar(port),
+                routes = %sanitize_startup_scalar(routes),
+                first_route = %sanitize_startup_scalar(first_route),
+                topology = %sanitize_startup_scalar(runtime.topology.as_str()),
+                "Leaving out VirtualService L4 routes: {}. The rest of the slice applies",
+                reason.reason()
+            );
+        }
+        if !self.0.is_empty() {
+            remove_unreferenced_l4_upstreams(config);
+        }
+    }
+}
+
+pub(super) fn is_virtual_service_l4(proxy: &Proxy) -> bool {
     proxy.id.starts_with(ISTIO_VS_L4_PROXY_ID_PREFIX)
 }
 
-/// Leave out the carried VirtualService L4 routes whose port is not free, and
-/// record how the remaining ones bind.
+/// Whether `proxy` has the shape the translator gives every VirtualService L4
+/// route: a plain TCP listener with a compiled matcher, where exactly the
+/// `tls[]` routes pass TLS through and name SNI hosts.
+///
+/// Configuration validation refuses a whole slice for one stream proxy it
+/// rejects. Of this shape it rejects nothing on its own, and on a shared port
+/// only a `tcp[]` route next to a `tls[]` route.
+fn is_servable(proxy: &Proxy) -> bool {
+    validate_resource_id(&proxy.id).is_ok()
+        && proxy
+            .upstream_id
+            .as_deref()
+            .is_none_or(|upstream_id| validate_resource_id(upstream_id).is_ok())
+        && proxy.upstream_subset.is_none()
+        && proxy.plugins.is_empty()
+        && proxy.dispatch_kind == DispatchKind::TcpRaw
+        && proxy.listen_port.is_some_and(|port| port != 0)
+        && !proxy.frontend_tls
+        && proxy.stream_proxy_protocol != Some(true)
+        && proxy.passthrough != proxy.hosts.is_empty()
+        && proxy.compiled_stream_match.is_some()
+}
+
+/// Leave out the carried VirtualService L4 routes that configuration
+/// validation would refuse the whole slice for. `config` is normalized.
+pub(super) fn drop_unservable_virtual_service_l4_routes(
+    config: &mut GatewayConfig,
+    runtime: &MeshRuntimeConfig,
+) {
+    let mut withheld = WithheldRoutes::default();
+    config.proxies.retain(|proxy| {
+        let keep = !is_virtual_service_l4(proxy) || is_servable(proxy);
+        if !keep {
+            withheld.add(proxy, Withheld::Unservable);
+        }
+        keep
+    });
+    withheld.finish(config, runtime);
+}
+
+/// Leave out the carried VirtualService L4 routes that do not apply to this
+/// process or whose port is not free, and record how the remaining ones bind.
 ///
 /// Runs before every materializer that treats a proxy `listen_port` as an
 /// owned port, so a route cannot displace the workload's inbound route or a
@@ -284,6 +367,25 @@ pub(super) fn scope_virtual_service_l4_listeners(
     // must not keep that generation's listeners.
     if let Some(mesh) = config.mesh.as_deref_mut() {
         mesh.virtual_service_l4_listeners.clear();
+    }
+
+    // First, so that a route for another gateway holds no port and causes no
+    // warning. It is not a conflict: a public VirtualService usually names
+    // gateways that most processes are not.
+    let binding = runtime.stream_gateway_ref.as_deref();
+    let carried = config.proxies.len();
+    config
+        .proxies
+        .retain(|proxy| !is_unselectable_virtual_service_l4_route(proxy, binding));
+    let not_selectable = carried - config.proxies.len();
+    if not_selectable > 0 {
+        info!(
+            routes = %sanitize_startup_scalar(not_selectable),
+            gateway = %sanitize_startup_scalar(binding.unwrap_or("none")),
+            "Leaving out VirtualService L4 routes for gateways this process does not answer for \
+             (FERRUM_STREAM_GATEWAY_REF)"
+        );
+        remove_unreferenced_l4_upstreams(config);
     }
     if !config.proxies.iter().any(is_virtual_service_l4) {
         return;
@@ -303,91 +405,90 @@ pub(super) fn scope_virtual_service_l4_listeners(
             )
         })
         .flatten();
+    // A Sidecar route serves its own application, which reaches the listener
+    // over loopback, so that is where it binds. The clients of a named gateway
+    // are outside the pod. `None` keeps the configured stream bind address.
+    let bind = (is_sidecar && binding == Some(MESH_GATEWAY_TOKEN))
+        .then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
 
-    let mut withheld: BTreeMap<(u16, Withheld), (usize, String)> = BTreeMap::new();
+    let mut withheld = WithheldRoutes::default();
+    let mut listeners: BTreeMap<u16, Option<IpAddr>> = BTreeMap::new();
+    let mut passes_tls_through: BTreeMap<u16, bool> = BTreeMap::new();
     config.proxies.retain(|proxy| {
         let Some(port) = proxy.listen_port.filter(|_| is_virtual_service_l4(proxy)) else {
             return true;
         };
-        let reason = if process_ports.contains(&port) {
-            Withheld::ProcessPort
+        let port_reason = if process_ports.contains(&port) {
+            Some(Withheld::ProcessPort)
         } else if !is_sidecar {
-            return true;
+            None
         } else {
             match &served_ports {
-                Some(served) if !served.contains(&port) => return true,
-                Some(_) => Withheld::WorkloadPort,
-                None => Withheld::UnknownWorkload,
+                Some(served) => served.contains(&port).then_some(Withheld::WorkloadPort),
+                None => Some(Withheld::UnknownWorkload),
             }
         };
-        withheld
-            .entry((port, reason))
-            .or_insert_with(|| (0, proxy.id.clone()))
-            .0 += 1;
-        false
+        let reason = port_reason.or_else(|| {
+            // The listener reads the first bytes before it selects a route, so
+            // one port serves one kind of route.
+            let kind = *passes_tls_through.entry(port).or_insert(proxy.passthrough);
+            (kind != proxy.passthrough).then_some(Withheld::MixedRouteKinds)
+        });
+        match reason {
+            Some(reason) => {
+                withheld.add(proxy, reason);
+                false
+            }
+            None => {
+                listeners.insert(port, bind);
+                true
+            }
+        }
     });
-    for ((port, reason), (routes, first_route)) in &withheld {
-        warn!(
-            listen_port = %sanitize_startup_scalar(port),
-            routes = %sanitize_startup_scalar(routes),
-            first_route = %sanitize_startup_scalar(first_route),
-            topology = %sanitize_startup_scalar(runtime.topology.as_str()),
-            "Leaving out VirtualService L4 routes: {}. The rest of the slice applies",
-            reason.reason()
-        );
-    }
-    if !withheld.is_empty() {
-        remove_unreferenced_l4_upstreams(config);
-    }
-
-    let listeners = virtual_service_l4_binds(config, is_sidecar);
+    withheld.finish(config, runtime);
     if let Some(mesh) = config.mesh.as_deref_mut() {
         mesh.virtual_service_l4_listeners = listeners;
     }
 }
 
-/// The bind of every remaining route port: `None` keeps the configured stream
-/// bind address.
+/// Leave out the VirtualService L4 routes on a port that a stream proxy from
+/// another source listens on: an external ServiceEntry port of an egress
+/// gateway, a NodeWaypoint UDP Service, a Sidecar `ingress[]` bind. The two
+/// cannot share one listener, and the other source always wins.
 ///
-/// A Sidecar route serves its own application, which reaches the listener over
-/// loopback, so that is where it binds. The exception is a port with a route
-/// for the named gateway this process is configured to be
-/// (`FERRUM_STREAM_GATEWAY_REF`), whose clients are outside the pod.
-fn virtual_service_l4_binds(
-    config: &GatewayConfig,
-    is_sidecar: bool,
-) -> BTreeMap<u16, Option<IpAddr>> {
-    let named_gateway = resolve_ferrum_var("FERRUM_STREAM_GATEWAY_REF")
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty() && value != MESH_GATEWAY_TOKEN);
-    let mut binds: BTreeMap<u16, Option<IpAddr>> = BTreeMap::new();
-    for proxy in config
+/// Runs once every stream proxy of the generation exists, because most of them
+/// are created after [`scope_virtual_service_l4_listeners`].
+pub(super) fn yield_claimed_ports(config: &mut GatewayConfig, runtime: &MeshRuntimeConfig) {
+    if !config.proxies.iter().any(is_virtual_service_l4) {
+        return;
+    }
+    let claimed: HashSet<u16> = config
         .proxies
         .iter()
-        .filter(|proxy| is_virtual_service_l4(proxy))
-    {
-        let Some(port) = proxy.listen_port else {
-            continue;
-        };
-        let serves_named_gateway = named_gateway.as_ref().is_some_and(|gateway| {
-            proxy.stream_match.as_ref().is_some_and(|criteria| {
-                criteria
-                    .arms
-                    .iter()
-                    .any(|arm| arm.gateways.contains(gateway))
-            })
-        });
-        let bind = (is_sidecar && !serves_named_gateway).then_some(IpAddr::V4(Ipv4Addr::LOCALHOST));
-        binds
-            .entry(port)
-            .and_modify(|current| {
-                if bind.is_none() {
-                    *current = None;
-                }
-            })
-            .or_insert(bind);
+        .filter(|proxy| {
+            !is_virtual_service_l4(proxy)
+                && proxy
+                    .backend_scheme
+                    .is_some_and(|scheme| scheme.is_stream())
+        })
+        .filter_map(|proxy| proxy.listen_port)
+        .collect();
+    let mut withheld = WithheldRoutes::default();
+    config.proxies.retain(|proxy| {
+        let keep = !is_virtual_service_l4(proxy)
+            || proxy
+                .listen_port
+                .is_none_or(|port| !claimed.contains(&port));
+        if !keep {
+            withheld.add(proxy, Withheld::OtherSource);
+        }
+        keep
+    });
+    withheld.finish(config, runtime);
+    if let Some(mesh) = config.mesh.as_deref_mut() {
+        mesh.virtual_service_l4_listeners
+            .retain(|port, _| !claimed.contains(port));
     }
-    binds
 }
 
 /// Drop the route upstreams nothing refers to any more, so a route that was
