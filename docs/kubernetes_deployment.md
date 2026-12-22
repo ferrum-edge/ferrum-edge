@@ -929,7 +929,7 @@ spec:
       terminationGracePeriodSeconds: 110
       containers:
         - name: ferrum-edge
-          image: docker.io/ferrumedge/ferrum-edge:1.1.1
+          image: docker.io/ferrumedge/ferrum-edge:1.2.0
           imagePullPolicy: IfNotPresent
           args: ["run"]
           env:
