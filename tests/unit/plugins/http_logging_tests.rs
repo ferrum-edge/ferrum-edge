@@ -620,6 +620,54 @@ async fn test_http_logging_oversized_ack_does_not_block_flush_worker() {
     wait_for_count(&requests, 2).await;
 }
 
+/// A record over `max_entry_bytes` is shortened, and the marker uses the
+/// output names of the configured schema.
+#[tokio::test(flavor = "current_thread")]
+async fn test_http_logging_shortens_a_schema_record() {
+    let server = wiremock::MockServer::start().await;
+    wiremock::Mock::given(wiremock::matchers::method("POST"))
+        .respond_with(wiremock::ResponseTemplate::new(200))
+        .mount(&server)
+        .await;
+    let plugin = HttpLogging::new(
+        &json!({
+            "endpoint_url": format!("{}/logs", server.uri()),
+            "batch_size": 1,
+            "flush_interval_ms": 100,
+            "max_retries": 0,
+            "max_entry_bytes": 4096,
+            "schema": {
+                "rename": { "request_path": "path", "response_status_code": "status" },
+                "static_fields": { "env": "production" },
+            },
+        }),
+        default_client(),
+    )
+    .unwrap();
+    start_http_logging(&plugin);
+
+    let mut summary = create_test_transaction_summary();
+    summary.request_path = format!("/orders/{}", "\"".repeat(8192));
+    plugin.log(&summary).await;
+
+    let mut requests = Vec::new();
+    for _ in 0..100 {
+        requests = server.received_requests().await.unwrap_or_default();
+        if !requests.is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(requests.len(), 1, "the long record must be delivered");
+    let batch: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let record = &batch[0];
+    assert!(record["path"].as_str().unwrap().starts_with("/orders/\""));
+    assert_eq!(record["status"], 200);
+    assert_eq!(record["client_ip"], "127.0.0.1");
+    assert_eq!(record["env"], "production");
+    assert_eq!(record["truncated_fields"], json!(["path"]));
+}
+
 /// Issue #7144: `http_logging` emits the shared WebSocket session-end record
 /// from `on_ws_disconnect`, so in-session faults reach the collector.
 #[tokio::test(flavor = "current_thread")]

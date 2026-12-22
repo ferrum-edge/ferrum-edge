@@ -745,6 +745,7 @@ const OPERATIONAL_PHASE_DECLARATIONS: &[OperationalPhaseDeclaration] = &[
         source: include_str!("../../../src/plugins/a2a_gateway.rs"),
         hooks: &[
             ("before_proxy", "before_proxy"),
+            ("on_backend_path_resolved", "on_backend_path_resolved"),
             (
                 "on_final_request_body_with_context",
                 "on_final_request_body",

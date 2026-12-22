@@ -383,6 +383,12 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
@@ -425,6 +431,22 @@ affinity for unequal-weight upstreams, expect one remap at the upgrade, or
 set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
+
+### More metadata addresses are refused as backends by default
+
+**Who is affected:** a gateway that uses `168.63.129.16` (Azure), or one of the
+IPv6 metadata or credential hosts of Google Cloud, Oracle Cloud, Scaleway,
+Akamai or the EKS Pod Identity Agent, as a backend. One example is a UDP or TCP
+proxy that forwards DNS to `168.63.129.16`.
+
+**What changes on upgrade:** `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` (on by
+default) refuses these exact addresses, as it already refused the AWS and
+Alibaba Cloud ones. `FERRUM_BACKEND_ALLOW_IPS=public` treats `168.63.129.16` as
+private. Neighbouring addresses are not affected. The list is in
+[Backend Egress / SSRF Protection](configuration.md#backend-egress--ssrf-protection).
+
+**How to prepare:** if you need such a backend, add its exact address to
+`FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
@@ -674,6 +696,25 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### mTLS listeners do a full handshake on every connection
+
+A listener that verifies client certificates no longer resumes TLS sessions. A
+resumed session restores the client certificate without running the certificate
+checks. Every new connection is now a full handshake that runs all of them,
+including the certificate's validity period, so a client whose certificate has
+expired is refused when it reconnects. Listeners with a CRL, frontend TLS live
+reload or a SPIFFE verifier already worked this way.
+
+**Who is affected.** Frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3,
+admin HTTPS, control-plane gRPC and mesh inbound listeners that have a client CA
+configured. Listeners without client certificates keep resuming sessions.
+
+**Operator action:** renew client certificates before they expire. If mTLS
+clients open many short connections, let them keep connections open (HTTP
+keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
+handshake. See
+[Session Resumption](frontend_tls.md#session-resumption).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
@@ -725,6 +766,49 @@ check that `token_limit` is larger than the largest batch, and split batches by
 model budget. To see what the shield or the firewall now matches before it
 refuses anything, use `action: warn` in the shield or `mode: dry_run` in the
 firewall first.
+
+### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
+
+**Behaviour change.** A client request field named `content_type` or
+`content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
+HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
+only `content_type` now reaches plugins and the backend with no content type.
+
+**Who is affected.** Only a client that sends one of these two underscore names
+and a backend that reads it. `Content-Type` and `Content-Encoding`, including
+repeated `Content-Encoding` lines, and all other underscore fields
+(`X_Request_Id`, `content_digest`) are forwarded as before. Headers that an
+operator's own rules add to the backend request are not changed.
+
+**How to fix:** send `Content-Type` and `Content-Encoding`. There is no setting
+that restores the old behaviour.
+
+### Any `Early-Data` field marks an HTTP/1.1 or HTTP/2 request as early data
+
+**Behaviour change, only with `FERRUM_TLS_EARLY_DATA_METHODS` set.** On HTTP/1.1
+and HTTP/2 the gateway learns about 0-RTT from the `Early-Data` field an
+upstream proxy or CDN adds. It used to recognize only a first field line whose
+value was exactly `1`. Now the presence of the field decides: `Early-Data: 0`, an
+empty value, a comma-joined list, repeated lines and the spelling `early_data`
+all mean early data. `1` is the only valid value, and RFC 8470 section 5.1 has a
+server read several instances or an invalid one as `1`. Such a request with a
+method outside the list is answered `425 Too Early`; an admitted one reaches the
+backend with exactly one `Early-Data: 1`.
+
+A `Connection` header that lists `Early-Data` no longer removes the field,
+whether or not the setting is on. Without the setting, the field is otherwise
+forwarded as the client sent it, as before.
+
+**Who is affected.** A client or upstream proxy that sends `Early-Data: 0` to
+say that a request is *not* early data. RFC 8470 has no such form: a request
+that is not early data carries no `Early-Data` field.
+
+**How to fix:** make the upstream omit the field on requests that did not arrive
+in early data, or add the method to `FERRUM_TLS_EARLY_DATA_METHODS` if it is
+safe to replay.
 
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 

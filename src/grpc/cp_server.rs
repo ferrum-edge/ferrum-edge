@@ -994,6 +994,7 @@ impl CpGrpcServer {
             node_waypoint_udp_steer_destinations,
             node_waypoint_udp_destination_routes,
             k8s_mesh_overlay,
+            k8s_granted_references: _,
             validated_country_mmdb_generation: _,
             plugin_configs_before_local_injection: _,
         } = config;
@@ -1058,6 +1059,8 @@ impl CpGrpcServer {
             node_waypoint_udp_steer_destinations: node_waypoint_udp_steer_destinations.clone(),
             node_waypoint_udp_destination_routes: node_waypoint_udp_destination_routes.clone(),
             k8s_mesh_overlay: k8s_mesh_overlay.clone(),
+            // The grants of every namespace stay on the control plane.
+            k8s_granted_references: Default::default(),
             // Process-local MMDB handoff bookkeeping never leaves this node.
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
