@@ -36,7 +36,8 @@ pub struct StartupSecurityScope {
     /// Admin HTTPS cert/key pair when `admin_https_listener_enabled()`.
     pub admin_tls: bool,
     /// DTLS frontend cert (+ optional client CA) expiry when both DTLS paths
-    /// are set.
+    /// are set. The TLS policy's DTLS mapping is checked with
+    /// `tls_policy_and_crls` in every mode that can serve DTLS, not here.
     pub dtls: bool,
 }
 
@@ -73,7 +74,8 @@ impl StartupSecurityScope {
                 // against the no-slice PERMISSIVE baseline when a terminating
                 // listener would snapshot it (see
                 // `validate_mesh_inbound_client_ca_from_env`).
-                // DTLS is not a mesh startup gate here.
+                // DTLS material is not opened here; only the TLS policy's DTLS
+                // mapping is checked (`validate_frontend_dtls_policy`).
                 frontend_tls: true,
                 admin_tls: true,
                 dtls: false,
@@ -257,7 +259,16 @@ pub fn load_startup_security_with_scope(
     }
 
     if scope.dtls {
-        validate_dtls_material(env_config)?;
+        let policy = tls_policy_ref.ok_or_else(|| {
+            anyhow::anyhow!("internal error: DTLS validation requires TLS policy scope")
+        })?;
+        validate_dtls_material(env_config, policy)?;
+    } else if env_config.mode == OperatingMode::Mesh
+        && let Some(policy) = tls_policy_ref
+    {
+        // Mesh `validate` does not open the DTLS sources (see `for_mode`), but
+        // the policy mapping needs none, and mesh startup refuses it too.
+        validate_frontend_dtls_policy(env_config, policy)?;
     }
 
     Ok(materials)
@@ -308,10 +319,9 @@ pub fn try_load_frontend_tls(
 /// The client-trust binding scope the proxy frontend `ServerConfig` is built
 /// with (issue #3857), or `None` when no generation can ever be published.
 ///
-/// Binding a scope installs the live handshake verifier wrapper (which reports
-/// generation-neutral, i.e. empty, CertificateRequest CA-name hints) and
-/// disables TLS 1.3 resumption for mTLS listeners. Both are required once a
-/// withdrawal can land mid-life, and both are pure cost when it cannot.
+/// Binding a scope installs the live handshake verifier wrapper, which reports
+/// generation-neutral, i.e. empty, CertificateRequest CA-name hints. That is
+/// required once a withdrawal can land mid-life, and pure cost when it cannot.
 ///
 /// The predicate is therefore the SAME one `modes::tls_reload` arms on
 /// ([`crate::modes::tls_reload::proxy_frontend_live_reload_can_arm`]), not the
@@ -321,7 +331,7 @@ pub fn try_load_frontend_tls(
 /// wrapper — and so stripped the CertificateRequest CA-name hints a TLS 1.2
 /// client uses to select its certificate — on listeners where no generation
 /// could ever be published. A static mTLS listener keeps its pre-#3857
-/// CertificateRequest hints and session resumption exactly as before.
+/// CertificateRequest hints exactly as before.
 fn proxy_frontend_handshake_scope(env_config: &EnvConfig) -> Option<tls::ClientTrustScope> {
     crate::modes::tls_reload::proxy_frontend_live_reload_can_arm(env_config)
         .then_some(tls::ClientTrustScope::ProxyFrontend)
@@ -586,14 +596,20 @@ pub fn plan_admin_https_listener(
     }))
 }
 
-/// Validate DTLS frontend cert (+ optional client CA) expiry when both DTLS
-/// cert and key paths are set. Matches file/database/dp `serve()` gates.
-pub fn validate_dtls_material(env_config: &EnvConfig) -> Result<(), anyhow::Error> {
+/// Validate the TLS policy's DTLS mapping and the DTLS frontend cert (+ optional
+/// client CA) expiry when both DTLS cert and key paths are set. Matches
+/// file/database/dp/mesh `serve()` gates.
+pub fn validate_dtls_material(
+    env_config: &EnvConfig,
+    tls_policy: &TlsPolicy,
+) -> Result<(), anyhow::Error> {
     let (Some(cert_path), Some(_key_path)) =
         (&env_config.dtls_cert_path, &env_config.dtls_key_path)
     else {
         return Ok(());
     };
+
+    validate_frontend_dtls_policy(env_config, tls_policy)?;
 
     tls::check_cert_expiry(
         cert_path,
@@ -613,6 +629,24 @@ pub fn validate_dtls_material(env_config: &EnvConfig) -> Result<(), anyhow::Erro
     }
 
     Ok(())
+}
+
+/// Refuse a TLS policy that no DTLS listener could be built from, when a DTLS
+/// cert and key are configured.
+///
+/// Without this, the listener build fails later, where the stream listener
+/// manager only warns and leaves the listener deferred, waiting for DTLS
+/// material that could never make the policy work.
+fn validate_frontend_dtls_policy(
+    env_config: &EnvConfig,
+    tls_policy: &TlsPolicy,
+) -> Result<(), anyhow::Error> {
+    if env_config.dtls_cert_path.is_none() || env_config.dtls_key_path.is_none() {
+        return Ok(());
+    }
+    crate::dtls::DtlsSuitePolicy::from_tls_policy(tls_policy, "frontend DTLS listener")
+        .map(|_| ())
+        .context("Invalid TLS policy for DTLS")
 }
 
 /// Mesh-only: when an explicit frontend cert/key pair is set, validate it the

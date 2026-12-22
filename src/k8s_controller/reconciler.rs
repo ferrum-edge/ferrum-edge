@@ -16,7 +16,7 @@ use crate::config::validation_pipeline::{
 };
 use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, NodeWaypointInventory,
-    PodClaimInventory, translate_k8s_objects_collecting_skips,
+    PodClaimInventory, translate_k8s_objects_collecting_skips, withdraw_revoked_references,
 };
 use crate::grpc::cp_server::{CpGrpcServer, CpScope, DpNodeRegistry, NamespaceBroadcasts};
 use crate::grpc::mesh_registry::MeshNodeRegistry;
@@ -1282,6 +1282,12 @@ fn contain_k8s_overlay_namespaces(
     }
     contain_k8s_frontend_tls(&mut contained, previous, &contained_namespace);
     contain_k8s_virtual_service_bindings(&mut contained, previous, &contained_namespace);
+    contained.k8s_granted_references = withdraw_revoked_references(
+        &mut contained,
+        &translation.k8s_granted_references,
+        previous.map(|previous| &previous.k8s_granted_references),
+        &contained_namespace,
+    );
     contained
 }
 

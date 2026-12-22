@@ -388,7 +388,8 @@ source ranges. The chart sets `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS`
 on the injector, so sidecars injected from then on bind admin on the pod
 address, admit only those sources plus loopback, serve them `/metrics` without
 a token, declare a `ferrum-admin` port, leave it out of iptables inbound
-capture, and carry a `ferrum.io/sidecar-metrics` label naming this release.
+capture in the address families of `allowedCidrs` only, and carry a
+`ferrum.io/sidecar-metrics` label naming this release.
 With `observability.enabled` the chart also renders the
 `ferrum-mesh-sidecar-metrics` PodMonitor, which scrapes `ferrum-admin` on pods
 carrying this release's label value in every namespace
