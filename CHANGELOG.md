@@ -1845,6 +1845,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
 
+- **Concurrent xDS streams of one node no longer take over each other's
+  capabilities, identity, or acknowledgements (#8088).** The control plane kept
+  the capabilities, workload identity, waypoint name, cached snapshot, and
+  nonces of an ADS stream per node, so when an old and a new data plane shared a
+  `Node.id` during a rollout, or a reconnect overlapped its predecessor, the
+  stream that spoke last decided what both were served: one of them received a
+  slice for capabilities, or a workload or waypoint, it had not declared, and
+  its ACKs could be ignored as stale. All of this now belongs to the stream.
+  Streams of one node that declare the same metadata still share one cached
+  snapshot.
+
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
   named in the process-global `Alt-Svc: h3=":<port>"` header, for deployments
