@@ -1585,6 +1585,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
 
+- **HTTP/3 and HTTP/2 backend pools handle draining and early-ended streams.**
+  - A native HTTP/3 backend that refuses a request without processing it
+    (`H3_REQUEST_REJECTED`) no longer moves the target to TCP until the next
+    capability refresh. The failure is now replayable under
+    `retry_on_connect_failure`, for every method, when the gateway holds the
+    whole request body.
+  - When an HTTP/3 backend answers before it has read the whole upload and then
+    stops the upload (`STOP_SENDING`), the client now receives that response
+    instead of a `502`, and the target stays on HTTP/3.
+  - The HTTP/3 pool no longer hands out a connection on which the backend sent
+    `GOAWAY`. It uses another live connection or opens a new one, also when the
+    destination is at its `maxConnections` limit and the draining connection is
+    idle.
+  - The HTTP/2 and gRPC capability probes no longer record a verdict from a
+    pooled connection that is draining or dead: they probe a connection that
+    accepts new streams.
+  - HTTP/2 keep-alive pings now also run on idle pooled connections, so a
+    connection to a peer that disappeared is closed before a request is sent to
+    it. See the upgrade guide for the cost.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

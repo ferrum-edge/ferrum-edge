@@ -261,6 +261,9 @@ impl ReqwestPoolManager {
                 .http2_keep_alive_timeout(Duration::from_secs(
                     config.http2_keep_alive_timeout_seconds,
                 ))
+                // Same rule as `pool::hyper_h2_client_builder`: a silent peer
+                // is detected while its connection is idle too.
+                .http2_keep_alive_while_idle(config.http2_keep_alive_interval_seconds > 0)
                 .http2_initial_stream_window_size(config.http2_initial_stream_window_size)
                 .http2_initial_connection_window_size(config.http2_initial_connection_window_size)
                 .http2_adaptive_window(config.http2_adaptive_window)

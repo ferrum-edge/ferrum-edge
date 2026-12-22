@@ -2512,6 +2512,7 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
+        "error.is_request_rejected_by_backend()",
         "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
         "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
     ] {

@@ -341,7 +341,7 @@ Every native HTTP/3 backend request (buffered, streaming, H1/H2-frontend streami
 
 A backend that was H3-capable at refresh time may later lose its QUIC listener — rollback, UDP block, infrastructure change. Without live invalidation, every request keeps taking the native H3 path and 502s until the next periodic refresh (default 24 h).
 
-Every H3 backend failure path — H1/H2 frontend→H3 backend (`proxy_to_backend`, `proxy_to_backend_http3_retry`) and H3 frontend→H3 backend (`http3/server.rs` streaming-body / streaming-response / buffered) — classifies the error via `is_h3_transport_error_class` (ConnectionRefused / Timeout / Reset / Closed / TlsError / ProtocolError / DnsLookupError / PortExhaustion). The classifier looks at `error_class` only, NOT `connection_error`: `classify_h3_error` flags GOAWAY / stream reset as `connection_error=false`, but they are still H3 transport failures that warrant a downgrade. Backend response read deadlines classify as `ReadWriteTimeout` for retry/LB/accounting, but are intentionally excluded from H3 capability downgrade because a stalled response does not prove the target has lost QUIC/H3 support. The pool carries a typed `H3PoolError::is_read_timeout()` signal for these (set when `backend_read_timeout_ms` expires around `recv_response()` or the buffered `recv_data` drain), and every gateway H3 dispatch site maps it to **504** `{"error":"Backend timeout"}` with `connection_error=false` — the same client-visible outcome as the direct-H2 / HBONE / sidecar-mTLS read-timeout arms — instead of the generic 502. The same shared mapper answers a connect timeout with **504** (still pre-wire, `connection_error=true`) and a DestinationRule `maxConnections` refusal with **503**, exactly as on HTTP/1.1 and HTTP/2. On a transport-class failure the registry entry is Arc-swapped so `plain_http.h3 = Unsupported` via `BackendCapabilityRegistry::mark_h3_unsupported`, with an operator-visible `last_probe_error`. Subsequent requests see `Unsupported`, skip the native H3 pool, and route via the cross-protocol bridge. The next periodic refresh re-probes; if the backend recovered, `Supported` is restored.
+Every H3 backend failure path — H1/H2 frontend→H3 backend (`proxy_to_backend`, `proxy_to_backend_http3_retry`) and H3 frontend→H3 backend (`http3/server.rs` streaming-body / streaming-response / buffered) — classifies the error via `is_h3_transport_error_class` (ConnectionRefused / Timeout / Reset / Closed / TlsError / ProtocolError / DnsLookupError / PortExhaustion). The classifier looks at `error_class` only, NOT `connection_error`: `classify_h3_error` flags GOAWAY / stream reset as `connection_error=false`, but they are still H3 transport failures that warrant a downgrade. A single request stream the backend ended before the response head without reporting a fault does not: see [A backend that ends one request stream](#a-backend-that-ends-one-request-stream). Backend response read deadlines classify as `ReadWriteTimeout` for retry/LB/accounting, but are intentionally excluded from H3 capability downgrade because a stalled response does not prove the target has lost QUIC/H3 support. The pool carries a typed `H3PoolError::is_read_timeout()` signal for these (set when `backend_read_timeout_ms` expires around `recv_response()` or the buffered `recv_data` drain), and every gateway H3 dispatch site maps it to **504** `{"error":"Backend timeout"}` with `connection_error=false` — the same client-visible outcome as the direct-H2 / HBONE / sidecar-mTLS read-timeout arms — instead of the generic 502. The same shared mapper answers a connect timeout with **504** (still pre-wire, `connection_error=true`) and a DestinationRule `maxConnections` refusal with **503**, exactly as on HTTP/1.1 and HTTP/2. On a transport-class failure the registry entry is Arc-swapped so `plain_http.h3 = Unsupported` via `BackendCapabilityRegistry::mark_h3_unsupported`, with an operator-visible `last_probe_error`. Subsequent requests see `Unsupported`, skip the native H3 pool, and route via the cross-protocol bridge. The next periodic refresh re-probes; if the backend recovered, `Supported` is restored.
 
 **The downgrade needs a proven TCP fallback.** The bridge is reqwest over TCP, so `mark_h3_unsupported` lands only when the same record has `plain_http.h2_tls` or `plain_http.h1` `Supported` from current evidence (`PlainHttpCapabilities::has_proven_tcp_fallback`). A TCP verdict the latest refresh carried forward over an HTTP/2 probe that got no answer (see the next paragraph) is not current evidence: the record marks it `tcp_verdict_unconfirmed`, and a target that served HTTP/2 earlier but no longer answers on TCP stays on HTTP/3 instead of being moved onto a dead TCP path. The mark clears when a later HTTP/2 probe gets an answer (HTTP/2 negotiated or ALPN selected HTTP/1.1) or a request observes ALPN over TCP; a probe refused by the gateway's own `maxConnections` ceiling leaves it as it was. An HTTP/3-only target (its HTTP/2 probe never succeeded, typically because nothing listens on TCP) keeps `h3 = Supported` after a request-path failure, and the next request dials HTTP/3 again. Downgrading it would turn one failed request — a backend `RESET_STREAM`, a restart, or a backend `H3_MESSAGE_ERROR` — into a `502` on every request until the next refresh. A dual-stack target still downgrades and keeps serving over TCP. The refused downgrade does not republish the record, so it cannot strand a concurrent probe. The trade-off is deliberate: a target whose HTTP/2 probe has not yet succeeded, or whose latest HTTP/2 probe got no answer (for example a transient TCP failure during that refresh), also stays on HTTP/3 if its QUIC listener later disappears, and moves to TCP only once a refresh or a request proves the TCP side again. A successful HTTP/2 request does not confirm the TCP verdict (that would add a registry lookup to every direct HTTP/2 request); to re-confirm it before the next scheduled refresh, run `POST /backend-capabilities/refresh`. The gate treats `h1` as a fallback for every request kind, so native HTTP/3 gRPC on a target whose TCP side speaks only HTTP/1.1 still downgrades to the HTTP/2 bridge, as before.
 
@@ -357,7 +357,39 @@ Both stages go through `BackendCapabilityRegistry::begin_probe_commit`, which ta
 
 Rejection is fail-closed and terminal for that cycle: the newer live record survives, the probe result is dropped rather than retried (the transport failure is strictly more recent evidence), and the next refresh re-classifies from the new baseline. Because the token is the whole record, an H3-only probe cannot clobber a concurrent HBONE or H2/TLS downgrade it never observed. Operator-facing accounting follows the commit, not the proposal: the "supported protocol changed to unavailable" warning is raised for each published stage against the record it replaced, the `h2_tls` / `h3` / `h2c` / `hbone` tallies are computed from the complete record a probe committed as its last stage, and discarded probes are reported separately in the refresh summary line rather than folded into the classification counts. A discarded HTTPS probe may already have published its HTTP/2 verdict as an early stage (above); the summary line counts those separately ("after publishing an early HTTP/2 verdict") and the per-target debug line carries `published_stages`.
 
-**Typed classifier**: `classify_h3_error` in `src/proxy/mod.rs` is a thin wrapper over `http3::client::classify_http3_error` — both walk `std::error::Error::source()` for typed `quinn::ConnectionError` / `quinn::ConnectError` / `io::Error` first, then use substring checks on the lowercased error display text when the typed chain doesn't expose a recognizable cause. The text checks are broad `contains` tests, not anchored token matches. `ConnectionPoolError` is not in the positive capability-downgrade class list. The proxy wrapper returns just `(error_kind_label, ErrorClass)`; the `connection_error: bool` is derived separately via `H3PoolError::connection_error()` (from the pool's typed `H3AttemptHandoff`; it equals `!request_on_wire()` except for a route deadline spent before dispatch, which is `NotDialed` and not a connection failure — see [Stale capability recovery](#stale-capability-recovery) above) and `retry::request_reached_wire(class)` for paths that don't go through the pool. The buffered consumer in `proxy_to_backend_http3` calls `drain_h3_response_body`, which returns `Result<Vec<u8>, h3::error::StreamError>` so the typed `StreamError` reaches the classifier directly — and graceful recoveries (`H3_NO_ERROR` / `GOAWAY` after a complete body) are caught at the `recv_data` boundary inside the drain helper itself and never produce an error in the first place.
+**Typed classifier**: `classify_h3_error` in `src/proxy/mod.rs` is a thin wrapper over `http3::client::classify_http3_error` — both walk `std::error::Error::source()` for typed `quinn::ConnectionError` / `quinn::ConnectError` / `io::Error` and for a request stream the backend ended (classified by its error code, below) first, then use substring checks on the lowercased error display text when the typed chain doesn't expose a recognizable cause. The text checks are broad `contains` tests, not anchored token matches. `ConnectionPoolError` is not in the positive capability-downgrade class list. The proxy wrapper returns just `(error_kind_label, ErrorClass)`; the `connection_error: bool` is derived separately via `H3PoolError::connection_error()` (from the pool's typed `H3AttemptHandoff`; it equals `!request_on_wire()` except for a route deadline spent before dispatch, which is `NotDialed` and not a connection failure — see [Stale capability recovery](#stale-capability-recovery) above) and `retry::request_reached_wire(class)` for paths that don't go through the pool. The buffered consumer in `proxy_to_backend_http3` calls `drain_h3_response_body`, which returns `Result<Vec<u8>, h3::error::StreamError>` so the typed `StreamError` reaches the classifier directly — and graceful recoveries (`H3_NO_ERROR` / `GOAWAY` after a complete body) are caught at the `recv_data` boundary inside the drain helper itself and never produce an error in the first place.
+
+### A backend that ends one request stream
+
+Before the response head, a backend can end a single request's stream while the
+connection keeps serving the others: it resets its response (`RESET_STREAM`), or
+it stops reading the request (`STOP_SENDING`). The error code says what that
+means, so the pool keeps it as a typed `H3BackendStreamTerminated` and
+`h3_stream_termination_error_class` decides on the code, never on the message:
+
+| Code | Meaning | Class | HTTP/3 downgrade |
+|---|---|---|---|
+| `H3_REQUEST_REJECTED` | The backend did no processing of the request (RFC 9114 §4.1.1) | `ConnectionPoolError` | no |
+| `H3_NO_ERROR`, or a code HTTP/3 does not define (RFC 9114 §8 treats it the same; a QUIC stack that drops a stream sends `0`) | The backend is done with the stream and reports no fault | `GracefulRemoteClose` | no |
+| Any other code (`H3_INTERNAL_ERROR`, `H3_REQUEST_CANCELLED`, `H3_MESSAGE_ERROR`, ...) | The backend reports a fault | `ProtocolError` | yes, with a [proven TCP fallback](#stale-capability-recovery) |
+
+- **A rejected request can be sent again.** When the gateway still holds the
+  whole request body, the failure counts as never having reached the backend, so
+  `retry_on_connect_failure` replays it within `max_retries` for every method
+  (see [HTTP/3 rejected requests](retry.md#http3-rejected-requests)). A streamed
+  upload is not replayed, because the client's body is gone.
+- **A stopped upload does not fail the request.** A backend may answer before it
+  has read the whole request, for example `413` to a large upload, and then stop
+  the upload. A client must not discard that response (RFC 9114 §4.1), so the
+  gateway stops sending, closes its side of the stream with the backend's code
+  (RFC 9000 §3.5), and reads the response as after a complete upload, bounded by
+  `backend_read_timeout_ms`. The response reaches the client, and an HTTP/3
+  client's own upload is stopped with `H3_NO_ERROR` once it has been written.
+  Only `H3_REQUEST_REJECTED` on the upload ends the request at once: no response
+  follows. The stop is noticed when the gateway next writes to the backend, so
+  while the client pauses its upload the response waits for the client's next
+  bytes. Full-duplex native gRPC reads the response independently of the upload
+  and does not wait.
 
 ### Interim (1xx) backend responses (issue #7828)
 
@@ -434,7 +466,7 @@ Two spec-legal signals can land on the response read path **after** the body is 
 
 When the stream FIN and the connection-level frame coalesce into the same UDP datagram (common with io_uring on Linux), `recv_data()` surfaces the close *before* h3 propagates `Ok(None)`. Without recovery this becomes a 502 plus an `is_h3_transport_error_class` capability downgrade — silently disabling H3 for the backend until the next 24 h refresh.
 
-`drain_h3_response_body` (`src/http3/client.rs`) handles this at the `recv_data` boundary in every buffered H3 response read site (`Http3ConnectionPool::do_request`, `Http3Client::request`, the buffered branch of `proxy_to_backend_http3`). When the error matches `is_h3_graceful_close` (typed `is_h3_no_error()` for `H3_NO_ERROR`, Display string for the `non_exhaustive` `RemoteClosing` variant) AND the body is `is_response_body_complete` (Content-Length exact match, or HEAD / 204 / 304 with empty body — RFC 9110 §6.4.1, §15.3.5, §15.4.5), the loop breaks normally and returns the buffered body. Stream-level resets (`StreamError::RemoteTerminate { code: H3_NO_ERROR }`) are intentionally NOT recovered — a stream reset means the server aborted *this stream*, which doesn't tell us the response was complete.
+`drain_h3_response_body` (`src/http3/client.rs`) handles this at the `recv_data` boundary in every buffered H3 response read site (`Http3ConnectionPool::do_request`, `Http3Client::request`, the buffered branch of `proxy_to_backend_http3`). When the error matches `is_h3_graceful_close` (typed `is_h3_no_error()` for `H3_NO_ERROR`, the `RemoteClosing` variant for `GOAWAY`) AND the body is `is_response_body_complete` (Content-Length exact match, or HEAD / 204 / 304 with empty body — RFC 9110 §6.4.1, §15.3.5, §15.4.5), the loop breaks normally and returns the buffered body. Stream-level resets (`StreamError::RemoteTerminate { code: H3_NO_ERROR }`) are intentionally NOT recovered — a stream reset means the server aborted *this stream*, which doesn't tell us the response was complete.
 
 The two H3 streaming forwarders in `http3/server.rs` (`handle_h3_request`, `proxy_to_backend_h3_streaming`) apply the same predicates inline. Both count received bytes unconditionally, so the `received == content_length` completeness check still works when `FERRUM_MAX_RESPONSE_BODY_SIZE_BYTES=0` disables the size limit.
 
@@ -474,7 +506,8 @@ drops the connection from the pool only when the failure is connection-level:
 - the QUIC connection has closed (the backend's `CONNECTION_CLOSE`, a QUIC
   transport or HTTP/3 connection error, an idle timeout, or a local close);
 - the backend closed it gracefully (`GOAWAY` / `H3_NO_ERROR`), so it takes no
-  new streams;
+  new streams (the next lookup drops such a connection even without a failed
+  request; see [below](#a-draining-backend-connection-goaway));
 - a new request stream could not be opened on it because the connection failed
   the open (a connection error, a `GOAWAY`, or a QUIC failure of the open).
   Eviction needs this positive evidence: no other pre-wire failure evicts.
@@ -498,8 +531,9 @@ policy decides whether it is retried):
   bytes have been offered and a stream reset `H3_INTERNAL_ERROR` once response
   DATA bytes have been offered — neutral for circuit breakers, passive health,
   capability caching, sticky-session rebinding, and retries), or a backend that
-  stops or resets the new request stream (for example with
-  `H3_REQUEST_REJECTED`) while its HEADERS are written;
+  stops or resets the new request stream while its HEADERS are written;
+- a request the backend rejected without processing it (`H3_REQUEST_REJECTED`),
+  whenever the rejection arrives;
 - a request the gateway could not build for the backend (for example a URI
   that does not parse);
 - a stream error after the request reached the backend (the backend reset that
@@ -522,8 +556,31 @@ while the old one kept serving its other streams (and, under a DestinationRule
 later dies is still evicted by the next request that finds it closed. An
 eviction removes only the connection the request failed on: if another request
 has already replaced it under the same pool key, the replacement stays. A pool
-lookup that finds a connection closed rechecks the entry before removing it for
-the same reason.
+lookup that finds a connection closed or draining rechecks the entry before
+removing it for the same reason.
+
+### A draining backend connection (`GOAWAY`)
+
+A backend that sends `GOAWAY` finishes the requests already open on the
+connection and takes no new one (RFC 9114 §5.2). `Http3PoolManager::is_healthy`
+therefore treats such a connection like a closed one: every pool lookup drops it
+and uses another connection of the backend, or opens a new one. Requests still
+open on it hold their own handle and finish normally; the connection closes after
+the last of them.
+
+Under a DestinationRule `connectionPool.tcp.maxConnections` cap the draining
+connection keeps its slot until it has closed, so the cap is never exceeded:
+
+- An idle draining connection closes as soon as its driver task runs. A new
+  connection the cap would refuse at that moment waits for the slot, for at most
+  50 ms after the pool dropped the draining one.
+- While requests are still open on it, a request whose own shard cannot be opened
+  is served on another live connection of the backend. When there is none, it is
+  refused with the usual `maxConnections` answer until the slot is free.
+
+A `GOAWAY` that arrives between the lookup and the start of the request is still
+possible. The open then fails before anything is sent, the connection is evicted,
+and the pool moves on to another connection as for any other failed open.
 
 ## Cross-protocol bridge
 
@@ -1880,12 +1937,12 @@ On elapse the resolver is dropped, and the drop is what reclaims the resource:
 `quinn::RecvStream::drop` issues `STOP_SENDING` and `quinn::SendStream::drop`
 issues `finish()`, releasing the QUIC stream slot, returning `MAX_STREAMS`
 credit, and freeing the partial decoder buffer. The wire signal is therefore
-quinn's `STOP_SENDING(0)` rather than `H3_REQUEST_INCOMPLETE`: h3's
-`FrameStream::reset` sits behind the `i-implement-a-third-party-backend-…`
-feature this build does not enable, so emitting the exact HTTP/3 code would need
-a new vendored patch. Reclaiming the resource is the goal; the code on the wire
-is not. The elapse is logged at `debug`, never `warn`/`error`, so an
-unauthenticated peer cannot drive higher-severity logging one stream at a time.
+quinn's `STOP_SENDING(0)` rather than `H3_REQUEST_INCOMPLETE`:
+`resolve_request()` consumes the resolver, so the timeout drops the stream with
+that future and nothing is left to reset with a chosen code. Reclaiming the
+resource is the goal; the code on the wire is not. The elapse is logged at
+`debug`, never `warn`/`error`, so an unauthenticated peer cannot drive
+higher-severity logging one stream at a time.
 
 ## Header size limits
 
