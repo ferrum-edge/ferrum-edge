@@ -2347,16 +2347,43 @@ async fn serve_upload_holding_origin(
     }
 }
 
+/// Read a response until the gateway closes the connection. Returns the
+/// response bytes and how long after the first response byte the gateway closed
+/// the connection (`None`: still open after `wait`).
+async fn read_response_until_close<R>(reader: &mut R, wait: Duration) -> (Vec<u8>, Option<Duration>)
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+
+    let mut response = Vec::new();
+    let mut first_byte_at = None;
+    let deadline = tokio::time::Instant::now() + wait;
+    let mut buf = [0u8; 4096];
+    loop {
+        match tokio::time::timeout_at(deadline, reader.read(&mut buf)).await {
+            Err(_) => return (response, None),
+            Ok(Ok(0)) | Ok(Err(_)) => {
+                let closed_after = first_byte_at
+                    .map(|at: Instant| at.elapsed())
+                    .unwrap_or_default();
+                return (response, Some(closed_after));
+            }
+            Ok(Ok(n)) => {
+                first_byte_at.get_or_insert_with(Instant::now);
+                response.extend_from_slice(&buf[..n]);
+            }
+        }
+    }
+}
+
 /// Send an upload that declares far more body than it sends, then stall.
-/// Returns the response bytes and how long after the first response byte the
-/// gateway closed the connection (`None`: still open after `wait`).
-async fn stalled_upload_exchange(
+/// Returns what [`read_response_until_close`] saw.
+pub(super) async fn stalled_upload_exchange(
     proxy_addr: &str,
     client_requests_close: bool,
     wait: Duration,
 ) -> (Vec<u8>, Option<Duration>) {
-    use tokio::io::AsyncReadExt;
-
     let mut stream = tokio::net::TcpStream::connect(proxy_addr)
         .await
         .expect("connect to the gateway");
@@ -2378,26 +2405,7 @@ async fn stalled_upload_exchange(
         .await
         .expect("write the first body bytes");
     // The client keeps its write side open and sends nothing more.
-
-    let mut response = Vec::new();
-    let mut first_byte_at = None;
-    let deadline = tokio::time::Instant::now() + wait;
-    let mut buf = [0u8; 4096];
-    loop {
-        match tokio::time::timeout_at(deadline, stream.read(&mut buf)).await {
-            Err(_) => return (response, None),
-            Ok(Ok(0)) | Ok(Err(_)) => {
-                let closed_after = first_byte_at
-                    .map(|at: Instant| at.elapsed())
-                    .unwrap_or_default();
-                return (response, Some(closed_after));
-            }
-            Ok(Ok(n)) => {
-                first_byte_at.get_or_insert_with(Instant::now);
-                response.extend_from_slice(&buf[..n]);
-            }
-        }
-    }
+    read_response_until_close(&mut stream, wait).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2475,10 +2483,10 @@ async fn h1_unpumped_stalled_upload_closes_the_client_connection_after_the_respo
 /// Read one HTTP/1.1 response with a `Content-Length` body. Returns the
 /// lower-cased head and body, or `None` if the connection closed or `wait`
 /// passed first.
-async fn read_one_content_length_response(
-    stream: &mut tokio::net::TcpStream,
-    wait: Duration,
-) -> Option<String> {
+async fn read_one_content_length_response<R>(stream: &mut R, wait: Duration) -> Option<String>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
     use tokio::io::AsyncReadExt;
 
     let deadline = tokio::time::Instant::now() + wait;
@@ -2565,6 +2573,171 @@ async fn h1_unpumped_complete_upload_keeps_the_connection_after_a_backend_timeou
             "request {attempt}: a fully read request keeps its connection: {head}"
         );
     }
+}
+
+// #8096: the same release with a TLS backend that stopped reading. The
+// backend connection cannot finish closing (`close_notify` has nowhere to go),
+// so its connection task keeps the request body for as long as the backend
+// keeps the socket open. The client connection must not wait for that.
+
+/// Far more than the socket buffers between the client and the backend hold.
+const UNREAD_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// A TLS HTTP/1.1 backend that reads the request head, writes `answer`, and
+/// then neither reads nor closes the connection.
+fn tls_origin_that_stops_reading(
+    listener: tokio::net::TcpListener,
+    answer: Option<&[u8]>,
+) -> ScriptedTlsBackend {
+    // Accepted sockets inherit this, so the upload backs up right away.
+    socket2::SockRef::from(&listener)
+        .set_recv_buffer_size(16 * 1024)
+        .expect("small backend receive buffer");
+    let ca = TestCa::new("scripted-tls-stopped-reader").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let mut builder = ScriptedTlsBackend::builder(
+        listener,
+        TlsConfig::new(cert, key).with_alpn(vec![b"http/1.1".to_vec()]),
+    )
+    .step(TcpStep::ReadUntil(b"\r\n\r\n".to_vec()));
+    if let Some(answer) = answer {
+        builder = builder.step(TcpStep::Write(answer.to_vec()));
+    }
+    builder
+        .step(TcpStep::Sleep(Duration::from_secs(120)))
+        .spawn()
+        .expect("spawn backend")
+}
+
+/// A gateway that forwards uploads to that backend without the upload pump.
+/// `max_request_body_bytes` picks the adapter: `0` only counts the upload.
+async fn spawn_unpumped_tls_upload_gateway(
+    backend_port: u16,
+    read_timeout_ms: u64,
+    max_request_body_bytes: usize,
+) -> GatewayHarness {
+    let yaml = file_mode_yaml_for_backend_with(
+        backend_port,
+        json!({
+            "backend_scheme": "https",
+            "backend_host": "127.0.0.1",
+            "backend_tls_verify_server_cert": false,
+            "pool_enable_http2": false,
+            "backend_read_timeout_ms": read_timeout_ms,
+            "backend_write_timeout_ms": 0,
+        }),
+    );
+    GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(false)
+        .env(
+            "FERRUM_MAX_REQUEST_BODY_SIZE_BYTES",
+            max_request_body_bytes.to_string(),
+        )
+        .spawn()
+        .await
+        .expect("spawn gateway")
+}
+
+/// Upload [`UNREAD_UPLOAD_BYTES`] on a new connection from a background task,
+/// so the caller can read the response while the upload is still blocked.
+async fn start_unread_upload(
+    harness: &GatewayHarness,
+) -> (
+    tokio::net::tcp::OwnedReadHalf,
+    tokio::task::JoinHandle<tokio::net::tcp::OwnedWriteHalf>,
+) {
+    let proxy_addr = harness.proxy_base_url().trim_start_matches("http://");
+    let (reader, mut writer) = tokio::net::TcpStream::connect(proxy_addr)
+        .await
+        .expect("connect to the gateway")
+        .into_split();
+    let upload = tokio::spawn(async move {
+        let head = format!(
+            "POST /api/upload HTTP/1.1\r\nHost: upload.test\r\n\
+             Content-Type: application/octet-stream\r\n\
+             Content-Length: {UNREAD_UPLOAD_BYTES}\r\n\r\n"
+        );
+        let chunk = vec![b'x'; 64 * 1024];
+        let mut open = writer.write_all(head.as_bytes()).await.is_ok();
+        let mut sent = 0;
+        while open && sent < UNREAD_UPLOAD_BYTES {
+            open = writer.write_all(&chunk).await.is_ok();
+            sent += chunk.len();
+        }
+        // Handed back rather than dropped, which would end the client's side.
+        writer
+    });
+    (reader, upload)
+}
+
+async fn h1_tls_backend_that_stops_reading_does_not_hold_the_client(max_request_body_bytes: usize) {
+    let case = format!("max_request_body_bytes={max_request_body_bytes}");
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let _backend = tls_origin_that_stops_reading(reservation.into_listener(), None);
+    let harness =
+        spawn_unpumped_tls_upload_gateway(backend_port, 2_000, max_request_body_bytes).await;
+
+    let (mut reader, upload) = start_unread_upload(&harness).await;
+    let (response, closed_after) =
+        read_response_until_close(&mut reader, Duration::from_secs(20)).await;
+    upload.abort();
+
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(
+        text.starts_with("http/1.1 504 "),
+        "{case}: a backend that stops reading the upload is the backend's timeout: {text}"
+    );
+    let head = text.split("\r\n\r\n").next().unwrap_or_default();
+    assert!(
+        head.lines().any(|line| line == "connection: close"),
+        "{case}: the response must announce the close: {head}"
+    );
+    let closed_after = closed_after.unwrap_or_else(|| {
+        panic!("{case}: the client connection stayed open behind the stuck backend connection")
+    });
+    assert!(
+        closed_after <= Duration::from_secs(5),
+        "{case}: the client connection must close promptly after the response, took {closed_after:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_tls_stopped_reader_releases_the_client_connection_of_a_counted_upload() {
+    h1_tls_backend_that_stops_reading_does_not_hold_the_client(0).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_tls_stopped_reader_releases_the_client_connection_of_a_size_limited_upload() {
+    h1_tls_backend_that_stops_reading_does_not_hold_the_client(4 * UNREAD_UPLOAD_BYTES).await;
+}
+
+// #8096 counterpart: releasing the upload must not cost the client a response
+// the backend did send. This one answers in full from the request head alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h1_tls_stopped_reader_still_delivers_a_complete_early_response() {
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let _backend = tls_origin_that_stops_reading(
+        reservation.into_listener(),
+        Some(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 5\r\n\
+              Connection: close\r\n\r\nearly",
+        ),
+    );
+    let harness = spawn_unpumped_tls_upload_gateway(backend_port, 5_000, 0).await;
+
+    let (mut reader, upload) = start_unread_upload(&harness).await;
+    let response = read_one_content_length_response(&mut reader, Duration::from_secs(15)).await;
+    upload.abort();
+
+    let response = response.expect("the backend's early response must reach the client");
+    assert!(response.starts_with("http/1.1 200 "), "{response}");
+    assert!(response.ends_with("\r\n\r\nearly"), "{response}");
 }
 
 // #4057: SSE headers + one event + stall. Headers are already committed, so

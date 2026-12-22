@@ -3050,7 +3050,8 @@ pub(crate) fn sanitize_peeked_request_trailers(
 ///
 /// Unauthenticated traffic keeps [`Direct`](UploadSource::Direct) — the client
 /// `Incoming` polled in place, exactly as before, with no task, channel, or
-/// extra allocation.
+/// extra allocation — or [`Unpumped`](UploadSource::Unpumped), the same poll in
+/// place over a body the dispatcher can release.
 ///
 /// An AUTHENTICATED streaming upload is moved into a gateway-owned pump task
 /// ([`Pumped`](UploadSource::Pumped), see `crate::proxy::upload_pump`) and the
@@ -3066,6 +3067,10 @@ pub(crate) fn sanitize_peeked_request_trailers(
 /// who owns the socket-side read, not what is authoritative.
 pub enum UploadSource {
     Direct(Incoming),
+    /// A client body polled in place, like `Direct`, but owned where the
+    /// dispatcher's release guard can drop it: a transport that gave up on the
+    /// request may keep this adapter without polling it again (issue #8096).
+    Unpumped(crate::proxy::upload_pump::UnpumpedClientBody),
     Pumped(crate::proxy::upload_pump::UploadPumpSource),
     /// Transient placeholder used only while a pump is being installed. Never
     /// observable by a consumer.
@@ -3159,6 +3164,7 @@ impl UploadSource {
                 let frame = std::task::ready!(http_body::Body::poll_frame(Pin::new(incoming), cx));
                 Poll::Ready(frame.map(|result| result.map_err(|e| Box::new(e) as BoxError)))
             }
+            UploadSource::Unpumped(client) => client.poll_frame(cx),
             UploadSource::Pumped(pump) => pump.poll_frame(cx),
             UploadSource::Exhausted => Poll::Ready(None),
         };
@@ -3182,6 +3188,7 @@ impl UploadSource {
     pub(crate) fn is_end_stream(&self) -> bool {
         match self {
             UploadSource::Direct(incoming) => http_body::Body::is_end_stream(incoming),
+            UploadSource::Unpumped(client) => client.is_end_stream(),
             UploadSource::Pumped(pump) => pump.is_end_stream(),
             UploadSource::Exhausted => true,
         }
@@ -3190,9 +3197,22 @@ impl UploadSource {
     pub(crate) fn size_hint(&self) -> http_body::SizeHint {
         match self {
             UploadSource::Direct(incoming) => http_body::Body::size_hint(incoming),
+            UploadSource::Unpumped(client) => client.size_hint(),
             UploadSource::Pumped(pump) => pump.size_hint(),
             UploadSource::Exhausted => http_body::SizeHint::with_exact(0),
         }
+    }
+
+    /// Move an unpumped client body into `wait`'s custody, so the dispatcher's
+    /// release drops it whatever the transport is doing (issue #8096). A no-op
+    /// for a pumped source, whose pump already owns the client body.
+    fn hold_for_release(&mut self, wait: &Arc<crate::proxy::upload_pump::UnpumpedUploadWait>) {
+        *self = match std::mem::replace(self, UploadSource::Exhausted) {
+            UploadSource::Direct(incoming) => UploadSource::Unpumped(
+                crate::proxy::upload_pump::UnpumpedClientBody::new(incoming, Arc::clone(wait)),
+            ),
+            other => other,
+        };
     }
 
     /// Move the client body into a gateway-owned pump, returning the join
@@ -3631,8 +3651,9 @@ impl SizeLimitedIncoming {
 
     /// Record, on every transport poll, whether the client's body had a frame
     /// ready, and why that body failed if it did
-    /// ([`crate::proxy::upload_pump::UnpumpedUploadWait`]). Only for an
-    /// adapter that no gateway-owned pump will feed: a pump keeps the same
+    /// ([`crate::proxy::upload_pump::UnpumpedUploadWait`]), and move the client
+    /// body into the wait's custody so the dispatcher can release it. Only for
+    /// an adapter that no gateway-owned pump will feed: a pump keeps the same
     /// evidence itself, and an adapter over a pumped source would report the
     /// bridge, not the client. The client's error itself is never retained.
     #[must_use]
@@ -3640,6 +3661,7 @@ impl SizeLimitedIncoming {
         mut self,
         wait: Arc<crate::proxy::upload_pump::UnpumpedUploadWait>,
     ) -> Self {
+        self.inner.hold_for_release(&wait);
         self.unpumped_wait = Some(wait);
         self
     }
@@ -3803,6 +3825,10 @@ pub(crate) fn direct_h2_uses_limit_adapter(
 /// evidence (`crate::proxy::upload_pump::UnpumpedUploadWait`): this arm has no pump,
 /// and the latch is the one per-request object it already shares with the
 /// dispatcher, so the evidence costs no extra allocation on this hot path.
+/// For the same reason it holds the client body until the transport first
+/// polls it: a request the backend has no stream capacity for sits in hyper's
+/// HTTP/2 client unpolled, and the dispatcher must still be able to drop its
+/// upload when it answers without the backend (issue #8096).
 pub struct DirectH2BytesLatch {
     done: std::sync::atomic::AtomicBool,
     notify: tokio::sync::Notify,
@@ -3824,7 +3850,8 @@ impl DirectH2BytesLatch {
         }
     }
 
-    /// The passthrough upload's client-upload stall and failure evidence.
+    /// The passthrough upload's client-upload stall and failure evidence, and
+    /// the client body until the transport's first poll.
     pub(crate) fn upload_wait(&self) -> &crate::proxy::upload_pump::UnpumpedUploadWait {
         &self.upload_wait
     }
@@ -3903,7 +3930,11 @@ where
 /// gRPC-message counting when those features are actually configured.
 pub enum DirectH2RequestBody {
     Passthrough {
-        inner: Incoming,
+        /// The client body once the transport polled it. `None` until then: it
+        /// waits in `latch`'s custody, where the dispatcher can release it while
+        /// the request is queued for a backend stream (issue #8096). The first
+        /// poll takes it out, so no later frame costs a lock.
+        inner: Option<Incoming>,
         cancel: Option<tokio::sync::oneshot::Receiver<()>>,
         /// Bytes polled out of the client body so far. A PLAIN counter, not an
         /// atomic: skipping the per-frame atomic is the whole point of this
@@ -3946,6 +3977,7 @@ impl Drop for DirectH2RequestBody {
         // body before end-of-stream, still has to account for what was
         // forwarded. The clean-EOS path has already published by this point.
         if let DirectH2RequestBody::Passthrough {
+            inner,
             seen,
             observed,
             published,
@@ -3953,6 +3985,11 @@ impl Drop for DirectH2RequestBody {
             ..
         } = self
         {
+            // Never polled: the client body must not outlive its transport
+            // handle in the latch, which the request log keeps for longer.
+            if inner.is_none() {
+                drop(latch.upload_wait().take_client_body());
+            }
             publish_passthrough_request_bytes(observed, *seen, published, latch);
         }
     }
@@ -3983,6 +4020,17 @@ impl http_body::Body for DirectH2RequestBody {
                         "request body forwarding cancelled after upload timeout".into(),
                     )));
                 }
+                if inner.is_none() {
+                    *inner = latch.upload_wait().take_client_body();
+                }
+                let Some(inner) = inner.as_mut() else {
+                    // The dispatcher answered the client and released this
+                    // upload before the backend had a stream for it.
+                    publish_passthrough_request_bytes(observed, *seen, published, latch);
+                    return Poll::Ready(Some(Err(
+                        crate::proxy::upload_pump::UNPUMPED_UPLOAD_RELEASED.into(),
+                    )));
+                };
                 // `Incoming` implements BOTH this module's `FrameSource` and
                 // `http_body::Body`, so the call must name the trait (E0034).
                 // `http_body::Body` is the one whose error converts into
@@ -4038,14 +4086,20 @@ impl http_body::Body for DirectH2RequestBody {
 
     fn is_end_stream(&self) -> bool {
         match self {
-            DirectH2RequestBody::Passthrough { inner, .. } => inner.is_end_stream(),
+            DirectH2RequestBody::Passthrough { inner, latch, .. } => match inner {
+                Some(incoming) => incoming.is_end_stream(),
+                None => latch.upload_wait().held_client_body_is_end_stream(),
+            },
             DirectH2RequestBody::Limited(limited) => limited.is_end_stream(),
         }
     }
 
     fn size_hint(&self) -> http_body::SizeHint {
         match self {
-            DirectH2RequestBody::Passthrough { inner, .. } => inner.size_hint(),
+            DirectH2RequestBody::Passthrough { inner, latch, .. } => match inner {
+                Some(incoming) => incoming.size_hint(),
+                None => latch.upload_wait().held_client_body_size_hint(),
+            },
             DirectH2RequestBody::Limited(limited) => limited.size_hint(),
         }
     }
@@ -4179,11 +4233,11 @@ impl http_body::Body for SizeLimitedIncoming {
             )));
         }
         // The dispatcher left this unpumped upload's backend attempt before the
-        // backend answered (issue #8062): drop the client body here, so the
-        // client's HTTP/1.1 connection stops waiting on it, and fail the
-        // transport body so the backend never sees the upload as complete.
-        // The polling task registers BEFORE the release is read, so a release
-        // that lands after the read still finds a waker to wake.
+        // backend answered (issue #8062). Its release already dropped the
+        // client body, so the client's HTTP/1.1 connection stops waiting on
+        // it; fail the transport body so the backend never sees the upload as
+        // complete. The polling task registers BEFORE the release is read, so a
+        // release that lands after the read still finds a waker to wake.
         if unpumped_upload_released(this.unpumped_wait.as_deref(), cx) {
             this.inner = UploadSource::Exhausted;
             this.signal_completion(RequestBodyOutcome::Abandoned);
@@ -4248,6 +4302,17 @@ impl http_body::Body for SizeLimitedIncoming {
                     this.signal_completion(RequestBodyOutcome::Completed);
                 }
                 Poll::Ready(Some(Ok(frame)))
+            }
+            // A release that landed after the check above took the body out
+            // from under this poll: the gateway's own doing, not a client fault.
+            Poll::Ready(Some(Err(e)))
+                if this
+                    .unpumped_wait
+                    .as_ref()
+                    .is_some_and(|wait| wait.client_body_released()) =>
+            {
+                this.signal_completion(RequestBodyOutcome::Abandoned);
+                Poll::Ready(Some(Err(e)))
             }
             Poll::Ready(Some(Err(e))) => {
                 if let Some(wait) = this.unpumped_wait.as_deref() {
@@ -4569,6 +4634,7 @@ impl CountingIncoming {
         mut self,
         wait: Arc<crate::proxy::upload_pump::UnpumpedUploadWait>,
     ) -> Self {
+        self.inner.hold_for_release(&wait);
         self.unpumped_wait = Some(wait);
         self
     }

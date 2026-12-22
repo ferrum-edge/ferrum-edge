@@ -157,13 +157,14 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::Frame;
+use hyper::body::Incoming;
 
 use crate::proxy::backend_send_queue::diagnostics as drain_diagnostics;
 use crate::proxy::backend_send_queue::{
@@ -430,19 +431,43 @@ const CLIENT_FAULT_MALFORMED: u8 = 2;
 /// relaxed load per poll and nothing else.
 ///
 /// It is also the unpumped upload's release lever (issue #8062). Without a
-/// pump nothing the gateway schedules owns the client body: the transport's
+/// pump nothing the gateway schedules polls the client body: the transport's
 /// connection task does, and hyper's HTTP/1.1 client task can stay parked on
 /// the client body (or on backend writability) after the dispatcher dropped
 /// the response future, because it is not polled again to notice the drop.
 /// The client's connection then stays open after the gateway already wrote its
 /// terminal response, since hyper's server keeps reading a request body that a
 /// live receiver still holds. [`Self::release_client_body`] marks the upload
-/// released and wakes the transport task; the adapter's next poll drops the
-/// client body and fails the transport body, which ends the backend request.
-/// Once the body is gone, hyper's server stops reading it and closes the
-/// HTTP/1.1 connection after the response (RFC 9112 §9.6).
+/// released, drops the client body, and wakes the transport task, whose next
+/// poll of the adapter fails the transport body and so ends the backend
+/// request. Once the body is gone, hyper's server stops reading it and closes
+/// the HTTP/1.1 connection after the response (RFC 9112 §9.6).
 ///
-/// And it is where the upload's typed failure lands (issue #6776): the one
+/// # Custody of the client body (issue #8096)
+///
+/// The release drops the client body itself instead of asking the transport
+/// to, because a transport can own the adapter without ever polling it again:
+///
+/// * hyper's HTTP/1.1 dispatcher stops polling the request body once it is
+///   closing, but owns it until the connection's `poll_shutdown` finishes. On
+///   TLS that waits for `close_notify` to be written, so a backend that
+///   stopped reading holds it for as long as it keeps the connection open.
+/// * hyper's HTTP/2 client keeps a request the backend has no stream capacity
+///   for, body included and never polled, until a stream frees up; requests
+///   behind it wait in the connection's queue the same way.
+///
+/// So the body stays here, where the dispatcher can reach it, and the adapter
+/// holds only an [`UnpumpedClientBody`] handle that polls it in place. The
+/// lock is per request, held for one non-blocking call, and contended only by
+/// the single release. Direct HTTP/2's passthrough arm, which must add no
+/// lock per frame (issue #3942), takes the body out on its first poll
+/// ([`Self::take_client_body`]): from then on hyper's pipe task owns it, and
+/// that task ends as soon as the response future is dropped, whatever it is
+/// parked on.
+///
+/// # The upload's typed failure
+///
+/// This is also where the upload's typed failure lands (issue #6776): the one
 /// object every unpumped upload already shares with its dispatcher, so
 /// recording why the client body failed costs no allocation of its own.
 #[derive(Debug, Default)]
@@ -453,6 +478,8 @@ pub(crate) struct UnpumpedUploadWait {
     client_fault: ClientUploadFaultLatch,
     /// The task that last polled the adapter: the transport's connection task.
     transport: futures_util::task::AtomicWaker,
+    /// The client body, until it is released, taken, or its adapter is dropped.
+    client_body: Mutex<Option<Incoming>>,
 }
 
 impl UnpumpedUploadWait {
@@ -515,12 +542,15 @@ impl UnpumpedUploadWait {
     }
 
     /// The dispatcher gave up on this backend attempt before response headers
-    /// (issue #8062): stop forwarding the client body and wake the transport
-    /// so it drops it now rather than when the client or the backend next
-    /// moves. Idempotent.
-    pub(crate) fn release_client_body(&self) {
+    /// (issue #8062): stop forwarding the client body, drop it now if it is
+    /// still held here (issue #8096), and wake the transport so it ends the
+    /// backend request rather than waiting for the client or the backend to
+    /// move. Idempotent. Returns whether this call dropped the client body.
+    pub(crate) fn release_client_body(&self) -> bool {
         self.released.store(true, Ordering::Release);
+        let dropped = self.take_client_body().is_some();
         self.transport.wake();
+        dropped
     }
 
     /// Whether [`Self::release_client_body`] ran. Checked by the adapter
@@ -528,6 +558,89 @@ impl UnpumpedUploadWait {
     #[inline]
     pub(crate) fn client_body_released(&self) -> bool {
         self.released.load(Ordering::Acquire)
+    }
+
+    /// The custody slot. A poll of the client body that panicked leaves nothing
+    /// half-updated here, so a poisoned lock is still usable.
+    #[inline]
+    fn custody(&self) -> MutexGuard<'_, Option<Incoming>> {
+        self.client_body
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Keep the client body here, where [`Self::release_client_body`] can drop
+    /// it whatever the transport is doing (issue #8096).
+    pub(crate) fn hold_client_body(&self, body: Incoming) {
+        *self.custody() = Some(body);
+    }
+
+    /// Take the client body out of custody: `None` once it was released or
+    /// already taken. The body is returned, so it is never dropped under the
+    /// lock.
+    pub(crate) fn take_client_body(&self) -> Option<Incoming> {
+        self.custody().take()
+    }
+
+    /// `is_end_stream()` of a body still in custody. A body that left it
+    /// (released) never reads as ended: a transport asking must find an
+    /// unfinished upload, not a complete empty one.
+    pub(crate) fn held_client_body_is_end_stream(&self) -> bool {
+        self.custody()
+            .as_ref()
+            .is_some_and(http_body::Body::is_end_stream)
+    }
+
+    /// `size_hint()` of a body still in custody, unknown once it left.
+    pub(crate) fn held_client_body_size_hint(&self) -> http_body::SizeHint {
+        self.custody()
+            .as_ref()
+            .map(http_body::Body::size_hint)
+            .unwrap_or_default()
+    }
+}
+
+/// The transport's handle on an unpumped client body that stays in its
+/// `UnpumpedUploadWait`'s custody (issue #8096).
+///
+/// Every poll reaches the body in place; once the dispatcher released it, a
+/// poll fails so the backend never sees the upload as complete. Dropping the
+/// handle drops the body, exactly as an adapter that owned it did: the
+/// dispatcher keeps the wait itself alive for longer.
+pub struct UnpumpedClientBody {
+    wait: Arc<UnpumpedUploadWait>,
+}
+
+impl UnpumpedClientBody {
+    /// Move `body` into `wait`'s custody and return the transport's handle.
+    pub(crate) fn new(body: Incoming, wait: Arc<UnpumpedUploadWait>) -> Self {
+        wait.hold_client_body(body);
+        Self { wait }
+    }
+
+    pub(crate) fn poll_frame(
+        &mut self,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, BoxError>>> {
+        let mut custody = self.wait.custody();
+        let Some(body) = custody.as_mut() else {
+            return Poll::Ready(Some(Err(UNPUMPED_UPLOAD_RELEASED.into())));
+        };
+        http_body::Body::poll_frame(Pin::new(body), cx).map_err(|e| Box::new(e) as BoxError)
+    }
+
+    pub(crate) fn is_end_stream(&self) -> bool {
+        self.wait.held_client_body_is_end_stream()
+    }
+
+    pub(crate) fn size_hint(&self) -> http_body::SizeHint {
+        self.wait.held_client_body_size_hint()
+    }
+}
+
+impl Drop for UnpumpedClientBody {
+    fn drop(&mut self) {
+        drop(self.wait.take_client_body());
     }
 }
 
@@ -559,9 +672,11 @@ pub(crate) struct UnpumpedUploadRelease<'a> {
 enum ReleasedUpload {
     /// A `SizeLimitedIncoming` / `CountingIncoming` adapter's wait.
     Adapter(Arc<UnpumpedUploadWait>),
-    /// The direct-HTTP/2 passthrough arm's per-request latch. That arm resets
-    /// the upload through its own cancel channel; the guard only records the
-    /// release so the HTTP/1.1 frontend closes the connection.
+    /// The direct-HTTP/2 passthrough arm's per-request latch. Once hyper's pipe
+    /// polled the upload, that arm resets it through its own cancel channel and
+    /// the guard only records the release, so the HTTP/1.1 frontend closes the
+    /// connection. Before that (no stream capacity on the backend) the body is
+    /// still in the latch's custody and the guard drops it (issue #8096).
     DirectH2Passthrough(Arc<crate::proxy::body::DirectH2BytesLatch>),
 }
 
@@ -619,7 +734,16 @@ impl Drop for UnpumpedUploadRelease<'_> {
         if wait.client_body_ended() {
             return;
         }
-        wait.release_client_body();
+        let dropped_unread = wait.release_client_body();
+        if let ReleasedUpload::DirectH2Passthrough(latch) = &released
+            && dropped_unread
+        {
+            // hyper never polled this upload, so nothing was forwarded and
+            // nothing will be. Its transport handle can stay queued behind a
+            // saturated backend for as long as that lasts: publish now rather
+            // than hold the request's log entry until it is dropped.
+            latch.finish();
+        }
         if let Some(ctx) = self.ctx {
             ctx.note_client_upload_released();
         }

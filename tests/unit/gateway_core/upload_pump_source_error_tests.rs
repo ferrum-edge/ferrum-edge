@@ -9,13 +9,20 @@ use std::collections::VecDeque;
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http_body::Frame;
-use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use hyper::body::Incoming;
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
+
+use crate::proxy::body::{
+    CountingIncoming, DirectH2BytesLatch, DirectH2RequestBody, RequestBodyOutcome,
+    SizeLimitedIncoming,
+};
 
 use super::{BoxError, PUMP_CANCELLED, PUMP_SOURCE_ERROR, PUMP_SOURCE_RESET};
 use super::{ClientUploadFault, UnpumpedUploadWait};
@@ -1393,4 +1400,471 @@ fn a_release_after_the_first_registration_still_wakes_the_transport() {
     assert!(!wait.client_body_released());
     wait.release_client_body();
     assert_eq!(wakes.0.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// Issue #8096: the release must free the client body even when the transport
+// never polls it again. The client side here is a real hyper HTTP/1.1 server
+// (its connection only closes once nothing holds the request's `Incoming`), and
+// the backend side is a real hyper client whose peer is stuck.
+// ---------------------------------------------------------------------------
+
+const RELEASE_WAIT: Duration = Duration::from_secs(5);
+const DECLARED_UPLOAD_LEN: u64 = 1_000;
+const PARTIAL_UPLOAD: &[u8] = b"0123456789";
+
+/// An HTTP/1.1 client in the middle of an upload.
+struct UploadingClient {
+    io: tokio::io::DuplexStream,
+    /// Makes the frontend answer `504` with `Connection: close`.
+    answer: tokio::sync::oneshot::Sender<()>,
+}
+
+impl UploadingClient {
+    /// Start an upload that declares more body than it sends, and return the
+    /// frontend's view of that body.
+    async fn start() -> (Self, Incoming) {
+        let (mut io, server_io) = tokio::io::duplex(64 * 1024);
+        let (body_tx, mut body_rx) =
+            tokio::sync::mpsc::unbounded_channel::<(Incoming, tokio::sync::oneshot::Sender<()>)>();
+        tokio::spawn(async move {
+            let service = hyper::service::service_fn(move |request: hyper::Request<Incoming>| {
+                let (answer, answered) = tokio::sync::oneshot::channel();
+                let _ = body_tx.send((request.into_body(), answer));
+                async move {
+                    answered.await.map(|()| {
+                        hyper::Response::builder()
+                            .status(504)
+                            .header("connection", "close")
+                            .body(http_body_util::Empty::<Bytes>::new())
+                            .expect("gateway response")
+                    })
+                }
+            });
+            let _ = hyper::server::conn::http1::Builder::new()
+                .serve_connection(TokioIo::new(server_io), service)
+                .await;
+        });
+
+        let head = format!(
+            "POST /upload HTTP/1.1\r\nhost: upload.test\r\ncontent-length: {DECLARED_UPLOAD_LEN}\r\n\r\n"
+        );
+        io.write_all(head.as_bytes()).await.expect("request head");
+        io.write_all(PARTIAL_UPLOAD)
+            .await
+            .expect("first body bytes");
+        let (body, answer) = tokio::time::timeout(RELEASE_WAIT, body_rx.recv())
+            .await
+            .expect("the frontend dispatches the request")
+            .expect("frontend service");
+        (Self { io, answer }, body)
+    }
+
+    /// Answer the request and read until the frontend closes the connection.
+    /// Panics if it is still open after [`RELEASE_WAIT`].
+    async fn answer_and_read_to_close(self, case: &str) -> String {
+        let Self { mut io, answer } = self;
+        answer.send(()).expect("the frontend awaits its answer");
+        let mut response = Vec::new();
+        let closed = tokio::time::timeout(RELEASE_WAIT, io.read_to_end(&mut response)).await;
+        assert!(
+            closed.is_ok(),
+            "{case}: the client connection stayed open after its response: something still holds \
+             the released client body"
+        );
+        String::from_utf8_lossy(&response).into_owned()
+    }
+}
+
+/// A backend connection that can be written to but never finishes its shutdown:
+/// a TLS stream cannot flush `close_notify` to a peer that stopped reading.
+#[derive(Clone, Default)]
+struct UnfinishedShutdownIo {
+    shutdown_polled: Arc<AtomicBool>,
+}
+
+impl AsyncRead for UnfinishedShutdownIo {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        _buf: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        Poll::Pending
+    }
+}
+
+impl AsyncWrite for UnfinishedShutdownIo {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        self.shutdown_polled.store(true, Ordering::Release);
+        Poll::Pending
+    }
+}
+
+fn size_limited_upload(body: Incoming) -> SizeLimitedIncoming {
+    SizeLimitedIncoming::new_with_counter(
+        body,
+        usize::MAX,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+    )
+}
+
+/// The direct-HTTP/2 passthrough arm over `latch`. `inner: None` is how the
+/// dispatcher builds it for a live upload: the body waits in the latch.
+fn passthrough_upload(
+    inner: Option<Incoming>,
+    latch: Arc<DirectH2BytesLatch>,
+) -> DirectH2RequestBody {
+    DirectH2RequestBody::Passthrough {
+        inner,
+        cancel: None,
+        seen: 0,
+        observed: Arc::new(AtomicU64::new(0)),
+        published: false,
+        latch,
+        require_end_stream: false,
+        trailer_credential_header_names: None,
+    }
+}
+
+async fn next_frame<B>(body: &mut B) -> Option<Result<Frame<Bytes>, BoxError>>
+where
+    B: http_body::Body<Data = Bytes, Error = BoxError> + Unpin,
+{
+    std::future::poll_fn(|cx| http_body::Body::poll_frame(Pin::new(&mut *body), cx)).await
+}
+
+/// The dispatcher gives up on an HTTP/1.1 backend connection that can then
+/// never finish closing: the client connection must not wait for it.
+async fn closing_h1_transport_does_not_hold_the_client_body<B>(
+    case: &str,
+    adapt: impl FnOnce(Incoming, Arc<super::UnpumpedUploadWait>) -> B,
+) where
+    B: http_body::Body<Data = Bytes, Error = BoxError> + Send + 'static,
+{
+    let (client, body) = UploadingClient::start().await;
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let ctx = upload_request_context();
+    let backend_io = UnfinishedShutdownIo::default();
+    let (mut sender, connection) =
+        hyper::client::conn::http1::handshake::<_, B>(TokioIo::new(backend_io.clone()))
+            .await
+            .expect("backend handshake");
+    let backend = tokio::spawn(connection);
+    let request = hyper::Request::post("/upload")
+        .header("host", "backend.test")
+        .body(adapt(body, Arc::clone(&wait)))
+        .expect("backend request");
+    let response = sender.send_request(request);
+    // The connection task forwarded what the client sent and waits for more.
+    tokio::time::timeout(RELEASE_WAIT, async {
+        while !wait.client_upload_stalled() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the backend connection polls the upload");
+
+    // The response-header bound fires: the dispatcher drops the response future
+    // and its guard, then the gateway answers the client itself.
+    let release = super::UnpumpedUploadRelease::arm(Some(&wait), Some(&ctx));
+    drop(response);
+    drop(release);
+    let answered = client.answer_and_read_to_close(case).await;
+    assert!(answered.starts_with("HTTP/1.1 504 "), "{case}: {answered}");
+    assert!(ctx.client_upload_released(), "{case}");
+
+    // The backend connection really is stuck in the state that used to hold the
+    // body: closing, and unable to finish.
+    tokio::time::timeout(RELEASE_WAIT, async {
+        while !backend_io.shutdown_polled.load(Ordering::Acquire) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the canceled backend connection starts its shutdown");
+    assert!(
+        !backend.is_finished(),
+        "{case}: the fixture must keep the backend connection's shutdown pending"
+    );
+    backend.abort();
+    drop(sender);
+}
+
+#[tokio::test]
+async fn a_closing_h1_transport_does_not_hold_a_size_limited_upload() {
+    closing_h1_transport_does_not_hold_the_client_body("size-limited", |body, wait| {
+        size_limited_upload(body).with_unpumped_upload_wait(wait)
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_closing_h1_transport_does_not_hold_a_counted_upload() {
+    closing_h1_transport_does_not_hold_the_client_body("counted", |body, wait| {
+        CountingIncoming::new_with_counter(body, Arc::new(AtomicU64::new(0)))
+            .with_unpumped_upload_wait(wait)
+    })
+    .await;
+}
+
+/// The dispatcher gives up on a request that hyper's HTTP/2 client still holds
+/// for a stream the backend has no capacity for.
+async fn upload_queued_for_a_stream_is_released(case: &str, size_limited: bool) {
+    let (client_io, server_io) = tokio::io::duplex(64 * 1024);
+    let (opened_tx, mut opened_rx) = tokio::sync::mpsc::unbounded_channel();
+    // One stream at a time; the first one is answered with headers and held.
+    let backend = tokio::spawn(async move {
+        let mut connection = h2::server::Builder::new()
+            .max_concurrent_streams(1)
+            .handshake::<_, Bytes>(server_io)
+            .await
+            .expect("backend handshake");
+        let mut held = Vec::new();
+        while let Some(Ok((request, mut respond))) = connection.accept().await {
+            let stream = respond
+                .send_response(hyper::Response::new(()), false)
+                .expect("backend response head");
+            let _ = opened_tx.send(());
+            held.push((request, respond, stream));
+        }
+    });
+    let (mut sender, connection) = hyper::client::conn::http2::Builder::new(TokioExecutor::new())
+        .timer(TokioTimer::new())
+        .handshake::<_, DirectH2RequestBody>(TokioIo::new(client_io))
+        .await
+        .expect("gateway handshake");
+    let driver = tokio::spawn(connection);
+    let upload_request = |body: DirectH2RequestBody| {
+        hyper::Request::post("http://backend.test/upload")
+            .body(body)
+            .expect("backend request")
+    };
+
+    // The first upload takes the only stream. Its response head arrives after
+    // the backend's SETTINGS, so the stream limit is in force from here on.
+    let (first_client, first_body) = UploadingClient::start().await;
+    let first = tokio::time::timeout(
+        RELEASE_WAIT,
+        sender.send_request(upload_request(passthrough_upload(
+            Some(first_body),
+            Arc::new(DirectH2BytesLatch::new()),
+        ))),
+    )
+    .await
+    .expect("the first request gets a stream")
+    .expect("the first response head");
+    assert!(opened_rx.try_recv().is_ok(), "{case}: first stream");
+
+    let (client, body) = UploadingClient::start().await;
+    let latch = Arc::new(DirectH2BytesLatch::new());
+    let (queued, wait) = if size_limited {
+        let wait = Arc::new(super::UnpumpedUploadWait::default());
+        let limited = size_limited_upload(body).with_unpumped_upload_wait(Arc::clone(&wait));
+        (DirectH2RequestBody::Limited(Box::new(limited)), Some(wait))
+    } else {
+        latch.upload_wait().hold_client_body(body);
+        (passthrough_upload(None, Arc::clone(&latch)), None)
+    };
+    let passthrough = (!size_limited).then_some(&latch);
+    let mut response = Box::pin(sender.send_request(upload_request(queued)));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), response.as_mut())
+            .await
+            .is_err(),
+        "{case}: a request without a stream has no response"
+    );
+
+    let ctx = upload_request_context();
+    let release =
+        super::UnpumpedUploadRelease::arm_direct_h2(wait.as_ref(), passthrough, Some(&ctx));
+    drop(response);
+    drop(release);
+    let answered = client.answer_and_read_to_close(case).await;
+    assert!(answered.starts_with("HTTP/1.1 504 "), "{case}: {answered}");
+    assert!(ctx.client_upload_released(), "{case}");
+    if !size_limited {
+        assert!(
+            latch.is_done(),
+            "{case}: the request's log entry must not wait for a backend stream"
+        );
+    }
+
+    // Freed while the backend still had no capacity, not because it got some.
+    assert!(
+        opened_rx.try_recv().is_err(),
+        "{case}: the second request must still be waiting for a stream"
+    );
+    assert!(!driver.is_finished() && !backend.is_finished(), "{case}");
+    drop(first);
+    drop(first_client);
+    driver.abort();
+    backend.abort();
+}
+
+#[tokio::test]
+async fn a_passthrough_upload_queued_for_a_stream_is_released() {
+    upload_queued_for_a_stream_is_released("passthrough", false).await;
+}
+
+#[tokio::test]
+async fn a_size_limited_upload_queued_for_a_stream_is_released() {
+    upload_queued_for_a_stream_is_released("size-limited", true).await;
+}
+
+/// The first poll moves a passthrough upload to the transport: no later frame
+/// takes the lock (issue #3942), and a release then leaves the reset to the
+/// arm's own cancel channel and hyper's pipe.
+#[tokio::test]
+async fn a_polled_passthrough_upload_belongs_to_the_transport() {
+    let (client, body) = UploadingClient::start().await;
+    let latch = Arc::new(DirectH2BytesLatch::new());
+    latch.upload_wait().hold_client_body(body);
+    let mut transport = passthrough_upload(None, Arc::clone(&latch));
+    // hyper reads both before the first poll to frame the request.
+    assert!(!http_body::Body::is_end_stream(&transport));
+    assert_eq!(
+        http_body::Body::size_hint(&transport).exact(),
+        Some(DECLARED_UPLOAD_LEN)
+    );
+
+    let frame = next_frame(&mut transport)
+        .await
+        .expect("a client frame")
+        .expect("client DATA");
+    assert_eq!(
+        frame.into_data().ok(),
+        Some(Bytes::from_static(PARTIAL_UPLOAD))
+    );
+    assert!(latch.upload_wait().take_client_body().is_none());
+    assert!(
+        !latch.upload_wait().release_client_body(),
+        "the release has nothing to drop once the transport owns the body"
+    );
+    assert!(
+        !latch.is_done(),
+        "forwarded bytes are published by the transport, not by the release"
+    );
+    drop(transport);
+    assert!(latch.is_done());
+    drop(client);
+}
+
+/// A transport that does poll a released upload gets an error, never a clean
+/// end, so the backend cannot take the truncated upload for a complete one.
+#[tokio::test]
+async fn a_released_upload_never_reads_as_complete() {
+    let (_client, body) = UploadingClient::start().await;
+    let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
+    let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
+    let fault = Arc::new(super::ClientUploadFaultLatch::default());
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let mut limited = SizeLimitedIncoming::new_with_counter_and_completion(
+        body,
+        usize::MAX,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AtomicU64::new(0)),
+        completion_tx,
+        cancel_rx,
+    )
+    .with_client_fault_latch(Arc::clone(&fault))
+    .with_unpumped_upload_wait(Arc::clone(&wait));
+    assert_eq!(
+        http_body::Body::size_hint(&limited).exact(),
+        Some(DECLARED_UPLOAD_LEN)
+    );
+    assert!(
+        wait.release_client_body(),
+        "the release drops the held body"
+    );
+    assert!(!http_body::Body::is_end_stream(&limited));
+    let error = next_frame(&mut limited)
+        .await
+        .expect("not a clean end")
+        .expect_err("not a frame");
+    assert_eq!(error.to_string(), super::UNPUMPED_UPLOAD_RELEASED);
+    assert_eq!(
+        completion_rx.await.ok(),
+        Some(RequestBodyOutcome::Abandoned)
+    );
+    assert!(
+        fault.observed().is_none(),
+        "the gateway's own release is not a client fault"
+    );
+
+    // The same for a release that lands between the adapter's own check and its
+    // poll of the client body.
+    let (_client, body) = UploadingClient::start().await;
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let mut handle = super::UnpumpedClientBody::new(body, Arc::clone(&wait));
+    assert!(wait.release_client_body());
+    assert!(!handle.is_end_stream());
+    let polled = std::future::poll_fn(|cx| handle.poll_frame(cx)).await;
+    assert!(matches!(polled, Some(Err(_))));
+
+    // And for the passthrough arm, released before its first poll.
+    let (_client, body) = UploadingClient::start().await;
+    let latch = Arc::new(DirectH2BytesLatch::new());
+    latch.upload_wait().hold_client_body(body);
+    let mut passthrough = passthrough_upload(None, Arc::clone(&latch));
+    assert!(latch.upload_wait().release_client_body());
+    assert!(!http_body::Body::is_end_stream(&passthrough));
+    assert!(matches!(next_frame(&mut passthrough).await, Some(Err(_))));
+}
+
+/// The dispatcher and the request log keep the wait (or latch) for longer than
+/// the transport keeps its body: the client body must go with the latter.
+#[tokio::test]
+async fn dropping_the_transport_body_drops_the_client_body() {
+    let (_client, body) = UploadingClient::start().await;
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    drop(size_limited_upload(body).with_unpumped_upload_wait(Arc::clone(&wait)));
+    assert!(wait.take_client_body().is_none());
+
+    let (_client, body) = UploadingClient::start().await;
+    let latch = Arc::new(DirectH2BytesLatch::new());
+    latch.upload_wait().hold_client_body(body);
+    drop(passthrough_upload(None, Arc::clone(&latch)));
+    assert!(latch.upload_wait().take_client_body().is_none());
+    assert!(latch.is_done());
+}
+
+/// Full duplex: once the backend answered, the guard leaves the upload alone
+/// and the rest of it still flows.
+#[tokio::test]
+async fn a_backend_response_keeps_a_held_upload_flowing() {
+    let (mut client, body) = UploadingClient::start().await;
+    let wait = Arc::new(super::UnpumpedUploadWait::default());
+    let mut upload = size_limited_upload(body).with_unpumped_upload_wait(Arc::clone(&wait));
+    let mut release = super::UnpumpedUploadRelease::arm(Some(&wait), None);
+    let first = next_frame(&mut upload)
+        .await
+        .expect("a client frame")
+        .expect("client DATA");
+    assert_eq!(
+        first.into_data().ok(),
+        Some(Bytes::from_static(PARTIAL_UPLOAD))
+    );
+    release.defuse();
+    drop(release);
+
+    client.io.write_all(b"more").await.expect("more body bytes");
+    let second = tokio::time::timeout(RELEASE_WAIT, next_frame(&mut upload))
+        .await
+        .expect("the upload keeps flowing")
+        .expect("a client frame")
+        .expect("client DATA");
+    assert_eq!(second.into_data().ok(), Some(Bytes::from_static(b"more")));
 }
