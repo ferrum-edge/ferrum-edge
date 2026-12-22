@@ -2346,6 +2346,7 @@ jobs:
             filters: |
               functional_ai_stream_router_boundary_test
               functional_allowed_methods_logging_test
+              functional_backend_protocol_mismatch_test
               functional_body_size_limits_test
               functional_chunked_response_size_limits_test
               functional_consumer_assertion_namespace_test

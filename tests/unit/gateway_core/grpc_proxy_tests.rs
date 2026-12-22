@@ -618,8 +618,8 @@ fn h2c_settings_observer_preserves_vectored_writes() {
     );
 
     assert!(
-        source.contains("fn initial_settings_header_is_well_formed(&self)")
-            && source.contains("self.first_frame_header[4] & 0x1 == 0")
+        source.contains("is_initial_settings_header(&self.first_frame_header)")
+            && source.contains("header[4] & 0x1 == 0")
             && source.contains("stream_id == 0")
             && source.contains("payload_len <= DEFAULT_MAX_FRAME_SIZE")
             && source.contains("payload_len % 6 == 0"),
@@ -690,11 +690,11 @@ fn nested_hbone_grpc_transport_awaits_the_destination_apps_h2c_preface() {
          HTTP/2 connection preface"
     );
     assert_eq!(
-        body.matches("GrpcBackendUnavailableKind::H2cHandshake")
+        body.matches("h2c_establishment_failure_kind(&settings_received, &foreign_answer)")
             .count(),
         2,
         "both the client-side handshake failure and the peer-preface failure must \
-         classify as an h2c handshake failure, never as an outer TLS/mesh failure"
+         classify as a nested h2c failure, never as an outer TLS/mesh failure"
     );
 }
 

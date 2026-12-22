@@ -695,6 +695,18 @@ fn test_grpc_kind_is_connect_class_partitions_correctly() {
         !K::BackendRequest.is_connect_class(),
         "BackendRequest is post-handshake — must not be a connect-class kind"
     );
+    // Pre-wire, but the same target would answer the same way: the retry loops
+    // handle these through `is_protocol_mismatch`, never as a connect failure.
+    for kind in [K::ProtocolMismatch, K::ProtocolUnproven] {
+        assert!(!kind.is_connect_class(), "{kind:?}");
+        let error = GrpcProxyError::backend_unavailable(kind, "mismatch".into());
+        assert!(error.is_protocol_mismatch(), "{kind:?}");
+        assert_eq!(
+            classify_grpc_proxy_error(&error),
+            ErrorClass::DispatchPolicyRejected,
+            "{kind:?} must be neutral to backend health"
+        );
+    }
 }
 
 #[test]
@@ -723,6 +735,8 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
         K::DispatchCanceled,
         K::ProtocolNack,
         K::MaxConnections,
+        K::ProtocolMismatch,
+        K::ProtocolUnproven,
     ];
     // Compile-time exhaustiveness: if a new variant is added, this match
     // forces an update before tests can compile.
@@ -738,7 +752,9 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
             | K::DispatchCanceled
             | K::ProtocolNack
             | K::TrustWithdrawn
-            | K::MaxConnections => (),
+            | K::MaxConnections
+            | K::ProtocolMismatch
+            | K::ProtocolUnproven => (),
         };
         let err = GrpcProxyError::backend_unavailable(kind, format!("{kind:?} test"));
         let class = classify_grpc_proxy_error(&err);
@@ -3281,15 +3297,24 @@ fn test_http_family_dispatch_sites_use_shared_timeout_mapper() {
     // shared mapper so a future edit cannot reintroduce a one-off status.
     let proxy = include_str!("../../../src/proxy/mod.rs");
     assert!(
-        proxy.contains("http_backend_dispatch_error_response(error_class, resolved_ip.clone())"),
+        proxy.contains(
+            "protocol_mismatch::http_dispatch_error_response(&e, error_class, resolved_ip.clone())"
+        ),
         "reqwest dispatch error arms must build the client response via the shared mapper"
     );
     assert_eq!(
         proxy
-            .matches("http_backend_dispatch_error_response(error_class, resolved_ip.clone())")
+            .matches(
+                "protocol_mismatch::http_dispatch_error_response(&e, error_class, resolved_ip.clone())"
+            )
             .count(),
         2,
         "initial and retry reqwest send failures must both use the shared mapper"
+    );
+    let mismatch = include_str!("../../../src/proxy/protocol_mismatch.rs");
+    assert!(
+        mismatch.contains("super::http_backend_dispatch_error_response(error_class, resolved_ip)"),
+        "the dispatch-error helper must fall through to the shared mapper"
     );
     let cross = include_str!("../../../src/http3/cross_protocol.rs");
     assert!(

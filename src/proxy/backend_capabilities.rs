@@ -10,6 +10,7 @@ use std::cell::RefCell;
 use std::fmt::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use tokio::sync::Notify;
 
 use crate::config::types::{BackendScheme, Proxy, UpstreamTarget};
@@ -120,6 +121,49 @@ impl Default for GrpcTransportCapabilities {
         }
     }
 }
+
+/// The HTTP/2 transport a gRPC dial used, naming the
+/// [`GrpcTransportCapabilities`] verdict it is evidence for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GrpcTransport {
+    /// HTTP/2 negotiated through ALPN on TLS.
+    H2Tls,
+    /// Cleartext HTTP/2 with prior knowledge.
+    H2c,
+}
+
+impl GrpcTransportCapabilities {
+    #[inline]
+    pub fn verdict(&self, transport: GrpcTransport) -> ProtocolSupport {
+        match transport {
+            GrpcTransport::H2Tls => self.h2_tls,
+            GrpcTransport::H2c => self.h2c,
+        }
+    }
+
+    fn set_verdict(&mut self, transport: GrpcTransport, verdict: ProtocolSupport) {
+        match transport {
+            GrpcTransport::H2Tls => self.h2_tls = verdict,
+            GrpcTransport::H2c => self.h2c = verdict,
+        }
+    }
+}
+
+/// How long a target proven to speak HTTP/2 stays accountable after it starts
+/// to answer gRPC dials in another protocol. Within this time each answer
+/// counts as a backend failure. After it, the target is taken to have changed
+/// protocol: the verdict becomes `Unsupported`, and gRPC requests fail for
+/// their own clients only.
+pub const GRPC_PROTOCOL_CHANGE_GRACE: Duration = Duration::from_secs(60);
+
+/// A first contradiction older than this no longer supports a downgrade: the
+/// answers were too far apart to show one lasting change, so the grace period
+/// starts again.
+pub const GRPC_PROTOCOL_CHANGE_WINDOW: Duration = Duration::from_secs(600);
+
+/// `last_probe_error` text of a request-path gRPC downgrade.
+const GRPC_TRANSPORT_DOWNGRADE_REASON: &str =
+    "gRPC HTTP/2 downgraded after the target kept answering in another protocol on request path";
 
 #[derive(Debug, Clone)]
 pub struct BackendCapabilityRecord {
@@ -462,12 +506,19 @@ fn mark_record_h2_tls_unsupported(record: &mut BackendCapabilityRecord) {
 #[derive(Debug)]
 pub struct BackendCapabilityRegistry {
     entries: DashMap<String, Arc<BackendCapabilityRecord>>,
+    /// When a target whose gRPC verdict is `Supported` first answered a gRPC
+    /// dial in another protocol, and has not completed one since. See
+    /// [`Self::grpc_protocol_change_is_charged`]. Kept out of the record so an
+    /// observation that changes no verdict does not invalidate an in-flight
+    /// probe. Empty in normal operation.
+    grpc_contradictions: DashMap<String, Instant>,
 }
 
 impl Default for BackendCapabilityRegistry {
     fn default() -> Self {
         Self {
             entries: DashMap::new(),
+            grpc_contradictions: DashMap::new(),
         }
     }
 }
@@ -480,6 +531,7 @@ impl BackendCapabilityRegistry {
     pub fn with_shard_amount(shard_amount: usize) -> Self {
         Self {
             entries: DashMap::with_shard_amount(shard_amount),
+            grpc_contradictions: DashMap::new(),
         }
     }
 
@@ -726,8 +778,123 @@ impl BackendCapabilityRegistry {
         }
     }
 
+    /// Whether the target behind `key` is proven to speak `transport`.
+    ///
+    /// Cold path: read only after a gRPC dial failed. `false` for a target
+    /// that is recorded `Unsupported`, still `Unknown`, or not recorded yet.
+    pub fn grpc_transport_is_proven(&self, key: &str, transport: GrpcTransport) -> bool {
+        self.entries
+            .get(key)
+            .is_some_and(|entry| entry.grpc_transport.verdict(transport).is_supported())
+    }
+
+    /// Record that a gRPC request dial completed HTTP/2 with the target.
+    ///
+    /// Cold path: once per established gRPC connection. This is what lets a
+    /// target recover from an old `Unsupported` or `Unknown` verdict without
+    /// waiting for the next refresh. A vacant key stays vacant: inserting one
+    /// would make the target's first full probe lose its commit.
+    pub fn confirm_grpc_transport(&self, key: &str, transport: GrpcTransport) {
+        if !self.grpc_contradictions.is_empty() {
+            self.grpc_contradictions.remove(key);
+        }
+        if self.grpc_transport_is_proven(key, transport) {
+            return;
+        }
+        if let Some(mut entry) = self.entries.get_mut(key)
+            && !entry.grpc_transport.verdict(transport).is_supported()
+        {
+            let mut new_record = (**entry).clone();
+            new_record
+                .grpc_transport
+                .set_verdict(transport, ProtocolSupport::Supported);
+            new_record.last_probe_at_unix_secs = now_unix_secs();
+            if new_record.last_probe_error.as_deref() == Some(GRPC_TRANSPORT_DOWNGRADE_REASON) {
+                new_record.last_probe_error = None;
+            }
+            *entry = Arc::new(new_record);
+        }
+    }
+
+    /// Record that the target behind `key` answered a gRPC request dial in a
+    /// protocol other than HTTP/2, and return whether that is a backend
+    /// failure.
+    ///
+    /// Only a target proven to speak `transport` is charged, and only for
+    /// [`GRPC_PROTOCOL_CHANGE_GRACE`] after the first such answer. Then the
+    /// verdict is downgraded, so a backend that was replaced by one speaking
+    /// another protocol does not keep the circuit breaker open for clients
+    /// whose protocol it does speak. A completed dial clears the record.
+    ///
+    /// Cold path: once per failed gRPC dial.
+    pub fn grpc_protocol_change_is_charged(
+        &self,
+        key: &str,
+        transport: GrpcTransport,
+        now: Instant,
+    ) -> bool {
+        if !self.grpc_transport_is_proven(key, transport) {
+            return false;
+        }
+        {
+            let mut first = self
+                .grpc_contradictions
+                .entry(key.to_string())
+                .or_insert(now);
+            let age = now.saturating_duration_since(*first);
+            if age < GRPC_PROTOCOL_CHANGE_GRACE {
+                return true;
+            }
+            if age >= GRPC_PROTOCOL_CHANGE_WINDOW {
+                *first = now;
+                return true;
+            }
+        }
+        self.grpc_contradictions.remove(key);
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            let mut new_record = (**entry).clone();
+            new_record
+                .grpc_transport
+                .set_verdict(transport, ProtocolSupport::Unsupported);
+            new_record.last_probe_at_unix_secs = now_unix_secs();
+            new_record.last_probe_error = Some(GRPC_TRANSPORT_DOWNGRADE_REASON.to_string());
+            *entry = Arc::new(new_record);
+        }
+        false
+    }
+
+    /// Forget an HTTP/2-over-TLS `Unsupported` verdict that the target has
+    /// just contradicted by refusing a TLS handshake that offered only
+    /// HTTP/1.1. The next request then offers both protocols again instead of
+    /// repeating a handshake the target refuses until the next refresh.
+    pub fn forget_h2_tls_unsupported(&self, proxy: &Proxy, target: Option<&UpstreamTarget>) {
+        let key = capability_key_for_proxy_target(proxy, target);
+        if let Some(mut entry) = self.entries.get_mut(&key)
+            && matches!(entry.plain_http.h2_tls, ProtocolSupport::Unsupported)
+        {
+            let mut new_record = (**entry).clone();
+            new_record.plain_http.h2_tls = ProtocolSupport::Unknown;
+            new_record.plain_http.h1 = ProtocolSupport::Unknown;
+            if matches!(
+                new_record.grpc_transport.h2_tls,
+                ProtocolSupport::Unsupported
+            ) {
+                new_record.grpc_transport.h2_tls = ProtocolSupport::Unknown;
+            }
+            new_record.last_probe_at_unix_secs = now_unix_secs();
+            new_record.last_probe_error = Some(
+                "HTTP/1.1-only verdict dropped after the target refused ALPN http/1.1 on request \
+                 path"
+                    .to_string(),
+            );
+            *entry = Arc::new(new_record);
+        }
+    }
+
     pub fn retain_keys(&self, active_keys: &std::collections::HashSet<String>) {
         self.entries.retain(|key, _| active_keys.contains(key));
+        self.grpc_contradictions
+            .retain(|key, _| active_keys.contains(key));
     }
 
     /// Snapshot of every registry entry as `(key, record)` pairs.

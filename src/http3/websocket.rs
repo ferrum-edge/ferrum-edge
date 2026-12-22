@@ -1350,6 +1350,10 @@ pub(crate) async fn handle_h3_websocket(
                 // handshake timeout is 504 (#6770), everything else 502.
                 let (ws_failure_status, ws_failure_body) =
                     crate::proxy::websocket_backend_failure_status_and_body(ws_error_class);
+                let ws_failure_body = crate::proxy::protocol_mismatch::websocket_failure_body(
+                    e.as_ref(),
+                    ws_failure_body,
+                );
                 // A backend that answered the upgrade with its own 3xx-5xx
                 // (GHSA-7x2j-3389-2h35) is relayed with its real status, and
                 // every outcome below is charged with that status and no error

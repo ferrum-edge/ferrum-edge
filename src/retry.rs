@@ -713,6 +713,14 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
                 // disagreed with `is_connect_class` and broke the
                 // single-classifier-boundary invariant.)
                 GrpcBackendUnavailableKind::H2cHandshake => ErrorClass::ConnectionRefused,
+                // The target is not proven to speak HTTP/2, which only this
+                // request's content type asked for. The failure belongs to the
+                // request, not to the target, so it takes the class that is
+                // backend-health neutral and never retried on the same target.
+                GrpcBackendUnavailableKind::ProtocolMismatch
+                | GrpcBackendUnavailableKind::ProtocolUnproven => {
+                    ErrorClass::DispatchPolicyRejected
+                }
                 GrpcBackendUnavailableKind::DnsResolution
                 | GrpcBackendUnavailableKind::InvalidServerName => ErrorClass::DnsLookupError,
                 GrpcBackendUnavailableKind::Connect => ErrorClass::ConnectionRefused,
@@ -1490,6 +1498,12 @@ fn classify_boxed_with_phase(
     // non-retryable, backend-health-neutral dispatch class, read from the typed
     // `dns::EgressPolicyDenied` marker and never from error text (issue #7811).
     if crate::dns::error_chain_is_egress_policy_denial(plain) {
+        return ErrorClass::DispatchPolicyRejected;
+    }
+    // A plaintext WebSocket dial that an HTTP/2-only backend answered. The
+    // backend is healthy and the request asked for a protocol it does not
+    // speak, so the failure belongs to the request.
+    if crate::proxy::protocol_mismatch::is_http2_only_backend(plain) {
         return ErrorClass::DispatchPolicyRejected;
     }
     if let Some(class) = classify_typed_chain(Some(e), phase_is_connect) {

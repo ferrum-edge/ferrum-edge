@@ -13,6 +13,7 @@ mod backend_dispatch_tests;
 mod backend_egress_attestation_tests;
 mod backend_handoff_auth_lifetime_tests;
 mod backend_pending_limit_scope_tests;
+mod backend_protocol_mismatch_tests;
 mod backend_request_strip_folding_tests;
 mod backend_reqwest_no_proxy_tests;
 mod backend_send_queue_tests;
@@ -105,6 +106,7 @@ mod grpc_auth_iss_claim_tests;
 mod grpc_capability_probe_log_tests;
 mod grpc_proxy_tests;
 mod gso_batch_buf_tests;
+mod h1_client_http2_server_preface_tests;
 mod h1_closing_dispatcher_tests;
 #[cfg(feature = "bench-h1-profile")]
 mod h1_profile_tests;

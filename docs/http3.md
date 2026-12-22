@@ -580,8 +580,8 @@ admitted only once the app's **own** HTTP/2 connection preface — a complete,
 structurally valid initial SETTINGS frame — has been observed. This is the same
 admission the direct-dial h2c gRPC pool applies, and it gives the two failure
 shapes their honest classifications: an app that answers the nested preface with
-something other than HTTP/2 is a distinct h2c-handshake failure (not an outer
-TLS/mesh failure), and a relayed app that accepts TCP but never sends settings
+something other than HTTP/2 is a protocol mismatch (not an outer TLS/mesh
+failure, and not charged to a target that is not proven to speak h2c), and a relayed app that accepts TCP but never sends settings
 cannot retain the RPC indefinitely when the client supplied no `grpc-timeout` —
 it is refused by that connect budget. The outer HBONE hop is SVID-authenticated,
 while the nested application connection is h2c and carries `:scheme: http`; the

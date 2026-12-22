@@ -37,6 +37,31 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
+/// Length of an HTTP/2 frame header.
+pub(crate) const SETTINGS_FRAME_HEADER_LEN: usize = 9;
+
+/// Whether `header` is the frame header of a peer's initial SETTINGS frame: not
+/// an acknowledgement, on stream 0, a whole number of settings long and within
+/// the default maximum frame size.
+pub(crate) fn is_initial_settings_header(header: &[u8; SETTINGS_FRAME_HEADER_LEN]) -> bool {
+    let payload_len = frame_payload_len(header);
+    let stream_id = u32::from_be_bytes([header[5], header[6], header[7], header[8]]) & 0x7fff_ffff;
+
+    header[3] == 0x4
+        && header[4] & 0x1 == 0
+        && stream_id == 0
+        && payload_len <= DEFAULT_MAX_FRAME_SIZE
+        && payload_len % 6 == 0
+}
+
+fn frame_payload_len(header: &[u8; SETTINGS_FRAME_HEADER_LEN]) -> usize {
+    (usize::from(header[0]) << 16) | (usize::from(header[1]) << 8) | usize::from(header[2])
+}
+
+/// The largest frame an HTTP/2 peer may send before SETTINGS raise the limit
+/// (RFC 9113 §4.2).
+const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
+
 /// Observes the first server frame without interfering with hyper's parser.
 /// HTTP/2 requires a structurally valid initial SETTINGS frame, so completing
 /// one and giving Hyper a final validation poll proves the peer preface even
@@ -44,7 +69,9 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 pub(crate) struct H2cPrefaceIo<T> {
     inner: T,
     settings_received: Arc<AtomicBool>,
-    first_frame_header: [u8; 9],
+    /// Set when the peer's first bytes cannot be an HTTP/2 frame at all.
+    foreign_answer: Option<Arc<AtomicBool>>,
+    first_frame_header: [u8; SETTINGS_FRAME_HEADER_LEN],
     header_len: usize,
     frame_remaining: Option<usize>,
 }
@@ -54,10 +81,20 @@ impl<T> H2cPrefaceIo<T> {
         Self {
             inner,
             settings_received,
-            first_frame_header: [0; 9],
+            foreign_answer: None,
+            first_frame_header: [0; SETTINGS_FRAME_HEADER_LEN],
             header_len: 0,
             frame_remaining: None,
         }
+    }
+
+    /// Also report a peer that answers in another protocol. The flag is set
+    /// when the first nine bytes declare a frame longer than HTTP/2 allows
+    /// before SETTINGS are exchanged: an HTTP/1 status line, a TLS alert and
+    /// any other text protocol do, and no HTTP/2 server preface can.
+    pub(crate) fn with_foreign_answer(mut self, foreign_answer: Arc<AtomicBool>) -> Self {
+        self.foreign_answer = Some(foreign_answer);
+        self
     }
 
     fn observe(&mut self, mut bytes: &[u8]) {
@@ -73,10 +110,13 @@ impl<T> H2cPrefaceIo<T> {
             self.header_len += copied;
             bytes = &bytes[copied..];
             if self.header_len == self.first_frame_header.len() {
-                let payload_len = (usize::from(self.first_frame_header[0]) << 16)
-                    | (usize::from(self.first_frame_header[1]) << 8)
-                    | usize::from(self.first_frame_header[2]);
+                let payload_len = frame_payload_len(&self.first_frame_header);
                 self.frame_remaining = Some(payload_len);
+                if payload_len > DEFAULT_MAX_FRAME_SIZE
+                    && let Some(foreign_answer) = &self.foreign_answer
+                {
+                    foreign_answer.store(true, Ordering::Release);
+                }
             }
         }
         if let Some(remaining) = self.frame_remaining.as_mut() {
@@ -93,23 +133,7 @@ impl<T> H2cPrefaceIo<T> {
     /// frame from winning the readiness race before Hyper surfaces its protocol
     /// error.
     fn initial_settings_header_is_well_formed(&self) -> bool {
-        const DEFAULT_MAX_FRAME_SIZE: usize = 16_384;
-
-        let payload_len = (usize::from(self.first_frame_header[0]) << 16)
-            | (usize::from(self.first_frame_header[1]) << 8)
-            | usize::from(self.first_frame_header[2]);
-        let stream_id = u32::from_be_bytes([
-            self.first_frame_header[5],
-            self.first_frame_header[6],
-            self.first_frame_header[7],
-            self.first_frame_header[8],
-        ]) & 0x7fff_ffff;
-
-        self.first_frame_header[3] == 0x4
-            && self.first_frame_header[4] & 0x1 == 0
-            && stream_id == 0
-            && payload_len <= DEFAULT_MAX_FRAME_SIZE
-            && payload_len % 6 == 0
+        is_initial_settings_header(&self.first_frame_header)
     }
 }
 

@@ -1191,6 +1191,12 @@ pub struct HboneConnectionPool {
     /// [`HboneConnectionPool::attach_backend_conn_limit`]. Unset for focused
     /// tests and standalone callers, in which case no cap is enforced.
     backend_conn_limit: OnceLock<crate::backend_conn_limit::SharedBackendConnectionLimiter>,
+    /// The gateway's capability registry, installed once by `ProxyState`. The
+    /// nested gRPC transport reads it to decide whether a destination app that
+    /// did not establish HTTP/2 is accountable for that. Unset for focused
+    /// tests and standalone callers.
+    backend_capabilities:
+        OnceLock<Arc<crate::proxy::backend_capabilities::BackendCapabilityRegistry>>,
     /// Gateway-to-mesh transport ownership registry (issue #3859), installed
     /// once by `ProxyState`. Unset for focused tests and standalone callers, in
     /// which case connections are ungoverned: they dial, pool, and serve exactly
@@ -1367,6 +1373,7 @@ impl HboneConnectionPool {
             pool_config,
             last_idle_prune_unix_secs: AtomicU64::new(0),
             backend_conn_limit: OnceLock::new(),
+            backend_capabilities: OnceLock::new(),
             mesh_trust_registry: OnceLock::new(),
             max_header_list_size: OnceLock::new(),
             inner_pool: Arc::new(
@@ -1472,6 +1479,23 @@ impl HboneConnectionPool {
         limiter: crate::backend_conn_limit::SharedBackendConnectionLimiter,
     ) {
         let _ = self.backend_conn_limit.set(limiter);
+    }
+
+    /// Install the gateway's capability registry. Idempotent; later calls are
+    /// ignored.
+    pub fn attach_backend_capabilities(
+        &self,
+        capabilities: Arc<crate::proxy::backend_capabilities::BackendCapabilityRegistry>,
+    ) {
+        let _ = self.backend_capabilities.set(capabilities);
+    }
+
+    pub(crate) fn backend_capabilities(
+        &self,
+    ) -> Option<&crate::proxy::backend_capabilities::BackendCapabilityRegistry> {
+        self.backend_capabilities
+            .get()
+            .map(|capabilities| &**capabilities)
     }
 
     /// Install the operator's `FERRUM_MAX_HEADER_SIZE_BYTES` policy (floored at

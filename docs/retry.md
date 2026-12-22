@@ -102,6 +102,10 @@ These are retried when `retry_on_connect_failure: true` (the default). Because t
 
 Note that `is_canceled` is a statement about hyper's own wire boundary, not about the request-body carrier: a fully collected upload that Ferrum writes through the `backend_write_timeout_ms` upload pump is still the same caller-retained `Bytes`, so it keeps the pre-wire classification. Only genuinely unreplayable streaming / channel uploads are downgraded to post-wire on `is_canceled`.
 
+### Backend Protocol Mismatch
+
+A gRPC request to a backend that does not establish HTTP/2, and is not proven to speak it, is not a connection failure of that backend. It is never repeated on the same target. With `retry_on_connect_failure: true`, an upstream and budget left, the request moves to a target that has not already failed it this way; when rotation offers no such target the client gets the gRPC error at once. An HTTP/1.1 request that an HTTP/2-only backend answers in HTTP/2 is not retried. Neither counts against backend health. See [Requests in a protocol the backend does not speak](error_classification.md#requests-in-a-protocol-the-backend-does-not-speak).
+
 ### Reqwest Protocol NACKs (HTTP/2, buffered uploads)
 
 Independently of the Ferrum retry policy above, reqwest replays a request **once per protocol NACK** (up to two replays) when the backend proves it did not process it: a remote `GOAWAY` with `NO_ERROR` (RFC 9113 §6.8) or a remote `RST_STREAM` with `REFUSED_STREAM` (RFC 9113 §8.7). Reqwest can only do this for a body it holds in full.

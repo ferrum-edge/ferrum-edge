@@ -79,6 +79,15 @@ pub enum SharedPoolCreateKind {
     /// `ErrorClass::BackendConnectionLimit` (pre-wire AND backend-health
     /// neutral).
     MaxConnections,
+    /// The gRPC pool reached a target that is not proven to speak HTTP/2, and
+    /// the target answered in another protocol. Structural because the gRPC
+    /// retry loops and the client error act on it. Carries
+    /// `ErrorClass::DispatchPolicyRejected`.
+    ProtocolMismatch,
+    /// The gRPC pool reached a target that is not proven to speak HTTP/2, and
+    /// the connection ended or stayed silent before HTTP/2 was established.
+    /// Structural for the same reason as [`Self::ProtocolMismatch`].
+    ProtocolUnproven,
     /// Generic backend unreachable / pool acquire failure.
     Unavailable,
     /// Pool-internal / configuration failure.

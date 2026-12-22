@@ -2755,7 +2755,7 @@ async fn spawned_config_prebuild_keeps_only_the_newest_pass() {
 }
 
 /// `wss://` backends reuse one cached rustls config per TLS identity instead
-/// of building a connector for every upgrade; the config advertises no ALPN,
+/// of building a connector for every upgrade; the config offers only HTTP/1.1,
 /// and reload, SVID drain, and config retention manage it with the other
 /// backend TLS caches.
 #[tokio::test]
@@ -2777,9 +2777,10 @@ async fn websocket_backend_tls_config_is_cached_per_identity() {
         Arc::ptr_eq(&a, &b),
         "upgrades sharing trust material must share one cached config"
     );
-    assert!(
-        a.alpn_protocols.is_empty(),
-        "the WebSocket transport must not advertise ALPN"
+    assert_eq!(
+        a.alpn_protocols,
+        vec![b"http/1.1".to_vec()],
+        "the upgrade is spoken in HTTP/1.1, so a server without it must refuse by name"
     );
     let tls_key = pool.tls_config_cache_key_for_warmup(&first);
     let cache = pool.backend_websocket_tls_config_cache();

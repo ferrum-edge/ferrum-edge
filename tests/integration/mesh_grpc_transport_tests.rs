@@ -47,8 +47,8 @@ use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain, spiffe_id_to_san};
 use ferrum_edge::identity::{SharedSvidBundle, SvidBundle, TrustBundle, TrustBundleSet};
 use ferrum_edge::proxy::ProxyState;
 use ferrum_edge::proxy::grpc_proxy::{
-    GrpcConnectionPool, GrpcDispatchTransport, GrpcProxyError, GrpcResponseKind, GrpcTimeoutKind,
-    proxy_grpc_request_from_bytes, proxy_grpc_request_streaming_channel,
+    GrpcBackendUnavailableKind, GrpcConnectionPool, GrpcDispatchTransport, GrpcProxyError,
+    GrpcResponseKind, proxy_grpc_request_from_bytes, proxy_grpc_request_streaming_channel,
 };
 use ferrum_edge::proxy::hbone_pool::{
     HBONE_AUTHORITY_HOST_TAG, HBONE_DIAL_HOST_TAG, HBONE_PORT_TAG, HBONE_TARGET_TAG,
@@ -1345,12 +1345,12 @@ async fn grpc_over_ambient_hbone_bounds_the_nested_h2_handshake_by_connect_timeo
     assert!(
         matches!(
             result,
-            Err(GrpcProxyError::BackendTimeout {
-                kind: GrpcTimeoutKind::Connect,
+            Err(GrpcProxyError::BackendUnavailable {
+                kind: GrpcBackendUnavailableKind::ProtocolUnproven,
                 ..
             })
         ),
-        "a stalled nested HTTP/2 handshake must be a connect timeout"
+        "an app that accepts the tunnel and never answers in HTTP/2 is not proven to speak it"
     );
     assert!(
         started.elapsed() < std::time::Duration::from_secs(2),
@@ -1359,12 +1359,12 @@ async fn grpc_over_ambient_hbone_bounds_the_nested_h2_handshake_by_connect_timeo
 }
 
 #[tokio::test]
-async fn grpc_over_ambient_hbone_classifies_a_rejected_inner_handshake_as_h2c() {
+async fn grpc_over_ambient_hbone_classifies_a_rejected_inner_handshake_as_a_mismatch() {
     let ids = mesh_identities();
     // The outer SVID-mTLS/HBONE handshake succeeds, but the destination app
-    // rejects the nested cleartext HTTP/2 preface. That is an h2c protocol
-    // failure, not evidence of a TLS failure on the already-established outer
-    // mesh hop.
+    // answers the nested cleartext HTTP/2 preface in another protocol. That is
+    // a protocol mismatch, not evidence of a TLS failure on the
+    // already-established outer mesh hop.
     let app_listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind rejecting app");
@@ -1408,11 +1408,11 @@ async fn grpc_over_ambient_hbone_classifies_a_rejected_inner_handshake_as_h2c() 
         matches!(
             result,
             Err(GrpcProxyError::BackendUnavailable {
-                kind: ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::H2cHandshake,
+                kind: GrpcBackendUnavailableKind::ProtocolMismatch,
                 ..
             })
         ),
-        "a rejected nested cleartext handshake must classify as H2cHandshake"
+        "a nested answer in another protocol must classify as ProtocolMismatch"
     );
 }
 

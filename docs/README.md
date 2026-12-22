@@ -244,6 +244,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 - 012 — [stop re-polling the HTTP/1 write side once the dispatcher is closing](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/README.md)
   (upstream [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086),
   [patch](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch))
+- 013 — [name an HTTP/2 server preface on an HTTP/1 client connection](upstream-hyper-patches/013-h1-client-http2-server-preface/README.md)
+  ([patch](upstream-hyper-patches/013-h1-client-http2-server-preface/hyper-h1-client-http2-server-preface.patch))
 
 ### h2
 

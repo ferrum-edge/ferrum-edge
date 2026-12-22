@@ -2162,9 +2162,18 @@ impl Http2PoolManager {
                         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
                         let tls_stream =
                             connector.connect(server_name, tcp).await.map_err(|e| {
+                                use crate::proxy::protocol_mismatch::{
+                                    Http2OnlyBackend, is_no_application_protocol_alert,
+                                };
+                                let message = format!("TLS handshake failed: {}", e);
+                                let source = if is_no_application_protocol_alert(&e) {
+                                    BackendUnavailableSource::Http2Only(Http2OnlyBackend)
+                                } else {
+                                    BackendUnavailableSource::Tls(e)
+                                };
                                 Http2PoolError::BackendUnavailable {
-                                    message: format!("TLS handshake failed: {}", e),
-                                    source: Some(BackendUnavailableSource::Tls(e)),
+                                    message,
+                                    source: Some(source),
                                 }
                             })?;
                         crate::plugins::otel_tracing::note_backend_tls_handshake_since(tls_started);
@@ -2491,7 +2500,10 @@ pub fn classify_http2_pool_error(err: &Http2PoolError) -> crate::retry::ErrorCla
     if matches!(
         err,
         Http2PoolError::BackendUnavailable {
-            source: Some(BackendUnavailableSource::EgressPolicyDenied(_)),
+            source: Some(
+                BackendUnavailableSource::EgressPolicyDenied(_)
+                    | BackendUnavailableSource::Http2Only(_)
+            ),
             ..
         }
     ) {
@@ -2898,6 +2910,11 @@ pub enum BackendUnavailableSource {
     /// (invalid SNI label). Classified as `DnsLookupError` because the
     /// remediation is a DNS/config change.
     InvalidDnsName,
+    /// The direct HTTP/1.1 pool offered ALPN `http/1.1` and the server refused
+    /// the handshake because it has no protocol in common: it speaks HTTP/2
+    /// only. The server is healthy, so this classifies as the non-retryable,
+    /// backend-health-neutral `DispatchPolicyRejected`.
+    Http2Only(crate::proxy::protocol_mismatch::Http2OnlyBackend),
     /// Classification captured when broadcasting a coalesced create failure.
     /// Carries no live IO handle; classifiers read [`SharedPoolCreateError::error_class`].
     Shared(crate::pool::SharedPoolCreateError),
@@ -2921,6 +2938,7 @@ impl std::error::Error for BackendUnavailableSource {
             Self::Hyper(e) => Some(e),
             Self::Shared(e) => Some(e),
             Self::EgressPolicyDenied(e) => Some(e),
+            Self::Http2Only(e) => Some(e),
             Self::Dns | Self::InvalidDnsName => None,
         }
     }
@@ -2935,6 +2953,7 @@ impl std::fmt::Display for BackendUnavailableSource {
             Self::Dns => write!(f, "dns resolution failed"),
             Self::EgressPolicyDenied(e) => write!(f, "{}", e),
             Self::InvalidDnsName => write!(f, "invalid dns name"),
+            Self::Http2Only(e) => write!(f, "{}", e),
             Self::Shared(e) => write!(f, "{}", e),
         }
     }
@@ -3104,6 +3123,9 @@ impl From<crate::pool::SharedPoolCreateError> for Http2PoolError {
             | SharedPoolCreateKind::Protocol
             | SharedPoolCreateKind::PortExhaustion
             | SharedPoolCreateKind::DispatchPolicyRejected
+            // gRPC-pool kinds; this pool never emits them.
+            | SharedPoolCreateKind::ProtocolMismatch
+            | SharedPoolCreateKind::ProtocolUnproven
             | SharedPoolCreateKind::Unavailable
             | SharedPoolCreateKind::Other => {
                 // Always attach the broadcast payload. Reconstructed io/DNS/TLS

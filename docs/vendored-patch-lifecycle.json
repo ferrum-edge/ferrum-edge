@@ -1208,6 +1208,36 @@
       ]
     },
     {
+      "id": "hyper-013-h1-client-http2-server-preface",
+      "label": "hyper HTTP/1 client names an HTTP/2 server preface",
+      "crate": "hyper",
+      "vendored_version": "1.10.0",
+      "vendor_path": "vendor/hyper-1.10.0-ferrum-patched",
+      "docs_path": "docs/upstream-hyper-patches/013-h1-client-http2-server-preface/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "An HTTP/2 server sends SETTINGS as soon as it accepts a connection. hyper 1.10.0's HTTP/1 client reported that answer as a generic version parse error when it arrived after the request head, and as an unexpected-message connection error (a canceled request with no source) when it arrived first. Ferrum must tell a backend that speaks another protocol from a broken backend, because only the second may count against backend health. proto::h1::conn now recognizes the SETTINGS frame header, keeps it for the next request on an idle connection, and fails the request with the existing Error::is_parse_version_h2().",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "hyperium/hyper",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "hyper reports an HTTP/2 server preface on an HTTP/1 client connection as is_parse_version_h2() whether it arrives before or after the request, or the vendored hyper is retired.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": null
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/h1_client_http2_server_preface_tests.rs"
+      ]
+    },
+    {
       "id": "h2-001-coalesce-data-frame-writes",
       "label": "h2 writes several DATA frames per write call",
       "crate": "h2",

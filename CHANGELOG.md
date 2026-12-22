@@ -907,6 +907,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **A request in a protocol the backend does not speak fails only for its own
+  client.** The gateway picks the backend protocol from the request, so a gRPC
+  request to an HTTP/1.1 backend, or an HTTP/1.1 request to an HTTP/2-only one,
+  failed its handshake and was recorded as a backend failure. It is now neutral
+  to the circuit breaker, passive health, adaptive concurrency and load
+  balancing, on every frontend protocol and for WebSocket upgrades:
+  - gRPC clients get `UNIMPLEMENTED` when the backend answers in another
+    protocol and `UNAVAILABLE` when it answers nothing; HTTP/1.1 clients get
+    `502` with `{"error":"Backend does not support HTTP/1.1"}`;
+  - the same target is not retried; a gRPC request may still move to another
+    upstream target;
+  - refused, reset and timed-out connections, TLS failures, and a backend
+    proven to speak HTTP/2 that stops doing so still count. A target that keeps
+    answering in another protocol for 60 seconds is reclassified, and one gRPC
+    request that completes HTTP/2 restores it;
+  - WebSocket connections to TLS backends now offer ALPN `http/1.1`.
+
 - **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on
   streamed native gRPC (#7810).** On the fully streamed path (no retry, no
   body plugins) a client RPC deadline disarmed the operator's read bound, so

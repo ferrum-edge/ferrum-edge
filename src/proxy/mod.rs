@@ -139,6 +139,7 @@ pub mod node_waypoint_udp_identity;
 pub mod node_waypoint_udp_reply_source;
 pub mod node_waypoint_udp_steering;
 pub mod owned_shell;
+pub mod protocol_mismatch;
 pub mod proxy_protocol;
 pub mod relay_shards;
 pub(crate) mod response_buffer_budget;
@@ -12072,6 +12073,10 @@ impl ProxyState {
         let backend_capabilities = Arc::new(BackendCapabilityRegistry::with_shard_amount(
             pool_shard_amount,
         ));
+        // Both gRPC dial paths attribute a target that does not establish
+        // HTTP/2 through the registry, and record the ones that do.
+        grpc_pool.attach_backend_capabilities(backend_capabilities.clone());
+        hbone_pool.attach_backend_capabilities(backend_capabilities.clone());
         let backend_capabilities_refresh = Arc::new(RefreshCoalescer::new());
         let connection_pool = Arc::new(ConnectionPool::new_with_svid_generation_and_shared_crls(
             global_pool_config.clone(),
@@ -13370,8 +13375,16 @@ impl ProxyState {
                 // flavor, not a scheme), so configuration cannot prove h2c is
                 // inapplicable. Probe with explicit capability-probe context
                 // so only the expected HTTP/1.1 classification miss is quiet.
-                self.probe_h2c(&probe_proxy, probe_timeout, host, port, &mut record)
-                    .await;
+                let previous_h2c = previous.map(|record| record.grpc_transport.h2c);
+                self.probe_h2c(
+                    &probe_proxy,
+                    probe_timeout,
+                    host,
+                    port,
+                    previous_h2c,
+                    &mut record,
+                )
+                .await;
             }
             BackendScheme::Https => {
                 // Run the H2 and H3 probes concurrently against the same
@@ -13525,16 +13538,25 @@ impl ProxyState {
     /// debug-level at the establishment logger; request-time gRPC still WARNs.
     /// Probe dial timeouts, port exhaustion, and unexpected candidate
     /// connection/handshake failures keep their WARN/ERROR diagnostics.
-    /// Genuine "backend doesn't speak h2c" outcomes classify as
-    /// `Unsupported`.
+    ///
+    /// A target that accepted the connection and did not establish HTTP/2
+    /// classifies as `Unsupported`. A probe that never got that far (DNS,
+    /// refused connection, timeout, the gateway's own `maxConnections`) says
+    /// nothing about the protocol, so it keeps the previous verdict. That
+    /// matters for more than display: the verdict decides whether a later
+    /// failed gRPC dial counts as a backend failure, so an outage during a
+    /// refresh must not turn a proven gRPC backend into one that is never
+    /// charged.
     async fn probe_h2c(
         &self,
         probe_proxy: &Proxy,
         probe_timeout: Duration,
         host: &str,
         port: u16,
+        previous_h2c: Option<ProtocolSupport>,
         record: &mut BackendCapabilityRecord,
     ) {
+        use grpc_proxy::{GrpcBackendUnavailableKind, GrpcProxyError};
         match tokio::time::timeout(
             probe_timeout,
             self.grpc_pool.get_sender_for_capability_probe(probe_proxy),
@@ -13544,16 +13566,34 @@ impl ProxyState {
             Ok(Ok(_)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Supported;
             }
-            Ok(Err(err)) => {
+            Ok(Err(
+                err @ GrpcProxyError::BackendUnavailable {
+                    kind:
+                        GrpcBackendUnavailableKind::H2cHandshake
+                        | GrpcBackendUnavailableKind::ProtocolMismatch
+                        | GrpcBackendUnavailableKind::ProtocolUnproven,
+                    ..
+                },
+            )) => {
                 record.grpc_transport.h2c = ProtocolSupport::Unsupported;
                 debug!(
                     "h2c probe for {}:{} classified unsupported: {}",
                     host, port, err
                 );
             }
-            Err(_) => {
+            Ok(Err(err)) => {
+                record.grpc_transport.h2c = previous_h2c.unwrap_or(ProtocolSupport::Unknown);
                 debug!(
-                    "h2c probe for {}:{} timed out after {}ms; leaving unknown",
+                    "h2c probe for {}:{} did not reach the protocol; keeping the previous \
+                     classification: {}",
+                    host, port, err
+                );
+            }
+            Err(_) => {
+                record.grpc_transport.h2c = previous_h2c.unwrap_or(ProtocolSupport::Unknown);
+                debug!(
+                    "h2c probe for {}:{} timed out after {}ms; keeping the previous \
+                     classification",
                     host, port, probe_proxy.backend_connect_timeout_ms
                 );
             }
@@ -18794,6 +18834,8 @@ async fn handle_websocket_request_authenticated(
                 // else keeps the 502.
                 let (ws_failure_status, ws_failure_body) =
                     websocket_backend_failure_status_and_body(ws_error_class);
+                let ws_failure_body =
+                    protocol_mismatch::websocket_failure_body(e.as_ref(), ws_failure_body);
                 // A backend that answered the upgrade with its own 3xx-5xx
                 // (GHSA-7x2j-3389-2h35) is a healthy backend's answer, not a
                 // gateway failure: it is relayed to the client, and the breaker,
@@ -21424,15 +21466,19 @@ pub(crate) async fn connect_websocket_backend(
                 // Host and TLS SNI/certificate verification from it, never from
                 // the concrete address selected for this attempt.
                 set_tcp_keepalive(&tcp);
+                // The adapter sits under TLS, so its probe can match only a
+                // plaintext backend's answer.
+                let http2_answer = Arc::new(AtomicBool::new(false));
                 client_async_tls_with_config(
                     request,
-                    WsActivityIo::new(tcp, idle_tracker),
+                    WsActivityIo::new(tcp, idle_tracker)
+                        .with_http2_answer(Arc::clone(&http2_answer)),
                     // WebSocketConfig is Copy; pass by value (clippy::clone_on_copy).
                     Some(ws_config),
                     connector,
                 )
                 .await
-                .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+                .map_err(|error| protocol_mismatch::websocket_handshake_error(error, &http2_answer))
             }
         })
         .await
@@ -21451,14 +21497,15 @@ pub(crate) async fn connect_websocket_backend(
         tokio::time::timeout(connect_timeout, async {
             let tcp = tokio::net::TcpStream::connect((dial_host.as_str(), dial_port)).await?;
             set_tcp_keepalive(&tcp);
+            let http2_answer = Arc::new(AtomicBool::new(false));
             client_async_tls_with_config(
                 ws_request,
-                WsActivityIo::new(tcp, idle_tracker),
+                WsActivityIo::new(tcp, idle_tracker).with_http2_answer(Arc::clone(&http2_answer)),
                 Some(ws_config),
                 connector,
             )
             .await
-            .map_err(Box::<dyn std::error::Error + Send + Sync>::from)
+            .map_err(|error| protocol_mismatch::websocket_handshake_error(error, &http2_answer))
         })
         .await
         .map_err(|_| -> Box<dyn std::error::Error + Send + Sync> {
@@ -22316,17 +22363,21 @@ pub(crate) async fn connect_mesh_websocket_backend(
             // replay a non-idempotent upgrade. Do not use inner-first
             // `timeout_at`: an elapsed deadline or exact timer/result tie
             // must expire.
+            let http2_answer = Arc::new(AtomicBool::new(false));
             let (stream, response) = match await_deadline_first(
                 establishment_deadline,
                 client_async_with_config(
                     ws_request,
-                    WsActivityIo::new(tunnel, idle_tracker),
+                    WsActivityIo::new(tunnel, idle_tracker)
+                        .with_http2_answer(Arc::clone(&http2_answer)),
                     Some(ws_config),
                 ),
             )
             .await
             {
-                Ok(result) => result?,
+                Ok(result) => result.map_err(|error| {
+                    protocol_mismatch::websocket_handshake_error(error, &http2_answer)
+                })?,
                 Err(()) => {
                     return Err(Box::new(hbone_websocket_establishment_timeout(
                         "timed out waiting for HBONE WebSocket inner handshake response",
@@ -23550,11 +23601,27 @@ impl WsIdleTracker {
 pub struct WsActivityIo<S> {
     inner: S,
     tracker: Option<Arc<WsIdleTracker>>,
+    /// Present until a backend dial's first bytes have been checked for an
+    /// HTTP/2 answer; always `None` on the client side.
+    http2_answer: Option<protocol_mismatch::Http2AnswerProbe>,
 }
 
 impl<S> WsActivityIo<S> {
     pub(crate) fn new(inner: S, tracker: Option<Arc<WsIdleTracker>>) -> Self {
-        Self { inner, tracker }
+        Self {
+            inner,
+            tracker,
+            http2_answer: None,
+        }
+    }
+
+    /// Set `answered` if the first bytes read are an HTTP/2 server preface.
+    pub(crate) fn with_http2_answer(
+        mut self,
+        answered: Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        self.http2_answer = Some(protocol_mismatch::Http2AnswerProbe::new(answered));
+        self
     }
 
     /// Access the wrapped transport (socket-option tweaks, tests).
@@ -23578,6 +23645,11 @@ impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WsActivityIo<S> {
     ) -> Poll<std::io::Result<()>> {
         let before = buf.filled().len();
         let result = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
+        if let Some(probe) = &mut self.http2_answer
+            && probe.observe(&buf.filled()[before..])
+        {
+            self.http2_answer = None;
+        }
         if let Poll::Ready(Ok(())) = &result
             && buf.filled().len() > before
             && let Some(tracker) = &self.tracker
@@ -46053,6 +46125,7 @@ async fn handle_proxy_request_inner(
             let mut grpc_attempt = 0u32;
             let mut grpc_current_target = upstream_target.clone();
             let mut grpc_current_cb_key = cb_target_key.clone();
+            let mut grpc_mismatched_targets = protocol_mismatch::MismatchedTargets::default();
 
             loop {
                 let dispatch_error = grpc_result
@@ -46084,8 +46157,14 @@ async fn handle_proxy_request_inner(
                     }) => true,
                     _ => false,
                 };
+                // A target that does not speak HTTP/2 was never handed the
+                // request either, so it may move to another target.
+                let is_protocol_mismatch = grpc_result
+                    .as_ref()
+                    .err()
+                    .is_some_and(GrpcProxyError::is_protocol_mismatch);
                 if grpc_attempt >= route_retry_ceiling
-                    || !is_connection_error
+                    || !(is_connection_error || is_protocol_mismatch)
                     || !retry_config.retry_on_connect_failure
                     || !current_retry_attempt_allowed(
                         route_retry_ceiling,
@@ -46162,6 +46241,19 @@ async fn handle_proxy_request_inner(
                 } else {
                     None
                 };
+                // Never repeat the request on a target whose protocol it
+                // already found not to match.
+                if !grpc_mismatched_targets.permit_retry(
+                    is_protocol_mismatch,
+                    grpc_current_target
+                        .as_deref()
+                        .map(|target| (target.host.as_str(), target.port)),
+                    next_retry_target
+                        .as_ref()
+                        .map(|(target, _)| (target.host.as_str(), target.port)),
+                ) {
+                    break;
+                }
 
                 if let Some(permits) = backend_admission_permits.take() {
                     let error_class = match &grpc_result {
@@ -46170,7 +46262,7 @@ async fn handle_proxy_request_inner(
                     };
                     permits.record_backend_outcome(BackendAdmissionOutcome {
                         response_status: 502,
-                        connection_error: true,
+                        connection_error: is_connection_error,
                         error_class,
                         backend_elapsed: grpc_backend_admission_started_at.elapsed(),
                     });
@@ -46187,7 +46279,7 @@ async fn handle_proxy_request_inner(
                     grpc_current_target.as_ref(),
                     grpc_current_cb_key.as_deref(),
                     502,
-                    true,
+                    is_connection_error,
                     grpc_retry_error_class,
                     grpc_backend_admission_started_at.elapsed(),
                 );
@@ -48724,13 +48816,15 @@ async fn handle_proxy_request_inner(
                 if grpc_error_class == retry::ErrorClass::PortExhaustion {
                     state.overload.record_port_exhaustion();
                 }
+                // A backend that does not speak HTTP/2 has its own status and
+                // message, so the caller can tell a wrong target from an outage.
+                let protocol_mismatch = e.protocol_mismatch_status();
                 let grpc_code = match &e {
                     GrpcProxyError::ClientDeadlineExceeded(_) => {
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED
                     }
-                    GrpcProxyError::BackendUnavailable { .. } => {
-                        grpc_proxy::grpc_status::UNAVAILABLE
-                    }
+                    GrpcProxyError::BackendUnavailable { .. } => protocol_mismatch
+                        .map_or(grpc_proxy::grpc_status::UNAVAILABLE, |(status, _)| status),
                     GrpcProxyError::BackendTimeout { .. } => {
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED
                     }
@@ -48768,7 +48862,7 @@ async fn handle_proxy_request_inner(
                     _ if grpc_code == grpc_proxy::grpc_status::RESOURCE_EXHAUSTED => {
                         "Resource exhausted"
                     }
-                    _ => "Backend unavailable",
+                    _ => protocol_mismatch.map_or("Backend unavailable", |(_, message)| message),
                 };
 
                 // Log with error_class for gRPC backend failures
@@ -54668,7 +54762,7 @@ pub(crate) async fn proxy_to_backend_retry(
                     buffered_trailers: None,
                 };
             }
-            let error_class = retry::classify_reqwest_error(&e);
+            let error_class = protocol_mismatch::classify_reqwest_dispatch_error(&e);
             if error_class == retry::ErrorClass::TlsError {
                 crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
             }
@@ -54696,7 +54790,7 @@ pub(crate) async fn proxy_to_backend_retry(
                 error = %e,
                 "Backend retry request failed"
             );
-            http_backend_dispatch_error_response(error_class, resolved_ip.clone())
+            protocol_mismatch::http_dispatch_error_response(&e, error_class, resolved_ip.clone())
         }
     }
 }
@@ -59250,7 +59344,7 @@ async fn proxy_to_backend(
                     backend_admission_permits,
                 );
             }
-            let error_class = retry::classify_reqwest_error(&e);
+            let error_class = protocol_mismatch::classify_reqwest_dispatch_error(&e);
             if error_class == retry::ErrorClass::TlsError {
                 crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
             }
@@ -59281,7 +59375,7 @@ async fn proxy_to_backend(
                 error = %e,
                 "Backend request failed"
             );
-            http_backend_dispatch_error_response(error_class, resolved_ip.clone())
+            protocol_mismatch::http_dispatch_error_response(&e, error_class, resolved_ip.clone())
         }
     };
 
@@ -59468,7 +59562,7 @@ fn direct_h1_send_error_response(
         error = %err,
         "Backend request failed"
     );
-    http_backend_dispatch_error_response(error_class, resolved_ip)
+    protocol_mismatch::http_dispatch_error_response(err, error_class, resolved_ip)
 }
 
 /// Dial/checkout failure on the direct HTTP/1.1 pool. Same class mapping as the
@@ -59496,7 +59590,7 @@ fn direct_h1_checkout_error_response(
         error = %err.message(),
         "Backend request failed"
     );
-    http_backend_dispatch_error_response(error_class, resolved_ip)
+    protocol_mismatch::http_dispatch_error_response(err, error_class, resolved_ip)
 }
 
 fn direct_h1_collect_error_response(
@@ -59687,6 +59781,14 @@ async fn direct_h1_bounded_checkout<H: RequestHeaderLookup + ?Sized>(
                 &e,
             );
             crate::diagnostic_ref::note_backend_tls_failure(request_ctx.diagnostic_slot(), &e);
+            // The target was dialed as HTTP/1.1 on an old ALPN verdict and now
+            // speaks HTTP/2 only. Drop the verdict, so the next request offers
+            // both protocols.
+            if tls && protocol_mismatch::is_http2_only_backend(&e) {
+                state
+                    .backend_capabilities
+                    .forget_h2_tls_unsupported(conn_proxy, None);
+            }
             Err(backend_dispatch_response(
                 direct_h1_checkout_error_response(
                     state,
@@ -60469,8 +60571,12 @@ async fn proxy_to_backend_direct_h1(
                 }
                 let never_sent = try_err.take_message().is_some();
                 let err = try_err.into_error();
-                // A request hyper handed back unsent never reached the wire.
-                let class = if never_sent {
+                // An HTTP/2-only backend's answer names the cause whether or not
+                // the request was written first. Otherwise, a request hyper
+                // handed back unsent never reached the wire.
+                let class = if protocol_mismatch::is_http2_only_backend(&err) {
+                    retry::ErrorClass::DispatchPolicyRejected
+                } else if never_sent {
                     retry::ErrorClass::ConnectionPoolError
                 } else {
                     retry::classify_hyper_client_error(&err)
@@ -62835,6 +62941,11 @@ fn mesh_transport_hyper_error_response(
         "{}",
         transport.tunneled_failure_log_message()
     );
+    // The destination app behind an HBONE tunnel answered this HTTP/1.1 request
+    // in HTTP/2: its protocol differs, its health does not.
+    if protocol_mismatch::is_http2_only_backend(&err) {
+        return protocol_mismatch::http2_only_backend_response(resolved_ip);
+    }
     // A canceled hyper dispatch with an immutable body proves the request was
     // rejected by the client connection before it reached the peer stream
     // (the same pooled-GOAWAY boundary used by direct H2 and gRPC). Other H2/H1
@@ -68918,6 +69029,9 @@ fn unix_hyper_error_response(
     request_body_replayable: bool,
 ) -> retry::BackendResponse {
     error!(proxy_id = %proxy.id, error = %err, "Unix backend HTTP request failed");
+    if protocol_mismatch::is_http2_only_backend(&err) {
+        return protocol_mismatch::http2_only_backend_response(resolved_ip);
+    }
     // Same pre-wire/post-wire split the HBONE arm uses: a canceled dispatch with
     // an immutable body proves the request never reached the app.
     let error_class = if request_body_replayable && err.is_canceled() {

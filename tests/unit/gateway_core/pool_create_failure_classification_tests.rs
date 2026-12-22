@@ -363,3 +363,31 @@ fn h2_waiter_backend_unavailable_attaches_shared_source_for_classification() {
         other => panic!("expected Shared BackendUnavailable source, got {other:?}"),
     }
 }
+
+#[test]
+fn an_http2_only_tls_refusal_stays_neutral_for_waiters() {
+    use ferrum_edge::proxy::protocol_mismatch::Http2OnlyBackend;
+
+    let creator = Http2PoolError::BackendUnavailable {
+        message: "TLS handshake failed: received fatal alert: NoApplicationProtocol".into(),
+        source: Some(BackendUnavailableSource::Http2Only(Http2OnlyBackend)),
+    };
+    assert_eq!(
+        classify_http2_pool_error(&creator),
+        ErrorClass::DispatchPolicyRejected
+    );
+    assert_h2_waiter_parity(creator);
+}
+
+#[test]
+fn a_grpc_protocol_mismatch_stays_neutral_for_waiters() {
+    for kind in [
+        GrpcBackendUnavailableKind::ProtocolMismatch,
+        GrpcBackendUnavailableKind::ProtocolUnproven,
+    ] {
+        assert_grpc_waiter_parity(GrpcProxyError::backend_unavailable(
+            kind,
+            "h2c handshake failed".into(),
+        ));
+    }
+}

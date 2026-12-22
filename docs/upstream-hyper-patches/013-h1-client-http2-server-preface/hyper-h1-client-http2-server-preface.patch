@@ -1,0 +1,109 @@
+diff --git a/src/proto/h1/conn.rs b/src/proto/h1/conn.rs
+index bcb4e7d8a..73e67bbec 100644
+--- a/src/proto/h1/conn.rs
++++ b/src/proto/h1/conn.rs
+@@ -208,6 +208,26 @@ where
+         read_buf.len() >= 24 && read_buf[..24] == *H2_PREFACE
+     }
+ 
++    /// FERRUM PATCH 013: whether the unparsed bytes open with the frame header
++    /// of an HTTP/2 server preface (RFC 9113 §3.4): a non-ACK SETTINGS frame on
++    /// stream 0 whose length is a whole number of settings within the default
++    /// maximum frame size. No HTTP/1 response can start with these bytes.
++    fn has_h2_server_preface(&self) -> bool {
++        if !T::is_client() {
++            return false;
++        }
++        match *self.io.read_buf() {
++            [l0, l1, l2, 0x04, flags, s0, s1, s2, s3, ..] => {
++                let len = usize::from(l0) << 16 | usize::from(l1) << 8 | usize::from(l2);
++                len <= 16_384
++                    && len % 6 == 0
++                    && flags & 0x01 == 0
++                    && [s0 & 0x7f, s1, s2, s3] == [0; 4]
++            }
++            _ => false,
++        }
++    }
++
+     pub(super) fn poll_read_head(
+         &mut self,
+         cx: &mut Context<'_>,
+@@ -461,6 +481,10 @@ where
+         debug_assert!(T::is_client());
+ 
+         if !self.io.read_buf().is_empty() {
++            // FERRUM PATCH 013
++            if self.has_h2_server_preface() {
++                return self.poll_hold_h2_server_preface(cx);
++            }
+             debug!("received an unexpected {} bytes", self.io.read_buf().len());
+             return Poll::Ready(Err(crate::Error::new_unexpected_message()));
+         }
+@@ -481,6 +505,11 @@ where
+             return ret;
+         }
+ 
++        // FERRUM PATCH 013
++        if self.has_h2_server_preface() {
++            return self.poll_hold_h2_server_preface(cx);
++        }
++
+         debug!(
+             "received unexpected {} bytes on an idle connection",
+             num_read
+@@ -488,6 +517,30 @@ where
+         Poll::Ready(Err(crate::Error::new_unexpected_message()))
+     }
+ 
++    /// FERRUM PATCH 013: keep an HTTP/2 server preface for the request that
++    /// will fail on it, instead of failing the connection now. Failing at once
++    /// races the request being queued, and a request that loses the race only
++    /// learns that the connection closed.
++    ///
++    /// The transport is read until it is pending. That registers the task for
++    /// the peer's close, which ends the connection as on any idle connection,
++    /// and it marks the read side blocked, so `maybe_notify` does not ask for
++    /// another read of bytes that are waiting on purpose. Frames that follow
++    /// the preface are kept up to a fixed size; a peer that sends more ends the
++    /// connection.
++    fn poll_hold_h2_server_preface(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
++        // One SETTINGS frame of the default maximum size.
++        const MAX_HELD: usize = 9 + 16_384;
++
++        while self.io.read_buf().len() <= MAX_HELD {
++            if ready!(self.force_io_read(cx)).map_err(crate::Error::new_io)? == 0 {
++                break;
++            }
++        }
++        self.state.close_read();
++        Poll::Ready(Err(crate::Error::new_version_h2()))
++    }
++
+     fn mid_message_detect_eof(&mut self, cx: &mut Context<'_>) -> Poll<crate::Result<()>> {
+         debug_assert!(!self.can_read_head() && !self.can_read_body() && !self.is_read_closed());
+         debug_assert!(self.is_mid_message());
+@@ -618,6 +671,12 @@ where
+ 
+         if !T::should_read_first() {
+             self.state.busy();
++            // FERRUM PATCH 013: a kept HTTP/2 server preface is already
++            // buffered, so no transport wakeup will announce it. Read it as
++            // soon as this head is written.
++            if self.has_h2_server_preface() {
++                self.state.notify_read = true;
++            }
+         }
+ 
+         self.enforce_version(&mut head);
+@@ -812,6 +871,10 @@ where
+     // - Client: there is nothing we can do
+     // - Server: if Response hasn't been written yet, we can send a 4xx response
+     fn on_parse_error(&mut self, err: crate::Error) -> crate::Result<()> {
++        // FERRUM PATCH 013: name a server that answered in HTTP/2.
++        if self.has_h2_server_preface() {
++            return Err(crate::Error::new_version_h2());
++        }
+         if let Writing::Init = self.state.writing {
+             if self.has_h2_prefix() {
+                 return Err(crate::Error::new_version_h2());

@@ -712,6 +712,11 @@ impl ConnectionPool {
     /// [`BackendTlsConfigCache::get_or_build`]) with the pool's live CRL
     /// generation; concurrent misses await it and fail closed at the executor
     /// deadline.
+    ///
+    /// Offers ALPN `http/1.1`, the only protocol the upgrade is spoken in, as
+    /// the direct HTTP/1.1 pool does. A server that speaks HTTP/2 only then
+    /// refuses the handshake by name instead of failing the upgrade later in a
+    /// way that looks like a broken backend.
     pub async fn get_websocket_tls_config_for_backend(
         &self,
         proxy: &Proxy,
@@ -723,7 +728,11 @@ impl ConnectionPool {
             .backend_ws_tls_configs
             .get_or_build(manager.tls_config_cache_key_owned(proxy), || {
                 let inputs = manager.backend_tls_inputs(proxy);
-                move || inputs.builder().build_rustls()
+                move || -> Result<rustls::ClientConfig, TlsError> {
+                    let mut client_config = inputs.builder().build_rustls()?;
+                    client_config.alpn_protocols = vec![b"http/1.1".to_vec()];
+                    Ok(client_config)
+                }
             })
             .await
             .map_err(|e| anyhow::anyhow!("Failed to build WebSocket backend TLS config: {}", e))

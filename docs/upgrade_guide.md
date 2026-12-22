@@ -588,6 +588,29 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### Requests in a protocol the backend does not speak no longer affect its health
+
+**Behaviour change.** The gateway picks the backend protocol from the request:
+gRPC gets HTTP/2, other requests to a plaintext backend get HTTP/1.1. A request
+that a healthy backend cannot serve because it speaks only the other version now
+fails for its own client only. It no longer counts in the circuit breaker,
+passive health, adaptive concurrency or load balancing.
+
+- gRPC to a backend that answers in another protocol gets `UNIMPLEMENTED`
+  (was `UNAVAILABLE`); one that closes or stays silent keeps `UNAVAILABLE`.
+  The error class is `dispatch_policy_rejected`.
+- HTTP/1.1 to an HTTP/2-only backend keeps `502`, with the body
+  `{"error":"Backend does not support HTTP/1.1"}`, and is not retried.
+- WebSocket connections to a TLS backend now offer ALPN `http/1.1`.
+
+A backend proven to speak HTTP/2 is still charged when it stops doing so.
+Refused, reset and timed-out connections and TLS failures still count.
+
+**Operator action:** none for traffic. Update alerts that relied on
+`connection_refused` to find a gRPC route pointing at an HTTP/1.1 backend; use
+the error class above or `GET /backend-capabilities`. A TLS WebSocket backend
+whose ALPN list does not contain `http/1.1` must add it.
+
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
 **Behaviour change.** A request field whose name is a non-exact spelling of a

@@ -1872,7 +1872,7 @@ impl PlainAttemptRecord {
     /// detail is noted for the diagnostic reference first, as every other
     /// dispatch path notes it at its failure site.
     fn transport_failure(ctx: &RequestContext, error: &reqwest::Error) -> Self {
-        let class = crate::retry::classify_reqwest_error(error);
+        let class = crate::proxy::protocol_mismatch::classify_reqwest_dispatch_error(error);
         if class == ErrorClass::TlsError {
             crate::diagnostic_ref::note_backend_tls_failure(ctx.diagnostic_slot(), error);
         }
@@ -2030,9 +2030,12 @@ fn reqwest_error_response_for_cross_protocol(
     e: &reqwest::Error,
     backend_resolved_ip: Option<String>,
 ) -> crate::retry::BackendResponse {
-    let error_class = crate::retry::classify_reqwest_error(e);
+    let error_class = crate::proxy::protocol_mismatch::classify_reqwest_dispatch_error(e);
     if error_class == crate::retry::ErrorClass::PortExhaustion {
         state.overload.record_port_exhaustion();
+    }
+    if crate::proxy::protocol_mismatch::is_http2_only_backend(e) {
+        return crate::proxy::protocol_mismatch::http2_only_backend_response(backend_resolved_ip);
     }
     cross_protocol_classified_error_response(error_class, backend_resolved_ip)
 }
@@ -4368,6 +4371,7 @@ where
                                     current_cb_target_key.as_deref(),
                                     attempt_result.status_code,
                                     attempt_result.connection_error,
+                                    attempt_result.error_class,
                                     cb_probe,
                                 );
                                 // Reported to passive health and least-latency only once it is
@@ -5135,6 +5139,7 @@ where
                                         current_cb_target_key.as_deref(),
                                         attempt_result.status_code,
                                         attempt_result.connection_error,
+                                        attempt_result.error_class,
                                         cb_probe,
                                     );
                                     // Reported to passive health and least-latency only once it is
@@ -5307,6 +5312,7 @@ where
                                         current_cb_target_key.as_deref(),
                                         attempt_result.status_code,
                                         attempt_result.connection_error,
+                                        attempt_result.error_class,
                                         cb_probe,
                                     );
                                     // Reported to passive health and least-latency only once it is
@@ -9639,6 +9645,7 @@ where
     {
         let route_retry_ceiling = crate::proxy::route_retry_ceiling(proxy).unwrap_or(0);
         let mut attempt = 0u32;
+        let mut mismatched_targets = crate::proxy::protocol_mismatch::MismatchedTargets::default();
         loop {
             // Pre-wire predicate for the H3→gRPC retry loop, derived from
             // the typed kind (NOT a wildcard match on `BackendUnavailable`).
@@ -9671,7 +9678,13 @@ where
                 }) => true,
                 _ => false,
             };
-            if !is_connection_error
+            // A target that does not speak HTTP/2 was never handed the request
+            // either, so it may move to another target.
+            let is_protocol_mismatch = result
+                .as_ref()
+                .err()
+                .is_some_and(grpc_proxy::GrpcProxyError::is_protocol_mismatch);
+            if !(is_connection_error || is_protocol_mismatch)
                 || !retry_config.retry_on_connect_failure
                 || attempt >= route_retry_ceiling
                 || !crate::proxy::current_retry_attempt_allowed(
@@ -9707,6 +9720,21 @@ where
             ) {
                 break;
             }
+            // Never repeat the request on a target whose protocol it already
+            // found not to match.
+            let next_target = match &retry_target {
+                CrossProtocolRetryTarget::Selected(target, _, _) => Some(target),
+                _ => None,
+            };
+            if !mismatched_targets.permit_retry(
+                is_protocol_mismatch,
+                current_target
+                    .as_deref()
+                    .map(|target| (target.host.as_str(), target.port)),
+                next_target.map(|target| (target.host.as_str(), target.port)),
+            ) {
+                break;
+            }
 
             let retry_error_class = result
                 .as_ref()
@@ -9715,7 +9743,7 @@ where
             record_cross_protocol_backend_admission_outcome(
                 &mut backend_admission_permits,
                 502,
-                true,
+                is_connection_error,
                 retry_error_class,
                 backend_admission_start.elapsed(),
             );
@@ -9725,7 +9753,8 @@ where
                 &mut lb_connection_guard,
                 current_cb_target_key.as_deref(),
                 502,
-                true,
+                is_connection_error,
+                retry_error_class,
                 cb_probe,
             );
             // Reported to passive health and least-latency only once it is
@@ -9761,7 +9790,7 @@ where
                         current_target.as_deref(),
                         current_cb_target_key.as_deref(),
                         502,
-                        true,
+                        is_connection_error,
                         retry_error_class,
                         unserved_attempt_elapsed,
                     );
@@ -9828,7 +9857,7 @@ where
                         pre_rotation_target.as_deref(),
                         pre_rotation_cb_target_key.as_deref(),
                         502,
-                        true,
+                        is_connection_error,
                         retry_error_class,
                         unserved_attempt_elapsed,
                     );
@@ -9871,7 +9900,7 @@ where
                 pre_rotation_target.as_deref(),
                 pre_rotation_cb_target_key.as_deref(),
                 502,
-                true,
+                is_connection_error,
                 retry_error_class,
                 unserved_attempt_elapsed,
             );
