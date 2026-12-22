@@ -7,19 +7,35 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-23
+
+1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
+fixes both known issues of 1.2.0: a data plane could wait up to 150 seconds
+after a dropped control-plane connection before it tried again, and a mesh data
+plane had no time limit for a silent control plane or SPIRE agent. Some of the
+fixes set a shorter or a new time limit, and the sample `docker-compose.yml`
+publishes one port on loopback only; the upgrade guide says who is affected.
+
+The frozen `V001` core database schema is unchanged and 1.2.1 adds no
+migrations. ConfigSync revision `12` is unchanged; the build identity becomes
+`1.2.1+configsync.r12`, so mixed `1.2.0`/`1.2.1` CP/DP peers refuse to sync and
+must be upgraded together. Consumers pair Edge `v1.2.1` with
+`contracts-edge-1.2.1`. See
+[Upgrading to 1.2.1](docs/upgrade_guide.md#upgrading-to-121).
+
 ### Fixed
 
 - **A peer that accepts a connection and then stays silent no longer holds a mesh
-  data plane.** Two waits had no limit:
+  data plane (#8208).** Two waits had no limit:
   - **Mesh configuration.** The native `MeshSubscribe`, `xds` and `stock_xds`
     clients limited only the TCP connect. A control plane, or a load balancer in
     front of it, that accepted TCP and never answered the TLS handshake held the
     client: it did not fail over, did not back off and logged nothing. The
-    connection as a whole is now limited to 20 seconds, or to
-    `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS` plus 10 seconds when that is
-    longer. A timeout counts as an ordinary dial failure. A value of `0` still
-    removes the separate TCP limit, but no longer leaves the connection without
-    one.
+    connection as a whole is now limited to 20 seconds. For `xds` and
+    `stock_xds` the limit is `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS` plus 10
+    seconds when that is longer. A timeout counts as an ordinary dial failure. A
+    value of `0` still removes the separate TCP limit, but no longer leaves the
+    connection without one.
   - **SPIRE agent.** A frozen agent still accepts connections on its socket, and
     nothing limited the wait for its answer, so Ferrum stopped renewing its SVID
     until the agent process ended. An agent that froze on an open stream was not
@@ -35,8 +51,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   from another host, configure TLS on the control plane and publish the port
   explicitly.
 - **A request sent while its HTTP/2 connection closes no longer waits for a
-  timeout.** In a narrow race the connection could end just as a request was
-  handed to it, and nothing then answered that request:
+  timeout (#8207).** In a narrow race the connection could end just as a request
+  was handed to it, and nothing then answered that request:
   - A data plane that reconnected over a path that accepts connections and
     closes them (a load balancer or port forward without a control plane behind
     it) could wait 150 seconds for the answer to `Subscribe` before it tried

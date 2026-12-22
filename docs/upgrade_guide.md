@@ -33,6 +33,53 @@ on `main` but not yet released, including breaking ones, are listed under
 `[Unreleased]` in [CHANGELOG.md](../CHANGELOG.md); review that section before
 deploying a build from `main`.
 
+## Upgrading to 1.2.1
+
+1.2.1 is a patch release on the 1.2 line. The frozen `V001` core database
+schema is unchanged and 1.2.1 adds no forward migrations, so a 1.2.0 database is
+used as is. No configuration that 1.2.0 accepts is refused. ConfigSync revision
+`12` is unchanged; the build identity is now `1.2.1+configsync.r12`. The matching
+`contracts-edge-1.2.1` release is cut from the verified `v1.2.1` release commit
+after the Edge release is published; move downstream contract pins when each
+consumer adopts 1.2.1.
+
+- **Upgrading from 1.2.0:** In-place binary/image replacement on the same
+  database. Take a `GET /backup` export first, as for every upgrade. Upgrade
+  every CP first, then every DP immediately afterwards, in one maintenance
+  window ([support policy](support_policy.md#control-plane--data-plane-version-skew),
+  [Upgrade Order](#upgrade-order)). CP/DP require an exact ConfigSync build
+  identity match (`1.2.1+configsync.r12`): an upgraded CP refuses a 1.2.0 DP,
+  which keeps serving its last applied configuration while it has no
+  authoritative CP (bounded by `FERRUM_DP_CONFIG_MAX_STALE_SECONDS` and
+  `FERRUM_DP_CONFIG_STALE_ACTION`; see
+  [Bounded last-known-good configuration age](cp_dp_mode.md#bounded-last-known-good-configuration-age)),
+  so replace the DPs right after the CPs, behind a load balancer that honours
+  readiness. Native mesh data planes are upgraded in the same order (CPs before
+  mesh data planes); `MeshSubscribe` checks major.minor compatibility, so
+  `1.2.0` and `1.2.1` mesh peers accept each other during the rollout.
+- **Upgrading from an earlier release:** Follow
+  [Upgrading to 1.2.0](#upgrading-to-120) with the 1.2.1 artifacts. Read every
+  `1.2.0`, `v1.2.0`, `1.2.0+configsync.r12` and `contracts-edge-1.2.0` in its
+  steps as the 1.2.1 one. Then review the changes below.
+- **Rolling back to 1.2.0:** Neither the database nor the configuration needs a
+  change. Roll back every CP and DP together.
+
+These fixes change a limit or a default. Apart from
+`FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS`, the limits have no setting.
+
+| Change | You are affected if | What to do |
+|---|---|---|
+| The sample `docker-compose.yml` publishes the control plane's gRPC port `50051` on `127.0.0.1` only. 1.2.0 published it on every host interface. | you run the `cp-dp` profile of the sample and a data plane on another host connects to that port | Configure TLS on the control plane and publish the port explicitly |
+| `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS=0` no longer means that connecting has no limit. It removes only the separate TCP limit. The whole connection (name resolution, TCP, TLS, HTTP/2) is limited to 20 seconds, or to the value plus 10 seconds when that is longer. | you set `0`, or connecting to the mesh control plane over `xds` or `stock_xds` takes longer than 20 seconds | Set the value to the longest connect time you expect; the limit is then 10 seconds longer |
+| A native `MeshSubscribe` connection is limited to 20 seconds in the same way. | connecting to the control plane takes longer than that | Check the network path and the control plane |
+| A data plane waits at most 30 seconds, not 150, for the control plane's answer to `Subscribe`. The control plane builds the snapshot before it answers; the transfer is not part of the limit. | your control plane needs longer than 30 seconds to build a snapshot. The data plane then logs `ConfigSync Subscribe was not answered within 30s`, retries and fails over, and keeps serving its last configuration | Check the load on the control plane |
+| A SPIRE agent has 60 seconds to send its first message on a stream, and an open stream ends when the agent does not answer a keepalive (sent every 330 seconds, 20 seconds to answer). Before, neither had a limit. | you use SPIRE and the agent stalls or needs longer than that. Ferrum now logs the failure, increments `ferrum_mesh_cert_rotation_failures_total`, sets `ferrum_mesh_ca_health` to `0` and reconnects; the current SVID keeps serving | Check the SPIRE agent. An alert on these metrics can now fire where 1.2.0 reported nothing |
+
+The other fix needs no action: a request that is handed to an HTTP/2 connection
+while that connection closes now fails at once instead of waiting for a timeout.
+This is the known issue of 1.2.0 that could delay a data plane's reconnect by up
+to 150 seconds. All details are in the [changelog](../CHANGELOG.md#121---2026-12-23).
+
 ## Upgrading to 1.2.0
 
 1.2.0 is a minor release on the 1.x line. The frozen `V001` core database

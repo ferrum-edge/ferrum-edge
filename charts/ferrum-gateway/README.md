@@ -6,7 +6,7 @@ node-agent) use the sibling [`ferrum-mesh`](../ferrum-mesh) chart
 instead — the two charts share naming, labelling, secret, and validation
 conventions so they feel like one product.
 
-The current `appVersion` is **1.2.0**, the v1.2.0 release (until `v1.2.0`
+The current `appVersion` is **1.2.1**, the v1.2.1 release (until `v1.2.1`
 images are published, pin a published tag from the container registry). When
 you override `image.tag`, pin a published release tag and keep the migration
 Job and gateway pins on the same build.

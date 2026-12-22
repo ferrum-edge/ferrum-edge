@@ -612,13 +612,14 @@ Verify signed Contracts tags as described in the Contracts
 [release signing](https://github.com/ferrum-edge/ferrum-contracts/blob/main/docs/release-signing.md)
 guide.
 
-**v1.2.0** is the current release of Ferrum Edge, a minor release on the 1.x
+**v1.2.1** is the current release of Ferrum Edge, a patch release on the 1.2
 line: the [support policy](docs/support_policy.md) applies from 1.0.0 onward,
-and the core database schema stays frozen with forward-only migrations (1.2.0
-adds none). Once published, consumers pair Edge `v1.2.0` with
-`contracts-edge-1.2.0`. See the
-[upgrade guide](docs/upgrade_guide.md#upgrading-to-120) for the behavior
-changes to review before upgrading, and the
+and the core database schema stays frozen with forward-only migrations (1.2.1
+adds none). Once published, consumers pair Edge `v1.2.1` with
+`contracts-edge-1.2.1`. See the upgrade guide for
+[1.2.1](docs/upgrade_guide.md#upgrading-to-121) and
+[1.2.0](docs/upgrade_guide.md#upgrading-to-120) for the behavior changes to
+review before upgrading, and the
 [1.0.0 section](docs/upgrade_guide.md#upgrading-to-100) for upgrading from
 `0.x`.
 
