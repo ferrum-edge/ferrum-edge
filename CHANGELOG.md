@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **HBONE admission fence: tunnels that expire one by one no longer cost a full registry walk
+  and an `info` line each (#8090).** Every authenticated inbound HBONE tunnel has its own
+  deadline (the peer SVID's expiry or `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`), and
+  the fence woke at each exact deadline, walked all live tunnels twice and logged
+  `HBONE admission fence sweep revoked live tunnels` for each one. It now wakes on a 500 ms
+  tick, so all deadlines in one tick share a single walk: a tunnel ends at most 500 ms after its
+  deadline and never before it. A pass that only ended tunnels at their deadline logs at `debug`;
+  revocations caused by a policy, trust or configuration change keep their `info` line, and
+  `ferrum_mesh_hbone_tunnel_revocations_total` still counts every one by `reason`.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
