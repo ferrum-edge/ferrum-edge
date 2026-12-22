@@ -39,17 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **Sidecar ports left out of inbound capture are left out only in the address
-  families the sidecar serves them in.** The opt-in Sidecar scrape (#8057)
-  excluded TCP 9000 from both `iptables` and `ip6tables` even when the allowed
-  ranges were IPv4 only and the admin listener bound `0.0.0.0`. The exclusion
-  now follows the families of the allowed ranges, so on a dual-stack pod the
-  other family stays captured. A Sidecar `FERRUM_ADMIN_BIND_ADDRESS=::` now
-  serves IPv4 and IPv6 whatever `net.ipv6.bindv6only` says, and the
-  application-probe listener (15020) falls back to IPv4 only on a host without
-  IPv6: when the port is taken in one family the sidecar reports the bind error
-  and stops instead of serving the other. Re-create injected pods to pick up
-  the new rules.
+- **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
+  is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
+  no `resourceNames` rendered a Role that could read every Secret in the
+  namespace. Such an entry now fails render unless it sets the new
+  `allowAllSecrets: true`. An entry that inherits a `ferrumNamespace` which is
+  not a valid Kubernetes namespace name fails render too, and
+  `values.schema.json` now checks `ferrumNamespace` against the gateway's own
+  namespace rule. The chart's messages and docs no longer say `extraEnv` can set
+  `FERRUM_NAMESPACE`; the chart has always refused that. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -207,9 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
   keep their schedule while the data plane is disconnected, between connection
-  attempts. Establishing a ConfigSync connection is now bounded end to end
-  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
-  longer hold a data plane in one attempt forever.
+  attempts. Connecting to a control plane for ConfigSync (the TCP connect and
+  the TLS and HTTP/2 handshakes) now times out after 20s, so a control plane
+  that stalls a handshake can no longer hold a data plane in one attempt
+  forever. The Subscribe call and the pauses between attempts are not part of
+  that bound.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -872,6 +873,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Upgrade note: a backend that answers a translated (native gRPC) request
   with gRPC-Web framing now ends in `INTERNAL` after the frames ahead of its
   trailer frame, and the streaming paths count that as a backend failure.
+
+- **Sidecar ports left out of inbound capture are left out only in the address
+  families the sidecar serves them in.** The opt-in Sidecar scrape (#8057)
+  excluded TCP 9000 from both `iptables` and `ip6tables` even when the allowed
+  ranges were IPv4 only and the admin listener bound `0.0.0.0`. The exclusion
+  now follows the families of the allowed ranges, so on a dual-stack pod the
+  other family stays captured. A Sidecar `FERRUM_ADMIN_BIND_ADDRESS=::` now
+  serves IPv4 and IPv6 whatever `net.ipv6.bindv6only` says, and the
+  application-probe listener (15020) falls back to IPv4 only on a host without
+  IPv6: when the port is taken in one family the sidecar reports the bind error
+  and stops instead of serving the other. Re-create injected pods to pick up
+  the new rules.
 
 - **Resource string limits are reported and documented in UTF-8 bytes
   (#7666).** Names, paths, hosts, usernames, tags and similar fields are
