@@ -115,6 +115,35 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Validators refuse a body in an encoding they cannot read
+
+**Breaking for clients that declare another charset.** `openapi_validator` and
+`body_validator` read bodies as UTF-8 and forward the original bytes. They now
+refuse a request (`400`) or response (`502`) that declares an encoding with a
+different reading, in the `Content-Type` `charset`, an XML declaration, a
+multipart part, or a form's `_charset_` field. These forms were accepted and are
+now refused:
+
+- `charset=` UTF-16, UTF-7, ISO-2022, EBCDIC, Shift_JIS, or a label the gateway
+  does not know;
+- `charset=ISO-8859-1` (or another ASCII-compatible charset) when the body holds
+  non-ASCII text that happens to be valid UTF-8, or `%80` to `%FF` in a form;
+- an XML declaration such as `encoding="UTF-16"` on a document sent as UTF-8.
+  .NET code that writes XML through a `StringWriter` produces this; set the
+  writer's encoding to UTF-8;
+- `charset*=`, or two `charset` parameters of which one is not accepted.
+
+No `charset`, `charset=utf-8`, and ASCII bodies labelled `ISO-8859-1`,
+`US-ASCII` or `windows-1252` work as before.
+
+`waf` records `FE-ENCODING-001` for an encoding it cannot read in the same
+places, not only in `Content-Type`. The rule still monitors by default. If it is
+set to `enforce`, expect it to block XML documents and multipart parts that
+declare one.
+
+**How to check.** Run the validators with `enforcement_mode: log_only`, and
+`FE-ENCODING-001` in `monitor`, before enforcing.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that

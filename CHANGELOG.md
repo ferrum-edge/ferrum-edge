@@ -1266,6 +1266,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
   Listener).
 
+- **Body inspection honours the encoding a body declares.**
+  `openapi_validator` and `body_validator` read every body as UTF-8 and ignored
+  a different `charset` in `Content-Type` or `encoding` in an XML declaration,
+  so they could judge other text than the backend decodes. They now refuse a
+  declared encoding that does not read the same as UTF-8, on requests and
+  responses, also in a multipart part or a form's `_charset_` field. An
+  ASCII-compatible charset such as `ISO-8859-1` stays accepted for ASCII text.
+  `waf` records `FE-ENCODING-001` for an encoding it cannot read in all of these
+  places, where it looked only at `Content-Type` before, and recognizes more
+  spellings and EBCDIC code pages. See the
+  [upgrade guide](docs/upgrade_guide.md#validators-refuse-a-body-in-an-encoding-they-cannot-read).
+
 - **Interim `1xx` responses from HTTP/3 backends are no longer taken as
   the final response (#7828).** A `103 Early Hints`, `100 Continue` or
   `102 Processing` from a native HTTP/3 backend became the client's response:
