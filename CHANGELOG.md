@@ -1066,6 +1066,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
+- **Long VirtualService, TCPRoute, TLSRoute and UDPRoute names get bounded
+  ids.** The translator joined a route's namespace and name into the ids of the
+  proxies, upstreams and plugin configs it generates without checking their
+  length, so a long name could give an id above the 254-character limit. Such an
+  id now keeps its readable start and ends in a digest of the full identity, and
+  names that differ only in the part that was cut keep separate ids. The
+  per-destination upstreams a mesh data plane derives from a weighted split
+  follow the same rule. An id that fits is unchanged, with one exception: a
+  VirtualService `http[]` proxy id of 235 to 254 characters changes once on
+  upgrade, because it now leaves room for the ids of its plugin configs. The
+  per-object check also covers ids: an object with an invalid generated id
+  reports it in its own status.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's

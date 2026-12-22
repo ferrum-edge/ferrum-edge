@@ -8,7 +8,7 @@ use serde_json::{Value, json};
 use crate::config::types::{
     BackendScheme, FrontendTlsCertificateSource, MAX_BACKOFF_MS,
     MAX_FRONTEND_TLS_CERTIFICATE_SOURCES, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
-    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig,
+    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, RetryConfig, digest_bound_resource_id,
 };
 use crate::modes::mesh::config::{
     AppProtocol, MeshService, MeshWaypointBinding, MeshWaypointServiceRef, ServicePort,
@@ -6745,12 +6745,13 @@ fn resource_suffix_component(value: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// HTTPRoute/GRPCRoute proxy or upstream id materialized in `config_namespace`.
+/// Id of a proxy or upstream that the route-owning `object` (a Gateway API
+/// route or a VirtualService) materializes in `config_namespace`.
 ///
-/// A route materialized in its own namespace keeps the readable
+/// An object materialized in its own namespace keeps the readable
 /// [`resource_id`]; one materialized in its parent's namespace gets a
 /// source-bound id so another tenant's route cannot claim the same key.
-fn http_route_resource_id(
+pub(super) fn route_resource_id(
     readable_prefix: &str,
     object: &K8sObject,
     config_namespace: &str,
@@ -6764,13 +6765,13 @@ fn http_route_resource_id(
             &object.metadata.name,
             suffix,
         );
-        // A long route name plus a per-listener or per-host suffix can pass
-        // `MAX_ID_LENGTH - reserved_len` (234 characters for HTTP/gRPC route
+        // A long object name plus a per-listener, per-host or per-match suffix
+        // can pass `MAX_ID_LENGTH - reserved_len` (234 characters for HTTP/gRPC
         // proxy ids with the 20-byte derived plugin id prefix reservation, 254
-        // for upstream ids with `reserved_len == 0`), and a data plane refuses
-        // the whole snapshot over one oversized id. Past the budget, fall back
-        // to the length-bounded, digest-bound form (it contains `__`, which a
-        // plain id never does).
+        // for L4 proxy and upstream ids with `reserved_len == 0`), and a data
+        // plane refuses the whole snapshot over one oversized id. Past the
+        // budget, fall back to the length-bounded, digest-bound form (it
+        // contains `__`, which a plain id never does).
         if id.len().saturating_add(reserved_len) <= MAX_ID_LENGTH {
             return id;
         }
@@ -7984,7 +7985,7 @@ fn http_route_resources(
                     None,
                     route_namespace_suffix.as_deref(),
                 );
-                let upstream_id = http_route_resource_id(
+                let upstream_id = route_resource_id(
                     "gwapi-route-upstream",
                     object,
                     config_namespace,
@@ -8069,7 +8070,7 @@ fn http_route_resources(
                         || suffix.clone(),
                         |host_suffix| format!("{suffix}-{host_suffix}"),
                     );
-                    let proxy_id = http_route_resource_id(
+                    let proxy_id = route_resource_id(
                         "gwapi-route",
                         object,
                         config_namespace,
@@ -10092,23 +10093,13 @@ fn l4_route_proxies_for_namespace(
                 &format!("rules[{rule_index}].backendRefs"),
                 resolved.backends.len(),
             )?;
-            let upstream_id = if config_namespace == object.metadata.namespace {
-                resource_id(
-                    "gwapi-l4-upstream",
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &rule_suffix,
-                )
-            } else {
-                gateway_api_source_bound_id(
-                    "gwapi-l4-upstream",
-                    &object.kind,
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &rule_suffix,
-                    0,
-                )
-            };
+            let upstream_id = route_resource_id(
+                "gwapi-l4-upstream",
+                object,
+                config_namespace,
+                &rule_suffix,
+                0,
+            );
             // A second route object deriving this key must not replace the
             // owner's weighted backend set.
             if let Some(key) = namespaced_resource_key(config_namespace, upstream_id.as_str())
@@ -10152,21 +10143,7 @@ fn l4_route_proxies_for_namespace(
             );
             // Every L4 route kind shares one id rule: readable in its own
             // namespace, source-bound when materialized in a parent's.
-            let id = if config_namespace == object.metadata.namespace {
-                resource_id(
-                    "gwapi-l4",
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &suffix,
-                )
-            } else {
-                gateway_api_l4_proxy_id(
-                    &object.kind,
-                    &object.metadata.namespace,
-                    &object.metadata.name,
-                    &suffix,
-                )
-            };
+            let id = route_resource_id("gwapi-l4", object, config_namespace, &suffix, 0);
             // A second route object deriving this key must not replace the
             // owner's proxy (`upsert_proxy` would, silently).
             if let Some(key) = namespaced_resource_key(config_namespace, id.as_str())
@@ -10234,24 +10211,13 @@ fn l4_route_proxies_for_namespace(
     Ok(proxies)
 }
 
-const GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN: usize = 16;
-const GATEWAY_API_L4_PROXY_ID_DIGEST_SUFFIX_LEN: usize = 2 + GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN;
-
 /// Longest id prefix the translator derives from an HTTP/gRPC route proxy id
-/// (`istio-vs-resp-xform-{proxy_id}`). Route proxy ids reserve `reserved_len`
-/// bytes for it so the derived plugin ids stay within `MAX_ID_LENGTH` (a
-/// 234-character threshold for plain route proxy ids vs 254 when
-/// `reserved_len == 0`).
-const GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN: usize = "istio-vs-resp-xform-".len();
-
-fn gateway_api_l4_proxy_id(
-    route_kind: &str,
-    namespace: &str,
-    route_name: &str,
-    suffix: &str,
-) -> String {
-    gateway_api_source_bound_id("gwapi-l4", route_kind, namespace, route_name, suffix, 0)
-}
+/// (`istio-vs-resp-xform-{proxy_id}`), a VirtualService `http[]` proxy id
+/// included. Route proxy ids reserve `reserved_len` bytes for it so the derived
+/// plugin ids stay within `MAX_ID_LENGTH` (a 234-character threshold for plain
+/// route proxy ids vs 254 when `reserved_len == 0`).
+pub(super) const GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN: usize =
+    "istio-vs-resp-xform-".len();
 
 /// Resource id for a route object materialized OUTSIDE its own namespace, or
 /// whose plain same-namespace id plus `reserved_len` would exceed
@@ -10285,21 +10251,10 @@ fn gateway_api_source_bound_id(
         suffix.len(),
         suffix
     );
-    let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
-    let mut readable = resource_id(readable_prefix, namespace, route_name, suffix);
-    let readable_budget = MAX_ID_LENGTH
-        .saturating_sub(GATEWAY_API_L4_PROXY_ID_DIGEST_SUFFIX_LEN)
-        .saturating_sub(reserved_len);
-    if readable.len() > readable_budget {
-        let mut end = readable_budget;
-        while end > 0 && !readable.is_char_boundary(end) {
-            end -= 1;
-        }
-        readable.truncate(end);
-    }
-    format!(
-        "{readable}__{}",
-        &digest[..GATEWAY_API_L4_PROXY_ID_DIGEST_HEX_LEN]
+    digest_bound_resource_id(
+        resource_id(readable_prefix, namespace, route_name, suffix),
+        &identity,
+        reserved_len,
     )
 }
 
