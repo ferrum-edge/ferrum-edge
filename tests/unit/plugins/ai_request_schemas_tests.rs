@@ -3,9 +3,10 @@
 //! covered by `ai_provider_shape_parity_tests`.
 
 use ferrum_edge::plugins::utils::ai_request_schemas::{
-    REPLACED_REQUEST_MEMBER, StructuredKind, ToolPart, ToolShape, replaces_request_members,
-    request_conflict, rewrite_structured_texts, rewrite_tool_texts, structured_members,
-    visit_structured_texts, visit_tool_definitions, visit_tool_texts,
+    REPLACED_REQUEST_MEMBER, ReplayedTools, StructuredKind, ToolPart, ToolShape,
+    replaces_request_members, replayed_tool_lists, request_conflict, rewrite_structured_texts,
+    rewrite_tool_texts, structured_members, visit_structured_texts, visit_tool_definitions,
+    visit_tool_texts,
 };
 use ferrum_edge::plugins::utils::json_member_case::REQUEST_MEMBER_CASE;
 use serde_json::{Value, json};
@@ -242,6 +243,28 @@ fn definitions(request: &Value) -> Vec<(String, ToolShape, ToolPart)> {
         definitions.push((path.to_string(), member.shape, member.part));
     });
     definitions
+}
+
+#[test]
+fn a_replayed_tool_list_has_the_kind_of_its_item() {
+    let request = json!({"input": [
+        {"type": "tool_search_output", "tools": [1]},
+        {"type": "message", "tools": [2]},
+        {"type": "mcp_list_tools"},
+        {"type": "mcp_list_tools", "tools": null},
+        "mcp_list_tools"
+    ]});
+    let lists: Vec<_> = replayed_tool_lists(&request).collect();
+    assert_eq!(
+        lists,
+        [
+            (0, ReplayedTools::SearchResult, &json!([1])),
+            (3, ReplayedTools::McpListing, &Value::Null)
+        ]
+    );
+    for request in [json!({"input": "x"}), json!({}), json!([])] {
+        assert_eq!(replayed_tool_lists(&request).count(), 0, "{request}");
+    }
 }
 
 #[test]

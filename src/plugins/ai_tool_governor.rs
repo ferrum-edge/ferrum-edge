@@ -14,10 +14,13 @@
 //!
 //! Inspection surfaces (each independently toggled under `inspect`):
 //! - **request tool definitions**: the tool definitions the client exposes to
-//!   the model — OpenAI `tools[].function.name` / `functions[].name`, Anthropic
-//!   `tools[].name`, Google `tools[].functionDeclarations[].name`, and Bedrock
-//!   `toolConfig.tools[].toolSpec.name` (reject/dry-run disallowed tools). A
-//!   definition entry no known shape can name is ungovernable.
+//!   the model — OpenAI `tools[].function.name`, `tools[].custom.name` and
+//!   `functions[].name`, OpenAI Responses and Anthropic `tools[].name`, the tools
+//!   of a namespace and of a replayed listing, Google
+//!   `tools[].functionDeclarations[].name`, and Bedrock
+//!   `toolConfig.tools[].toolSpec.name` (reject/dry-run disallowed tools). An
+//!   entry with several shapes is checked under the name of each. A definition
+//!   entry no known shape can name is ungovernable.
 //! - **buffered response tool calls**: OpenAI `choices[].message.tool_calls[]`
 //!   and the legacy `choices[].message.function_call`, OpenAI Responses
 //!   `output[]` `function_call` items, Anthropic `content[]` `tool_use` blocks,
@@ -135,7 +138,8 @@ use crate::util::unknown_keys::reject_unknown_keys;
 use super::utils::ai_message_shapes::for_each_request_document;
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
 use super::utils::ai_request_schemas::{
-    NestedTool, ToolList, nested_tools, replaces_request_members, tool_lists,
+    NestedTool, ReplayedTools, ToolList, nested_tools, replaces_request_members,
+    replayed_tool_lists, tool_lists,
 };
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -799,6 +803,44 @@ enum DefinitionOutcome {
     Deny(RiskLevel),
 }
 
+impl DefinitionOutcome {
+    /// The outcome of a name that two policies govern.
+    fn stricter(self, other: Self) -> Self {
+        match (self, other) {
+            (Self::Deny(risk), Self::Deny(other)) => Self::Deny(risk.max(other)),
+            (Self::Deny(risk), _) | (_, Self::Deny(risk)) => Self::Deny(risk),
+            (Self::DryRun(risk), Self::DryRun(other)) => Self::DryRun(risk.max(other)),
+            (Self::DryRun(risk), _) | (_, Self::DryRun(risk)) => Self::DryRun(risk),
+            (Self::Allow, Self::Allow) => Self::Allow,
+        }
+    }
+}
+
+/// The type of a Chat Completions custom tool.
+const CUSTOM_TOOL_TYPE: &str = "custom";
+/// The type under which a request asks for the tools of an MCP server that the
+/// provider calls.
+const MCP_TOOL_TYPE: &str = "mcp";
+
+/// Which policies govern one name in a request's tool definitions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum DefinedAs {
+    /// A tool, or a provider built-in that has a type and no name.
+    Tool,
+    /// A tool whose type can have a policy as well: [`CUSTOM_TOOL_TYPE`] or
+    /// [`MCP_TOOL_TYPE`].
+    ToolOfType(&'static str),
+    /// The type of an entry that also has a name.
+    TypeOfNamedTool,
+}
+
+/// One name that a request's tool definitions expose to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct DefinedName<'a> {
+    name: &'a str,
+    defined_as: DefinedAs,
+}
+
 /// Correlation metadata attached to approval requests and audit logs.
 #[derive(Debug, Clone, Default)]
 struct CorrelationMeta {
@@ -1323,14 +1365,51 @@ impl GovernorEngine {
             .any(|pattern| views.iter().any(|view| pattern.regex.is_match(view)))
     }
 
-    /// Govern a tool *definition* (name only, no arguments).
+    /// Govern one name of a tool *definition*.
+    ///
+    /// A tool whose type can have a policy is governed by its own name first. An
+    /// exact key for the type applies as well, so that denying a type denies all
+    /// of its tools. A tool that no key names falls to the policy of its type
+    /// before `default_action`, so that allowing a type allows its tools.
+    ///
+    /// The type of an entry that has a name is governed only by a key that spells
+    /// it: such a type (`web_search_20250305`) is not what a policy lists.
+    fn definition_outcome(
+        &self,
+        defined: DefinedName<'_>,
+        caller: Option<&Consumer>,
+    ) -> DefinitionOutcome {
+        let outcome = |policy| self.definition_policy_outcome(policy, caller);
+        let own = self.policy_for(defined.name).map(|(_, policy)| policy);
+        match defined.defined_as {
+            DefinedAs::Tool => outcome(own),
+            DefinedAs::ToolOfType(tool_type) if own.is_none() => {
+                outcome(self.policy_for(tool_type).map(|(_, policy)| policy))
+            }
+            DefinedAs::ToolOfType(tool_type) => match self.tools.get(tool_type) {
+                Some(policy) => outcome(own).stricter(outcome(Some(policy))),
+                None => outcome(own),
+            },
+            DefinedAs::TypeOfNamedTool => match self.tools.get(defined.name) {
+                Some(policy) => outcome(Some(policy)),
+                None => DefinitionOutcome::Allow,
+            },
+        }
+    }
+
+    /// What a policy, or `default_action` without one, says about a definition
+    /// (name only, no arguments).
     /// `require_approval` cannot be resolved for a bare definition because
     /// there are no concrete arguments to send to the approval webhook. A
     /// definition outside the caller's identity scope is refused like a denied
     /// tool: the model should never be offered a tool this caller may not use.
-    fn definition_outcome(&self, name: &str, caller: Option<&Consumer>) -> DefinitionOutcome {
-        match self.policy_for(name) {
-            Some((_, policy))
+    fn definition_policy_outcome(
+        &self,
+        policy: Option<&ToolPolicy>,
+        caller: Option<&Consumer>,
+    ) -> DefinitionOutcome {
+        match policy {
+            Some(policy)
                 if matches!(
                     policy.action,
                     ToolAction::Deny | ToolAction::RequireApproval
@@ -1338,10 +1417,10 @@ impl GovernorEngine {
             {
                 DefinitionOutcome::Deny(policy.risk)
             }
-            Some((_, policy)) if policy.action == ToolAction::DryRun => {
+            Some(policy) if policy.action == ToolAction::DryRun => {
                 DefinitionOutcome::DryRun(policy.risk)
             }
-            Some((_, policy)) if policy.callers.refusal(caller).is_some() => {
+            Some(policy) if policy.callers.refusal(caller).is_some() => {
                 DefinitionOutcome::Deny(policy.risk)
             }
             Some(_) => DefinitionOutcome::Allow,
@@ -2848,10 +2927,10 @@ impl AiToolGovernor {
             let mut denied = Vec::new();
             let mut dry_run = Vec::new();
             let caller = ctx.identified_consumer.clone();
-            for name in definitions.names {
-                match self.engine.definition_outcome(&name, caller.as_deref()) {
-                    DefinitionOutcome::Deny(risk) => denied.push((name, risk)),
-                    DefinitionOutcome::DryRun(risk) => dry_run.push((name, risk)),
+            for defined in definitions.names {
+                match self.engine.definition_outcome(defined, caller.as_deref()) {
+                    DefinitionOutcome::Deny(risk) => denied.push((defined.name, risk)),
+                    DefinitionOutcome::DryRun(risk) => dry_run.push((defined.name, risk)),
                     DefinitionOutcome::Allow => {}
                 }
             }
@@ -2930,7 +3009,7 @@ impl AiToolGovernor {
         &self,
         ctx: &mut RequestContext,
         label: &'static str,
-        definitions: &[(String, RiskLevel)],
+        definitions: &[(&str, RiskLevel)],
     ) {
         if !self.engine.observability.emit_metadata {
             return;
@@ -2947,8 +3026,7 @@ impl AiToolGovernor {
             .unwrap_or(0);
         let decision_rank = label_rank(label);
         set_decision_metadata(m, label);
-        let definition_names: Vec<&str> =
-            definitions.iter().map(|(name, _)| name.as_str()).collect();
+        let definition_names: Vec<&str> = definitions.iter().map(|(name, _)| *name).collect();
         set_ranked_csv_metadata(
             m,
             "ai_tool_governor.tool_names",
@@ -7873,20 +7951,30 @@ fn extract_cohere_tool_calls(json: &Value, extract: &mut ResponseToolCallExtract
 
 /// Tool definition names extracted from a request body, plus the ungovernable
 /// channel the response extractor already had.
-struct RequestToolDefinitionExtract {
-    names: Vec<String>,
+#[derive(Default)]
+struct RequestToolDefinitionExtract<'a> {
+    /// Every name once, in the order of the request.
+    names: Vec<DefinedName<'a>>,
+    seen: HashSet<DefinedName<'a>>,
     /// A definition entry was present that no known provider shape can name,
     /// so it cannot be checked against the `tools` policy map. Enforce mode
     /// fails closed; dry-run records and forwards.
     ungovernable: bool,
 }
 
-impl RequestToolDefinitionExtract {
+impl<'a> RequestToolDefinitionExtract<'a> {
+    fn push(&mut self, name: &'a str, defined_as: DefinedAs) {
+        let defined = DefinedName { name, defined_as };
+        if self.seen.insert(defined) {
+            self.names.push(defined);
+        }
+    }
+
     /// Record one definition name, or mark the request ungovernable when the
     /// entry carries no checkable name.
-    fn push_named(&mut self, name: Option<&str>) {
-        match name.filter(|name| !name.is_empty()) {
-            Some(name) => self.names.push(name.to_string()),
+    fn push_named(&mut self, name: Option<&'a Value>, defined_as: DefinedAs) {
+        match name.and_then(Value::as_str).filter(|name| !name.is_empty()) {
+            Some(name) => self.push(name, defined_as),
             None => self.ungovernable = true,
         }
     }
@@ -7894,8 +7982,11 @@ impl RequestToolDefinitionExtract {
 
 /// Extract tool definition names a request exposes to the model, across every
 /// provider shape this gateway proxies:
-/// - **OpenAI / Mistral / Cohere v2** — `tools[].function.name`, and the legacy
-///   `functions[].name`.
+/// - **OpenAI / Mistral / Cohere v2** — `tools[].function.name`, the custom tools
+///   `tools[].custom.name`, and the legacy `functions[].name`.
+/// - **OpenAI Responses** — `tools[].name`; the name of a namespace and the names
+///   of the tools in it; and the tools that an `mcp_list_tools` or
+///   `tool_search_output` input item replays.
 /// - **Anthropic** — `tools[].name` (alongside `input_schema`), including the
 ///   server-tool entries that carry both `type` and `name`.
 /// - **Google Gemini** — `tools[].functionDeclarations[].name` (the
@@ -7912,82 +8003,121 @@ impl RequestToolDefinitionExtract {
 ///
 /// A batch envelope (Anthropic Message Batches, Gemini `batchGenerateContent`)
 /// carries many complete requests, so the definitions of every entry are read.
-fn extract_request_tool_definitions(json: &Value) -> RequestToolDefinitionExtract {
-    let mut extract = RequestToolDefinitionExtract {
-        names: Vec::new(),
-        ungovernable: false,
-    };
+fn extract_request_tool_definitions(json: &Value) -> RequestToolDefinitionExtract<'_> {
+    let mut extract = RequestToolDefinitionExtract::default();
     for_each_request_document(json, &mut |request| {
         collect_request_tool_definitions(request, &mut extract);
     });
     extract
 }
 
-/// Walk the `tools[]`-shaped containers of one request, preserving the absent /
-/// empty / unreadable distinction.
-fn collect_request_tool_definitions(json: &Value, extract: &mut RequestToolDefinitionExtract) {
+/// Walk the tool lists of one request: its own, and those its input items
+/// replay.
+fn collect_request_tool_definitions<'a>(
+    json: &'a Value,
+    extract: &mut RequestToolDefinitionExtract<'a>,
+) {
     for (list, container) in tool_lists(json) {
-        match container {
-            Value::Null => {}
-            Value::Array(entries) => {
-                for entry in entries {
-                    match list {
-                        ToolList::Functions => {
-                            extract.push_named(entry.get("name").and_then(Value::as_str));
-                        }
-                        ToolList::Tools | ToolList::ToolConfig => {
-                            collect_tool_definition_names(entry, extract);
-                        }
-                    }
+        for entry in tool_list_entries(container, extract) {
+            match list {
+                ToolList::Functions => extract.push_named(entry.get("name"), DefinedAs::Tool),
+                ToolList::Tools | ToolList::ToolConfig => {
+                    collect_tool_definition_names(entry, DefinedAs::Tool, extract);
                 }
             }
-            // Present but not an array: an unreadable container that could hide
-            // a disallowed definition.
-            _ => extract.ungovernable = true,
+        }
+    }
+    for (_, replayed, container) in replayed_tool_lists(json) {
+        let defined_as = match replayed {
+            ReplayedTools::McpListing => DefinedAs::ToolOfType(MCP_TOOL_TYPE),
+            ReplayedTools::SearchResult => DefinedAs::Tool,
+        };
+        for entry in tool_list_entries(container, extract) {
+            collect_tool_definition_names(entry, defined_as, extract);
         }
     }
 }
 
-/// Resolve one `tools[]` entry to the policy name(s) it exposes, across the
+/// The entries of one `tools[]`-shaped container, preserving the absent / empty /
+/// unreadable distinction.
+fn tool_list_entries<'a>(
+    container: &'a Value,
+    extract: &mut RequestToolDefinitionExtract<'a>,
+) -> &'a [Value] {
+    match container {
+        Value::Array(entries) => entries,
+        Value::Null => &[],
+        // Present but not an array: an unreadable container that could hide a
+        // disallowed definition.
+        _ => {
+            extract.ungovernable = true;
+            &[]
+        }
+    }
+}
+
+/// Collect every policy name that one `tools[]` entry exposes, across the
 /// provider shapes documented on [`extract_request_tool_definitions`].
-fn collect_tool_definition_names(tool: &Value, extract: &mut RequestToolDefinitionExtract) {
-    for (nested, value) in nested_tools(tool) {
+///
+/// An entry can have several shapes, and the request does not say which of them
+/// the backend reads, so each has to be named. A member that is `null` is not
+/// there. `defined_as` is what the entry's own name stands for.
+fn collect_tool_definition_names<'a>(
+    tool: &'a Value,
+    defined_as: DefinedAs,
+    extract: &mut RequestToolDefinitionExtract<'a>,
+) {
+    let tool_type = tool
+        .get("type")
+        .and_then(Value::as_str)
+        .filter(|tool_type| !tool_type.is_empty() && *tool_type != "function");
+    let mut named = false;
+    for (nested, value) in nested_tools(tool).filter(|(_, value)| !value.is_null()) {
         match nested {
             // OpenAI / Mistral / Cohere: `{"type": "function", "function":
             // {"name": …}}`. Bedrock Converse: `{"toolSpec": {"name": …,
             // "inputSchema": …}}`.
             NestedTool::Function | NestedTool::ToolSpec => {
-                extract.push_named(value.get("name").and_then(Value::as_str));
-                return;
+                named = true;
+                extract.push_named(value.get("name"), defined_as);
             }
             // Google Gemini: `{"functionDeclarations": [{"name": …}, …]}`.
             NestedTool::Declarations => {
-                match value.as_array() {
-                    Some(declarations) => {
-                        for declaration in declarations {
-                            extract.push_named(declaration.get("name").and_then(Value::as_str));
-                        }
-                    }
-                    None => extract.ungovernable = true,
+                named = true;
+                for declaration in tool_list_entries(value, extract) {
+                    extract.push_named(declaration.get("name"), defined_as);
                 }
-                return;
             }
-            // Governed under the `name` or the `type` of the entry, below.
-            NestedTool::Custom | NestedTool::Namespace => {}
+            // OpenAI Chat Completions: `{"type": "custom", "custom": {"name":
+            // …}}`. It does not name an entry of another type.
+            NestedTool::Custom => {
+                named |= tool_type.is_none_or(|tool_type| tool_type == CUSTOM_TOOL_TYPE);
+                extract.push_named(value.get("name"), DefinedAs::ToolOfType(CUSTOM_TOOL_TYPE));
+            }
+            // OpenAI Responses: `{"type": "namespace", "name": …, "tools": […]}`.
+            // A call names the tool alone, so the tool is governed like one
+            // outside a namespace.
+            NestedTool::Namespace => {
+                for entry in tool_list_entries(value, extract) {
+                    collect_tool_definition_names(entry, defined_as, extract);
+                }
+            }
         }
     }
-    // Anthropic client tools and server tools: a bare `name`.
-    if tool.get("name").is_some() {
-        extract.push_named(tool.get("name").and_then(Value::as_str));
-        return;
+    // OpenAI Responses, Anthropic client tools and server tools: a bare `name`.
+    if let Some(name) = tool.get("name").filter(|name| !name.is_null()) {
+        named = true;
+        extract.push_named(Some(name), defined_as);
     }
-    // Provider built-in with no name of its own: govern it under its `type`.
-    // `type: "function"` is excluded — that shape MUST carry `function.name`,
-    // and reaching here means the name was missing.
-    let kind = tool.get("type").and_then(Value::as_str);
-    match kind.filter(|kind| !kind.is_empty() && *kind != "function") {
-        Some(kind) => extract.names.push(kind.to_string()),
-        None => extract.ungovernable = true,
+    match tool_type {
+        // Provider built-in with no name of its own: govern it under its `type`.
+        Some(tool_type) if !named => extract.push(tool_type, DefinedAs::Tool),
+        // The ordinary type of a named client tool.
+        Some(CUSTOM_TOOL_TYPE) => {}
+        Some(tool_type) => extract.push(tool_type, DefinedAs::TypeOfNamedTool),
+        // `type: "function"` counts as no type here: that shape MUST carry a
+        // name.
+        None => extract.ungovernable |= !named,
     }
 }
 

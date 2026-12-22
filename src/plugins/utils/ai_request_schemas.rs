@@ -203,27 +203,39 @@ pub fn tool_lists(request: &Value) -> impl Iterator<Item = (ToolList, &Value)> {
     })
 }
 
-/// Responses API input items that replay tools which a server or a search added
-/// to the conversation.
-const REPLAYED_TOOL_ITEMS: [&str; 2] = ["mcp_list_tools", "tool_search_output"];
+/// A Responses API input item that replays tools which were added to the
+/// conversation after its first request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReplayedTools {
+    /// `mcp_list_tools`: what an MCP server offers. The provider calls these
+    /// tools itself, and it does not ask the server for its list again.
+    McpListing,
+    /// `tool_search_output`: what a search found, by the provider or by the
+    /// client. The entries are those of a request's own list.
+    SearchResult,
+}
 
-fn is_replayed_tool_item(item: &Value) -> bool {
-    item.get("type")
-        .and_then(Value::as_str)
-        .is_some_and(|item_type| REPLAYED_TOOL_ITEMS.contains(&item_type))
+impl ReplayedTools {
+    fn of(item: &Value) -> Option<Self> {
+        match item.get("type")?.as_str()? {
+            "mcp_list_tools" => Some(Self::McpListing),
+            "tool_search_output" => Some(Self::SearchResult),
+            _ => None,
+        }
+    }
 }
 
 /// The tool lists in the `input` items of one request, with the index of the
 /// item.
-pub fn replayed_tool_lists(request: &Value) -> impl Iterator<Item = (usize, &Value)> {
-    request
-        .get("input")
-        .and_then(Value::as_array)
+pub fn replayed_tool_lists(
+    request: &Value,
+) -> impl Iterator<Item = (usize, ReplayedTools, &Value)> {
+    let items = request.get("input").and_then(Value::as_array);
+    items
         .into_iter()
         .flatten()
         .enumerate()
-        .filter(|(_, item)| is_replayed_tool_item(item))
-        .filter_map(|(index, item)| item.get("tools").map(|tools| (index, tools)))
+        .filter_map(|(index, item)| Some((index, ReplayedTools::of(item)?, item.get("tools")?)))
 }
 
 /// A member under which an entry of a tool list keeps a definition, or several.
@@ -413,7 +425,7 @@ pub fn visit_tool_definitions<'a>(
         visit_tool_list(value, list.shape(), &path, visit);
     }
     let input = root.member("input");
-    for (index, tools) in replayed_tool_lists(request) {
+    for (index, _, tools) in replayed_tool_lists(request) {
         let item = input.index(index);
         visit_tool_list(tools, ToolShape::Function, &item.member("tools"), visit);
     }
@@ -506,7 +518,7 @@ pub fn rewrite_tool_texts(request: &mut Value, rewrite: &mut dyn FnMut(&mut Stri
     }
     let items = request.get_mut("input").and_then(Value::as_array_mut);
     for item in items.into_iter().flatten() {
-        if is_replayed_tool_item(item) {
+        if ReplayedTools::of(item).is_some() {
             rewrite_tool_list(item.get_mut("tools"), ToolShape::Function, rewrite);
         }
     }

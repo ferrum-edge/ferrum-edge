@@ -2296,7 +2296,7 @@ fn count_prompt_characters(json: &Value) -> u64 {
     // Tool definitions, under every member that a provider lists them in.
     let definitions = tool_lists(json)
         .map(|(_, tools)| tools)
-        .chain(replayed_tool_lists(json).map(|(_, tools)| tools));
+        .chain(replayed_tool_lists(json).map(|(_, _, tools)| tools));
     for tools in definitions {
         count_definition_text(tools, &mut total);
     }

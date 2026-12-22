@@ -1166,6 +1166,42 @@ examples. Add `$.tools[*].input_schema`, `$.tools[*].functionDeclarations[*]`,
 `$.toolConfig.tools[*].toolSpec`, and `$.functions[*]` to a configured
 `extraction.request_json_paths` list.
 
+### `ai_tool_governor` checks every name in a tool definition
+
+**Behavior change.** With `inspect.request_tool_definitions: true`,
+`ai_tool_governor` now also checks:
+
+- the name of a Chat Completions custom tool (`tools[].custom.name`), which was
+  governed under the type `custom` alone;
+- the names of the tools in a Responses API namespace, besides the name of the
+  namespace;
+- the names in `mcp_list_tools` and `tool_search_output` input items, which a
+  client replays on later turns;
+- every name of an entry that has more than one, and an exact key for the `type`
+  of an entry that has a name.
+
+`ai_transcript_audit` records the names from the same places as `tool_names`.
+See
+[Names in tool definitions](plugins/ai_tool_governor.md#names-in-tool-definitions).
+
+**Who is affected.**
+
+- Policies with `default_action: deny` whose clients use namespaces: each tool in
+  a namespace needs a key, as its calls already do.
+- Policies with a `custom` or `mcp` key: the key still governs every tool of that
+  type that has no key of its own. A key that denies the name of a tool now
+  applies to it too, and `ai_tool_governor.tool_names` has the name of the tool
+  in place of `custom`.
+- Conversations with an MCP server that offers a denied tool: a turn that replays
+  the list is refused in `mode: enforce`.
+- `ai_transcript_audit`: a request that replays a long list can exceed the limit
+  of 64 names, and its record then has `tool_names_truncated`.
+
+**What to do.** Run the policy with `mode: dry_run` first and read
+`ai_tool_governor.tool_names`. Add keys or globs for the tools in namespaces. Let
+clients set `allowed_tools` on their `mcp` entries, so that a server's list has
+only the tools that the policy admits.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

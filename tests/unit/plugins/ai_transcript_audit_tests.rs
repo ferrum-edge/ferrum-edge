@@ -4342,6 +4342,62 @@ async fn tool_names_extracted_from_tools_and_functions() {
     assert!(names.contains(&"legacy_fn"), "{names:?}");
 }
 
+/// The record names the tools of every definition shape, also those that an
+/// earlier turn added.
+#[tokio::test]
+async fn tool_names_cover_every_definition_shape() {
+    let request = json!({
+        "model": "gpt-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "chat_fn"}, "name": "flat_fn"},
+            {"type": "custom", "custom": {"name": "custom_fn"}},
+            {"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "nested_fn"}]},
+            {"functionDeclarations": [{"name": "gemini_fn"}]},
+            {"type": "code_interpreter"}
+        ],
+        "toolConfig": {"tools": [{"toolSpec": {"name": "bedrock_fn"}}]},
+        "input": [{"type": "mcp_list_tools", "tools": [{"name": "listed_fn"}, {"name": "chat_fn"}]}]
+    });
+    let batch = json!({"requests": [
+        {"custom_id": "a", "params": {"messages": [], "tools": [{"name": "first_fn"}]}},
+        {"custom_id": "b", "params": {"messages": [], "tools": [{"name": "second_fn"}]}}
+    ]});
+    let all = json!([
+        "bedrock_fn",
+        "chat_fn",
+        "crm",
+        "custom_fn",
+        "flat_fn",
+        "gemini_fn",
+        "listed_fn",
+        "nested_fn"
+    ]);
+    for (body, expected) in [(request, all), (batch, json!(["first_fn", "second_fn"]))] {
+        let server = mock_sink().await;
+        let endpoint = format!("{}/ingest", server.uri());
+        let plugin = AiTranscriptAudit::new(
+            &config_with_sink(&endpoint, json!({})),
+            loopback_http_client(),
+        )
+        .unwrap();
+        plugin.start_background_tasks().expect("live start");
+        plugin.commit_background_tasks();
+        let mut ctx = make_ctx();
+        let headers = json_headers();
+        let body = body.to_string();
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, body.as_bytes())
+            .await;
+        plugin
+            .capture_final_response_body(&mut ctx, 200, &headers, br#"{"ok":true}"#)
+            .await;
+        let records = wait_for_records(&server).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["tool_names"], expected, "{body}");
+    }
+}
+
 #[tokio::test]
 async fn stream_end_without_on_end_omits_body() {
     // Bytes arrived but `on_end` never ran (abnormal end): the terminated hook

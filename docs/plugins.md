@@ -7394,6 +7394,8 @@ The model reads the tools it may call: their names, their descriptions, and the 
 - `ai_request_guard` counts the string values toward `max_prompt_characters`.
 - `ai_prompt_shield` scans names, descriptions, and schemas, member names included. Under `action: redact` it rewrites descriptions, titles, default values, and examples. A match in a tool name, a property name, an `enum`, or a `const` cannot be rewritten without changing what the tool accepts, so the request is refused like any other that cannot be redacted.
 
+`ai_tool_governor` with `inspect.request_tool_definitions` checks the name of each of these definitions against its policy (see [Names in tool definitions](plugins/ai_tool_governor.md#names-in-tool-definitions)), and `ai_transcript_audit` records the names as `tool_names`.
+
 The settings of a tool that the provider or an MCP server runs, such as `authorization` and `headers`, are not part of a definition. No credential in them goes to the embedding provider.
 
 #### Schemas and template arguments

@@ -488,6 +488,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `indirect_prompt_injection` pack applies to tool definitions, and the shield's
   `redact` action rewrites their descriptions, titles, default values, and
   examples. See the upgrade guide.
+- **`ai_tool_governor` checks every name in a tool definition.** With
+  `inspect.request_tool_definitions`, the names of Chat Completions custom tools,
+  of the tools in a Responses API namespace, and of the tools that
+  `mcp_list_tools` and `tool_search_output` input items replay are checked
+  against the `tools` policy, and an entry with several names is checked under
+  each. The keys `custom` and `mcp` govern the tools of their type that have no
+  key of their own. `ai_transcript_audit` records the names from the same places
+  as `tool_names`. See the upgrade guide.
 
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery
