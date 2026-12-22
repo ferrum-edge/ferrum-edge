@@ -2786,7 +2786,7 @@ where
     let mut mesh_refusals =
         mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc).into_iter();
     if let Some(first) = mesh_refusals.next() {
-        further_refusals.extend(mesh_refusals);
+        passes.further_refusals.extend(mesh_refusals);
         return Err(first);
     }
 
@@ -2842,7 +2842,7 @@ where
     let mut service_entry_refusals =
         mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc).into_iter();
     if let Some(first) = service_entry_refusals.next() {
-        further_refusals.extend(service_entry_refusals);
+        passes.further_refusals.extend(service_entry_refusals);
         return Err(first);
     }
 

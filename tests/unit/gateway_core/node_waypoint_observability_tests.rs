@@ -7,7 +7,7 @@ use ferrum_edge::config::types::GatewayConfig;
 use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::modes::mesh::node_waypoint_observability::{
     self, NodeWaypointAssertedIdentityRejectReason, NodeWaypointDestinationPolicyRejectReason,
-    NodeWaypointHboneHandshakePhase,
+    NodeWaypointHboneHandshakePhase, OutboundCapturePortConflicts,
 };
 use ferrum_edge::plugins::mesh::spiffe_identity::SpiffeIdentityConnectionCache;
 use ferrum_edge::plugins::prometheus_metrics::MetricsRegistry;
@@ -81,6 +81,39 @@ fn disabled_producers_do_not_increment() {
         before.plaintext_fallback_attempts
     );
     assert!(!after.enabled);
+}
+
+#[test]
+fn outbound_capture_port_conflicts_render_as_a_gauge_per_family() {
+    const NAME: &str = "ferrum_mesh_node_waypoint_outbound_capture_port_conflicts";
+    let _guard = observability_test_guard();
+    node_waypoint_observability::set_enabled(true);
+    let render = |gateway_ns_label: &str| {
+        let mut output = String::new();
+        node_waypoint_observability::render_prometheus(&mut output, gateway_ns_label);
+        output
+    };
+
+    node_waypoint_observability::set_outbound_capture_port_conflicts(
+        OutboundCapturePortConflicts { ipv4: 2, ipv6: 0 },
+    );
+    let held = render("");
+    let namespaced = render(",gateway_namespace=\"edge\"");
+    node_waypoint_observability::set_outbound_capture_port_conflicts(
+        OutboundCapturePortConflicts::default(),
+    );
+    let released = render("");
+    node_waypoint_observability::set_enabled(false);
+    let disabled = render("");
+
+    assert!(held.contains(&format!("# TYPE {NAME} gauge\n")), "{held}");
+    assert!(held.contains(&format!("{NAME}{{family=\"ipv4\"}} 2\n")));
+    assert!(held.contains(&format!("{NAME}{{family=\"ipv6\"}} 0\n")));
+    assert!(namespaced.contains(&format!(
+        "{NAME}{{family=\"ipv4\",gateway_namespace=\"edge\"}} 2\n"
+    )));
+    assert!(released.contains(&format!("{NAME}{{family=\"ipv4\"}} 0\n")));
+    assert!(!disabled.contains(NAME));
 }
 
 #[test]
