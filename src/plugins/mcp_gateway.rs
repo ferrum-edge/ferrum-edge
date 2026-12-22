@@ -27,6 +27,9 @@ use url::Url;
 
 use crate::config::types::{BackendScheme, BackendTlsConfig, Consumer};
 use crate::plugins::utils::auth_flow::ExternalIdentityRealm;
+use crate::plugins::utils::resource_uri::{
+    ResourceUriForms, ResourceUriPattern, ResourceUriReadings, canonical_resource_uri,
+};
 use crate::plugins::utils::{mcp_jsonrpc, redacted_endpoint_url_str};
 use crate::util::unknown_keys::reject_unknown_keys;
 
@@ -462,15 +465,16 @@ struct McpPolicy {
     resources: HashMap<String, PolicyAction>,
     /// Every configured exact-resource deny (`policy.resources` key without a
     /// `{...}` expression, in `mcp://{server_id}/...` form) decoded to its
-    /// `(server_id, upstream URI)` identity at load. Reads and lists compare
-    /// it directly against the resolved upstream URI, so a deny never depends
-    /// on that resource having been discovered in this session.
+    /// `(server_id, canonical upstream URI)` identity at load. Reads and lists
+    /// compare it with every form of the resolved upstream URI
+    /// ([`ResourceUriForms`]), so a deny never depends on that resource having
+    /// been discovered in this session, nor on how the client spelled it.
     exact_resource_denies: HashSet<(String, String)>,
     /// Every configured resource-template deny (`policy.resources` key with a
     /// `{...}` expression) compiled at load to `(server_id, upstream URI
-    /// template matcher)`, the same matcher discovered templates use. Like
-    /// exact denies, it decides without the session's template catalog.
-    template_resource_denies: Vec<(String, Arc<Regex>)>,
+    /// template pattern)`. Like exact denies, it decides without the session's
+    /// template catalog and for every form of the upstream URI.
+    template_resource_denies: Vec<(String, ResourceUriPattern)>,
     /// Every ACL group name referenced by a `policy.tools.*.allowed_groups` or
     /// `denied_groups` list, interned at config load to its bit position in an
     /// [`McpGroupSet`]. Empty when no tool entry carries a group condition, in
@@ -502,18 +506,29 @@ impl McpPolicy {
             .unwrap_or(self.default_resource_action)
     }
 
+    /// Whether any resource deny is configured by key.
+    fn has_configured_resource_denies(&self) -> bool {
+        !self.exact_resource_denies.is_empty() || !self.template_resource_denies.is_empty()
+    }
+
+    /// Whether some resource read can be refused at all.
+    fn may_deny_resources(&self) -> bool {
+        self.default_resource_action != PolicyAction::Allow || self.has_configured_resource_denies()
+    }
+
     /// Whether a configured exact or template deny covers this upstream
     /// resource of `server_id`, decided from configuration alone.
-    fn configured_resource_deny(&self, server_id: &str, upstream_uri: &str) -> bool {
+    fn configured_resource_deny(&self, server_id: &str, upstream_uri: &ResourceUriForms) -> bool {
         (!self.exact_resource_denies.is_empty()
-            && self
-                .exact_resource_denies
-                .contains(&(server_id.to_string(), upstream_uri.to_string())))
+            && upstream_uri.iter().any(|form| {
+                self.exact_resource_denies
+                    .contains(&(server_id.to_string(), form.to_string()))
+            }))
             || self
                 .template_resource_denies
                 .iter()
-                .any(|(deny_server, matcher)| {
-                    deny_server == server_id && matcher.is_match(upstream_uri)
+                .any(|(deny_server, pattern)| {
+                    deny_server == server_id && pattern.matches(upstream_uri)
                 })
     }
 
@@ -765,7 +780,9 @@ impl McpUpstreamHeaders {
     fn apply_to_map(&self, headers: &mut HashMap<String, String>) {
         for (name, value) in self.0.iter() {
             let intact = {
-                let mut spellings = headers.keys().filter(|key| key.eq_ignore_ascii_case(name));
+                let mut spellings = headers.keys().filter(|key| {
+                    crate::proxy::headers::field_names_equivalent_for_backends(key, name)
+                });
                 matches!(
                     (spellings.next(), spellings.next()),
                     (Some(key), None) if key == name
@@ -1104,6 +1121,8 @@ struct PromptCatalogEntry {
 struct ResourceCatalogEntry {
     public_uri: String,
     upstream_uri: String,
+    /// [`canonical_resource_uri`] of `upstream_uri`; `None` when it has none.
+    canonical_upstream_uri: Option<String>,
     server_id: String,
     namespace: String,
     name: Option<String>,
@@ -1123,6 +1142,8 @@ struct ResourceTemplateCatalogEntry {
     annotations: Option<Value>,
     icons: Option<Value>,
     uri_template_regex: Arc<Regex>,
+    /// The template as resource policy compares it; `uri_template_regex` routes.
+    policy_pattern: Option<Arc<ResourceUriPattern>>,
 }
 
 struct RequestRewrite<'a> {
@@ -1749,8 +1770,8 @@ impl McpGateway {
         // so a configured header may not set either of them.
         for server in servers.values() {
             if server.headers.names().any(|name| {
-                name.eq_ignore_ascii_case(&sessions.downstream_session_header)
-                    || name.eq_ignore_ascii_case(&sessions.upstream_session_header)
+                bridge_header_names_match(name, &sessions.downstream_session_header)
+                    || bridge_header_names_match(name, &sessions.upstream_session_header)
             }) {
                 return Err(format!(
                     "mcp_gateway: server {:?} `headers` may not set an MCP session header (`sessions.downstream_session_header` / `sessions.upstream_session_header`)",
@@ -5024,6 +5045,7 @@ impl McpGateway {
         let public_uri = public_resource_uri(&server.server_id, &upstream_uri);
         Some(ResourceCatalogEntry {
             public_uri,
+            canonical_upstream_uri: canonical_resource_uri(&upstream_uri),
             upstream_uri,
             server_id: server.server_id.clone(),
             namespace: server.namespace.clone(),
@@ -5060,6 +5082,7 @@ impl McpGateway {
                 return None;
             }
         };
+        let policy_pattern = ResourceUriPattern::new(&upstream_uri_template).map(Arc::new);
         Some(ResourceTemplateCatalogEntry {
             public_uri_template: public_resource_template_uri(
                 &server.server_id,
@@ -5086,6 +5109,7 @@ impl McpGateway {
             annotations: item.get("annotations").cloned(),
             icons: item.get("icons").cloned(),
             uri_template_regex,
+            policy_pattern,
         })
     }
 
@@ -6004,6 +6028,16 @@ impl McpGateway {
     /// matching enabled template. A read with no binding falls back to
     /// `policy.default_resource_action`.
     ///
+    /// "The same upstream URI" means the same resource: denies are compared
+    /// with every form of the URI ([`ResourceUriForms`]), because the upstream
+    /// may decode or normalize it before its lookup. A URI with no such form is
+    /// refused while this policy can refuse anything.
+    ///
+    /// With a non-allow default, a read bound only by templates must also stay
+    /// inside them once its URI is decoded and resolved
+    /// ([`Self::allow_covers_resolved_resource`]); otherwise it names a resource
+    /// no entry allows and the default decides.
+    ///
     /// With a non-allow default, an exact resource that was never discovered
     /// would deny a read routed through an allowed template; when this
     /// server's exact-resource list has never succeeded that cannot be ruled
@@ -6018,29 +6052,45 @@ impl McpGateway {
         if let Some(action) = self.policy.resources.get(public_uri) {
             return Some(*action);
         }
-        if self
-            .policy
-            .configured_resource_deny(server_id, upstream_uri)
-        {
+        if !self.policy.may_deny_resources() {
+            return Some(PolicyAction::Allow);
+        }
+        let Some(forms) = ResourceUriForms::of(upstream_uri) else {
+            return Some(PolicyAction::Deny);
+        };
+        if self.policy.configured_resource_deny(server_id, &forms) {
             return Some(PolicyAction::Deny);
         }
         let mut exact_bound = false;
-        for entry in catalog
-            .resources
-            .values()
-            .filter(|entry| entry.server_id == server_id && entry.upstream_uri == upstream_uri)
-        {
-            exact_bound = true;
+        for entry in catalog.resources.values().filter(|entry| {
+            entry.server_id == server_id
+                && (entry.upstream_uri == upstream_uri
+                    || entry
+                        .canonical_upstream_uri
+                        .as_deref()
+                        .is_some_and(|canonical| forms.contains(canonical)))
+        }) {
+            exact_bound |= entry.upstream_uri == upstream_uri;
             let action = self.policy.action_for_resource(&entry.public_uri);
             if action != PolicyAction::Allow {
                 return Some(action);
             }
         }
         let mut template_bound = false;
-        for entry in catalog.resource_templates.values().filter(|entry| {
-            entry.server_id == server_id && entry.uri_template_regex.is_match(upstream_uri)
-        }) {
-            template_bound = true;
+        for entry in catalog.resource_templates.values() {
+            if entry.server_id != server_id {
+                continue;
+            }
+            let routes = entry.uri_template_regex.is_match(upstream_uri);
+            if !routes
+                && !entry
+                    .policy_pattern
+                    .as_deref()
+                    .is_some_and(|pattern| pattern.matches(&forms))
+            {
+                continue;
+            }
+            template_bound |= routes;
             let action = self.policy.action_for_resource(&entry.public_uri_template);
             if action != PolicyAction::Allow {
                 return Some(action);
@@ -6049,15 +6099,47 @@ impl McpGateway {
         if !exact_bound && !template_bound {
             return Some(self.policy.default_resource_action);
         }
-        if !exact_bound
-            && self.policy.default_resource_action != PolicyAction::Allow
-            && !catalog
+        if !exact_bound && self.policy.default_resource_action != PolicyAction::Allow {
+            if !self.allow_covers_resolved_resource(catalog, server_id, upstream_uri) {
+                return Some(self.policy.default_resource_action);
+            }
+            if !catalog
                 .last_good
                 .contains(&(server_id.to_string(), "resources"))
-        {
-            return None;
+            {
+                return None;
+            }
         }
         Some(PolicyAction::Allow)
+    }
+
+    /// Whether an allowed template or an allowed exact resource of `server_id`
+    /// covers every resource `upstream_uri` names once it is decoded and
+    /// resolved ([`ResourceUriReadings`]).
+    fn allow_covers_resolved_resource(
+        &self,
+        catalog: &McpCatalog,
+        server_id: &str,
+        upstream_uri: &str,
+    ) -> bool {
+        let allowed =
+            |public_key: &str| self.policy.action_for_resource(public_key) == PolicyAction::Allow;
+        ResourceUriReadings::of(upstream_uri).is_some_and(|readings| {
+            readings.iter().all(|(reading, form)| {
+                catalog.resource_templates.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry
+                            .policy_pattern
+                            .as_deref()
+                            .is_some_and(|pattern| pattern.covers((reading, form)))
+                        && allowed(&entry.public_uri_template)
+                }) || catalog.resources.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry.canonical_upstream_uri.as_deref() == Some(form)
+                        && allowed(&entry.public_uri)
+                })
+            })
+        })
     }
 
     /// Whether `resources/list` publishes an exact resource: the decision a
@@ -6068,10 +6150,13 @@ impl McpGateway {
         if let Some(action) = self.policy.resources.get(&entry.public_uri) {
             return *action == PolicyAction::Allow;
         }
-        !self
-            .policy
-            .configured_resource_deny(&entry.server_id, &entry.upstream_uri)
-            && self.policy.default_resource_action == PolicyAction::Allow
+        self.policy.default_resource_action == PolicyAction::Allow
+            && (!self.policy.has_configured_resource_denies()
+                || ResourceUriForms::of(&entry.upstream_uri).is_some_and(|forms| {
+                    !self
+                        .policy
+                        .configured_resource_deny(&entry.server_id, &forms)
+                }))
     }
 
     /// Metadata for a prompt / resource request refused by policy.
@@ -8711,13 +8796,19 @@ enum ResponseRewriteOutcome {
 /// to the tool-selected upstream: [`MCP_CLIENT_CREDENTIAL_HEADERS`] and every
 /// name in the route's credential-header registry (which also lists the
 /// configured `servers.*.headers` names, so a client copy cannot survive).
-/// Case-insensitive, allocation-free, and never logs a value.
+/// Matched the way a CGI-style backend reads a field name (ASCII
+/// case-insensitive, `_` read as `-`), allocation-free, and never logs a value.
 fn strip_client_credential_headers(ctx: &RequestContext, headers: &mut HashMap<String, String>) {
+    use crate::proxy::headers::field_names_equivalent_for_backends;
+
+    let route_credentials = ctx.request_headers_requiring_redaction();
     headers.retain(|name, _| {
         !(MCP_CLIENT_CREDENTIAL_HEADERS
             .iter()
-            .any(|credential| name.eq_ignore_ascii_case(credential))
-            || ctx.request_header_requires_redaction(name))
+            .any(|credential| field_names_equivalent_for_backends(name, credential))
+            || route_credentials
+                .iter()
+                .any(|credential| field_names_equivalent_for_backends(name, credential)))
     });
 }
 
@@ -10893,11 +10984,12 @@ fn header_value<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<
         .map(String::as_str)
 }
 
-/// Remove every header entry whose name matches `name` case-insensitively.
-/// Header map keys are not guaranteed to be lowercased (see `header_value`'s
-/// fallback), so match by `eq_ignore_ascii_case` rather than a single lookup.
+/// Remove every request-header entry an upstream would read as `name`: header
+/// map keys are not guaranteed to be lowercased (see `header_value`'s
+/// fallback), and a CGI-style upstream reads `_` as `-`, so a single lookup
+/// would leave a client's `X_Upstream_Key` beside the gateway's value.
 fn remove_header(headers: &mut HashMap<String, String>, name: &str) {
-    headers.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    crate::proxy::headers::remove_backend_equivalent_request_headers(headers, name);
 }
 
 fn optional_object<'a>(
@@ -11313,9 +11405,10 @@ fn parse_policy(object: &Map<String, Value>) -> Result<McpPolicy, String> {
 /// deny; one carrying a `{...}` expression is a template deny and must decode
 /// to a valid URI template (the public template URI keeps expressions raw and
 /// percent-encodes the literal parts). A template deny that cannot be compiled
-/// is refused at load: silently ignoring it would leave its resources open. An
-/// exact key in any other form can only ever match that exact requested
-/// spelling, which the per-key lookup already handles.
+/// is refused at load: silently ignoring it would leave its resources open, and
+/// so is a deny whose percent-encoding is nested too deep to compare. An exact
+/// key in any other form can only ever match that exact requested spelling,
+/// which the per-key lookup already handles.
 fn parse_resource_deny_bindings(
     resources: &HashMap<String, PolicyAction>,
 ) -> Result<ResourceDenyBindings, String> {
@@ -11337,18 +11430,22 @@ fn parse_resource_deny_bindings(
             });
         match (decoded, is_template) {
             (Some((server_id, upstream_template)), true) => {
-                let matcher = uri_template_regex(&upstream_template).map_err(|_| {
+                uri_template_regex(&upstream_template).map_err(|_| {
                     "mcp_gateway: `policy.resources` template deny keys must be public resource-template URIs (`mcp://{server_id}/...` with valid `{...}` expressions)".to_string()
                 })?;
-                templates.push((server_id, Arc::new(matcher)));
+                let pattern = ResourceUriPattern::new(&upstream_template)
+                    .ok_or_else(resource_deny_nesting_error)?;
+                templates.push((server_id, pattern));
             }
             (None, true) => {
                 return Err(
                     "mcp_gateway: `policy.resources` template deny keys must be public resource-template URIs (`mcp://{server_id}/...` with valid `{...}` expressions)".to_string(),
                 );
             }
-            (Some(identity), false) => {
-                exact.insert(identity);
+            (Some((server_id, upstream_uri)), false) => {
+                let canonical = canonical_resource_uri(&upstream_uri)
+                    .ok_or_else(resource_deny_nesting_error)?;
+                exact.insert((server_id, canonical));
             }
             (None, false) => {}
         }
@@ -11356,8 +11453,13 @@ fn parse_resource_deny_bindings(
     Ok((exact, templates))
 }
 
-/// Exact `(server_id, upstream URI)` denies and compiled template denies.
-type ResourceDenyBindings = (HashSet<(String, String)>, Vec<(String, Arc<Regex>)>);
+fn resource_deny_nesting_error() -> String {
+    "mcp_gateway: `policy.resources` deny keys must not nest percent-encoding more than 8 levels deep"
+        .to_string()
+}
+
+/// Exact `(server_id, canonical upstream URI)` denies and template denies.
+type ResourceDenyBindings = (HashSet<(String, String)>, Vec<(String, ResourceUriPattern)>);
 
 /// `allow` / `deny` action spelling shared by the prompt and resource
 /// families. `hide_from_discovery` is a tool-only action: a prompt or resource
@@ -11775,7 +11877,8 @@ fn parse_servers(
 /// the process environment at load through the shared plugin-secret
 /// namespace; any other `${...}` reference is refused before anything is read.
 /// The final value must be a valid HTTP header value. Names must be valid
-/// HTTP header names, unique case-insensitively, and none of the
+/// HTTP header names, unique case-insensitively with `_` read as `-` (a
+/// CGI-style upstream reads both spellings as one field), and none of the
 /// gateway-owned request headers (see [`MCP_SERVER_HEADER_RESERVED`]).
 /// Diagnostics never echo a configured name or value.
 fn parse_server_headers(
@@ -11809,9 +11912,11 @@ fn parse_server_headers(
                 "mcp_gateway: server {server_id:?} `headers` may not set a gateway-owned request header (hop-by-hop, framing, content negotiation, `mcp-protocol-version`, `last-event-id`, `host`, forwarding, hop-count, or `x-consumer-*` assertion headers)"
             ));
         }
-        if resolved.iter().any(|(existing, _)| existing == &lower) {
+        if resolved.iter().any(|(existing, _)| {
+            crate::proxy::headers::field_names_equivalent_for_backends(existing, &lower)
+        }) {
             return Err(format!(
-                "mcp_gateway: server {server_id:?} `headers` names one header more than once (names are case-insensitive)"
+                "mcp_gateway: server {server_id:?} `headers` names one header more than once (names are case-insensitive, with `_` read as `-`)"
             ));
         }
         let Some(raw) = value.as_str() else {

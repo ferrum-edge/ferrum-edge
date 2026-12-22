@@ -11,6 +11,7 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 
+pub mod bounded_record;
 pub mod non_blocking;
 pub mod runtime_overlay;
 

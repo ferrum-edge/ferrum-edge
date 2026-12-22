@@ -31,7 +31,7 @@ use crate::config::types::{Proxy, UpstreamTarget};
 use crate::dns::DnsCache;
 use crate::identity::{SharedSvidBundle, SvidBundle};
 use crate::modes::mesh::hbone::{
-    BAGGAGE_HEADER, ISTIO_HBONE_PORT, UdpSourceIdentity, baggage_header_for_source,
+    BAGGAGE_HEADER, ISTIO_HBONE_PORT, UdpSourceAssertion, baggage_header_for_source,
     baggage_header_for_udp_source,
 };
 use crate::pool::{PoolCreateCaller, SharedCreationRole, SharedCreationSlot};
@@ -2168,8 +2168,9 @@ impl HboneConnectionPool {
     /// closed before the dial. Distinct from [`Self::get_tunnel_via`], which
     /// hardcodes the `hbone` marker on the pooled byte-stream path.
     //
-    // Callers: the mesh UDP capture egress datapath (Linux-only, `IP_TRANSPARENT`)
-    // AND the cross-platform UDP capability probe ([`Self::warmup_datagram_connection_via`]),
+    // Callers: the mesh UDP capture egress datapath (Linux-only, `IP_TRANSPARENT`),
+    // the ServiceWaypoint datagram relay's NodeWaypoint hop (issue #8087), and the
+    // cross-platform UDP capability probe ([`Self::warmup_datagram_connection_via`]),
     // so this is reachable on every platform.
     #[allow(clippy::too_many_arguments)]
     pub async fn get_datagram_tunnel(
@@ -2183,7 +2184,7 @@ impl HboneConnectionPool {
         expected_peer: Option<&crate::identity::SpiffeId>,
         expected_trust_domain: Option<&crate::identity::spiffe::TrustDomain>,
         sni_override: Option<&str>,
-        asserted_source: Option<&UdpSourceIdentity>,
+        asserted_source: UdpSourceAssertion<'_>,
     ) -> Result<H2ConnectTunnel, HbonePoolError> {
         let (source_identity, _fingerprint) = self.current_svid_identity_cached()?;
         let pool_config = self.pool_config.for_proxy(proxy);
@@ -2227,10 +2228,11 @@ impl HboneConnectionPool {
             self.effective_max_header_list_size(),
         )
         .await?;
-        let baggage = asserted_source.map_or_else(
-            || baggage_header_for_source(&source_identity),
-            baggage_header_for_udp_source,
-        );
+        let baggage = match asserted_source {
+            UdpSourceAssertion::Gateway => baggage_header_for_source(&source_identity),
+            UdpSourceAssertion::Principal(principal) => baggage_header_for_source(principal),
+            UdpSourceAssertion::Workload(workload) => baggage_header_for_udp_source(workload),
+        };
         tokio::time::timeout(
             connect_timeout,
             open_h2_connect_stream(
@@ -2287,7 +2289,7 @@ impl HboneConnectionPool {
                 expected_peer,
                 None,
                 None,
-                None,
+                UdpSourceAssertion::Gateway,
             )
             .await?;
         Ok(())
