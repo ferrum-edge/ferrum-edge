@@ -103,14 +103,26 @@
 //! circuit-breaker probe slot is released immediately (the session is not a
 //! probe outcome), and no load-balancer connection is charged.
 //!
-//! Live sessions are re-checked against the published config generation. A
-//! reload that deletes the proxy, removes the destination from its upstream or
-//! from the route's subset, or pins the route to another subset tears the
-//! session down; it is never grandfathered. So does a reload that moves the
-//! route's effective `dns_override` ([`dns_override_pin_unchanged`]): the
-//! tunnel owns one CONNECTED socket, fixed to the address admission resolved,
-//! so a route that now maps this destination somewhere else can only be
-//! honoured by ending the session — the established pin is never silently kept.
+//! Live sessions are re-checked once per second against the published
+//! configuration and load-balancer targets ([`DestinationWatch`]). A tunnel does
+//! not outlive its destination's membership in the route's pool, because the
+//! address of a target that is gone can be given to another workload and the
+//! tunnel's connected socket would not notice:
+//!
+//! * A reload that deletes the proxy, removes the destination from its upstream
+//!   or from the route's subset, or pins the route to another subset tears the
+//!   session down; it is never grandfathered. So does a reload that moves the
+//!   route's effective `dns_override` ([`dns_override_pin_unchanged`]): the
+//!   socket is fixed to the address admission resolved, so a route that now maps
+//!   this destination somewhere else can only be honoured by ending the session.
+//! * A destination that service discovery leaves out of the pool ends the
+//!   session after [`DISCOVERY_WITHDRAWAL_GRACE`] of continuous absence. One
+//!   that returns earlier keeps it, also when an unrelated reload happens in
+//!   between.
+//! * A destination that now requires a transport a direct UDP socket cannot
+//!   provide ends the session at once, whoever changed it.
+//!
+//! Load-balancer health and SRV priority never end a session.
 //!
 //! # Authorization lifetime (issue #3860)
 //!
@@ -186,7 +198,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::config::types::{Proxy, UpstreamTarget};
-use crate::load_balancer::NamedTarget;
+use crate::load_balancer::{LoadBalancer, LoadBalancerCacheInner, NamedTarget};
 use crate::plugins::{Plugin, RequestContext, TransactionSummary};
 use crate::proxy::ProxyState;
 use crate::request_epoch::RequestEpoch;
@@ -210,6 +222,15 @@ const MAX_CAPSULE_HEADER_BYTES: usize = 16;
 /// observed at this cadence, so it also bounds how long a withdrawn route can
 /// keep relaying.
 const SUPERVISOR_TICK: Duration = Duration::from_secs(1);
+
+/// How long service discovery may leave a live tunnel's destination out of the
+/// route's pool before the tunnel ends.
+///
+/// This is two default poll intervals (30 seconds each). A target that one
+/// answer missed is back with the next one, so the tunnel ends only when a
+/// second answer in a row leaves the target out. It is not longer because the
+/// address of a withdrawn target can be given to another workload.
+pub const DISCOVERY_WITHDRAWAL_GRACE: Duration = Duration::from_secs(60);
 
 /// Grace given to the client-bound relay to flush and `finish()` the QUIC
 /// stream after the supervisor decides to close.
@@ -674,10 +695,10 @@ impl ConnectUdpDestinationRefusal {
 ///   When `health` is `Some`, admission reuses the balancer's health-aware
 ///   RFC 2782 SRV priority boundary over that same pool, so a client cannot
 ///   name a standby tier while a lower-numbered tier is still healthy, nor any
-///   member of a subset that has no healthy member. The live generation
-///   re-check passes `health: None` so that gate is not consulted: an
-///   operator failover tier is an admission boundary, but a transient health
-///   blip or a recovered primary must not kill an established tunnel.
+///   member of a subset that has no healthy member. The live re-check passes
+///   `health: None` so that gate is not consulted: an operator failover tier is
+///   an admission boundary, but a transient health blip or a recovered primary
+///   must not kill an established tunnel.
 /// * The transport screening runs over EVERY matching target of the upstream,
 ///   not the first one and not only the ones in the route's pool. An
 ///   upstream may legitimately list one `host:port` more than once (differing
@@ -685,7 +706,7 @@ impl ConnectUdpDestinationRefusal {
 ///   sibling that requires HBONE, mesh mTLS, cross-cluster, or Unix dispatch.
 pub fn admit_connect_udp_destination(
     proxy: &Proxy,
-    lb_snapshot: &crate::load_balancer::LoadBalancerCacheInner,
+    lb_snapshot: &LoadBalancerCacheInner,
     host: &str,
     port: u16,
     health: Option<&crate::load_balancer::HealthContext<'_>>,
@@ -715,21 +736,8 @@ pub fn admit_connect_udp_destination(
         return Err(ConnectUdpDestinationRefusal::NotConfigured);
     }
 
-    for (_, target) in balancer.targets_named(host, port) {
-        let target: &UpstreamTarget = target;
-        // CONNECT-UDP dials a direct UDP socket, not the HTTP mesh egress pools
-        // that made `h3_bridge_transport_refusal` Unix-only. Mesh HBONE / sidecar
-        // mTLS / cross-cluster still cannot be tunnelled.
-        if let Some(reason) =
-            crate::proxy::backend_dispatch::direct_http_mesh_transport_refusal(Some(target))
-        {
-            return Err(ConnectUdpDestinationRefusal::TransportRequired(reason));
-        }
-        if let Some(reason) =
-            crate::proxy::backend_dispatch::h3_bridge_transport_refusal(Some(target))
-        {
-            return Err(ConnectUdpDestinationRefusal::TransportRequired(reason));
-        }
+    if let Some(reason) = required_transport(balancer, host, port) {
+        return Err(ConnectUdpDestinationRefusal::TransportRequired(reason));
     }
     match named {
         NamedTarget::Eligible(target) => Ok(AdmittedConnectUdpDestination::UpstreamTarget(target)),
@@ -738,21 +746,17 @@ pub fn admit_connect_udp_destination(
     }
 }
 
-/// Boolean projection of [`admit_connect_udp_destination`] for callers that only
-/// need "is this still an admissible destination" — notably the live
-/// generation re-check, which fails the tunnel closed on a configuration
-/// refusal (destination left the upstream or the route's subset, the route was
-/// pinned to another subset, or the destination now requires another transport).
-/// Pass `health: None` there so health and SRV-tier eligibility are not
-/// consulted.
-pub fn destination_is_configured(
-    proxy: &Proxy,
-    lb_snapshot: &crate::load_balancer::LoadBalancerCacheInner,
-    host: &str,
-    port: u16,
-    health: Option<&crate::load_balancer::HealthContext<'_>>,
-) -> bool {
-    admit_connect_udp_destination(proxy, lb_snapshot, host, port, health).is_ok()
+/// The transport that some listing of `host:port` in the upstream requires and
+/// a direct UDP socket cannot provide.
+fn required_transport(balancer: &LoadBalancer, host: &str, port: u16) -> Option<&'static str> {
+    balancer.targets_named(host, port).find_map(|(_, target)| {
+        let target: &UpstreamTarget = target;
+        // CONNECT-UDP dials a direct UDP socket, not the HTTP mesh egress pools
+        // that made `h3_bridge_transport_refusal` Unix-only. Mesh HBONE / sidecar
+        // mTLS / cross-cluster still cannot be tunnelled.
+        crate::proxy::backend_dispatch::direct_http_mesh_transport_refusal(Some(target))
+            .or_else(|| crate::proxy::backend_dispatch::h3_bridge_transport_refusal(Some(target)))
+    })
 }
 
 /// Whether a live route still pins the tunnel's destination address the way the
@@ -764,8 +768,8 @@ pub fn destination_is_configured(
 /// precedence, so a generation that changes it — in either direction, including
 /// `Some` → `None` and `None` → `Some` — now maps this logical destination
 /// somewhere else while the live socket stays pinned to the old address. There
-/// is no re-pin: `destination_is_configured` alone would keep relaying to the
-/// withdrawn address because the requested `host:port` is still configured.
+/// is no re-pin: pool membership alone would keep relaying to the withdrawn
+/// address because the requested `host:port` is still configured.
 ///
 /// The comparison is exact rather than resolved: it asks only whether the route
 /// still says the same thing, so it performs no lookup, reads no target
@@ -773,11 +777,193 @@ pub fn destination_is_configured(
 /// override counts as a change and fails the tunnel closed, which is the safe
 /// direction.
 ///
-/// This is deliberately NOT general policy reauthentication — the admitted
-/// destination set is re-checked by `destination_is_configured`, and plugin
-/// route overrides already fail closed on any generation change.
+/// This is deliberately NOT general policy reauthentication — pool membership
+/// is re-checked by [`DestinationWatch`], and plugin route overrides already
+/// fail closed on any generation change.
 pub fn dns_override_pin_unchanged(admitted: Option<&str>, live: Option<&str>) -> bool {
     admitted == live
+}
+
+/// Where a live tunnel's destination stands in the published pool of its route.
+enum LiveDestination {
+    InPool,
+    NotInPool,
+    /// A listing of the destination requires a transport that a direct UDP
+    /// socket cannot provide.
+    TransportRequired,
+}
+
+/// Re-run admission for a live tunnel. Health is not consulted: CONNECT-UDP is
+/// admitted, never balanced, and a transient health flap or a recovered primary
+/// SRV tier must not tear down an established tunnel.
+fn live_destination(
+    route: &Proxy,
+    lb_snapshot: &LoadBalancerCacheInner,
+    target: &ConnectUdpTarget,
+) -> LiveDestination {
+    match admit_connect_udp_destination(route, lb_snapshot, &target.host, target.port, None) {
+        Ok(_) => LiveDestination::InPool,
+        Err(ConnectUdpDestinationRefusal::TransportRequired(_)) => {
+            LiveDestination::TransportRequired
+        }
+        Err(
+            ConnectUdpDestinationRefusal::NotConfigured
+            | ConnectUdpDestinationRefusal::SrvPriorityTierNotActive,
+        ) => {
+            // Admission screens the pool first. A destination that left the pool
+            // and gained a required transport in one change is not a flap.
+            let listed_elsewhere = route
+                .upstream_id
+                .as_deref()
+                .and_then(|upstream_id| lb_snapshot.balancer(&route.namespace, upstream_id))
+                .and_then(|balancer| required_transport(balancer, &target.host, target.port));
+            match listed_elsewhere {
+                Some(_) => LiveDestination::TransportRequired,
+                None => LiveDestination::NotInPool,
+            }
+        }
+    }
+}
+
+/// What configuration contributes to a route's pool. While it is equal, the pool
+/// changes only through the targets service discovery finds.
+#[derive(PartialEq, Eq)]
+struct ConfiguredPool {
+    /// `LoadBalancer::pool_revision` of the route's upstream.
+    upstream_revision: u64,
+    subset: Option<String>,
+    /// Can name the per-port lane of the route's first pick.
+    backend_port: u16,
+}
+
+impl ConfiguredPool {
+    /// `None` when the route has no upstream, or its upstream is not published.
+    fn of(route: &Proxy, lb_snapshot: &LoadBalancerCacheInner) -> Option<Self> {
+        let balancer = lb_snapshot.balancer(&route.namespace, route.upstream_id.as_deref()?)?;
+        Some(Self {
+            upstream_revision: balancer.pool_revision,
+            subset: route.upstream_subset.clone(),
+            backend_port: route.backend_port,
+        })
+    }
+}
+
+/// Follows a live tunnel's destination through the published request epochs.
+///
+/// See the module documentation for the rules. The supervisor calls
+/// [`Self::check`] on every tick; while nothing was published it compares two
+/// integers and, for an absent destination, one instant.
+pub struct DestinationWatch<'a> {
+    /// The route as admission saw it, with any plugin route override applied.
+    route: &'a Proxy,
+    route_overrides_applied: bool,
+    target: &'a ConnectUdpTarget,
+    admitted_generation: u64,
+    /// Generations of the epoch that was checked last.
+    config_generation: u64,
+    lb_generation: u64,
+    /// The configured part of the pool in that epoch.
+    pool: Option<ConfiguredPool>,
+    /// When service discovery was first seen to leave the destination out of the
+    /// pool. `None` while the destination is in it.
+    absent_since: Option<Instant>,
+}
+
+impl<'a> DestinationWatch<'a> {
+    /// Start from the epoch the tunnel was admitted under.
+    pub fn new(
+        admitted: &RequestEpoch,
+        route: &'a Proxy,
+        route_overrides_applied: bool,
+        target: &'a ConnectUdpTarget,
+    ) -> Self {
+        Self {
+            route,
+            route_overrides_applied,
+            target,
+            admitted_generation: admitted.config_generation,
+            config_generation: admitted.config_generation,
+            lb_generation: admitted.lb_generation,
+            pool: ConfiguredPool::of(route, &admitted.load_balancer),
+            absent_since: None,
+        }
+    }
+
+    /// Why the tunnel must end now, if it must.
+    pub fn check(&mut self, current: &RequestEpoch, now: Instant) -> Option<SessionEnd> {
+        let reloaded = current.config_generation != self.config_generation;
+        if reloaded || current.lb_generation != self.lb_generation {
+            self.config_generation = current.config_generation;
+            self.lb_generation = current.lb_generation;
+            if let Some(end) = self.recheck(current, reloaded, now) {
+                return Some(end);
+            }
+        }
+        self.absent_since
+            .is_some_and(|since| now.saturating_duration_since(since) >= DISCOVERY_WITHDRAWAL_GRACE)
+            .then_some(SessionEnd::TargetWithdrawn)
+    }
+
+    fn recheck(
+        &mut self,
+        current: &RequestEpoch,
+        reloaded: bool,
+        now: Instant,
+    ) -> Option<SessionEnd> {
+        let route = if current.config_generation == self.admitted_generation {
+            // Only service discovery published. The admitted route is still the
+            // configured one, route overrides included.
+            self.route
+        } else {
+            // The admitted destination set was computed from the
+            // ROUTE-OVERRIDE-EFFECTIVE proxy, but the only handle a new
+            // generation gives us is `(namespace, id)`, which resolves to the
+            // BASE shape. When overrides were applied, a targeted destination
+            // recheck against the base route would silently re-admit a tunnel
+            // whose overriding policy or upstream may have been changed or
+            // removed — and it would pass whenever the requested destination
+            // also happens to sit on the base route. That is not the
+            // authorization this request was admitted under, so it fails closed
+            // instead of being approximated.
+            if self.route_overrides_applied {
+                return Some(SessionEnd::RouteAuthorizationUnreconstructable);
+            }
+            let Some(live) = current.proxy_by_namespaced_id(&self.route.namespace, &self.route.id)
+            else {
+                return Some(SessionEnd::RouteWithdrawn);
+            };
+            // The socket is CONNECTED to the address admission resolved, so
+            // "still configured" is not enough: a route whose effective
+            // `dns_override` moved now maps this destination to a different
+            // address than the one the live socket is pinned to. No re-pin, no
+            // lookup, nothing about either value logged — the tunnel just fails
+            // closed.
+            if !dns_override_pin_unchanged(
+                self.route.dns_override.as_deref(),
+                live.dns_override.as_deref(),
+            ) {
+                return Some(SessionEnd::RouteTargetPinChanged);
+            }
+            live
+        };
+
+        let pool = ConfiguredPool::of(route, &current.load_balancer);
+        let reconfigured = reloaded && (pool.is_none() || pool != self.pool);
+        self.pool = pool;
+        match live_destination(route, &current.load_balancer, self.target) {
+            LiveDestination::InPool => self.absent_since = None,
+            LiveDestination::TransportRequired => {
+                return Some(SessionEnd::TargetTransportChanged);
+            }
+            LiveDestination::NotInPool if reconfigured => {
+                return Some(SessionEnd::RouteWithdrawn);
+            }
+            LiveDestination::NotInPool => {
+                self.absent_since.get_or_insert(now);
+            }
+        }
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1312,6 +1498,12 @@ pub enum SessionEnd {
     Draining,
     /// A reload deleted the route, or removed the destination from it.
     RouteWithdrawn,
+    /// Service discovery left the destination out of the route's pool for
+    /// [`DISCOVERY_WITHDRAWAL_GRACE`].
+    TargetWithdrawn,
+    /// The destination now requires a transport that a direct UDP socket cannot
+    /// provide.
+    TargetTransportChanged,
     /// A generation change moved the route's effective `dns_override`, so the
     /// address this tunnel's connected socket is pinned to is no longer the
     /// address the live route maps the destination to.
@@ -1340,6 +1532,8 @@ impl SessionEnd {
             Self::Idle => "idle_timeout",
             Self::Draining => "gateway_draining",
             Self::RouteWithdrawn => "route_withdrawn",
+            Self::TargetWithdrawn => "target_withdrawn",
+            Self::TargetTransportChanged => "target_transport_changed",
             Self::RouteTargetPinChanged => "route_target_pin_changed",
             Self::RouteAuthorizationUnreconstructable => "route_authorization_unreconstructable",
             Self::CapsuleProtocolError => "capsule_protocol_error",
@@ -1382,6 +1576,8 @@ impl SessionEnd {
             | Self::Idle
             | Self::Draining
             | Self::RouteWithdrawn
+            | Self::TargetWithdrawn
+            | Self::TargetTransportChanged
             | Self::RouteTargetPinChanged
             | Self::RouteAuthorizationUnreconstructable => StreamCloseKind::Clean,
         }
@@ -2936,11 +3132,9 @@ async fn relay(
         end
     });
 
-    let admitted_generation = epoch.config_generation;
-    // The effective (route-override-applied) address pin this tunnel's socket
-    // was connected under. Cloned once at establishment, not read per tick, so
-    // the comparison below is against what THIS session was admitted with.
-    let admitted_dns_override = proxy.dns_override.clone();
+    // Compares against what THIS session was admitted with: `epoch`, and the
+    // effective (route-override-applied) route.
+    let mut destination = DestinationWatch::new(epoch, proxy, route_overrides_applied, target);
     let mut ticker = tokio::time::interval(SUPERVISOR_TICK);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     // Consume the immediate first tick so the first liveness check happens one
@@ -3029,59 +3223,15 @@ async fn relay(
                         break SessionEnd::Idle;
                     }
                 }
-                // Reload / delete: revalidate against the currently published
-                // epoch, not the one this request was admitted under.
-                let current = state.request_epoch.load();
-                if current.config_generation != admitted_generation {
-                    // The admitted destination set was computed from the
-                    // ROUTE-OVERRIDE-EFFECTIVE proxy, but the only handle a new
-                    // generation gives us is `(namespace, id)`, which resolves
-                    // to the BASE shape. When overrides were applied, a
-                    // targeted destination recheck against the base route would
-                    // silently re-admit a tunnel whose overriding policy or
-                    // upstream may have been changed or removed — and it would
-                    // pass whenever the requested destination also happens to
-                    // sit on the base route. That is not the authorization this
-                    // request was admitted under, so it fails closed instead of
-                    // being approximated.
-                    if route_overrides_applied {
-                        break SessionEnd::RouteAuthorizationUnreconstructable;
-                    }
-                    let Some(live) = current.proxy_by_namespaced_id(&proxy.namespace, &proxy.id)
-                    else {
-                        break SessionEnd::RouteWithdrawn;
-                    };
-                    // The socket is CONNECTED to the address admission resolved,
-                    // so "still configured" is not enough: a route whose
-                    // effective `dns_override` moved now maps this destination
-                    // to a different address than the one the live socket is
-                    // pinned to. No re-pin, no lookup, nothing about either
-                    // value logged — the tunnel just fails closed.
-                    if !dns_override_pin_unchanged(
-                        admitted_dns_override.as_deref(),
-                        live.dns_override.as_deref(),
-                    ) {
-                        break SessionEnd::RouteTargetPinChanged;
-                    }
-                    // Re-runs configuration + transport screening so a reload
-                    // that moves this destination out of the route's subset,
-                    // pins the route to another one, or newly requires HBONE
-                    // / mesh mTLS / cross-cluster / Unix dispatch for it
-                    // withdraws the live direct-UDP tunnel instead of letting
-                    // it outlive the policy that would now refuse it. Health is
-                    // deliberately not consulted: CONNECT-UDP is admitted,
-                    // never balanced, and a transient health flap or a
-                    // recovered primary SRV tier must not tear down an
-                    // already-established tunnel.
-                    if !destination_is_configured(
-                        live,
-                        &current.load_balancer,
-                        &target.host,
-                        target.port,
-                        None,
-                    ) {
-                        break SessionEnd::RouteWithdrawn;
-                    }
+                // Reload, delete, or discovery change: revalidate against the
+                // currently published epoch, not the one this request was
+                // admitted under.
+                let now = Instant::now();
+                if let Some(end) = state
+                    .request_epoch
+                    .with_current(|current| destination.check(current, now))
+                {
+                    break end;
                 }
             }
         }

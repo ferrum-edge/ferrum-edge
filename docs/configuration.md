@@ -1885,6 +1885,8 @@ The mesh provider reads the CP-delivered `mesh.services` and `mesh.workloads` sn
 
 Discovered targets are merged with any statically defined `targets`. If the provider is unreachable, the upstream keeps its last-known targets — but only for a **bounded** window.
 
+New requests stop using a target as soon as discovery withdraws it. An open [CONNECT-UDP tunnel](http3.md#when-a-destination-is-withdrawn) to it ends when discovery has left the target out for 60 seconds.
+
 #### Bounded staleness and expiry policy
 
 The staleness clock is anchored on the last snapshot that was successfully admitted **and** published (or confirmed identical to the installed set). A registry that answers with a payload Ferrum refuses — non-2xx, oversized/malformed body, an all-rejected catalog, or a publication failure — leaves the installed set exactly as stale as no answer at all, so it does not refresh the anchor. Until the first admitted snapshot, the anchor is task start.

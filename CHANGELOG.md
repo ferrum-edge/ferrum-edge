@@ -1752,6 +1752,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still succeeded. Helm CI now parses the rendered documents and requires one
   metrics Service per scraped Deployment.
 
+- **An open CONNECT-UDP tunnel follows its target through service discovery.**
+  A tunnel was checked again only after a reload. A target that discovery
+  withdrew kept its tunnels until their idle or lifetime limit, and after any
+  unrelated reload one discovery answer without the target ended them within a
+  second. A tunnel now ends when discovery has left its target out for 60
+  seconds, and an earlier return keeps it, with or without a reload in between.
+  Reloads that remove the target still end the tunnel at once, and so does a
+  target that now requires another transport, whichever source changed it. The
+  close record has the new reasons `target_withdrawn` and
+  `target_transport_changed`. See
+  [docs/http3.md](docs/http3.md#when-a-destination-is-withdrawn).
+
 - **Bundled Grafana ratio panels report the true ratio at low traffic, and
   the unhealthy-target panel no longer shows the target count (#7623,
   #7626).** Eight `percentunit` panels across the `ferrum-gateway` and

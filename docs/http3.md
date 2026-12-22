@@ -1571,13 +1571,13 @@ tier is reachable, nor which of its members are directly dialable. The backend
 egress policy is likewise evaluated against the requested host and this
 route's effective `dns_override`, not against a selected backend.
 
-The live generation re-check re-runs configuration and transport screening, not
-the health-aware SRV gate. A reload that moves the target out of the route's
-subset, pins the route to another subset, or newly requires another transport
-for the destination withdraws the tunnel instead of letting it outlive the policy;
-a transient health flap, a recovered primary SRV tier, or a passive ejection
-does not, because CONNECT-UDP is admitted, never balanced, and a live tunnel
-must not self-terminate on health state.
+The live re-check re-runs configuration and transport screening, not the
+health-aware SRV gate. A tunnel does not outlive its destination's membership in
+the route's pool, whether a reload or service discovery removed it (see
+[when a destination is withdrawn](#when-a-destination-is-withdrawn)). A transient
+health flap, a recovered primary SRV tier, or a passive ejection does not end a
+tunnel, because CONNECT-UDP is admitted, never balanced, and a live tunnel must
+not self-terminate on health state.
 
 Target resolution goes through the dial-time, policy-screened resolver, so the
 same backend IP policy that guards ordinary backend dialling guards the tunnel;
@@ -1757,16 +1757,16 @@ syscall runs next — `send` or `recv`:
 A tunnel ends — sockets closed, both relay tasks **joined**, and only then the
 session permit and connection guard released — on any of: client FIN or stream
 error, target socket error, idle expiry, capsule protocol fault, gateway drain
-(`SIGTERM`), or **route withdrawal**. Teardown aborts each relay and then joins
-its handle within a bounded grace, so an aborted task can never still own the
-QUIC stream half or the UDP socket while the gateway advertises the slot as
-free.
+(`SIGTERM`), or **withdrawal of the route or destination**. Teardown aborts each
+relay and then joins its handle within a bounded grace, so an aborted task can
+never still own the QUIC stream half or the UDP socket while the gateway
+advertises the slot as free.
 
 How the stream is closed depends on why:
 
 - An ordinary end of tunnel FINs the capsule stream. When the gateway ends it
-  (idle timeout, drain, route withdrawal or change) while the client's request
-  direction is still open, that direction is halted with
+  (idle timeout, drain, withdrawal or change of the route or destination) while
+  the client's request direction is still open, that direction is halted with
   `STOP_SENDING(H3_NO_ERROR)`, never the `STOP_SENDING(0)` a dropped receive
   half produces (issue #7188). Every supervisor-decided end halts the receive
   half with the code its close kind resets the send half with, and the
@@ -1798,17 +1798,42 @@ How the stream is closed depends on why:
   decided. The request additionally returns an error to the H3 request loop so
   the failure is visible instead of indistinguishable from a clean close.
 
-Route withdrawal is checked against the currently published config generation,
-not the one the request was admitted under: a reload that deletes the proxy or
-removes the destination from its upstream tears live tunnels down within one
-supervisor tick rather than grandfathering them. When the request was admitted
-against a **plugin route override** (`mesh_route_dispatch` and friends), the
-live lookup by `(namespace, id)` recovers only the unoverridden base route, so
-the exact effective authorization cannot be reconstructed — a generation change
-then closes the tunnel outright instead of re-admitting it against a route it
-was never admitted against.
+#### When a destination is withdrawn
 
-The same re-check also compares the route's **effective `dns_override`** against
+Once per second, a live tunnel's destination is checked against the currently
+published configuration and load-balancer targets, not the ones the request was
+admitted under. The address of a target that is gone can be given to another
+workload, and the tunnel's connected UDP socket would not notice, so no tunnel is
+grandfathered:
+
+| Change | The tunnel ends | Logged `reason` |
+| --- | --- | --- |
+| A reload deletes the proxy, removes the destination from the upstream or from the route's subset or port lane, or points the route at another subset, upstream, or backend that does not hold it | On the next check | `route_withdrawn` |
+| Service discovery leaves the destination out of the pool, or its targets are withdrawn as [stale](configuration.md#bounded-staleness-and-expiry-policy) | After 60 seconds of continuous absence | `target_withdrawn` |
+| A listing of the destination now requires HBONE, sidecar mTLS, cross-cluster, or Unix-socket dispatch, whether a reload or service discovery changed it | On the next check | `target_transport_changed` |
+| A reload changes the route's effective `dns_override` | On the next check | `route_target_pin_changed` |
+| Any reload, when a plugin route override was applied to the request | On the next check | `route_authorization_unreconstructable` |
+
+The reason is in the debug-level `HTTP/3 CONNECT-UDP tunnel closed` record. All
+of these end the capsule stream with a clean FIN.
+
+The 60 seconds are two default discovery poll intervals. A target that one answer
+misses, for example because of a failed readiness check or a partial DNS answer,
+is back with the next answer and keeps its tunnels; the time then starts again
+from zero. With a `poll_interval_seconds` of 60 or more, one answer without the
+target is enough to end its tunnels. Unrelated reloads neither shorten nor extend the
+time. A reload that changes the upstream's own `targets` or `service_discovery`
+block drops the discovered targets until discovery answers again, and a tunnel to
+a discovered target can end in that window.
+
+When the request was admitted against a **plugin route override**
+(`mesh_route_dispatch` and friends), the live lookup by `(namespace, id)` recovers
+only the unoverridden base route, so the exact effective authorization cannot be
+reconstructed — a generation change then closes the tunnel outright instead of
+re-admitting it against a route it was never admitted against. Until then the
+tunnel follows service discovery like any other.
+
+The re-check also compares the route's **effective `dns_override`** against
 the one the session was admitted with. A tunnel owns one *connected* UDP socket,
 fixed at establishment to the address admission resolved, so "the requested
 `host:port` is still configured" does not mean the tunnel still points where the
@@ -1855,6 +1880,10 @@ closed. This is deliberately not general policy reauthentication.
   classification (a cancelled task — induced without any panic — is an internal
   failure, and a completed relay keeps its own verdict), and the live re-check's
   effective-`dns_override` address-pin comparison.
+- `tests/integration/service_discovery_lifecycle_tests.rs` — the live re-check
+  over real reloads and discovery publications with an injected clock: the
+  grace of a target that discovery leaves out, its reset, unrelated reloads in
+  between, and the changes that do not wait for it.
 - `tests/unit/gateway_core/dns_tests.rs` — the fresh all-candidates dial path
   honouring a per-proxy `dns_override` and still screening a denied one.
 - `tests/unit/config/cp_grpc_conn_limit_tests.rs` — the CONNECT-UDP session cap
@@ -1866,10 +1895,11 @@ closed. This is deliberately not general policy reauthentication.
   CONNECT-UDP traffic against a real UDP echo server, plus spoofed-destination,
   malformed-template, non-HTTPS-`:scheme`, forbidden-field,
   unknown-`:protocol`, oversize-capsule, FIN-mid-capsule, disabled-profile,
-  reload-withdrawal, and route-subset coverage, plus a mixed upstream whose HBONE-tagged
-  member is refused while its directly dialable sibling relays, and an open
-  backend circuit breaker that does not govern the tunnel. The stream-end
-  assertions distinguish a clean FIN from a reset; neither accepts "either".
+  reload-withdrawal, discovery-absence, and route-subset coverage, plus a mixed
+  upstream whose HBONE-tagged member is refused while its directly dialable
+  sibling relays, and an open backend circuit breaker that does not govern the
+  tunnel. The stream-end assertions distinguish a clean FIN from a reset;
+  neither accepts "either".
 
 ## QUIC address validation and handshake admission
 

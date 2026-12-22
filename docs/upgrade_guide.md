@@ -1066,6 +1066,18 @@ route to another one, open tunnels to that target end.
 **How to fix.** Label the target into the route's subset, or give the clients a
 route on the subset that holds it.
 
+### CONNECT-UDP tunnels end when service discovery withdraws their target
+
+An open CONNECT-UDP tunnel now ends when service discovery has left its target
+out of the route's pool for 60 seconds, or as soon as the target requires another
+transport. Before, such a tunnel stayed open until its idle or lifetime limit,
+unless a reload happened: from then on, a single discovery answer without the
+target ended it within a second. An unrelated reload no longer has that effect.
+Clients that keep tunnels open for a long time should open a new one when a
+tunnel ends. If the provider's `poll_interval_seconds` is 60 or more, one answer
+without the target is enough. See
+[When a destination is withdrawn](http3.md#when-a-destination-is-withdrawn).
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose
