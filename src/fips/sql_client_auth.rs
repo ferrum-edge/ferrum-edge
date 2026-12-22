@@ -23,11 +23,7 @@
 //!   digest has been computed. Only the server's `pg_hba.conf` can prevent
 //!   that; `docs/fips.md` says so.
 
-use sqlx::ConnectOptions;
-use sqlx::mysql::MySqlConnectOptions;
-use sqlx::postgres::PgConnectOptions;
-
-use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, without_driver_logs};
+use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, resolved_options};
 
 /// Where a driver takes its password from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -65,28 +61,7 @@ pub fn password_source(
     driver: SqlDriver,
     url: &str,
 ) -> Result<Option<PasswordSource>, UnreadableUrl> {
-    // The export below formats a URL out of the user name and the host, and
-    // the driver panics when the result does not parse. Neither one decides
-    // the password any more at that point, so both are replaced.
-    const USER: &str = "ferrum";
-    const HOST: &str = "localhost";
-
-    let resolved = without_driver_logs(|| -> Result<url::Url, UnreadableUrl> {
-        Ok(match driver {
-            SqlDriver::Postgres => url
-                .parse::<PgConnectOptions>()
-                .map_err(|_| UnreadableUrl)?
-                .username(USER)
-                .host(HOST)
-                .to_url_lossy(),
-            SqlDriver::MySql => url
-                .parse::<MySqlConnectOptions>()
-                .map_err(|_| UnreadableUrl)?
-                .username(USER)
-                .host(HOST)
-                .to_url_lossy(),
-        })
-    })?;
+    let resolved = resolved_options(driver, url)?;
     if resolved.password().unwrap_or_default().is_empty() {
         return Ok(None);
     }

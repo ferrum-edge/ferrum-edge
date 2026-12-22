@@ -28,7 +28,7 @@ When `FERRUM_DB_TLS_MODE` is unset, Ferrum does not add or force database TLS se
 
 For PostgreSQL and MySQL, [How the drivers read the URL](#how-the-drivers-read-the-url) lists what a URL may contain and what startup refuses.
 
-Under enforced FIPS mode (`FERRUM_FIPS_MODE=enforce`), a PostgreSQL or MySQL config database may not be reached over an unauthenticated connection. An explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` refuses startup, because none of those modes validate the server certificate chain; only `verify-ca` and `verify-full` are admitted. When `FERRUM_DB_TLS_MODE` is unset, each configured `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` entry, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca` or `sslmode=verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA` or `ssl-mode=VERIFY_IDENTITY` for MySQL) — absent or weaker URL parameters are refused the same way. What counts is the mode the driver reads from the URL; a mode from `PGSSLMODE` does not. See [FIPS mode](fips.md) for the full admission boundary.
+Under enforced FIPS mode (`FERRUM_FIPS_MODE=enforce`), a PostgreSQL or MySQL config database may not be reached over an unauthenticated connection. An explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` refuses startup, because none of those modes validate the server certificate chain; only `verify-ca` and `verify-full` are admitted. When `FERRUM_DB_TLS_MODE` is unset, each configured `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` entry, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca` or `sslmode=verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA` or `ssl-mode=VERIFY_IDENTITY` for MySQL) — absent or weaker URL parameters are refused the same way. What counts is the mode the driver reads from the URL; a mode from `PGSSLMODE` does not. A URL with `verify-ca` must also name its CA (`sslrootcert`, or `ssl-ca` for MySQL); a CA from `PGSSLROOTCERT` does not count. See [FIPS mode](fips.md) for the full admission boundary.
 
 Enforced FIPS mode also decides how the gateway logs in to PostgreSQL and MySQL: every configured URL needs a client certificate and key and must have no password from any source, including `PGPASSWORD` and `.pgpass`. The docker examples on this page use passwords, so they do not apply there. [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password) lists the rules and the server setup.
 
@@ -61,7 +61,8 @@ same meaning libpq gives `sslrootcert`. When no CA is configured, the bundled
 public roots are used unchanged — which is valid only for `verify-full`, where
 the hostname check still binds the certificate to the database host.
 `FERRUM_DB_TLS_MODE=verify-ca` with no configured CA is refused at startup,
-because a name-waived mode over a public root store authenticates nothing.
+because a name-waived mode over a public root store authenticates nothing. The
+same goes for a URL that selects `verify-ca` itself and has no CA.
 
 For PostgreSQL and MySQL, `verify-ca` accepts a certificate issued by the
 configured CA whose DNS or IP SAN does not match the database URL host. It
@@ -101,6 +102,14 @@ primary, failover and read replica URLs alike:
   scheme stands for (`postgres` for `postgres://` and `postgresql://`, `mysql`
   for `mysql://` and `mariadb://`), or when the driver cannot read the URL, for
   example because of `sslmode=verify_full`.
+- The driver would open it with `verify-ca` and without a CA certificate. An
+  empty CA value counts as none. Set `sslrootcert` (`ssl-ca` for MySQL), or use
+  `verify-full` (`VERIFY_IDENTITY`), which checks the hostname.
+
+The PostgreSQL driver also reads environment variables: `PGSSLMODE` for a URL
+without a TLS mode, and `PGSSLROOTCERT` for a URL without a CA parameter. Both
+are used for the last check, so `PGSSLMODE=verify-ca` needs a CA as well. With
+`FERRUM_FIPS_MODE=enforce`, neither one can satisfy a requirement.
 
 Other parameters that the PostgreSQL driver does not know, such as
 `connect_timeout` or `channel_binding`, have no effect. Startup logs a warning
@@ -831,7 +840,7 @@ PostgreSQL requires the server key file to have `chmod 600` and be owned by the 
 
 If the database URL already contains TLS parameters (for example, `?sslmode=verify-full`), avoid also setting `FERRUM_DB_TLS_MODE` for that connection. For SQL backends (PostgreSQL/MySQL) the gateway logs a startup warning when it detects both sources: the `FERRUM_DB_TLS_*` parameters are appended to the URL, and where both set the same thing the driver uses the last value, which is Ferrum's. For MongoDB the two sources are mutually exclusive: setting `FERRUM_DB_TLS_MODE` alongside a URI that carries TLS options (a `tls`/`ssl` query parameter or the `mongodb+srv://` implicit-TLS scheme) is a hard startup error, so configure MongoDB TLS in exactly one place.
 
-Under enforced FIPS mode, URL-owned TLS is the supported alternative when `FERRUM_DB_TLS_MODE` is unset: every PostgreSQL/MySQL primary, failover, and read-replica URL must carry a verifying mode (`sslmode=verify-ca` / `sslmode=verify-full`, or MySQL `ssl-mode=VERIFY_CA` / `ssl-mode=VERIFY_IDENTITY`). A plain `postgres://…` / `mysql://…` URL, or one with a weaker mode such as `sslmode=require`, is refused at FIPS admission. Each URL must then also carry its own client certificate and key (`sslcert` and `sslkey`, or MySQL `ssl-cert` and `ssl-key`) and no password.
+Under enforced FIPS mode, URL-owned TLS is the supported alternative when `FERRUM_DB_TLS_MODE` is unset: every PostgreSQL/MySQL primary, failover, and read-replica URL must carry a verifying mode (`sslmode=verify-ca` / `sslmode=verify-full`, or MySQL `ssl-mode=VERIFY_CA` / `ssl-mode=VERIFY_IDENTITY`), and with `verify-ca` a CA (`sslrootcert`, or MySQL `ssl-ca`). A plain `postgres://…` / `mysql://…` URL, or one with a weaker mode such as `sslmode=require`, is refused at FIPS admission. Each URL must then also carry its own client certificate and key (`sslcert` and `sslkey`, or MySQL `ssl-cert` and `ssl-key`) and no password.
 
 ## Failover and Read Replica URLs
 

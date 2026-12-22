@@ -1534,6 +1534,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
 
+- **A PostgreSQL or MySQL URL with `verify-ca` now needs a CA certificate.**
+  `FERRUM_DB_TLS_MODE=verify-ca` was already refused without one, because that
+  mode does not check the hostname and the CA is what identifies the server. The
+  same mode in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+  `FERRUM_DB_READ_REPLICA_URL`, or from `PGSSLMODE`, was accepted. **This refuses
+  configurations that used to start**, at startup and in `ferrum-edge validate`.
+  Add `sslrootcert` (`ssl-ca` for MySQL), or use `verify-full`. A CA from
+  `PGSSLROOTCERT` counts unless `FERRUM_FIPS_MODE=enforce`. An empty CA value
+  counts as none, in `FERRUM_DB_TLS_CA_CERT_PATH` too. See the
+  [upgrade guide](docs/upgrade_guide.md#postgresql-and-mysql-urls-with-ineffective-tls-parameters-are-refused).
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the

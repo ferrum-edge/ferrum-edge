@@ -61,6 +61,7 @@ fn sql_tls_modes_match_native_drivers_for_every_database_consumer() {
                         db_failover_urls: vec![base.clone()],
                         db_read_replica_url: Some(base),
                         db_tls_mode: Some(tls),
+                        db_tls_ca_cert_path: Some("/certs/ca.pem".into()),
                         ..EnvConfig::default()
                     };
                     let mut urls = env.effective_db_failover_urls().unwrap();
