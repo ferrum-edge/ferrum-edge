@@ -314,6 +314,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `ai_transcript_audit` hashes the decoded text of a compressed response
+
+**Behavior change.** `response_hash` and `response_hash_bytes` of a response
+under `Content-Encoding: gzip`, `br` or `zstd` now cover the decoded text, for
+buffered and streamed responses. They used to cover the compressed bytes, so
+the same answer had one digest per coding, and the excerpt and the MCP outcome
+of a compressed answer were unusable. Uncompressed responses keep their
+digests.
+
+Records can carry new values:
+
+- `response_hash_scope`: `coded` or `coded_partial` when the response could not
+  be decoded; the digest then covers the compressed bytes.
+- `response_body_omitted_reason`: `undecodable_content_encoding`,
+  `decoded_size_limit` or `decode_capacity`.
+- `mcp.calls[].result`: `undecodable`. It counts as an error for
+  `sampling.always_capture_on_error`, as does an MCP error inside a compressed
+  answer, so routes that compress MCP answers can emit more records.
+
+**What to do.** Teach collectors that validate these fields the new values. If
+one recomputes `response_hash` from a stored compressed response, decompress it
+first unless the scope starts with `coded`.
+
 ### `graphql` accepts only a UTF-8 JSON body
 
 **Behavior change.** On a route with the `graphql` plugin, these `POST` requests
