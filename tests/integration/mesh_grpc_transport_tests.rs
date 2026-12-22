@@ -80,6 +80,9 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::oneshot;
 use tokio_rustls::TlsAcceptor;
 
+#[path = "mesh_grpc_transport/caller_destination_tests.rs"]
+mod caller_destination_tests;
+
 /// The destination's declared APPLICATION port. Deliberately different from the
 /// port the transport actually dials (the peer sidecar's inbound mTLS listener),
 /// so the test proves the authority/dial-port split rather than a coincidence.

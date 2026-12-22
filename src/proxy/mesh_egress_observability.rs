@@ -1,9 +1,11 @@
-//! Observability lifecycle for captured L4 mesh egress.
+//! Observability for mesh egress: the lifecycle of captured L4 sessions, and
+//! the destination labels of WebSocket, HTTP/3, and native gRPC attempts
+//! ([`MeshAttemptPeer`]).
 //!
-//! These handlers bypass the ordinary stream proxy, so they invoke only the
-//! configured builtin observability plugins. Destination-side mesh policy
-//! remains the sole authorization point; no authn/authz plugin is run a second
-//! time here.
+//! The captured L4 handlers bypass the ordinary stream proxy, so they invoke
+//! only the configured builtin observability plugins. Destination-side mesh
+//! policy remains the sole authorization point; no authn/authz plugin is run a
+//! second time here.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -18,6 +20,77 @@ use crate::request_epoch::RequestEpoch;
 use crate::retry::ErrorClass;
 
 use super::mesh_udp_capture::{CapturedUdpOutcome, CapturedUdpOutcomeSignal};
+
+/// The secured mesh connection one dispatch attempt rode, for the caller's
+/// destination labels (issue #8114).
+///
+/// It exists only once that connection's handshake verified the peer, so an
+/// attempt whose dial failed has none and labels nothing. Each attempt starts
+/// without one, so a retry never keeps an earlier attempt's peer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct MeshAttemptPeer {
+    transport: &'static str,
+    /// See [`super::hbone_pool::undeclared_destination_principal`].
+    undeclared_principal: Option<Arc<str>>,
+}
+
+impl MeshAttemptPeer {
+    /// The attempt to `target` over a mesh connection that proved
+    /// `verified_peer`. `None` for a target that rides no mesh transport.
+    pub(crate) fn verified(
+        target: &crate::config::types::UpstreamTarget,
+        verified_peer: Option<&Arc<str>>,
+    ) -> Option<Self> {
+        let transport = match super::websocket_mesh_egress(target)? {
+            super::MeshWsEgress::AmbientHbone => "hbone",
+            super::MeshWsEgress::SidecarMtls => "mtls",
+        };
+        Some(Self {
+            transport,
+            undeclared_principal: super::hbone_pool::undeclared_destination_principal(
+                target,
+                verified_peer,
+            ),
+        })
+    }
+
+    /// The attempt to `target` whose request reached a mesh connection, as a
+    /// dispatch that reports only its provenance sees it: an attempt ended
+    /// before the handoff verified nothing it could name.
+    pub(crate) fn sent(
+        target: Option<&crate::config::types::UpstreamTarget>,
+        request_on_wire: bool,
+        verified_peer: Option<&Arc<str>>,
+    ) -> Option<Self> {
+        if !request_on_wire {
+            return None;
+        }
+        Self::verified(target?, verified_peer)
+    }
+}
+
+/// Stamp the caller's mesh destination labels for the attempt whose outcome the
+/// client sees: the step the WebSocket, HTTP/3, and native gRPC frontends share
+/// (issue #8114). Call it once, after the last attempt and before any log
+/// summary or response hook reads the context. A request that rode no mesh
+/// connection passes `None`, which costs nothing.
+pub(crate) fn annotate_mesh_attempt(
+    ctx: &mut crate::plugins::RequestContext,
+    target: Option<&crate::config::types::UpstreamTarget>,
+    error_class: Option<ErrorClass>,
+    attempt: Option<&MeshAttemptPeer>,
+) {
+    let Some(attempt) = attempt else {
+        return;
+    };
+    super::annotate_gateway_mesh_metadata(
+        ctx,
+        target,
+        Some(attempt.transport),
+        error_class,
+        attempt.undeclared_principal.as_ref(),
+    );
+}
 
 const WORKLOAD_METRICS_PLUGIN: &str = "workload_metrics";
 const PROMETHEUS_METRICS_PLUGIN: &str = "prometheus_metrics";

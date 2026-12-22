@@ -1682,6 +1682,10 @@ impl MeshMtlsConnectionPool {
         expected_trust_domain: Option<&TrustDomain>,
         sni_override: Option<&str>,
         ws_handshake_headers: &[(String, String)],
+        // Out-parameter: the SPIFFE ID the peer proved, set once the handshake
+        // completed. An `Err` that is the peer's own refusal keeps it, so the
+        // caller can name who refused (issue #8114).
+        verified_peer: &mut Option<Arc<str>>,
     ) -> Result<H2WsConnectTunnel, HbonePoolError> {
         // Fail closed when no gateway SVID is loaded — never dial a mesh peer
         // identity-less (parity with `open_connect_tunnel` and `get_sender`).
@@ -1734,6 +1738,7 @@ impl MeshMtlsConnectionPool {
             crate::proxy::hbone_pool::HBONE_DEFAULT_MAX_HEADER_LIST_SIZE,
         )
         .await?;
+        *verified_peer = transport.gate.verified_peer_spiffe_id().cloned();
         // The connect budget bounds the Extended CONNECT up to the peer's
         // response head; a refusal's optional body read runs after it, so an
         // in-time refusal is always relayed (GHSA-7x2j-3389-2h35).

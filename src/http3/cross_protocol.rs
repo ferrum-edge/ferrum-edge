@@ -141,6 +141,7 @@ use crate::proxy::headers::{
     reconcile_streaming_backend_trailers, sanitize_backend_request_trailers,
     sanitize_client_response_headers_for_wire, strip_response_hop_by_hop_trailers,
 };
+use crate::proxy::mesh_egress_observability::{MeshAttemptPeer, annotate_mesh_attempt};
 use crate::proxy::{
     BufferedUploadReplay, absolute_response_header_read_bound, await_upload_write_watermark_first,
     install_buffered_upload_write_watermark, optional_sleep_elapsed,
@@ -4254,6 +4255,8 @@ where
                         // `traceparent`, and the attempt is polled in its scope.
                         let attempt_span =
                             ctx.begin_backend_attempt_span(&current_url, proxy_headers);
+                        // This attempt's own, so a retry starts without one.
+                        let mut mesh_peer_principal = None;
                         // Boxed out of line — see `boxed_proxy_h3_plain_http_mesh_buffered`.
                         let mesh_attempt = crate::proxy::await_backend_attempt_route_deadline(
                             route.total(),
@@ -4275,6 +4278,7 @@ where
                                 client_ip,
                                 xff_append_ip,
                                 ctx.request_is_secure,
+                                &mut mesh_peer_principal,
                             ),
                         )
                         .await;
@@ -4487,6 +4491,17 @@ where
                             }
                         }
 
+                        let mesh_peer = MeshAttemptPeer::sent(
+                            current_target.as_deref(),
+                            attempt_result.request_on_wire,
+                            mesh_peer_principal.as_ref(),
+                        );
+                        annotate_mesh_attempt(
+                            ctx,
+                            current_target.as_deref(),
+                            attempt_result.error_class,
+                            mesh_peer.as_ref(),
+                        );
                         // Terminal mesh attempt. `proxy_h3_plain_http_mesh_buffered`
                         // is a buffered-mode dispatch, so a streaming body variant
                         // here means that contract broke: fail closed with a
@@ -9628,6 +9643,9 @@ where
     // A stall the matched rule's per-attempt budget (`backendRequest`) cut is
     // the backend's, exactly as on the H1/H2 gRPC path (#5646).
     crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
+    // The mesh connection the attempt behind `result` rode (issue #8114).
+    // Every retry dispatch replaces it.
+    let mut mesh_peer = initial_grpc_transport.attempt_peer();
     // Set once the retry loop recorded the attempt behind `result`, and
     // cleared by every retry dispatch, so a loop that stops without
     // dispatching again records no attempt twice (issue #5867).
@@ -9953,6 +9971,7 @@ where
                 attempt_span.scope(attempt).await
             };
             last_attempt_recorded = false;
+            mesh_peer = grpc_retry_transport.attempt_peer();
             crate::proxy::charge_grpc_route_attempt_budget_expiry(ctx, &mut result);
         }
     }
@@ -9973,6 +9992,12 @@ where
         }
         ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
     }
+    annotate_mesh_attempt(
+        ctx,
+        current_target.as_deref(),
+        dispatch_error,
+        mesh_peer.as_ref(),
+    );
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;
@@ -11834,6 +11859,12 @@ pub(crate) async fn dispatch_grpc_streaming(
         dispatch_on_wire || response_cancel.is_some(),
     );
     ctx.record_backend_attempt(dispatch_error, dispatch_on_wire, None);
+    annotate_mesh_attempt(
+        ctx,
+        current_target.as_deref(),
+        dispatch_error,
+        grpc_transport.attempt_peer().as_ref(),
+    );
 
     let final_backend_resolved_ip =
         resolve_cross_protocol_backend_ip(state, proxy, current_target.as_deref()).await;

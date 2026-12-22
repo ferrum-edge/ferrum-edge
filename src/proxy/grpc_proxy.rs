@@ -56,6 +56,7 @@ use crate::proxy::headers::{
     is_backend_response_strip_header, merge_proxy_headers_and_strip_for_grpc,
     parse_connection_listed_headers,
 };
+use crate::proxy::mesh_egress_observability::MeshAttemptPeer;
 use crate::tls::TlsPolicy;
 use crate::tls::backend::{
     BackendSvidGeneration, BackendTlsConfigCache, OwnedBackendTlsConfigInputs,
@@ -4356,6 +4357,8 @@ pub struct MeshMtlsGrpcTransport<'a> {
     target: &'a crate::config::types::UpstreamTarget,
     plan: crate::proxy::mesh_mtls_pool::MeshMtlsDialPlan<'a>,
     baggage_strip_prefixes: &'a [String],
+    /// See [`GrpcDispatchTransport::attempt_peer`].
+    attempt_peer: OnceLock<MeshAttemptPeer>,
 }
 
 /// A materialized Ambient HBONE gRPC transport: the pool, the target it was
@@ -4380,6 +4383,20 @@ pub struct HboneGrpcTransport<'a> {
     plan: crate::proxy::hbone_pool::HboneDialPlan<'a>,
     asserted_source_identity: Option<crate::identity::SpiffeId>,
     baggage_strip_prefixes: &'a [String],
+    /// See [`GrpcDispatchTransport::attempt_peer`].
+    attempt_peer: OnceLock<MeshAttemptPeer>,
+}
+
+/// Record the mesh connection an acquired sender rides in its transport's
+/// `attempt_peer` slot. A transport serves one attempt, so the slot is set once.
+fn note_attempt_peer(
+    slot: &OnceLock<MeshAttemptPeer>,
+    target: &crate::config::types::UpstreamTarget,
+    verified_peer: Option<&Arc<str>>,
+) {
+    if let Some(peer) = MeshAttemptPeer::verified(target, verified_peer) {
+        let _ = slot.set(peer);
+    }
 }
 
 /// Client-visible refusal when a `mesh.mtls` target's destination identity
@@ -4650,6 +4667,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                     target,
                     plan,
                     baggage_strip_prefixes,
+                    attempt_peer: OnceLock::new(),
                 }))
             }
             GrpcMeshDispatch::Hbone | GrpcMeshDispatch::HboneCrossCluster => {
@@ -4679,6 +4697,7 @@ impl<'a> GrpcDispatchTransport<'a> {
                     plan,
                     asserted_source_identity: asserted_source_identity.cloned(),
                     baggage_strip_prefixes,
+                    attempt_peer: OnceLock::new(),
                 }))
             }
             GrpcMeshDispatch::RefuseCrossClusterMalformed => Err(GrpcTransportError::Unsupported {
@@ -4714,6 +4733,19 @@ impl<'a> GrpcDispatchTransport<'a> {
             Self::Direct(_) => "direct",
             Self::MeshMtls(_) => "mesh_mtls",
             Self::Hbone(_) => "hbone",
+        }
+    }
+
+    /// The mesh connection the attempt over this transport rode, for the
+    /// caller's destination labels (issue #8114). `None` until a sender was
+    /// acquired, so a failed dial names no peer, and always `None` for the
+    /// direct pool. Both frontends materialize a new transport per attempt, so
+    /// a retry never reads an earlier attempt's peer.
+    pub(crate) fn attempt_peer(&self) -> Option<MeshAttemptPeer> {
+        match self {
+            Self::Direct(_) => None,
+            Self::MeshMtls(mesh) => mesh.attempt_peer.get().cloned(),
+            Self::Hbone(hbone) => hbone.attempt_peer.get().cloned(),
         }
     }
 
@@ -4775,7 +4807,14 @@ impl<'a> GrpcDispatchTransport<'a> {
                         mesh.plan.sni_override,
                     )
                     .await
-                    .map(GrpcDispatchSender::MeshMtls)
+                    .map(|sender| {
+                        note_attempt_peer(
+                            &mesh.attempt_peer,
+                            mesh.target,
+                            sender.verified_peer_spiffe_id(),
+                        );
+                        GrpcDispatchSender::MeshMtls(sender)
+                    })
                     .map_err(mesh_mtls_pool_error_to_grpc)
             }
             Self::Hbone(hbone) => {
@@ -4795,7 +4834,14 @@ impl<'a> GrpcDispatchTransport<'a> {
                 )
                 .await
                 {
-                    Ok(result) => result.map(GrpcDispatchSender::H2),
+                    Ok(result) => result.map(|sender| {
+                        note_attempt_peer(
+                            &hbone.attempt_peer,
+                            hbone.target,
+                            sender.verified_peer_spiffe_id(),
+                        );
+                        GrpcDispatchSender::H2(sender)
+                    }),
                     Err(_) => Err(GrpcProxyError::BackendTimeout {
                         kind: GrpcTimeoutKind::Connect,
                         message: format!("Ambient HBONE connect timeout after {timeout_ms}ms"),
@@ -5095,6 +5141,9 @@ async fn open_hbone_grpc_sender(
     // nothing else: the only thing it decides is whether this nested HTTP/2
     // connection may be held open across RPCs.
     let peer_advertises_fence = tunnel.peer_advertises_inner_reuse();
+    // Also read before the tunnel is consumed, and kept on the nested carrier so
+    // an RPC that reuses it reports the same destination (issue #8114).
+    let tunnel_peer_spiffe_id = tunnel.verified_peer_spiffe_id().cloned();
     // The same effective pool configuration the inner key was built from, and
     // the same shared builder as the direct gRPC pool, so a pooled carrier's
     // wire settings and its key can never disagree (issue #7071). That
@@ -5157,7 +5206,8 @@ async fn open_hbone_grpc_sender(
     //
     // The load is therefore created BEFORE the spawn and shared with the pool,
     // and the driver stores the connection's current value after every poll.
-    let inner_h2_load = crate::proxy::hbone_inner_pool::HboneInnerH2Load::default();
+    let inner_h2_load =
+        crate::proxy::hbone_inner_pool::HboneInnerH2Load::for_peer(tunnel_peer_spiffe_id);
     let inner_h2_cap = inner_h2_load.clone();
     tokio::spawn(async move {
         let driven = std::future::poll_fn(|cx| {
@@ -5272,6 +5322,12 @@ impl GrpcPooledSender {
             peer_max_streams: None,
             inner_lease: Some(Arc::new(lease)),
         }
+    }
+
+    /// The SPIFFE ID verified for the HBONE connection under this sender.
+    /// `None` for a direct-dial sender.
+    fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.inner_lease.as_ref()?.verified_peer_spiffe_id()
     }
 }
 
