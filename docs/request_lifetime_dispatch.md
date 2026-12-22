@@ -244,18 +244,20 @@ apply the same end-of-stream read before dispatch (see [HTTP/3](http3.md)).
 
 The streaming body classifier, `classify_reqwest_error`, and the direct HTTP/1.1 pool's hyper error
 classifier never count this gateway-initiated reset as a backend failure (see
-[error classification](error_classification.md)). The sidecar mesh-mTLS, HBONE, and Unix-socket
-dispatchers (issue #6776) first ask whether a `send_request` failure before response headers is
+[error classification](error_classification.md)). Every HTTP/1.1 and HTTP/2 dispatcher (the direct
+HTTP/1.1 and HTTP/2 pools, reqwest, native gRPC, sidecar mesh-mTLS, HBONE, and Unix sockets)
+first asks whether a `send_request` failure before response headers is
 the gateway's own request body ending the exchange. That proof is typed: hyper's HTTP/1.1 client
-(HBONE's inner client, the Unix-socket pool) fails the exchange with a user body error carrying the
-body's error, and its HTTP/2 client (sidecar mesh-mTLS, Unix h2c) fails the response wait with a
-stream reset h2 records as user-initiated. A reset or `GOAWAY` the backend sent, a backend close,
+(the direct pool, reqwest, HBONE's inner client, the Unix-socket pool) fails the exchange with a
+user body error carrying the
+body's error, and its HTTP/2 client (the direct pool, native gRPC, sidecar mesh-mTLS, Unix h2c)
+fails the response wait with a stream reset h2 records as user-initiated. A reset or `GOAWAY` the backend sent, a backend close,
 and an I/O failure are not that proof. When it holds, the dispatcher names the cause from the
 upload's typed terminals, the same ones the direct-HTTP/2 early-response refusal reads (issue
 #6314):
 
 - The client's upload failed first: the gateway-owned pump's `SourceError` terminal, or, with no
-  pump, the size-limit adapter, which then reads only the client body. Where that body is read,
+  pump, the body adapter the transport polls, which then reads only the client body. Where that body is read,
   the typed error is reduced to a fault and nothing else is kept. Only typed proof the client
   is gone counts as a departure: an HTTP/2 `RST_STREAM` or `GOAWAY` the client sent, or a reset,
   aborted, or broken connection. An early EOF does not count: a client may half-close its write
@@ -287,8 +289,11 @@ charged to the target, and a canceled dispatch of a replayable body is still the
 `connection_pool_error`. A replayable body has no client source to fail, so a gateway reset there
 names only the authorization or write-watermark cause. A route deadline cancels the whole attempt
 instead and is attributed by the route-deadline wrapper (`504`, charged only when the backend held
-the attempt). Once response headers have arrived the backend status is kept; a later upload
-failure is handled by the response-body classifiers above. A client that disappears after its
+the attempt). Once response headers have arrived a streamed response keeps the backend status, and
+a later upload failure is handled by the response-body classifiers above. A response the gateway
+is still buffering has committed nothing to the client: when its read fails because the client's
+own upload failed, with no backend reset, `GOAWAY`, or transport error in that read, the request
+ends with the same `499` or `400` as above. A client that disappears after its
 upload completed ends no backend upload, so it relays no reset through these dispatchers: its
 request handler is dropped, or it runs to completion.
 

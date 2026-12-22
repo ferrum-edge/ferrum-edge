@@ -5280,7 +5280,7 @@ fn specialized_streaming_dispatchers_race_the_backend_write_watermark() {
             .next()
             .unwrap_or_else(|| panic!("bounded {label} streaming dispatcher"));
         assert!(
-            dispatch.contains("let (mut parts, body, mut upload_pump, client_fault_latch")
+            dispatch.contains("let (mut parts, body, mut upload_pump")
                 && dispatch.contains("await_upload_write_watermark_first(")
                 && dispatch.contains("upload_pump.as_mut()")
                 && dispatch.contains("pump.cancel_and_join().await;")
@@ -5316,10 +5316,8 @@ fn specialized_streaming_dispatchers_race_the_backend_write_watermark() {
         auth_pump < pipe_bound
             && mesh_mtls.contains("let pipe_write_timeout = (upload_auth.is_none()")
             && mesh_mtls.contains("parts.extensions.insert(write_timeout.clone());")
-            && mesh_mtls
-                .contains("unpumped_client_fault_latch(upload_auth.as_ref(), pumped_write_timeout_ms)")
             && mesh_mtls.contains(
-                "upload_auth.as_ref(),\n                    pumped_write_timeout_ms,\n                );"
+                "upload_auth.as_ref(),\n                pumped_write_timeout_ms,\n            );"
             )
             && mesh_mtls.contains(".is_some_and(hyper::ext::Http2BodyWriteTimeout::expired)")
             && mesh_mtls.contains("write_bound = \"h2_pipe\""),

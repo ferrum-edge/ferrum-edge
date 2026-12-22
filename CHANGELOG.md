@@ -1586,6 +1586,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Host: svc:80` got a 502. The listener now also accepts, as its authority
   port, a local Service port whose `targetPort` resolves to it.
 
+- A client's own upload failure is no longer charged to the backend, on any
+  dispatcher. The direct HTTP/1.1 and HTTP/2 pools, reqwest, and native gRPC
+  answered `502` (gRPC `UNAVAILABLE`) and counted a circuit-breaker and
+  passive-health failure when an HTTP/1.1 client stopped partway through its
+  request body. They now follow the sidecar mesh-mTLS, HBONE, and Unix-socket
+  dispatchers: a client whose connection is gone is recorded as `499` (gRPC
+  `CANCELLED`), and a malformed or shortened upload is answered `400` (gRPC
+  `INVALID_ARGUMENT`), both with `error_class: client_disconnect` and no effect
+  on backend health. A buffered response cut by the client's upload is settled
+  the same way. A complete HTTP/1.1 chunked upload that ends with a trailer
+  section now reaches an HTTP/2 backend with its trailers and gets the
+  backend's answer; it could be answered `502` and charged to the backend.
+
 - **`graphql` accepts one request representation: a UTF-8 JSON body.** The
   plugin measures the operation in the JSON body of a `POST`. It now also
   refuses, with its usual HTTP 400, requests whose backend could read the

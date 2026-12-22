@@ -25,6 +25,7 @@ use crate::proxy::body::{
 };
 
 use super::{BoxError, PUMP_CANCELLED, PUMP_SOURCE_ERROR, PUMP_SOURCE_RESET};
+use super::{ClientUploadFault, UnpumpedUploadWait};
 use super::{UploadPumpJoin, UploadPumpOutcome, UploadPumpSource};
 use super::{
     is_h2_source_cancel, source_already_reset, source_reset_probe_polls, spawn_upload_pump,
@@ -326,6 +327,90 @@ async fn masked_reset_is_still_nonclean_but_terminal_trailers_complete_normally(
     assert!(ended.is_none());
     assert_eq!(join.join().await, Some(UploadPumpOutcome::Completed));
     assert_eq!(state.releases.load(Ordering::Acquire), 1);
+}
+
+/// An HTTP/1.1 chunked body does not report end of stream after it yields its
+/// trailer section, and hyper drops a request body as soon as it has taken the
+/// trailers. The relayed trailers therefore end the upload themselves: the
+/// transport side must read as complete the moment it holds them, or its size
+/// adapter would report a complete upload as an abandoned one.
+#[tokio::test]
+async fn a_trailer_section_ends_an_upload_whose_body_does_not_say_so() {
+    let state = Arc::new(BodyState::default());
+    let mut trailers = http::HeaderMap::new();
+    trailers.insert("x-upload-complete", http::HeaderValue::from_static("yes"));
+    let body = ProbeBody::<std::convert::Infallible> {
+        frames: VecDeque::from([
+            Ok(Frame::data(Bytes::from_static(b"payload"))),
+            Ok(Frame::trailers(trailers.clone())),
+        ]),
+        state: Arc::clone(&state),
+        clean_end: false,
+    };
+    let (mut source, join) = spawn_upload_pump(body, None, 0, false);
+    assert!(
+        std::future::poll_fn(|cx| source.poll_frame(cx))
+            .await
+            .expect("DATA")
+            .is_ok()
+    );
+    assert!(!source.is_end_stream());
+    let last = std::future::poll_fn(|cx| source.poll_frame(cx))
+        .await
+        .expect("trailers")
+        .expect("trailers result");
+    assert_eq!(last.trailers_ref(), Some(&trailers));
+    assert!(
+        source.is_end_stream(),
+        "nothing can follow a trailer section"
+    );
+    assert_eq!(join.join().await, Some(UploadPumpOutcome::Completed));
+}
+
+/// The dispatcher reads the pump's terminal without waiting for it once the
+/// transport has failed: it is published before the bridge closes.
+#[tokio::test]
+async fn the_published_terminal_names_the_client_fault_without_waiting() {
+    let gone = std::io::Error::new(std::io::ErrorKind::ConnectionReset, PRIVATE_DETAIL);
+    let broken = std::io::Error::new(std::io::ErrorKind::InvalidData, PRIVATE_DETAIL);
+    for (error, fault) in [
+        (gone, ClientUploadFault::Disconnected),
+        (broken, ClientUploadFault::Malformed),
+    ] {
+        let (body, _state) = error_body(error);
+        let (mut source, join) = spawn_upload_pump_with_deferred_write(body, None, 0, false);
+        assert_eq!(join.published_terminal(), (None, None), "still relaying");
+        let failed = std::future::poll_fn(|cx| source.poll_frame(cx))
+            .await
+            .expect("one non-clean terminal");
+        assert!(failed.is_err());
+        assert_eq!(
+            join.published_terminal(),
+            (Some(UploadPumpOutcome::SourceError), Some(fault))
+        );
+    }
+}
+
+#[test]
+fn an_unpumped_upload_records_only_its_own_first_client_fault() {
+    let wait = UnpumpedUploadWait::default();
+    assert_eq!(wait.client_fault(), None);
+    wait.record_poll(true);
+    wait.record_end();
+    assert_eq!(wait.client_fault(), None, "waiting and ending are no fault");
+
+    let gone = std::io::Error::new(std::io::ErrorKind::ConnectionReset, PRIVATE_DETAIL);
+    wait.record_client_failure(&gone);
+    wait.record_client_truncation();
+    assert_eq!(wait.client_fault(), Some(ClientUploadFault::Disconnected));
+
+    let truncated = UnpumpedUploadWait::default();
+    truncated.record_client_truncation();
+    assert_eq!(
+        truncated.client_fault(),
+        Some(ClientUploadFault::Malformed),
+        "an end the client did not send is not proof that it left"
+    );
 }
 
 /// A client body whose reset has arrived but has not been polled yet: it is
@@ -1684,7 +1769,6 @@ async fn a_released_upload_never_reads_as_complete() {
     let (_client, body) = UploadingClient::start().await;
     let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let fault = Arc::new(super::ClientUploadFaultLatch::default());
     let wait = Arc::new(super::UnpumpedUploadWait::default());
     let mut limited = SizeLimitedIncoming::new_with_counter_and_completion(
         body,
@@ -1694,7 +1778,6 @@ async fn a_released_upload_never_reads_as_complete() {
         completion_tx,
         cancel_rx,
     )
-    .with_client_fault_latch(Arc::clone(&fault))
     .with_unpumped_upload_wait(Arc::clone(&wait));
     assert_eq!(
         http_body::Body::size_hint(&limited).exact(),
@@ -1715,7 +1798,7 @@ async fn a_released_upload_never_reads_as_complete() {
         Some(RequestBodyOutcome::Abandoned)
     );
     assert!(
-        fault.observed().is_none(),
+        wait.client_fault().is_none(),
         "the gateway's own release is not a client fault"
     );
 
