@@ -39,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Injected sidecars capture IPv6 by default.** The injector rendered
+  `ip6tables` rules only when a capture include or exclude range was IPv6, so
+  with the default ranges a dual-stack pod was captured on IPv4 alone. Inbound
+  capture is now the same in both address families and no longer depends on the
+  outbound ranges, and the default outbound range is `0.0.0.0/0` plus `::/0`; an
+  explicit IPv4-only list still leaves outbound IPv6 alone.
+  `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address, and otherwise fails the init container when they
+  cannot be installed. A sidecar with `FERRUM_MESH_CAPTURE_MODE=iptables` plans
+  listeners for both families. **Breaking** for dual-stack and IPv6-only pods;
+  `FERRUM_MESH_IP6TABLES_ENABLED=false` opts out. See the upgrade guide.
 - **Sidecar ports left out of inbound capture are left out only in the address
   families the sidecar serves them in.** The opt-in Sidecar scrape (#8057)
   excluded TCP 9000 from both `iptables` and `ip6tables` even when the allowed

@@ -24287,8 +24287,10 @@ async fn arm_mesh_runtime_startup(
         local_source_recovery,
     ));
 
+    let listeners =
+        without_unavailable_ipv6_loopback(runtime.listener_plan(), ipv6_loopback_available);
     info!(
-        listeners = runtime.listener_plan().len(),
+        listeners = listeners.len(),
         inbound_mtls_mode = %sanitize_startup_scalar(format!("{inbound_mtls_mode:?}")),
         "Mesh listener plan prepared"
     );
@@ -24298,7 +24300,7 @@ async fn arm_mesh_runtime_startup(
     // admin bind cannot be hidden by the unconditional readiness store below.
     let mut startup_signals = admin_startup_signals;
     let mesh_topology = runtime.topology;
-    for listener in runtime.listener_plan() {
+    for listener in listeners {
         // Termination listeners resolve their `ServerConfig` per connection
         // from the live PeerAuthentication policy. Every other planned kind is
         // a plaintext capture listener and terminates no TLS: the captured
@@ -29444,6 +29446,9 @@ pub mod initial_config_wait_test_seams {
 /// Port `0` (ephemeral, used by in-process tests and to disable a listener)
 /// keeps the configured address alone: two ephemeral binds would land on two
 /// unrelated ports, which no redirect rule can name.
+///
+/// A pod without IPv6 cannot bind the `[::1]` half; the serving path drops it
+/// there, see [`without_unavailable_ipv6_loopback`].
 fn sidecar_capture_listener_addrs(
     configured: SocketAddr,
     ipv6_capture: bool,
@@ -29478,9 +29483,63 @@ fn sidecar_capture_listener_addrs(
          configured capture address \"{configured}\" is a specific {} literal, so captured IPv6 \
          connections would be refused with ECONNREFUSED. Use a wildcard (0.0.0.0 / ::) or a \
          loopback address, or disable the IPv6 rule producer with \
-         FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs)",
+         FERRUM_MESH_IP6TABLES_ENABLED=false",
         if ip.is_ipv4() { "IPv4" } else { "IPv6" }
     ))
+}
+
+/// Drop the `[::1]` half of a loopback capture pair in a network namespace that
+/// has no IPv6 loopback address.
+///
+/// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
+/// downgrade. IPv6 capture is planned for every iptables-captured pod, and an
+/// IPv4-only pod must still start. Only a `[::1]` listener whose `127.0.0.1`
+/// twin is planned on the same port is dropped, so an address the operator set
+/// to `[::1]` alone still fails startup when it cannot be bound. No traffic
+/// escapes capture through the missing listener: without `::1` a redirected
+/// IPv6 connection cannot be delivered, so it fails instead of leaving the pod.
+///
+/// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
+pub fn without_unavailable_ipv6_loopback(
+    mut listeners: Vec<MeshListener>,
+    ipv6_loopback_available: impl FnOnce() -> bool,
+) -> Vec<MeshListener> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let ipv4_loopback: Vec<(MeshTrafficDirection, MeshListenerKind, u16)> = listeners
+        .iter()
+        .filter(|listener| listener.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .map(|listener| (listener.direction, listener.kind, listener.addr.port()))
+        .collect();
+    let is_paired_ipv6_loopback = |listener: &MeshListener| {
+        listener.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            && ipv4_loopback.contains(&(listener.direction, listener.kind, listener.addr.port()))
+    };
+    if !listeners.iter().any(is_paired_ipv6_loopback) || ipv6_loopback_available() {
+        return listeners;
+    }
+    listeners.retain(|listener| {
+        if !is_paired_ipv6_loopback(listener) {
+            return true;
+        }
+        warn!(
+            direction = ?listener.direction,
+            addr = %sanitize_startup_scalar(listener.addr),
+            "This network namespace has no IPv6 loopback address; mesh capture listens on the \
+             IPv4 loopback address alone"
+        );
+        false
+    });
+    listeners
+}
+
+/// Whether `::1` can be bound here. Only "this namespace has no IPv6" counts as
+/// unavailable; any other error is left for the listener's own bind to report.
+fn ipv6_loopback_available() -> bool {
+    match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(e) => !crate::socket_opts::is_ipv6_unavailable_io_error(&e),
+    }
 }
 
 fn parse_socket_addr(key: &str, raw: &str) -> Result<SocketAddr, String> {
