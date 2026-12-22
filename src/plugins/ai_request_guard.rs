@@ -2709,6 +2709,13 @@ impl Plugin for AiRequestGuard {
         super::HTTP_GRPC_PROTOCOLS
     }
 
+    /// Every configuration can refuse a request (the constructor refuses an
+    /// instance without a policy), and none of them reads a WebSocket upgrade
+    /// or the messages after it, so the route refuses the upgrade.
+    fn gates_request_admission(&self) -> bool {
+        true
+    }
+
     fn enforces_finalized_request_policy(&self) -> bool {
         true
     }

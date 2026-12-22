@@ -2277,6 +2277,9 @@ live tunnel admitted on a now-refused view is revoked. The composed gRPC-Web
 view below keeps every HTTP plugin, so it is refused only when it cannot run a
 gRPC-only admission instance (see below).
 
+`serverless_function` and `ai_request_guard` run on plain HTTP and native gRPC,
+so a route that carries one refuses WebSocket only, in every configuration.
+
 The same refusal protects a gRPC-intended route in the other direction. Plain
 HTTP is also chosen by the client, by leaving out the gRPC `Content-Type`, so a
 route whose OWN chain (proxy or proxy-group scope) carries a

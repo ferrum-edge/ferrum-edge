@@ -1085,6 +1085,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only that route (`Accepted=False`, reason `UnsupportedValue`); every other
   route keeps applying.
 
+- **Outbound TLS sessions are reused only until the server's certificate chain
+  expires.** A resumed handshake carries no certificate, so a server whose
+  certificate had expired could keep getting new connections through sessions
+  from before the expiration. The gateway now records when each accepted chain
+  expires and does a full handshake afterwards: an expired certificate is
+  refused, a renewed one is verified and accepted. This covers backend traffic,
+  HTTPS and gRPC health probes, `tcp_logging`, `ws_logging`, `ldap_auth`, SMTP
+  notifications and plugin HTTP calls. Backends keep resuming while their
+  certificates are valid; clients with enforced CRLs still never resume, and
+  clients with verification off are unchanged. See
+  [Session resumption](docs/backend_mtls.md#session-resumption) and
+  [the upgrade guide](docs/upgrade_guide.md#backend-tls-sessions-end-with-the-server-certificate).
+
 - **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on
   streamed native gRPC (#7810).** On the fully streamed path (no retry, no
   body plugins) a client RPC deadline disarmed the operator's read bound, so
@@ -1801,6 +1814,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `(total > 0) and (unhealthy / total)`, and `and` keeps its left operand, so a
   healthy two-target upstream showed 200%; it now divides unhealthy by the
   positive total.
+
+- **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
+  WebSocket upgrades (issue #8149).** Both plugins run on HTTP and gRPC only, and an upgrade
+  reached the backend without them. The gateway now answers `403`
+  (`route_protocol_admission`), as it already does for the other policies that
+  cannot run on a protocol. Serve WebSocket traffic from a separate route. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#websocket-upgrades-are-refused-on-routes-with-a-serverless-function-or-ai-request-guard).
 
 - **`request_size_limiting` and `request_mirror` log metadata is no longer
   redacted (#7654).** The value-free fields these plugins document for
