@@ -890,8 +890,8 @@ Validation: fail render on missing/unsafe configuration.
      namespace, else ferrumNamespace, the Ferrum namespace this data plane
      serves (the Gateway namespace whose listener Secrets it reads). Empty
      when both are: the chart cannot see a FERRUM_NAMESPACE that a ferrum.conf
-     or extraEnv sets, so it never guesses the binary's `ferrum` default, and
-     validation refuses the entry instead. */}}
+     sets, so it never guesses the binary's `ferrum` default, and validation
+     refuses the entry instead. */}}
 {{- define "ferrum-gateway.gatewayApiSecretNamespace" -}}
 {{- $grant := .grant | default dict -}}
 {{- $grant.namespace | default .root.Values.ferrumNamespace -}}
@@ -901,7 +901,11 @@ Validation: fail render on missing/unsafe configuration.
      release's ServiceAccount. Only a data plane reads Gateway listener
      Secrets, the grant must name at least one namespace, each namespace at
      most once (one Role per namespace keeps resourceNames in one place), and
-     the subject must be a ServiceAccount this release owns: granting the
+     each entry must name its Secrets or say allowAllSecrets=true: an RBAC rule
+     without resourceNames covers every Secret in the namespace, which must
+     never be what a forgotten list means (issue #8095). The namespace must be
+     a valid Kubernetes name, which ferrumNamespace does not have to be. The
+     subject must be a ServiceAccount this release owns: granting the
      namespace's shared `default` ServiceAccount would hand every pod that
      runs as it the same Secrets. */}}
 {{- define "ferrum-gateway.validateGatewayApiSecretReader" -}}
@@ -918,12 +922,21 @@ Validation: fail render on missing/unsafe configuration.
 {{- range $grant := $secrets -}}
 {{- $namespace := include "ferrum-gateway.gatewayApiSecretNamespace" (dict "root" $ "grant" $grant) -}}
 {{- if eq $namespace "" -}}
-{{- fail "gatewayApi.secretReaderRbac.secrets has an entry without a namespace while ferrumNamespace is unset. Name the Secret namespace in the entry, or set ferrumNamespace: the chart cannot see a FERRUM_NAMESPACE set through a ferrum.conf or extraEnv, so it does not guess one." -}}
+{{- fail "gatewayApi.secretReaderRbac.secrets has an entry without a namespace while ferrumNamespace is unset. Name the Secret namespace in the entry, or set ferrumNamespace: the chart cannot see a FERRUM_NAMESPACE set through a ferrum.conf, so it does not guess one." -}}
+{{- end -}}
+{{- if not (and (le (len $namespace) 63) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?$" $namespace)) -}}
+{{- fail (printf "gatewayApi.secretReaderRbac.secrets resolves to namespace %q, which is not a Kubernetes namespace name (at most 63 lowercase letters, digits and hyphens, starting and ending with a letter or digit). An entry without a namespace uses ferrumNamespace; name the Secrets' Kubernetes namespace in the entry instead." $namespace) -}}
 {{- end -}}
 {{- if hasKey $seen $namespace -}}
 {{- fail (printf "gatewayApi.secretReaderRbac.secrets names namespace %q more than once; list every Secret of a namespace in one entry's resourceNames." $namespace) -}}
 {{- end -}}
 {{- $_ := set $seen $namespace true -}}
+{{- if and $grant.resourceNames $grant.allowAllSecrets -}}
+{{- fail (printf "gatewayApi.secretReaderRbac.secrets sets both resourceNames and allowAllSecrets=true for namespace %q. Keep resourceNames to grant only those Secrets, or remove them to grant every Secret in the namespace." $namespace) -}}
+{{- end -}}
+{{- if not (or $grant.resourceNames $grant.allowAllSecrets) -}}
+{{- fail (printf "gatewayApi.secretReaderRbac.secrets has no resourceNames for namespace %q. List the Gateway listener certificate Secrets to grant in resourceNames, or set allowAllSecrets=true on the entry to grant get on every Secret in that namespace." $namespace) -}}
+{{- end -}}
 {{- end -}}
 {{- if eq (include "ferrum-gateway.serviceAccountName" . | trim) "default" -}}
 {{- fail "gatewayApi.secretReaderRbac.enabled=true would grant Secret get to the namespace's shared \"default\" ServiceAccount, and so to every pod that runs as it. Set serviceAccount.create=true (the default) or name a dedicated ServiceAccount in serviceAccount.name." -}}

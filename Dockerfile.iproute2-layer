@@ -4,7 +4,7 @@
 # its loader-resolved shared-object closure cross into the final image; no shell,
 # package manager, or iptables fallback tools are shipped.
 ARG BASE_IMAGE=gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd
-ARG IPROUTE2_BASE=debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+ARG IPROUTE2_BASE=debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979
 ARG IPROUTE2_VERSION=6.15.0-1
 FROM ${BASE_IMAGE} AS runtime-base
 FROM ${IPROUTE2_BASE} AS iproute2-runtime

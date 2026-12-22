@@ -39,15 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
-  same trailer frame (#8099).** The status was read from the final trailer
-  frame, but a message recorded earlier could stay beside it. Both now come
-  from the frame the client receives, and an absent message clears the earlier
-  one. This also means the backend's `grpc-message` is now logged for a
-  buffered translated response. A gRPC-Web rejection whose trailer frame cannot
-  be read records `grpc_status_unreadable`, and one without a trailer frame
-  records no status; neither falls back to a `grpc-status` header the client
-  never sees.
+- **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
+  is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
+  no `resourceNames` rendered a Role that could read every Secret in the
+  namespace. Such an entry now fails render unless it sets the new
+  `allowAllSecrets: true`. An entry that inherits a `ferrumNamespace` which is
+  not a valid Kubernetes namespace name fails render too, and
+  `values.schema.json` now checks `ferrumNamespace` against the gateway's own
+  namespace rule. The chart's messages and docs no longer say `extraEnv` can set
+  `FERRUM_NAMESPACE`; the chart has always refused that. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -205,9 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
   keep their schedule while the data plane is disconnected, between connection
-  attempts. Establishing a ConfigSync connection is now bounded end to end
-  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
-  longer hold a data plane in one attempt forever.
+  attempts. Connecting to a control plane for ConfigSync (the TCP connect and
+  the TLS and HTTP/2 handshakes) now times out after 20s, so a control plane
+  that stalls a handshake can no longer hold a data plane in one attempt
+  forever. The Subscribe call and the pauses between attempts are not part of
+  that bound.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -281,6 +284,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   CRLs whose issuer is the issuer of a certificate the peer presented and that
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
+
+- **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
+  same trailer frame (#8099).** The status was read from the final trailer
+  frame, but a message recorded earlier could stay beside it. Both now come
+  from the frame the client receives, and an absent message clears the earlier
+  one. This also means the backend's `grpc-message` is now logged for a
+  buffered translated response. A gRPC-Web rejection whose trailer frame cannot
+  be read records `grpc_status_unreadable`, and one without a trailer frame
+  records no status; neither falls back to a `grpc-status` header the client
+  never sees.
 
 - **The AI body policies share one check for JSON sent without a JSON
   `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
