@@ -4370,7 +4370,7 @@ const CONSUMER_ASSERTION_NAMESPACE_SITES: &[(&str, &str, &str)] = &[
     (
         "raw native-gRPC / direct-H2 / mesh replay merge base",
         "src/proxy/headers.rs",
-        ".filter(|name| is_consumer_assertion_header(name.as_str()))",
+        ".filter(|name| is_gateway_assertion_header(name.as_str()))",
     ),
     (
         // The folded gateway predicate, so underscore spellings of
