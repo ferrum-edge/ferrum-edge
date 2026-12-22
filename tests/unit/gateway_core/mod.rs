@@ -82,6 +82,7 @@ mod frontend_affinity_tests;
 mod frontend_h2_admission_tests;
 mod frontend_h2_response_coalescing_tests;
 mod frontend_h2_response_write_stall_tests;
+mod frontend_h3_write_stall_tests;
 mod frontend_proxy_protocol_tests;
 mod frontend_tls_retry_tests;
 mod fuzz_target_schedule_parity_tests;

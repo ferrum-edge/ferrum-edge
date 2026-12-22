@@ -3431,13 +3431,14 @@ pub struct EnvConfig {
     /// after that first request is not closed. `0` disables the bound.
     /// Default: 10 seconds.
     pub http_header_read_timeout_seconds: u64,
-    /// Downstream write-stall bound for HTTP/1.1 and HTTP/2 proxy client
-    /// connections, in seconds (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
+    /// Downstream write-stall bound for proxy client connections, in seconds
+    /// (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
     ///
     /// The connection is closed when the gateway has bytes to write and the
     /// client transport accepts none of them for this long (nginx
-    /// `send_timeout` semantics). Any write the transport accepts re-arms it.
-    /// `0` disables it. Default: 60.
+    /// `send_timeout` semantics). A stall in one HTTP/2 or HTTP/3 stream's flow
+    /// control resets that stream only. Any write the transport accepts re-arms
+    /// it. `0` disables it. Default: 60.
     pub http_client_write_timeout_seconds: u64,
     /// Frontend TLS handshake timeout in seconds. Applies before HTTP header
     /// parsing, so slow TLS handshakes cannot hold connection slots forever.

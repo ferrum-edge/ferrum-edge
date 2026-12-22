@@ -1161,6 +1161,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
 
+- **`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` now covers HTTP/3 clients.** An
+  HTTP/3 client that stopped reading a response but kept its QUIC connection
+  alive held its request stream, and the backend connection behind it, with no
+  limit; the setting bounded HTTP/1.1 and HTTP/2 clients only. An HTTP/3
+  response stream that has bytes to write and gets none of them accepted for
+  this long (default 60 seconds) is now reset with `H3_REQUEST_CANCELLED` and
+  its backend is released. The connection and its other streams continue, a
+  client that reads slowly but keeps reading is not cut, and nothing is counted
+  against the backend. gRPC, WebSocket and CONNECT-UDP over HTTP/3 are covered
+  too. **Upgrade note:** HTTP/3 clients that pause a response for longer than
+  the setting need a larger value, or `0`.
+
 - **Mesh: `meshConfig.outboundTrafficPolicy` in the root-namespace `istio`
   ConfigMap is now enforced (#7808).** The ConfigMap parser read only
   `extensionProviders` and `defaultProviders`, so a mesh-wide

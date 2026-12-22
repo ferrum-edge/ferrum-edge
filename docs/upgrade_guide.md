@@ -659,6 +659,23 @@ two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
 
+### HTTP/3 clients that stop reading are cut off
+
+**Behaviour change.** `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` (default `60`)
+now applies to HTTP/3 clients too. Up to 1.1.1 it covered HTTP/1.1 and HTTP/2
+only, and an HTTP/3 client that stopped reading a response held its stream and
+the backend connection behind it for as long as it kept its QUIC connection
+alive.
+
+**Who is affected.** HTTP/3 clients that accept no response bytes for the whole
+window: a paused download, or an HTTP/3 WebSocket or CONNECT-UDP client that
+leaves its receive window full. Their stream is reset with
+`H3_REQUEST_CANCELLED`; the QUIC connection and its other streams continue.
+Clients that read slowly but keep granting flow-control credit are not affected.
+
+**How to adjust.** Raise `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`, or set it to
+`0` to remove the bound. The setting is shared with HTTP/1.1 and HTTP/2.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`

@@ -119,6 +119,7 @@ use hyper::header::{HeaderMap, HeaderName, HeaderValue};
 use tracing::{debug, error, warn};
 
 use crate::config::types::{HttpFlavor, Proxy, UpstreamTarget};
+use crate::http3::frontend_stream::H3FrontendStream;
 use crate::load_balancer::LoadBalancer;
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, PluginResult, ProxyProtocol,
@@ -11144,7 +11145,7 @@ pub(crate) fn boxed_dispatch_grpc_streaming<'a>(
     state: &'a ProxyState,
     epoch: &'a RequestEpoch,
     proxy: &'a Proxy,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &'a str,
     proxy_headers: &'a HashMap<String, String>,
     backend_url: &'a str,
@@ -11305,7 +11306,7 @@ pub(crate) async fn dispatch_grpc_streaming(
     state: &ProxyState,
     epoch: &RequestEpoch,
     proxy: &Proxy,
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     method: &str,
     proxy_headers: &HashMap<String, String>,
     backend_url: &str,
@@ -17792,10 +17793,11 @@ mod tests {
         use crate::http3::cross_protocol::{
             CrossProtocolOutcome, get_cross_protocol_client, pool_client_fault,
         };
+        use crate::http3::frontend_stream::{H3FrontendConnection, H3FrontendStream};
         use crate::plugins::{Plugin, PluginResult, RequestContext};
         use crate::proxy::ProxyState;
 
-        type ServerStream = h3::server::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
+        type ServerStream = h3::server::RequestStream<H3FrontendStream, Bytes>;
         type ClientStream = h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>;
 
         /// One HTTP/3 request on loopback: the gateway-side stream the bridge
@@ -17804,7 +17806,7 @@ mod tests {
             server_stream: ServerStream,
             client_stream: ClientStream,
             // Held so both connections stay open for the exchange.
-            _server_connection: h3::server::Connection<h3_quinn::Connection, Bytes>,
+            _server_connection: h3::server::Connection<H3FrontendConnection, Bytes>,
             _send_request: h3::client::SendRequest<h3_quinn::OpenStreams, Bytes>,
             _endpoints: (quinn::Endpoint, quinn::Endpoint),
             client_driver: tokio::task::JoinHandle<()>,
@@ -17901,9 +17903,9 @@ mod tests {
                     .expect("incoming connection")
                     .await
                     .expect("server handshake");
-                let mut server_connection: h3::server::Connection<h3_quinn::Connection, Bytes> =
+                let mut server_connection: h3::server::Connection<H3FrontendConnection, Bytes> =
                     h3::server::builder()
-                        .build(h3_quinn::Connection::new(connection))
+                        .build(H3FrontendConnection::new(connection, 0))
                         .await
                         .expect("h3 server");
                 let resolver = server_connection

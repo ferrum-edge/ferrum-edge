@@ -26,6 +26,7 @@ Ferrum Edge accepts HTTP/3 client traffic on a dedicated QUIC listener and proxi
 - [Request-header arrival deadline (issue #4537)](#request-header-arrival-deadline-issue-4537)
 - [Header size limits](#header-size-limits)
   - [Declared frame-length bound and SETTINGS alignment (issue #4261)](#declared-frame-length-bound-and-settings-alignment-issue-4261)
+- [Clients that stop reading a response](#clients-that-stop-reading-a-response)
 - [Flow-control window tuning](#flow-control-window-tuning)
 - [Environment variables](#environment-variables)
 
@@ -219,7 +220,7 @@ A `Plain` request is bounded on every H3 dispatch path at the same phases proxy 
 - This covers the cross-protocol bridge to HTTP/1.1 / HTTP/2 / mesh backends (buffered and streaming uploads, the retry loop, buffered collection, and both streaming relays) and the native H3 backend pool (streaming upload, buffered and refined dispatch, the retry loop, and every streaming relay and trailer read).
 - A rule's per-attempt `timeout_ms` applies on every H3 path too.
 - A native H3 attempt dials and sends in one step, so it is handed to the backend from its first poll and its budget starts there, as for a proxy-core retry attempt.
-- **Streaming relay writes.** Every downstream write of a streaming relay — response HEADERS, DATA, trailers, and FIN, on the bridge and on the native pool — also races the route deadline, so a client that stops reading and parks a write in QUIC flow control is cut at the deadline with the same `H3_REQUEST_CANCELLED` reset, `read_write_timeout` body class, and health-neutral accounting, and the backend stream and admission permit are released then. Each write races the relay's own pinned route timer rather than arming a new timer per frame. A parked HEADERS write is cut the same way: part of the head may already be on the wire, so no `504` can follow it.
+- **Streaming relay writes.** Every downstream write of a streaming relay — response HEADERS, DATA, trailers, and FIN, on the bridge and on the native pool — also races the route deadline, so a client that stops reading and parks a write in QUIC flow control is cut at the deadline with the same `H3_REQUEST_CANCELLED` reset, `read_write_timeout` body class, and health-neutral accounting, and the backend stream and admission permit are released then. Each write races the relay's own pinned route timer rather than arming a new timer per frame. A parked HEADERS write is cut the same way: part of the head may already be on the wire, so no `504` can follow it. Without a route deadline, a parked write is bounded by the [client write-stall bound](#clients-that-stop-reading-a-response).
 - **Buffered responses.** A buffered response is already complete when it is written and is not cut, just as a buffered body is not on HTTP/1.1 and HTTP/2. The native H3 and bridge buffered writers both settle the backend outcome and release the backend admission permit and least-connections count before their first client write, so a client that parks that write in QUIC flow control holds no backend resource; the write itself stays bounded by the credential lifetime and any client RPC deadline.
 
 Because every path enforces the rule's timeouts, HTTP/3 stays advertised (`Alt-Svc`) on every frontend port, including ports that serve timed rules.
@@ -1569,7 +1570,9 @@ the request-receipt instant, before the tunnel exists:
   (`H3_INTERNAL_ERROR`), never by a clean FIN: a client must be able to tell an
   authorization termination from a tunnel that ran to completion.
 - **Teardown.** A client that stops reading parks the client-bound relay in QUIC
-  send flow control. That write is raced with the supervisor close command so
+  send flow control, where the
+  [client write-stall bound](#clients-that-stop-reading-a-response) also
+  applies. That write is raced with the supervisor close command so
   `stop_stream` can land. If it still never returns, the existing bounded close
   grace aborts and joins both relay tasks so the socket, session permit, and
   connection guard are released on time. Quinn would implicitly `finish()` a
@@ -2017,6 +2020,36 @@ This bound lives in the vendored `h3` crate; see
 [`docs/upstream-h3-patches/005-max-buffered-frame-len/`](upstream-h3-patches/005-max-buffered-frame-len/README.md)
 for the upstream retirement plan.
 
+## Clients that stop reading a response
+
+A client that stops reading parks the gateway's response write in QUIC flow
+control. Its connection stays alive for as long as it acknowledges packets or
+sends PINGs, so `FERRUM_HTTP3_IDLE_TIMEOUT` never ends that wait.
+`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` (default `60`, `0` = disabled) does,
+with the meaning it has on HTTP/1.1 and HTTP/2:
+
+- The timer runs only while a request stream has bytes to write and QUIC
+  accepts none of them. Time spent waiting for the backend never counts, and
+  every accepted byte starts a new window, also in the middle of a large DATA
+  frame. A client that reads slowly but keeps granting credit is not cut.
+- On expiry the response stream is reset with `H3_REQUEST_CANCELLED` and logged
+  with `error_kind=client_write_stall`. It is never finished, so a truncated
+  response cannot pass for a complete one. The connection and its other streams
+  continue.
+- The failed write is a client disconnect. The relay ends, the backend stream
+  and the request's permits are released, and nothing is counted against the
+  backend. An HTTP/3 WebSocket session that ends this way reports a client-bound
+  write timeout to its disconnect hooks.
+
+The bound sits between the HTTP/3 layer and the QUIC stream
+(`src/http3/frontend_stream.rs`), so it covers every response writer:
+streamed and buffered responses, gateway-authored errors, gRPC, WebSocket, and
+CONNECT-UDP. A route deadline, a client `grpc-timeout`, or an authorization
+lifetime that is due earlier still ends the write first.
+
+A client that withholds connection-level credit stalls, and so loses, every
+stream that has bytes to write.
+
 ## Flow-control window tuning
 
 The QUIC flow-control windows are split by **trust plane**, because the frontend listener and the backend pools face different peers.
@@ -2037,6 +2070,7 @@ The frontend HTTP/2 listener applies the same conservative-by-default philosophy
 |---|---|---|
 | `FERRUM_ENABLE_HTTP3` | `false` | Enable the QUIC listener |
 | `FERRUM_HTTP3_IDLE_TIMEOUT` | `30` | QUIC idle timeout (seconds). `0` disables the idle timer (RFC 9000 §10.1). When `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true` the **frontend** listener raises this to at least `FERRUM_HTTP3_CONNECT_UDP_IDLE_TIMEOUT_SECONDS` (never lowers it, and never raises `0`); the raise is logged. H3 backend pools install this configured value on their own QUIC transport, and `0` leaves their idle timer disabled too. Backend connections also send QUIC keep-alive PINGs every `min(idle timeout / 3, 5 s)` (5 s when the timer is disabled), so a request that waits on a slow response head or a quiet streamed body is bounded by `backend_read_timeout_ms`, not by the QUIC idle timer ([details](#backend-quic-keep-alive-issue-7856)). See [the tunnel/connection idle note](#the-tunnel-idle-timeout-and-the-quic-connection-idle-timeout). |
+| `FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS` | `60` | Seconds a request stream may have bytes to write while the client accepts none of them, before the stream is reset (`0` disables). Shared with HTTP/1.1 and HTTP/2. See [Clients that stop reading a response](#clients-that-stop-reading-a-response) |
 | `FERRUM_HTTP3_MAX_STREAMS` | `1000` | Max concurrent streams per QUIC connection |
 | `FERRUM_HTTP3_MAX_UNVALIDATED_HANDSHAKES` | `1024` | In-flight QUIC handshakes per listener for clients whose source address is not yet validated; these are charged to the shared connection budget only once they complete. Further unvalidated Initials receive a stateless Retry; `0` retries every unvalidated client. See [QUIC address validation](#quic-address-validation-and-handshake-admission). |
 | `FERRUM_HTTP3_STREAM_RECEIVE_WINDOW` | `262,144` | **Frontend** per-stream QUIC flow-control window (256 KiB; raise for high-throughput workloads). Must be in `[1, 2^62-1]`. |
