@@ -13,7 +13,8 @@
 //! containing `{"query": "...", "operationName": "..."}`. Other HTTP
 //! representations the plugin cannot inspect (GraphQL GET,
 //! `application/graphql`, JSON batch arrays, APQ hash-only envelopes,
-//! multipart `operations`, missing or unparseable bodies) fail closed.
+//! multipart `operations`, envelope members in the URL query of a POST, missing
+//! or unparseable bodies) fail closed.
 //! WebSocket GraphQL upgrades also fail closed during their HTTP handshake;
 //! the plugin never admits an upgraded frame stream it cannot inspect.
 //!
@@ -39,7 +40,9 @@ use std::time::{Duration, Instant};
 use tracing::debug;
 
 use super::utils::body_transform::is_json_content_type;
+use super::utils::mcp_jsonrpc::content_type_charset_is_utf8;
 use super::utils::principal::Principal;
+use super::utils::query::{has_valid_percent_triplets, query_name_decodings};
 use super::utils::rate_limit::{
     DynamicHttpRateLimitAlgorithm, DynamicRateLimitOp, ENFORCEMENT_UNAVAILABLE_BODY,
     ENFORCEMENT_UNAVAILABLE_STATUS, LocalStateSemantics, RATE_LIMIT_REDIS_CONFIG_KEYS,
@@ -47,6 +50,7 @@ use super::utils::rate_limit::{
     debug_assert_rate_limit_redis_keys, validate_max_requests, validate_window_seconds,
 };
 use super::{Plugin, PluginHttpClient, PluginResult, RequestContext};
+use crate::util::media_type::is_concrete_http_media_type;
 use crate::util::unknown_keys::reject_unknown_keys;
 
 /// Maximum rate-limit state entries before triggering stale eviction.
@@ -1536,26 +1540,67 @@ fn is_graphql_name_continue(b: u8) -> bool {
     is_graphql_name_start(b) || b.is_ascii_digit()
 }
 
+/// Whether `content_type` names a JSON representation that every backend reads
+/// the way this plugin does: a well-formed `application/json` or `+json` media
+/// type, decoded as UTF-8.
+///
+/// Only the media type before the first `;` counts, because that is what a
+/// GraphQL server dispatches its body parser on; a parameter that happens to
+/// contain `json` says nothing about the body. A declared charset other than
+/// UTF-8 is refused because the backend would decode different text from the
+/// text inspected here.
 fn is_graphql_json_content_type(content_type: &str) -> bool {
-    is_json_content_type(content_type) || ascii_contains_ignore_case(content_type, "json")
+    let essence = content_type.split(';').next().unwrap_or("").trim();
+    is_concrete_http_media_type(essence)
+        && is_json_content_type(essence)
+        && content_type_charset_is_utf8(content_type)
 }
 
-fn ascii_contains_ignore_case(haystack: &str, needle: &str) -> bool {
-    let hb = haystack.as_bytes();
-    let nb = needle.as_bytes();
-    if nb.is_empty() {
-        return true;
-    }
-    if nb.len() > hb.len() {
-        return false;
-    }
+/// Whether a backend-visible query string carries a parameter a GraphQL server
+/// reads as a request envelope member ([`GRAPHQL_ENVELOPE_MEMBERS`]).
+///
+/// Many servers read these from the URL on a POST too, and disagree on whether
+/// the URL or the body wins, so the body alone does not say what runs. Names are
+/// split on `&` and `;` and compared under every decoding a backend may apply
+/// ([`query_name_decodings`]). A name whose percent-encoding is malformed has no
+/// single reading and counts as one. An empty query costs one length test, and
+/// nothing allocates unless a name holds `%` or `+`.
+fn query_carries_graphql_envelope_member(query: &str) -> bool {
+    !query.is_empty()
+        && query.split(['&', ';']).any(|pair| {
+            let raw_name = pair.split_once('=').map_or(pair, |(name, _)| name);
+            if !raw_name.contains(['%', '+']) {
+                return names_graphql_envelope_member(raw_name);
+            }
+            !has_valid_percent_triplets(raw_name)
+                || query_name_decodings(raw_name)
+                    .iter()
+                    .any(|name| names_graphql_envelope_member(name))
+        })
+}
 
-    hb.windows(nb.len()).any(|window| {
-        window
-            .iter()
-            .zip(nb.iter())
-            .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })
+/// Whether a decoded query parameter name reads as an envelope member. ASCII
+/// case, surrounding whitespace, a bracketed form (`variables[id]`) and
+/// anything after a NUL are ignored, as lenient query parsers do.
+fn names_graphql_envelope_member(name: &str) -> bool {
+    let name = name.trim().trim_start_matches('[');
+    let base = name.split(['[', ']', '\0']).next().unwrap_or(name);
+    GRAPHQL_ENVELOPE_MEMBERS
+        .iter()
+        .any(|member| member.eq_ignore_ascii_case(base))
+}
+
+/// The refusal for a request whose URL names a GraphQL envelope member, or
+/// `None` when the body alone decides what the backend runs.
+fn refuse_url_graphql_envelope(ctx: &RequestContext) -> Option<PluginResult> {
+    query_carries_graphql_envelope_member(&crate::proxy::effective_backend_query_string(ctx)).then(
+        || {
+            reject_uninspectable_transport(
+                "GraphQL request parameters in the URL are not supported; \
+                 send query, operationName, variables, and extensions in the JSON body",
+            )
+        },
+    )
 }
 
 #[async_trait]
@@ -1648,6 +1693,10 @@ impl Plugin for GraphqlPlugin {
             );
         }
 
+        if let Some(refusal) = refuse_url_graphql_envelope(ctx) {
+            return refusal;
+        }
+
         // Lift the body out of `metadata` for the duration of the check, rather
         // than copying it, so `enforce_graphql_envelope` can borrow `ctx`
         // mutably; it is put back under the same key on every outcome. Nothing
@@ -1716,6 +1765,24 @@ impl Plugin for GraphqlPlugin {
             return PluginResult::Continue;
         };
 
+        // The dispatched representation must still be an inspectable GraphQL
+        // JSON envelope, and still the only place the backend reads one from. A
+        // header or query transform can change either without touching the body,
+        // so both are decided before the unchanged-envelope shortcut below.
+        // Losing the ability to enforce is a rejection, not a pass-through.
+        if !headers
+            .get("content-type")
+            .is_some_and(|ct| is_graphql_json_content_type(ct))
+        {
+            return reject_uninspectable_transport(
+                "GraphQL request uses an unsupported content type; \
+                 only JSON content types are inspectable",
+            );
+        }
+        if let Some(refusal) = refuse_url_graphql_envelope(ctx) {
+            return refusal;
+        }
+
         // Inspect the plaintext: `inspectable_final_request_body` returns `body`
         // itself unless the shared request representation gate decoded a content
         // coding, and a claimed representation it could not decode never reaches
@@ -1734,19 +1801,6 @@ impl Plugin for GraphqlPlugin {
             return PluginResult::Continue;
         }
 
-        // The dispatched representation must still be an inspectable GraphQL
-        // JSON envelope. A transform that turned it into something else removed
-        // the gateway's ability to enforce, which is a rejection rather than a
-        // pass-through.
-        if !headers
-            .get("content-type")
-            .is_some_and(|ct| is_graphql_json_content_type(ct))
-        {
-            return reject_uninspectable_transport(
-                "GraphQL request uses an unsupported content type; \
-                 only JSON content types are inspectable",
-            );
-        }
         if envelope.is_empty() {
             return reject_uninspectable_transport(
                 "GraphQL request body is missing or empty \
