@@ -554,6 +554,14 @@ which is not a protection-mechanism failure and does not become a `400`.
 `ai_transcript_audit` claims candidate-shaped `POST`s only under a fail-closed
 sink policy (`sink.on_buffer_full: reject` or `sink.on_sink_error: reject`),
 because only then can it refuse a request it cannot audit.
+`ai_request_guard`, `ai_semantic_firewall`, `ai_rate_limiter`, and a
+`rate_limiting` instance with `mcp_tool_calls` claim an encoded `POST` (the
+firewall also `PUT` and `PATCH`) whose label does not declare JSON, because only
+its plaintext shows whether it is one they govern; under a JSON label each keeps
+its own rule for encoded bodies. `ai_tool_governor` claims every `POST` while it
+enforces a request surface. A guard or firewall configured to forward what it
+cannot inspect, and a `dry_run` governor, claim nothing. Each reads the staged
+plaintext in its final hook and leaves the body alone when it is not JSON.
 
 - **Nothing claims the request, or the finalized bytes are identity-coded.**
   Nothing changes. Ordinary compressed uploads keep flowing to backends that

@@ -278,6 +278,44 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
 - Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
   are judged as JSON and refused when they do not parse.
 
+**The label no longer narrows what is read.** The same check now also decides
+for the policies that still trusted a non-JSON `Content-Type`:
+
+- `rate_limiting` with `mcp_tool_calls`, and `ai_prompt_shield` with
+  `scan_fields: mcp_arguments`, buffer every in-scope `POST` but native gRPC. A
+  body under a label `mcp_gateway` does not admit is counted, scanned or refused
+  like a declared one when it may be a JSON document that could carry a
+  `tools/call`.
+- `ai_tool_governor` buffers and governs every `POST` whose body may be a JSON
+  document, not only JSON labels.
+- `ai_request_guard` buffers `multipart/*`, `application/octet-stream`,
+  `audio/*`, `image/*` and `video/*` bodies too and evaluates one that may be a
+  JSON document. Ordinary uploads still pass.
+- `ai_rate_limiter` treats a body that may be a JSON document but is not
+  readable UTF-8 JSON (UTF-16 or UTF-32, for example) as an AI call it cannot
+  inspect, whatever its label: it is admitted against the budget and settled
+  after the response, or refused with `400` when `model_limits` is set.
+- `ai_transcript_audit` captures AI requests under every label when
+  `sink.on_buffer_full` or `sink.on_sink_error` is `reject`.
+
+**Only UTF-8 JSON is read.** A JSON body whose `Content-Type` declares any other
+`charset` (`utf-7`, `utf-16`, `iso-8859-1`, `us-ascii`, or an RFC 2231
+`charset*` form) is uninspectable, even when it parses:
+
+- `ai_request_guard` and `ai_semantic_firewall` refuse it as
+  `unsupported_charset` unless they are configured to forward uninspectable
+  bodies; `ai_tool_governor` refuses it in `mode: enforce`; `a2a_gateway`
+  treats it as a request whose method is unknown.
+- `ai_rate_limiter` counts it as a call it cannot inspect, `ai_semantic_cache`
+  neither looks it up nor stores it, and a fail-closed `ai_transcript_audit`
+  records it with its excerpt withheld.
+
+**Compressed bodies under a non-JSON label.** An enforcing instance of these
+plugins (and `ai_rate_limiter` always) has the gateway decode such a `POST` to
+tell an AI call from an upload. The original bytes are forwarded when it is not
+one. A coding the gateway cannot decode (`zstd`, `deflate`) is refused with
+`400`.
+
 **Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
 requests are no longer skipped. Under `application/grpc+json`, the guard
 buffers the request, requires a complete sequence of uncompressed gRPC DATA
@@ -292,10 +330,12 @@ requests through without full buffering while checking framing incrementally
 Genuine protobuf frames pass untouched while bare JSON or strictly decoded
 JSON documents in the first frame fail closed.
 
-**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
-To keep passing bodies the plugins cannot inspect, set
-`fail_on_uninspectable_body: false` on the plugin (the request is then not
-inspected).
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8,
+without a `charset` or with `charset=utf-8`. Keep these plugins off routes that
+carry large or `zstd`-coded uploads (`mcp_tool_calls.endpoint_path` narrows
+`rate_limiting` to the MCP endpoint). To keep passing bodies the plugins cannot
+inspect, set `fail_on_uninspectable_body: false` on `ai_request_guard` or
+`ai_semantic_firewall` (the request is then not inspected).
 
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
