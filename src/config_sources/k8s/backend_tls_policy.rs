@@ -460,6 +460,11 @@ pub(super) struct BackendTlsPolicyIndex {
 }
 
 impl BackendTlsPolicyIndex {
+    /// Whether no route can be covered by a policy.
+    pub(super) fn is_empty(&self) -> bool {
+        self.by_service.is_empty()
+    }
+
     fn insert(
         &mut self,
         service_namespace: String,

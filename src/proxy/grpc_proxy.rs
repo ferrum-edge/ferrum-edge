@@ -49,7 +49,10 @@ use crate::config::types::{BackendScheme, GatewayConfig, Proxy};
 use crate::dns::{DnsCache, DnsConfig};
 use crate::plugins::{BufferedInitialResponseHeaderPolicyState, Plugin};
 use crate::pool::shard_fill::{ShardCreateBackoff, ShardCreateGuard, ShardFill, ShardRing};
-use crate::pool::{CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager};
+use crate::pool::{
+    CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager, SenderOrigin,
+    pooled_h2_connection_accepts_streams,
+};
 use crate::proxy::client_abort::CLIENT_CLOSED_REQUEST_STATUS;
 use crate::proxy::hbone_pool::HbonePoolError;
 use crate::proxy::headers::{
@@ -1778,6 +1781,7 @@ impl GrpcConnectionPool {
     pub async fn get_sender(&self, proxy: &Proxy) -> Result<GrpcPooledSender, GrpcProxyError> {
         self.get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::Request)
             .await
+            .map(|(sender, _)| sender)
     }
 
     /// Acquire a sender for startup/reload backend capability classification.
@@ -1786,19 +1790,41 @@ impl GrpcConnectionPool {
     /// only an expected HTTP/1.1 h2c miss, and only when no live request
     /// participates in the coalesced create. A request waiter on the same
     /// pool key upgrades that attempt to the request-time WARN/ERROR.
+    ///
+    /// As in the direct HTTP/2 pool's probe, a pooled connection the backend is
+    /// draining (`GOAWAY`) is dropped and the next is tried, so the verdict
+    /// never rests on a connection that can take no new request.
     pub async fn get_sender_for_capability_probe(
         &self,
         proxy: &Proxy,
     ) -> Result<GrpcPooledSender, GrpcProxyError> {
+        let pool_config = self.pool.manager().global_pool_config.for_proxy(proxy);
+        // A draining connection leaves the pool once it is checked, so each
+        // round looks at another shard and one more round always dials.
+        for _ in 0..pool_config.http2_connections_per_host.max(1) {
+            let (mut sender, origin) = self
+                .get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::CapabilityProbe)
+                .await?;
+            if origin == SenderOrigin::Dialed
+                || pooled_h2_connection_accepts_streams(
+                    &mut sender.inner,
+                    GrpcBody::Buffered(Full::new(Bytes::new())),
+                )
+                .await
+            {
+                return Ok(sender);
+            }
+        }
         self.get_sender_with_purpose(proxy, GrpcEstablishmentPurpose::CapabilityProbe)
             .await
+            .map(|(sender, _)| sender)
     }
 
     async fn get_sender_with_purpose(
         &self,
         proxy: &Proxy,
         purpose: GrpcEstablishmentPurpose,
-    ) -> Result<GrpcPooledSender, GrpcProxyError> {
+    ) -> Result<(GrpcPooledSender, SenderOrigin), GrpcProxyError> {
         let future = self.get_sender_with_purpose_unprofiled(proxy, purpose);
         #[cfg(feature = "bench-pool-profile")]
         let future = crate::pool_profile::acquisition(
@@ -1818,7 +1844,7 @@ impl GrpcConnectionPool {
         &self,
         proxy: &Proxy,
         purpose: GrpcEstablishmentPurpose,
-    ) -> Result<GrpcPooledSender, GrpcProxyError> {
+    ) -> Result<(GrpcPooledSender, SenderOrigin), GrpcProxyError> {
         // A refused destination's TLS fails before the pool lookup and the
         // bounded TLS build queue; `get_tls_config` keeps the builder's own
         // check as a backstop. Cleartext h2c carries no TLS and is unaffected.
@@ -1937,7 +1963,7 @@ impl GrpcConnectionPool {
         let (selected_key, base_len, start, create_if_missing) = match phase1 {
             GrpcPhase1::Hit(sender) => {
                 crate::plugins::otel_tracing::note_backend_connection_reused();
-                return Ok(sender);
+                return Ok((sender, SenderOrigin::Pooled));
             }
             GrpcPhase1::Miss {
                 selected_key,
@@ -1991,7 +2017,7 @@ impl GrpcConnectionPool {
             )
         });
         match acquired {
-            Ok(sender) => Ok(sender),
+            Ok(sender) => Ok((sender, SenderOrigin::Dialed)),
             // Only a `maxConnections` refusal (the creator's, or a coalesced
             // waiter's rebuilt from `SharedPoolCreateKind::MaxConnections`)
             // reuses an already-established shard, so a cap below the shard
@@ -2030,7 +2056,7 @@ impl GrpcConnectionPool {
                     None
                 });
                 match recovered {
-                    Some(sender) => Ok(sender),
+                    Some(sender) => Ok((sender, SenderOrigin::Pooled)),
                     None => Err(err),
                 }
             }
@@ -3490,7 +3516,7 @@ pub(crate) fn grpc_admission_status_from_maps(
 /// logical status line into the parse of a single joined field. This parse is
 /// looser than the gRPC-Web trailer frame, which also refuses non-printable
 /// occurrences: a translated gRPC-Web response records the frame's own status
-/// ([`crate::plugins::grpc_web::translated_trailer_frame_grpc_status`]), #7811.
+/// ([`crate::plugins::grpc_web::translated_trailer_frame_terminal`]), #7811.
 pub(crate) fn grpc_status_from_maps(
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
@@ -3538,14 +3564,18 @@ fn parse_grpc_status_joined_value(status: &str) -> u32 {
 /// Response hooks can rewrite or remove terminal metadata after the backend
 /// status was captured for health accounting. Missing terminal status is
 /// gRPC UNKNOWN for the client, so it must not leave a stale backend status in
-/// Prometheus/log metadata.
+/// Prometheus/log metadata. A recorded `grpc_message` described the previous
+/// status, so it is dropped when the status changes (#8099).
 pub(crate) fn refresh_grpc_status_metadata<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
 ) {
     let status = grpc_status_from_maps(trailers, headers).unwrap_or(grpc_status::UNKNOWN);
-    metadata.insert("grpc_status".to_string(), status.to_string());
+    let previous = metadata.insert("grpc_status".to_string(), status.to_string());
+    if previous.and_then(|recorded| recorded.parse::<u32>().ok()) != Some(status) {
+        metadata.remove("grpc_message");
+    }
 }
 
 /// [`refresh_grpc_status_metadata`] for a buffered response whose terminal
@@ -7960,10 +7990,21 @@ mod tests {
 
     #[test]
     fn final_grpc_status_metadata_tracks_rewrites_and_missing_status() {
-        let mut metadata = HashMap::from([("grpc_status".to_string(), "14".to_string())]);
+        let mut metadata = HashMap::from([
+            ("grpc_status".to_string(), "14".to_string()),
+            ("grpc_message".to_string(), "unavailable".to_string()),
+        ]);
+        let unchanged = HashMap::from([("grpc-status".to_string(), "14".to_string())]);
+        refresh_grpc_status_metadata(&mut metadata, &unchanged, &HashMap::new());
+        assert_eq!(
+            metadata.get("grpc_message").map(String::as_str),
+            Some("unavailable")
+        );
+
         let rewritten = HashMap::from([("grpc-status".to_string(), "7".to_string())]);
         refresh_grpc_status_metadata(&mut metadata, &rewritten, &HashMap::new());
         assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("7"));
+        assert!(!metadata.contains_key("grpc_message"));
 
         refresh_grpc_status_metadata(&mut metadata, &HashMap::new(), &HashMap::new());
         assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("2"));

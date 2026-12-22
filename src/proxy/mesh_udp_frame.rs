@@ -35,13 +35,21 @@
 //! per-frame savings this is what keeps small-datagram bursts under hyper/h2's
 //! per-connection small-DATA-frame budget (see [`MAX_BATCH_WIRE_BYTES`]).
 //!
+//! A relay between two tunnels that both speak this framing (a ServiceWaypoint
+//! handing a datagram tunnel to the destination pod's NodeWaypoint, issue
+//! #8087) never needs the datagrams themselves: [`FrameForwarder`] moves the
+//! framed bytes through one fixed buffer and only counts the payload it moved.
+//!
 //! This module is transport-agnostic (`AsyncRead`/`Write`, not HBONE-specific)
 //! and fully unit-testable without a live tunnel.
 
+use std::io::ErrorKind;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf};
 
 /// Largest UDP payload a single frame can carry: the maximum UDP datagram size
 /// (`udp_batch::MAX_DGRAM_SIZE` = 65535). A `u16` length prefix exactly covers
@@ -319,6 +327,203 @@ pub async fn read_datagram<R: AsyncRead + Unpin>(
             // session end — never emit a partial datagram.
             return Ok(None);
         }
+    }
+}
+
+/// Fill/write rounds one [`FrameForwarder::poll_forward`] call runs before it
+/// yields to the runtime. The mesh tunnels consume no tokio cooperative budget,
+/// so without a bound a stream that is always ready would starve the opposite
+/// direction and the relay's timers.
+const FORWARD_MAX_ROUNDS: usize = 8;
+
+/// How one [`FrameForwarder`] direction ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardEnd {
+    /// The reader reached EOF and everything read before it was written. An EOF
+    /// inside a frame counts too, as in [`read_datagram`]: the far decoder drops
+    /// the partial datagram.
+    ReaderClosed,
+    /// Reading failed. Everything read before the error was written first.
+    ReadFailed(ErrorKind),
+    /// Writing failed.
+    WriteFailed(ErrorKind),
+}
+
+/// Payload bytes of the COMPLETE datagrams in a framed byte stream that is fed
+/// to it in arbitrary slices. A frame cut short is not counted, matching
+/// [`read_datagram`], which never emits a partial datagram.
+#[derive(Debug, Default)]
+struct FramePayloadCounter {
+    /// First byte of a length prefix split across two slices.
+    prefix_high: Option<u8>,
+    /// Payload length of the frame being consumed.
+    frame_len: usize,
+    /// Payload bytes of that frame still to come.
+    remaining: usize,
+    payload_bytes: u64,
+}
+
+impl FramePayloadCounter {
+    fn observe(&mut self, mut wire: &[u8]) {
+        while let Some((&first, rest)) = wire.split_first() {
+            if self.remaining > 0 {
+                let take = self.remaining.min(wire.len());
+                self.remaining -= take;
+                if self.remaining == 0 {
+                    self.payload_bytes += self.frame_len as u64;
+                }
+                wire = &wire[take..];
+            } else if let Some(high) = self.prefix_high.take() {
+                self.frame_len = usize::from(u16::from_be_bytes([high, first]));
+                self.remaining = self.frame_len;
+                wire = rest;
+            } else {
+                self.prefix_high = Some(first);
+                wire = rest;
+            }
+        }
+    }
+}
+
+/// One direction of a relay between two tunnels that both carry framed
+/// datagrams (issue #8087).
+///
+/// The framed bytes pass through unchanged, so a datagram is never decoded,
+/// copied out, or allocated: the direction owns ONE fixed buffer of
+/// [`MAX_BATCH_WIRE_BYTES`] for its whole life and takes no lock. A frame larger
+/// than the buffer simply crosses it in pieces, because the tunnel is a byte
+/// stream and only the far decoder needs whole frames.
+///
+/// Everything ALREADY readable is gathered before the write, so a burst of small
+/// datagrams leaves as one HTTP/2 DATA frame instead of one per datagram and
+/// stays under the peer's small-DATA-frame budget (see
+/// [`MAX_BATCH_WIRE_BYTES`]). Nothing waits for more: an isolated datagram is
+/// written at once.
+///
+/// The writer is never flushed. Both mesh tunnels hand accepted bytes to a
+/// connection driver that sends them on its own, exactly as [`FrameBatch`]
+/// relies on.
+pub struct FrameForwarder {
+    buf: Box<[u8]>,
+    /// `buf[start..end]` was read and is not written yet.
+    start: usize,
+    end: usize,
+    /// How the reader ended, held back until the bytes before it are written.
+    reader_end: Option<ForwardEnd>,
+    /// Since when the pending write has made no progress.
+    write_blocked_since_ms: Option<u64>,
+    counter: FramePayloadCounter,
+}
+
+impl FrameForwarder {
+    pub fn new() -> Self {
+        Self {
+            buf: vec![0; MAX_BATCH_WIRE_BYTES].into_boxed_slice(),
+            start: 0,
+            end: 0,
+            reader_end: None,
+            write_blocked_since_ms: None,
+            counter: FramePayloadCounter::default(),
+        }
+    }
+
+    /// Payload bytes (excluding length prefixes) of the datagrams the writer
+    /// accepted in full.
+    pub fn payload_bytes(&self) -> u64 {
+        self.counter.payload_bytes
+    }
+
+    /// How long the pending write has made no progress at `now_ms`
+    /// (`socket_opts::monotonic_now_ms`), or `None` when no write is blocked.
+    pub fn write_blocked_ms(&self, now_ms: u64) -> Option<u64> {
+        self.write_blocked_since_ms
+            .map(|since| now_ms.saturating_sub(since))
+    }
+
+    /// Move framed bytes from `reader` to `writer` until the direction ends or
+    /// has to wait. `last_activity_ms` is stamped when bytes arrive, so two
+    /// directions can share one idle clock.
+    pub fn poll_forward<R, W>(
+        &mut self,
+        cx: &mut Context<'_>,
+        reader: &mut R,
+        writer: &mut W,
+        last_activity_ms: &mut u64,
+    ) -> Poll<ForwardEnd>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        for _ in 0..FORWARD_MAX_ROUNDS {
+            let mut reader_pending = false;
+            let filled = self.end;
+            while self.reader_end.is_none() && self.end < self.buf.len() {
+                let mut dst = ReadBuf::new(&mut self.buf[self.end..]);
+                match Pin::new(&mut *reader).poll_read(cx, &mut dst) {
+                    Poll::Ready(Ok(())) => {
+                        let read = dst.filled().len();
+                        if read == 0 {
+                            self.reader_end = Some(ForwardEnd::ReaderClosed);
+                        }
+                        self.end += read;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        self.reader_end = Some(ForwardEnd::ReadFailed(e.kind()));
+                    }
+                    Poll::Pending => {
+                        reader_pending = true;
+                        break;
+                    }
+                }
+            }
+            if self.end > filled {
+                *last_activity_ms = crate::socket_opts::monotonic_now_ms();
+            }
+
+            while self.start < self.end {
+                let pending = &self.buf[self.start..self.end];
+                match Pin::new(&mut *writer).poll_write(cx, pending) {
+                    Poll::Ready(Ok(0)) => {
+                        return Poll::Ready(ForwardEnd::WriteFailed(ErrorKind::WriteZero));
+                    }
+                    Poll::Ready(Ok(written)) => {
+                        let written = written.min(pending.len());
+                        self.counter.observe(&pending[..written]);
+                        self.start += written;
+                        self.write_blocked_since_ms = None;
+                    }
+                    Poll::Ready(Err(e)) => {
+                        return Poll::Ready(ForwardEnd::WriteFailed(e.kind()));
+                    }
+                    Poll::Pending => {
+                        if self.write_blocked_since_ms.is_none() {
+                            self.write_blocked_since_ms =
+                                Some(crate::socket_opts::monotonic_now_ms());
+                        }
+                        return Poll::Pending;
+                    }
+                }
+            }
+            self.start = 0;
+            self.end = 0;
+
+            if let Some(end) = self.reader_end {
+                return Poll::Ready(end);
+            }
+            if reader_pending {
+                // `poll_read` registered this task's waker.
+                return Poll::Pending;
+            }
+        }
+        // Still ready on both sides: yield, and come straight back.
+        cx.waker().wake_by_ref();
+        Poll::Pending
+    }
+}
+
+impl Default for FrameForwarder {
+    fn default() -> Self {
+        Self::new()
     }
 }
 

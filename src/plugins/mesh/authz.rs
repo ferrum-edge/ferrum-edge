@@ -5296,17 +5296,19 @@ impl Plugin for MeshAuthz {
             } else {
                 None
             };
-        // ServiceWaypoint L7 (issue #7501) and L4 byte-stream relay (issue
-        // #7780): record the honored caller in one audited place so
-        // source-based routing (`match.sourceNamespace`) and outbound HBONE
-        // assertions (including the L4 relay's NodeWaypoint hop) act as the
-        // caller this waypoint honored and authorized via
+        // ServiceWaypoint L7 (issue #7501), L4 byte-stream relay (issue #7780)
+        // and datagram relay (issue #8087): record the honored caller in one
+        // audited place so source-based routing (`match.sourceNamespace`) and
+        // outbound HBONE assertions (including the L4 relays' NodeWaypoint hop)
+        // act as the caller this waypoint honored and authorized via
         // `RequestContext::mesh_source_principal`, never the asserting
-        // transport peer.
-        let service_waypoint_stream_relay_request =
-            service_waypoint_destination_scope_request && !ambient_udp_source_scope_request;
+        // transport peer. A datagram caller counts only with its pod evidence:
+        // without it the principal was discarded above and the peer was judged
+        // instead, so the peer is also what the next hop must be told.
+        let service_waypoint_relay_request = service_waypoint_destination_scope_request
+            && (!ambient_udp_source_scope_request || ambient_udp_source_scope.is_some());
         if baggage_outcome == BaggageOutcome::Honored
-            && (service_waypoint_l7_request || service_waypoint_stream_relay_request)
+            && (service_waypoint_l7_request || service_waypoint_relay_request)
         {
             ctx.mesh_asserted_source_principal = source_principal.clone();
         }

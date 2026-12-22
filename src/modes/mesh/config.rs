@@ -243,6 +243,17 @@ pub struct NodeWaypointEndpoint {
     pub cluster: Option<String>,
 }
 
+impl NodeWaypointEndpoint {
+    /// Whether `other` names the same HBONE next hop: the dial address, the
+    /// port, and the SVID pinned on it. The node, network and cluster fields
+    /// describe the endpoint and change nothing about the connection.
+    pub fn is_same_hop(&self, other: &Self) -> bool {
+        self.address == other.address
+            && self.hbone_port == other.hbone_port
+            && self.spiffe_id == other.spiffe_id
+    }
+}
+
 pub fn default_node_waypoint_hbone_port() -> u16 {
     crate::modes::mesh::hbone::ISTIO_HBONE_PORT
 }
@@ -5868,7 +5879,7 @@ pub struct MeshConfig {
     #[serde(skip)]
     pub inbound_relay_destinations: Vec<MeshInboundRelayDestination>,
     /// Runtime-only NodeWaypoint next hops for the `ServiceWaypoint` byte-stream
-    /// relay (issue #7780).
+    /// (issue #7780) and datagram (issue #8087) relays.
     ///
     /// A NodeWaypoint-enrolled pod accepts only relay-marked traffic from its
     /// own node's NodeWaypoint, so a ServiceWaypoint that dialed it directly
@@ -6295,7 +6306,8 @@ pub fn inbound_relay_destinations_from_workloads<'a>(
 }
 
 /// Project the `ServiceWaypoint` backing workloads into the NodeWaypoint
-/// next-hop index the byte-stream relay reads (issue #7780).
+/// next-hop index the byte-stream and datagram relays read (issues #7780,
+/// #8087).
 ///
 /// Cold path, run once per mesh apply. Returns an empty index when no backing
 /// workload names a NodeWaypoint, so a ServiceWaypoint that fronts no enrolled
@@ -6769,13 +6781,18 @@ impl MeshConfig {
         Ok(())
     }
 
-    /// The NodeWaypoint a `ServiceWaypoint` byte-stream relay must tunnel
-    /// through to reach `host:port` (issue #7780), or `None` to dial it
-    /// directly.
+    /// The NodeWaypoint a `ServiceWaypoint` relay must tunnel through to reach
+    /// `host` (issue #7780 for byte streams, #8087 for datagrams), or `None` to
+    /// dial it directly.
     ///
-    /// Consulted only AFTER [`Self::inbound_stream_relay_destination_decision`]
-    /// admitted the destination: this never admits anything, it only picks the
-    /// transport. A NodeWaypoint-enrolled pod drops every connection that does
+    /// Consulted only AFTER the relay's own ownership guard
+    /// ([`Self::inbound_stream_relay_destination_decision`], or
+    /// [`Self::inbound_relay_destination_decision`] for `connect-udp`) admitted
+    /// the destination: this never admits anything, it only picks the transport.
+    /// The admission fence asks again for every live relay and revokes one whose
+    /// answer changed (issue #8086).
+    ///
+    /// A NodeWaypoint-enrolled pod drops every connection that does
     /// not arrive through its own NodeWaypoint, so the relay opens HBONE to
     /// that NodeWaypoint (its SVID pinned) with `host:port` as the CONNECT
     /// authority, exactly as the ServiceWaypoint L7 dispatch reaches the same

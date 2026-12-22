@@ -1,6 +1,6 @@
 use ferrum_edge::plugins::utils::body_transform::{
-    RequestBodyRulesOutcome, apply_request_body_rules, is_event_stream_content_type,
-    is_json_content_type, parse_body_rules,
+    MEMBER_CASE_VARIANT_REASON, RequestBodyRulesOutcome, apply_request_body_rules,
+    is_event_stream_content_type, is_json_content_type, parse_body_rules,
 };
 use serde_json::{Value, json};
 
@@ -758,4 +758,126 @@ fn well_formed_document_serde_cannot_materialize_is_refused() {
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Members that differ from a rule's path only in letter case.
+// ---------------------------------------------------------------------------
+
+fn refuses_case_variant(document: &Value, rules: &Value) -> bool {
+    let rules = parse_body_rules(&json!({ "rules": rules })).expect("valid body rules");
+    let body = serde_json::to_vec(document).expect("serialize document");
+    match apply_request_body_rules(&body, &rules) {
+        RequestBodyRulesOutcome::Ambiguous(reason) => {
+            assert_eq!(reason, MEMBER_CASE_VARIANT_REASON);
+            true
+        }
+        _ => false,
+    }
+}
+
+#[test]
+fn a_member_differing_from_a_rule_only_in_case_is_refused() {
+    let remove = json!([{"operation": "remove", "target": "body", "key": "user.role"}]);
+    let update =
+        json!([{"operation": "update", "target": "body", "key": "user.role", "value": "guest"}]);
+    let rename = json!([
+        {"operation": "rename", "target": "body", "key": "user.role", "new_key": "user.claimed"}
+    ]);
+    for rules in [&remove, &update, &rename] {
+        for document in [
+            json!({"user": {"Role": "admin"}}),
+            json!({"user": {"role": "member", "ROLE": "admin"}}),
+            json!({"User": {"role": "admin"}}),
+            json!({"user": {"name": "a"}, "USER": {"Role": "admin"}}),
+        ] {
+            assert!(refuses_case_variant(&document, rules), "{rules} {document}");
+        }
+        for document in [
+            json!({"user": {"role": "admin", "roles": ["admin"]}}),
+            json!({"user": {"name": "a"}, "Role": "admin"}),
+            json!({"user": {"nested": {"Role": "admin"}}}),
+        ] {
+            assert!(
+                !refuses_case_variant(&document, rules),
+                "{rules} {document}"
+            );
+        }
+    }
+
+    // `update` creates its own parent beside a differently cased one; the other
+    // two operations have nothing to act on there.
+    let parent_only = json!({"User": {"name": "a"}});
+    assert!(refuses_case_variant(&parent_only, &update));
+    assert!(!refuses_case_variant(&parent_only, &remove));
+    assert!(!refuses_case_variant(&parent_only, &rename));
+
+    let indexed = json!([{"operation": "remove", "target": "body", "key": "items.0.secret"}]);
+    assert!(refuses_case_variant(
+        &json!({"items": [{"Secret": 1}]}),
+        &indexed
+    ));
+    assert!(!refuses_case_variant(
+        &json!({"items": [{"secret": 1}, {"Secret": 1}]}),
+        &indexed
+    ));
+
+    // Case folding is not only ASCII: U+017F folds to `s` and U+212A to `k`.
+    let names = json!([
+        {"operation": "remove", "target": "body", "key": "secret"},
+        {"operation": "remove", "target": "body", "key": "token"},
+        {"operation": "remove", "target": "body", "key": "rôle"}
+    ]);
+    for name in ["\u{17f}ecret", "to\u{212a}en", "RÔLE"] {
+        let document = json!({ name: 1 });
+        assert!(refuses_case_variant(&document, &names), "{document}");
+    }
+    assert!(!refuses_case_variant(&json!({"röle": 1}), &names));
+}
+
+/// `add` never replaces a client value, so it neither refuses a case variant
+/// nor counts as a rule that handles one.
+#[test]
+fn an_add_rule_does_not_judge_member_case() {
+    let document = json!({"Role": "admin"});
+    let add = json!({"operation": "add", "target": "body", "key": "role", "value": "guest"});
+    assert!(!refuses_case_variant(&document, &json!([add])));
+    let add_variant =
+        json!({"operation": "add", "target": "body", "key": "Role", "value": "guest"});
+    let remove = json!({"operation": "remove", "target": "body", "key": "role"});
+    assert!(refuses_case_variant(
+        &document,
+        &json!([remove, add_variant])
+    ));
+}
+
+#[test]
+fn a_member_case_the_rules_name_is_accepted() {
+    let every_spelling = json!([
+        {"operation": "remove", "target": "body", "key": "role"},
+        {"operation": "remove", "target": "body", "key": "Role"}
+    ]);
+    let document = json!({"role": 1, "Role": 2, "keep": 3});
+    assert_eq!(apply(&document, every_spelling), Some(json!({"keep": 3})));
+
+    // A rule for a whole differently cased parent covers what is below it.
+    let parent = json!([
+        {"operation": "remove", "target": "body", "key": "User"},
+        {"operation": "update", "target": "body", "key": "user.role", "value": "guest"}
+    ]);
+    assert_eq!(
+        apply(&json!({"User": {"Role": "admin"}}), parent),
+        Some(json!({"user": {"role": "guest"}}))
+    );
+
+    // Clients that already send the new spelling need no rename.
+    let rename = json!([
+        {"operation": "rename", "target": "body", "key": "userId", "new_key": "UserID"}
+    ]);
+    assert_eq!(
+        apply(&json!({"userId": 1}), rename.clone()),
+        Some(json!({"UserID": 1}))
+    );
+    assert_eq!(apply(&json!({"UserID": 1}), rename.clone()), None);
+    assert!(refuses_case_variant(&json!({"USERID": 1}), &rename));
 }

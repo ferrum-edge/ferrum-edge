@@ -183,6 +183,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
+use std::time::Duration;
 
 use arc_swap::{ArcSwap, ArcSwapOption};
 use dashmap::DashMap;
@@ -191,7 +192,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::hbone_proxy::{
-    admitting_chain_allows_inner_reuse, inbound_hbone_relay_effective_destination_decision,
+    admitting_chain_allows_inner_reuse, effective_hbone_backend_target,
+    inbound_hbone_relay_effective_destination_decision,
     inbound_ingress_relay_effective_destination_allowed,
 };
 use super::{
@@ -200,6 +202,7 @@ use super::{
     sidecar_inbound_refuses_matched_http_connect,
 };
 use crate::config::types::{Consumer, Proxy, UpstreamTarget};
+use crate::modes::mesh::config::{MeshConfig, NodeWaypointEndpoint};
 use crate::plugin_cache::PluginCacheRequestView;
 use crate::plugins::mesh::authz::MESH_AUTHZ_REEVALUATION_METADATA_KEY;
 use crate::plugins::{HboneReuseContext, Plugin, PluginResult, ProxyProtocol, RequestContext};
@@ -279,7 +282,10 @@ pub enum HboneRevocationReason {
     /// The tunnel's transport no longer satisfies the effective
     /// PeerAuthentication mode for its application port.
     PeerAuthTransport,
-    /// The relay destination is no longer one this terminator owns.
+    /// The relay destination is no longer one this terminator owns, or a
+    /// ServiceWaypoint would no longer reach it the way this tunnel does: the
+    /// NodeWaypoint next hop changed or cannot be decided, or a hopped tunnel's
+    /// gateway has no mesh identity left (issue #8086).
     RelayDestination,
     /// This tunnel was admitted with INNER REUSE advertised, and the chain that
     /// would admit its peer's next CONNECT no longer permits reuse (issue
@@ -401,13 +407,15 @@ impl HboneRevocationReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HboneRelayDestinationGate {
     /// Synthesized Ambient/NodeWaypoint/ServiceWaypoint inbound relay: the
-    /// destination must remain one this proxy terminates for.
+    /// destination must remain one this proxy terminates for, reached the same
+    /// way ([`HboneAdmissionSnapshot::relay_next_hop`]).
     InboundRelay,
     /// Synthesized Sidecar `ingress[]` remap: the declared listener →
     /// `defaultEndpoint` mapping must remain intact.
     IngressRelay,
-    /// Datagram-over-HBONE relay: a terminator-owned local destination, or an
-    /// admitted EgressGateway external UDP endpoint.
+    /// Datagram-over-HBONE relay: a terminator-owned destination reached the
+    /// same way ([`HboneAdmissionSnapshot::relay_next_hop`]), or an admitted
+    /// EgressGateway external UDP endpoint.
     Datagram,
     /// Explicitly configured proxy: no ownership guard applies; presence in the
     /// published generation is the gate, plus the Sidecar refusal of a bare
@@ -781,6 +789,16 @@ pub struct HboneAdmissionSnapshot {
     /// matching admits a declared hostname without resolving it, so the
     /// authority decision alone cannot see a tunnel pinned to `127.0.0.0/8`.
     pub resolved_ip: Option<IpAddr>,
+    /// The NodeWaypoint this relay tunnels through to reach a
+    /// NodeWaypoint-enrolled pod (issues #7780, #8087), exactly as admission
+    /// dialed it; `None` for every relay that dialed its destination itself.
+    ///
+    /// The destination can stay owned while the way to it changes: a pod is
+    /// enrolled or withdrawn, its NodeWaypoint moves or gets another SVID, or
+    /// two records start to disagree about it. The `InboundRelay` and
+    /// `Datagram` gates therefore ask the current generation for the next hop
+    /// again and revoke a relay whose answer changed (issue #8086).
+    pub relay_next_hop: Option<NodeWaypointEndpoint>,
     /// `Some` only for a proxy present in the published configuration;
     /// synthesized relay proxies are absent from every generation by design.
     pub proxy_lifecycle_generation: Option<u64>,
@@ -867,7 +885,7 @@ impl AdmittedHboneTunnelInner {
 
     /// The earliest instant at which this tunnel's authorization ends on its
     /// own — the leaf `notAfter` or the authenticated-stream maximum — which
-    /// is what the expiry watcher parks on.
+    /// is what the expiry watcher waits for.
     fn authorization_deadline(&self) -> Option<tokio::time::Instant> {
         match (self.leaf_deadline(), self.lifetime_deadline) {
             (Some(leaf), Some(lifetime)) => Some(leaf.min(lifetime)),
@@ -1120,25 +1138,26 @@ pub struct HboneAdmissionFence {
     /// deadline (leaf `notAfter` or authenticated-stream maximum), so a mesh
     /// with no authenticated tunnels runs no timer at all.
     expiry_watcher: AtomicBool,
-    /// The authorization deadline the expiry watcher is currently parked on, as
-    /// monotonic nanoseconds since [`Self::clock_base`]; [`NO_DEADLINE`] when
-    /// no watcher is parked.
+    /// The [`EXPIRY_TICK`] the expiry watcher waits for, as the monotonic
+    /// nanoseconds from [`Self::clock_base`] to the tick's END;
+    /// [`NO_DEADLINE`] when no live tunnel needs the watcher.
     ///
-    /// This is what keeps `admit` off the registry: without it every admitted
-    /// tunnel carrying a finite deadline — the ordinary case — woke the watcher
-    /// into a full `DashMap` scan that upgraded every `Weak`, so a burst of N
-    /// CONNECTs cost O(N²) and saturated a core rediscovering a deadline it was
-    /// already parked on. Published through `fetch_min`, and reset to
-    /// [`NO_DEADLINE`] before each re-scan so a tunnel admitted during the scan
-    /// still lowers it and therefore still nudges.
-    expiry_parked_deadline: AtomicU64,
-    /// Base for [`Self::expiry_parked_deadline`]. Captured once so two
+    /// This is what keeps `admit` off the registry. Every admitted tunnel with
+    /// a finite deadline — the ordinary case — lowers the word through
+    /// `fetch_min`, and nudges the watcher only when that moved it. The watcher
+    /// takes the word back to [`NO_DEADLINE`] before each pass and then lowers
+    /// it to the earliest deadline the pass left behind, so a tunnel admitted
+    /// around a pass is either seen by the pass or still in the word.
+    expiry_parked_tick: AtomicU64,
+    /// Base for [`Self::expiry_parked_tick`]. Captured once so two
     /// `tokio::time::Instant`s can be compared as one atomic word.
     clock_base: tokio::time::Instant,
-    /// Re-arm signal for the expiry watcher. A tunnel admitted with an EARLIER
-    /// deadline than the one the watcher is parked on must not wait for that
-    /// later deadline to fire.
+    /// Re-arm signal for the expiry watcher. A tunnel admitted with a deadline
+    /// in an EARLIER tick than the one the watcher is parked on must not wait
+    /// for that later tick.
     expiry_wakeup: tokio::sync::Notify,
+    /// Registry passes the expiry watcher has run (issue #8090).
+    expiry_passes: AtomicU64,
     /// The inbound mTLS admission trust the credential gate judges CONNECTs and
     /// live tunnels against, installed by mesh startup. `None` on every
     /// non-mesh listener and on a chain-only mesh inbound posture, which leaves
@@ -1187,8 +1206,21 @@ enum SweepScope {
     ElapsedDeadlines,
 }
 
-/// No expiry watcher is parked on any deadline.
+/// No live tunnel has a deadline for the expiry watcher to wait for.
 const NO_DEADLINE: u64 = u64::MAX;
+
+/// Granularity of the expiry watcher's wake-ups, and so the most a tunnel can
+/// outlive its authorization deadline by, beside the pass itself (issue #8090).
+///
+/// Every authenticated tunnel has its own deadline, so a watcher that wakes at
+/// each exact instant walks the whole registry once per expiring tunnel. This
+/// one wakes only at the END of the tick a deadline falls in: deadlines inside
+/// one tick share one pass, and no tunnel is ever revoked before its deadline.
+/// Both deadlines are issued or configured in whole seconds, so half of one is
+/// small beside either.
+pub const EXPIRY_TICK: Duration = Duration::from_millis(500);
+
+const EXPIRY_TICK_NANOS: u64 = EXPIRY_TICK.as_nanos() as u64;
 
 /// Sampling window for the "inbound admission trust publication is not in
 /// force" warning. Long enough that a persistently malformed bundle
@@ -1224,9 +1256,10 @@ impl HboneAdmissionFence {
             trust_anchor_builds: AtomicU64::new(0),
             trust_not_in_force_warned_at: AtomicU64::new(NO_DEADLINE),
             expiry_watcher: AtomicBool::new(false),
-            expiry_parked_deadline: AtomicU64::new(NO_DEADLINE),
+            expiry_parked_tick: AtomicU64::new(NO_DEADLINE),
             clock_base: tokio::time::Instant::now(),
             expiry_wakeup: tokio::sync::Notify::new(),
+            expiry_passes: AtomicU64::new(0),
             inbound_trust: ArcSwapOption::empty(),
             trust_revision_seq: AtomicU64::new(0),
             request_epoch,
@@ -1900,35 +1933,32 @@ impl HboneAdmissionFence {
     }
 
     /// Make sure the bounded expiry watcher is running and will not sleep past
-    /// `deadline` (issue #5568).
+    /// the [`EXPIRY_TICK`] that `deadline` falls in (issue #5568).
     ///
     /// Sweeps are otherwise exclusively publication-driven, so on a quiet mesh
     /// nothing would ever notice that an admitted SVID aged out. The watcher is
-    /// the one timer this fence owns: at most one task, parked on an exact
-    /// `sleep_until`, re-armed from the registry after every pass, and gone as
-    /// soon as no live tunnel carries a finite deadline.
+    /// the one timer this fence owns: at most one task, parked on the end of
+    /// one tick, re-armed by the pass it ran there, and gone as soon as a pass
+    /// leaves no live tunnel with a finite deadline.
     ///
     /// The nudge is CONDITIONAL. Every admitted tunnel with a finite deadline
-    /// reaches this, which is the ordinary case, and an unconditional
-    /// `notify_one` woke the watcher into a full registry scan per CONNECT
-    /// (upgrading every `Weak` and collecting them) to rediscover a deadline it
-    /// was almost always already parked on. `fetch_min` publishes this
-    /// tunnel's deadline and notifies only when it actually LOWERED the parked
-    /// one — and the watcher resets the word to [`NO_DEADLINE`] before each
-    /// re-scan, so a tunnel admitted while that scan runs still lowers it from
-    /// `NO_DEADLINE` and still nudges. An equal deadline needs no nudge: the
-    /// watcher already wakes at that exact instant and re-scans.
+    /// reaches this, which is the ordinary case, so `fetch_min` publishes this
+    /// tunnel's tick and wakes the watcher only when it actually LOWERED the
+    /// parked one. An equal tick needs no nudge: the watcher already wakes
+    /// there, and its pass judges every deadline up to that instant.
     fn arm_expiry_watcher(self: &Arc<Self>, deadline: tokio::time::Instant) {
-        let deadline_nanos = self.monotonic_nanos(deadline);
-        let previously_parked = self
-            .expiry_parked_deadline
-            .fetch_min(deadline_nanos, Ordering::SeqCst);
-        if deadline_nanos < previously_parked {
+        let tick = self.expiry_tick_end(deadline);
+        let previously_parked = self.expiry_parked_tick.fetch_min(tick, Ordering::SeqCst);
+        if tick < previously_parked {
             // `Notify::notify_one` stores a permit when there is no waiter, so
             // a nudge that races the watcher's own re-arm is not lost.
             self.expiry_wakeup.notify_one();
         }
-        if self.expiry_watcher.load(Ordering::Acquire) {
+        // Sequentially consistent with the watcher's exit: it clears this flag
+        // and then reads the parked tick, while this lowered the tick and then
+        // reads the flag. One of the two must observe the other, or the tunnel
+        // would never be watched.
+        if self.expiry_watcher.load(Ordering::SeqCst) {
             return;
         }
         // Resolved BEFORE the flag is claimed: swapping first and clearing on a
@@ -1943,7 +1973,7 @@ impl HboneAdmissionFence {
             );
             return;
         };
-        if self.expiry_watcher.swap(true, Ordering::AcqRel) {
+        if self.expiry_watcher.swap(true, Ordering::SeqCst) {
             return;
         }
         let fence = Arc::clone(self);
@@ -1963,74 +1993,57 @@ impl HboneAdmissionFence {
             .unwrap_or(NO_DEADLINE - 1)
     }
 
+    /// The end of the [`EXPIRY_TICK`] that `deadline` falls in, in the unit of
+    /// [`Self::expiry_parked_tick`]. Never earlier than `deadline`, and less
+    /// than one tick later.
+    fn expiry_tick_end(&self, deadline: tokio::time::Instant) -> u64 {
+        self.monotonic_nanos(deadline)
+            .div_ceil(EXPIRY_TICK_NANOS)
+            .saturating_mul(EXPIRY_TICK_NANOS)
+            .min(NO_DEADLINE - 1)
+    }
+
     async fn run_expiry_watcher(self: Arc<Self>) {
         loop {
-            // Reset BEFORE the scan. A tunnel admitted while the scan runs then
-            // lowers the word from `NO_DEADLINE` and nudges, so its deadline
-            // can never be lost to a scan that did not see its insert.
-            self.expiry_parked_deadline
-                .store(NO_DEADLINE, Ordering::SeqCst);
-            let Some(deadline) = self.earliest_live_credential_deadline() else {
-                // Clear the flag, then re-read the registry: a tunnel admitted
-                // between the scan above and this store would otherwise find
-                // the flag still set, skip arming, and never be watched.
-                self.expiry_watcher.store(false, Ordering::Release);
-                if self.earliest_live_credential_deadline().is_some()
-                    && !self.expiry_watcher.swap(true, Ordering::AcqRel)
+            let parked = self.expiry_parked_tick.load(Ordering::SeqCst);
+            if parked == NO_DEADLINE {
+                // Clear the flag, then re-read the tick: a tunnel admitted
+                // between the load above and this store found the flag still
+                // set and left itself to this task.
+                self.expiry_watcher.store(false, Ordering::SeqCst);
+                if self.expiry_parked_tick.load(Ordering::SeqCst) != NO_DEADLINE
+                    && !self.expiry_watcher.swap(true, Ordering::SeqCst)
                 {
                     continue;
                 }
                 return;
-            };
-            let deadline_nanos = self.monotonic_nanos(deadline);
-            self.expiry_parked_deadline
-                .fetch_min(deadline_nanos, Ordering::SeqCst);
+            }
+            // An unrepresentable instant can only be a deadline at the very end
+            // of the platform clock; wake early for it rather than never.
+            let wake_at = self
+                .clock_base
+                .checked_add(Duration::from_nanos(parked))
+                .unwrap_or_else(|| tokio::time::Instant::now() + EXPIRY_TICK);
             tokio::select! {
-                _ = tokio::time::sleep_until(deadline) => {
-                    // Await the sweep rather than firing and forgetting: the
-                    // re-arm below reads the registry, and a tunnel this pass
-                    // has not yet claimed would still publish the deadline that
-                    // just fired, spinning the watcher until the relay caught
-                    // up.
-                    self.sweep_and_settle().await;
-                }
+                _ = tokio::time::sleep_until(wake_at) => self.revoke_elapsed_tunnels().await,
+                // The parked tick moved. It already names the earliest one, so
+                // re-reading it is enough and no registry scan is needed.
                 _ = self.expiry_wakeup.notified() => {}
             }
         }
     }
 
-    /// The earliest authorization deadline (leaf `notAfter` or the
-    /// authenticated-stream maximum, issue #7764) across tunnels that are
-    /// still LIVE.
-    ///
-    /// A revoked or retired tunnel is excluded so an elapsed deadline stops
-    /// being re-armed the moment a sweep claims it, without waiting for the
-    /// relay to deregister.
-    fn earliest_live_credential_deadline(&self) -> Option<tokio::time::Instant> {
-        // Collected BEFORE any handle is released, exactly as `sweep_once`
-        // does: `AdmittedHboneTunnelInner::drop` deregisters through
-        // `tunnels.remove_if`, so letting the last strong reference fall while
-        // a `DashMap` iterator still holds a shard would deadlock the fence.
-        let live: Vec<Arc<AdmittedHboneTunnelInner>> = self
-            .tunnels
-            .iter()
-            .filter_map(|entry| entry.value().upgrade())
-            .collect();
-        live.into_iter()
-            .filter(|inner| inner.state.load(Ordering::Acquire) == TUNNEL_LIVE)
-            .filter_map(|inner| inner.authorization_deadline())
-            .min()
-    }
-
-    /// Run ONE fresh pass and await it. Only the expiry watcher uses it; every
-    /// publication path stays fire-and-forget through [`Self::request_sweep`].
+    /// Run ONE pass over the tunnels whose authorization deadline has elapsed,
+    /// await it, and park on the earliest deadline it left behind. Only the
+    /// expiry watcher uses it; every publication path stays fire-and-forget
+    /// through [`Self::request_sweep`].
     ///
     /// Deliberately not `request_sweep` + await. Coalescing would let this fold
     /// into a pass that had already read the clock BEFORE the deadline fired,
-    /// which leaves the expired tunnel live and the watcher re-arming on the
-    /// same elapsed deadline — a spin, not a revocation. Taking the serial lock
-    /// and sweeping directly guarantees a pass whose `Instant::now()` is after
-    /// the wake.
+    /// which would leave the expired tunnel live. Taking the serial lock and
+    /// sweeping directly guarantees a pass whose `Instant::now()` is after the
+    /// wake, and awaiting it means every elapsed tunnel is claimed before the
+    /// watcher re-arms.
     ///
     /// The pass judges only the tunnels whose own authorization deadline has
     /// elapsed ([`SweepScope::ElapsedDeadlines`]), through the full gate order
@@ -2038,12 +2051,21 @@ impl HboneAdmissionFence {
     /// tunnel's verdict cannot have moved; and since the authenticated-stream
     /// maximum gives every authenticated tunnel its own deadline (issue
     /// #7764), a full pass per wake would re-run the authorize chain over the
-    /// whole registry once per expiring tunnel. Because the pass is partial it
-    /// does NOT advance the completed counter: a publication request stays
-    /// owed to [`Self::run_pending_sweeps`].
-    async fn sweep_and_settle(&self) {
+    /// whole registry again and again. Because the pass is partial it does NOT
+    /// advance the completed counter: a publication request stays owed to
+    /// [`Self::run_pending_sweeps`].
+    async fn revoke_elapsed_tunnels(&self) {
         let _serial = self.sweep_serial.lock().await;
-        self.sweep_once(SweepScope::ElapsedDeadlines).await;
+        // Taken back BEFORE the registry is read, and as a read-modify-write:
+        // `admit` inserts a tunnel and then lowers this word, so either the
+        // swap reads that value and the pass below sees the insert, or the
+        // lowering comes after the swap and survives it.
+        self.expiry_parked_tick.swap(NO_DEADLINE, Ordering::SeqCst);
+        self.expiry_passes.fetch_add(1, Ordering::Relaxed);
+        if let Some(next) = self.sweep_once(SweepScope::ElapsedDeadlines).await {
+            self.expiry_parked_tick
+                .fetch_min(self.expiry_tick_end(next), Ordering::SeqCst);
+        }
     }
 
     /// The sweep-request counter as of this call.
@@ -2075,6 +2097,15 @@ impl HboneAdmissionFence {
     /// Live-tunnel authorize-chain re-evaluations performed by sweeps.
     pub fn reevaluations(&self) -> u64 {
         self.reevaluations.load(Ordering::Relaxed)
+    }
+
+    /// Registry passes the expiry watcher has run (issue #8090).
+    ///
+    /// The observable form of "deadlines share a pass": tunnels whose deadlines
+    /// fall in one [`EXPIRY_TICK`] are revoked by ONE pass, each pass reads the
+    /// registry once, and admitting a tunnel causes none.
+    pub fn expiry_passes(&self) -> u64 {
+        self.expiry_passes.load(Ordering::Relaxed)
     }
 
     /// Certificate path builds a SWEEP's credential gate performed (issue
@@ -2167,7 +2198,13 @@ impl HboneAdmissionFence {
         }
     }
 
-    async fn sweep_once(&self, scope: SweepScope) {
+    /// Judge the tunnels `scope` names and revoke the ones that fail a gate.
+    ///
+    /// Returns the earliest authorization deadline among the live tunnels an
+    /// [`SweepScope::ElapsedDeadlines`] pass left alone, read from the same
+    /// registry scan so the expiry watcher needs no second one (issue #8090).
+    /// A full pass returns `None`: it does not drive that watcher.
+    async fn sweep_once(&self, scope: SweepScope) -> Option<tokio::time::Instant> {
         let epoch = self.request_epoch.load();
         let policy = self.mesh_inbound_tls_policy.load_full();
         // One immutable cell: the anchors were compiled when this revision was
@@ -2185,13 +2222,25 @@ impl HboneAdmissionFence {
         // here can be a tunnel's last strong reference, and its `Drop`
         // deregisters through `tunnels.remove_if`, which would deadlock on a
         // shard the iterator still held.
+        let mut next_deadline: Option<tokio::time::Instant> = None;
         if scope == SweepScope::ElapsedDeadlines {
             let now = tokio::time::Instant::now();
             live.retain(|tunnel| {
-                tunnel
-                    .inner
-                    .authorization_deadline()
-                    .is_some_and(|deadline| now >= deadline)
+                let Some(deadline) = tunnel.inner.authorization_deadline() else {
+                    return false;
+                };
+                // The gates below read a clock that is no earlier than `now`,
+                // so a tunnel kept here is always revoked by this pass.
+                if now >= deadline {
+                    return true;
+                }
+                // A revoked or retired tunnel only waits for its relay to
+                // deregister; it needs no further pass.
+                if tunnel.inner.state.load(Ordering::Acquire) == TUNNEL_LIVE {
+                    next_deadline =
+                        Some(next_deadline.map_or(deadline, |earliest| earliest.min(deadline)));
+                }
+                false
             });
         }
         // Built once per sweep, from the generation being judged, and only when
@@ -2199,6 +2248,9 @@ impl HboneAdmissionFence {
         let all_consumers = epoch.consumer_index.consumers();
         let consumers = AdmittedConsumerLookup::build(all_consumers.as_slice(), &live);
         let mut revoked = 0usize;
+        // Whether every revocation of this pass is a deadline fixed at
+        // admission running out.
+        let mut only_deadlines = true;
         for tunnel in live {
             // Cheap pre-filter only: a tunnel that retires or is claimed after
             // this load is refused by `claim_revocation`'s compare-exchange
@@ -2237,6 +2289,11 @@ impl HboneAdmissionFence {
             };
             if tunnel.claim_revocation(reason) {
                 revoked += 1;
+                only_deadlines &= matches!(
+                    reason,
+                    HboneRevocationReason::PeerExpired
+                        | HboneRevocationReason::AuthenticatedStreamMaxLifetime
+                );
                 // Account BEFORE the cancellation edge is published.
                 self.account_revocation(&tunnel, reason);
                 // Per-TUNNEL record at `debug`: a namespace-wide DENY across a
@@ -2253,7 +2310,17 @@ impl HboneAdmissionFence {
                 tunnel.publish_revocation();
             }
         }
-        if revoked > 0 {
+        if revoked > 0 && only_deadlines && scope == SweepScope::ElapsedDeadlines {
+            // Routine: every authenticated tunnel ends this way if nothing
+            // else ends it first, so on a busy mesh an operator line here would
+            // repeat for as long as tunnels keep expiring (issue #8090). The
+            // revocation counter carries the rate, by reason.
+            debug!(
+                revoked,
+                config_generation = epoch.config_generation(),
+                "HBONE admission fence revoked live tunnels at their authorization deadline"
+            );
+        } else if revoked > 0 {
             info!(
                 revoked,
                 config_generation = epoch.config_generation(),
@@ -2265,6 +2332,7 @@ impl HboneAdmissionFence {
                 "HBONE admission fence sweep left every live tunnel admitted"
             );
         }
+        next_deadline
     }
 
     /// Re-apply the CONNECT admission gates to one snapshot. `Some(reason)`
@@ -2439,9 +2507,12 @@ impl HboneAdmissionFence {
                         crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::NotL7Target
                     )
                 };
+                let (host, _) =
+                    effective_hbone_backend_target(proxy, snapshot.upstream_target.as_deref());
                 authority_owned
                     && inbound_relay_resolved_ip_admitted(mesh, snapshot.resolved_ip)
                     && still_l4
+                    && relay_next_hop_still_current(snapshot, host, mesh, epoch)
             }
             HboneRelayDestinationGate::IngressRelay => {
                 inbound_ingress_relay_effective_destination_allowed(
@@ -2452,19 +2523,24 @@ impl HboneAdmissionFence {
                 )
             }
             HboneRelayDestinationGate::Datagram => {
-                let (app_host, app_port) = snapshot
-                    .upstream_target
-                    .as_deref()
-                    .map(|target| (target.host.as_str(), target.port))
-                    .unwrap_or((proxy.backend_host.as_str(), proxy.backend_port));
-                inbound_hbone_relay_destination_decision(
+                let (app_host, app_port) =
+                    effective_hbone_backend_target(proxy, snapshot.upstream_target.as_deref());
+                // The CONNECT path's order: an owned destination picks its next
+                // hop, and only an unowned one is judged as external egress,
+                // which is always dialed directly.
+                if inbound_hbone_relay_destination_decision(
                     app_host,
                     app_port,
                     mesh,
                     snapshot.ctx.mesh_inbound_terminator_ip,
                 )
                 .is_ok()
-                    || mesh_egress_udp_destination_allowed(app_host, app_port, mesh)
+                {
+                    relay_next_hop_still_current(snapshot, app_host, mesh, epoch)
+                } else {
+                    snapshot.relay_next_hop.is_none()
+                        && mesh_egress_udp_destination_allowed(app_host, app_port, mesh)
+                }
             }
             HboneRelayDestinationGate::Configured => {
                 // A configured route has no ownership guard, but a reload can
@@ -2598,6 +2674,41 @@ impl HboneAdmissionFence {
             }
         }
         false
+    }
+}
+
+/// Whether a relay's next CONNECT would still take the path this one took
+/// (issue #8086): dialed directly, or tunneled through the same NodeWaypoint.
+///
+/// `false` covers a pod that became NodeWaypoint-enrolled or stopped being so, a
+/// NodeWaypoint that moved or presents another SVID, and records that no longer
+/// agree on one path, which the CONNECT path refuses.
+///
+/// A relay that goes through a NodeWaypoint also needs this gateway's own mesh
+/// identity. Only a generation that settled without one ends the relay: a sweep
+/// can run between a configuration publication and the trust commit that
+/// completes it, where the epoch is still fenced, and that commit always
+/// requests another sweep. An accepted generation that withdraws a trusted
+/// authority retires the hop's transport itself
+/// (`MeshTrustRegistry::retire_for_trust_withdrawal`), which ends the relay
+/// without waiting for a sweep.
+fn relay_next_hop_still_current(
+    snapshot: &HboneAdmissionSnapshot,
+    host: &str,
+    mesh: Option<&MeshConfig>,
+    epoch: &RequestEpoch,
+) -> bool {
+    let current = match mesh.map(|mesh| mesh.inbound_relay_node_waypoint_next_hop(host)) {
+        None => None,
+        Some(Ok(current)) => current,
+        Some(Err(_)) => return false,
+    };
+    match (snapshot.relay_next_hop.as_ref(), current) {
+        (None, None) => true,
+        (Some(admitted), Some(current)) => {
+            admitted.is_same_hop(current) && !epoch.gateway_trust().withdraws_gateway_identity()
+        }
+        _ => false,
     }
 }
 

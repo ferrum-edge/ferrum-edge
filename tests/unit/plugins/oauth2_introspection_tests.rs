@@ -1555,6 +1555,8 @@ async fn accepted_token_is_stripped_from_every_duplicate_location() {
     );
 
     let mut headers = ctx.headers.clone();
+    // A spelling a backend reads as the stripped header goes with it.
+    headers.insert("x_access_token".to_string(), "copy".to_string());
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     assert!(
         headers
@@ -1562,6 +1564,7 @@ async fn accepted_token_is_stripped_from_every_duplicate_location() {
             .all(|name| !name.eq_ignore_ascii_case("authorization"))
     );
     assert!(!headers.contains_key("x-access-token"));
+    assert!(!headers.contains_key("x_access_token"));
     assert_eq!(
         headers.get("x-unrelated-token").map(String::as_str),
         Some("different-token")

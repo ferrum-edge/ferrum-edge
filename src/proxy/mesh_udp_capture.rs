@@ -1626,7 +1626,7 @@ async fn run_udp_egress_session(
                 expected_peer.as_ref(),
                 expected_trust_domain.as_ref(),
                 sni_override,
-                source_identity,
+                source_identity.into(),
             )
             .await
         {
@@ -1716,6 +1716,9 @@ async fn run_udp_egress_session(
         );
         return;
     };
+    if let Some(observability) = observability.as_mut() {
+        observability.set_tunnel_peer(&target, tunnel.verified_peer_spiffe_id());
+    }
 
     // ── Return-path socket: a transparent UDP socket bound NON-LOCALLY to the
     // captured original destination so replies to the pod appear sourced from

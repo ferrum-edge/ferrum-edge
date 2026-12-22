@@ -8924,6 +8924,10 @@ where
                     final_client_disconnected = true;
                     trailers_refused_locally =
                         crate::http3::stream_util::h3_trailer_write_refused_locally(&error);
+                    // Reset like the native relay: a dropped QUIC send half
+                    // FINs, so the client of a section the gateway's encoder
+                    // refused would read a clean end with no terminal status.
+                    crate::http3::stream_util::abort_response_stream(stream);
                     warn!("H3 gRPC streaming send_trailers failed");
                 }
                 final_body_completed = false;
@@ -9008,6 +9012,13 @@ where
     if client_cancelled {
         final_client_disconnected = true;
     }
+    // A malformed upload the gateway refused after the response head keeps the
+    // terminal the native relay and the pre-header refusal record.
+    let malformed_upload = matches!(
+        relayed_upload_fault,
+        GRPC_BRIDGE_UPLOAD_MALFORMED_TRAILERS | GRPC_BRIDGE_UPLOAD_MALFORMED_BODY
+    ) && body_error_class.is_some()
+        && !final_body_completed;
     let outcome_error_class = if request_overflowed_late {
         Some(ErrorClass::RequestBodyTooLarge)
     } else if client_deadline_expired || (frontend_aborted && body_error_class.is_some()) {
@@ -9063,6 +9074,8 @@ where
         ProvenClientAbort::latched_upload_abort()
             .pre_header_terminal()
             .grpc_status
+    } else if malformed_upload {
+        grpc_proxy::grpc_status::INVALID_ARGUMENT
     } else {
         // A backend trailer the relay received but could not deliver (the
         // final DATA flush failed) still reached the gateway first. With no
@@ -10462,8 +10475,9 @@ where
                 buffered_initial_response_header_policy_state.as_deref(),
             );
             // Status of the reframed translated gRPC-Web trailer frame,
-            // recorded over the map-based refresh below (#7811).
-            let mut translated_frame_grpc_status: Option<u32> = None;
+            // recorded over the map-based refresh below (#7811, #8099).
+            let mut translated_frame_terminal: Option<crate::plugins::grpc_web::GrpcWebTerminal> =
+                None;
             // Body-framed gRPC-Web trailers must match reconciled wire trailers.
             if !terminal_metadata_is_body_framed
                 && crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
@@ -10493,14 +10507,14 @@ where
                 );
                 if let Some((synced_len, true)) = stored {
                     // The body's trailer frame now is exactly the one built
-                    // from these trailers: record its status, not the looser
-                    // map parse, so the log matches the client (#7811).
-                    translated_frame_grpc_status = Some(
-                        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                    // from these trailers: record its status and message, not
+                    // the looser map parse, so the log matches the client
+                    // (#7811, #8099).
+                    translated_frame_terminal =
+                        Some(crate::plugins::grpc_web::translated_trailer_frame_terminal(
                             &response_trailers,
                             http_status,
-                        ),
-                    );
+                        ));
                     plugin_response_headers
                         .insert("content-length".to_string(), synced_len.to_string());
                 } else if stored.is_none() {
@@ -10530,9 +10544,8 @@ where
                 &plugin_response_headers,
                 terminal_metadata_is_body_framed,
             );
-            if let Some(status) = translated_frame_grpc_status {
-                ctx.metadata
-                    .insert("grpc_status".to_string(), status.to_string());
+            if let Some(emitted) = translated_frame_terminal {
+                emitted.record(&mut ctx.metadata);
             }
             let mut response_headers = plugin_response_headers;
             let authoritative_terminal_metadata =
@@ -10839,6 +10852,9 @@ where
                         crate::http3::stream_util::abort_response_stream(stream);
                     } else {
                         warn!("H3 gRPC trailer or FIN write failed");
+                        // Never let the dropped send half FIN a response whose
+                        // terminal trailers did not go out.
+                        crate::http3::stream_util::abort_response_stream(stream);
                         client_disconnected = true;
                     }
                     body_completed = false;
@@ -16549,6 +16565,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

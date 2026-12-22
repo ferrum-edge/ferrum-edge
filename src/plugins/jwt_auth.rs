@@ -508,17 +508,11 @@ auth_flow::impl_auth_plugin!(
             return crate::plugins::PluginResult::Continue;
         }
         match &self.token_lookup {
-            TokenLookup::Header {
-                lower_name,
-                original_name,
-            } => {
-                for name in [lower_name.as_str(), original_name.as_str()] {
-                    if headers.get(name).is_some_and(|value| {
-                        Self::header_value_is_hidden_credential(lower_name, value)
-                    }) {
-                        headers.remove(name);
-                    }
-                }
+            TokenLookup::Header { lower_name, .. } => {
+                headers.retain(|name, value| {
+                    !(crate::proxy::headers::field_names_equivalent_for_backends(name, lower_name)
+                        && Self::header_value_is_hidden_credential(lower_name, value))
+                });
             }
             TokenLookup::Query(name) => {
                 let sub_pair_alias =

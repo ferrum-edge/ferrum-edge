@@ -712,6 +712,18 @@ fn an_unreadable_status_stays_unset_instead_of_unknown() {
         &mut gateway,
     );
     assert_eq!(gateway.get("grpc_status").map(String::as_str), Some("4"));
+
+    // A message recorded without a status belongs to no response the client
+    // receives, so it is not paired with the backend's status (#8099).
+    let mut orphan = HashMap::from([("grpc_message".to_string(), "stale".to_string())]);
+    record_grpc_web_passthrough_status_for_test(
+        &ctx,
+        &response_headers("application/grpc-web+proto"),
+        &backend_body(b"grpc-status: 7\r\n"),
+        &mut orphan,
+    );
+    assert_eq!(orphan.get("grpc_status").map(String::as_str), Some("7"));
+    assert!(!orphan.contains_key("grpc_message"));
 }
 
 #[tokio::test]

@@ -422,11 +422,13 @@ auth_flow::impl_auth_plugin!(
 
         for location in &self.locations {
             match location {
-                KeyLocation::Header { lower, original } => {
-                    headers.remove(lower);
-                    if original != lower {
-                        headers.remove(original);
-                    }
+                KeyLocation::Header { lower, .. } => {
+                    // Every spelling a backend reads as this header, so an
+                    // `X_Api_Key` copy does not stand in for the hidden key.
+                    // The passthrough lane matches its strip list the same way.
+                    crate::proxy::headers::remove_backend_equivalent_request_headers(
+                        headers, lower,
+                    );
                 }
                 KeyLocation::Query {
                     name,
