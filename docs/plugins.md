@@ -1284,7 +1284,7 @@ independently attributable without logging request credentials.
 - `protocol_error` — HTTP/2 or HTTP/3 protocol-level error after a stream is opened (RST_STREAM, GOAWAY, RFC 6455 WS protocol violation)
 - `response_body_too_large` / `request_body_too_large` — body exceeded the configured maximum
 - `gateway_buffer_capacity` — the gateway's aggregate budget for retained (buffered) response bodies refused this response; gateway-local transient capacity, health-neutral, surfaced as `503` / gRPC `RESOURCE_EXHAUSTED`
-- `connection_pool_error` — could not acquire/create an HTTP client from the pool
+- `connection_pool_error` — could not acquire/create an HTTP client from the pool, or an HTTP/3 backend refused the request without processing it (`H3_REQUEST_REJECTED`)
 - `port_exhaustion` — EADDRNOTAVAIL — all ephemeral ports in use
 - `client_disconnect` — client gave up before the gateway could complete the response
 - `graceful_remote_close` — peer closed cleanly (HTTP/3 `H3_NO_ERROR`, RFC 6455 Close frame); informational, not a transport failure

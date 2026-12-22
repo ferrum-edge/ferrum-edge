@@ -1218,6 +1218,12 @@ the provider types, and for the built-in tools that your clients may use. Let
 clients set `allowed_tools` on their `mcp` entries, so that a server's list has
 only the tools that the policy admits.
 
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's
@@ -1274,6 +1280,26 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Idle pooled HTTP/2 connections are pinged
+
+HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
+now also runs on idle pooled backend connections, so a peer that disappeared is
+detected before a request is sent to it. Each idle connection costs one PING and
+one acknowledgement per interval until it is evicted.
+
+**Who is affected.** Deployments with a very large number of idle backend
+connections, and backends that close a connection for receiving PINGs while no
+stream is open. Some gRPC servers do this with `ENHANCE_YOUR_CALM`
+(`too_many_pings`), but with the default 90 s idle timeout the gateway evicts
+the connection before it reaches their usual limit.
+
+**What to do.** Usually nothing. If you raised the pool idle timeout for such a
+backend, raise `pool_http2_keep_alive_interval_seconds` on its proxies as well,
+or permit keep-alive without calls on the server. An interval of `0`
+(`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
+connection. See
+[connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
 ## Upgrading to 1.1.1
 
