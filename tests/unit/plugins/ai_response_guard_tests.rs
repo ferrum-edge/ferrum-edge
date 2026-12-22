@@ -6900,9 +6900,9 @@ async fn window_capacity_refusal_selects_capacity_not_restricted_content_502() {
         guard
             .matches("mark_buffered_response_capacity_refusal_pending()")
             .count(),
-        3,
-        "SSE residual, JSON/content residual, and native-gRPC preflight must \
-         each mark pending on window refusal"
+        4,
+        "SSE residual, JSON/content residual, JSON record-stream residual, and \
+         native-gRPC preflight must each mark pending on window refusal"
     );
     assert!(
         guard.contains("ResponseTransformWindow::open(ceiling)?"),

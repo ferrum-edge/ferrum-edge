@@ -9542,6 +9542,11 @@ fn parse_mcp_envelope_value(
     let object = value
         .as_object()
         .ok_or_else(|| "JSON-RPC envelope must be an object".to_string())?;
+    // Some servers read `Method` as `method`. The envelope below is read by its
+    // exact names and forwarded, so it must mean the same to all of them.
+    if mcp_jsonrpc::envelope_case_varies(object) {
+        return Err("JSON-RPC envelope spells a member name in another letter case".to_string());
+    }
     let jsonrpc = object
         .get("jsonrpc")
         .and_then(Value::as_str)

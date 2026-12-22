@@ -616,6 +616,14 @@ object member name (byte-identical, escaped-equivalent, or nested inside
 closed under the fixed `invalid_grpc_terminate_response` class with a
 fixed-cardinality reason that never echoes body bytes. Do not add a second
 ad hoc duplicate-key parser here.
+Member names that differ from a known one only in letter case are the sibling
+ambiguity: request plugins that read AI bodies by exact name and forward the
+bytes ask `utils::json_member_case::request_case_conflict` after the parse, and
+JSON-RPC readers use the checks in `utils::mcp_jsonrpc`. Refuse, never fold; a
+new request member that a plugin reads goes into the lists of that module.
+A plugin that decides on messages or tools asks
+`utils::ai_request_schemas::request_conflict` instead, which adds the template
+arguments that take the place of a member.
 `request_deduplication` is not in this picture at all — it is `HTTP_ONLY_PROTOCOLS` while
 `HttpFlavor::Grpc` selects the `ProxyProtocol::Grpc` plugin view, so it is never effective
 on a native-gRPC request.

@@ -6524,6 +6524,50 @@ async fn composed_governor_keeps_public_policy_name_across_aggregate_tool_rewrit
     }
 }
 
+/// Some servers read `Method` as `method`, so an envelope that spells a member
+/// name in another letter case is an invalid request. Tool arguments keep their
+/// own names.
+#[tokio::test]
+async fn envelopes_with_member_names_in_another_letter_case_are_invalid_requests() {
+    let plugin = create_plugin(
+        "mcp_gateway",
+        &aggregate_config("http://github-mcp.example:8080/mcp"),
+    )
+    .unwrap()
+    .unwrap();
+    for envelope in [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "Method": "tools/call"}),
+        json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "Params": {}}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "github.a", "Name": "github.b", "arguments": {}}
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "resources/read",
+            "params": {"uri": "file:///a", "URI": "file:///b"}
+        }),
+    ] {
+        let (mut ctx, mut headers) = mcp_ctx(envelope.clone());
+        let (_, body, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(body["error"]["code"], -32600, "{envelope}: {body}");
+
+        let ping = json!({"jsonrpc": "2.0", "id": 2, "method": "ping", "params": {}});
+        let (mut ctx, mut headers) = mcp_ctx(json!([envelope, ping]));
+        let (_, body, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(body[0]["error"]["code"], -32600, "{body}");
+        assert!(body[1].get("result").is_some(), "{body}");
+    }
+
+    let ping = json!({"jsonrpc": "2.0", "id": 1, "method": "ping", "params": {"Name": "a"}});
+    let (mut ctx, mut headers) = mcp_ctx(ping);
+    let (_, body, _) = reject_json(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert!(body.get("result").is_some(), "{body}");
+}
+
 #[tokio::test]
 async fn aggregate_batch_empty_is_invalid_request() {
     let plugin = create_plugin(

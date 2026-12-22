@@ -15,6 +15,7 @@ use std::sync::{Arc, Mutex};
 use url::Url;
 
 use super::utils::grpc_method::canonical_grpc_method;
+use super::utils::json_member_case::has_case_variant;
 use super::utils::json_sniff;
 use super::utils::policy_digest;
 use super::{
@@ -1341,11 +1342,10 @@ impl A2aGateway {
     fn envelope_case_ambiguous(&self, value: &Value) -> bool {
         self.jsonrpc_requires_classification()
             && value.as_object().is_some_and(|object| {
-                object.keys().any(|key| {
-                    DISPATCH_CRITICAL_ENVELOPE_MEMBERS
-                        .iter()
-                        .any(|canonical| is_case_variant_of(key, canonical))
-                })
+                has_case_variant(
+                    object.keys().map(String::as_str),
+                    DISPATCH_CRITICAL_ENVELOPE_MEMBERS,
+                )
             })
     }
 
@@ -5397,41 +5397,6 @@ fn origin_response_is_fragment(ctx: &RequestContext) -> bool {
 /// Top-level JSON-RPC envelope members whose spelling decides what a backend
 /// dispatches. See `A2aGateway::envelope_case_ambiguous`.
 const DISPATCH_CRITICAL_ENVELOPE_MEMBERS: &[&str] = &["jsonrpc", "method", "params", "id"];
-
-/// Whether `key` is a spelling of the lowercase ASCII `canonical` member name
-/// other than `canonical` itself that a case-insensitive decoder would still
-/// bind to it.
-///
-/// ASCII keys compare ASCII-case-insensitively. A non-ASCII key is compared,
-/// streaming and without allocating, after full case folding (upper then
-/// lower), which also maps the folds Go's decoder honors onto ASCII —
-/// U+017F LATIN SMALL LETTER LONG S to `s` and U+212A KELVIN SIGN to `k`.
-fn is_case_variant_of(key: &str, canonical: &str) -> bool {
-    if key == canonical {
-        return false;
-    }
-    if key.is_ascii() {
-        return key.eq_ignore_ascii_case(canonical);
-    }
-    // Each canonical byte is ASCII and folds from at most a few UTF-8 bytes,
-    // so a much longer key cannot match.
-    if key.len() > canonical.len() * 4 {
-        return false;
-    }
-    // Streaming comparison: `to_uppercase` / `to_lowercase` are iterators, so
-    // nothing is allocated per key.
-    let mut expected = canonical.chars();
-    for folded in key
-        .chars()
-        .flat_map(char::to_uppercase)
-        .flat_map(char::to_lowercase)
-    {
-        if expected.next() != Some(folded) {
-            return false;
-        }
-    }
-    expected.next().is_none()
-}
 
 /// The JSON-RPC request body with one leading UTF-8 byte order mark removed.
 ///

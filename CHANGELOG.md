@@ -258,6 +258,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway terminal replaces that response (the gateway deadline, the final
   authorization gate, or a response-phase plugin rejection), logs and metrics
   now record the replacement's status instead of the replaced response's.
+- **The AI response plugins read the same provider responses and streams.**
+  `ai_response_guard`, `ai_semantic_firewall` and `ai_tool_governor` each kept a
+  list of response shapes of their own. The framing and message fields they read
+  now come from one shared module. `ai_response_guard` reads Cohere v2 and Ollama
+  `/api/chat` messages, Cohere v1 tool calls, Bedrock `generation` /
+  `outputs[]` / `generations[]`, newline-delimited JSON, and the JSON array that
+  Gemini `streamGenerateContent` sends without `alt=sse`, including a value split
+  across records or frames, and `redact` rewrites the events that repeat finished
+  output. `ai_tool_governor` governs the tool calls in newline-delimited JSON
+  (Ollama streams it by default) and in that array under either response setting.
+  A stream these plugins cannot read to its end, and a completion whose text is
+  in a shape the guard does not know, is refused or reported instead of passing
+  as clean. See the [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-more-provider-shapes-and-streams).
+
 - **CP: a multi-namespace full reload that refreshes no namespace now marks the
   namespaces that failed to load as stale (#8059).** When one namespace was
   rejected by validation and the others failed to load (or their change
@@ -572,6 +586,46 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key). Existing cookie sessions stay on their bound target. See the upgrade
   guide: keys on unequal-weight upstreams remap once on upgrade.
 
+- **Breaking: AI and MCP requests with member names in another letter case are
+  refused.** Some backends read the JSON member `Messages` as `messages`, while
+  the plugins read exact names and forward the original bytes, so the two could
+  read different requests. `ai_request_guard`, `ai_semantic_firewall`,
+  `ai_prompt_shield`, `ai_rate_limiter`, and `ai_tool_governor` now treat a
+  request that spells a member name they read in another letter case like one with
+  duplicate member names. `ai_federation`, `ai_stream_router`, `mcp_gateway`, and
+  `rate_limiting` with `mcp_tool_calls` refuse it, and `ai_transcript_audit`
+  records it. Names inside tool schemas, tool arguments, and other client data are
+  not compared. See the upgrade guide.
+- **AI request plugins read answer schemas and template arguments.**
+  `ai_semantic_firewall`, `ai_prompt_shield`, and `ai_request_guard` now also read
+  the JSON schema of the answer (`response_format`, `text.format`, `format`,
+  `output_config.format`, `generationConfig.responseSchema`, and their other
+  spellings) and the arguments a self-hosted backend hands to its chat template
+  (`chat_template_kwargs`). A request whose template arguments replace its
+  messages, its tools, or the model's template cannot be judged by its own
+  members; these plugins and `ai_tool_governor` treat it like one with ambiguous
+  member names. See the upgrade guide.
+- **AI request plugins read whole tool definitions.** `ai_semantic_firewall` and
+  `ai_prompt_shield` now read the name, the description, and every schema of a
+  tool definition in the shape of each supported API: OpenAI, Anthropic, Gemini,
+  Bedrock Converse, Cohere, and the older `functions` list. The built-in
+  `indirect_prompt_injection` pack applies to tool definitions, and the shield's
+  `redact` action rewrites their descriptions, titles, default values, and
+  examples. See the upgrade guide.
+- **`ai_tool_governor` checks every name in a tool definition.** With
+  `inspect.request_tool_definitions`, the names of Chat Completions custom tools,
+  of the tools in a Responses API namespace, and of the tools that
+  `mcp_list_tools` and `tool_search_output` input items replay are checked
+  against the `tools` policy, and an entry with several names is checked under
+  each. A `type` beside a name is checked as well, unless the name belongs to it.
+  The keys `custom` and `mcp` govern the tools of their type that have no key of
+  their own. Gemini and Vertex AI built-in tools (`googleSearch`,
+  `codeExecution`, and others) are governed under their member name, and a
+  Bedrock Converse `systemTool` under its `name`; `mode: enforce` refused both
+  before, and refused a `cachePoint`, which is now ignored (#8197).
+  `ai_transcript_audit` records the names of definitions from the same places as
+  `tool_names`. See the upgrade guide.
+
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery
   poll, federation poll and slice change, and each one repeated the WARN for a
@@ -631,6 +685,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   the live `REGISTRY_ONLY` registry refuses. The snapshot now keeps only the
   workloads of admitted services, as the slice does, and the dry-run preview
   shows the narrowing enforcement would apply.
+
+- **AI output limits apply to Ollama and to more native cap fields.**
+  `ai_request_guard` and `ai_rate_limiter` each had their own list of the fields
+  that carry an output-token cap. They now share one, and it also names Ollama
+  `options.num_predict`, llama.cpp `n_predict`, Llama on Bedrock `max_gen_len`,
+  Nova `inferenceConfig.max_new_tokens`, and Vertex `predict`
+  `parameters.maxOutputTokens`. A number that the backend reads as "no limit"
+  (Ollama: zero or negative) is above every `max_tokens_limit`.
+  `default_max_tokens` fills `options.num_predict` for Ollama requests, and the
+  field of every provider whose shape the body matches. A completions request
+  gets `max_tokens`, the field its endpoint reads, also when it sends
+  `max_completion_tokens`, and a body with markers of both the Responses API and
+  a chat or completions API gets the cap field of each. The new
+  `supported_schema: ollama` binds a route to Ollama, whose OpenAI-compatible API
+  reads a zero `max_tokens` as "no limit" too, and `temperature_range` also
+  covers the Ollama, TGI, and Titan settings. See the upgrade guide.
 
 - **File-mode validation no longer summarizes a host-only route overlap as
   duplicate listen paths (#7737).** Two host-only proxies whose hosts overlap
@@ -855,6 +925,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   traffic splits are unchanged. Headless and selector-less Services now expand
   onto the TCP Service port when a UDP or SCTP port shares its number, and a
   Service port with an empty name matches the slice's single unnamed port.
+
+- **`ai_semantic_firewall` evaluates the text a model response carries beside its
+  answer.** Its response paths covered the answer and most tool calls. Refusals,
+  reasoning in every spelling OpenAI-compatible servers use, audio transcripts,
+  Responses API reasoning summaries and tool names, Anthropic `thinking` blocks,
+  Bedrock Converse `toolUse` and reasoning, Cohere v1 tool calls, and the Bedrock
+  Llama, Bedrock Mistral, Cohere `/generate` and single TGI documents are now
+  evaluated by default, each apart from the answer. OpenAI-compatible and
+  Responses API streams are covered like the documents. `ai_response_guard` reads
+  those streams through the same code and gains `reasoning_details[]` and the
+  input of every Responses API tool kind. See the
+  [upgrade guide](docs/upgrade_guide.md#ai_semantic_firewall-evaluates-the-text-beside-the-answer).
 
 - **A failed Vault read names why it failed (#7711).** Every `_VAULT` /
   `vault://` transport failure reported the client's outer text, "An error
@@ -1505,6 +1587,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   26.8+ with `insert_query_params: {input_format_read_datetime_number_as_raw_value: "1"}`
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
+
+- **AI request plugins read the text beside a completion prompt.**
+  `ai_semantic_firewall`, `ai_prompt_shield`, and `ai_request_guard` read the
+  `prompt` of a completion request, but not the other text that the model gets
+  with it. They now also read `suffix`, llama.cpp's `input_prefix`,
+  `input_suffix`, and `input_extra[]`, and the prompt templates `template`
+  (Ollama) and `chat_template` (vLLM), which `block_system_prompts` treats as
+  system prompts. `ai_rate_limiter` and `ai_transcript_audit` recognize a request
+  by these members too. See the upgrade guide.
 
 - **Client-side mesh metrics and the service graph name the destination
   workload (#7768).** After dispatching to a mesh peer, a client reported
@@ -2165,6 +2256,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   summary. `ai_token_metrics` with a non-default `metadata_prefix` is
   documented to need `FERRUM_LOG_SAFE_METADATA_KEYS`.
 
+- **The AI request plugins read the same documents, tool results, and batches.**
+  `ai_prompt_shield`, `ai_semantic_firewall`, and `ai_request_guard` each knew
+  their own list of request shapes. They now share one: Anthropic document and
+  search-result blocks and server-side tool results, Bedrock Converse documents,
+  search results, and structured tool results, Gemini function responses and
+  code parts, Cohere v2 documents and v1 tool results, and the tool items of the
+  OpenAI Responses API. The shield reads and redacts tool arguments at any
+  depth. Anthropic Message Batches and Gemini `batchGenerateContent` bodies are
+  now read request by request by the shield, by the tool-definition policy of
+  `ai_tool_governor`, and by `ai_transcript_audit`. `ai_rate_limiter` reserves
+  the sum of a batch, keeps it charged once the provider accepts the batch, and
+  refuses a batch that mixes `model_limits` budgets. See the upgrade guide.
+
 - **Mesh: DestinationRule `consistentHash.maglev`, `ringHash` and
   `minimumRingSize` are reported as deferred (#7815).** Ferrum hashes onto its
   own consistent-hash ring, so these keys were dropped while the rule reported
@@ -2369,6 +2473,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `403 {"error":"HBONE tunnel requires an authenticated mesh peer"}` with
   `mesh_authz.deny_policy=hbone_unauthenticated_peer`, and the answer no longer
   tells an unauthenticated peer whether the destination carries policy.
+
+- **AI response plugins read the results of tools a Responses API provider
+  runs.** `ai_semantic_firewall` and `ai_response_guard` now read the `output` and
+  `error` of an MCP or shell call, the `outputs` of a code interpreter call and
+  the `results` of a file search, and the `action`, `operation` or `queries` such
+  a call is run with, in a buffered response and in a stream. In a stream, the
+  firewall also evaluates a finished copy of a text that differs from its
+  fragments, and no longer sends a copy that repeats them to the embedding
+  provider. The new extraction path is `$.output[*].output`. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-hosted-tool-results-of-the-responses-api).
+
+- **AI response plugins read the texts beside a Responses API answer.**
+  `ai_semantic_firewall` and `ai_response_guard` now read the titles and file
+  names of the sources an answer cites, the `revised_prompt` of an image
+  generation, the `pending_safety_checks` of a computer call and the
+  `error.message` of a failed response, in a buffered response and in a stream.
+  The firewall also reads an output item whose `content` is one string, and the
+  guard the descriptions of the tools that an `mcp_list_tools` or
+  `tool_search_output` item lists. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-the-texts-beside-a-responses-api-answer).
 
 - **Security: a response-header timeout on a request whose upload the client
   has not finished is no longer charged to the backend.** When

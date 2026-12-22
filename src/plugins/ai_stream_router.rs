@@ -246,6 +246,7 @@ use super::utils::body_transform::{is_event_stream_content_type, is_json_content
 use super::utils::content_encoding::{
     DecodeLimits, decode_content_encoding, parse_content_codings,
 };
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::openai_error::openai_error_body;
 use super::utils::plugin_secret_env::resolve_plugin_secret_env;
 use super::utils::replay_partition::CREDENTIAL_CONTEXT_HEADERS;
@@ -4286,6 +4287,14 @@ impl Plugin for AiStreamRouter {
                 "The final AI provider request body is not valid JSON after request transforms",
             );
         };
+
+        // The checks below read exact names, while some backends accept `Model`
+        // as well.
+        if request_case_conflict(&final_body).is_some() {
+            return model_policy_violation(
+                "The final AI provider request body spells a member name in another letter case",
+            );
+        }
 
         if provider_is_gemini {
             // Gemini/Vertex generateContent bodies are URL-scoped for the model

@@ -165,7 +165,19 @@ use crate::config::config_pattern::{self, PatternSet};
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::proxy::backend_dispatch::is_native_grpc_content_type;
 
+use super::utils::ai_message_shapes::{
+    PromptSideText, for_each_gemini_content, for_each_gemini_content_mut,
+    for_each_request_document, for_each_request_document_mut, one_or_many, one_or_many_mut,
+    rewrite_cohere_tools, rewrite_context_block, rewrite_json_strings, rewrite_prompt_side_texts,
+    rewrite_rag_document, visit_cohere_tools, visit_context_block, visit_context_block_parts,
+    visit_json_strings, visit_prompt_side_texts, visit_rag_document,
+};
+use super::utils::ai_request_schemas::{
+    replaces_request_members, rewrite_structured_texts, rewrite_tool_texts, visit_structured_texts,
+    visit_tool_texts,
+};
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc;
 use super::{Plugin, PluginResult, RequestContext};
@@ -240,6 +252,13 @@ const CONTENT_SCAN_FIELDS: &[&str] = &[
 fn is_system_prompt_scan_field(field: &str) -> bool {
     matches!(field, "system" | "preamble")
 }
+
+/// Why a body is refused as ambiguous. See
+/// [`AiPromptShield::handle_ambiguous_body`].
+const DUPLICATE_MEMBERS: &str = "has duplicate member names";
+const MEMBER_CASE_CONFLICT: &str = "spells a member name in another letter case";
+const REPLACED_MEMBER: &str =
+    "replaces its messages, tools or chat template with a template argument";
 
 /// Every accepted top-level configuration property. Configuration is parsed
 /// manually from `serde_json::Value`, so this allow-list is the fail-closed
@@ -931,80 +950,104 @@ impl AiPromptShield {
             }
             ScanMode::Content => {
                 let mut texts = Vec::new();
-                if let Some(messages) = json.get("messages").and_then(|v| v.as_array()) {
-                    for msg in messages {
-                        // Skip excluded roles (O(1) HashSet lookup)
-                        if let Some(role) = msg.get("role").and_then(|r| r.as_str())
-                            && self.exclude_roles.contains(role)
-                        {
-                            continue;
-                        }
-                        // String content
-                        if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
-                            texts.push(content);
-                        }
-                        // Array content (multimodal, and Bedrock Converse
-                        // content blocks, which carry no `type` at all). A
-                        // block that is not itself a text part may still carry
-                        // model-visible text one level down — a Converse
-                        // `toolResult`/`guardContent`, or an Anthropic
-                        // `tool_result` — so it falls through to
-                        // `collect_content_block_nested_text`.
-                        if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
-                            for part in parts {
-                                match text_content_part_text(part) {
-                                    Some(text) => texts.push(text),
-                                    None => collect_content_block_nested_text(part, &mut texts),
-                                }
-                            }
-                        }
-                        // OpenAI Chat Completions tool calls the client replays
-                        // in its history: their arguments reach the model on
-                        // the next turn exactly like content does.
-                        collect_message_tool_call_arguments(msg, &mut texts);
-                    }
-                }
-                // Many widely-used LLM request shapes do not use a `messages`
-                // array: OpenAI legacy completions use `prompt`, the Responses
-                // API and embeddings use `input`, and Anthropic carries a
-                // top-level `system` string alongside `messages`. Without
-                // scanning these, Content mode silently passes PII through on
-                // those endpoints. Each field may be a string, an array of
-                // strings, or an array of `{type:"text", text:"..."}` parts.
-                for field in CONTENT_SCAN_FIELDS {
-                    if is_system_prompt_scan_field(field) && self.exclude_roles.contains("system") {
-                        continue;
-                    }
-                    if let Some(value) = json.get(field) {
-                        collect_field_text(value, &self.exclude_roles, &mut texts);
-                    }
-                }
-                // Google Gemini / Vertex carries no `messages` array at all:
-                // turns live in `contents[].parts[].text` and the system prompt
-                // in `systemInstruction.parts[].text`. Without this, Content
-                // mode passed every Gemini prompt through unscanned. See
-                // `collect_gemini_prompt_text`.
-                collect_gemini_prompt_text(json, &self.exclude_roles, &mut texts);
-                // Azure OpenAI "On Your Data" carries a per-data-source
-                // instruction the backend applies as a de-facto system prompt;
-                // scan it so a PII/jailbreak payload smuggled there does not slip
-                // past Content mode. See `collect_azure_role_information_text`.
-                collect_azure_role_information_text(json, &mut texts);
-                // Cohere v1 `/chat` keeps the prior turns in
-                // `chat_history[].message`, which no [`CONTENT_SCAN_FIELDS`]
-                // entry reaches. See `collect_cohere_chat_history_text`.
-                collect_cohere_chat_history_text(json, &self.exclude_roles, &mut texts);
-                // Cohere v1 `/chat` RAG documents are arbitrary maps whose
-                // eligible members all reach the model, so they are read
-                // member-wise. See `collect_cohere_document_text`.
-                collect_cohere_document_text(json, &mut texts);
-                // Google Vertex legacy `predict` carries its prompt in
-                // `instances[].prompt`. See
-                // `collect_vertex_instance_prompts`.
-                collect_vertex_instance_prompts(json, &self.exclude_roles, &mut texts);
+                for_each_request_document(json, &mut |document| {
+                    self.collect_document_text(document, &mut texts);
+                });
                 texts
             }
         }
+    }
+
+    /// Collect the prompt text of one complete provider request: the body, or
+    /// one entry of a batch envelope.
+    fn collect_document_text<'a>(&self, json: &'a Value, texts: &mut Vec<&'a str>) {
+        if let Some(messages) = json.get("messages").and_then(|v| v.as_array()) {
+            for msg in messages {
+                // Skip excluded roles (O(1) HashSet lookup)
+                if let Some(role) = msg.get("role").and_then(|r| r.as_str())
+                    && self.exclude_roles.contains(role)
+                {
+                    continue;
+                }
+                // String content
+                if let Some(content) = msg.get("content").and_then(|c| c.as_str()) {
+                    texts.push(content);
+                }
+                // Array content (multimodal, and Bedrock Converse
+                // content blocks, which carry no `type` at all). A
+                // block may carry model-visible text further down — a
+                // document, a search result, a tool result, guarded text —
+                // which `collect_content_block_nested_text` reads whether or
+                // not the block also has a `text` of its own.
+                if let Some(parts) = msg.get("content").and_then(|c| c.as_array()) {
+                    for part in parts {
+                        texts.extend(text_content_part_text(part));
+                        collect_content_block_nested_text(part, texts);
+                    }
+                }
+                // OpenAI Chat Completions tool calls the client replays
+                // in its history: their arguments reach the model on
+                // the next turn exactly like content does.
+                collect_message_tool_call_arguments(msg, texts);
+            }
+        }
+        // Many widely-used LLM request shapes do not use a `messages`
+        // array: OpenAI legacy completions use `prompt`, the Responses
+        // API and embeddings use `input`, and Anthropic carries a
+        // top-level `system` string alongside `messages`. Without
+        // scanning these, Content mode silently passes PII through on
+        // those endpoints. Each field may be a string, an array of
+        // strings, or an array of `{type:"text", text:"..."}` parts.
+        for field in CONTENT_SCAN_FIELDS {
+            if is_system_prompt_scan_field(field) && self.exclude_roles.contains("system") {
+                continue;
+            }
+            if let Some(value) = json.get(field) {
+                collect_field_text(value, &self.exclude_roles, texts);
+            }
+        }
+        // A completion request also carries text beside its prompt: around the
+        // insertion point (`suffix`), or as the prompt template.
+        visit_prompt_side_texts(json, &mut |kind, _, text| {
+            if self.scans_prompt_side_text(kind) {
+                texts.push(text);
+            }
+        });
+        // The tool definitions, the schema of the answer and the template
+        // arguments reach the model too, names included.
+        visit_tool_texts(json, &mut |text| texts.push(text));
+        visit_structured_texts(json, &mut |text| texts.push(text));
+        // Google Gemini / Vertex carries no `messages` array at all:
+        // turns live in `contents[].parts[].text` and the system prompt
+        // in `systemInstruction.parts[].text`. Without this, Content
+        // mode passed every Gemini prompt through unscanned. See
+        // `collect_gemini_prompt_text`.
+        collect_gemini_prompt_text(json, &self.exclude_roles, texts);
+        // Azure OpenAI "On Your Data" carries a per-data-source
+        // instruction the backend applies as a de-facto system prompt;
+        // scan it so a PII/jailbreak payload smuggled there does not slip
+        // past Content mode. See `collect_azure_role_information_text`.
+        collect_azure_role_information_text(json, texts);
+        // Cohere v1 `/chat` keeps the prior turns in
+        // `chat_history[].message`, which no [`CONTENT_SCAN_FIELDS`]
+        // entry reaches. See `collect_cohere_chat_history_text`.
+        collect_cohere_chat_history_text(json, &self.exclude_roles, texts);
+        collect_cohere_tool_text(json, texts);
+        // Cohere v1 `/chat` RAG documents are arbitrary maps whose
+        // eligible members all reach the model, so they are read
+        // member-wise. See `collect_cohere_document_text`.
+        collect_cohere_document_text(json, texts);
+        // Google Vertex legacy `predict` carries its prompt in
+        // `instances[].prompt`. See
+        // `collect_vertex_instance_prompts`.
+        collect_vertex_instance_prompts(json, &self.exclude_roles, texts);
+    }
+
+    /// Whether Content mode reads this kind of text beside the prompt. A
+    /// template is applied like a system prompt, so `exclude_roles: [system]`
+    /// leaves it out.
+    fn scans_prompt_side_text(&self, kind: PromptSideText) -> bool {
+        kind != PromptSideText::Template || !self.exclude_roles.contains("system")
     }
 
     /// Detect PII in the given text segments. Returns names of detected pattern types.
@@ -1086,6 +1129,17 @@ impl AiPromptShield {
         hit: &mut [bool],
         exclude_roles: &HashSet<String>,
     ) {
+        for_each_request_document(json, &mut |document| {
+            self.mark_document_boundary_hits(document, hit, exclude_roles);
+        });
+    }
+
+    fn mark_document_boundary_hits(
+        &self,
+        json: &Value,
+        hit: &mut [bool],
+        exclude_roles: &HashSet<String>,
+    ) {
         if let Some(messages) = json.get("messages").and_then(Value::as_array) {
             for message in messages {
                 if message
@@ -1117,6 +1171,20 @@ impl AiPromptShield {
         for_each_gemini_parts(json, exclude_roles, &mut |parts| {
             self.mark_adjacent_text_part_hits(parts, hit);
         });
+        if let Some(documents) = json.get("documents").and_then(Value::as_array) {
+            for document in documents {
+                self.mark_context_block_hits(document, hit);
+            }
+        }
+    }
+
+    /// The cross-part pass over the text parts inside a document, search
+    /// result, tool result, or Responses API tool item. Returns whether the
+    /// value is one of those shapes.
+    fn mark_context_block_hits(&self, block: &Value, hit: &mut [bool]) -> bool {
+        visit_context_block_parts(block, &mut |parts| {
+            self.mark_adjacent_text_part_hits(parts, hit);
+        })
     }
 
     /// Find adjacent content-part runs recursively within one prompt field.
@@ -1140,11 +1208,9 @@ impl AiPromptShield {
                     {
                         continue;
                     }
-                    // An OpenAI Responses function-result item carries its
-                    // model-visible text under `output`, not `content`, and that
-                    // payload can be an array of adjacent text parts too.
-                    if let Some(output) = function_call_output_payload(object) {
-                        self.mark_cross_part_hits_in_value(output, hit, exclude_roles);
+                    // A nested block keeps its own array of adjacent text
+                    // parts (`source.content`, `output`, ...).
+                    if self.mark_context_block_hits(item, hit) {
                         continue;
                     }
                     if let Some(content) = object.get("content") {
@@ -1160,8 +1226,7 @@ impl AiPromptShield {
                 {
                     return;
                 }
-                if let Some(output) = function_call_output_payload(object) {
-                    self.mark_cross_part_hits_in_value(output, hit, exclude_roles);
+                if self.mark_context_block_hits(value, hit) {
                     return;
                 }
                 if let Some(content) = object.get("content") {
@@ -1484,17 +1549,40 @@ impl AiPromptShield {
         self.reject_uninspectable_body(ctx, reason)
     }
 
-    /// Refuse (or, in warn mode, record) a body whose member names are
-    /// duplicated, in every scan mode. `serde_json` keeps the LAST duplicate
-    /// while many upstream parsers keep the FIRST, so the shield would scan one
-    /// document and forward another: `{"content":"<PII>","content":"hi"}` is
+    /// Why some backends read a member of `json` that this scan mode does not:
+    /// its name is a known one in another letter case, or a template argument
+    /// takes its place. In `all` mode every string is scanned under whatever
+    /// name it has. Values split over message parts are only looked for in the
+    /// request's own messages, so replaced ones are refused there as well.
+    fn member_conflict(&self, json: &Value) -> Option<&'static str> {
+        match self.scan_mode {
+            ScanMode::McpArguments => {
+                mcp_jsonrpc::has_case_variant_tool_call(json).then_some(MEMBER_CASE_CONFLICT)
+            }
+            ScanMode::Content if request_case_conflict(json).is_some() => {
+                Some(MEMBER_CASE_CONFLICT)
+            }
+            ScanMode::Content | ScanMode::All => {
+                replaces_request_members(json).then_some(REPLACED_MEMBER)
+            }
+        }
+    }
+
+    /// Refuse (or, in warn mode, record) a body that other parsers may read
+    /// differently: one whose member names are duplicated, in every scan mode,
+    /// or one that [`Self::member_conflict`] finds. `cause` completes the
+    /// sentence "the request body ...".
+    ///
+    /// `serde_json` keeps the LAST duplicate while many upstream parsers keep
+    /// the FIRST, so the shield would scan one document and forward another:
+    /// `{"content":"<PII>","content":"hi"}` is
     /// scanned as `hi` and delivered as the PII (GHSA-c78j-5w9p-cpq6,
     /// GHSA-49cr-v28q-9hgp). In `mcp_arguments` mode it decides which
     /// `params.arguments` a server executes. Reject and redact refuse rather
     /// than canonicalize: reject forwards the original bytes, and a redact
     /// rewrite that collapsed the duplicates would silently change the
     /// request.
-    fn handle_ambiguous_body(&self, ctx: &mut RequestContext) -> PluginResult {
+    fn handle_ambiguous_body(&self, ctx: &mut RequestContext, cause: &'static str) -> PluginResult {
         if self.action == ShieldAction::Warn {
             ctx.metadata.insert(
                 "ai_shield_warnings".to_string(),
@@ -1510,11 +1598,10 @@ impl AiPromptShield {
             status_code: 400,
             body: serde_json::json!({
                 "error": "Request body could not be inspected",
-                "message": if self.scan_mode == ScanMode::McpArguments {
-                    "Request blocked because the MCP request body has duplicate member names."
-                } else {
-                    "Request blocked because the JSON request body has duplicate member names."
-                }
+                "message": format!(
+                    "Request blocked because the {} request body {cause}.",
+                    if self.scan_mode == ScanMode::McpArguments { "MCP" } else { "JSON" }
+                )
             })
             .to_string(),
             headers: HashMap::new(),
@@ -1875,6 +1962,13 @@ impl AiPromptShield {
     /// Apply redaction to message content fields in the JSON body, charging
     /// every rewrite against the caller's aggregate output allowance.
     fn redact_body(&self, json: &mut Value, budget: &RedactionBudget) {
+        for_each_request_document_mut(json, &mut |document| {
+            self.redact_document(document, budget);
+        });
+    }
+
+    /// Mutable mirror of [`Self::collect_document_text`].
+    fn redact_document(&self, json: &mut Value, budget: &RedactionBudget) {
         if let Some(messages) = json.get_mut("messages").and_then(|v| v.as_array_mut()) {
             for msg in messages.iter_mut() {
                 // Skip excluded roles (O(1) HashSet lookup)
@@ -1893,16 +1987,14 @@ impl AiPromptShield {
                 }
 
                 // Array content (multimodal, and Bedrock Converse content
-                // blocks). Mirrors the `extract_scan_text` walk exactly, via
-                // the shared `text_content_part_text` gate, then the same
-                // fall-through to the nested tool-result / guarded text a
-                // non-text block can still carry.
+                // blocks). Mirrors the `collect_document_text` walk exactly,
+                // via the shared `text_content_part_text` gate, then the text
+                // the block carries further down.
                 if let Some(parts) = msg.get_mut("content").and_then(|c| c.as_array_mut()) {
                     let redact = |text: &str| self.redact_text(text, budget);
                     for part in parts.iter_mut() {
-                        if !redact_content_part_text(part, &redact) {
-                            redact_content_block_nested_text(part, &redact);
-                        }
+                        redact_content_part_text(part, &redact);
+                        redact_content_block_nested_text(part, &redact);
                     }
                 }
 
@@ -1912,7 +2004,7 @@ impl AiPromptShield {
         }
 
         // Redact the same non-`messages` prompt fields scanned by
-        // `extract_scan_text` so Content-mode detection and redaction stay
+        // `collect_document_text` so Content-mode detection and redaction stay
         // symmetric — otherwise PII in `prompt`/`input`/`system` would be
         // reported as redacted but forwarded unredacted (a fail-open bypass).
         for field in CONTENT_SCAN_FIELDS {
@@ -1925,12 +2017,27 @@ impl AiPromptShield {
                 });
             }
         }
+        // Same symmetry contract for the text beside the prompt.
+        rewrite_prompt_side_texts(json, &mut |kind, text| {
+            if self.scans_prompt_side_text(kind) {
+                redact_string_in_place(text, &|text| self.redact_text(text, budget));
+            }
+        });
+        // Only the texts that explain are rewritten here. A match in a name or
+        // in a value that a schema accepts stays, and the check of the result
+        // then refuses the request.
+        rewrite_tool_texts(json, &mut |text| {
+            redact_string_in_place(text, &|text| self.redact_text(text, budget));
+        });
+        rewrite_structured_texts(json, &mut |text| {
+            redact_string_in_place(text, &|text| self.redact_text(text, budget));
+        });
         // Same symmetry contract for the Gemini turns and system instruction
         // scanned by `collect_gemini_prompt_text`.
         redact_gemini_prompt_text(json, &self.exclude_roles, &|text| {
             self.redact_text(text, budget)
         });
-        // Keep redaction symmetric with detection: `extract_scan_text` scans
+        // Keep redaction symmetric with detection: `collect_document_text` scans
         // Azure "On Your Data" `role_information`, so redact it here too —
         // otherwise Redact mode would report the PII removed while forwarding it
         // unredacted (a fail-open bypass).
@@ -1940,6 +2047,7 @@ impl AiPromptShield {
         redact_cohere_chat_history_text(json, &self.exclude_roles, &|text| {
             self.redact_text(text, budget)
         });
+        redact_cohere_tool_text(json, &|text| self.redact_text(text, budget));
         redact_cohere_document_text(json, &|text| self.redact_text(text, budget));
         redact_vertex_instance_prompts(json, &self.exclude_roles, &|text| {
             self.redact_text(text, budget)
@@ -2375,7 +2483,7 @@ impl Plugin for AiPromptShield {
         // mode (see `handle_ambiguous_body`). Screen the exact bytes before any
         // parse; ordinary malformed JSON keeps its own disposition below.
         if ctx.json_scan_memo.ambiguity_str(body).is_some() {
-            return self.handle_ambiguous_body(ctx);
+            return self.handle_ambiguous_body(ctx, DUPLICATE_MEMBERS);
         }
 
         // Detect PII and capture streaming intent from the same parsed JSON.
@@ -2389,6 +2497,9 @@ impl Plugin for AiPromptShield {
         let (detected, is_streaming_request, parsed) = match self.scan_mode {
             ScanMode::All | ScanMode::Content => match serde_json::from_str::<Value>(body) {
                 Ok(json) => {
+                    if let Some(cause) = self.member_conflict(&json) {
+                        return self.handle_ambiguous_body(ctx, cause);
+                    }
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     let detected = if self.scan_mode == ScanMode::All {
                         self.detect_pii_all_mode(&json, body)
@@ -2421,6 +2532,9 @@ impl Plugin for AiPromptShield {
             // accepts what serde refuses.
             ScanMode::McpArguments => match serde_json::from_str::<Value>(body) {
                 Ok(json) => {
+                    if let Some(cause) = self.member_conflict(&json) {
+                        return self.handle_ambiguous_body(ctx, cause);
+                    }
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     (
                         self.detect_pii_mcp_arguments(&json),
@@ -2841,10 +2955,15 @@ impl Plugin for AiPromptShield {
         // unambiguous document (see the matching screen in `before_proxy`).
         // This is also the first screen a deferred compressed body gets.
         if ctx.json_scan_memo.ambiguity_str(body_text).is_some() {
-            return self.handle_ambiguous_body(ctx);
+            return self.handle_ambiguous_body(ctx, DUPLICATE_MEMBERS);
         }
         let json = match serde_json::from_str::<Value>(body_text) {
-            Ok(json) => json,
+            Ok(json) => {
+                if let Some(cause) = self.member_conflict(&json) {
+                    return self.handle_ambiguous_body(ctx, cause);
+                }
+                json
+            }
             Err(_) => {
                 if deferred {
                     return self.handle_uninspectable_deferred_body(ctx, "malformed_json");
@@ -3497,36 +3616,26 @@ fn text_content_part_text(part: &Value) -> Option<&str> {
     }
 }
 
-/// Rewrite one content part's `text` through `redact`, returning whether the
-/// value was a text-bearing content part at all.
-///
-/// The `true`/`false` verdict is exactly [`text_content_part_text`]'s
-/// `Some`/`None`, so the redactor can never treat a part as non-text that the
-/// detector scanned as text (which would be a fail-open bypass: PII reported
-/// as redacted but forwarded). A part whose text needs no rewrite still
-/// reports `true` — it was scanned, it just had nothing to change.
-fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) -> bool {
-    let replacement = match text_content_part_text(part) {
-        None => return false,
-        Some(text) => {
-            let redacted = redact(text);
-            (redacted != text).then_some(redacted)
-        }
-    };
-    if let Some(redacted) = replacement
-        && let Some(object) = part.as_object_mut()
+/// Rewrite one content part's `text` through `redact`. The part's text is what
+/// [`text_content_part_text`] answers, so the redactor can never leave a part
+/// alone that the detector scanned.
+fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) {
+    if text_content_part_text(part).is_some()
+        && let Some(Value::String(text)) = part.get_mut("text")
     {
-        object.insert("text".to_string(), Value::String(redacted));
+        redact_string_in_place(text, redact);
     }
-    true
 }
 
 /// Model-visible text a content block carries somewhere other than its own
 /// `text` — the shapes [`text_content_part_text`] deliberately answers `None`
 /// for because the block is not itself a text part:
 ///
-/// * Amazon Bedrock Converse `{"toolResult": {"content": [{"text": "..."}]}}`
-/// * Anthropic `{"type": "tool_result", "content": <string | [parts]>}`
+/// * Documents, search results, and tool results of every provider, through
+///   the shared [`visit_context_block`]. This is third-party text the model
+///   reads verbatim, which is exactly where a smuggled payload hides; the
+///   sibling `ai_semantic_firewall` and `ai_request_guard` read the same
+///   shapes from the same place.
 /// * Amazon Bedrock Converse `{"guardContent": {"text": {"text": "..."}}}`,
 ///   and the flat `{"guardContent": {"text": "..."}}` spelling — either
 ///   reaches the model, so reading only one leaves the other unscanned.
@@ -3537,41 +3646,48 @@ fn redact_content_part_text(part: &mut Value, redact: &impl Fn(&str) -> String) 
 ///   call plumbing, not prose.
 /// * Anthropic `{"type": "tool_use" | "server_tool_use" | "mcp_tool_use",
 ///   "id", "name", "input"}` — the same tool call in the typed spelling. Only
-///   `input` is read, through the same bounded argument walk; the block's own
-///   `text` (it has none in the documented shape) stays outside scanning like
-///   any other declared non-text block.
+///   `input` is read; the block's own `text` (it has none in the documented
+///   shape) stays outside scanning like any other declared non-text block.
 ///
-/// Tool-result content is text the model reads verbatim from a third party,
-/// which is exactly where a smuggled payload hides; the sibling
-/// `ai_semantic_firewall` reads the same two spellings, so leaving them out
-/// here made the shield the weaker of the pair on identical bodies. The block
-/// inherits its enclosing message's `role`, so `exclude_roles` filters it
-/// exactly like that message's own text — this is called only for a message
-/// the role filter already admitted.
-///
-/// Bounded to one level below the block: an array element contributes its own
-/// string or `text`, and nothing recurses, so a chained tool result cannot
-/// drive unbounded work. Tool arguments are the one shape read deeper, because
-/// an arguments object is arbitrary operator/model-shaped JSON with no fixed
-/// member; that traversal is bounded by [`collect_tool_argument_text`]. The
-/// mutating counterpart is [`redact_content_block_nested_text`].
-fn collect_content_block_nested_text<'a>(block: &'a Value, texts: &mut Vec<&'a str>) {
-    if let Some(tool_result) = block.get("toolResult") {
-        collect_tool_result_content_text(tool_result.get("content"), texts);
-    } else if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-        collect_tool_result_content_text(block.get("content"), texts);
-    } else if let Some(text) = block.get("guardContent").and_then(guard_content_text) {
-        texts.push(text);
-    } else if let Some(input) = block
-        .get("toolUse")
-        .and_then(|tool_use| tool_use.get("input"))
-    {
-        collect_tool_argument_text(input, texts, 0);
-    } else if is_anthropic_tool_use_block(block)
-        && let Some(input) = block.get("input")
-    {
-        collect_tool_argument_text(input, texts, 0);
+/// The block inherits its enclosing message's `role`, so `exclude_roles`
+/// filters it exactly like that message's own text — this is called only for a
+/// message the role filter already admitted. Returns whether the block is one of
+/// these shapes. The mutating counterpart is
+/// [`redact_content_block_nested_text`].
+fn collect_content_block_nested_text<'a>(block: &'a Value, texts: &mut Vec<&'a str>) -> bool {
+    if collect_context_block_text(block, texts) {
+        return true;
     }
+    if let Some(guard_content) = block.get("guardContent") {
+        texts.extend(guard_content_text(guard_content));
+        return true;
+    }
+    if let Some(tool_use) = block.get("toolUse") {
+        if let Some(input) = tool_use.get("input") {
+            collect_tool_argument_text(input, texts);
+        }
+        return true;
+    }
+    if is_anthropic_tool_use_block(block) {
+        if let Some(input) = block.get("input") {
+            collect_tool_argument_text(input, texts);
+        }
+        return true;
+    }
+    false
+}
+
+/// Every string of a document, search result, tool result, or Responses API
+/// tool item. Returns whether `block` is one of those shapes.
+fn collect_context_block_text<'a>(block: &'a Value, texts: &mut Vec<&'a str>) -> bool {
+    visit_context_block(block, &mut |_, _, value| {
+        value.each_string(&mut |text| texts.push(text));
+    })
+}
+
+/// Mutable mirror of [`collect_context_block_text`].
+fn redact_context_block_text(block: &mut Value, redact: &impl Fn(&str) -> String) -> bool {
+    rewrite_context_block(block, &mut |text| redact_string_in_place(text, redact))
 }
 
 /// Whether a content block is an Anthropic tool call (`tool_use`, or the
@@ -3599,7 +3715,7 @@ fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&
                 .get("function")
                 .and_then(|function| function.get("arguments"))
             {
-                collect_tool_argument_text(arguments, texts, 0);
+                collect_tool_argument_text(arguments, texts);
             }
         }
     }
@@ -3607,7 +3723,7 @@ fn collect_message_tool_call_arguments<'a>(message: &'a Value, texts: &mut Vec<&
         .get("function_call")
         .and_then(|function| function.get("arguments"))
     {
-        collect_tool_argument_text(arguments, texts, 0);
+        collect_tool_argument_text(arguments, texts);
     }
 }
 
@@ -3619,7 +3735,7 @@ fn redact_message_tool_call_arguments(message: &mut Value, redact: &impl Fn(&str
                 .get_mut("function")
                 .and_then(|function| function.get_mut("arguments"))
             {
-                redact_tool_argument_text(arguments, redact, 0);
+                redact_tool_argument_text(arguments, redact);
             }
         }
     }
@@ -3627,133 +3743,52 @@ fn redact_message_tool_call_arguments(message: &mut Value, redact: &impl Fn(&str
         .get_mut("function_call")
         .and_then(|function| function.get_mut("arguments"))
     {
-        redact_tool_argument_text(arguments, redact, 0);
+        redact_tool_argument_text(arguments, redact);
     }
 }
 
-/// How deep [`collect_tool_argument_text`] descends into a tool-arguments
-/// value. Arguments follow the tool's own JSON Schema, so unlike every other
-/// block shape here they have no fixed member to read; a fixed ceiling keeps
-/// the request-path cost bounded without letting a shallow nest hide prose.
-/// Provider argument schemas are flat to a handful of levels, so 8 is well
-/// clear of real traffic while a hostile body cannot drive unbounded work.
-const MAX_TOOL_ARGUMENT_DEPTH: usize = 8;
-
-/// Every string leaf of a tool-arguments value, down to
-/// [`MAX_TOOL_ARGUMENT_DEPTH`].
+/// Every string leaf of a tool-arguments value.
 ///
-/// Member *names* are not scanned: they are the tool's schema, not
-/// operator-supplied prose, and the redactor cannot rewrite a key without
-/// changing the arguments the provider receives. The mutating counterpart is
-/// [`redact_tool_argument_text`], which walks the identical shape at the
-/// identical depth so detection and redaction cannot drift.
-fn collect_tool_argument_text<'a>(value: &'a Value, texts: &mut Vec<&'a str>, depth: usize) {
-    match value {
-        Value::String(text) => texts.push(text.as_str()),
-        Value::Array(items) if depth < MAX_TOOL_ARGUMENT_DEPTH => {
-            for item in items {
-                collect_tool_argument_text(item, texts, depth + 1);
-            }
-        }
-        Value::Object(object) if depth < MAX_TOOL_ARGUMENT_DEPTH => {
-            for member in object.values() {
-                collect_tool_argument_text(member, texts, depth + 1);
-            }
-        }
-        _ => {}
-    }
+/// Arguments follow the tool's own JSON Schema, so they have no fixed member to
+/// read. Nesting is bounded by the JSON parser that produced the value, and the
+/// walk is linear in the body. Member *names* are not scanned: they are the
+/// tool's schema, not operator-supplied prose, and the redactor cannot rewrite
+/// a key without changing the arguments the provider receives. The mutating
+/// counterpart is [`redact_tool_argument_text`].
+fn collect_tool_argument_text<'a>(value: &'a Value, texts: &mut Vec<&'a str>) {
+    visit_json_strings(value, &mut |text| texts.push(text));
 }
 
-/// Mutable mirror of [`collect_tool_argument_text`], rewriting exactly the same
-/// string leaves at the same depth.
-fn redact_tool_argument_text(value: &mut Value, redact: &impl Fn(&str) -> String, depth: usize) {
-    match value {
-        Value::String(text) => redact_string_in_place(text, redact),
-        Value::Array(items) if depth < MAX_TOOL_ARGUMENT_DEPTH => {
-            for item in items.iter_mut() {
-                redact_tool_argument_text(item, redact, depth + 1);
-            }
-        }
-        Value::Object(object) if depth < MAX_TOOL_ARGUMENT_DEPTH => {
-            for member in object.values_mut() {
-                redact_tool_argument_text(member, redact, depth + 1);
-            }
-        }
-        _ => {}
-    }
+/// Mutable mirror of [`collect_tool_argument_text`].
+fn redact_tool_argument_text(value: &mut Value, redact: &impl Fn(&str) -> String) {
+    rewrite_json_strings(value, &mut |text| redact_string_in_place(text, redact));
 }
 
 /// Redact every string [`collect_content_block_nested_text`] scans, so
 /// Content-mode detection and redaction cannot drift on tool-result, guarded,
 /// or tool-argument text (an asymmetry there is a fail-open bypass: the PII
 /// reported removed while the provider receives the original block).
-fn redact_content_block_nested_text(block: &mut Value, redact: &impl Fn(&str) -> String) {
-    if let Some(tool_result) = block.get_mut("toolResult") {
-        redact_tool_result_content_text(tool_result.get_mut("content"), redact);
-        return;
-    }
-    if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-        redact_tool_result_content_text(block.get_mut("content"), redact);
-        return;
+fn redact_content_block_nested_text(block: &mut Value, redact: &impl Fn(&str) -> String) -> bool {
+    if redact_context_block_text(block, redact) {
+        return true;
     }
     if let Some(guard_content) = block.get_mut("guardContent") {
         redact_guard_content_text(guard_content, redact);
-        return;
+        return true;
     }
-    if let Some(input) = block
-        .get_mut("toolUse")
-        .and_then(|tool_use| tool_use.get_mut("input"))
-    {
-        redact_tool_argument_text(input, redact, 0);
-        return;
-    }
-    if is_anthropic_tool_use_block(block)
-        && let Some(input) = block.get_mut("input")
-    {
-        redact_tool_argument_text(input, redact, 0);
-    }
-}
-
-/// The text payload of a tool-result block: a bare string, or an array whose
-/// elements each contribute their own string or `text`. One level, never
-/// recursive — matching the bound `ai_semantic_firewall`'s
-/// `extract_tool_result_content` keeps.
-fn collect_tool_result_content_text<'a>(content: Option<&'a Value>, texts: &mut Vec<&'a str>) {
-    match content {
-        Some(Value::String(text)) => texts.push(text.as_str()),
-        Some(Value::Array(items)) => {
-            for item in items {
-                match item {
-                    Value::String(text) => texts.push(text.as_str()),
-                    Value::Object(object) => {
-                        if let Some(text) = object.get("text").and_then(Value::as_str) {
-                            texts.push(text);
-                        }
-                    }
-                    _ => {}
-                }
-            }
+    if let Some(tool_use) = block.get_mut("toolUse") {
+        if let Some(input) = tool_use.get_mut("input") {
+            redact_tool_argument_text(input, redact);
         }
-        _ => {}
+        return true;
     }
-}
-
-/// Mutable mirror of [`collect_tool_result_content_text`], visiting exactly the
-/// same strings in the same order.
-fn redact_tool_result_content_text(content: Option<&mut Value>, redact: &impl Fn(&str) -> String) {
-    match content {
-        Some(Value::String(text)) => redact_string_in_place(text, redact),
-        Some(Value::Array(items)) => {
-            for item in items.iter_mut() {
-                match item {
-                    Value::String(text) => redact_string_in_place(text, redact),
-                    Value::Object(object) => redact_object_string_field(object, "text", redact),
-                    _ => {}
-                }
-            }
+    if is_anthropic_tool_use_block(block) {
+        if let Some(input) = block.get_mut("input") {
+            redact_tool_argument_text(input, redact);
         }
-        _ => {}
+        return true;
     }
+    false
 }
 
 /// The guarded text of a Bedrock Converse `guardContent` block, under both the
@@ -3803,62 +3838,18 @@ fn redact_object_string_field(
     }
 }
 
-/// The model-visible payload of an OpenAI Responses function-result input item,
-/// or `None` for anything else.
-///
-/// The Responses API supplies a tool's result as a top-level `input` item of
-/// type `function_call_output` whose text lives under `output`, not `content`:
-/// no other branch of the walkers reaches it, so the model read that text
-/// verbatim while the shield never saw it. `output` is a JSON-encoded string in
-/// the documented shape and an array of content items in the structured
-/// spelling; both are handled by the shared tool-result traversal, which is
-/// bounded to one level. The item carries no `role`, so `exclude_roles` does not
-/// suppress it — third-party tool output is exactly where a smuggled value
-/// hides, and there is no operator-authored role to exempt.
-///
-/// Any other `output` shape (an object, a number) contributes no text and is
-/// left untouched by both the detector and the redactor, keeping them
-/// symmetric.
-fn function_call_output_payload(object: &serde_json::Map<String, Value>) -> Option<&Value> {
-    if !is_function_call_output_item(object) {
-        return None;
-    }
-    object.get("output")
-}
-
-/// Whether this object is an OpenAI Responses function-result input item. The
-/// mutating walkers test the discriminator and then take `output` separately,
-/// so the redactor never holds a borrow across the branch its read decided.
-fn is_function_call_output_item(object: &serde_json::Map<String, Value>) -> bool {
-    object.get("type").and_then(Value::as_str) == Some("function_call_output")
-}
-
-/// The `arguments` of an OpenAI Responses tool-call input item
-/// (`{"type": "function_call", "call_id", "name", "arguments"}`), which the
-/// client replays to the model on the next turn, or `None` for anything else.
-/// Read through the bounded argument walk (a JSON-encoded string in the
-/// documented shape); `name` and `call_id` are plumbing. Like the
-/// function-result item it carries no `role`, so `exclude_roles` does not
-/// suppress it.
-fn function_call_arguments_payload(object: &serde_json::Map<String, Value>) -> Option<&Value> {
-    if !is_function_call_item(object) {
-        return None;
-    }
-    object.get("arguments")
-}
-
-/// Whether this object is an OpenAI Responses tool-call input item.
-fn is_function_call_item(object: &serde_json::Map<String, Value>) -> bool {
-    object.get("type").and_then(Value::as_str) == Some("function_call")
-}
-
 /// Collect scannable text from a top-level LLM content field
 /// (`prompt`/`input`/`instructions`/`system`/`inputText`). Handles a plain
 /// string, an array of strings, an array of content parts (see
-/// [`text_content_part_text`]), the structured OpenAI Responses `input`
-/// shape — an array of message objects `{role, content: <string | array of
-/// parts>}` — by recursing into each message's `content`, and the Responses
-/// function-result item (see [`function_call_output_payload`]).
+/// [`text_content_part_text`]) and of the nested blocks
+/// [`collect_content_block_nested_text`] reads, the structured OpenAI Responses
+/// `input` shape — an array of message objects `{role, content: <string | array
+/// of parts>}` — by recursing into each message's `content`, and the Responses
+/// tool items.
+///
+/// A Responses tool item carries no `role`, so `exclude_roles` does not suppress
+/// it — third-party tool output is exactly where a smuggled value hides, and
+/// there is no operator-authored role to exempt.
 fn collect_field_text<'a>(
     value: &'a Value,
     exclude_roles: &HashSet<String>,
@@ -3868,59 +3859,42 @@ fn collect_field_text<'a>(
         Value::String(s) => texts.push(s.as_str()),
         Value::Array(items) => {
             for item in items {
-                match item {
-                    Value::String(s) => texts.push(s.as_str()),
-                    Value::Object(obj) => {
-                        if let Some(text) = text_content_part_text(item) {
-                            texts.push(text);
-                        } else if let Some(output) = function_call_output_payload(obj) {
-                            // Responses function-result item: model-visible text
-                            // lives under `output`.
-                            collect_tool_result_content_text(Some(output), texts);
-                        } else if let Some(arguments) = function_call_arguments_payload(obj) {
-                            // Responses tool-call item replayed in the history.
-                            collect_tool_argument_text(arguments, texts, 0);
-                        } else if let Some(content) = obj.get("content") {
-                            if obj
-                                .get("role")
-                                .and_then(|r| r.as_str())
-                                .is_some_and(|role| exclude_roles.contains(role))
-                            {
-                                continue;
-                            }
-                            // Message object `{role, content}` (structured
-                            // Responses `input`): scan its content.
-                            collect_field_text(content, exclude_roles, texts);
-                        }
-                    }
-                    _ => {}
+                if let Value::String(s) = item {
+                    texts.push(s.as_str());
+                } else {
+                    texts.extend(text_content_part_text(item));
+                    collect_message_object_text(item, exclude_roles, texts);
                 }
             }
         }
         // A field that is itself a single message object `{role, content}`, or
-        // a single Responses function-result item.
-        Value::Object(obj) => {
-            if let Some(output) = function_call_output_payload(obj) {
-                collect_tool_result_content_text(Some(output), texts);
-                return;
-            }
-            if let Some(arguments) = function_call_arguments_payload(obj) {
-                collect_tool_argument_text(arguments, texts, 0);
-                return;
-            }
-            if let Some(content) = obj.get("content") {
-                if obj
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    .is_some_and(|role| exclude_roles.contains(role))
-                {
-                    return;
-                }
-                collect_field_text(content, exclude_roles, texts);
-            }
-        }
+        // a single Responses tool item.
+        Value::Object(_) => collect_message_object_text(value, exclude_roles, texts),
         _ => {}
     }
+}
+
+/// What one object of a content field carries besides its own `text`: a nested
+/// block or tool item, or a message object whose `content` is scanned unless its
+/// role is excluded.
+fn collect_message_object_text<'a>(
+    value: &'a Value,
+    exclude_roles: &HashSet<String>,
+    texts: &mut Vec<&'a str>,
+) {
+    if collect_content_block_nested_text(value, texts) || has_excluded_role(value, exclude_roles) {
+        return;
+    }
+    if let Some(content) = value.get("content") {
+        collect_field_text(content, exclude_roles, texts);
+    }
+}
+
+fn has_excluded_role(value: &Value, exclude_roles: &HashSet<String>) -> bool {
+    value
+        .get("role")
+        .and_then(Value::as_str)
+        .is_some_and(|role| exclude_roles.contains(role))
 }
 
 /// Redact PII in a top-level LLM field that may be a string, an array of
@@ -3935,89 +3909,45 @@ fn redact_field_text(
     redact: &impl Fn(&str) -> String,
 ) {
     match value {
-        Value::String(s) => {
-            let redacted = redact(s);
-            if redacted != *s {
-                *s = redacted;
-            }
-        }
+        Value::String(s) => redact_string_in_place(s, redact),
         Value::Array(items) => {
             for item in items.iter_mut() {
                 if let Value::String(s) = item {
-                    let redacted = redact(s);
-                    if redacted != *s {
-                        *s = redacted;
-                    }
-                    continue;
-                }
-                if !item.is_object() {
-                    continue;
-                }
-                // A text-bearing content part (explicit `type`, or a Bedrock
-                // Converse block that carries none) contributes its own `text`
-                // and is never recursed into, matching `collect_field_text`.
-                if redact_content_part_text(item, redact) {
-                    continue;
-                }
-                let Some(obj) = item.as_object_mut() else {
-                    continue;
-                };
-                // Mirrors `collect_field_text`: the Responses function-result
-                // item is matched before the role filter, exactly as the
-                // detector does, so the two cannot drift.
-                if is_function_call_output_item(obj) {
-                    redact_tool_result_content_text(obj.get_mut("output"), redact);
-                    continue;
-                }
-                if is_function_call_item(obj)
-                    && let Some(arguments) = obj.get_mut("arguments")
-                {
-                    redact_tool_argument_text(arguments, redact, 0);
-                    continue;
-                }
-                if obj
-                    .get("role")
-                    .and_then(|r| r.as_str())
-                    .is_some_and(|role| exclude_roles.contains(role))
-                {
-                    continue;
-                }
-                if let Some(content) = obj.get_mut("content") {
-                    redact_field_text(content, exclude_roles, redact);
+                    redact_string_in_place(s, redact);
+                } else {
+                    redact_content_part_text(item, redact);
+                    redact_message_object_text(item, exclude_roles, redact);
                 }
             }
         }
-        Value::Object(obj) => {
-            if is_function_call_output_item(obj) {
-                redact_tool_result_content_text(obj.get_mut("output"), redact);
-                return;
-            }
-            if is_function_call_item(obj)
-                && let Some(arguments) = obj.get_mut("arguments")
-            {
-                redact_tool_argument_text(arguments, redact, 0);
-                return;
-            }
-            let excluded = obj
-                .get("role")
-                .and_then(|r| r.as_str())
-                .is_some_and(|role| exclude_roles.contains(role));
-            if !excluded && let Some(content) = obj.get_mut("content") {
-                redact_field_text(content, exclude_roles, redact);
-            }
-        }
+        Value::Object(_) => redact_message_object_text(value, exclude_roles, redact),
         _ => {}
     }
 }
 
+/// Mutable mirror of [`collect_message_object_text`].
+fn redact_message_object_text(
+    value: &mut Value,
+    exclude_roles: &HashSet<String>,
+    redact: &impl Fn(&str) -> String,
+) {
+    if redact_content_block_nested_text(value, redact) || has_excluded_role(value, exclude_roles) {
+        return;
+    }
+    if let Some(content) = value.get_mut("content") {
+        redact_field_text(content, exclude_roles, redact);
+    }
+}
+
 /// Visit every Google Gemini / Vertex `parts` array that carries model-visible
-/// prompt text: each in-scope `contents[]` turn, plus the system instruction
-/// under BOTH the JSON (`systemInstruction`) and proto (`system_instruction`)
-/// casings — either reaches the model, so inspecting only one leaves the other
+/// text: each in-scope `contents[]` turn, the `content` of an embedding request
+/// and of each `batchEmbedContents` entry, plus the system instruction under
+/// BOTH the JSON (`systemInstruction`) and proto (`system_instruction`) casings
+/// — either reaches the model, so inspecting only one leaves the other
 /// uninspected. Mirrors the dual-casing extraction the sibling
 /// `ai_semantic_firewall` and `ai_request_guard` plugins already perform.
 ///
-/// `exclude_roles` filters `contents[].role` the same way it filters
+/// `exclude_roles` filters a content's `role` the same way it filters
 /// `messages[].role`, and suppresses the system instruction when `system` is
 /// excluded — matching the `system` carve-out in [`CONTENT_SCAN_FIELDS`].
 ///
@@ -4028,43 +3958,28 @@ fn for_each_gemini_parts<'a>(
     exclude_roles: &HashSet<String>,
     visit: &mut impl FnMut(&'a [Value]),
 ) {
-    if let Some(contents) = json.get("contents").and_then(Value::as_array) {
-        for content in contents {
-            if content
-                .get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|role| exclude_roles.contains(role))
-            {
-                continue;
-            }
-            if let Some(parts) = content.get("parts").and_then(Value::as_array) {
-                visit(parts.as_slice());
-            }
+    for_each_gemini_content(json, &mut |_, content| {
+        if !has_excluded_role(content, exclude_roles) {
+            visit(one_or_many(content.get("parts")));
         }
-    }
+    });
     if exclude_roles.contains("system") {
         return;
     }
-    for key in ["systemInstruction", "system_instruction"] {
-        if let Some(parts) = json
-            .get(key)
-            .and_then(|instruction| instruction.get("parts"))
-            .and_then(Value::as_array)
-        {
-            visit(parts.as_slice());
+    // An instruction is the system prompt whatever `role` it declares.
+    for key in GEMINI_SYSTEM_INSTRUCTION_KEYS {
+        if let Some(instruction) = json.get(key) {
+            visit(one_or_many(instruction.get("parts")));
         }
     }
 }
 
-/// Collect Gemini / Vertex prompt text for Content-mode scanning:
-/// `contents[].parts[].text` (the provider's equivalent of
-/// `messages[].content`) and `systemInstruction.parts[].text`. Gemini bodies
-/// carry no `messages` array and none of the [`CONTENT_SCAN_FIELDS`], so
-/// without this the whole prompt passed Content mode unscanned
-/// (`ScanMode::All` already covered it via full-body recursion).
-///
-/// Bounded to one level per part, matching the sibling plugins' extraction: a
-/// part contributes only its own `text` string and is never recursed into.
+/// The JSON and proto casings of Gemini's system instruction.
+const GEMINI_SYSTEM_INSTRUCTION_KEYS: [&str; 2] = ["systemInstruction", "system_instruction"];
+
+/// Collect Gemini / Vertex prompt text for Content-mode scanning from every
+/// array [`for_each_gemini_parts`] visits. A part contributes its own `text`,
+/// or the text of the tool result or tool call it carries.
 fn collect_gemini_prompt_text<'a>(
     json: &'a Value,
     exclude_roles: &HashSet<String>,
@@ -4072,15 +3987,13 @@ fn collect_gemini_prompt_text<'a>(
 ) {
     for_each_gemini_parts(json, exclude_roles, &mut |parts| {
         for part in parts {
-            if let Some(text) = text_content_part_text(part) {
-                texts.push(text);
-                continue;
-            }
+            texts.extend(text_content_part_text(part));
+            collect_context_block_text(part, texts);
             // A model turn's `functionCall` is replayed with its `args`; read
             // both the JSON and proto casings, like the system instruction.
             for key in GEMINI_FUNCTION_CALL_KEYS {
                 if let Some(args) = part.get(key).and_then(|call| call.get("args")) {
-                    collect_tool_argument_text(args, texts, 0);
+                    collect_tool_argument_text(args, texts);
                 }
             }
         }
@@ -4094,49 +4007,37 @@ const GEMINI_FUNCTION_CALL_KEYS: [&str; 2] = ["functionCall", "function_call"];
 /// Redact PII in every Gemini / Vertex prompt part scanned by
 /// [`collect_gemini_prompt_text`], keeping Content-mode detection and
 /// redaction symmetric. Without this, Redact mode would report the PII removed
-/// while forwarding the original `parts[].text` unchanged (a fail-open
-/// bypass). The traversal — both casings, the same `exclude_roles` filtering,
-/// one level per part — is the mutable mirror of [`for_each_gemini_parts`].
+/// while forwarding the original part unchanged. The traversal is the mutable
+/// mirror of [`for_each_gemini_parts`].
 fn redact_gemini_prompt_text(
     json: &mut Value,
     exclude_roles: &HashSet<String>,
     redact: &impl Fn(&str) -> String,
 ) {
-    if let Some(contents) = json.get_mut("contents").and_then(Value::as_array_mut) {
-        for content in contents.iter_mut() {
-            if content
-                .get("role")
-                .and_then(Value::as_str)
-                .is_some_and(|role| exclude_roles.contains(role))
-            {
-                continue;
-            }
+    for_each_gemini_content_mut(json, &mut |content| {
+        if !has_excluded_role(content, exclude_roles) {
             redact_parts_text(content.get_mut("parts"), redact);
         }
-    }
+    });
     if exclude_roles.contains("system") {
         return;
     }
-    for key in ["systemInstruction", "system_instruction"] {
+    for key in GEMINI_SYSTEM_INSTRUCTION_KEYS {
         if let Some(instruction) = json.get_mut(key) {
             redact_parts_text(instruction.get_mut("parts"), redact);
         }
     }
 }
 
-/// Redact the `text` of each element of a Gemini-style `parts` array, gated by
-/// the same [`text_content_part_text`] contract the scan uses.
+/// Redact each element of a Gemini-style `parts` array, gated by the same
+/// [`text_content_part_text`] contract the scan uses.
 fn redact_parts_text(parts: Option<&mut Value>, redact: &impl Fn(&str) -> String) {
-    let Some(parts) = parts.and_then(Value::as_array_mut) else {
-        return;
-    };
-    for part in parts.iter_mut() {
-        if redact_content_part_text(part, redact) {
-            continue;
-        }
+    for part in one_or_many_mut(parts) {
+        redact_content_part_text(part, redact);
+        redact_context_block_text(part, redact);
         for key in GEMINI_FUNCTION_CALL_KEYS {
             if let Some(args) = part.get_mut(key).and_then(|call| call.get_mut("args")) {
-                redact_tool_argument_text(args, redact, 0);
+                redact_tool_argument_text(args, redact);
             }
         }
     }
@@ -4251,6 +4152,7 @@ fn cohere_role_excluded(role: Option<&str>, exclude_roles: &HashSet<String>) -> 
 /// Each turn's `role` is filtered through [`cohere_role_excluded`] exactly as
 /// `messages[].role` is filtered, and the message value accepts the same
 /// string / array-of-strings / content-part shapes as any other prompt field.
+/// The turn's tool exchange is read with it.
 fn collect_cohere_chat_history_text<'a>(
     json: &'a Value,
     exclude_roles: &HashSet<String>,
@@ -4266,7 +4168,16 @@ fn collect_cohere_chat_history_text<'a>(
         if let Some(message) = turn.get("message") {
             collect_field_text(message, exclude_roles, texts);
         }
+        collect_cohere_tool_text(turn, texts);
     }
+}
+
+/// The tool exchange of a Cohere v1 body or history turn (see
+/// [`visit_cohere_tools`]).
+fn collect_cohere_tool_text<'a>(turn: &'a Value, texts: &mut Vec<&'a str>) {
+    visit_cohere_tools(turn, &mut |_, _, value| {
+        value.each_string(&mut |text| texts.push(text));
+    });
 }
 
 /// Redact every Cohere history turn scanned by
@@ -4287,119 +4198,40 @@ fn redact_cohere_chat_history_text(
         if let Some(message) = turn.get_mut("message") {
             redact_field_text(message, exclude_roles, redact);
         }
+        redact_cohere_tool_text(turn, redact);
     }
 }
 
-/// Cohere document-map member holding the citation identifier. It is
-/// bookkeeping for citation retrieval rather than prompt prose, so it is not
-/// scanned or rewritten.
-const DOCUMENT_ID_MEMBER: &str = "id";
-
-/// Cohere document-map member naming the document members the provider keeps
-/// out of the model-visible rendering. Neither the control list nor the members
-/// it names reach the model, so neither is scanned or rewritten.
-const DOCUMENT_EXCLUDES_MEMBER: &str = "_excludes";
-
-/// Parse a document's exclusion control once before visiting its members. This
-/// keeps processing linear when both collections are attacker-controlled.
-fn document_excluded_members(excludes: Option<&Value>) -> HashSet<&str> {
-    match excludes {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-        // Tolerate the single-value spelling of the same control.
-        Some(Value::String(excluded)) => HashSet::from([excluded.as_str()]),
-        _ => HashSet::new(),
-    }
+/// Mutable mirror of [`collect_cohere_tool_text`].
+fn redact_cohere_tool_text(turn: &mut Value, redact: &impl Fn(&str) -> String) {
+    rewrite_cohere_tools(turn, &mut |text| redact_string_in_place(text, redact));
 }
 
-/// Whether a Cohere document-map member is bookkeeping the provider keeps out
-/// of what the model reads: the citation [`DOCUMENT_ID_MEMBER`], the
-/// [`DOCUMENT_EXCLUDES_MEMBER`] control itself, or a member that control names.
-fn document_member_is_hidden(member: &str, excluded_members: &HashSet<&str>) -> bool {
-    if member == DOCUMENT_ID_MEMBER || member == DOCUMENT_EXCLUDES_MEMBER {
-        return true;
-    }
-    excluded_members.contains(member)
-}
-
-/// Collect Cohere v1 `/chat` RAG document text for Content-mode scanning:
-/// every eligible member of each top-level `documents[]` entry.
-///
-/// A Cohere v1 document is an arbitrary string-to-string map and the provider
-/// serializes its eligible members into the prompt the model reads, so a
-/// reader that stops at a recognized `text` member leaves `title`, `snippet`,
-/// `url`, and every operator-chosen key unscanned while the model still sees
-/// them — and contributes nothing at all for a document with no recognized
-/// member. Documents are therefore read member-wise, minus the members
-/// [`document_member_is_hidden`] excludes. Member *names* are not scanned:
-/// they are structure rather than operator-supplied prose, and the redactor
-/// cannot rewrite a key without changing the document the provider receives.
-///
-/// Mirrors the member-wise reading the sibling `ai_request_guard` counts, so a
-/// shape one plugin reads is not silently invisible to the other (issue
-/// #4792).
-///
-/// An entry that carries a `type` discriminator is a content *part*, not a
-/// document map, so it keeps the ordinary [`text_content_part_text`] gate and
-/// non-text multimodal parts stay out. A bare-string entry contributes itself.
-/// Each retained member value is read through the same bounded one-level
-/// traversal a tool-result payload gets ([`collect_tool_result_content_text`]),
-/// so a document that nests content parts is still read and nothing recurses.
+/// Collect Cohere `/chat` RAG document text for Content-mode scanning: every
+/// eligible member of each top-level `documents[]` entry (see
+/// [`visit_rag_document`]). Member *names* are not scanned: they are structure
+/// rather than operator-supplied prose, and the redactor cannot rewrite a key
+/// without changing the document the provider receives.
 fn collect_cohere_document_text<'a>(json: &'a Value, texts: &mut Vec<&'a str>) {
     let Some(documents) = json.get("documents").and_then(Value::as_array) else {
         return;
     };
     for document in documents {
-        let Some(object) = document.as_object() else {
-            collect_tool_result_content_text(Some(document), texts);
-            continue;
-        };
-        if object.contains_key("type") {
-            if let Some(text) = text_content_part_text(document) {
-                texts.push(text);
-            }
-            continue;
-        }
-        let excluded_members = document_excluded_members(object.get(DOCUMENT_EXCLUDES_MEMBER));
-        for (member, value) in object {
-            if document_member_is_hidden(member, &excluded_members) {
-                continue;
-            }
-            collect_tool_result_content_text(Some(value), texts);
-        }
+        visit_rag_document(document, &mut |_, _, value| {
+            value.each_string(&mut |text| texts.push(text));
+        });
     }
 }
 
 /// Redact every Cohere document member scanned by
 /// [`collect_cohere_document_text`], keeping Content-mode detection and
 /// redaction symmetric.
-///
-/// The `_excludes` control is cloned before the map is borrowed mutably, and
-/// only for a document that actually carries one, so the redactor applies the
-/// same [`document_member_is_hidden`] predicate the detector did.
 fn redact_cohere_document_text(json: &mut Value, redact: &impl Fn(&str) -> String) {
     let Some(documents) = json.get_mut("documents").and_then(Value::as_array_mut) else {
         return;
     };
     for document in documents.iter_mut() {
-        if !document.is_object() {
-            redact_tool_result_content_text(Some(document), redact);
-            continue;
-        }
-        if document.get("type").is_some() {
-            redact_content_part_text(document, redact);
-            continue;
-        }
-        let excludes = document.get(DOCUMENT_EXCLUDES_MEMBER).cloned();
-        let excluded_members = document_excluded_members(excludes.as_ref());
-        let Some(object) = document.as_object_mut() else {
-            continue;
-        };
-        for (member, value) in object.iter_mut() {
-            if document_member_is_hidden(member, &excluded_members) {
-                continue;
-            }
-            redact_tool_result_content_text(Some(value), redact);
-        }
+        rewrite_rag_document(document, &mut |text| redact_string_in_place(text, redact));
     }
 }
 

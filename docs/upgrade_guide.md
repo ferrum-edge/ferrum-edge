@@ -525,6 +525,36 @@ place until the acme build has renewed each certificate (see
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
 
+### AI response plugins read more provider shapes and streams
+
+**Behavior change.** `ai_response_guard`, `ai_semantic_firewall` and
+`ai_tool_governor` now share one description of provider responses, so
+responses that one of them passed without reading are now inspected, and one it
+cannot read is refused by an enforcing configuration.
+
+- `ai_response_guard` in content mode reads Cohere v2 and Ollama `/api/chat`
+  messages, Ollama `thinking`, Cohere v1 tool calls, Bedrock InvokeModel
+  results, newline-delimited JSON, and the JSON array of frames that Gemini
+  `streamGenerateContent` sends without `alt=sse`. `max_completion_length`
+  counts the assembled text of such a stream. A match in newline-delimited JSON
+  cannot be redacted in content mode and answers `502`.
+- `ai_response_guard` answers `502` under `reject` and `redact` for a completion
+  that holds text in a shape it does not know. The recorded reason is
+  `unrecognized_completion_shape`; `warn` records it and passes the response.
+- `ai_tool_governor` governs newline-delimited JSON and Gemini's JSON array under
+  either `response_tool_calls` or `streaming_response_tool_calls`, whether or not
+  the request asked for a stream. In `enforce`, such a stream that cannot be
+  read to its end answers `502`.
+- `ai_semantic_firewall` treats a Cohere v1 event stream as uninspectable, as it
+  already did the newline-delimited form.
+
+**What to do.** Nothing if your backends answer in these shapes and your rules
+should apply to them. To see what a rule now matches before it refuses anything,
+run `ai_response_guard` with `action: warn` or `ai_tool_governor` with
+`mode: dry_run` and read the plugin's metadata in the transaction log. Scope the
+plugins to AI routes: a governed route that also serves newline-delimited JSON
+of another kind now has that body inspected.
+
 ### Backend TLS sessions end with the server certificate
 
 **Behaviour change.** A TLS session with a backend is now reused only until the
@@ -828,6 +858,34 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### `ai_semantic_firewall` evaluates the text beside the answer
+
+**Behavior change.** With response inspection on, the default
+`extraction.response_json_paths` now also cover:
+
+- refusals, reasoning, and audio transcripts of OpenAI-compatible, Responses API,
+  Anthropic, Bedrock Converse, Ollama, and Cohere v2 responses;
+- the name and input of a Bedrock Converse `toolUse` block, a Cohere v1 tool
+  call, and every Responses API tool kind;
+- the Bedrock InvokeModel `generation` and `outputs[].text`, Cohere
+  `generations[].text`, and single Hugging Face TGI `generated_text` documents.
+
+Streams are covered like documents. A rule such as `response_leakage` can
+therefore match in reasoning that the answer does not repeat, and a response with
+long reasoning sends more text to the embedding provider. A stream of
+`generation`, `outputs[]`, or `generations[]` fragments cannot be joined and
+follows `on_error`.
+
+**What to do.** Nothing if your rules should apply to this text. To see what they
+match first, run the plugin with `mode: dry_run`. To leave a kind of text out,
+list `extraction.response_json_paths` without its path; the
+[path table](plugins/ai_semantic_firewall.md) names one path per kind. A
+configuration that already sets `response_json_paths` keeps exactly the paths it
+lists, so add the new ones there if you want them. On a proxy that also serves
+other JSON, note that `generation`, `generated_text`, `outputs[].text`,
+`generations[].text`, `output[].name`, and `tool_calls[]` are read whatever the
+rest of the document looks like.
+
 ### Request header and query rules cover every spelling of a name
 
 `request_transformer` header rules and route-level request header transforms now
@@ -841,6 +899,54 @@ match `+` in a name as a space.
 `serverless_function` in `pre_proxy` mode rejects a request that carries another
 `_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
 A header the function returns replaces every such spelling.
+
+### AI response plugins read hosted-tool results of the Responses API
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- what a tool the provider ran returned: the `output` and `error` of an MCP or
+  shell call, the `outputs` of a code interpreter call, and the `results` of a
+  file search;
+- the `action` or `actions` of a shell, computer, or web search call, the
+  `operation` of a patch call, and the `queries` of a file search.
+
+Both read them in a buffered response and in every event of a stream that
+carries them whole. In a stream, `ai_semantic_firewall` also evaluates a finished
+copy of a text that differs from the fragments it was streamed in; a copy that
+repeats them is not sent to the embedding provider again.
+
+**What to do.** Nothing if your rules should apply to this text. A response with
+long tool results sends more text to the embedding provider. To see what your
+rules match first, run `ai_semantic_firewall` with `mode: dry_run` and
+`ai_response_guard` with `action: warn`. To leave the results out of
+`ai_semantic_firewall`, list `extraction.response_json_paths` without
+`$.output[*].output`. A configuration that already sets `response_json_paths`
+keeps exactly the paths it lists, so add `$.output[*].output` there if you want
+the results evaluated.
+
+### AI response plugins read the texts beside a Responses API answer
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- the `title` and `filename` of each source in a content part's `annotations[]`;
+- the `revised_prompt` of an image generation;
+- the `pending_safety_checks` of a computer call;
+- the `error.message` of a failed response.
+
+`ai_semantic_firewall` also reads an output item's `content` or `summary` that is
+one string instead of a list of parts, and `ai_response_guard` the `description`
+and `title` of each tool that an `mcp_list_tools` or `tool_search_output` item
+lists. All of them are read in a buffered response and in a stream.
+`max_completion_length` counts none of the texts that `ai_response_guard` now
+reads.
+
+**What to do.** Nothing if your rules should apply to this text. With
+`action: redact`, a match is replaced in the title, file name, or description that
+the client receives. To see what your rules match first, run
+`ai_semantic_firewall` with `mode: dry_run` and `ai_response_guard` with
+`action: warn`. A configuration that sets `extraction.response_json_paths` reads
+the sources, image prompts, and safety checks through `$.output[*].output`, and
+the error message through `$.output_text`.
 
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
@@ -993,6 +1099,42 @@ has the whole rule.
   [active health check](load_balancing.md#active-health-checks) on the upstream.
 - Clients that retry on 14 do not retry on 12. That is intended: the same call
   cannot succeed against that backend.
+
+### AI output limits read Ollama and other native cap fields
+
+**Behavior change.** `ai_request_guard` and `ai_rate_limiter` now share one list
+of output-cap fields. It adds Ollama's `options.num_predict`, llama.cpp's
+`n_predict`, `max_gen_len` (Llama on Bedrock), `inferenceConfig.max_new_tokens`,
+and the Vertex `predict` field `parameters.maxOutputTokens`.
+
+**Who is affected.**
+
+- `max_tokens_limit`: a request above the limit in one of these fields is now
+  refused or clamped. That includes an Ollama request that sends `num_predict: 0`
+  or a negative number, which Ollama reads as "no limit".
+- `default_max_tokens`: Ollama requests now receive `options.num_predict`. A body
+  that matches several provider shapes receives the default in the field of each.
+  A completions request (one with a `prompt`) receives `max_tokens` also when it
+  sends `max_completion_tokens`, which only chat endpoints read. A body with
+  markers of the Responses API (`input`, `instructions`, `previous_response_id`)
+  beside `messages` or `prompt` receives both `max_tokens` and
+  `max_output_tokens`.
+- `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
+  "no limit" there, so a request that would need it is refused.
+- `supported_schema: ollama`, and other requests known to go to Ollama (an
+  `options` object, or a path that ends in `/api/chat` or `/api/generate`): a
+  zero or negative `max_tokens`, `max_completion_tokens`, or `max_output_tokens`
+  is "no limit" as well, because Ollama's OpenAI-compatible API reads it so.
+- `temperature_range`: the range now also covers `options.temperature`,
+  `parameters.temperature`, and `textGenerationConfig.temperature`.
+- `ai_rate_limiter`: these caps are reserved before the request is sent, so a
+  request whose cap does not fit the remaining budget now gets the `429` up front.
+
+**What to do.** If the client path of an Ollama route does not end in `/api/chat`
+or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so that
+requests without an `options` object receive the default cap too. Do the same for
+routes to Ollama's OpenAI-compatible API under `/v1`, so that the caps apply. Raise
+`max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
 
 ### WebSocket upgrades are refused on routes with a serverless function or AI request guard
 
@@ -1271,6 +1413,32 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### AI request plugins read attached documents, tool results, and batches
+
+**Behavior change.** `ai_prompt_shield`, `ai_semantic_firewall`, and
+`ai_request_guard` now share one description of provider requests (see
+[Attached and tool text](plugins.md#attached-and-tool-text)), so a rule applies
+to text it did not see before, and more requests can be refused or redacted.
+
+- Text in attached documents, search results, structured tool results, and
+  replayed tool calls counts toward `max_prompt_characters`, is scanned by the
+  shield, and is scored by the firewall as a document or a tool result.
+- The firewall sends each of those texts to the embedding provider. If the
+  provider refuses a long document, `on_error` decides.
+- The shield scans every request of a batch, and `ai_tool_governor` checks the
+  tool definitions of every request of a batch. One match refuses the batch.
+- `ai_rate_limiter` reserves the sum of all requests in a batch. The reservation
+  stays charged when the provider accepts the batch, under every
+  `on_unmetered_response` setting. A batch whose sum exceeds the limit is refused
+  with `400`, and so is one whose requests belong to different `model_limits`
+  budgets.
+
+**What to do.** If clients send batches through a route with `ai_rate_limiter`,
+check that `token_limit` is larger than the largest batch, and split batches by
+model budget. To see what the shield or the firewall now matches before it
+refuses anything, use `action: warn` in the shield or `mode: dry_run` in the
+firewall first.
+
 ### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
 
 **Behaviour change.** A client request field named `content_type` or
@@ -1460,6 +1628,29 @@ refused until it is upgraded. An explicit range list keeps its meaning: with IPv
 ranges only, IPv6 stays uncaptured in `local_pod` mode, and the node agent now
 warns for each pod that has an IPv6 address. Add `::/0` to capture it, or put
 `::/0` in `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to keep it out without the warning.
+
+### AI request plugins read the text beside a completion prompt
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the text that a completion request carries
+beside its `prompt`: `suffix`, llama.cpp's `input_prefix`, `input_suffix`, and
+`input_extra[]`, and the prompt templates `template` (Ollama) and
+`chat_template` (vLLM). `ai_rate_limiter` and `ai_transcript_audit` treat a
+request with one of these texts as an AI request.
+
+**Who is affected.**
+
+- `ai_semantic_firewall` and `ai_prompt_shield`: code before and after the
+  insertion point of a completion request is now evaluated, and redacted under
+  `action: redact`.
+- `ai_request_guard`: these texts count toward `max_prompt_characters`, and
+  `block_system_prompts` refuses a request that brings its own prompt template.
+- An `extraction.request_json_paths` list in `ai_semantic_firewall` replaces the
+  defaults, so it does not gain the new paths by itself.
+
+**What to do.** Raise `max_prompt_characters` where completion clients send long
+suffixes. Add `$.suffix` and `$.template` to a configured
+`extraction.request_json_paths` list.
 
 ### Sidecar admin and probe listeners serve both address families
 
@@ -1841,6 +2032,147 @@ namespaces may be routed to a different entry's endpoints after the upgrade.
 **How to fix.** Keep one entry per external host and TCP port, or declare it in
 the gateway's own namespace or the mesh root namespace. Restrict
 `spec.exportTo` on entries that only one team uses.
+
+### AI and MCP requests with member names in another letter case are refused
+
+**Breaking.** Some backends, servers written in Go for example, read the JSON
+member `Messages` as `messages`. The AI and MCP plugins read exact names. They
+now refuse a request that spells a member name they read in another letter case,
+because they cannot know which value the backend would use.
+
+**Who is affected.** Clients that send such names to a route with one of these
+plugins. The usual provider SDKs send the exact names. The table in
+[Member names in another letter case](plugins.md#member-names-in-another-letter-case)
+lists the plugins and what each one does. In short:
+
+- `ai_request_guard`, `ai_semantic_firewall`, and `ai_prompt_shield` refuse the
+  request with `400` and the reason `ambiguous_json`, under the same settings as
+  a body with duplicate member names.
+- `ai_tool_governor` refuses it in `mode: enforce`.
+- `ai_rate_limiter` refuses it when `model_limits` is set. Otherwise the request
+  is charged from its response.
+- `ai_federation` and `ai_stream_router` refuse it with `400`.
+- `mcp_gateway`, and `rate_limiting` with `mcp_tool_calls`, refuse a JSON-RPC
+  message with such a name with `-32600`.
+
+Names inside tool schemas, tool arguments, the JSON that a tool returned,
+retrieval documents, and `metadata` are not compared.
+
+**What to do.** Before the upgrade, look for clients that build request JSON with
+their own types and serialize the type's field names, such as `Model` or
+`Messages`, and let them send the provider's exact names.
+
+### AI request plugins read answer schemas and template arguments
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the JSON schema of the answer
+(`response_format`, `text.format`, `format`, `output_config.format`,
+`generationConfig.responseSchema`, and their other spellings) and the template
+arguments of self-hosted backends (`chat_template_kwargs`). See
+[Schemas and template arguments](plugins.md#schemas-and-template-arguments).
+
+**Who is affected.**
+
+- `ai_request_guard`: the string values of an answer schema count toward
+  `max_prompt_characters`, as those of a tool definition already did.
+- `ai_prompt_shield`: a sample value in a schema, such as an email address in
+  `examples` or in a `default`, now matches a pattern. Under `action: redact`, a
+  match in a property name, an `enum`, or a `const` refuses the request, because
+  a rewrite would change what the schema accepts.
+- `ai_semantic_firewall`: each schema is one more text for the embedding
+  provider. An `extraction.request_json_paths` list replaces the defaults, so it
+  does not gain the new paths by itself.
+- A request whose template arguments contain `messages`, `tools`, or
+  `chat_template` is refused with `400` by these three plugins, and by
+  `ai_tool_governor` with `inspect.request_tool_definitions` in `mode: enforce`.
+  Those arguments take the place of the members that the plugins judge. The
+  settings for a body that cannot be inspected decide, as usual.
+
+**What to do.** Raise `max_prompt_characters` where clients send large answer
+schemas. Add `$.response_format.json_schema` and `$.chat_template_kwargs` to a
+configured `extraction.request_json_paths` list. Let clients send messages,
+tools, and a template in the request's own members.
+
+### AI request plugins read whole tool definitions
+
+**Behavior change.** `ai_semantic_firewall` and `ai_prompt_shield` (in its
+default `content` mode) now read the name, the description, and every schema of a
+tool definition in the shape of each supported API, and `ai_request_guard` also
+counts the definitions in `mcp_list_tools` and `tool_search_output` items. See
+[Tool definitions](plugins.md#tool-definitions).
+
+**Who is affected.**
+
+- `ai_prompt_shield`: a sample value in a tool definition, such as an email
+  address in a description or in `examples`, now matches a pattern. Under
+  `action: redact`, a match in a tool name, a property name, an `enum`, or a
+  `const` refuses the request, because a rewrite would change what the tool
+  accepts.
+- `ai_semantic_firewall`: every schema is one more text for the embedding
+  provider, and the built-in pack `indirect_prompt_injection` now applies to tool
+  definitions. A schema is read as its plain strings, one per line, and no longer
+  as JSON, so its similarity to an example can change slightly. An
+  `extraction.request_json_paths` list replaces the defaults, so it does not gain
+  the new paths by itself.
+- Your custom rules and deny topics judge the added text too.
+
+**What to do.** Watch the decisions of both plugins on tool-heavy routes, in
+`warn` mode at first. Remove real personal data from tool descriptions and
+examples. Add `$.tools[*].input_schema`, `$.tools[*].functionDeclarations[*]`,
+`$.toolConfig.tools[*].toolSpec`, and `$.functions[*]` to a configured
+`extraction.request_json_paths` list.
+
+### `ai_tool_governor` checks every name in a tool definition
+
+**Behavior change.** With `inspect.request_tool_definitions: true`,
+`ai_tool_governor` now also checks:
+
+- the name of a Chat Completions custom tool (`tools[].custom.name`), which was
+  governed under the type `custom` alone;
+- the names of the tools in a Responses API namespace, besides the name of the
+  namespace;
+- the names in `mcp_list_tools` and `tool_search_output` input items, which a
+  client replays on later turns;
+- every name of an entry that has more than one;
+- the `type` of an entry that also has a name, unless the name belongs to the type
+  as with Anthropic's `web_search_20250305`. An exact key applies to such a type
+  as well;
+- the built-in tools of Gemini and Vertex AI (`googleSearch`, `codeExecution`, and
+  others) beside other definitions in the same entry.
+
+Entries that were refused in `mode: enforce` because they have no name now pass
+under the policy: a Gemini built-in tool is governed under its member name, and a
+Bedrock Converse `systemTool` under its `name`. A Bedrock `cachePoint` is no tool
+and is ignored.
+
+`ai_transcript_audit` records the names from the same places as `tool_names`.
+See
+[Names in tool definitions](plugins/ai_tool_governor.md#names-in-tool-definitions).
+
+**Who is affected.**
+
+- Policies with `default_action: deny` whose clients use namespaces: each tool in
+  a namespace needs a key, as its calls already do.
+- Policies with `default_action: deny` whose clients send a name beside a provider
+  type, such as `{"type": "mcp_server", "name": "weather"}` in the Gemini
+  Interactions API: the type needs a key too.
+- Policies with `default_action: deny` whose clients combine
+  `functionDeclarations` with a Gemini built-in tool: the built-in tool needs a
+  key.
+- Policies with a `custom` or `mcp` key: the key still governs every tool of that
+  type that has no key of its own. A key that denies the name of a tool now
+  applies to it too, and `ai_tool_governor.tool_names` has the name of the tool
+  in place of `custom`.
+- Conversations with an MCP server that offers a denied tool: a turn that replays
+  the list is refused in `mode: enforce`.
+- `ai_transcript_audit`: a request that replays a long list can exceed the limit
+  of 64 names, and its record then has `tool_names_truncated`.
+
+**What to do.** Run the policy with `mode: dry_run` first and read
+`ai_tool_governor.tool_names`. Add keys or globs for the tools in namespaces, for
+the provider types, and for the built-in tools that your clients may use. Let
+clients set `allowed_tools` on their `mcp` entries, so that a server's list has
+only the tools that the policy admits.
 
 ### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
 

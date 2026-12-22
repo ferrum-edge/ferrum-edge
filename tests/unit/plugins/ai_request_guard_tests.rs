@@ -851,10 +851,11 @@ async fn default_max_tokens_model_less_inference_config_capped_in_auto_mode() {
 }
 
 #[tokio::test]
-async fn default_max_tokens_chat_body_with_responses_marker_uses_max_tokens() {
+async fn default_max_tokens_chat_body_with_responses_marker_gets_both_caps() {
     // #1950 round-4 P1: a Chat body (`messages`) that also carries a Responses
-    // marker (`input`) must be capped via `max_tokens` — the field the chat
-    // upstream reads — not `max_output_tokens`, which it ignores.
+    // marker (`input`) must be capped via `max_tokens`, the field the chat
+    // upstream reads. A Responses upstream may read the same body, so it gets
+    // `max_output_tokens` as well.
     let plugin = AiRequestGuard::new(&json!({"default_max_tokens": 256})).unwrap();
     let body = serde_json::to_vec(&json!({
         "model": "gpt-4",
@@ -868,9 +869,9 @@ async fn default_max_tokens_chat_body_with_responses_marker_uses_max_tokens() {
         modified["max_tokens"], 256,
         "chat body must be capped via max_tokens"
     );
-    assert!(
-        modified.get("max_output_tokens").is_none(),
-        "must not route the cap to max_output_tokens the chat upstream ignores"
+    assert_eq!(
+        modified["max_output_tokens"], 256,
+        "a Responses upstream must find its own cap"
     );
 }
 
@@ -4057,6 +4058,41 @@ async fn assert_counted_prompt_characters(body: &serde_json::Value, expected: u6
     }
 }
 
+/// The schema of the answer and the template arguments reach the model, so their
+/// string values count, as in a tool definition. A plain format adds nothing.
+#[tokio::test]
+async fn answer_schemas_and_template_arguments_count_toward_prompt_characters() {
+    let chat = |name: &str, value: serde_json::Value| {
+        let mut body = json!({"messages": [{"role": "user", "content": "hi"}]});
+        body[name] = value;
+        body
+    };
+    let schema = json!({"type": "object", "properties": {"x": {"enum": ["\u{e9}1", 3]}}});
+    for (label, body, expected) in [
+        (
+            "response_format",
+            chat(
+                "response_format",
+                json!({"type": "json_schema", "json_schema": {"name": "ab", "schema": schema}}),
+            ),
+            // hi, json_schema, ab, object, and two characters of the enum.
+            2 + 11 + 2 + 6 + 2,
+        ),
+        ("format", chat("format", schema.clone()), 2 + 6 + 2),
+        ("plain format", chat("format", json!("json")), 2),
+        (
+            "chat_template_kwargs",
+            chat(
+                "chat_template_kwargs",
+                json!({"documents": [{"text": "abc"}], "limit": 3, "persona": "de"}),
+            ),
+            2 + 3 + 2,
+        ),
+    ] {
+        assert_counted_prompt_characters(&body, expected, label).await;
+    }
+}
+
 /// Canonical Bedrock Converse tool-use arguments are model-visible input, so
 /// they count toward `max_prompt_characters`. The Converse `ContentBlock` union
 /// spells the call as an untyped `{"toolUse": {...}}` member rather than the
@@ -4676,6 +4712,67 @@ async fn final_hook_rejects_duplicate_members_introduced_by_a_later_transform() 
     assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
 }
 
+/// Some backends accept a member name in another letter case, so such a body is
+/// as ambiguous as one with a duplicate name.
+#[tokio::test]
+async fn member_names_in_another_letter_case_are_rejected_before_policy_evaluation() {
+    let plugin = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "max_tokens_limit": 4096
+    }))
+    .unwrap();
+    for raw in [
+        r#"{"model":"gpt-4o-mini","Model":"o3","messages":[]}"#,
+        r#"{"Model":"o3","messages":[]}"#,
+        r#"{"model":"gpt-4o-mini","messages":[],"Max_Tokens":64000}"#,
+        r#"{"model":"gpt-4o-mini","messages":[],"options":{"Num_Predict":64000}}"#,
+        // U+212A folds to `k`.
+        r#"{"model":"gpt-4o-mini","messages":[],"max_to\u212aens":64000}"#,
+    ] {
+        let (mut ctx, mut headers) = make_raw_post_ctx(raw, Some("application/json"));
+        assert_reject_error(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+        assert_eq!(decision(&ctx), (Some("reject"), Some("uninspectable_body")));
+
+        // A later transform may have introduced the name.
+        let mut ctx = admitted_final_ctx(&plugin);
+        let headers = make_post_headers();
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, raw.as_bytes())
+            .await;
+        assert_reject_error(result, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+
+        // A gRPC message is read by the same names.
+        let mut ctx = admitted_final_ctx(&plugin);
+        let result = plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &grpc_json_headers(),
+                &grpc_frames(&[raw.as_bytes()]),
+            )
+            .await;
+        assert_reject_error(result, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+    }
+
+    let plugin = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let (mut ctx, mut headers) = make_raw_post_ctx(
+        r#"{"model":"gpt-4o-mini","Messages":[]}"#,
+        Some("application/json"),
+    );
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
+}
+
 // SOL-1 / MUSE-2: every numeric spelling of a cap is evaluated by value, and an
 // unreadable cap fails closed instead of reading as "no cap".
 
@@ -5144,6 +5241,49 @@ async fn message_batch_limits_apply_per_entry_and_require_params() {
     ]));
     let mut headers = make_post_headers();
     assert_continue(strict.before_proxy(&mut ctx, &mut headers).await);
+}
+
+#[tokio::test]
+async fn gemini_batch_entries_are_validated_and_clamped_individually() {
+    let batch = |member: &str, caps: [u64; 2]| {
+        let requests: Vec<serde_json::Value> = caps
+            .into_iter()
+            .map(|cap| {
+                json!({"request": {
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "generationConfig": {"maxOutputTokens": cap}
+                }})
+            })
+            .collect();
+        json!({"batch": {
+            "displayName": "nightly",
+            (member): {"requests": {"requests": requests}}
+        }})
+    };
+    let reject = AiRequestGuard::new(&json!({"max_tokens_limit": 100})).unwrap();
+    let clamp = AiRequestGuard::new(&json!({
+        "max_tokens_limit": 100,
+        "enforce_max_tokens": "clamp"
+    }))
+    .unwrap();
+    for member in ["input_config", "inputConfig"] {
+        let mut ctx = make_post_ctx(&batch(member, [50, 60]));
+        let mut headers = make_post_headers();
+        assert_continue(reject.before_proxy(&mut ctx, &mut headers).await);
+
+        let mut ctx = make_post_ctx(&batch(member, [50, 5000]));
+        let mut headers = make_post_headers();
+        assert_reject_error(
+            reject.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "max_tokens exceeds limit",
+        );
+
+        let mut ctx = make_post_ctx(&batch(member, [50, 5000]));
+        let mut headers = make_post_headers();
+        assert_continue(clamp.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(request_body_json(&ctx), batch(member, [50, 100]));
+    }
 }
 
 #[tokio::test]
@@ -5812,6 +5952,7 @@ fn review_config_additions_agree_with_the_published_component() {
     for config in [
         json!({"max_choices": 4}),
         json!({"supported_schema": "bedrock_converse", "default_max_tokens": 256}),
+        json!({"supported_schema": "ollama", "default_max_tokens": 256}),
     ] {
         assert!(AiRequestGuard::new(&config).is_ok(), "{config}");
         assert!(validator.is_valid(&config), "{config}");

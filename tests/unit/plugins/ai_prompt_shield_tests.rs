@@ -3629,23 +3629,36 @@ async fn test_content_mode_tool_result_blocks_inherit_the_message_role_filter() 
 }
 
 #[tokio::test]
-async fn test_content_mode_nested_block_extraction_is_bounded_to_one_level() {
-    // Tool-result extraction contributes each element's own string or `text`
-    // and never recurses, so a chained tool result cannot drive unbounded work
-    // — and a value hidden a second level down is deliberately not scanned in
-    // Content mode (`scan_fields: all` covers it).
-    let plugin = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
-    let mut ctx = make_post_ctx(&json!({
+async fn test_content_mode_reads_structured_tool_results_at_any_depth() {
+    // A structured tool result follows the tool's own schema, and the model
+    // reads every string in it. The walk is bounded by the JSON parser.
+    let mut deep = json!("123-45-6789");
+    for _ in 0..40 {
+        deep = json!({"nested": [deep]});
+    }
+    let body = json!({
         "messages": [{
             "role": "user",
             "content": [{"toolResult": {
                 "toolUseId": "tooluse_1",
-                "content": [{"json": {"nested": {"deeper": "123-45-6789"}}}]
+                "content": [{"json": deep}]
             }}]
         }]
-    }));
+    });
+
+    let plugin = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
+    let mut ctx = make_post_ctx(&body);
     let mut headers = make_post_headers();
-    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+
+    let redactor = AiPromptShield::new(&json!({"action": "redact", "patterns": ["ssn"]})).unwrap();
+    let raw = serde_json::to_vec(&body).unwrap();
+    let redacted = redactor
+        .transform_request_body(&raw, Some("application/json"), &make_transform_headers())
+        .await
+        .expect("a structured tool result carrying PII must be rewritten");
+    let redacted = String::from_utf8(redacted).unwrap();
+    assert!(!redacted.contains("123-45-6789"), "got {redacted}");
 }
 
 /// Everything the Content-mode detector walks, the Content-mode redactor must
@@ -3923,12 +3936,10 @@ async fn test_content_mode_tool_use_scan_is_scoped_to_the_arguments_object() {
 }
 
 #[tokio::test]
-async fn test_content_mode_tool_use_arguments_are_depth_bounded() {
-    // Arguments follow the tool's own JSON Schema, so the walk is the one
-    // shape here that descends. It stops at a fixed ceiling: a value nested
-    // past it is neither scanned nor rewritten, which keeps a hostile body
-    // from driving unbounded request-path work. Detection and redaction share
-    // the ceiling, so neither can report what the other did not do.
+async fn test_content_mode_reads_tool_use_arguments_at_any_depth() {
+    // Arguments follow the tool's own JSON Schema, so the walk descends. The
+    // JSON parser bounds the nesting; a lower ceiling here would leave the
+    // deepest values unread without saying so.
     let mut deep = json!("ssn 123-45-6789");
     for _ in 0..24 {
         deep = json!({"next": deep});
@@ -3941,21 +3952,17 @@ async fn test_content_mode_tool_use_arguments_are_depth_bounded() {
     let plugin = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
     let mut ctx = make_post_ctx(&body);
     let mut headers = make_post_headers();
-    let result = plugin.before_proxy(&mut ctx, &mut headers).await;
-    assert!(
-        matches!(result, PluginResult::Continue),
-        "arguments nested past the ceiling must not be scanned, got {result:?}"
-    );
+    assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
 
     let redactor = AiPromptShield::new(&json!({"action": "redact", "patterns": ["ssn"]})).unwrap();
     let raw = serde_json::to_vec(&body).unwrap();
-    assert!(
-        redactor
-            .transform_request_body(&raw, Some("application/json"), &make_transform_headers())
-            .await
-            .is_none(),
-        "redaction must visit exactly what detection visited"
-    );
+    let redacted = redactor
+        .transform_request_body(&raw, Some("application/json"), &make_transform_headers())
+        .await
+        .expect("redaction must visit exactly what detection visited");
+    let redacted = String::from_utf8(redacted).unwrap();
+    assert!(!redacted.contains("123-45-6789"), "got {redacted}");
+    assert!(redacted.contains("[REDACTED:ssn]"), "got {redacted}");
 }
 
 #[tokio::test]
@@ -4010,12 +4017,17 @@ async fn test_content_mode_cohere_document_excludes_accept_the_single_value_spel
 
 #[tokio::test]
 async fn test_content_mode_cohere_document_content_part_keeps_the_text_gate() {
-    // An entry carrying a `type` discriminator is a content part, not a
+    // An entry with a `type` and a nested payload is a content part, not a
     // document map, so it keeps the ordinary text-part gate: a text part is
     // scanned and a non-text one is not, instead of every sibling string in
     // the part being read as document prose.
     let text_part = json!({"documents": [{"type": "text", "text": "ssn 123-45-6789"}]});
-    let image_part = json!({"documents": [{"type": "image_url", "url": "ssn 123-45-6789"}]});
+    let image_part = json!({"documents": [{
+        "type": "image_url",
+        "image_url": {"url": "ssn 123-45-6789"}
+    }]});
+    // A flat map with a member called `type` is still a document.
+    let typed_map = json!({"documents": [{"type": "memo", "snippet": "ssn 123-45-6789"}]});
 
     let plugin = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
     let mut ctx = make_post_ctx(&text_part);
@@ -4026,6 +4038,14 @@ async fn test_content_mode_cohere_document_content_part_keeps_the_text_gate() {
         "a text content part must still be scanned, got {scanned:?}"
     );
 
+    let mut ctx = make_post_ctx(&typed_map);
+    let mut headers = make_post_headers();
+    let scanned = plugin.before_proxy(&mut ctx, &mut headers).await;
+    assert!(
+        matches!(scanned, PluginResult::Reject { .. }),
+        "a document map with a `type` member must be scanned, got {scanned:?}"
+    );
+
     let mut ctx = make_post_ctx(&image_part);
     let mut headers = make_post_headers();
     let skipped = plugin.before_proxy(&mut ctx, &mut headers).await;
@@ -4033,6 +4053,66 @@ async fn test_content_mode_cohere_document_content_part_keeps_the_text_gate() {
         matches!(skipped, PluginResult::Continue),
         "a non-text content part must stay outside Content mode, got {skipped:?}"
     );
+}
+
+// ─── Batch envelopes ────────────────────────────────────────────────────
+
+fn anthropic_batch(second_content: &str) -> serde_json::Value {
+    json!({"requests": [
+        {"custom_id": "first", "params": {
+            "model": "batch-model",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": "hello"}]
+        }},
+        {"custom_id": "second", "params": {
+            "model": "batch-model",
+            "max_tokens": 64,
+            "messages": [{"role": "user", "content": second_content}]
+        }}
+    ]})
+}
+
+#[tokio::test]
+async fn test_content_mode_reads_every_request_of_a_batch() {
+    let plugin = AiPromptShield::new(&json!({"patterns": ["ssn"]})).unwrap();
+
+    let mut ctx = make_post_ctx(&anthropic_batch("ssn 123-45-6789"));
+    let mut headers = make_post_headers();
+    assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+
+    let mut ctx = make_post_ctx(&anthropic_batch("nothing to see"));
+    let mut headers = make_post_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+}
+
+#[tokio::test]
+async fn test_redact_mode_rewrites_only_the_affected_request_of_a_batch() {
+    let plugin = AiPromptShield::new(&json!({"action": "redact", "patterns": ["ssn"]})).unwrap();
+    let mut expected = anthropic_batch("");
+    expected["requests"][1]["params"]["messages"][0]["content"] =
+        json!("ssn [REDACTED:ssn] on file");
+
+    let raw = serde_json::to_vec(&anthropic_batch("ssn 123-45-6789 on file")).unwrap();
+    let redacted = plugin
+        .transform_request_body(&raw, Some("application/json"), &make_transform_headers())
+        .await
+        .expect("the second request carries PII");
+    let redacted: serde_json::Value = serde_json::from_slice(&redacted).unwrap();
+    assert_eq!(redacted, expected);
+}
+
+#[tokio::test]
+async fn test_content_mode_batch_requests_honor_exclude_roles() {
+    let plugin = AiPromptShield::new(&json!({
+        "patterns": ["ssn"],
+        "exclude_roles": ["system"]
+    }))
+    .unwrap();
+    let mut body = anthropic_batch("nothing to see");
+    body["requests"][1]["params"]["system"] = json!("operator sample 123-45-6789");
+    let mut ctx = make_post_ctx(&body);
+    let mut headers = make_post_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
 }
 
 // ─── Closed nested configuration ────────────────────────────────────────
@@ -5840,6 +5920,33 @@ async fn mcp_arguments_mode_refuses_duplicate_member_names() {
 }
 
 #[tokio::test]
+async fn mcp_arguments_mode_refuses_call_members_in_another_letter_case() {
+    let plugin = mcp_shield("reject");
+    for body in [
+        r#"{"jsonrpc":"2.0","id":5,"Method":"tools/call","params":{"name":"a","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"a","Arguments":{}}}"#,
+        r#"[{"jsonrpc":"2.0","id":5,"method":"tools/call","Params":{"name":"a"}}]"#,
+    ] {
+        let mut ctx = make_post_ctx_with_raw_body(body);
+        let mut headers = make_post_headers();
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+        assert_eq!(
+            shield_metadata(&ctx, "ai_shield_rejected"),
+            Some("ambiguous_json"),
+            "{body}"
+        );
+    }
+    // The names of the arguments belong to the tool.
+    let body = mcp_tool_call(6, json!({"Name": "x", "Method": "y"}));
+    let mut ctx = make_post_ctx(&body);
+    assert_continue(
+        plugin
+            .before_proxy(&mut ctx, &mut make_post_headers())
+            .await,
+    );
+}
+
+#[tokio::test]
 async fn mcp_arguments_mode_redacts_arguments_in_place() {
     let plugin = mcp_shield("redact");
     let body = mcp_tool_call(6, json!({"note": "mail alice@example.com", "count": 2}));
@@ -6935,6 +7042,65 @@ async fn content_and_all_modes_refuse_duplicate_member_names() {
         let mut headers = make_post_headers();
         assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     }
+}
+
+/// `content` mode reads exact member names, while some backends accept them in
+/// another letter case, so such a body is refused in both passes. `all` mode
+/// scans every string under whatever name it has.
+#[tokio::test]
+async fn content_mode_refuses_member_names_in_another_letter_case() {
+    let body = r#"{"model":"m","messages":[{"role":"user","Content":"hi"}]}"#;
+    let shield = |action: &str, mode: &str| {
+        AiPromptShield::new(&json!({
+            "action": action,
+            "scan_fields": mode,
+            "patterns": ["ssn"]
+        }))
+        .unwrap()
+    };
+    for action in ["reject", "redact"] {
+        let plugin = shield(action, "content");
+        let mut before = make_post_ctx_with_raw_body(body);
+        let mut last = make_post_ctx_with_raw_body(body);
+        let mut headers = make_post_headers();
+        let refused = plugin.before_proxy(&mut before, &mut headers).await;
+        assert!(
+            matches!(&refused, PluginResult::Reject { body, .. }
+                if body.contains("spells a member name in another letter case")),
+            "{refused:?}"
+        );
+        assert_reject(refused, Some(400));
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut last, &headers, body.as_bytes())
+                .await,
+            Some(400),
+        );
+        for ctx in [&before, &last] {
+            assert_eq!(
+                shield_metadata(ctx, "ai_shield_rejected"),
+                Some("ambiguous_json"),
+                "{action}"
+            );
+        }
+    }
+
+    let mut ctx = make_post_ctx_with_raw_body(body);
+    let mut headers = make_post_headers();
+    let warn = shield("warn", "content");
+    assert_continue(warn.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(
+        shield_metadata(&ctx, "ai_shield_warnings"),
+        Some("ambiguous_json")
+    );
+
+    let all = shield("reject", "all");
+    let mut ctx = make_post_ctx_with_raw_body(body);
+    assert_continue(all.before_proxy(&mut ctx, &mut headers).await);
+    let pii = body.replace("hi", "SSN 123-45-6789");
+    let mut ctx = make_post_ctx_with_raw_body(&pii);
+    assert_reject(all.before_proxy(&mut ctx, &mut headers).await, Some(400));
+    assert_eq!(shield_metadata(&ctx, "ai_shield_rejected"), Some("ssn"));
 }
 
 /// A deferred compressed body is first readable in the final hook, so the

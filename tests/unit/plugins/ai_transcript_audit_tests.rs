@@ -872,6 +872,97 @@ async fn ai_request_sets_candidate_metadata() {
 }
 
 #[tokio::test]
+async fn batches_and_completions_without_a_prompt_are_candidates() {
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink("https://audit.example.com/x", json!({})),
+        loopback_http_client(),
+    )
+    .unwrap();
+    let request = json!({"messages": [{"role": "user", "content": "SSN 123-45-6789"}]});
+    for (body, candidate) in [
+        (
+            json!({"requests": [{"custom_id": "a", "params": request}]}),
+            "true",
+        ),
+        (
+            json!({"batch": {"input_config": {"requests": {"requests": [{"request": request}]}}}}),
+            "true",
+        ),
+        // An unrelated list of the same name is not a batch.
+        (json!({"requests": [{"id": 1}]}), "false"),
+        // A completion request may carry its text beside the prompt only.
+        (
+            json!({"input_prefix": "SSN 123-45-6789", "input_suffix": ""}),
+            "true",
+        ),
+        (json!({"suffix": "SSN 123-45-6789"}), "false"),
+    ] {
+        let mut ctx = make_ctx();
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &json_headers(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        assert_eq!(
+            ctx.metadata
+                .get("ai_transcript_audit.candidate")
+                .map(String::as_str),
+            Some(candidate),
+            "{body}"
+        );
+        for value in ctx.metadata.values() {
+            assert!(!value.contains("123-45-6789"), "{value}");
+        }
+    }
+}
+
+/// Some backends accept a member name in another letter case, so such a request
+/// is recorded too.
+#[tokio::test]
+async fn requests_with_member_names_in_another_letter_case_are_candidates() {
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink("https://audit.example.com/x", json!({})),
+        loopback_http_client(),
+    )
+    .unwrap();
+    for (body, candidate, streamed) in [
+        (json!({"model": "m", "Messages": []}), "true", false),
+        (
+            json!({"Prompt": "SSN 123-45-6789", "Stream": true}),
+            "true",
+            true,
+        ),
+        (json!({"messages": [], "Stream": true}), "true", true),
+        (json!({"OrderId": 42, "User": "a"}), "false", false),
+    ] {
+        let mut ctx = make_ctx();
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &json_headers(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        let metadata = |key: &str| ctx.metadata.get(key).map(String::as_str);
+        assert_eq!(
+            metadata("ai_transcript_audit.candidate"),
+            Some(candidate),
+            "{body}"
+        );
+        assert_eq!(
+            metadata("ai_transcript_audit.stream_request") == Some("true"),
+            streamed,
+            "{body}"
+        );
+        for value in ctx.metadata.values() {
+            assert!(!value.contains("123-45-6789"), "{value}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn non_ai_json_is_not_a_candidate() {
     let plugin = AiTranscriptAudit::new(
         &config_with_sink("https://audit.example.com/x", json!({})),
@@ -4250,6 +4341,62 @@ async fn tool_names_extracted_from_tools_and_functions() {
         .collect();
     assert!(names.contains(&"get_weather"), "{names:?}");
     assert!(names.contains(&"legacy_fn"), "{names:?}");
+}
+
+/// The record names the tools of every definition shape, also those that an
+/// earlier turn added.
+#[tokio::test]
+async fn tool_names_cover_every_definition_shape() {
+    let request = json!({
+        "model": "gpt-5",
+        "messages": [{"role": "user", "content": "hi"}],
+        "tools": [
+            {"type": "function", "function": {"name": "chat_fn"}, "name": "flat_fn"},
+            {"type": "custom", "custom": {"name": "custom_fn"}},
+            {"type": "namespace", "name": "crm", "tools": [{"type": "function", "name": "nested_fn"}]},
+            {"functionDeclarations": [{"name": "gemini_fn"}]},
+            {"type": "code_interpreter"}
+        ],
+        "toolConfig": {"tools": [{"toolSpec": {"name": "bedrock_fn"}}]},
+        "input": [{"type": "mcp_list_tools", "tools": [{"name": "listed_fn"}, {"name": "chat_fn"}]}]
+    });
+    let batch = json!({"requests": [
+        {"custom_id": "a", "params": {"messages": [], "tools": [{"name": "first_fn"}]}},
+        {"custom_id": "b", "params": {"messages": [], "tools": [{"name": "second_fn"}]}}
+    ]});
+    let all = json!([
+        "bedrock_fn",
+        "chat_fn",
+        "crm",
+        "custom_fn",
+        "flat_fn",
+        "gemini_fn",
+        "listed_fn",
+        "nested_fn"
+    ]);
+    for (body, expected) in [(request, all), (batch, json!(["first_fn", "second_fn"]))] {
+        let server = mock_sink().await;
+        let endpoint = format!("{}/ingest", server.uri());
+        let plugin = AiTranscriptAudit::new(
+            &config_with_sink(&endpoint, json!({})),
+            loopback_http_client(),
+        )
+        .unwrap();
+        plugin.start_background_tasks().expect("live start");
+        plugin.commit_background_tasks();
+        let mut ctx = make_ctx();
+        let headers = json_headers();
+        let body = body.to_string();
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, body.as_bytes())
+            .await;
+        plugin
+            .capture_final_response_body(&mut ctx, 200, &headers, br#"{"ok":true}"#)
+            .await;
+        let records = wait_for_records(&server).await;
+        assert_eq!(records.len(), 1);
+        assert_eq!(records[0]["tool_names"], expected, "{body}");
+    }
 }
 
 #[tokio::test]
@@ -13708,6 +13855,34 @@ async fn mcp_audit_records_tool_calls_the_whole_document_parse_refuses() {
             assert!(call.get("arguments").is_none(), "arguments are opt-in");
         }
     }
+}
+
+/// A call that only a server without regard to letter case executes is recorded
+/// as an MCP exchange whose calls could not be read.
+#[tokio::test]
+async fn mcp_audit_records_calls_with_member_names_in_another_letter_case() {
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 76,
+        "Method": "tools/call",
+        "params": {"name": "crm.lookup", "arguments": {"e": "alice@example.com"}}
+    });
+    let mut ctx = mcp_ctx(&call);
+    let records = mcp_roundtrip(
+        json!({}),
+        &mut ctx,
+        call.to_string().as_bytes(),
+        &json!({"jsonrpc": "2.0", "id": 76, "result": {"isError": false}}),
+    )
+    .await;
+    assert_eq!(records.len(), 1, "{records:#?}");
+    let mcp = &records[0]["mcp"];
+    assert_eq!(mcp["batch"], json!(false), "{records:#?}");
+    assert_eq!(mcp["calls"], json!([]), "{mcp}");
+    assert!(
+        !records[0].to_string().contains("alice@example.com"),
+        "{records:#?}"
+    );
 }
 
 #[tokio::test]

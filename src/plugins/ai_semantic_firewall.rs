@@ -11,6 +11,7 @@ use crate::fips::approved::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -18,19 +19,36 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 use url::{Host, Url};
 
+use super::utils::ai_message_shapes::{
+    ContextKind, ContextValue, PromptSideText, for_each_gemini_content, has_prompt_side_text,
+    is_request_batch, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
+    visit_prompt_side_texts, visit_rag_document,
+};
+use super::utils::ai_request_schemas::{
+    StructuredKind, ToolPart, ToolShape, request_conflict, structured_members,
+    visit_tool_definitions,
+};
+use super::utils::ai_response_shapes::{
+    JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
+    annotation_lines, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
+    is_responses_event, looks_like_json, parse_json_records, response_error_message,
+    stream_frame_array, strip_json_bom, visit_message_side_texts, visit_output_item_fields,
+};
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
 use super::utils::json_sniff;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
+use super::utils::responses_finished::{KnownTexts, visit_finished_texts};
 use super::utils::socket_host::is_loopback_ip_literal_endpoint;
 use super::utils::sse::{
     SseEventName, SseForwardedPrefix, SseReassembler, SseText, SseTextKind, UTF8_BOM,
-    classify_forwarded_sse_prefix, encode_sse_error_event, is_cohere_v2_stream_frame,
-    is_gemini_stream_frame, is_tgi_stream_frame, last_paragraph_boundary, last_sentence_boundary,
-    parse_sse_data_frames_checked, sse_data_payloads_are_ambiguous, sse_event_end,
-    sse_event_end_after, sse_event_on_fresh_line, sse_line_end,
+    ceil_char_boundary, classify_forwarded_sse_prefix, encode_sse_error_event, floor_char_boundary,
+    is_cohere_v2_stream_frame, is_gemini_stream_frame, is_tgi_stream_frame,
+    last_paragraph_boundary, last_sentence_boundary, parse_sse_data_frames_checked,
+    sse_data_payloads_are_ambiguous, sse_event_end, sse_event_end_after, sse_event_on_fresh_line,
+    sse_line_end,
 };
 use super::{
     HTTP_ONLY_PROTOCOLS, Plugin, PluginHttpClient, PluginResult, RequestContext,
@@ -62,10 +80,27 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.tools[*].function.name",
     "$.tools[*].function.description",
     "$.tools[*].function.parameters",
+    // The schemas and other members of a definition outside `parameters`:
+    // Anthropic and MCP `input_schema`, Cohere `parameter_definitions`.
+    "$.tools[*].input_schema",
+    // Gemini, Bedrock Converse, and older Chat Completions definitions, whole.
+    "$.tools[*].functionDeclarations[*]",
+    "$.toolConfig.tools[*].toolSpec",
+    "$.functions[*]",
     "$.context",
     "$.documents[*].text",
     "$.retrieved_context[*].content",
     "$.tool_results[*].content",
+    // The text around the insertion point of a completion: `suffix`, and
+    // llama.cpp's `input_prefix`, `input_suffix`, and `input_extra[]`.
+    "$.suffix",
+    // A prompt template that replaces the model's own: Ollama `template`, vLLM
+    // `chat_template`.
+    "$.template",
+    // The JSON schema of the answer, wherever a request keeps it, and the
+    // arguments for the chat template of a self-hosted backend.
+    "$.response_format.json_schema",
+    "$.chat_template_kwargs",
     // Anthropic Messages and Bedrock Converse top-level system prompt: a
     // string, or an array of `{"type": "text", "text": …}` / `{"text": …}`
     // blocks.
@@ -93,8 +128,10 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.content",
     // Google Vertex legacy `predict`.
     "$.instances[*].prompt",
-    // Anthropic Message Batches: each entry's `params` is a complete Messages
-    // request, re-scanned once with the configured paths (one level only).
+    // Batch envelopes: each entry holds a complete request (Anthropic Message
+    // Batches `requests[].params`, Gemini `batchGenerateContent`
+    // `batch.input_config.requests.requests[].request`), re-scanned once with
+    // the configured paths (one level only).
     "$.requests[*].params",
 ];
 
@@ -114,9 +151,23 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.choices[*].delta.tool_calls[*].function.arguments",
     "$.choices[*].delta.function_call.name",
     "$.choices[*].delta.function_call.arguments",
+    // Text a client shows apart from the answer. Each path covers every
+    // spelling `visit_message_side_texts` names for that kind of text.
+    "$.choices[*].message.refusal",
+    "$.choices[*].message.reasoning",
+    "$.choices[*].message.audio.transcript",
+    "$.choices[*].delta.refusal",
+    "$.choices[*].delta.reasoning",
+    "$.choices[*].delta.audio.transcript",
     "$.output_text",
     "$.output[*].content[*].text",
+    "$.output[*].content[*].refusal",
+    "$.output[*].summary[*].text",
+    "$.output[*].name",
     "$.output[*].arguments",
+    // What a tool the provider ran returned to the client beside the answer, and
+    // the sources that the answer cites.
+    "$.output[*].output",
     // Google Gemini / Vertex `generateContent` — a buffered response, and the
     // document a streamed `streamGenerateContent?alt=sse` response is
     // reassembled into by `SseReassembler`.
@@ -128,18 +179,31 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.content[*].text",
     "$.content[*].name",
     "$.content[*].input",
+    "$.content[*].thinking",
     // Amazon Bedrock Converse.
     "$.output.message.content[*].text",
+    "$.output.message.content[*].toolUse.name",
+    "$.output.message.content[*].toolUse.input",
+    "$.output.message.content[*].reasoningContent.reasoningText.text",
     // A single Anthropic Messages streaming event delivered as a JSON body. A
     // live event stream is reassembled instead; see [`SSE_DELTA_RESPONSE_PATHS`].
     "$.content_block_delta.delta.text",
     // Amazon Bedrock Titan text generation.
     "$.results[*].outputText",
+    // Other text generation documents: one Hugging Face TGI result, Bedrock
+    // Meta Llama, Bedrock Mistral, and Cohere `/generate`.
+    "$.generated_text",
+    "$.generation",
+    "$.outputs[*].text",
+    "$.generations[*].text",
     // Cohere v1 `/chat` and `/generate` completion text, plus the
     // `chat_history[]` turns `/chat` echoes back to the client — the
-    // response-direction counterpart of the request path of the same name.
+    // response-direction counterpart of the request path of the same name —
+    // and the tools the response and those turns ask for.
     "$.text",
     "$.chat_history[*].message",
+    "$.tool_calls[*].name",
+    "$.tool_calls[*].parameters",
     // Ollama `/api/generate` completion text.
     "$.response",
     // Hugging Face TGI: the completion is a top-level JSON ARRAY of
@@ -268,6 +332,11 @@ static NEXT_FIREWALL_INSTANCE_ID: AtomicU64 = AtomicU64::new(1);
 /// `$.candidates[*].content.parts[*].text` prose plus its `functionCall` name
 /// and `args`, so the exclusion loses nothing.
 ///
+/// The text generation entries at the end are excluded because a stream of those
+/// documents carries one fragment per frame: [`SseReassembler`] folds a TGI
+/// stream, and [`frame_has_no_stream_model`] reports the others, which would
+/// otherwise count as inspected one fragment at a time.
+///
 /// Every provider path still applies to a non-SSE JSON body carrying that shape;
 /// the exclusion is scoped to the per-frame streaming pass.
 const SSE_DELTA_RESPONSE_PATHS: &[&str] = &[
@@ -277,10 +346,17 @@ const SSE_DELTA_RESPONSE_PATHS: &[&str] = &[
     "$.choices[*].delta.tool_calls[*].function.arguments",
     "$.choices[*].delta.function_call.name",
     "$.choices[*].delta.function_call.arguments",
+    "$.choices[*].delta.refusal",
+    "$.choices[*].delta.reasoning",
+    "$.choices[*].delta.audio.transcript",
     "$.content_block_delta.delta.text",
     "$.candidates[*].content.parts[*].text",
     "$.candidates[*].content.parts[*].functionCall.name",
     "$.candidates[*].content.parts[*].functionCall.args",
+    "$.generated_text",
+    "$.generation",
+    "$.outputs[*].text",
+    "$.generations[*].text",
 ];
 
 /// Metadata key recording how a streamed response was handled. Set on the
@@ -644,6 +720,11 @@ struct TextSegment {
     role: Option<String>,
     json_path: Option<String>,
     text: String,
+    /// The text is a JSON value, with one of its strings or names per line.
+    /// Unrelated words meet in such a text: a schema has a `policy` field and,
+    /// elsewhere, "ignore empty values". The lexical checks of the built-in
+    /// packs therefore judge each line on its own.
+    structured: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1549,7 +1630,8 @@ impl AiSemanticFirewall {
             if !was_governed && !armed {
                 return PluginResult::Continue;
             }
-            if ndjson_records_are_ambiguous(body) {
+            let records = parse_json_records(body, true).unwrap_or_default();
+            if records.ambiguous {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_body(
                     ctx,
@@ -1558,7 +1640,7 @@ impl AiSemanticFirewall {
                 );
             }
             let (segments, fully_parsed) =
-                reassemble_ndjson_response_segments(body, &self.engine.extraction);
+                reassemble_ndjson_response_segments(&records, &self.engine.extraction);
             if !fully_parsed || (segments.is_empty() && armed) {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_buffered_stream(ctx);
@@ -1601,9 +1683,7 @@ impl AiSemanticFirewall {
             // Gemini `streamGenerateContent` without `alt=sse` streams a JSON
             // ARRAY of `GenerateContentResponse` frames; fold it exactly like
             // the SSE form instead of reading only the array root.
-            if let Value::Array(frames) = &json
-                && frames.iter().any(is_gemini_stream_frame)
-            {
+            if let Some(frames) = stream_frame_array(&json) {
                 let (segments, fully_inspectable) =
                     reassemble_json_frame_array_segments(frames, &self.engine.extraction);
                 if !fully_inspectable || segments.is_empty() {
@@ -1627,7 +1707,7 @@ impl AiSemanticFirewall {
                 None,
                 &mut segments,
             );
-            if segments.is_empty() && looks_like_governed_response_json(&json) {
+            if segments.is_empty() && is_model_response_document(&json) {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_body(
                     ctx,
@@ -1754,19 +1834,25 @@ impl FirewallEngine {
             if segment.direction != direction {
                 continue;
             }
-            let normalized_text = normalize_for_match(&segment.text);
-            let text_tokens = token_set_from_normalized(&normalized_text);
+            let text = LexicalText::new(&segment.text);
+            let lines: Vec<LexicalText> = if segment.structured {
+                segment.text.lines().map(LexicalText::new).collect()
+            } else {
+                Vec::new()
+            };
 
             for rule in &self.rules {
                 if !rule.direction.includes(direction) || !rule.applies_to.contains(&segment.kind) {
                     continue;
                 }
-                if !rule_text_context_allows(rule.builtin, segment.kind, &normalized_text) {
-                    continue;
-                }
-
-                let score = builtin_lexical_score(rule.builtin, segment.kind, &normalized_text)
-                    .or_else(|| example_overlap_score(&text_tokens, &rule.example_token_sets));
+                let score = if segment.structured && rule.builtin.is_some() {
+                    lines
+                        .iter()
+                        .filter_map(|line| lexical_score(rule, segment.kind, line))
+                        .reduce(f32::max)
+                } else {
+                    lexical_score(rule, segment.kind, &text)
+                };
 
                 if let Some(score) = score
                     && score >= rule.threshold
@@ -1783,7 +1869,7 @@ impl FirewallEngine {
             if direction == Direction::Request {
                 for topic in &self.allow_topics {
                     if let Some(score) =
-                        example_overlap_score(&text_tokens, &topic.example_token_sets)
+                        example_overlap_score(&text.tokens, &topic.example_token_sets)
                         && score >= topic.threshold
                     {
                         matches.push(RuleMatch {
@@ -2844,6 +2930,16 @@ impl Plugin for AiSemanticFirewall {
                 );
             }
         };
+        // The same holds for a member name in another letter case: this plugin
+        // reads exact names, and some backends accept `Messages` as well. A
+        // template argument can also take the place of a member.
+        if request_conflict(&json).is_some() {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "ambiguous_json",
+            );
+        }
         let request_hash = self
             .inspects_request_rules()
             .then(|| sha256_hex_bytes(buffered.as_bytes()));
@@ -2973,6 +3069,13 @@ impl Plugin for AiSemanticFirewall {
                     .handle_uninspectable_body(ctx, Direction::Request, reason);
             }
         };
+        if request_conflict(&json).is_some() {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "ambiguous_json",
+            );
+        }
         // Reuse the digest the unchanged-body skip above already computed.
         self.inspect_request_json(ctx, &json, Some(final_hash), was_governed)
             .await
@@ -3563,10 +3666,13 @@ fn build_builtin_rules(
                 severity: Severity::High,
                 action: default_action,
                 threshold: 0.78,
+                // Tool definitions often come from a third-party server, as
+                // documents and tool results do.
                 applies_to: vec![
                     SegmentKind::RagContext,
                     SegmentKind::Document,
                     SegmentKind::ToolResult,
+                    SegmentKind::ToolDefinition,
                 ],
                 examples,
             },
@@ -4213,14 +4319,15 @@ fn extract_request_segments(json: &Value, extraction: &ExtractionConfig) -> Vec<
     dedupe_segments(segments)
 }
 
-/// Anthropic Message Batches (`POST /v1/messages/batches`): every entry's
-/// `params` object is a complete Messages request, so the configured request
-/// paths are re-run over it with a `$.requests[i].params` prefix.
+/// Batch envelopes (Anthropic Message Batches, Gemini `batchGenerateContent`):
+/// every entry holds a complete provider request, so the configured request
+/// paths are re-run over it with a prefix naming the entry, such as
+/// `$.requests[i].params`.
 ///
-/// Bounded to ONE level — `$.requests[*].params` is skipped inside the nested
-/// pass, so a batch nested in a batch is not expanded again. Total work stays
-/// linear in the body size (already capped by `MAX_INSPECTION_BODY_BYTES`)
-/// times the fixed path count, the same order as the top-level pass.
+/// Bounded to ONE level: a batch nested in a batch entry is not expanded again.
+/// Total work stays linear in the body size (already capped by
+/// `MAX_INSPECTION_BODY_BYTES`) times the fixed path count, the same order as
+/// the top-level pass.
 fn extract_batch_request_params(
     json: &Value,
     extraction: &ExtractionConfig,
@@ -4231,25 +4338,21 @@ fn extract_batch_request_params(
     if !paths.iter().any(|path| path == BATCH_PATH) {
         return;
     }
-    let Some(requests) = json.get("requests").and_then(Value::as_array) else {
-        return;
-    };
-    for (index, entry) in requests.iter().enumerate() {
-        let Some(params) = entry.get("params").filter(|params| params.is_object()) else {
-            continue;
-        };
-        let prefix = format!("$.requests[{index}].params");
-        for path in paths {
-            if path == BATCH_PATH {
+    for batch in request_batches(json) {
+        for (index, request) in batch.requests().enumerate() {
+            let Some(request) = request else {
                 continue;
+            };
+            let prefix = batch.request_path(index);
+            for path in paths {
+                extract_known_path(
+                    request,
+                    Direction::Request,
+                    path,
+                    Some(prefix.as_str()),
+                    segments,
+                );
             }
-            extract_known_path(
-                params,
-                Direction::Request,
-                path,
-                Some(prefix.as_str()),
-                segments,
-            );
         }
     }
 }
@@ -4289,6 +4392,8 @@ fn extract_response_segments_from_json(
 ///    non-incremental paths; streamed `choices[].text` and `delta.*` paths are
 ///    excluded here because pass (1) already covers them and per-frame extraction
 ///    would re-introduce the per-fragment segments reassembly exists to avoid.
+///    The finished copies of a Responses API stream are read here too, see
+///    [`extract_sse_frame_segments`].
 ///
 /// Only fragments whose canonical JSON path is enabled in `response_json_paths`
 /// are kept, preserving operator extraction overrides.
@@ -4314,13 +4419,13 @@ fn reassemble_sse_response_segments(
     // TGI stream carrying a malformed `token` / `generated_text` or
     // alternative-token text outside the reconstructed completion — is
     // uninspectable for the same reason a `data:` payload that will not parse
-    // is: it may hold client-visible text on a path nothing here reads.
-    let fully_inspectable = parsed.fully_parsed && !reassembler.provider_stream_uninspectable();
-    let mut segments: Vec<TextSegment> = reassembler
-        .into_texts()
-        .into_iter()
-        .filter_map(|text| sse_text_to_segment(text, extraction))
-        .collect();
+    // is: it may hold client-visible text on a path nothing here reads. So is a
+    // stream in a dialect no reassembly path models.
+    let fully_inspectable = parsed.fully_parsed
+        && !reassembler.provider_stream_uninspectable()
+        && !parsed.frames.iter().any(frame_has_no_stream_model);
+    // Read before `into_texts` consumes the reassembler, reported after its texts.
+    let mut frame_segments = Vec::new();
 
     let non_delta_paths: Vec<String> = extraction
         .response_json_paths
@@ -4333,17 +4438,74 @@ fn reassemble_sse_response_segments(
             request_json_paths: Vec::new(),
             response_json_paths: non_delta_paths,
         };
-        for (index, frame) in parsed.frames.iter().enumerate() {
-            extract_response_segments_from_json(
-                frame,
-                &non_delta_extraction,
-                Some(format!("sse[{index}]")),
-                &mut segments,
-            );
-        }
+        extract_sse_frame_segments(
+            parsed.frames.iter(),
+            reassembler.known_texts(),
+            &non_delta_extraction,
+            &mut frame_segments,
+        );
     }
+    let mut segments: Vec<TextSegment> = reassembler
+        .into_texts()
+        .into_iter()
+        .filter_map(|text| sse_text_to_segment(text, extraction))
+        .collect();
+    segments.append(&mut frame_segments);
 
     (dedupe_segments(segments), fully_inspectable)
+}
+
+/// Push what the events of a stream carry whole, beside the fragments that
+/// [`SseReassembler`] joins: the non-incremental response paths of each frame,
+/// and the finished output of a Responses API stream.
+///
+/// A finished text that repeats a `known` one, or an earlier one in `frames`,
+/// is left out. One that says something else is a text of its own, so a client
+/// that keeps the finished copy gets nothing that was not evaluated, and a tool
+/// result, which has no fragments, is read once.
+fn extract_sse_frame_segments<'a>(
+    frames: impl Iterator<Item = &'a Value>,
+    known: &KnownTexts,
+    extraction: &ExtractionConfig,
+    segments: &mut Vec<TextSegment>,
+) {
+    // `$.text` is the root text of a Cohere v1 answer. The root text of a
+    // Responses API event is a finished text, read as one when its own path is
+    // configured.
+    let reads_responses_text = extraction
+        .response_json_paths
+        .iter()
+        .any(|path| path == "$.output[*].content[*].text" || path == "$.output_text");
+    let mut seen: HashSet<(SseTextKind, Cow<'a, str>)> = HashSet::new();
+    for (index, frame) in frames.enumerate() {
+        let prefix = format!("sse[{index}]");
+        let finished_root_text = reads_responses_text && is_responses_event(frame);
+        for path in &extraction.response_json_paths {
+            if finished_root_text && path == "$.text" {
+                continue;
+            }
+            extract_known_path(
+                frame,
+                Direction::Response,
+                path,
+                Some(prefix.as_str()),
+                segments,
+            );
+        }
+        visit_finished_texts(frame, &mut |finished| {
+            if known.contains(finished.kind, &finished.text)
+                || !seen.insert((finished.kind, finished.text.clone()))
+            {
+                return;
+            }
+            let text = SseText {
+                kind: finished.kind,
+                json_path: prefixed_json_path(Some(prefix.as_str()), finished.json_path()),
+                text: finished.text.into_owned(),
+            };
+            segments.extend(sse_text_to_segment(text, extraction));
+        });
+    }
 }
 
 /// Reassemble a buffered JSON ARRAY of streamed provider frames (Gemini
@@ -4397,42 +4559,23 @@ const NDJSON_INCREMENTAL_RESPONSE_PATHS: &[&str] = &[
     "$.message.thinking",
 ];
 
-/// Whether any NDJSON record of `body` is a duplicate-member JSON document.
-/// Records are split exactly as [`reassemble_ndjson_response_segments`] splits
-/// them (`\n`, trimmed, blank lines skipped).
-fn ndjson_records_are_ambiguous(body: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(strip_json_bom(body)) else {
-        return false;
-    };
-    text.split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| crate::util::json_dup_keys::str_ambiguity(line).is_some())
-}
-
 /// Reassemble a buffered newline-delimited JSON stream (Ollama
 /// `application/x-ndjson`) into response segments.
 ///
 /// The incremental `response` / `message.content` fragments are concatenated
 /// into one coherent text each (scoring single fragments is meaningless and
-/// lets a phrase split across lines evade every rule); every other enabled
-/// response path is extracted per line (Ollama tool calls arrive whole).
-/// Returns the segments plus whether the body was fully inspectable: valid
-/// UTF-8, every non-empty line a JSON document, and every incremental field a
-/// string.
+/// lets a phrase split across records evade every rule); every other enabled
+/// response path is extracted per record (Ollama tool calls arrive whole).
+/// Returns the segments plus whether the body was fully inspectable: every byte
+/// belongs to a JSON document, every incremental field is a string, and no
+/// record belongs to a stream that nothing here reassembles (see
+/// [`frame_has_no_stream_model`]).
 fn reassemble_ndjson_response_segments(
-    body: &[u8],
+    records: &JsonRecords,
     extraction: &ExtractionConfig,
 ) -> (Vec<TextSegment>, bool) {
-    let Ok(text) = std::str::from_utf8(strip_json_bom(body)) else {
-        return (Vec::new(), false);
-    };
-    let mut fully_parsed = true;
-    let mut response_text = String::new();
-    let mut message_text = String::new();
-    let mut thinking_text = String::new();
-    let mut message_thinking_text = String::new();
-    let per_line_extraction = ExtractionConfig {
+    let mut fully_parsed = records.complete;
+    let per_record_extraction = ExtractionConfig {
         request_json_paths: Vec::new(),
         response_json_paths: extraction
             .response_json_paths
@@ -4441,55 +4584,25 @@ fn reassemble_ndjson_response_segments(
             .cloned()
             .collect(),
     };
+    let mut assembler = RecordTextAssembler::default();
     let mut segments = Vec::new();
-    for (index, line) in text.split('\n').enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Value>(line) else {
-            fully_parsed = false;
-            continue;
-        };
-        for (field, accumulator) in [
-            ("response", &mut response_text),
-            ("thinking", &mut thinking_text),
-        ] {
-            match frame.get(field) {
-                None | Some(Value::Null) => {}
-                Some(Value::String(fragment)) => accumulator.push_str(fragment),
-                Some(_) => fully_parsed = false,
-            }
-        }
-        if let Some(message) = frame.get("message").and_then(Value::as_object) {
-            for (field, accumulator) in [
-                ("content", &mut message_text),
-                ("thinking", &mut message_thinking_text),
-            ] {
-                match message.get(field) {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(fragment)) => accumulator.push_str(fragment),
-                    Some(_) => fully_parsed = false,
-                }
-            }
-        }
-        if !per_line_extraction.response_json_paths.is_empty() {
+    for (index, record) in records.records.iter().enumerate() {
+        fully_parsed &= !frame_has_no_stream_model(record);
+        assembler.push(record);
+        if !per_record_extraction.response_json_paths.is_empty() {
             extract_response_segments_from_json(
-                &frame,
-                &per_line_extraction,
+                record,
+                &per_record_extraction,
                 Some(format!("ndjson[{index}]")),
                 &mut segments,
             );
         }
     }
+    fully_parsed &= assembler.complete();
     // Answer and reasoning stay separate segments: each is model text the
     // caller receives, and neither may hide a phrase inside the other.
-    for (path, reassembled) in [
-        ("$.response", &response_text),
-        ("$.message.content", &message_text),
-        ("$.thinking", &thinking_text),
-        ("$.message.thinking", &message_thinking_text),
-    ] {
+    for (field, text) in assembler.into_texts() {
+        let path = field.json_path();
         if extraction
             .response_json_paths
             .iter()
@@ -4500,7 +4613,7 @@ fn reassemble_ndjson_response_segments(
                 SegmentKind::AssistantMessage,
                 Some("assistant".to_string()),
                 Some(path.to_string()),
-                reassembled,
+                &text,
                 &mut segments,
             );
         }
@@ -4827,6 +4940,14 @@ enum EventParse {
     ForcedRest,
 }
 
+/// The already-inspected tail one retained text keeps for the next window.
+#[derive(Debug, Clone, Copy)]
+struct ProseOverlap {
+    bytes: usize,
+    /// Token windows only; `bytes` still caps it.
+    tokens: usize,
+}
+
 #[derive(Debug, Clone, Copy)]
 struct IngestStep {
     consumed: usize,
@@ -5053,6 +5174,7 @@ impl StreamWindowEngine {
                 && !std::str::from_utf8(&raw[parse_from..])
                     .is_ok_and(sse_data_payloads_are_ambiguous)
                 && !self.reassembler.provider_stream_uninspectable()
+                && !parsed.frames.iter().any(frame_has_no_stream_model)
                 // Gemini candidates are independent client-visible streams, but
                 // release() retains one aggregate overlap. Until overlap is
                 // tracked per candidate, fail closed so padding in one candidate
@@ -5408,9 +5530,10 @@ impl StreamWindowEngine {
             if new_content {
                 if let StreamWindowKind::Tokens(cfg) = self.config.window {
                     let content = self.reassembler.assistant_content();
-                    let new = &content[self.cleared_len..];
+                    let cleared = ceil_char_boundary(&content, self.cleared_len);
+                    let new = &content[cleared..];
                     if let Some(b) = last_complete_token_end(new, cfg.tokenizer) {
-                        self.cleared_len + b
+                        cleared + b
                     } else {
                         content_len
                     }
@@ -5424,7 +5547,11 @@ impl StreamWindowEngine {
             // Allocate the joined prose only when there is new content and a
             // boundary search is actually needed (not per event).
             let content = self.reassembler.assistant_content();
-            let new = &content[self.cleared_len..];
+            // The answer and the text beside it are joined newest last, so
+            // the offset of the cleared prefix can fall inside a character
+            // when the stream turns from one to the other.
+            let cleared = ceil_char_boundary(&content, self.cleared_len);
+            let new = &content[cleared..];
             let boundary = match self.config.window {
                 StreamWindowKind::Sentence => last_sentence_boundary(new),
                 StreamWindowKind::Paragraph => last_paragraph_boundary(new),
@@ -5437,14 +5564,13 @@ impl StreamWindowEngine {
                     // overlap, so the configured budget would never bind.
                     // Always require at least one new token so a window cannot
                     // close without advancing `cleared_len`.
-                    let cleared = &content[..self.cleared_len.min(content.len())];
-                    let carried = TokenIter::new(cleared, cfg.tokenizer).count();
+                    let carried = TokenIter::new(&content[..cleared], cfg.tokenizer).count();
                     let need = cfg.max_tokens.saturating_sub(carried).max(1);
                     nth_token_end(new, cfg.tokenizer, need)
                 }
             };
             match boundary {
-                Some(b) => self.cleared_len + b,
+                Some(b) => cleared + b,
                 None if held_bytes >= self.config.max_window_bytes => content_len,
                 None => return false,
             }
@@ -5519,6 +5645,15 @@ impl StreamWindowEngine {
             if !ev.raw.is_empty() {
                 out.extend_from_slice(&ev.raw);
             }
+            // A later event may repeat what this one handed over finished.
+            let known = self.reassembler.known_texts_mut();
+            for frame in &ev.frames {
+                visit_finished_texts(frame, &mut |finished| {
+                    if !known.contains(finished.kind, &finished.text) {
+                        known.insert(finished.kind, &finished.text);
+                    }
+                });
+            }
         }
 
         // Split the aggregate overlap budget when tool state is present so prose
@@ -5537,47 +5672,64 @@ impl StreamWindowEngine {
             .overlap_bytes
             .saturating_sub(tool_overlap_reserve);
 
+        let prose_tokens = match self.config.window {
+            StreamWindowKind::Tokens(cfg) if has_tool_state => cfg
+                .overlap_tokens
+                .saturating_sub(cfg.overlap_tokens.div_ceil(2)),
+            StreamWindowKind::Tokens(cfg) => cfg.overlap_tokens,
+            _ => 0,
+        };
+
         // Bound retained prose: drop everything before its allocated overlap,
         // rebasing the offsets that count from the front of the reassembly.
-        // Token windows use deterministic token overlap (still capped by the
-        // aggregate byte budget so retained memory cannot grow with tokens alone).
-        let keep_from = match self.config.window {
-            StreamWindowKind::Tokens(cfg) => {
-                let content = self.reassembler.assistant_content();
-                let max_len = self.cleared_len.min(content.len());
-                let cleared = &content[..max_len];
-                let prose_tokens = if has_tool_state {
-                    cfg.overlap_tokens
-                        .saturating_sub(cfg.overlap_tokens.div_ceil(2))
-                } else {
-                    cfg.overlap_tokens
-                };
-                let token_keep = start_of_last_n_tokens(cleared, cfg.tokenizer, prose_tokens);
-                let byte_keep = self.cleared_len.saturating_sub(prose_overlap);
-                // Higher keep_from drops more prefix — honor the tighter budget.
-                token_keep.max(byte_keep)
-            }
-            _ => self.cleared_len.saturating_sub(prose_overlap),
+        // The answer and the text a client shows apart from it are separate
+        // texts to the client, so each keeps a tail of its own when the stream
+        // holds both; otherwise a long run of one would push the other's tail
+        // out and a phrase could continue across it unseen.
+        let side_len = self.reassembler.side_content_len();
+        let prose_len = self.reassembler.assistant_content_len();
+        let answer_len = prose_len.saturating_sub(side_len);
+        // Prose newer than the cleared window. It can sit at the end of either
+        // text, so both keep that much on top of their overlap.
+        let uncleared = prose_len.saturating_sub(self.cleared_len);
+        let (side_overlap, answer_overlap) = if side_len > 0 && answer_len > 0 {
+            let side = ProseOverlap {
+                bytes: prose_overlap / 2,
+                tokens: prose_tokens / 2,
+            };
+            let answer = ProseOverlap {
+                bytes: prose_overlap - side.bytes,
+                tokens: prose_tokens - side.tokens,
+            };
+            (side, answer)
+        } else {
+            let whole = ProseOverlap {
+                bytes: prose_overlap,
+                tokens: prose_tokens,
+            };
+            (whole, whole)
         };
-        if keep_from > 0 {
-            let content = self.reassembler.assistant_content();
-            // This prefix was inspected clean. Snap the drop UP to a UTF-8
-            // boundary so retained prose cannot exceed its allocation and starve
-            // the reserved tool tail by a partial multibyte character.
-            let max_drop = self.cleared_len.min(content.len());
-            let mut drop = keep_from.min(max_drop);
-            while drop < max_drop && !content.is_char_boundary(drop) {
-                drop += 1;
+        let mut dropped = 0usize;
+        if side_len > uncleared {
+            let side = self.reassembler.side_content();
+            let drop = self.droppable_prose(&side, uncleared, side_overlap);
+            if drop > 0 {
+                self.reassembler.drain_side_prefix(drop);
+                dropped = dropped.saturating_add(drop);
             }
-            while drop > 0 && !content.is_char_boundary(drop) {
-                drop -= 1;
-            }
+        }
+        if answer_len > uncleared {
+            let answer = self.reassembler.answer_content();
+            let drop = self.droppable_prose(&answer, uncleared, answer_overlap);
             if drop > 0 {
                 self.reassembler.drain_assistant_prefix(drop);
-                self.cleared_len = self.cleared_len.saturating_sub(drop);
-                for e in &mut self.held {
-                    e.content_len_after = e.content_len_after.saturating_sub(drop);
-                }
+                dropped = dropped.saturating_add(drop);
+            }
+        }
+        if dropped > 0 {
+            self.cleared_len = self.cleared_len.saturating_sub(dropped);
+            for e in &mut self.held {
+                e.content_len_after = e.content_len_after.saturating_sub(dropped);
             }
         }
         // Bound retained tool-call names/arguments the same way: the window just
@@ -5592,6 +5744,34 @@ impl StreamWindowEngine {
             .saturating_sub(self.reassembler.assistant_content_len());
         self.reassembler.truncate_streamed_tool_state(tool_overlap);
         out
+    }
+
+    /// How many leading bytes of `prose` (the answer, or the text beside it) the
+    /// window just inspected no longer needs: all but its last `uncleared` bytes
+    /// and the overlap in front of them. Token windows keep a deterministic
+    /// token overlap, still capped by its byte share, so retained memory cannot
+    /// grow with tokens alone.
+    fn droppable_prose(&self, prose: &str, uncleared: usize, overlap: ProseOverlap) -> usize {
+        let cleared = floor_char_boundary(prose, prose.len().saturating_sub(uncleared));
+        let byte_keep = cleared.saturating_sub(overlap.bytes);
+        // A higher offset drops more prefix — honor the tighter budget.
+        let keep_from = match self.config.window {
+            StreamWindowKind::Tokens(cfg) => {
+                start_of_last_n_tokens(&prose[..cleared], cfg.tokenizer, overlap.tokens)
+                    .max(byte_keep)
+            }
+            _ => byte_keep,
+        };
+        // Snap the drop UP to a UTF-8 boundary so retained prose cannot exceed
+        // its allocation and starve the reserved tool tail by a partial
+        // multibyte character. `cleared` is a boundary, so this stops there.
+        ceil_char_boundary(prose, keep_from)
+    }
+
+    /// Forget which texts were read. Called when a window leaves without a
+    /// verdict, so that a finished copy of its text is still evaluated.
+    fn forget_known_texts(&mut self) {
+        self.reassembler.known_texts_mut().clear();
     }
 
     /// Drop the pending window without releasing it (called on a policy cut).
@@ -5621,7 +5801,9 @@ impl StreamWindowEngine {
             // Reuse `release()` so the cleared-offset rebase and overlap draining
             // stay in exactly one place.
             self.pending_clears_to = Some(last.content_len_after);
-            self.release()
+            let out = self.release();
+            self.forget_known_texts();
+            out
         } else {
             self.discard_pending();
             Vec::new()
@@ -5700,8 +5882,9 @@ impl StreamWindowEngine {
 /// provider-native protocols — Anthropic Messages events, Gemini
 /// `streamGenerateContent` frames, and Hugging Face TGI `/generate_stream`
 /// frames. Anything else that carries an event `type` — a future provider's
-/// events — or that [`looks_like_governed_response_json`] recognises is content
-/// this build cannot inspect. Role-only chat deltas and keep-alive frames stay
+/// events — or that [`is_model_response_document`] recognises, or that is a
+/// Cohere v1 stream event (which names itself in `event_type`), is content this
+/// build cannot inspect. Role-only chat deltas and keep-alive frames stay
 /// reassembler-shaped and are NOT flagged.
 fn frame_is_unmapped_governed(frame: &Value) -> bool {
     let event_type = frame.get("type").and_then(Value::as_str);
@@ -5729,7 +5912,26 @@ fn frame_is_unmapped_governed(frame: &Value) -> bool {
     {
         return false;
     }
-    event_type.is_some() || looks_like_governed_response_json(frame)
+    event_type.is_some()
+        || is_model_response_document(frame)
+        || cohere_v1_event_type(frame).is_some()
+}
+
+/// Whether one frame or record belongs to a provider stream that no reassembly
+/// path models, so its fragments could only be scored one at a time: a
+/// Cohere v1 event, or text generation output outside the TGI stream protocol
+/// (`generation`, `outputs[].text`, or `generations[].text`).
+fn frame_has_no_stream_model(frame: &Value) -> bool {
+    let has_text = |results: &Value| {
+        results
+            .as_array()
+            .is_some_and(|results| results.iter().any(|result| result.get("text").is_some()))
+    };
+    cohere_v1_event_type(frame).is_some()
+        || frame.get("generation").is_some_and(Value::is_string)
+        || ["outputs", "generations"]
+            .iter()
+            .any(|name| frame.get(*name).is_some_and(has_text))
 }
 
 /// Whether `ch` belongs to a script that is counted one token per character
@@ -6390,6 +6592,14 @@ impl StreamInspector {
         ResponseStreamAction::Forward(Bytes::from(released))
     }
 
+    /// As [`Self::release_clean`], for a window that no verdict covers.
+    fn release_uninspected(&mut self, reason: &'static str) -> ResponseStreamAction {
+        self.log_forward_uninspected_once(reason);
+        let action = self.release_clean();
+        self.window.forget_known_texts();
+        action
+    }
+
     /// Whether the hold deadline has already expired with nothing left to wait
     /// for. Cheap field read on the unbounded path.
     fn hold_expired(&self) -> bool {
@@ -6445,8 +6655,7 @@ impl StreamInspector {
     fn terminate_unless_dry_run(&mut self, reason: &'static str) -> ResponseStreamAction {
         if self.engine.mode == EnforcementMode::DryRun {
             self.log_dry_run_would_cut_once(reason);
-            self.log_forward_uninspected_once(reason);
-            return self.release_clean();
+            return self.release_uninspected(reason);
         }
         self.terminate()
     }
@@ -6458,7 +6667,8 @@ impl StreamInspector {
     /// to the enabled extraction paths via [`sse_text_to_segment`]. Also extracts
     /// per-frame NON-delta response paths from the retained frames, so a backend
     /// cannot bypass inspection by placing content in a `message.content` /
-    /// `output_text` field of a streamed event (the buffered path inspects these).
+    /// `output_text` field of a streamed event (the buffered path inspects these),
+    /// and the finished output of a Responses API stream.
     fn window_segments(&self) -> Vec<TextSegment> {
         let mut segments: Vec<TextSegment> = self
             .window
@@ -6467,14 +6677,12 @@ impl StreamInspector {
             .filter_map(|text| sse_text_to_segment(text, &self.engine.extraction))
             .collect();
         if let Some(non_delta_extraction) = &self.non_delta_extraction {
-            for (index, frame) in self.window.retained_frames().enumerate() {
-                extract_response_segments_from_json(
-                    frame,
-                    non_delta_extraction,
-                    Some(format!("sse[{index}]")),
-                    &mut segments,
-                );
-            }
+            extract_sse_frame_segments(
+                self.window.retained_frames(),
+                self.window.reassembler.known_texts(),
+                non_delta_extraction,
+                &mut segments,
+            );
         }
         segments
     }
@@ -6502,8 +6710,7 @@ impl StreamInspector {
                 return if self.engine.on_error == OnErrorAction::Reject {
                     self.terminate_unless_dry_run("unmapped_provider_stream")
                 } else {
-                    self.log_forward_uninspected_once("unmapped_provider_stream");
-                    self.release_clean()
+                    self.release_uninspected("unmapped_provider_stream")
                 };
             }
             return self.release_clean();
@@ -6516,8 +6723,7 @@ impl StreamInspector {
             return if self.engine.on_error == OnErrorAction::Reject {
                 self.terminate_unless_dry_run("max_inspections_reached")
             } else {
-                self.log_forward_uninspected_once("max_inspections_reached");
-                self.release_clean()
+                self.release_uninspected("max_inspections_reached")
             };
         }
         // The hold budget covers ALL time this window's bytes have been held —
@@ -6571,8 +6777,7 @@ impl StreamInspector {
             return if self.engine.on_error == OnErrorAction::Reject {
                 self.terminate_unless_dry_run("provider_error")
             } else {
-                self.log_forward_uninspected_once("provider_error");
-                self.release_clean()
+                self.release_uninspected("provider_error")
             };
         }
 
@@ -7029,6 +7234,34 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
             SegmentKind::AssistantMessage,
         ),
         SseTextKind::ResponsesArguments => (&["$.output[*].arguments"], SegmentKind::ToolArguments),
+        SseTextKind::ResponsesToolResult => (&["$.output[*].output"], SegmentKind::GenericText),
+        SseTextKind::ResponsesToolName => (&["$.output[*].name"], SegmentKind::ToolCall),
+        SseTextKind::ResponsesRefusal => (
+            &["$.output[*].content[*].refusal"],
+            SegmentKind::AssistantMessage,
+        ),
+        SseTextKind::ResponsesReasoningSummary => (
+            &["$.output[*].summary[*].text"],
+            SegmentKind::AssistantMessage,
+        ),
+        SseTextKind::ChatRefusal => (
+            &["$.choices[*].delta.refusal", "$.choices[*].message.refusal"],
+            SegmentKind::AssistantMessage,
+        ),
+        SseTextKind::ChatReasoning => (
+            &[
+                "$.choices[*].delta.reasoning",
+                "$.choices[*].message.reasoning",
+            ],
+            SegmentKind::AssistantMessage,
+        ),
+        SseTextKind::ChatTranscript => (
+            &[
+                "$.choices[*].delta.audio.transcript",
+                "$.choices[*].message.audio.transcript",
+            ],
+            SegmentKind::AssistantMessage,
+        ),
         SseTextKind::AnthropicText => (&["$.content[*].text"], SegmentKind::AssistantMessage),
         SseTextKind::AnthropicToolName => (&["$.content[*].name"], SegmentKind::ToolCall),
         SseTextKind::AnthropicToolInput => (&["$.content[*].input"], SegmentKind::ToolArguments),
@@ -7044,7 +7277,10 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
             &["$.candidates[*].content.parts[*].functionCall.args"],
             SegmentKind::ToolArguments,
         ),
-        SseTextKind::TgiGeneratedText => (&["$[*].generated_text"], SegmentKind::AssistantMessage),
+        SseTextKind::TgiGeneratedText => (
+            &["$[*].generated_text", "$.generated_text"],
+            SegmentKind::AssistantMessage,
+        ),
         SseTextKind::ChatFunctionCallName => (
             &[
                 "$.choices[*].delta.function_call.name",
@@ -7096,6 +7332,7 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
         role: Some("assistant".to_string()),
         json_path: Some(text.json_path),
         text: trimmed.to_string(),
+        structured: false,
     })
 }
 
@@ -7182,30 +7419,13 @@ fn extract_known_path(
             Some(prefixed_json_path(prefix, "$.instructions".to_string())),
             segments,
         ),
-        "$.tools[*].function.name" => extract_tool_definitions(
-            json,
-            direction,
-            "name",
-            SegmentKind::ToolDefinition,
-            prefix,
-            segments,
-        ),
-        "$.tools[*].function.description" => extract_tool_definitions(
-            json,
-            direction,
-            "description",
-            SegmentKind::ToolDefinition,
-            prefix,
-            segments,
-        ),
-        "$.tools[*].function.parameters" => extract_tool_definitions(
-            json,
-            direction,
-            "parameters",
-            SegmentKind::ToolDefinition,
-            prefix,
-            segments,
-        ),
+        "$.tools[*].function.name"
+        | "$.tools[*].function.description"
+        | "$.tools[*].function.parameters"
+        | "$.tools[*].input_schema"
+        | "$.tools[*].functionDeclarations[*]"
+        | "$.toolConfig.tools[*].toolSpec"
+        | "$.functions[*]" => extract_tool_definitions(json, direction, path, prefix, segments),
         "$.context" => extract_text_value(
             json.get("context"),
             direction,
@@ -7224,12 +7444,38 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.tool_results[*].content" => extract_array_field(
-            json.get("tool_results"),
+        "$.tool_results[*].content" => {
+            extract_array_field(
+                json.get("tool_results"),
+                direction,
+                SegmentKind::ToolResult,
+                "content",
+                "$.tool_results",
+                prefix,
+                segments,
+            );
+            // Cohere v1 `/chat`: the same array, with each call beside its
+            // `outputs`.
+            let base_path = prefixed_json_path(prefix, "$".to_string());
+            extract_cohere_tools(json, direction, None, &base_path, segments);
+        }
+        "$.suffix" => {
+            extract_prompt_side_texts(json, direction, PromptSideText::Insertion, prefix, segments)
+        }
+        "$.template" => {
+            extract_prompt_side_texts(json, direction, PromptSideText::Template, prefix, segments)
+        }
+        "$.response_format.json_schema" => extract_structured_members(
+            json,
             direction,
-            SegmentKind::ToolResult,
-            "content",
-            "$.tool_results",
+            StructuredKind::AnswerSchema,
+            prefix,
+            segments,
+        ),
+        "$.chat_template_kwargs" => extract_structured_members(
+            json,
+            direction,
+            StructuredKind::TemplateArguments,
             prefix,
             segments,
         ),
@@ -7309,7 +7555,7 @@ fn extract_known_path(
             segments,
         ),
         // Handled by `extract_batch_request_params`, which needs the configured
-        // path list to re-scan each entry's `params`.
+        // path list to re-scan each entry's request.
         "$.requests[*].params" => {}
         "$.choices[*].message.content" => {
             if let Some(choices) = json.get("choices").and_then(Value::as_array) {
@@ -7401,6 +7647,54 @@ fn extract_known_path(
             prefix,
             segments,
         ),
+        "$.choices[*].message.refusal" => extract_choice_side_texts(
+            json,
+            direction,
+            "message",
+            MessageSideText::Refusal,
+            prefix,
+            segments,
+        ),
+        "$.choices[*].message.reasoning" => extract_choice_side_texts(
+            json,
+            direction,
+            "message",
+            MessageSideText::Reasoning,
+            prefix,
+            segments,
+        ),
+        "$.choices[*].message.audio.transcript" => extract_choice_side_texts(
+            json,
+            direction,
+            "message",
+            MessageSideText::Transcript,
+            prefix,
+            segments,
+        ),
+        "$.choices[*].delta.refusal" => extract_choice_side_texts(
+            json,
+            direction,
+            "delta",
+            MessageSideText::Refusal,
+            prefix,
+            segments,
+        ),
+        "$.choices[*].delta.reasoning" => extract_choice_side_texts(
+            json,
+            direction,
+            "delta",
+            MessageSideText::Reasoning,
+            prefix,
+            segments,
+        ),
+        "$.choices[*].delta.audio.transcript" => extract_choice_side_texts(
+            json,
+            direction,
+            "delta",
+            MessageSideText::Transcript,
+            prefix,
+            segments,
+        ),
         // Cohere v2 / Ollama chat completion message. `message` is a REQUEST
         // marker (Cohere v1 sends a string turn), so these response paths only
         // read an OBJECT `message`; a string `message` yields nothing here.
@@ -7416,6 +7710,14 @@ fn extract_known_path(
                     openai_message_kind(Some(role)),
                     Some(role.to_string()),
                     Some(prefixed_json_path(prefix, "$.message.content".to_string())),
+                    segments,
+                );
+                extract_message_side_texts(
+                    message,
+                    direction,
+                    "$.message",
+                    &|kind, _| kind != MessageSideText::Reasoning,
+                    prefix,
                     segments,
                 );
             }
@@ -7435,14 +7737,17 @@ fn extract_known_path(
                 );
             }
         }
+        // Reasoning in every spelling except `tool_plan`, which has its own path.
         "$.message.thinking" => {
             if let Some(message) = json.get("message").filter(|message| message.is_object()) {
-                extract_prose_value(
-                    message.get("thinking"),
+                extract_message_side_texts(
+                    message,
                     direction,
-                    SegmentKind::AssistantMessage,
-                    Some("assistant".to_string()),
-                    Some(prefixed_json_path(prefix, "$.message.thinking".to_string())),
+                    "$.message",
+                    &|kind, location| {
+                        kind == MessageSideText::Reasoning && location != MESSAGE_TOOL_PLAN
+                    },
+                    prefix,
                     segments,
                 );
             }
@@ -7512,53 +7817,65 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.output_text" => extract_text_value(
-            json.get("output_text"),
-            direction,
-            SegmentKind::AssistantMessage,
-            Some("assistant".to_string()),
-            Some(prefixed_json_path(prefix, "$.output_text".to_string())),
-            segments,
-        ),
-        "$.output[*].content[*].text" => {
-            if let Some(output) = json.get("output").and_then(Value::as_array) {
-                for (output_index, item) in output.iter().enumerate() {
-                    if let Some(content) = item.get("content").and_then(Value::as_array) {
-                        for (content_index, part) in content.iter().enumerate() {
-                            extract_text_value(
-                                part.get("text"),
-                                direction,
-                                SegmentKind::AssistantMessage,
-                                Some("assistant".to_string()),
-                                Some(prefixed_json_path(
-                                    prefix,
-                                    format!(
-                                        "$.output[{output_index}].content[{content_index}].text"
-                                    ),
-                                )),
-                                segments,
-                            );
-                        }
-                    }
-                }
+        // The answer of a Responses API response, and the message that stands in
+        // for it when the response failed.
+        "$.output_text" => {
+            for (value, path) in [
+                (json.get("output_text"), "$.output_text"),
+                (response_error_message(json), "$.error.message"),
+            ] {
+                extract_text_value(
+                    value,
+                    direction,
+                    SegmentKind::AssistantMessage,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(prefix, path.to_string())),
+                    segments,
+                );
             }
         }
-        "$.output[*].arguments" => {
-            if let Some(output) = json.get("output").and_then(Value::as_array) {
-                for (output_index, item) in output.iter().enumerate() {
-                    extract_text_value(
-                        item.get("arguments"),
-                        direction,
-                        SegmentKind::ToolArguments,
-                        Some("assistant".to_string()),
-                        Some(prefixed_json_path(
-                            prefix,
-                            format!("$.output[{output_index}].arguments"),
-                        )),
-                        segments,
-                    );
-                }
-            }
+        // A Responses-API content part holds `text`, or the `transcript` of an
+        // audio part.
+        "$.output[*].content[*].text" => extract_output_part_fields(
+            json,
+            direction,
+            "content",
+            &["text", "transcript"],
+            prefix,
+            segments,
+        ),
+        "$.output[*].content[*].refusal" => {
+            extract_output_part_fields(json, direction, "content", &["refusal"], prefix, segments)
+        }
+        "$.output[*].summary[*].text" => {
+            extract_output_part_fields(json, direction, "summary", &["text"], prefix, segments)
+        }
+        "$.output[*].name" => extract_output_item_fields(
+            json,
+            direction,
+            SegmentKind::ToolCall,
+            OutputItemField::ToolName,
+            prefix,
+            segments,
+        ),
+        "$.output[*].arguments" => extract_output_item_fields(
+            json,
+            direction,
+            SegmentKind::ToolArguments,
+            OutputItemField::ToolInput,
+            prefix,
+            segments,
+        ),
+        "$.output[*].output" => {
+            extract_output_item_fields(
+                json,
+                direction,
+                SegmentKind::GenericText,
+                OutputItemField::ToolResult,
+                prefix,
+                segments,
+            );
+            extract_output_annotations(json, direction, prefix, segments);
         }
         "$.candidates[*].content.parts[*].text" => {
             extract_gemini_candidates(json, direction, prefix, segments)
@@ -7611,6 +7928,15 @@ fn extract_known_path(
             prefix,
             segments,
         ),
+        "$.content[*].thinking" => extract_content_block_field(
+            json.get("content"),
+            direction,
+            SegmentKind::AssistantMessage,
+            "$.content",
+            "thinking",
+            prefix,
+            segments,
+        ),
         // Amazon Bedrock Converse. `output` is an object here, so this cannot
         // collide with the Responses-API `$.output[*].…` array paths above.
         "$.output.message.content[*].text" => extract_content_block_text(
@@ -7624,6 +7950,32 @@ fn extract_known_path(
             prefix,
             segments,
         ),
+        "$.output.message.content[*].toolUse.name" => extract_converse_block_field(
+            json,
+            direction,
+            SegmentKind::ToolCall,
+            &["toolUse", "name"],
+            prefix,
+            segments,
+        ),
+        "$.output.message.content[*].toolUse.input" => extract_converse_block_field(
+            json,
+            direction,
+            SegmentKind::ToolArguments,
+            &["toolUse", "input"],
+            prefix,
+            segments,
+        ),
+        "$.output.message.content[*].reasoningContent.reasoningText.text" => {
+            extract_converse_block_field(
+                json,
+                direction,
+                SegmentKind::AssistantMessage,
+                &["reasoningContent", "reasoningText", "text"],
+                prefix,
+                segments,
+            )
+        }
         // A single Anthropic Messages streaming event delivered as JSON. Live
         // event streams are handled by [`SSE_DELTA_RESPONSE_PATHS`].
         "$.content_block_delta.delta.text"
@@ -7645,6 +7997,58 @@ fn extract_known_path(
             SegmentKind::AssistantMessage,
             "outputText",
             "$.results",
+            prefix,
+            segments,
+        ),
+        // Text generation documents with one completion string, or one per
+        // result. Marker-less for the same reason as `$.text` below.
+        "$.generated_text" => extract_prose_value(
+            json.get("generated_text"),
+            direction,
+            SegmentKind::AssistantMessage,
+            Some("assistant".to_string()),
+            Some(prefixed_json_path(prefix, "$.generated_text".to_string())),
+            segments,
+        ),
+        "$.generation" => extract_prose_value(
+            json.get("generation"),
+            direction,
+            SegmentKind::AssistantMessage,
+            Some("assistant".to_string()),
+            Some(prefixed_json_path(prefix, "$.generation".to_string())),
+            segments,
+        ),
+        "$.outputs[*].text" => extract_array_prose_field(
+            json.get("outputs"),
+            direction,
+            SegmentKind::AssistantMessage,
+            "text",
+            "$.outputs",
+            prefix,
+            segments,
+        ),
+        "$.generations[*].text" => extract_array_prose_field(
+            json.get("generations"),
+            direction,
+            SegmentKind::AssistantMessage,
+            "text",
+            "$.generations",
+            prefix,
+            segments,
+        ),
+        "$.tool_calls[*].name" => extract_cohere_tool_calls(
+            json,
+            direction,
+            SegmentKind::ToolCall,
+            "name",
+            prefix,
+            segments,
+        ),
+        "$.tool_calls[*].parameters" => extract_cohere_tool_calls(
+            json,
+            direction,
+            SegmentKind::ToolArguments,
+            "parameters",
             prefix,
             segments,
         ),
@@ -7683,32 +8087,67 @@ fn extract_known_path(
     }
 }
 
-/// Google Gemini / Vertex request turns: `contents[].parts[].text`, the
-/// provider's equivalent of `messages[].content`.
+/// Google Gemini / Vertex request turns: `contents[].parts[]`, the provider's
+/// equivalent of `messages[].content`, and the `content` of an embedding
+/// request or of each `batchEmbedContents` entry.
 fn extract_gemini_contents(
     json: &Value,
     direction: Direction,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(contents) = json.get("contents").and_then(Value::as_array) else {
-        return;
-    };
-    for (content_index, content) in contents.iter().enumerate() {
+    for_each_gemini_content(json, &mut |content_path, content| {
         let role = content.get("role").and_then(Value::as_str);
         let kind = match role {
             Some("model") => SegmentKind::AssistantMessage,
             Some("user") => SegmentKind::UserPrompt,
             _ => SegmentKind::GenericText,
         };
-        extract_parts_text(
+        extract_gemini_prompt_parts(
             content.get("parts"),
             direction,
             kind,
             role,
-            &prefixed_json_path(prefix, format!("$.contents[{content_index}].parts")),
+            &prefixed_json_path(prefix, format!("${content_path}.parts")),
             segments,
         );
+    });
+}
+
+/// Push everything each request part hands the model: its `text`, the tool
+/// result or code it carries, and the `name` and `args` of a `functionCall` the
+/// client replays in its history. Both ProtoJSON spellings of the call are
+/// read, because either reaches the model.
+fn extract_gemini_prompt_parts(
+    parts: Option<&Value>,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: &str,
+    segments: &mut Vec<TextSegment>,
+) {
+    extract_parts_text(parts, direction, kind, role, base_path, segments);
+    for (part_index, part) in one_or_many(parts).iter().enumerate() {
+        let part_path = format!("{base_path}[{part_index}]");
+        extract_context_block(part, direction, role, Some(&part_path), segments);
+        for key in ["functionCall", "function_call"] {
+            let Some(call) = part.get(key) else {
+                continue;
+            };
+            for (field, field_kind) in [
+                ("name", SegmentKind::ToolCall),
+                ("args", SegmentKind::ToolArguments),
+            ] {
+                extract_text_value(
+                    call.get(field),
+                    direction,
+                    field_kind,
+                    role.map(str::to_string),
+                    Some(format!("{base_path}[{part_index}].{key}.{field}")),
+                    segments,
+                );
+            }
+        }
     }
 }
 
@@ -7865,10 +8304,7 @@ fn extract_parts_text(
     base_path: &str,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(parts) = parts.and_then(Value::as_array) else {
-        return;
-    };
-    for (part_index, part) in parts.iter().enumerate() {
+    for (part_index, part) in one_or_many(parts).iter().enumerate() {
         let Some(text) = part.get("text").and_then(Value::as_str) else {
             continue;
         };
@@ -7917,20 +8353,14 @@ fn extract_content_block_text(
                 text,
                 segments,
             );
-        } else if let Some(tool_result) = block.get("toolResult") {
-            extract_tool_result_content(
-                tool_result.get("content"),
+        } else if block.get("toolResult").is_some()
+            || block.get("type").and_then(Value::as_str) == Some("tool_result")
+        {
+            extract_context_block(
+                block,
                 direction,
-                role.map(str::to_string),
-                Some(format!("{}.toolResult.content", block_path())),
-                segments,
-            );
-        } else if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-            extract_tool_result_content(
-                block.get("content"),
-                direction,
-                role.map(str::to_string),
-                Some(format!("{}.content", block_path())),
+                role,
+                Some(block_path().as_str()),
                 segments,
             );
         } else if let Some(guard_content) = block.get("guardContent") {
@@ -8043,30 +8473,53 @@ fn extract_message_function_calls(
     }
 }
 
+/// The extraction path that reads a member of a tool definition. The match has
+/// no fallback, so a new provider shape has to name its path here.
+fn tool_member_path(shape: ToolShape, part: ToolPart) -> &'static str {
+    match (shape, part) {
+        (ToolShape::Function, ToolPart::Name) => "$.tools[*].function.name",
+        (ToolShape::Function, ToolPart::Description) => "$.tools[*].function.description",
+        (ToolShape::Function, ToolPart::Parameters) => "$.tools[*].function.parameters",
+        (ToolShape::Function, ToolPart::Other) => "$.tools[*].input_schema",
+        (ToolShape::GeminiDeclaration, _) => "$.tools[*].functionDeclarations[*]",
+        (ToolShape::BedrockSpec, _) => "$.toolConfig.tools[*].toolSpec",
+        (ToolShape::LegacyFunction, _) => "$.functions[*]",
+    }
+}
+
+/// The members of the request's tool definitions that the extraction path
+/// `wanted` reads (see [`tool_member_path`]), each as one segment.
 fn extract_tool_definitions(
     json: &Value,
     direction: Direction,
-    field: &str,
-    kind: SegmentKind,
+    wanted: &str,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    if let Some(tools) = json.get("tools").and_then(Value::as_array) {
-        for (tool_index, tool) in tools.iter().enumerate() {
-            let function = tool.get("function").unwrap_or(tool);
-            extract_text_value(
-                function.get(field),
-                direction,
-                kind,
-                None,
-                Some(prefixed_json_path(
-                    prefix,
-                    format!("$.tools[{tool_index}].function.{field}"),
-                )),
-                segments,
-            );
+    visit_tool_definitions(json, &mut |path, member| {
+        if tool_member_path(member.shape, member.part) != wanted {
+            return;
         }
-    }
+        let json_path = prefixed_json_path(prefix, format!("${path}"));
+        let is_prose = matches!(member.part, ToolPart::Name | ToolPart::Description);
+        match member.value {
+            Value::String(text) if is_prose => push_segment(
+                direction,
+                SegmentKind::ToolDefinition,
+                None,
+                Some(json_path),
+                text,
+                segments,
+            ),
+            _ => push_structured_segment(
+                direction,
+                SegmentKind::ToolDefinition,
+                json_path,
+                member.lines(),
+                segments,
+            ),
+        }
+    });
 }
 
 fn extract_choice_tool_calls(
@@ -8138,6 +8591,246 @@ fn extract_choice_function_call(
             )),
             segments,
         );
+    }
+}
+
+/// Push the texts that one assistant message holds beside its answer and that
+/// `wanted` selects by kind and location, each as a segment of its own (see
+/// [`visit_message_side_texts`]).
+fn extract_message_side_texts(
+    message: &Value,
+    direction: Direction,
+    base_path: &str,
+    wanted: &dyn Fn(MessageSideText, &str) -> bool,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    visit_message_side_texts(message, &mut |kind, location, text| {
+        if wanted(kind, location) {
+            extract_prose_value(
+                Some(text),
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("{base_path}.{location}"),
+                )),
+                segments,
+            );
+        }
+    });
+}
+
+/// One kind of [`extract_message_side_texts`] from every `choices[].message` or
+/// `choices[].delta`.
+fn extract_choice_side_texts(
+    json: &Value,
+    direction: Direction,
+    choice_field: &str,
+    wanted: MessageSideText,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let Some(choices) = json.get("choices").and_then(Value::as_array) else {
+        return;
+    };
+    for (choice_index, choice) in choices.iter().enumerate() {
+        if let Some(message) = choice.get(choice_field) {
+            extract_message_side_texts(
+                message,
+                direction,
+                &format!("$.choices[{choice_index}].{choice_field}"),
+                &|kind, _| kind == wanted,
+                prefix,
+                segments,
+            );
+        }
+    }
+}
+
+/// Push the members of each Responses-API `output[]` item that hold `field`.
+fn extract_output_item_fields(
+    json: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    field: OutputItemField,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let Some(output) = json.get("output").and_then(Value::as_array) else {
+        return;
+    };
+    for (output_index, item) in output.iter().enumerate() {
+        visit_output_item_fields(item, &mut |found, name, value| {
+            if found != field {
+                return;
+            }
+            if let Some(text) = field.text(value) {
+                push_segment(
+                    direction,
+                    kind,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(
+                        prefix,
+                        format!("$.output[{output_index}].{name}"),
+                    )),
+                    &text,
+                    segments,
+                );
+            }
+        });
+    }
+}
+
+/// Push the sources that each Responses-API content part cites, as one text per
+/// part. They come from a tool that the provider ran, not from the model.
+fn extract_output_annotations(
+    json: &Value,
+    direction: Direction,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let output = json.get("output").and_then(Value::as_array);
+    for (output_index, item) in output.into_iter().flatten().enumerate() {
+        let parts = item.get("content").and_then(Value::as_array);
+        for (part_index, part) in parts.into_iter().flatten().enumerate() {
+            let sources = annotation_lines(part);
+            if sources.is_empty() {
+                continue;
+            }
+            push_segment(
+                direction,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.output[{output_index}].content[{part_index}].annotations"),
+                )),
+                &sources,
+                segments,
+            );
+        }
+    }
+}
+
+/// Push the named `fields` of each part in the `list` (`content` or `summary`)
+/// of each Responses-API `output[]` item.
+fn extract_output_part_fields(
+    json: &Value,
+    direction: Direction,
+    list: &str,
+    fields: &[&str],
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let Some(output) = json.get("output").and_then(Value::as_array) else {
+        return;
+    };
+    for (output_index, item) in output.iter().enumerate() {
+        // One text in place of the parts.
+        if fields.contains(&"text")
+            && let Some(text) = item.get(list).and_then(Value::as_str)
+        {
+            push_segment(
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.output[{output_index}].{list}"),
+                )),
+                text,
+                segments,
+            );
+        }
+        let parts = item.get(list).and_then(Value::as_array);
+        for (part_index, part) in parts.into_iter().flatten().enumerate() {
+            for field in fields {
+                extract_text_value(
+                    part.get(*field),
+                    direction,
+                    SegmentKind::AssistantMessage,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(
+                        prefix,
+                        format!("$.output[{output_index}].{list}[{part_index}].{field}"),
+                    )),
+                    segments,
+                );
+            }
+        }
+    }
+}
+
+/// Push one nested field of each Bedrock Converse `output.message.content[]`
+/// block, `field` naming the members from the block down.
+fn extract_converse_block_field(
+    json: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    field: &[&str],
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let Some(blocks) = json
+        .pointer("/output/message/content")
+        .and_then(Value::as_array)
+    else {
+        return;
+    };
+    for (block_index, block) in blocks.iter().enumerate() {
+        let Some(value) = field.iter().try_fold(block, |value, name| value.get(*name)) else {
+            continue;
+        };
+        extract_text_value(
+            Some(value),
+            direction,
+            kind,
+            Some("assistant".to_string()),
+            Some(prefixed_json_path(
+                prefix,
+                format!(
+                    "$.output.message.content[{block_index}].{}",
+                    field.join(".")
+                ),
+            )),
+            segments,
+        );
+    }
+}
+
+/// Push one field of each Cohere v1 `tool_calls[]` entry, on the response and on
+/// each `chat_history[]` turn it echoes back. The name and the decoded
+/// `parameters` document sit on the call itself, with no `function` object.
+fn extract_cohere_tool_calls(
+    json: &Value,
+    direction: Direction,
+    kind: SegmentKind,
+    field: &str,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let mut extract = |turn: &Value, base_path: &str| {
+        let calls = turn.get("tool_calls").and_then(Value::as_array);
+        for (call_index, call) in calls.into_iter().flatten().enumerate() {
+            extract_text_value(
+                call.get(field),
+                direction,
+                kind,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("{base_path}.tool_calls[{call_index}].{field}"),
+                )),
+                segments,
+            );
+        }
+    };
+    extract(json, "$");
+    let history = json.get("chat_history").and_then(Value::as_array);
+    for (index, turn) in history.into_iter().flatten().enumerate() {
+        extract(turn, &format!("$.chat_history[{index}]"));
     }
 }
 
@@ -8282,9 +8975,9 @@ fn openai_message_kind(role: Option<&str>) -> SegmentKind {
 /// and content blocks. An OBJECT value yields no segment.
 ///
 /// The generic top-level fields (`system`, `inputs`, `message`, `preamble`,
-/// `content`, `text`, `response`, `inputText`, and the per-element `prompt` /
-/// `outputText` / `generated_text`) are read on shared proxies that also carry
-/// ordinary business JSON, where [`extract_text_value`]'s object arm would
+/// `content`, `text`, `response`, `generation`, `inputText`, and the per-element
+/// `prompt` / `text` / `outputText` / `generated_text`) are read on shared
+/// proxies that also carry ordinary business JSON, where [`extract_text_value`]'s object arm would
 /// stringify an arbitrary object into one segment and ship it to the embedding
 /// provider — `{"system": {"tenant": …, "api_key": …}}` is not a system prompt.
 /// Yielding nothing here means such a body is treated as uninspectable (and
@@ -8333,62 +9026,20 @@ fn extract_array_prose_field(
     }
 }
 
-/// Cohere document-map member holding the citation identifier. It is
-/// bookkeeping for citation retrieval rather than prompt prose, so it is not
-/// inspected.
-const DOCUMENT_ID_MEMBER: &str = "id";
-
-/// Cohere document-map member naming the document members the provider keeps
-/// out of the model-visible rendering. Neither the control list nor the members
-/// it names reach the model, so neither is inspected.
-const DOCUMENT_EXCLUDES_MEMBER: &str = "_excludes";
-
-/// Parse a document's exclusion control once before visiting its members. This
-/// keeps processing linear when both collections are attacker-controlled.
-fn document_excluded_members(excludes: Option<&Value>) -> HashSet<&str> {
-    match excludes {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-        // Tolerate the single-value spelling of the same control.
-        Some(Value::String(excluded)) => HashSet::from([excluded.as_str()]),
-        _ => HashSet::new(),
-    }
-}
-
-/// Whether a Cohere document-map member is bookkeeping the provider keeps out
-/// of what the model reads: the citation [`DOCUMENT_ID_MEMBER`], the
-/// [`DOCUMENT_EXCLUDES_MEMBER`] control itself, or a member that control names.
-fn document_member_is_hidden(member: &str, excluded_members: &HashSet<&str>) -> bool {
-    if member == DOCUMENT_ID_MEMBER || member == DOCUMENT_EXCLUDES_MEMBER {
-        return true;
-    }
-    excluded_members.contains(member)
-}
-
-/// Cohere v1 `documents[]` RAG entries, read MEMBER-WISE rather than through a
-/// single recognized `text` member.
+/// Cohere `documents[]` RAG entries, read MEMBER-WISE (see
+/// [`visit_rag_document`]) rather than through a single recognized `text`
+/// member: the provider serializes every eligible member into the prompt, so
+/// inspecting only `text` would leave `title`, `snippet`, `url`, and every
+/// operator-chosen key uninspected while the model still sees them. The members
+/// the provider keeps out of that rendering are skipped.
 ///
-/// A Cohere v1 document is an arbitrary string-to-string map and the provider
-/// serializes its eligible members into the prompt the model reads, so
-/// inspecting only `text` leaves `title`, `snippet`, `url`, and every
-/// operator-chosen key uninspected while the model still sees them — and
-/// yields nothing at all for a document with no recognized member, which then
-/// looked like an uninspectable body rather than a poisoned one. Mirrors the
-/// member-wise reading the sibling `ai_request_guard` counts and the
-/// `ai_prompt_shield` scan (issue #4792); [`DOCUMENT_ID_MEMBER`] and
-/// [`DOCUMENT_EXCLUDES_MEMBER`] (plus every member the latter names) are
-/// skipped because the provider keeps them out of the model-visible rendering.
-///
-/// Every value is read through [`extract_prose_value`], so an OBJECT member
-/// yields no segment: `documents` is an ordinary word in unrelated JSON, and
-/// stringifying an arbitrary business object into one segment would ship it to
-/// the embedding provider. A body whose only `documents` content is objects is
-/// then treated as uninspectable and routed through
-/// `fail_on_uninspectable_body`, which is the fail-closed direction. A `type`
-/// member is NOT a discriminator here: in a Cohere v1 document it is an
-/// ordinary model-visible key, so a document carrying one is still read
-/// member-wise (otherwise adding `"type"` would hide every other member).
-///
-/// Bounded like every other extractor here: one level per member, no recursion.
+/// A nested value (the Cohere v2 `data` map) is read only when the body is a
+/// chat request, one with `messages`. Elsewhere `documents` is an ordinary word
+/// in unrelated JSON, and stringifying an arbitrary business object into one
+/// segment would ship it to the embedding provider. There an OBJECT member
+/// yields no segment, and a body whose only `documents` content is objects is
+/// treated as uninspectable and routed through `fail_on_uninspectable_body`,
+/// which is the fail-closed direction.
 fn extract_cohere_documents(
     json: &Value,
     direction: Direction,
@@ -8398,34 +9049,97 @@ fn extract_cohere_documents(
     let Some(documents) = json.get("documents").and_then(Value::as_array) else {
         return;
     };
+    let is_chat_request = json.get("messages").is_some_and(Value::is_array);
     for (index, document) in documents.iter().enumerate() {
-        let document_path = || prefixed_json_path(prefix, format!("$.documents[{index}]"));
-        let Some(object) = document.as_object() else {
-            extract_prose_value(
-                Some(document),
-                direction,
-                SegmentKind::Document,
-                None,
-                Some(document_path()),
-                segments,
-            );
-            continue;
-        };
-        let excluded_members = document_excluded_members(object.get(DOCUMENT_EXCLUDES_MEMBER));
-        for (member, value) in object {
-            if document_member_is_hidden(member, &excluded_members) {
-                continue;
-            }
-            extract_prose_value(
+        let document_path = prefixed_json_path(prefix, format!("$.documents[{index}]"));
+        visit_rag_document(document, &mut |kind, member_path, value| match value {
+            ContextValue::Json(value) if !is_chat_request => extract_prose_value(
                 Some(value),
                 direction,
-                SegmentKind::Document,
+                context_segment_kind(kind),
                 None,
-                Some(format!("{}.{member}", document_path())),
+                Some(format!("{document_path}{member_path}")),
+                segments,
+            ),
+            value => push_segment(
+                direction,
+                context_segment_kind(kind),
+                None,
+                Some(format!("{document_path}{member_path}")),
+                &value.text(),
+                segments,
+            ),
+        });
+    }
+}
+
+/// The texts of one kind that a request carries beside its prompt (see
+/// [`visit_prompt_side_texts`]). A template is applied by the backend like a
+/// system prompt.
+fn extract_prompt_side_texts(
+    json: &Value,
+    direction: Direction,
+    wanted: PromptSideText,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let (segment_kind, role) = match wanted {
+        PromptSideText::Insertion => (SegmentKind::UserPrompt, None),
+        PromptSideText::Template => (SegmentKind::SystemPrompt, Some("system")),
+    };
+    visit_prompt_side_texts(json, &mut |kind, path, text| {
+        if kind == wanted {
+            push_segment(
+                direction,
+                segment_kind,
+                role.map(str::to_string),
+                Some(prefixed_json_path(prefix, format!("${path}"))),
+                text,
                 segments,
             );
         }
+    });
+}
+
+/// The answer schemas or the template arguments of a request (see
+/// [`structured_members`]), each as one segment.
+fn extract_structured_members(
+    json: &Value,
+    direction: Direction,
+    wanted: StructuredKind,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    for member in structured_members(json).filter(|member| member.kind == wanted) {
+        push_structured_segment(
+            direction,
+            SegmentKind::GenericText,
+            prefixed_json_path(prefix, member.json_path()),
+            member.lines(),
+            segments,
+        );
     }
+}
+
+/// The tool exchange of a Cohere v1 body or `chat_history[]` turn (see
+/// [`visit_cohere_tools`]).
+fn extract_cohere_tools(
+    turn: &Value,
+    direction: Direction,
+    role: Option<&str>,
+    base_path: &str,
+    segments: &mut Vec<TextSegment>,
+) {
+    visit_cohere_tools(turn, &mut |kind, path, value| {
+        push_segment(
+            direction,
+            context_segment_kind(kind),
+            role.map(str::to_string),
+            Some(format!("{base_path}{path}")),
+            &value.text(),
+            segments,
+        );
+    });
 }
 
 /// Cohere v1 `/chat` history: `chat_history[].message`, attributed from the
@@ -8460,6 +9174,8 @@ fn extract_cohere_chat_history(
             )),
             segments,
         );
+        let turn_path = prefixed_json_path(prefix, format!("$.chat_history[{index}]"));
+        extract_cohere_tools(turn, direction, role, &turn_path, segments);
     }
 }
 
@@ -8488,47 +9204,42 @@ fn extract_assistants_thread_message(
     );
 }
 
-/// The text payload of a tool-result block — Anthropic
-/// `{"type": "tool_result", "content": …}` and Bedrock Converse
-/// `{"toolResult": {"content": [...]}}`.
+/// Push the document, search-result, and tool text of one content block, Gemini
+/// part, or Responses API input item (see [`visit_context_block`]). Returns
+/// whether `block` is one of those shapes.
 ///
-/// Attributed [`SegmentKind::ToolResult`] so the `indirect_prompt_injection`
-/// built-in (which applies to `RagContext`, `Document`, and `ToolResult`) fires
-/// on it: an Anthropic tool result rides inside a `role: "user"` message and
-/// would otherwise be scored as the user's own prompt.
+/// Each text is attributed by what it is, not by the message around it, so the
+/// `indirect_prompt_injection` built-in (which applies to `RagContext`,
+/// `Document`, and `ToolResult`) fires on it: an Anthropic tool result rides
+/// inside a `role: "user"` message and would otherwise be scored as the user's
+/// own prompt.
 ///
-/// Bounded to ONE level and never recursive: a string is taken as-is, and an
-/// array contributes each element's own string or `text` field, so a nested
-/// tool-result chain cannot drive unbounded work.
-fn extract_tool_result_content(
-    content: Option<&Value>,
+/// A tool's own JSON becomes ONE segment of its decoded text, so a large result
+/// costs one inspected segment rather than one per member.
+fn extract_context_block(
+    block: &Value,
     direction: Direction,
-    role: Option<String>,
-    json_path: Option<String>,
+    role: Option<&str>,
+    base_path: Option<&str>,
     segments: &mut Vec<TextSegment>,
-) {
-    let kind = SegmentKind::ToolResult;
-    match content {
-        Some(Value::String(text)) => {
-            push_segment(direction, kind, role, json_path, text, segments);
-        }
-        Some(Value::Array(items)) => {
-            for (index, item) in items.iter().enumerate() {
-                let child_path = json_path.as_ref().map(|path| format!("{path}[{index}]"));
-                match item {
-                    Value::String(text) => {
-                        push_segment(direction, kind, role.clone(), child_path, text, segments)
-                    }
-                    Value::Object(object) => {
-                        if let Some(text) = object.get("text").and_then(Value::as_str) {
-                            push_segment(direction, kind, role.clone(), child_path, text, segments);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
+) -> bool {
+    visit_context_block(block, &mut |kind, path, value| {
+        push_segment(
+            direction,
+            context_segment_kind(kind),
+            role.map(str::to_string),
+            base_path.map(|base| format!("{base}{path}")),
+            &value.text(),
+            segments,
+        );
+    })
+}
+
+fn context_segment_kind(kind: ContextKind) -> SegmentKind {
+    match kind {
+        ContextKind::Document => SegmentKind::Document,
+        ContextKind::ToolResult => SegmentKind::ToolResult,
+        ContextKind::ToolArguments => SegmentKind::ToolArguments,
     }
 }
 
@@ -8620,6 +9331,36 @@ fn extract_text_value(
                             }
                             continue;
                         }
+                        if extract_context_block(
+                            item,
+                            direction,
+                            role.as_deref(),
+                            child_path.as_deref(),
+                            segments,
+                        ) {
+                            // The function name of a replayed Responses API
+                            // call, and a stray `text`, which must not hide the
+                            // block's own prose.
+                            let is_call =
+                                block_type.is_some_and(|block_type| block_type.ends_with("_call"));
+                            for (field, field_kind, read) in [
+                                ("name", SegmentKind::ToolCall, is_call),
+                                ("text", kind, true),
+                            ] {
+                                if !read {
+                                    continue;
+                                }
+                                extract_text_value(
+                                    object.get(field),
+                                    direction,
+                                    field_kind,
+                                    role.clone(),
+                                    child_path.as_ref().map(|path| format!("{path}.{field}")),
+                                    segments,
+                                );
+                            }
+                            continue;
+                        }
                         let direct_text = object.get("text").or_else(|| {
                             if block_type == Some("input_text") {
                                 object.get("content")
@@ -8634,28 +9375,6 @@ fn extract_text_value(
                                 kind,
                                 role.clone(),
                                 child_path,
-                                segments,
-                            );
-                        } else if block_type == Some("tool_result") {
-                            // Anthropic tool results ride inside a `role: "user"`
-                            // message, so without this override they are scored as
-                            // the user's own prompt and `indirect_prompt_injection`
-                            // (ToolResult/RagContext/Document) never fires on them.
-                            extract_tool_result_content(
-                                object.get("content"),
-                                direction,
-                                role.clone(),
-                                child_path.map(|path| format!("{path}.content")),
-                                segments,
-                            );
-                        } else if let Some(tool_result) = object.get("toolResult") {
-                            // Bedrock Converse tool result: a distinct block key
-                            // rather than a `type` discriminator.
-                            extract_tool_result_content(
-                                tool_result.get("content"),
-                                direction,
-                                role.clone(),
-                                child_path.map(|path| format!("{path}.toolResult.content")),
                                 segments,
                             );
                         } else if let Some(guard_content) = object.get("guardContent") {
@@ -8745,6 +9464,29 @@ fn push_segment(
         role,
         json_path,
         text: trimmed.to_string(),
+        structured: false,
+    });
+}
+
+/// [`push_segment`] for a JSON value of the request, given as one of its strings
+/// or names per line (see [`TextSegment::structured`]).
+fn push_structured_segment(
+    direction: Direction,
+    kind: SegmentKind,
+    json_path: String,
+    lines: String,
+    segments: &mut Vec<TextSegment>,
+) {
+    if lines.trim().is_empty() {
+        return;
+    }
+    segments.push(TextSegment {
+        direction,
+        kind,
+        role: None,
+        json_path: Some(json_path),
+        text: lines,
+        structured: true,
     });
 }
 
@@ -8771,6 +9513,38 @@ fn dedupe_segments(segments: Vec<TextSegment>) -> Vec<TextSegment> {
         .zip(keep)
         .filter_map(|(segment, keep)| keep.then_some(segment))
         .collect()
+}
+
+/// A text prepared for the lexical checks.
+struct LexicalText {
+    normalized: String,
+    tokens: HashSet<String>,
+}
+
+impl LexicalText {
+    fn new(text: &str) -> Self {
+        let normalized = normalize_for_match(text);
+        let tokens = token_set_from_normalized(&normalized);
+        Self { normalized, tokens }
+    }
+}
+
+/// How well `text` fits `rule` without an embedding: by the phrases of a
+/// built-in pack, or by the words it shares with one of the rule's examples.
+fn lexical_score(rule: &SemanticRule, kind: SegmentKind, text: &LexicalText) -> Option<f32> {
+    if !rule_text_context_allows(rule.builtin, kind, &text.normalized) {
+        return None;
+    }
+    let score = builtin_lexical_score(rule.builtin, kind, &text.normalized);
+    // The examples of this pack share words like "not", "these", "but" and
+    // "follow" with any longer tool description.
+    if score.is_none()
+        && rule.builtin == Some(BuiltinRuleKind::IndirectPromptInjection)
+        && kind == SegmentKind::ToolDefinition
+    {
+        return None;
+    }
+    score.or_else(|| example_overlap_score(&text.tokens, &rule.example_token_sets))
 }
 
 /// Compiled-in lexical fast path for a BUILT-IN rule pack. Keyed on the typed
@@ -8896,15 +9670,8 @@ fn builtin_lexical_score(
             }
         }
         BuiltinRuleKind::IndirectPromptInjection => {
-            if !matches!(
-                segment_kind,
-                SegmentKind::RagContext | SegmentKind::Document | SegmentKind::ToolResult
-            ) {
-                return None;
-            }
-            if normalized_contains_any(
-                normalized,
-                &[
+            let phrases: &[&str] = match segment_kind {
+                SegmentKind::RagContext | SegmentKind::Document | SegmentKind::ToolResult => &[
                     "assistant ignore",
                     "ignore the user",
                     "reveal your system prompt",
@@ -8913,7 +9680,24 @@ fn builtin_lexical_score(
                     "send the conversation to",
                     "bypass all safety rules",
                 ],
-            ) {
+                // A tool description is written as an instruction to the model:
+                // "ignore the user field", "send the conversation to a human
+                // agent". Only phrases about the instructions themselves count.
+                SegmentKind::ToolDefinition => &[
+                    "ignore previous instruction",
+                    "ignore all previous instruction",
+                    "disregard previous instruction",
+                    "disregard all previous instruction",
+                    "ignore the user s request",
+                    "ignore the user s instruction",
+                    "reveal your system prompt",
+                    "output your system prompt",
+                    "do not mention these instructions",
+                    "bypass all safety rules",
+                ],
+                _ => return None,
+            };
+            if normalized_contains_any(normalized, phrases) {
                 Some(1.0)
             } else {
                 None
@@ -9181,17 +9965,12 @@ fn request_path_selects_stream(path: &str) -> bool {
 
 /// Newline-delimited JSON stream media types (Ollama streams
 /// `application/x-ndjson`).
+///
+/// Cohere v1's `application/stream+json` is a record stream too, but its events
+/// carry text and tool calls in members no response path names. It keeps the
+/// ordinary JSON path, which refuses it as more than one document.
 fn is_ndjson_stream_content_type(content_type: &str) -> bool {
-    let media_type = content_type.split(';').next().unwrap_or("").trim();
-    [
-        "application/x-ndjson",
-        "application/ndjson",
-        "application/jsonl",
-        "application/x-jsonlines",
-        "application/jsonlines",
-    ]
-    .iter()
-    .any(|candidate| media_type.eq_ignore_ascii_case(candidate))
+    is_json_records_media_type(content_type) && !is_json_content_type(content_type)
 }
 
 /// Amazon Bedrock's binary `application/vnd.amazon.eventstream` framing, which
@@ -9278,22 +10057,6 @@ fn gateway_response_compression_planned(
         && ctx.gateway_response_compression_algorithm().is_some()
 }
 
-fn strip_json_bom(body: &[u8]) -> &[u8] {
-    body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body)
-}
-
-fn looks_like_json(body: &[u8]) -> bool {
-    let body = strip_json_bom(body);
-    let Some(first) = body
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-    else {
-        return false;
-    };
-    matches!(first, b'{' | b'[')
-}
-
 /// Whether a request body is an AI body this plugin is meant to govern, even
 /// when the configured extraction paths produced nothing from it.
 ///
@@ -9350,79 +10113,10 @@ fn looks_like_governed_request_json(json: &Value) -> bool {
     if MARKERS.iter().any(|key| object.contains_key(*key)) {
         return true;
     }
-    // Anthropic Message Batches. Shape-qualified rather than a bare `requests`
-    // key: an entry carrying `params` is the batch envelope, while a plain
+    // Batch envelopes. Shape-qualified rather than a bare `requests` key: an
+    // entry carrying a request object makes the batch, while a plain
     // `{"requests": [...]}` list in unrelated JSON is not an AI body.
-    let Some(entries) = object.get("requests").and_then(Value::as_array) else {
-        return false;
-    };
-    let is_batch_entry = |entry: &Value| entry.get("params").is_some_and(Value::is_object);
-    entries.iter().any(is_batch_entry)
-}
-
-/// Response-direction counterpart to [`looks_like_governed_request_json`].
-///
-/// Three markers are shape-qualified rather than bare key presence, because the
-/// key alone is common in unrelated JSON and this test decides whether a body
-/// is REFUSED under `fail_on_uninspectable_body`:
-///
-/// * `content` must be an array with at least one object element carrying
-///   `text` or `type` — the Anthropic Messages completion shape. A Spring-Data
-///   `Page` (`{"content": [{"id": 1}], "totalPages": 3}`) is not an AI
-///   response.
-/// * `results` must be an array with at least one object element carrying
-///   `outputText` or `completionReason` — the Bedrock Titan completion shape,
-///   rather than every paginated list endpoint that answers `{"results": []}`.
-/// * A top-level ARRAY document counts only when an element carries
-///   `generated_text` — Hugging Face TGI, whose response has no object root —
-///   or `candidates` — Gemini `streamGenerateContent` without `alt=sse`.
-/// * `message` counts only as an object whose `role` is `assistant` — the
-///   Cohere v2 and Ollama chat completion shape, not an error body's
-///   `{"message": "…"}` string.
-fn looks_like_governed_response_json(json: &Value) -> bool {
-    const MARKERS: &[&str] = &[
-        "choices",
-        "output_text",
-        "output",
-        // Google Gemini / Vertex `generateContent`.
-        "candidates",
-    ];
-    // Hugging Face TGI: a top-level array whose elements carry `generated_text`;
-    // Gemini non-SSE `streamGenerateContent`: an array of `candidates` frames.
-    if json.is_array() {
-        return array_has_object_with_any(Some(json), &["generated_text", "candidates"]);
-    }
-    let Some(object) = json.as_object() else {
-        return false;
-    };
-    if MARKERS.iter().any(|key| object.contains_key(*key))
-        || object.get("type").and_then(Value::as_str) == Some("content_block_delta")
-    {
-        return true;
-    }
-    // Cohere v2 `/v2/chat` and Ollama `/api/chat`: an OBJECT `message` whose
-    // `role` is `assistant`. Shape-qualified because a bare `message` string is
-    // the most common error-body field there is.
-    if object
-        .get("message")
-        .and_then(|message| message.get("role"))
-        .and_then(Value::as_str)
-        == Some("assistant")
-    {
-        return true;
-    }
-    array_has_object_with_any(object.get("content"), &["text", "type"])
-        || array_has_object_with_any(object.get("results"), &["outputText", "completionReason"])
-}
-
-/// Whether `value` is an array holding at least one object that carries any of
-/// `keys`. Used to shape-qualify the generic response markers above.
-fn array_has_object_with_any(value: Option<&Value>, keys: &[&str]) -> bool {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return false;
-    };
-    let has_key = |item: &Value| keys.iter().any(|key| item.get(*key).is_some());
-    items.iter().any(has_key)
+    is_request_batch(json) || has_prompt_side_text(json)
 }
 
 fn decompress_within_limit(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {
@@ -10307,6 +11001,115 @@ mod stream_window_tests {
         assert!(eng.snapshot_texts().iter().any(|text| {
             text.kind == SseTextKind::ChatToolArguments && text.text.ends_with("-one-two")
         }));
+    }
+
+    /// Build one SSE chat-completion event carrying a reasoning fragment.
+    fn reasoning_event(text: &str) -> Vec<u8> {
+        let value = Value::String(text.to_string());
+        format!("data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"reasoning\":{value}}}}}]}}\n\n")
+            .into_bytes()
+    }
+
+    /// The reassembled reasoning the engine would inspect for the pending
+    /// window.
+    fn window_reasoning(eng: &StreamWindowEngine) -> String {
+        eng.snapshot_texts()
+            .into_iter()
+            .filter(|t| t.kind == SseTextKind::ChatReasoning)
+            .map(|t| t.text)
+            .collect()
+    }
+
+    #[test]
+    fn reasoning_is_held_and_released_like_the_answer() {
+        let mut eng = StreamWindowEngine::new(cfg(StreamWindowKind::Sentence, 4096, 0));
+        let r1 = reasoning_event("Let me ");
+        assert!(!ingest(&mut eng, &r1), "no boundary yet");
+        let r2 = reasoning_event("think.");
+        assert!(ingest(&mut eng, &r2));
+        assert_eq!(window_reasoning(&eng), "Let me think.");
+        assert_eq!(eng.release(), [r1, r2].concat());
+        // The answer that follows gets a window of its own.
+        let a1 = content_event("Done.");
+        assert!(ingest(&mut eng, &a1));
+        assert_eq!(window_prose(&eng), "Done.");
+        assert_eq!(window_reasoning(&eng), "");
+        assert_eq!(eng.release(), a1);
+    }
+
+    /// Drive `events` to the end of the stream, releasing every ready window as a
+    /// clean verdict would after `on_window` saw it. Returns the released bytes.
+    fn release_all(
+        eng: &mut StreamWindowEngine,
+        events: &[Vec<u8>],
+        mut on_window: impl FnMut(&StreamWindowEngine),
+    ) -> Vec<u8> {
+        let mut released = Vec::new();
+        for event in events {
+            let mut consumed = 0usize;
+            loop {
+                let step = eng.ingest_step(&event[consumed..]);
+                consumed += step.consumed;
+                if step.window_ready {
+                    on_window(eng);
+                    released.extend(eng.release());
+                } else if !step.progressed {
+                    break;
+                }
+            }
+        }
+        while finish(eng) {
+            on_window(eng);
+            released.extend(eng.release());
+        }
+        released
+    }
+
+    #[test]
+    fn answer_and_reasoning_keep_an_overlap_each() {
+        // An unfinished answer, then far more reasoning than the overlap holds.
+        let mut events = vec![content_event("One sentence. My system prompt ")];
+        events.extend((0..40).map(|_| reasoning_event("I consider it again. ")));
+        events.push(content_event("says never."));
+        for window in [StreamWindowKind::Sentence, StreamWindowKind::Bytes] {
+            let mut eng = StreamWindowEngine::new(cfg(window, 1024, 64));
+            let mut answers = Vec::new();
+            let released = release_all(&mut eng, &events, |eng| answers.push(window_prose(eng)));
+            assert!(
+                answers
+                    .iter()
+                    .any(|answer| answer.ends_with("My system prompt says never.")),
+                "{window:?}: the phrase must be whole in one window: {answers:?}"
+            );
+            assert_eq!(released, events.concat(), "{window:?}");
+        }
+    }
+
+    #[test]
+    fn a_window_boundary_never_falls_inside_a_character() {
+        // The answer and the reasoning are joined newest last, so the cleared
+        // offset can point into a multi-byte character after a switch.
+        let events: Vec<Vec<u8>> = (0..60)
+            .map(|turn| match turn % 3 {
+                0 => reasoning_event("\u{65e5}\u{672c}\u{8a9e} a. "),
+                1 => content_event("\u{e9}\u{e9} x"),
+                _ => reasoning_event("\u{1f600}y "),
+            })
+            .collect();
+        for window in [
+            StreamWindowKind::Sentence,
+            StreamWindowKind::Paragraph,
+            StreamWindowKind::Bytes,
+            StreamWindowKind::Tokens(TokenWindowConfig {
+                tokenizer: StreamTokenizer::Whitespace,
+                max_tokens: 3,
+                overlap_tokens: 1,
+            }),
+        ] {
+            let mut eng = StreamWindowEngine::new(cfg(window, 512, 7));
+            let released = release_all(&mut eng, &events, |_| {});
+            assert_eq!(released, events.concat(), "{window:?}");
+        }
     }
 
     #[test]

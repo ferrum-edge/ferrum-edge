@@ -5905,6 +5905,10 @@ async fn final_body_rejects_malformed_missing_and_ambiguous_final_models() {
         // Duplicate members make the provider-visible generation
         // parser-dependent: the committed value must not launder the other one.
         br#"{"model":"gpt-4o-expensive","model":"gpt-4o","stream":true}"#.to_vec(),
+        // So does a member name in another letter case, which some providers
+        // accept.
+        br#"{"model":"gpt-4o","Model":"gpt-4o-expensive","stream":true}"#.to_vec(),
+        br#"{"model":"gpt-4o","messages":[],"Messages":[],"stream":true}"#.to_vec(),
     ] {
         let body = streaming_request("gpt-4o");
         let mut ctx = post_ctx(&body);

@@ -104,11 +104,16 @@ use tracing::warn;
 
 use super::charged_decode::{ChargedDecodeError, decode_charged_content_coding_chain};
 use super::request_representation;
+use super::utils::ai_message_shapes::{
+    for_each_request_document, has_prompt_side_text, is_request_batch,
+};
 use super::utils::ai_pii::{KeyedBodyHasher, PiiRedactor};
+use super::utils::ai_request_schemas::{ToolPart, visit_tool_definitions};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::byte_budget::{ByteBudget, ByteLease};
 use super::utils::content_encoding::{DecodeLimits, parse_content_codings_including_zstd};
 use super::utils::grpc_method::{canonical_grpc_method, resolve_grpc_method_path};
+use super::utils::json_member_case::{flag_in_any_case, request_case_conflict};
 use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc;
 use super::utils::metadata_redaction::{
@@ -3910,7 +3915,14 @@ impl AiTranscriptAudit {
             && !scan_limited
             && parsed.is_none()
             && mcp_jsonrpc::may_carry_tool_call(body);
+        // A call with a member name in another letter case is one to some
+        // servers. It stays an MCP candidate, with an empty section when it has
+        // no exact spelling to describe.
+        let case_variant_tool_call = parsed
+            .as_ref()
+            .is_some_and(mcp_jsonrpc::has_case_variant_tool_call);
         let carries_tool_call = parsed.as_ref().is_some_and(mcp_jsonrpc::has_tool_call)
+            || case_variant_tool_call
             || bounded_mcp_scan
                 .as_ref()
                 .is_some_and(|scan| !matches!(scan, mcp_jsonrpc::RequestScan::NoToolCall))
@@ -3952,9 +3964,7 @@ impl AiTranscriptAudit {
             || unreadable_document
             || parsed
                 .as_ref()
-                .and_then(|json| json.get("stream"))
-                .and_then(Value::as_bool)
-                == Some(true);
+                .is_some_and(|json| flag_in_any_case(json, "stream"));
 
         // Every staged AI candidate is eligible for stream capture.
         // `forces_reqwest_dispatch` and `response_stream_inspector` apply the
@@ -3989,6 +3999,7 @@ impl AiTranscriptAudit {
                 .as_ref()
                 .filter(|_| is_mcp)
                 .and_then(|json| self.mcp_section(json, exportable))
+                .or_else(|| (is_mcp && case_variant_tool_call).then(|| empty_mcp_section(body)))
         };
         let mcp_retained_bytes = staged_mcp.as_ref().map_or(0, |mcp| mcp.retained_bytes);
         let mcp_arguments_bytes = staged_mcp.as_ref().map_or(0, |mcp| mcp.arguments_bytes);
@@ -4176,9 +4187,7 @@ impl AiTranscriptAudit {
             || unreadable_document
             || parsed
                 .as_ref()
-                .and_then(|json| json.get("stream"))
-                .and_then(Value::as_bool)
-                == Some(true)
+                .is_some_and(|json| flag_in_any_case(json, "stream"))
         {
             ctx.metadata
                 .insert(MD_STREAM_REQUEST.to_string(), "true".to_string());
@@ -8589,6 +8598,9 @@ fn bound_short_metadata(raw: &str) -> String {
 
 /// Bound request-derived tool/function names for staging/export.
 ///
+/// The names are those of every definition the model reads, in every shape that
+/// [`visit_tool_definitions`] knows, for each request of a batch.
+///
 /// Same redact-then-bound ordering as [`bound_model_str`] for protected modes:
 /// each observed name is redacted in full before the per-name / aggregate
 /// UTF-8-safe admit decision, while truncation evidence hashes the original
@@ -8605,56 +8617,52 @@ fn extract_tool_names_bounded(
     let mut truncated = false;
     let mut saw_any = false;
 
-    for key in ["tools", "functions"] {
-        let Some(entries) = json.get(key).and_then(Value::as_array) else {
-            continue;
-        };
-        for entry in entries {
-            let Some(name) = entry
-                .get("function")
-                .and_then(|function| function.get("name"))
-                .and_then(Value::as_str)
-                .or_else(|| entry.get("name").and_then(Value::as_str))
-            else {
-                continue;
-            };
-            saw_any = true;
-            // Evidence hash covers every observed name before any admit/omit,
-            // without cloning the raw excess into the retained set.
-            hasher.update(name.as_bytes());
-            hasher.update(&[0]);
+    let mut observe = |name: &str| {
+        saw_any = true;
+        // Evidence hash covers every observed name before any admit/omit,
+        // without cloning the raw excess into the retained set.
+        hasher.update(name.as_bytes());
+        hasher.update(&[0]);
 
-            // Protected modes: redact the full name first (temporary), then
-            // select the retained UTF-8-safe prefix. full_body keeps raw.
-            // Truncation evidence is driven by the original unredacted length.
-            if name.len() > MAX_TOOL_NAME_BYTES {
-                truncated = true;
-            }
-            let redacted;
-            let candidate = if redact_before_bound {
-                redacted = redactor.redact(name);
-                redacted.as_str()
-            } else {
-                name
-            };
-            let admitted = if candidate.len() > MAX_TOOL_NAME_BYTES {
-                truncated = true;
-                truncate_str_ref(candidate, MAX_TOOL_NAME_BYTES)
-            } else {
-                candidate
-            };
-
-            if names.len() >= MAX_TOOL_NAMES
-                || aggregate_bytes.saturating_add(admitted.len()) > MAX_TOOL_NAMES_AGGREGATE_BYTES
-            {
-                truncated = true;
-                omitted = omitted.saturating_add(1);
-                continue;
-            }
-            aggregate_bytes = aggregate_bytes.saturating_add(admitted.len());
-            names.push(admitted.to_string());
+        // Protected modes: redact the full name first (temporary), then
+        // select the retained UTF-8-safe prefix. full_body keeps raw.
+        // Truncation evidence is driven by the original unredacted length.
+        if name.len() > MAX_TOOL_NAME_BYTES {
+            truncated = true;
         }
-    }
+        let redacted;
+        let candidate = if redact_before_bound {
+            redacted = redactor.redact(name);
+            redacted.as_str()
+        } else {
+            name
+        };
+        let admitted = if candidate.len() > MAX_TOOL_NAME_BYTES {
+            truncated = true;
+            truncate_str_ref(candidate, MAX_TOOL_NAME_BYTES)
+        } else {
+            candidate
+        };
+
+        if names.len() >= MAX_TOOL_NAMES
+            || aggregate_bytes.saturating_add(admitted.len()) > MAX_TOOL_NAMES_AGGREGATE_BYTES
+        {
+            truncated = true;
+            omitted = omitted.saturating_add(1);
+            return;
+        }
+        aggregate_bytes = aggregate_bytes.saturating_add(admitted.len());
+        names.push(admitted.to_string());
+    };
+    for_each_request_document(json, &mut |request| {
+        visit_tool_definitions(request, &mut |_, member| {
+            if member.part == ToolPart::Name
+                && let Some(name) = member.value.as_str()
+            {
+                observe(name);
+            }
+        });
+    });
 
     if !saw_any {
         return BoundedToolNames::default();
@@ -9276,7 +9284,10 @@ fn cfg_streaming(obj: &Value, key: &str) -> Result<StreamingCapture, String> {
 /// Whether a parsed request body looks like an LLM/AI call. Mirrors
 /// `ai_rate_limiter::json_looks_like_ai_request`: a strong marker alone
 /// qualifies; a generic weak marker qualifies only alongside a top-level
-/// `model` field, so ordinary JSON on a shared proxy is not misclassified.
+/// `model` field, so ordinary JSON on a shared proxy is not misclassified. A
+/// batch envelope of complete requests and a completion request with text beside
+/// its prompt qualify too, and so does a request that only some backends can
+/// read, because a member name is in another letter case.
 fn json_looks_like_ai_request(json: &Value) -> bool {
     const STRONG_MARKERS: &[&str] = &[
         "messages",
@@ -9298,7 +9309,10 @@ fn json_looks_like_ai_request(json: &Value) -> bool {
     {
         return true;
     }
-    object.contains_key("model") && WEAK_MARKERS.iter().any(|field| object.contains_key(*field))
+    (object.contains_key("model") && WEAK_MARKERS.iter().any(|field| object.contains_key(*field)))
+        || is_request_batch(json)
+        || has_prompt_side_text(json)
+        || request_case_conflict(json).is_some()
 }
 
 // ══════════════════════════════════════════════════════════════════════

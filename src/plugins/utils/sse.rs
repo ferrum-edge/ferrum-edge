@@ -27,6 +27,8 @@
 //! check still streams the body via the existing escape hatch. This helper
 //! covers the request-side case.
 use super::super::RequestContext;
+use super::ai_response_shapes::{MessageSideText, visit_message_side_texts};
+use super::responses_finished::KnownTexts;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -606,6 +608,17 @@ pub fn floor_char_boundary(s: &str, idx: usize) -> usize {
     i
 }
 
+/// Raise `idx` to the nearest UTF-8 char boundary at or above it in `s`, at most
+/// `s.len()`. The counterpart of [`floor_char_boundary`] for an offset that
+/// must not move back.
+pub fn ceil_char_boundary(s: &str, idx: usize) -> usize {
+    let mut i = idx.min(s.len());
+    while !s.is_char_boundary(i) {
+        i += 1;
+    }
+    i
+}
+
 /// Byte index just past the last sentence-terminating `.`/`!`/`?` that is
 /// followed by whitespace (or end of text) in `s`, or `None` when `s` holds no
 /// complete sentence. Lets streamed inspection release windows at sentence
@@ -632,7 +645,7 @@ pub fn last_paragraph_boundary(s: &str) -> Option<usize> {
 
 /// Logical role of a reassembled streaming-SSE text fragment, so callers can map
 /// it onto their own segment taxonomy without re-deriving the JSON shape.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SseTextKind {
     /// Legacy Completions assistant text (`$.choices[*].text`).
     CompletionText,
@@ -646,9 +659,33 @@ pub enum SseTextKind {
     ChatToolArguments,
     /// Responses-API assistant text (`response.output_text.delta` events).
     ResponsesText,
-    /// Responses-API function-call arguments
-    /// (`response.function_call_arguments.delta` events).
+    /// What a Responses-API tool call is run with
+    /// (`response.function_call_arguments.delta` events; extended shapes add
+    /// the other tool kinds, see [`is_responses_tool_input_delta`]).
     ResponsesArguments,
+    /// What a tool the provider ran returned (`$.output[*].output`), the sources
+    /// an answer cites included. No event streams it in fragments, so only
+    /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
+    /// produces it.
+    ResponsesToolResult,
+    /// Responses-API tool name, announced by `response.output_item.*`
+    /// (`$.output[*].name`). Extended shapes only.
+    ResponsesToolName,
+    /// Responses-API refusal text (`$.output[*].content[*].refusal`). Extended
+    /// shapes only.
+    ResponsesRefusal,
+    /// Responses-API reasoning summary text (`$.output[*].summary[*].text`).
+    /// Extended shapes only.
+    ResponsesReasoningSummary,
+    /// Chat-completions refusal text beside `delta.content`
+    /// (`$.choices[*].delta.refusal`). Extended shapes only, like the two
+    /// below; see [`visit_message_side_texts`] for the spellings each covers.
+    ChatRefusal,
+    /// Chat-completions reasoning text (`$.choices[*].delta.reasoning`).
+    ChatReasoning,
+    /// Chat-completions audio transcript
+    /// (`$.choices[*].delta.audio.transcript`).
+    ChatTranscript,
     /// Anthropic Messages assistant text, reassembled from the `text_delta`
     /// fragments of one content block (`$.content[*].text`).
     AnthropicText,
@@ -817,6 +854,22 @@ fn bounded_slot<'a, K: Copy + Eq + Hash, V: Default>(
     &mut entries[pos].1
 }
 
+/// Drop up to `remaining` leading bytes of `text`, snapped down to a character
+/// boundary, and charge them to `remaining`.
+fn drain_prefix(text: &mut String, remaining: &mut usize) {
+    if *remaining == 0 {
+        return;
+    }
+    if *remaining >= text.len() {
+        *remaining -= text.len();
+        text.clear();
+    } else {
+        let cut = floor_char_boundary(text, *remaining);
+        text.drain(..cut);
+        *remaining = 0;
+    }
+}
+
 /// A coherent text fragment reassembled from many streaming-SSE delta frames.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SseText {
@@ -906,10 +959,10 @@ pub struct SseReassembler {
     responses_text: Vec<((usize, usize), String)>,
     /// Lookup table for `responses_text`, avoiding linear scans over untrusted indexes.
     responses_text_positions: HashMap<(usize, usize), usize>,
-    /// Responses-API function-call arguments keyed by `output_index`.
-    responses_args: Vec<(usize, String)>,
-    /// Lookup table for `responses_args`, avoiding linear scans over untrusted indexes.
-    responses_args_positions: HashMap<usize, usize>,
+    /// Responses-API tool name + arguments keyed by `output_index`.
+    responses_calls: Vec<(usize, ToolCallAccumulator)>,
+    /// Lookup table for `responses_calls`, avoiding linear scans over untrusted indexes.
+    responses_call_positions: HashMap<usize, usize>,
     /// Anthropic Messages content blocks keyed by their event `index`, bounded
     /// by [`MAX_ANTHROPIC_CONTENT_BLOCKS`].
     anthropic_blocks: Vec<(usize, AnthropicBlockAccumulator)>,
@@ -950,9 +1003,8 @@ pub struct SseReassembler {
     provider_uninspectable: bool,
     /// Opt-in for the shapes
     /// [`with_extended_provider_shapes`](Self::with_extended_provider_shapes)
-    /// adds. Off by default so a caller
-    /// that keeps its own side accumulators for them (`ai_response_guard`
-    /// tracks legacy `function_call` itself) does not read them twice.
+    /// adds. Off by default so a caller that keeps its own side accumulators
+    /// for them does not read them twice.
     extended_provider_shapes: bool,
     /// `choice_index -> legacy Chat Completions function_call name + arguments`.
     function_calls: Vec<(usize, ToolCallAccumulator)>,
@@ -975,6 +1027,95 @@ pub struct SseReassembler {
     cohere_citation_sources: Vec<((usize, usize), String)>,
     /// Lookup table for `cohere_citation_sources`.
     cohere_citation_source_positions: HashMap<(usize, usize), usize>,
+    /// Text a client shows apart from the answer: refusal, reasoning, and
+    /// transcript of chat-completion and Responses-API streams.
+    side_texts: Vec<(SideTextKey, String)>,
+    /// Lookup table for `side_texts`, avoiding linear scans over untrusted indexes.
+    side_text_positions: HashMap<SideTextKey, usize>,
+    /// The newest prose went to `side_texts` rather than to the answer.
+    side_text_is_newest: bool,
+    /// Texts of a Responses-API stream that were read already. Extended shapes
+    /// only.
+    known_texts: KnownTexts,
+}
+
+/// Which text one [`SseReassembler`] side accumulator holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct SideTextKey {
+    kind: SseTextKind,
+    /// Where the text is in the chat delta, or in the Responses-API part.
+    location: &'static str,
+    /// Choice index, or Responses-API output index.
+    index: usize,
+    /// Responses-API content or summary index; `0` for a chat delta.
+    part: usize,
+}
+
+impl SideTextKey {
+    fn json_path(self) -> String {
+        let Self {
+            kind,
+            location,
+            index,
+            part,
+        } = self;
+        match kind {
+            SseTextKind::ResponsesReasoningSummary => {
+                format!("$.output[{index}].summary[{part}].{location}")
+            }
+            SseTextKind::ResponsesText | SseTextKind::ResponsesRefusal => {
+                format!("$.output[{index}].content[{part}].{location}")
+            }
+            _ => format!("$.choices[{index}].delta.{location}"),
+        }
+    }
+}
+
+/// Responses-API events that stream text a client shows apart from the output
+/// text: the suffix of the event type, the kind of the text, and its member in
+/// the content or summary part.
+const RESPONSES_SIDE_TEXT_DELTAS: &[(&str, SseTextKind, &str)] = &[
+    ("refusal.delta", SseTextKind::ResponsesRefusal, "refusal"),
+    (
+        "reasoning_summary_text.delta",
+        SseTextKind::ResponsesReasoningSummary,
+        "text",
+    ),
+    // A reasoning item's `content[]` part: `$.output[*].content[*].text`.
+    ("reasoning_text.delta", SseTextKind::ResponsesText, "text"),
+    // `response.audio.transcript.delta` and its later spellings.
+    ("transcript.delta", SseTextKind::ResponsesText, "transcript"),
+];
+
+/// Responses-API events that stream what a tool call is run with: the
+/// `arguments` of a function or MCP call, the `input` of a custom tool call, and
+/// the `code` of a code interpreter call.
+const RESPONSES_TOOL_INPUT_DELTAS: &[&str] = &[
+    "function_call_arguments.delta",
+    "mcp_call_arguments.delta",
+    "custom_tool_call_input.delta",
+    "code_interpreter_call_code.delta",
+];
+
+/// Whether a Responses-API event type streams what a tool call is run with, in
+/// its `delta` string.
+pub fn is_responses_tool_input_delta(event_type: &str) -> bool {
+    RESPONSES_TOOL_INPUT_DELTAS
+        .iter()
+        .any(|suffix| event_type.ends_with(*suffix))
+}
+
+/// Whether a Responses-API event type streams text a client shows, in its
+/// `delta` string: output text, refusal, reasoning, or transcript.
+pub fn is_responses_text_delta(event_type: &str) -> bool {
+    event_type.ends_with("output_text.delta") || responses_side_text_delta(event_type).is_some()
+}
+
+fn responses_side_text_delta(event_type: &str) -> Option<(SseTextKind, &'static str)> {
+    RESPONSES_SIDE_TEXT_DELTAS
+        .iter()
+        .find(|(suffix, _, _)| event_type.ends_with(*suffix))
+        .map(|&(_, kind, location)| (kind, location))
 }
 
 impl SseReassembler {
@@ -982,9 +1123,15 @@ impl SseReassembler {
         Self::default()
     }
 
-    /// A reassembler that additionally folds two shapes the default one
+    /// A reassembler that additionally folds the shapes the default one
     /// leaves to its callers:
     ///
+    /// * the text a chat-completion delta carries beside its `content` —
+    ///   refusal, reasoning, and transcript in every spelling
+    ///   [`visit_message_side_texts`] names — per choice index and spelling;
+    /// * the Responses-API refusal, reasoning, and transcript deltas per output
+    ///   and part index, the tool input of every tool kind
+    ///   ([`is_responses_tool_input_delta`]), and the tool name;
     /// * legacy Chat Completions `choices[].delta.function_call.{name,
     ///   arguments}` fragments, per choice index; and
     /// * Cohere v2 `/v2/chat` streaming events (`content-start` /
@@ -995,7 +1142,7 @@ impl SseReassembler {
     ///   non-string text/name/arguments, or a non-text content part inside an
     ///   identified Cohere v2 stream marks it uninspectable.
     ///
-    /// Both families are bounded like the OpenAI-style families: at most
+    /// Every family is bounded like the OpenAI-style families: at most
     /// [`MAX_OPENAI_STREAM_ACCUMULATORS`] live keys each, with the excess
     /// folded into one overflow accumulator and the stream marked
     /// uninspectable.
@@ -1006,13 +1153,42 @@ impl SseReassembler {
         }
     }
 
-    /// The assistant prose reassembled so far — legacy Completions `text`,
-    /// chat-completion `delta.content`, and Responses-API output text. This is
-    /// the stream that windowed inspection scans for sentence / paragraph
-    /// boundaries; tool-call arguments are inspected separately. With parallel
-    /// choices (`n > 1`) the texts are concatenated, which is an approximation —
-    /// `n = 1` is the dominant streaming case.
+    /// The assistant prose reassembled so far: the
+    /// [`answer_content`](Self::answer_content) and the
+    /// [`side_content`](Self::side_content) beside it, whichever grew last at
+    /// the end. This is the stream that windowed inspection scans for sentence /
+    /// paragraph boundaries; tool-call arguments are inspected separately.
     pub fn assistant_content(&self) -> String {
+        let (mut combined, newest) = if self.side_text_is_newest {
+            (self.answer_content(), self.side_content())
+        } else {
+            (self.side_content(), self.answer_content())
+        };
+        combined.push_str(&newest);
+        combined
+    }
+
+    /// The text a client shows apart from the answer, reassembled so far:
+    /// refusal, reasoning, and transcript.
+    pub fn side_content(&self) -> String {
+        self.side_texts
+            .iter()
+            .map(|(_key, text)| text.as_str())
+            .collect()
+    }
+
+    /// Byte length of [`side_content`](Self::side_content) without allocating
+    /// the joined string.
+    pub fn side_content_len(&self) -> usize {
+        self.side_texts.iter().map(|(_key, text)| text.len()).sum()
+    }
+
+    /// The answer reassembled so far — legacy Completions `text`,
+    /// chat-completion `delta.content`, Responses-API output text, and the
+    /// provider-native equivalents. With parallel choices (`n > 1`) the texts are
+    /// concatenated, which is an approximation — `n = 1` is the dominant
+    /// streaming case.
+    pub fn answer_content(&self) -> String {
         let mut combined = String::new();
         for (_choice, text) in &self.completion_text {
             combined.push_str(text);
@@ -1066,6 +1242,7 @@ impl SseReassembler {
             .saturating_add(self.anthropic_error_text.len())
             .saturating_add(cohere)
             .saturating_add(self.cohere_tool_plan.len())
+            .saturating_add(self.side_content_len())
     }
 
     /// Total bytes retained across every reassembled text accumulator (assistant
@@ -1101,10 +1278,10 @@ impl SseReassembler {
             .iter()
             .map(|(_, text)| text.len())
             .sum::<usize>();
-        let responses_args = self
-            .responses_args
+        let responses_calls = self
+            .responses_calls
             .iter()
-            .map(|(_, text)| text.len())
+            .map(|(_, call)| call.name.len().saturating_add(call.arguments.len()))
             .sum::<usize>();
         let anthropic = self
             .anthropic_blocks
@@ -1152,7 +1329,7 @@ impl SseReassembler {
             .saturating_add(content)
             .saturating_add(tool_calls)
             .saturating_add(responses_text)
-            .saturating_add(responses_args)
+            .saturating_add(responses_calls)
             .saturating_add(anthropic)
             .saturating_add(gemini)
             .saturating_add(self.tgi_text.len())
@@ -1162,6 +1339,7 @@ impl SseReassembler {
             .saturating_add(self.cohere_tool_plan.len())
             .saturating_add(cohere_tool_calls)
             .saturating_add(cohere_citation_sources)
+            .saturating_add(self.side_content_len())
     }
 
     /// Number of live keyed accumulators across every family.
@@ -1171,13 +1349,14 @@ impl SseReassembler {
             .saturating_add(self.content.len())
             .saturating_add(self.tool_calls.len())
             .saturating_add(self.responses_text.len())
-            .saturating_add(self.responses_args.len())
+            .saturating_add(self.responses_calls.len())
             .saturating_add(self.anthropic_blocks.len())
             .saturating_add(self.gemini_candidates.len())
             .saturating_add(self.function_calls.len())
             .saturating_add(self.cohere_text.len())
             .saturating_add(self.cohere_tool_calls.len())
             .saturating_add(self.cohere_citation_sources.len())
+            .saturating_add(self.side_texts.len())
     }
 
     /// `true` when a stream identified as a provider protocol this reassembler
@@ -1216,6 +1395,17 @@ impl SseReassembler {
     /// content it never scanned. Sticky once set.
     pub fn provider_stream_uninspectable(&self) -> bool {
         self.provider_uninspectable
+    }
+
+    /// The texts of a Responses-API stream that were read already, so that a
+    /// caller can tell a finished copy that only repeats one of them.
+    pub fn known_texts(&self) -> &KnownTexts {
+        &self.known_texts
+    }
+
+    /// See [`known_texts`](Self::known_texts).
+    pub fn known_texts_mut(&mut self) -> &mut KnownTexts {
+        &mut self.known_texts
     }
 
     /// Whether this is a Gemini stream with independently rendered candidates.
@@ -1279,11 +1469,16 @@ impl SseReassembler {
                 text,
             );
         }
-        for (output, text) in &self.responses_args {
+        for (output, accum) in &self.responses_calls {
+            push(
+                SseTextKind::ResponsesToolName,
+                format!("$.output[{output}].name"),
+                &accum.name,
+            );
             push(
                 SseTextKind::ResponsesArguments,
                 format!("$.output[{output}].arguments"),
-                text,
+                &accum.arguments,
             );
         }
         for (index, block) in &self.anthropic_blocks {
@@ -1373,6 +1568,9 @@ impl SseReassembler {
                 text,
             );
         }
+        for (key, text) in &self.side_texts {
+            push(key.kind, key.json_path(), text);
+        }
         out
     }
 
@@ -1422,6 +1620,10 @@ impl SseReassembler {
                 .iter()
                 .any(|(_choice, accum)| !accum.name.is_empty())
             || self
+                .responses_calls
+                .iter()
+                .any(|(_output, accum)| !accum.name.is_empty())
+            || self
                 .cohere_tool_calls
                 .iter()
                 .any(|(_index, accum)| !accum.name.is_empty());
@@ -1430,9 +1632,9 @@ impl SseReassembler {
             .iter()
             .any(|(_key, accum)| !accum.arguments.is_empty())
             || self
-                .responses_args
+                .responses_calls
                 .iter()
-                .any(|(_output, text)| !text.is_empty())
+                .any(|(_output, accum)| !accum.arguments.is_empty())
             || self
                 .anthropic_blocks
                 .iter()
@@ -1469,8 +1671,8 @@ impl SseReassembler {
         for (_key, accum) in self.tool_calls.iter_mut().rev() {
             retain_tail_within_budget(&mut accum.arguments, &mut argument_remaining);
         }
-        for (_output, text) in self.responses_args.iter_mut().rev() {
-            retain_tail_within_budget(text, &mut argument_remaining);
+        for (_output, accum) in self.responses_calls.iter_mut().rev() {
+            retain_tail_within_budget(&mut accum.arguments, &mut argument_remaining);
         }
         for (_index, block) in self.anthropic_blocks.iter_mut().rev() {
             retain_tail_within_budget(&mut block.input_json, &mut argument_remaining);
@@ -1489,6 +1691,9 @@ impl SseReassembler {
         }
         let mut name_remaining = name_budget;
         for (_key, accum) in self.tool_calls.iter_mut().rev() {
+            retain_tail_within_budget(&mut accum.name, &mut name_remaining);
+        }
+        for (_output, accum) in self.responses_calls.iter_mut().rev() {
             retain_tail_within_budget(&mut accum.name, &mut name_remaining);
         }
         for (_index, block) in self.anthropic_blocks.iter_mut().rev() {
@@ -1528,11 +1733,11 @@ impl SseReassembler {
         for (position, (key, _source)) in self.cohere_citation_sources.iter().enumerate() {
             self.cohere_citation_source_positions.insert(*key, position);
         }
-        self.responses_args
-            .retain(|(_output, text)| !text.is_empty());
-        self.responses_args_positions.clear();
-        for (position, (output, _text)) in self.responses_args.iter().enumerate() {
-            self.responses_args_positions.insert(*output, position);
+        self.responses_calls
+            .retain(|(_output, accum)| !accum.name.is_empty() || !accum.arguments.is_empty());
+        self.responses_call_positions.clear();
+        for (position, (output, _accum)) in self.responses_calls.iter().enumerate() {
+            self.responses_call_positions.insert(*output, position);
         }
         self.compact_anthropic_blocks();
         self.compact_gemini_candidates();
@@ -1564,8 +1769,23 @@ impl SseReassembler {
         }
     }
 
+    /// Drop the first `prefix_len` bytes of
+    /// [`side_content`](Self::side_content), keeping the tail. The side-text
+    /// counterpart of [`drain_assistant_prefix`](Self::drain_assistant_prefix).
+    pub fn drain_side_prefix(&mut self, prefix_len: usize) {
+        let mut remaining = prefix_len;
+        for (_key, text) in &mut self.side_texts {
+            drain_prefix(text, &mut remaining);
+        }
+        self.side_texts.retain(|(_key, text)| !text.is_empty());
+        self.side_text_positions.clear();
+        for (position, (key, _text)) in self.side_texts.iter().enumerate() {
+            self.side_text_positions.insert(*key, position);
+        }
+    }
+
     /// Drop the first `prefix_len` bytes of the logical
-    /// [`assistant_content`](Self::assistant_content) (legacy Completions text,
+    /// [`answer_content`](Self::answer_content) (legacy Completions text,
     /// chat-completion content, then Responses-API output text), keeping the tail.
     ///
     /// Streamed `inspect` mode calls this after releasing an inspected-clean
@@ -1579,40 +1799,27 @@ impl SseReassembler {
     /// never drops un-inspected content).
     pub fn drain_assistant_prefix(&mut self, prefix_len: usize) {
         let mut remaining = prefix_len;
-        let drain_one = |text: &mut String, remaining: &mut usize| {
-            if *remaining == 0 {
-                return;
-            }
-            if *remaining >= text.len() {
-                *remaining -= text.len();
-                text.clear();
-            } else {
-                let cut = floor_char_boundary(text, *remaining);
-                text.drain(..cut);
-                *remaining = 0;
-            }
-        };
         for (_choice, text) in &mut self.completion_text {
-            drain_one(text, &mut remaining);
+            drain_prefix(text, &mut remaining);
         }
         for (_choice, text) in &mut self.content {
-            drain_one(text, &mut remaining);
+            drain_prefix(text, &mut remaining);
         }
         for (_key, text) in &mut self.responses_text {
-            drain_one(text, &mut remaining);
+            drain_prefix(text, &mut remaining);
         }
         for (_index, block) in &mut self.anthropic_blocks {
-            drain_one(&mut block.text, &mut remaining);
+            drain_prefix(&mut block.text, &mut remaining);
         }
         for (_index, candidate) in &mut self.gemini_candidates {
-            drain_one(&mut candidate.text, &mut remaining);
+            drain_prefix(&mut candidate.text, &mut remaining);
         }
-        drain_one(&mut self.tgi_text, &mut remaining);
-        drain_one(&mut self.anthropic_error_text, &mut remaining);
+        drain_prefix(&mut self.tgi_text, &mut remaining);
+        drain_prefix(&mut self.anthropic_error_text, &mut remaining);
         for (_index, text) in &mut self.cohere_text {
-            drain_one(text, &mut remaining);
+            drain_prefix(text, &mut remaining);
         }
-        drain_one(&mut self.cohere_tool_plan, &mut remaining);
+        drain_prefix(&mut self.cohere_tool_plan, &mut remaining);
 
         self.cohere_text.retain(|(_index, text)| !text.is_empty());
         self.cohere_text_positions.clear();
@@ -1669,9 +1876,12 @@ impl SseReassembler {
             return;
         };
         for (positional, choice) in choices.iter().enumerate() {
+            // Backends that serialize every optional member send an explicit
+            // `null` in each delta that carries no call.
             let Some(function_call) = choice
                 .get("delta")
                 .and_then(|delta| delta.get("function_call"))
+                .filter(|function_call| !function_call.is_null())
             else {
                 continue;
             };
@@ -1974,12 +2184,19 @@ impl SseReassembler {
                 });
             }
         }
-        for (output, text) in self.responses_args {
-            if !text.is_empty() {
+        for (output, accum) in self.responses_calls {
+            if !accum.name.is_empty() {
+                out.push(SseText {
+                    kind: SseTextKind::ResponsesToolName,
+                    json_path: format!("$.output[{output}].name"),
+                    text: accum.name,
+                });
+            }
+            if !accum.arguments.is_empty() {
                 out.push(SseText {
                     kind: SseTextKind::ResponsesArguments,
                     json_path: format!("$.output[{output}].arguments"),
-                    text,
+                    text: accum.arguments,
                 });
             }
         }
@@ -2124,6 +2341,15 @@ impl SseReassembler {
                 });
             }
         }
+        for (key, text) in self.side_texts {
+            if !text.is_empty() {
+                out.push(SseText {
+                    kind: key.kind,
+                    json_path: key.json_path(),
+                    text,
+                });
+            }
+        }
         out
     }
 
@@ -2139,8 +2365,31 @@ impl SseReassembler {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                self.content_mut(choice_index).push_str(content);
+            match delta.get("content") {
+                Some(Value::String(content)) => {
+                    self.content_mut(choice_index).push_str(content);
+                }
+                // A delta may stream typed parts instead of a bare string
+                // (Mistral reasoning models); its `text` parts are the answer.
+                Some(Value::Array(parts)) => {
+                    let part_texts = parts.iter().filter_map(|part| part.get("text"));
+                    for text in part_texts.filter_map(Value::as_str) {
+                        self.content_mut(choice_index).push_str(text);
+                    }
+                }
+                _ => {}
+            }
+            if self.extended_provider_shapes {
+                visit_message_side_texts(delta, &mut |side, location, text| {
+                    let kind = match side {
+                        MessageSideText::Refusal => SseTextKind::ChatRefusal,
+                        MessageSideText::Reasoning => SseTextKind::ChatReasoning,
+                        MessageSideText::Transcript => SseTextKind::ChatTranscript,
+                    };
+                    if let Some(text) = text.as_str() {
+                        self.push_side_text(kind, location, (choice_index, 0), text);
+                    }
+                });
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for (tc_positional, tool_call) in tool_calls.iter().enumerate() {
@@ -2171,6 +2420,9 @@ impl SseReassembler {
     }
 
     fn push_responses_deltas(&mut self, frame: &Value) {
+        if self.extended_provider_shapes {
+            self.push_responses_tool_name(frame);
+        }
         // Responses-API streaming carries the increment in a top-level `delta`
         // string discriminated by `type`; ignore the chat-completions shape, which
         // is handled separately and uses a nested object delta.
@@ -2184,10 +2436,99 @@ impl SseReassembler {
             let output = index_field(frame, "output_index").unwrap_or(0);
             let content = index_field(frame, "content_index").unwrap_or(0);
             self.responses_text_mut(output, content).push_str(delta);
-        } else if event_type.ends_with("function_call_arguments.delta") {
+            self.note_responses_fragment(SseTextKind::ResponsesText, output, content, delta);
+        } else if event_type.ends_with("function_call_arguments.delta")
+            || (self.extended_provider_shapes && is_responses_tool_input_delta(event_type))
+        {
             let output = index_field(frame, "output_index").unwrap_or(0);
-            self.responses_args_mut(output).push_str(delta);
+            self.responses_call_mut(output).arguments.push_str(delta);
+            self.note_responses_fragment(SseTextKind::ResponsesArguments, output, 0, delta);
+        } else if self.extended_provider_shapes
+            && let Some((kind, location)) = responses_side_text_delta(event_type)
+        {
+            let output = index_field(frame, "output_index").unwrap_or(0);
+            let part = index_field(frame, "content_index")
+                .or_else(|| index_field(frame, "summary_index"))
+                .unwrap_or(0);
+            self.push_side_text(kind, location, (output, part), delta);
+            self.note_responses_fragment(kind, output, part, delta);
         }
+    }
+
+    /// Remember one fragment of a Responses-API text, which the stream repeats
+    /// when it is finished.
+    fn note_responses_fragment(
+        &mut self,
+        kind: SseTextKind,
+        output: usize,
+        part: usize,
+        fragment: &str,
+    ) {
+        if self.extended_provider_shapes {
+            self.known_texts.push_fragment(kind, output, part, fragment);
+        }
+    }
+
+    /// Take the tool name a Responses-API `response.output_item.*` event
+    /// announces. The `added` and `done` events of one item both carry it; it is
+    /// kept once.
+    fn push_responses_tool_name(&mut self, frame: &Value) {
+        let event_type = frame.get("type").and_then(Value::as_str);
+        if !event_type.is_some_and(|event_type| event_type.starts_with("response.output_item.")) {
+            return;
+        }
+        let name = frame
+            .get("item")
+            .and_then(|item| item.get("name"))
+            .and_then(Value::as_str);
+        if let Some(name) = name.filter(|name| !name.is_empty()) {
+            let output = index_field(frame, "output_index").unwrap_or(0);
+            let call = self.responses_call_mut(output);
+            if !call.name.ends_with(name) {
+                call.name.push_str(name);
+                // A windowed caller drops the name once it was read, so the
+                // `done` event puts it back.
+                let kind = SseTextKind::ResponsesToolName;
+                if !self.known_texts.contains(kind, name) {
+                    self.known_texts.push_fragment(kind, output, 0, name);
+                }
+            }
+        }
+    }
+
+    /// Append one fragment of the text a client shows apart from the answer.
+    /// `at` is the choice index, or the Responses-API output and part index.
+    fn push_side_text(
+        &mut self,
+        kind: SseTextKind,
+        location: &'static str,
+        at: (usize, usize),
+        text: &str,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        let (index, part) = at;
+        let key = SideTextKey {
+            kind,
+            location,
+            index,
+            part,
+        };
+        let overflow = SideTextKey {
+            index: usize::MAX,
+            part: usize::MAX,
+            ..key
+        };
+        self.side_text_is_newest = true;
+        bounded_slot(
+            &mut self.side_texts,
+            &mut self.side_text_positions,
+            key,
+            overflow,
+            &mut self.provider_uninspectable,
+        )
+        .push_str(text);
     }
 
     /// Accumulate one Anthropic Messages event.
@@ -2707,6 +3048,7 @@ impl SseReassembler {
     }
 
     fn completion_text_mut(&mut self, choice: usize) -> &mut String {
+        self.side_text_is_newest = false;
         bounded_slot(
             &mut self.completion_text,
             &mut self.completion_text_positions,
@@ -2717,6 +3059,7 @@ impl SseReassembler {
     }
 
     fn content_mut(&mut self, choice: usize) -> &mut String {
+        self.side_text_is_newest = false;
         bounded_slot(
             &mut self.content,
             &mut self.content_positions,
@@ -2737,6 +3080,7 @@ impl SseReassembler {
     }
 
     fn responses_text_mut(&mut self, output: usize, content: usize) -> &mut String {
+        self.side_text_is_newest = false;
         bounded_slot(
             &mut self.responses_text,
             &mut self.responses_text_positions,
@@ -2746,10 +3090,10 @@ impl SseReassembler {
         )
     }
 
-    fn responses_args_mut(&mut self, output: usize) -> &mut String {
+    fn responses_call_mut(&mut self, output: usize) -> &mut ToolCallAccumulator {
         bounded_slot(
-            &mut self.responses_args,
-            &mut self.responses_args_positions,
+            &mut self.responses_calls,
+            &mut self.responses_call_positions,
             output,
             usize::MAX,
             &mut self.provider_uninspectable,

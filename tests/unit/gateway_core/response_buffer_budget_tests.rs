@@ -2851,10 +2851,11 @@ fn the_root_review_repairs_are_pinned_in_source() {
     );
     assert_eq!(
         guard.matches("ResponseTransformWindow::open(").count(),
-        3,
+        4,
         "every full-size candidate built outside a producer phase — the SSE \
-         residual scan, the JSON/content residual scan, and the native-gRPC \
-         redaction preflight — must reserve a real window first"
+         residual scan, the JSON/content residual scan, the JSON record-stream \
+         residual scan, and the native-gRPC redaction preflight — must reserve \
+         a real window first"
     );
 
     let budget = include_str!("../../../src/proxy/response_buffer_budget.rs");
