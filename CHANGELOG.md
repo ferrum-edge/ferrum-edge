@@ -1125,6 +1125,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
 
+- **`waf` form-decodes the `_charset_` field before it reads the charset.**
+  `FE-ENCODING-001` compared the field name and the charset label of a form as
+  raw bytes. Both are now decoded as a server decodes them. In a multipart form
+  the field is also recognized when another part header follows
+  `Content-Disposition`. A field whose name only ends in `_charset_`, and a
+  value that holds more than a label, are no longer recorded.
+
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,
   east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
