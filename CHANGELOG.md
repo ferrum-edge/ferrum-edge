@@ -39,6 +39,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **A stuck backend no longer keeps an unfinished HTTP/1.1 upload's client
+  connection open after the gateway's response (#8096).** When the gateway
+  answers before the backend did, it releases the client's upload so the
+  client connection can close. That release still depended on the backend
+  transport in two cases, and the client connection stayed open until the
+  backend moved: a TLS HTTP/1.1 backend that stopped reading (with
+  `backend_write_timeout_ms: 0`), whose connection could not finish closing,
+  and an HTTP/2 backend with no free stream, which left the request queued and
+  never read. The gateway now drops the client's upload itself. With no
+  request-size limit, the transaction log of such a queued request is also
+  written at once instead of when the backend frees a stream. A backend
+  response that arrives first, complete or not, is still delivered.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the

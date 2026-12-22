@@ -1504,8 +1504,12 @@ proxies it has three roles:
   carrying it. An HTTP/1.1 client connection is closed after that response,
   because the unread rest of the body cannot be told apart from a next
   request. With `backend_write_timeout_ms: 0`, where no upload timer runs,
-  the response also carries `Connection: close` (issue #8062). On HTTP/2
-  and HTTP/3 only the request stream ends; the connection stays open.
+  the response also carries `Connection: close` (issue #8062). The client
+  connection does not wait for the backend: it closes even while the backend
+  connection itself cannot, because a TLS backend stopped reading, or while
+  the request is still queued for an HTTP/2 stream the backend has no
+  capacity for (issue #8096). On HTTP/2 and HTTP/3 only the request stream
+  ends; the connection stays open.
 
   **Open request streams.** The rule looks only at whether the request body
   is still open and the transport is waiting on the client. It cannot tell a
