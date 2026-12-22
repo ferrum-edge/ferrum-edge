@@ -1358,7 +1358,7 @@ The gateway supports fine-grained control over TLS protocol versions, cipher sui
 | **Inbound** | Proxy HTTPS, Admin HTTPS, HTTP/3 (QUIC) listeners |
 | **Outbound** | HTTP/1.1 and HTTP/2 backends (reqwest), hyper HTTP/2 pool, gRPC (grpcs://) backends, WebSocket (wss://) backends, TCP-TLS stream backends, HTTP/3 QUIC backends |
 
-> **Note:** DTLS (UDP-TLS) uses `dimpl`, which has its own cipher negotiation independent of rustls. The version, cipher-suite and key-exchange-group settings are translated into that vocabulary and applied to every DTLS surface (frontend listener, live-reload rebuild, generated NodeWaypoint listeners, backend client) — see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) for the mapping and for the one dimension that does not carry over (`ECDHE-RSA-*` suites, which DTLS cannot authenticate). `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` and `FERRUM_TLS_SESSION_CACHE_SIZE` remain rustls-only: they apply to inbound TCP/QUIC listeners and have no DTLS equivalent.
+> **Note:** DTLS (UDP-TLS) uses `dimpl`, which has its own cipher negotiation independent of rustls. The version, cipher-suite and key-exchange-group settings are translated into that vocabulary and applied to every DTLS surface (frontend listener, live-reload rebuild, generated NodeWaypoint listeners, backend client) — see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) for the mapping and for the two values that do not carry over (`ECDHE-RSA-*` suites, which DTLS cannot authenticate, and the `X25519MLKEM768` group, which the DTLS stack does not implement). `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` and `FERRUM_TLS_SESSION_CACHE_SIZE` remain rustls-only: they apply to inbound TCP/QUIC listeners and have no DTLS equivalent.
 
 ### Environment Variables
 
@@ -1428,12 +1428,13 @@ When `FERRUM_TLS_KEY_EXCHANGE_GROUPS` is not set, the gateway uses `X25519` and 
 | `X25519` | — | Curve25519 (modern, fast, recommended) |
 | `secp256r1` | `P-256`, `P256` | NIST P-256 (widely compatible) |
 | `secp384r1` | `P-384`, `P384` | NIST P-384 (stronger, slower) |
+| `X25519MLKEM768` | — | Post-quantum hybrid of X25519 and ML-KEM-768. Opt-in, TLS 1.3 only, see [below](#post-quantum-key-exchange-opt-in) |
 
 Curve names are case-insensitive.
 
-Only the three groups above are accepted; hybrid post-quantum groups are not currently configurable. `FERRUM_TLS_KEY_EXCHANGE_GROUPS` is where such names would be added.
+Only the groups above are accepted; any other name, including the pre-standard `X25519Kyber768Draft00`, stops startup and `ferrum-edge validate`. The `fips` build has no `X25519`.
 
-Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. Offering a post-quantum hybrid on the ordinary build is a separate decision.
+Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. The hybrid stays out of the ordinary build's base provider, so only the operator's own list can select it.
 
 With `FERRUM_FIPS_MODE=enforce`, the default cipher suites and groups narrow to the FIPS-approved set (no ChaCha20-Poly1305, no X25519); see [fips.md](fips.md).
 
@@ -1446,6 +1447,38 @@ export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519"
 ```bash
 export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519,secp256r1,secp384r1"
 ```
+
+### Post-quantum key exchange (opt-in)
+
+`X25519MLKEM768` protects recorded traffic against a later quantum computer: an attacker has to break both X25519 and ML-KEM-768 to recover the session keys. It covers key exchange only. Certificates and signatures stay classical.
+
+**It is off by default and the defaults are unchanged.** The TLS policy offers and accepts it only when `FERRUM_TLS_KEY_EXCHANGE_GROUPS` names it. Its handshake cost in Ferrum has not been benchmarked, so measure your own handshake rate before enabling it on a busy listener.
+
+```bash
+# Ordinary build: prefer the hybrid, keep classical groups for other peers
+export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519MLKEM768,X25519,secp256r1"
+
+# fips build (no X25519; read the validation caveat in fips.md first)
+export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519MLKEM768,secp256r1"
+```
+
+What the position in the list does:
+
+| List | Clients connecting to Ferrum | Ferrum connecting to backends |
+|------|------------------------------|-------------------------------|
+| Hybrid first | The hybrid is used when the client prefers it | The hybrid key share is in the first ClientHello (with an `X25519` share beside it when `X25519` is also listed) |
+| Hybrid after a classical group | Same as above: a server follows the client's preference, not its own order | The first ClientHello is classical and only advertises the hybrid. A backend that insists on it costs one extra round trip |
+
+**Keep a classical group in the list.** Peers without the hybrid need one, and so does every TLS 1.2 peer, because the hybrid exists only in TLS 1.3. A list with nothing but the hybrid is refused when the version and suite settings leave only TLS 1.2; with TLS 1.3 enabled it is accepted and TLS 1.2 handshakes fail.
+
+**Where it applies.** Every surface that takes the TLS policy: proxy and admin HTTPS, HTTP/3, Gateway listeners, TCP+TLS listeners, mesh inbound listeners, the CP gRPC server, the injector webhook, and proxy backends over HTTP/1.1, HTTP/2, gRPC, WebSocket, TCP+TLS and HTTP/3.
+
+**Where it does not apply.**
+
+- DTLS. The DTLS stack has no post-quantum group. Listeners and backends use the classical groups in the list, and the gateway logs that once per process. A list with no classical group is refused; see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+- Connections that Ferrum builds outside the TLS policy, such as outbound mesh mTLS and HBONE, active health probes, the DP-to-CP gRPC client, log sinks, LDAP, ACME and database clients. On the ordinary build these stay classical whatever the list says, so traffic between two Ferrum mesh proxies is classical too. The `fips` build advertises the hybrid last on them, whatever the list says.
+
+**Larger handshake messages.** The hybrid adds a 1216-byte key share to the ClientHello and 1120 bytes to the ServerHello. A hybrid-first ClientHello is usually larger than one TCP segment, and it does not fit a 1200-byte QUIC Initial packet. Ferrum reads split ClientHellos on every listener, SNI passthrough included, but an old middlebox or backend that expects the whole message in one packet can drop it. If a backend stops answering after you put the hybrid first, move it behind a classical group.
 
 ### Server Cipher Order
 
@@ -1494,8 +1527,10 @@ admin listeners, backend connections, health probes, CP/DP and mesh, log
 sinks) and every library client that takes rustls's process-default provider.
 HTTP/3 is built from the same provider, but its packets are not protected by
 the selected implementation.
+PostgreSQL and MySQL config-database connections are among those clients.
 A dependency that names its own provider keeps `ring`'s suites regardless; the
-SQL config-database client (sqlx) is one.
+MongoDB config-database driver is one
+([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 
 Only the record layer of TLS over TCP moves: the AEAD and the HKDF/PRF hash a
 suite carries. Key exchange, signature verification, the private-key provider,

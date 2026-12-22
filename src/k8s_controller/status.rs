@@ -2641,9 +2641,10 @@ fn suffix_is_within(hostname: &str, suffix: &str) -> bool {
         .is_some_and(|prefix| prefix.ends_with('.'))
 }
 
-/// Route kinds whose only predicate is the listener itself (`UDPRoute`,
-/// `TCPRoute`): two of them on one listener are arbitrated oldest-wins and the
-/// newer one stays attached but unprogrammed (issue #8052 for `TCPRoute`).
+/// Route kinds whose only predicate is the listen port (`UDPRoute`,
+/// `TCPRoute`): two of them on one port of a serving namespace are arbitrated
+/// oldest-wins and the newer one stays attached but unprogrammed there (issue
+/// #8052 for `TCPRoute`).
 fn listener_exclusive_route_kind(kind: &str) -> bool {
     matches!(kind, "UDPRoute" | "TCPRoute")
 }
@@ -2672,15 +2673,20 @@ fn route_conflict_message(conflict: &GatewayApiRouteConflict) -> String {
         );
     }
     if listener_exclusive_route_kind(&conflict.loser.kind) {
-        // UDPRoute / TCPRoute same-listener arbitration suppresses traffic
+        // UDPRoute / TCPRoute listen-port arbitration suppresses traffic
         // ownership only: the loser stays Accepted (attached) under the
         // upstream multiple-route attachment contract, while
         // Programmed/Conflicted carry non-effective ownership. Do not phrase
         // this as an Accepted rejection.
         let kind = conflict.loser.kind.as_str();
         let transport = if kind == "TCPRoute" { "TCP" } else { "UDP" };
+        let port = conflict
+            .key
+            .listen_port
+            .map(|port| format!(" {port}"))
+            .unwrap_or_default();
         return format!(
-            "Ferrum did not program this {kind} on parent={} because another {kind} already owns effective traffic on the same {transport} listener ({}); winner is {}/{}",
+            "Ferrum did not program this {kind} on parent={} ({}) because another {kind} already owns effective traffic on {transport} port{port} in the same serving namespace; winner is {}/{}",
             conflict.key.parent_ref,
             conflict.key.listen_path,
             conflict.winner.namespace,
@@ -2932,7 +2938,7 @@ fn route_status(
                 .iter()
                 .all(|key| parent_conflict_keys.contains(key));
         // Gateway API UDPRoute multiple-route attachment: two otherwise-valid
-        // UDPRoutes on one listener both report Accepted=True; only the oldest
+        // UDPRoutes on one listen port both report Accepted=True; only the oldest
         // is effective/Programmed. Do not use same-kind UDP conflict to flip
         // Accepted false (HTTP/GRPC cross-kind and same-path acceptance stay
         // on the conflict-rejects path below). Listener-exact physical
