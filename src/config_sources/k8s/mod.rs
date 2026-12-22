@@ -650,9 +650,9 @@ pub struct K8sTranslation {
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
     /// The namespaces besides its own that a VirtualService's L4 routes serve
     /// in, each the namespace of a gateway they name. Absent for a
-    /// VirtualService that serves only in its own namespace. The Istio status writer reads it to report a
-    /// VirtualService whose routes wait on a namespace the publication gate
-    /// held back.
+    /// VirtualService that serves only in its own namespace. The Istio status
+    /// writer reads it to report a VirtualService whose routes wait on a
+    /// namespace the publication gate held back.
     pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
     /// The route objects that serve through each generated route proxy, by the
     /// proxy's `(namespace, id)`. The publication gate works on proxies, so
@@ -2555,9 +2555,9 @@ where
 
     // A namespace stays observed while any in-scope object lives there, even
     // one this pass excludes (a refused object being retranslated without).
-    // Otherwise refusing the only object of a namespace would also withdraw
-    // every public VirtualService L4 route projected into it, including the
-    // older route that won the conflict (issue #8052).
+    // Publication manages the observed namespaces and withdraws earlier
+    // Kubernetes resources from managed namespaces only, so refusing the only
+    // object of a namespace must not make it look unmanaged.
     for object in objects {
         if object.kind != "Namespace"
             && object.kind != "GatewayClass"
