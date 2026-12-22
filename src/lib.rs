@@ -689,9 +689,9 @@ pub mod _test_support {
         )
     }
 
-    /// The cached rustls config a CRL-enforcing plugin/notification client
-    /// builds from the gateway TLS inputs (`tcp_logging`, `ws_logging`,
-    /// `ldap_auth`, and SMTP `email`, which always verifies).
+    /// The cached rustls config a CRL-enforcing client outside the backend
+    /// builder makes from the gateway TLS inputs (`tcp_logging`, `ws_logging`,
+    /// `ldap_auth`, SMTP `email`, which always verifies, and the health probes).
     pub fn crl_enforcing_outbound_client_config_for_test(
         surface: &str,
         no_verify: bool,
@@ -715,9 +715,43 @@ pub mod _test_support {
                     email::build_client_config(ca.map(str::to_string), crls.to_vec(), None);
                 config.map_err(|error| format!("{error:?}"))?
             }
+            "health_probe" => {
+                let build = crate::health_check::build_probe_rustls_config_for_test;
+                Arc::new(build(no_verify, ca, crls)?)
+            }
             other => return Err(format!("unsupported CRL-enforcing surface {other:?}")),
         };
         Ok((*config).clone())
+    }
+
+    /// The rustls config of a dedicated plugin HTTP client that trusts `ca_pem`
+    /// with no gateway CRL to enforce. `verify_hostname: false` is the posture
+    /// of a sink whose operator turned off only the hostname check.
+    pub fn dedicated_plugin_client_config_for_test(
+        ca_pem: &[u8],
+        verify_hostname: bool,
+    ) -> Result<rustls::ClientConfig, String> {
+        crate::plugins::utils::http_client::dedicated_rustls_config_for_test(
+            ca_pem,
+            verify_hostname,
+        )
+    }
+
+    /// When a chain accepted at `now` stops allowing session reuse, in Unix
+    /// seconds (`tls::client_sessions`).
+    pub fn outbound_chain_not_after_for_test(
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        now: u64,
+    ) -> u64 {
+        use rustls::pki_types::CertificateDer;
+
+        let intermediates: Vec<_> = intermediates
+            .iter()
+            .map(|der| CertificateDer::from(*der))
+            .collect();
+        let end_entity = CertificateDer::from(end_entity);
+        crate::tls::client_sessions::chain_not_after(&end_entity, &intermediates, now)
     }
 
     /// The control plane's filtered configuration for one mesh subscription:

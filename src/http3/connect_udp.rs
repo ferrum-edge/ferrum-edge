@@ -198,6 +198,7 @@ use tokio::net::UdpSocket;
 use tracing::{debug, info, warn};
 
 use crate::config::types::{Proxy, UpstreamTarget};
+use crate::http3::frontend_stream::H3FrontendStream;
 use crate::load_balancer::{LoadBalancer, LoadBalancerCacheInner, NamedTarget};
 use crate::plugins::{Plugin, RequestContext, TransactionSummary};
 use crate::proxy::ProxyState;
@@ -1960,7 +1961,7 @@ type BoxedConnectUdpHandlerFuture =
 /// generic future's stack frame.
 #[inline(never)]
 pub(crate) fn boxed_handle_h3_connect_udp(
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     request: ConnectUdpRequest,
 ) -> BoxedConnectUdpHandlerFuture {
     Box::pin(async move { handle_h3_connect_udp(stream, request).await })
@@ -1971,7 +1972,7 @@ pub(crate) fn boxed_handle_h3_connect_udp(
 /// authorization, admission, and the `before_proxy` plugin phase have all
 /// run.
 pub(crate) async fn handle_h3_connect_udp(
-    mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<H3FrontendStream, Bytes>,
     request: ConnectUdpRequest,
 ) -> Result<(), anyhow::Error> {
     let ConnectUdpRequest {
@@ -2817,7 +2818,7 @@ async fn relay_client_chunk(
 /// Drive both directions until one ends or a lifecycle bound fires.
 #[allow(clippy::too_many_arguments)]
 async fn relay(
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     state: &Arc<ProxyState>,
     proxy: &Arc<Proxy>,
     epoch: &Arc<RequestEpoch>,

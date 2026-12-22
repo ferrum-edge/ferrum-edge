@@ -62,6 +62,7 @@ use tokio::sync::watch;
 use tracing::{debug, info, warn};
 
 use crate::modes::mesh::node_waypoint::{is_safe_pod_registry_uid, parse_pod_uid};
+use crate::modes::mesh::node_waypoint_observability::{self, OutboundCapturePortConflicts};
 
 use super::{ListenerTlsSource, ProxyState, SourceIpOverride, run_accept_loop};
 
@@ -408,12 +409,22 @@ pub trait NetnsBackend: Send + Sync + 'static {
 
     /// Open a `capture_addr` listener inside the pod's netns and spawn its
     /// accept loop. Returns a stop handle (setting it `true` shuts the loop
-    /// down) or `None` if the listener could not be created.
+    /// down). The backend logs the detail of a failure; the error tells the
+    /// manager only what it reports.
     fn open_listener(
         &self,
         target: &PodCaptureTarget,
         capture_addr: SocketAddr,
-    ) -> Option<OpenedNetnsListener>;
+    ) -> Result<OpenedNetnsListener, ListenerOpenError>;
+}
+
+/// Why an in-netns capture listener could not be opened this round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListenerOpenError {
+    /// Another socket in the pod's netns holds the capture port.
+    PortInUse,
+    /// Anything else, for example a pod without IPv6 or a pod that is stopping.
+    Unavailable,
 }
 
 pub struct OpenedNetnsListener {
@@ -572,13 +583,14 @@ fn open_missing_family_listeners<B: NetnsBackend>(
     endpoints: [CaptureEndpoint; 2],
     registry_dir: Option<&Path>,
     netns: u64,
+    port_conflicts: &mut OutboundCapturePortConflicts,
 ) {
     for endpoint in endpoints {
         if listener.has_family(endpoint.family) {
             continue;
         }
         match backend.open_listener(target, endpoint.addr) {
-            Some(opened) => {
+            Ok(opened) => {
                 info!(
                     netns_inode = netns,
                     pod_uid = %target.pod_uid,
@@ -600,7 +612,13 @@ fn open_missing_family_listeners<B: NetnsBackend>(
                     },
                 );
             }
-            None => {
+            Err(error) => {
+                if error == ListenerOpenError::PortInUse {
+                    match endpoint.family {
+                        CaptureFamily::Ipv4 => port_conflicts.ipv4 += 1,
+                        CaptureFamily::Ipv6 => port_conflicts.ipv6 += 1,
+                    }
+                }
                 warn!(
                     netns_inode = netns,
                     pod_uid = %target.pod_uid,
@@ -635,6 +653,9 @@ pub struct NetnsCaptureManager<B: NetnsBackend> {
     /// Last unresolved-netns reason per pod UID, so persistent cgroup/proc
     /// visibility failures remain clear without warning every poll.
     unresolved_reasons: HashMap<String, String>,
+    /// Pod netns whose capture port another socket held in the last pass. Every
+    /// pass retries every missing listener, so each pass counts from zero.
+    port_conflicts: OutboundCapturePortConflicts,
 }
 
 impl<B: NetnsBackend> NetnsCaptureManager<B> {
@@ -653,6 +674,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
             registry_dir: None,
             last_registry_uids: HashSet::new(),
             unresolved_reasons: HashMap::new(),
+            port_conflicts: OutboundCapturePortConflicts::default(),
         }
     }
 
@@ -674,6 +696,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
         );
         loop {
             self.reconcile_once();
+            node_waypoint_observability::set_outbound_capture_port_conflicts(self.port_conflicts);
             tokio::select! {
                 _ = tokio::time::sleep(self.poll_interval) => {}
                 changed = shutdown.changed() => {
@@ -691,6 +714,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
     /// listeners (used by tests).
     fn reconcile_once(&mut self) -> usize {
         let targets = self.source.list_targets();
+        let mut port_conflicts = OutboundCapturePortConflicts::default();
 
         // Resolve every enrolled pod's current netns once. Three buckets matter
         // for reconcile:
@@ -852,6 +876,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
                         endpoints,
                         registry_dir.as_deref(),
                         netns,
+                        &mut port_conflicts,
                     );
                 }
                 continue;
@@ -876,6 +901,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
                 self.capture_endpoints,
                 self.registry_dir.as_deref(),
                 netns,
+                &mut port_conflicts,
             );
             if listener.listeners.is_empty() {
                 warn!(
@@ -888,6 +914,7 @@ impl<B: NetnsBackend> NetnsCaptureManager<B> {
             }
         }
 
+        self.port_conflicts = port_conflicts;
         self.active.len()
     }
 
@@ -1168,7 +1195,7 @@ impl NetnsBackend for ProxyNetnsBackend {
         &self,
         target: &PodCaptureTarget,
         capture_addr: SocketAddr,
-    ) -> Option<OpenedNetnsListener> {
+    ) -> Result<OpenedNetnsListener, ListenerOpenError> {
         let expected_pod_uid = match parse_pod_uid(&target.pod_uid) {
             Ok(pod_uid) => pod_uid,
             Err(error) => {
@@ -1177,12 +1204,23 @@ impl NetnsBackend for ProxyNetnsBackend {
                     %error,
                     "Node-waypoint in-netns listener rejected invalid pod UID"
                 );
-                return None;
+                return Err(ListenerOpenError::Unavailable);
             }
         };
         let std_listener =
             match imp::bind_capture_listener_in_pod_netns(&target.cgroup_path, capture_addr) {
                 Ok(listener) => listener,
+                Err(error) if error.kind() == std::io::ErrorKind::AddrInUse => {
+                    warn!(
+                        pod_uid = %target.pod_uid,
+                        cgroup = %target.cgroup_path,
+                        capture_addr = %capture_addr,
+                        "Node-waypoint in-netns bind failed: another socket in the pod holds the \
+                         outbound capture port, so the pod's captured egress does not reach this \
+                         proxy; close that socket or restart the pod"
+                    );
+                    return Err(ListenerOpenError::PortInUse);
+                }
                 Err(error) => {
                     warn!(
                         pod_uid = %target.pod_uid,
@@ -1190,14 +1228,14 @@ impl NetnsBackend for ProxyNetnsBackend {
                         %error,
                         "Node-waypoint in-netns bind failed"
                     );
-                    return None;
+                    return Err(ListenerOpenError::Unavailable);
                 }
             };
         let listener = match tokio::net::TcpListener::from_std(std_listener) {
             Ok(listener) => listener,
             Err(error) => {
                 warn!(pod_uid = %target.pod_uid, %error, "Adopting in-netns listener fd failed");
-                return None;
+                return Err(ListenerOpenError::Unavailable);
             }
         };
 
@@ -1251,7 +1289,7 @@ impl NetnsBackend for ProxyNetnsBackend {
             .await;
         });
 
-        Some(OpenedNetnsListener::new(stop_tx, Some(source_ip_tx)))
+        Ok(OpenedNetnsListener::new(stop_tx, Some(source_ip_tx)))
     }
 }
 
@@ -1586,6 +1624,10 @@ pub(crate) use imp::{
 };
 
 #[cfg(test)]
+#[path = "../../tests/unit/gateway_core/netns_capture_port_conflict_tests.rs"]
+mod port_conflict_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::Mutex;
@@ -1625,8 +1667,10 @@ mod tests {
             &self,
             target: &PodCaptureTarget,
             addr: SocketAddr,
-        ) -> Option<OpenedNetnsListener> {
-            let netns = self.netns_key(target).ok()?;
+        ) -> Result<OpenedNetnsListener, ListenerOpenError> {
+            let netns = self
+                .netns_key(target)
+                .map_err(|_| ListenerOpenError::Unavailable)?;
             self.opened.lock().unwrap().push((
                 netns,
                 addr,
@@ -1636,7 +1680,7 @@ mod tests {
             // tests assert on `mgr.active` membership, so the mock just hands
             // back a live stop handle.
             let (tx, _rx) = watch::channel(false);
-            Some(OpenedNetnsListener::new(tx, None))
+            Ok(OpenedNetnsListener::new(tx, None))
         }
     }
 
@@ -2086,12 +2130,12 @@ mod tests {
                 &self,
                 _target: &PodCaptureTarget,
                 _addr: SocketAddr,
-            ) -> Option<OpenedNetnsListener> {
+            ) -> Result<OpenedNetnsListener, ListenerOpenError> {
                 if self.opens.fetch_add(1, Ordering::SeqCst) < 2 {
                     let (tx, _rx) = watch::channel(false);
-                    Some(OpenedNetnsListener::new(tx, None))
+                    Ok(OpenedNetnsListener::new(tx, None))
                 } else {
-                    None
+                    Err(ListenerOpenError::Unavailable)
                 }
             }
         }

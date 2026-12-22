@@ -154,6 +154,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, error, info, warn};
 
 use crate::config::types::{Proxy, UpstreamTarget};
+use crate::http3::frontend_stream::H3FrontendStream;
 use crate::load_balancer::LoadBalancer;
 use crate::plugins::{
     BackendAdmissionOutcome, BackendAdmissionPermitSet, Plugin, ProxyProtocol, RequestContext,
@@ -199,9 +200,14 @@ type H3WsSendPumpOutcome = Option<retry::ErrorClass>;
 /// same evidence rules the request-read path uses: a peer reset /
 /// `STOP_SENDING` or a client-closed connection is the client going away, an
 /// H3 framing violation is a protocol error, and anything gateway-side or
-/// unobservable is a closed connection.
+/// unobservable is a closed connection. A client that stopped reading for the
+/// whole write-stall window is a write timeout, as a pump that outlives its
+/// drain grace is.
 fn classify_h3_ws_send_error(error: &h3::error::StreamError) -> retry::ErrorClass {
     use crate::http3::stream_util::{H3RequestReadFailure, classify_h3_request_read_error};
+    if crate::proxy::client_write_stall::is_client_write_stall(error) {
+        return retry::ErrorClass::ReadWriteTimeout;
+    }
     match classify_h3_request_read_error(error) {
         H3RequestReadFailure::ClientAbort => retry::ErrorClass::ClientDisconnect,
         H3RequestReadFailure::Malformed => retry::ErrorClass::ProtocolError,
@@ -651,7 +657,7 @@ pub(crate) type BoxedH3WebSocketFuture =
 #[allow(clippy::too_many_arguments)]
 #[inline(never)]
 pub(crate) fn boxed_handle_h3_websocket(
-    stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    stream: RequestStream<H3FrontendStream, Bytes>,
     state: Arc<ProxyState>,
     request_guard: crate::overload::RequestGuard,
     per_ip_guard: Option<crate::proxy::PerIpRequestGuard>,
@@ -726,7 +732,7 @@ pub(crate) fn boxed_handle_h3_websocket(
 /// has the full plugin chain and the resolved `RequestContext`.
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn handle_h3_websocket(
-    mut stream: RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    mut stream: RequestStream<H3FrontendStream, Bytes>,
     state: Arc<ProxyState>,
     request_guard: crate::overload::RequestGuard,
     per_ip_guard: Option<crate::proxy::PerIpRequestGuard>,

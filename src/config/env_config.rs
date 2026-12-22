@@ -3466,13 +3466,14 @@ pub struct EnvConfig {
     /// after that first request is not closed. `0` disables the bound.
     /// Default: 10 seconds.
     pub http_header_read_timeout_seconds: u64,
-    /// Downstream write-stall bound for HTTP/1.1 and HTTP/2 proxy client
-    /// connections, in seconds (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
+    /// Downstream write-stall bound for proxy client connections, in seconds
+    /// (`FERRUM_HTTP_CLIENT_WRITE_TIMEOUT_SECONDS`).
     ///
     /// The connection is closed when the gateway has bytes to write and the
     /// client transport accepts none of them for this long (nginx
-    /// `send_timeout` semantics). Any write the transport accepts re-arms it.
-    /// `0` disables it. Default: 60.
+    /// `send_timeout` semantics). A stall in one HTTP/2 or HTTP/3 stream's flow
+    /// control resets that stream only. Any write the transport accepts re-arms
+    /// it. `0` disables it. Default: 60.
     pub http_client_write_timeout_seconds: u64,
     /// Frontend TLS handshake timeout in seconds. Applies before HTTP header
     /// parsing, so slow TLS handshakes cannot hold connection slots forever.
@@ -7169,7 +7170,22 @@ impl EnvConfig {
         ports
     }
 
-    fn append_db_tls_params_to_url(&self, base_url: &str, db_type: &str) -> Result<String, String> {
+    /// The URL a config store is opened with: `base_url`, the canonical
+    /// `FERRUM_DB_TLS_*` parameters and, while FIPS mode is enforced, a guard
+    /// against a PostgreSQL password that turns up after admission.
+    fn config_store_url(&self, base_url: &str, db_type: &str) -> Result<String, String> {
+        let url = self.append_db_tls_params_to_url(base_url, db_type)?;
+        if crate::fips::is_enforcing() {
+            return Ok(crate::fips::sql_client_auth::without_ambient_password(url));
+        }
+        Ok(url)
+    }
+
+    pub(crate) fn append_db_tls_params_to_url(
+        &self,
+        base_url: &str,
+        db_type: &str,
+    ) -> Result<String, String> {
         let Some(mode) = self.db_tls_mode else {
             return Ok(base_url.to_string());
         };
@@ -7480,8 +7496,7 @@ impl EnvConfig {
             return Ok(None);
         };
         let db_type = self.db_type.as_deref().unwrap_or("");
-        self.append_db_tls_params_to_url(base_url, db_type)
-            .map(Some)
+        self.config_store_url(base_url, db_type).map(Some)
     }
 
     /// Resolve the gateway SQL backend for secondary SQL consumers that must
@@ -7591,8 +7606,7 @@ impl EnvConfig {
         let Some(base_url) = self.db_read_replica_url.as_ref() else {
             return Ok(None);
         };
-        self.append_db_tls_params_to_url(base_url, db_type)
-            .map(Some)
+        self.config_store_url(base_url, db_type).map(Some)
     }
 
     /// Returns the failover database URLs with database TLS query parameters appended,
@@ -7602,7 +7616,7 @@ impl EnvConfig {
 
         self.db_failover_urls
             .iter()
-            .map(|base_url| self.append_db_tls_params_to_url(base_url, db_type))
+            .map(|base_url| self.config_store_url(base_url, db_type))
             .collect()
     }
 

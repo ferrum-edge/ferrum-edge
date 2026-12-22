@@ -4742,7 +4742,7 @@ impl Http3ConnectionPool {
         backend_url: &str,
         headers: &[(http::header::HeaderName, http::header::HeaderValue)],
         frontend_stream: &mut h3::server::RequestStream<
-            h3_quinn::BidiStream<bytes::Bytes>,
+            crate::http3::frontend_stream::H3FrontendStream,
             bytes::Bytes,
         >,
         max_request_body_size: usize,
@@ -5409,7 +5409,7 @@ impl Http3ConnectionPool {
         backend_url: &str,
         headers: &[(http::header::HeaderName, http::header::HeaderValue)],
         frontend_stream: &mut h3::server::RequestStream<
-            h3_quinn::BidiStream<bytes::Bytes>,
+            crate::http3::frontend_stream::H3FrontendStream,
             bytes::Bytes,
         >,
         max_request_body_size: usize,
@@ -5688,7 +5688,7 @@ impl Http3ConnectionPool {
         backend_url: &str,
         headers: &[(http::header::HeaderName, http::header::HeaderValue)],
         frontend_stream: &mut h3::server::RequestStream<
-            h3_quinn::BidiStream<bytes::Bytes>,
+            crate::http3::frontend_stream::H3FrontendStream,
             bytes::Bytes,
         >,
         max_request_body_size: usize,
