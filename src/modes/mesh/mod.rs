@@ -262,8 +262,8 @@ pub struct MeshListener {
     ///
     /// Only ever `true` for a wildcard TCP capture listener: those must serve
     /// whichever address families the installed `iptables` / `ip6tables`
-    /// REDIRECT rules divert at them, and a family with rules but no listener is
-    /// an `ECONNREFUSED` black hole. Always `false` for a specific-address
+    /// REDIRECT rules (or, in Ambient, the connect hooks) divert at them, and a
+    /// family with rules but no listener is an `ECONNREFUSED` black hole. Always `false` for a specific-address
     /// (loopback) bind, where each family gets its own listener instead — a
     /// dual-stack socket only receives v4-mapped traffic on the WILDCARD.
     pub dual_stack: bool,
@@ -1227,20 +1227,13 @@ impl MeshRuntimeConfig {
                 listeners
             }
             MeshTopology::Ambient => {
-                let mut listeners = vec![
-                    MeshListener {
-                        direction: MeshTrafficDirection::Outbound,
-                        kind: MeshListenerKind::PlaintextCapture,
-                        addr: self.outbound_listen_addr,
-                        dual_stack: false,
-                    },
-                    MeshListener {
-                        direction: MeshTrafficDirection::Inbound,
-                        kind: MeshListenerKind::HboneTermination,
-                        addr: self.hbone_listen_addr,
-                        dual_stack: false,
-                    },
-                ];
+                let mut listeners = self.ambient_outbound_capture_listeners();
+                listeners.push(MeshListener {
+                    direction: MeshTrafficDirection::Inbound,
+                    kind: MeshListenerKind::HboneTermination,
+                    addr: self.hbone_listen_addr,
+                    dual_stack: false,
+                });
                 listeners.extend(self.udp_capture_listener());
                 listeners
             }
@@ -1262,6 +1255,30 @@ impl MeshRuntimeConfig {
                 dual_stack: false,
             }],
         }
+    }
+
+    /// The Ambient outbound capture listeners: one address set that serves both
+    /// address families.
+    ///
+    /// The connect hooks hand a captured connection to the loopback address of
+    /// its own family, `127.0.0.1` for IPv4 and `::1` for IPv6, so an IPv4
+    /// listener alone refuses every captured IPv6 connection. The capture ranges
+    /// belong to the node-agent, a separate process, so the plan does not depend
+    /// on them.
+    ///
+    /// A specific address stays as configured: the hooks never send a connection
+    /// to one, in either family, so there is no other half to add.
+    fn ambient_outbound_capture_listeners(&self) -> Vec<MeshListener> {
+        sidecar_capture_listener_addrs(self.outbound_listen_addr, true)
+            .unwrap_or_else(|_| vec![(self.outbound_listen_addr, false)])
+            .into_iter()
+            .map(|(addr, dual_stack)| MeshListener {
+                direction: MeshTrafficDirection::Outbound,
+                kind: MeshListenerKind::PlaintextCapture,
+                addr,
+                dual_stack,
+            })
+            .collect()
     }
 
     /// Whether this Sidecar must serve IPv6 CAPTURED TCP, i.e. whether
@@ -30216,12 +30233,13 @@ fn sidecar_capture_listener_addrs(
 /// has no IPv6 loopback address.
 ///
 /// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
-/// downgrade. IPv6 capture is planned for every iptables-captured pod, and an
-/// IPv4-only pod must still start. Only a `[::1]` listener whose `127.0.0.1`
-/// twin is planned on the same port is dropped, so an address the operator set
-/// to `[::1]` alone still fails startup when it cannot be bound. No traffic
-/// escapes capture through the missing listener: without `::1` a redirected
-/// IPv6 connection cannot be delivered, so it fails instead of leaving the pod.
+/// downgrade. IPv6 capture is planned for every iptables-captured pod and for
+/// every Ambient proxy, and an IPv4-only pod must still start. Only a `[::1]`
+/// listener whose `127.0.0.1` twin is planned on the same port is dropped, so an
+/// address the operator set to `[::1]` alone still fails startup when it cannot
+/// be bound. No traffic escapes capture through the missing listener: without
+/// `::1` a redirected IPv6 connection cannot be delivered, so it fails instead of
+/// leaving the pod.
 ///
 /// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
 pub fn without_unavailable_ipv6_loopback(
@@ -41648,12 +41666,14 @@ mod tests {
                     MeshRuntimeConfig::from_env_config(&env).expect("mesh runtime config");
                 let plan = runtime.listener_plan();
 
-                assert_eq!(plan.len(), 2);
-                assert!(plan.iter().any(|listener| {
-                    listener.direction == MeshTrafficDirection::Outbound
-                        && listener.kind == MeshListenerKind::PlaintextCapture
-                        && listener.addr.port() == 15001
-                }));
+                assert_eq!(plan.len(), 3);
+                for loopback in ["127.0.0.1:15001", "[::1]:15001"] {
+                    assert!(plan.iter().any(|listener| {
+                        listener.direction == MeshTrafficDirection::Outbound
+                            && listener.kind == MeshListenerKind::PlaintextCapture
+                            && listener.addr.to_string() == loopback
+                    }));
+                }
                 assert!(plan.iter().any(|listener| {
                     listener.direction == MeshTrafficDirection::Inbound
                         && listener.kind == MeshListenerKind::HboneTermination

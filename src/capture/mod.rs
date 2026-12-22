@@ -957,10 +957,10 @@ impl CaptureConfig {
     /// Build an `Explicit`-mode capture config with the implicit `0.0.0.0/0`
     /// include CIDR default.
     ///
-    /// The default stays IPv4-only here because the consumers that keep it have
-    /// an IPv4 outbound listener only. The injector, whose Sidecar serves both
-    /// families, replaces it with [`DEFAULT_SIDECAR_INCLUDE_CIDRS`]. Inbound
-    /// Sidecar capture never depends on this list.
+    /// The default here is IPv4-only. The injector, whose Sidecar serves both
+    /// families, replaces it with [`DEFAULT_SIDECAR_INCLUDE_CIDRS`]; the node
+    /// agent and Ambient read [`CaptureConfig::from_env`], whose default covers
+    /// both families too. Inbound Sidecar capture never depends on this list.
     ///
     /// `include_cidrs_explicit` is set to `false` here because the included
     /// `0.0.0.0/0` is the implicit catch-all default, not an operator-supplied
@@ -997,6 +997,13 @@ impl CaptureConfig {
         }
     }
 
+    /// The capture scope of the node-agent and of the Ambient UDP producers, from
+    /// the `FERRUM_MESH_CAPTURE_*` environment.
+    ///
+    /// The default outbound range covers both address families: the connect hooks
+    /// and the per-pod UDP rules leave a destination that no range covers outside
+    /// the mesh, so an IPv4-only default would leave out a dual-stack pod's IPv6
+    /// traffic. An explicit list replaces the default and may name one family.
     pub fn from_env() -> Result<Self, String> {
         let mode = CaptureMode::parse(
             &resolve_ferrum_var("FERRUM_MESH_CAPTURE_MODE")
@@ -1009,7 +1016,7 @@ impl CaptureConfig {
         let include_cidrs_raw = resolve_ferrum_var("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS");
         let include_cidrs_explicit = include_cidrs_raw.is_some();
         let include_cidrs =
-            parse_cidr_env(&include_cidrs_raw.unwrap_or_else(|| "0.0.0.0/0".to_string()));
+            parse_cidr_env(&include_cidrs_raw.unwrap_or_else(|| "0.0.0.0/0,::/0".to_string()));
         validate_cidr_list(&include_cidrs)?;
         let exclude_cidrs = parse_cidr_env(
             &resolve_ferrum_var("FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS").unwrap_or_default(),
@@ -3225,6 +3232,9 @@ fn iptables_script(
 /// A host with `mangle` support but no `nat` table must still run the UDP v6
 /// rules — probing `nat` would wrongly skip them. Used by
 /// [`IptablesPlan::udp_setup_script`] for the Ambient per-pod-netns producer.
+///
+/// The IPv6 half is a no-op in a network namespace without IPv6, see
+/// [`unless_namespace_lacks_ipv6`].
 #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
 fn udp_iptables_script(
     v4_commands: &[String],
@@ -3232,6 +3242,7 @@ fn udp_iptables_script(
     ip6tables_mode: Ip6TablesMode,
     emit_required_mode_preflight: bool,
 ) -> String {
+    let v6_commands: &[String] = &unless_namespace_lacks_ipv6(v6_commands);
     let mut chunks = Vec::new();
     if emit_required_mode_preflight
         && !v6_commands.is_empty()
@@ -3263,6 +3274,27 @@ fn udp_iptables_script(
         }
     }
     chunks.join("\n")
+}
+
+/// Skip the IPv6 half of a UDP capture setup script in a network namespace that
+/// has no IPv6 address, not even `::1`.
+///
+/// IPv6 capture is on by default, and a pod or node can have IPv6 switched off by
+/// `net.ipv6.conf.*.disable_ipv6` while `ip6tables` still works. There the kernel
+/// refuses the IPv6 local route, so the `set -e` script would fail on every retry
+/// and the fail-closed guard would hold back the pod's IPv4 datagrams too. Such a
+/// namespace cannot send an IPv6 datagram, so nothing is left uncaptured.
+///
+/// An unreadable `/proc/net` is not proof of anything: the rules are attempted.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+fn unless_namespace_lacks_ipv6(v6_commands: &[String]) -> Vec<String> {
+    if v6_commands.is_empty() {
+        return Vec::new();
+    }
+    vec![format!(
+        "if [ -r /proc/net/dev ] && {{ [ ! -e /proc/net/if_inet6 ] || ! read -r ferrum_ipv6_address </proc/net/if_inet6; }}; then\n  echo \"this network namespace has no IPv6 address; skipping IPv6 mesh UDP capture rules\"\nelse\n  {}\nfi",
+        v6_commands.join("\n").replace('\n', "\n  ")
+    )]
 }
 
 /// Wrap a single IPv6 command behind an `ip6tables` availability probe on the

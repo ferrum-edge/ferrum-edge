@@ -973,6 +973,72 @@ pub const IPV4_LOOPBACK_NBO: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
 /// IPv6 loopback `[::1]` stored as the kernel's `user_ip6` expects (NBO).
 pub const IPV6_LOOPBACK_NBO: [u32; 4] = [0, 0, 0, u32::from_ne_bytes([0, 0, 0, 1])];
 
+/// The third `user_ip6` word of an IPv4-mapped address (`::ffff:0:0/96`).
+const IPV4_MAPPED_WORD_NBO: u32 = u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+
+/// The IPv4 address inside an IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`),
+/// in the byte order [`CidrKey4`] uses, or `None` for any other destination.
+///
+/// An `AF_INET6` socket can dial an IPv4 peer through this form, and the kernel
+/// then runs `cgroup/connect6` for the connect and never `cgroup/connect4`. The
+/// peer is an IPv4 one all the same, so the IPv4 capture ranges apply to it.
+///
+/// The words are compared one by one: a whole-array comparison can become a
+/// `memcmp` call, which a BPF program cannot make.
+#[inline(always)]
+pub const fn ipv4_mapped_nbo(addr: [u32; 4]) -> Option<u32> {
+    if addr[0] == 0 && addr[1] == 0 && addr[2] == IPV4_MAPPED_WORD_NBO {
+        Some(addr[3])
+    } else {
+        None
+    }
+}
+
+/// The loopback address `cgroup/connect6` sends a captured connection to.
+///
+/// A native IPv6 connection goes to `::1`. A connection to an IPv4-mapped peer
+/// goes to `::ffff:127.0.0.1`, which the IPv4 capture listener accepts, so
+/// capturing IPv4 traffic never depends on IPv6 being available in the pod.
+///
+/// A NodeWaypoint is the exception: it learns which pod a connection came from
+/// by pairing the two ends of the loopback connection, separately per socket
+/// family. The connecting socket is `AF_INET6` in both cases, so its accepting
+/// socket must be too.
+///
+/// The words are chosen one by one so the result never needs a constant table.
+#[inline(always)]
+pub const fn captured_connect6_loopback_nbo(dst: [u32; 4], node_waypoint: bool) -> [u32; 4] {
+    let (third, fourth) = if ipv4_mapped_nbo(dst).is_some() && !node_waypoint {
+        (IPV4_MAPPED_WORD_NBO, IPV4_LOOPBACK_NBO)
+    } else {
+        (IPV6_LOOPBACK_NBO[2], IPV6_LOOPBACK_NBO[3])
+    };
+    [IPV6_LOOPBACK_NBO[0], IPV6_LOOPBACK_NBO[1], third, fourth]
+}
+
+/// Whether an IPv4 connect destination is loopback (`127.0.0.0/8`).
+///
+/// A loopback connection never leaves the pod, so it is not mesh egress and the
+/// connect hooks leave it alone whatever the capture ranges say. This is the
+/// eBPF counterpart of the `--dst-type LOCAL` RETURN in the iptables rules.
+#[inline(always)]
+pub const fn is_ipv4_loopback_nbo(addr: u32) -> bool {
+    addr.to_ne_bytes()[0] == 127
+}
+
+/// Whether an IPv6 connect destination is loopback: `::1`, or an IPv4-mapped
+/// `127.0.0.0/8` address. See [`is_ipv4_loopback_nbo`].
+#[inline(always)]
+pub const fn is_ipv6_loopback_nbo(addr: [u32; 4]) -> bool {
+    if let Some(ipv4) = ipv4_mapped_nbo(addr) {
+        return is_ipv4_loopback_nbo(ipv4);
+    }
+    addr[0] == IPV6_LOOPBACK_NBO[0]
+        && addr[1] == IPV6_LOOPBACK_NBO[1]
+        && addr[2] == IPV6_LOOPBACK_NBO[2]
+        && addr[3] == IPV6_LOOPBACK_NBO[3]
+}
+
 /// Convert a `bpf_sock_ops.remote_port` value to a host-byte-order port.
 ///
 /// `remote_port` is the peer port in network byte order, but the kernel does

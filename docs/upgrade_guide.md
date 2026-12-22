@@ -1238,6 +1238,38 @@ two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
 
+### Ambient captures outbound IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods enrolled by the node agent.** The
+default of `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` for the node agent and for Ambient
+UDP capture (chart: `nodeAgent.capture.includeCidrs`) is now `0.0.0.0/0,::/0`; it
+was `0.0.0.0/0`. A NodeWaypoint node agent already captured IPv6.
+
+- Outbound IPv6 TCP connections of `local_pod` pods are captured. The Ambient
+  proxy listens on `[::1]` next to `127.0.0.1` for them, and a wildcard
+  `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is served as one dual-stack `[::]` listener.
+- An application that reaches an IPv4 peer through an IPv6 socket
+  (`::ffff:a.b.c.d`) follows the IPv4 include and exclude ranges, in both proxy
+  modes. In `local_pod` mode such connections were not captured. In
+  `node_waypoint` mode they followed the IPv6 ranges, so a list of specific IPv4
+  ranges now narrows them.
+- Connections to `127.0.0.0/8` and `::1` are never captured.
+- With Ambient UDP capture on, IPv6 datagrams are captured like IPv4 ones, and
+  one whose destination is not a mesh UDP Service is dropped.
+  `FERRUM_MESH_IP6TABLES_ENABLED=true` then needs working `ip6tables`.
+
+**Who is affected.** Pods that call out over IPv6, or to IPv4 peers through IPv6
+sockets: the proxy now applies its outbound policy to them, so
+`outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside the registry.
+IPv4-only clusters keep starting; a proxy without IPv6 serves IPv4 alone.
+
+**Operator action:** upgrade the Ambient proxy before the node agent, or together
+with it. An older proxy has no `[::1]` listener, so captured IPv6 connections are
+refused until it is upgraded. An explicit range list keeps its meaning: with IPv4
+ranges only, IPv6 stays uncaptured in `local_pod` mode, and the node agent now
+warns for each pod that has an IPv6 address. Add `::/0` to capture it, or put
+`::/0` in `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to keep it out without the warning.
+
 ### Sidecar admin and probe listeners serve both address families
 
 Inbound capture leaves out the ports the sidecar itself answers on: the
