@@ -691,7 +691,7 @@ there is no `ErrorClass`. The first five are named by a `rejection_phase`;
 classified and no fence rejected, so the metric never loses a 5xx to an
 empty label. They are omitted from the access log in that case;
 `metadata.rejection_phase` still names the fence where there is one. Stream disconnects keep
-the granular `ErrorClass::as_str` values (20 compiled-in variants) and add
+the granular `ErrorClass::as_str` values (21 compiled-in variants) and add
 that optional label on `ferrum_stream_disconnects_total`.
 
 ## Gateway diagnostic references
