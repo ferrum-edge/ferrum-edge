@@ -50,6 +50,7 @@ mod unit {
         mod basic_auth_tests;
         mod batching_logger_tests;
         mod body_transform_tests;
+        mod body_validator_declared_encoding_tests;
         mod body_validator_tests;
         mod bodyless_sse_refusal_tests;
         mod bot_detection_tests;

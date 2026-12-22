@@ -1731,6 +1731,10 @@ pub struct TargetSelection {
 
 /// All load-balancer state swapped as a single unit so readers never see
 /// new balancer entries paired with a stale upstream index (or vice versa).
+///
+/// Every published snapshot holds the same targets for an upstream in both
+/// maps. An index entry's `targets` is therefore the live set, discovered
+/// targets included, and not the authored list in `GatewayConfig.upstreams`.
 pub struct LoadBalancerCacheInner {
     balancers: HashMap<String, Arc<LoadBalancer>>,
     /// O(1) upstream lookup by ID (avoids linear scan of config.upstreams).
@@ -1963,6 +1967,15 @@ impl LoadBalancerCache {
     /// - Unchanged upstreams keep their exact same `Arc<LoadBalancer>`, preserving
     ///   round-robin counters, WRR schedules, active connection counts, latency
     ///   EWMAs, and hash rings
+    ///
+    /// The upstream index follows the balancers. An added or modified entry is
+    /// the value its new balancer was built from. Every other entry takes its
+    /// fields from `full_new_config` and its targets from the balancer that
+    /// stays installed, because `full_new_config` lists only authored targets.
+    ///
+    /// `current` must be the snapshot the result replaces, read and replaced
+    /// under one lock: a target set published in between would be rolled back.
+    /// `RequestEpochStore` does this for config and discovery publications.
     pub(crate) fn build_delta_inner(
         current: &LoadBalancerCacheInner,
         full_new_config: &GatewayConfig,
@@ -1990,6 +2003,13 @@ impl LoadBalancerCache {
         // Surviving targets inherit their live runtime state from the balancer
         // currently published under the same key (a removed upstream was
         // dropped from `new_balancers` above, so it has nothing to inherit).
+        //
+        // The explicit added/modified values are authoritative for this staged
+        // LB epoch: config publication may preserve a newer live
+        // service-discovery target set there while `full_new_config` retains
+        // the operator-authored static targets. Index the value the balancer
+        // was built from.
+        let mut new_upstreams = HashMap::with_capacity(full_new_config.upstreams.len());
         for upstream in added.iter().chain(modified.iter()) {
             let key = crate::config::db_backend::namespaced_runtime_key(
                 &upstream.namespace,
@@ -1997,28 +2017,34 @@ impl LoadBalancerCache {
             );
             let previous = new_balancers.get(&key).map(Arc::as_ref);
             let balancer = Self::build_balancer(&key, upstream, previous);
-            new_balancers.insert(key, balancer);
+            new_balancers.insert(key.clone(), balancer);
+            new_upstreams.insert(key, Arc::new(upstream.clone()));
         }
 
-        // Upstream index is cheap to rebuild (just Arc<Upstream> clones).
-        // The explicit added/modified values are authoritative for this staged
-        // LB epoch: config publication may preserve a newer live
-        // service-discovery target set there while `full_new_config` retains
-        // the operator-authored static targets. Overlay them so the balancer
-        // and its upstream index cannot disagree inside one request epoch.
-        let mut new_upstream_idx = Self::build_upstream_index(full_new_config);
-        for upstream in added.iter().chain(modified.iter()) {
+        // Every other upstream keeps its balancer, so its index entry keeps
+        // that balancer's targets, including an installed empty set.
+        for upstream in &full_new_config.upstreams {
             let key = crate::config::db_backend::namespaced_runtime_key(
                 &upstream.namespace,
                 &upstream.id,
             );
-            new_upstream_idx.insert(key, Arc::new(upstream.clone()));
+            let std::collections::hash_map::Entry::Vacant(slot) = new_upstreams.entry(key) else {
+                continue;
+            };
+            let mut carried = upstream.clone();
+            if let Some(balancer) = new_balancers.get(slot.key()) {
+                let live = balancer.targets.iter().map(|target| &**target);
+                if !live.clone().eq(&carried.targets) {
+                    carried.targets = live.cloned().collect();
+                }
+            }
+            slot.insert(Arc::new(carried));
         }
 
         // Single atomic swap
         Arc::new(LoadBalancerCacheInner {
             balancers: new_balancers,
-            upstreams: new_upstream_idx,
+            upstreams: new_upstreams,
         })
     }
 
