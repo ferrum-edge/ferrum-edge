@@ -384,7 +384,9 @@ declaration counts wherever a backend may take it from:
   cannot be read, or that names UTF-16 or UTF-32 in 8-bit text and then
   continues in wide characters, is recorded too;
 - a `Content-Type` line inside a multipart body (with `inspect_multipart` on);
-- a form's `_charset_` field.
+- the `_charset_` field of a urlencoded or `text/plain` form, or of a multipart
+  form with `inspect_multipart` on. The name and the label are read
+  form-decoded, as a server reads them, and the value must be the label alone.
 
 These
 encodings can represent ASCII payloads in bytes that no rule matches — UTF-7
