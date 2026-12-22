@@ -618,23 +618,26 @@ fn test_grpc_h2c_handshake_failure_classified_as_pre_wire() {
 
 #[test]
 fn test_grpc_protocol_mismatch_is_pre_wire_and_says_nothing_about_the_backend() {
-    // The backend answered the HTTP/2 connection attempt in another protocol,
-    // before any stream was opened: a connect-failure retry may pick another
-    // target, and the target that answered is not charged.
-    let err = GrpcProxyError::backend_unavailable(
-        ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind::ProtocolMismatch,
-        "h2c handshake failed: frame with invalid size".into(),
-    );
-    let class = classify_grpc_proxy_error(&err);
-    assert_eq!(class, ErrorClass::BackendProtocolMismatch);
-    assert_eq!(class.as_str(), "backend_protocol_mismatch");
-    assert!(!ferrum_edge::retry::request_reached_wire(class));
-    assert!(ferrum_edge::_test_support::error_class_is_health_neutral_for_test(class));
-    assert!(!ferrum_edge::_test_support::error_class_is_backend_failure_for_test(class));
-    assert_eq!(
-        ferrum_edge::retry::x_gateway_error_token_for_class(class),
-        "connection_failure"
-    );
+    // A backend that was never seen to serve HTTP/2 answered the connection
+    // attempt in another protocol, or ended it, before any stream was opened: a
+    // connect-failure retry may pick another target, and this one is not charged.
+    use ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind as K;
+    for kind in [K::ProtocolMismatch, K::ProtocolUnproven] {
+        let err = GrpcProxyError::backend_unavailable(
+            kind,
+            "h2c handshake failed: frame with invalid size".into(),
+        );
+        let class = classify_grpc_proxy_error(&err);
+        assert_eq!(class, ErrorClass::BackendProtocolMismatch);
+        assert_eq!(class.as_str(), "backend_protocol_mismatch");
+        assert!(!ferrum_edge::retry::request_reached_wire(class));
+        assert!(ferrum_edge::_test_support::error_class_is_health_neutral_for_test(class));
+        assert!(!ferrum_edge::_test_support::error_class_is_backend_failure_for_test(class));
+        assert_eq!(
+            ferrum_edge::retry::x_gateway_error_token_for_class(class),
+            "connection_failure"
+        );
+    }
 }
 
 #[test]
@@ -700,6 +703,7 @@ fn test_grpc_kind_is_connect_class_partitions_correctly() {
         K::H2Handshake,
         K::H2cHandshake,
         K::ProtocolMismatch,
+        K::ProtocolUnproven,
         K::InvalidServerName,
         K::DispatchCanceled,
         K::ProtocolNack,
@@ -741,6 +745,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
         K::H2Handshake,
         K::H2cHandshake,
         K::ProtocolMismatch,
+        K::ProtocolUnproven,
         K::InvalidServerName,
         K::BackendRequest,
         K::DispatchCanceled,
@@ -757,6 +762,7 @@ fn test_every_connect_class_kind_classifies_as_pre_wire() {
             | K::H2Handshake
             | K::H2cHandshake
             | K::ProtocolMismatch
+            | K::ProtocolUnproven
             | K::InvalidServerName
             | K::BackendRequest
             | K::DispatchCanceled

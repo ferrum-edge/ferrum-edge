@@ -1424,59 +1424,102 @@ async fn grpc_over_ambient_hbone_classifies_a_non_http2_app_as_a_protocol_mismat
 }
 
 /// The nested connection is judged against what the app behind the tunnel has
-/// served, under the same capability record the HTTP dispatchers use for that
-/// target: a dropped preface is a mismatch only once the app has answered
-/// HTTP/1.1, and a completed nested handshake records HTTP/2.
+/// served, under the key the HTTP dispatchers use for that target: a dropped
+/// preface or a silent app counts by what the app has shown, and a completed
+/// nested handshake records HTTP/2. No capability record is needed.
 #[tokio::test]
 async fn grpc_over_ambient_hbone_uses_the_http_versions_the_app_has_served() {
-    use ferrum_edge::proxy::backend_capabilities::{
-        BackendCapabilityRecord, BackendCapabilityRegistry, capability_key_for_proxy_target,
-    };
-    use ferrum_edge::proxy::grpc_proxy::GrpcBackendUnavailableKind;
+    use ferrum_edge::proxy::backend_capabilities::{BackendCapabilityRegistry, ServedHttpVersions};
+    use ferrum_edge::proxy::grpc_proxy::{GrpcBackendUnavailableKind, GrpcTimeoutKind};
+
+    #[derive(Debug, PartialEq)]
+    enum Outcome {
+        Served,
+        Failed(GrpcBackendUnavailableKind),
+        TimedOut,
+    }
+
+    /// An app that accepts, reads the HTTP/2 preface, and then either closes or
+    /// waits for the other side to close.
+    async fn start_app_without_an_answer(closes: bool) -> std::net::SocketAddr {
+        let listener = TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .expect("bind app");
+        let addr = listener.local_addr().expect("app addr");
+        tokio::spawn(async move {
+            while let Ok((mut tcp, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut preface = [0_u8; 24];
+                    let _ = tcp.read_exact(&mut preface).await;
+                    if !closes {
+                        let _ = tokio::io::copy(&mut tcp, &mut tokio::io::sink()).await;
+                    }
+                });
+            }
+        });
+        addr
+    }
 
     let ids = mesh_identities();
-    let silent_listener = TcpListener::bind_test("127.0.0.1:0")
-        .await
-        .expect("bind silent app");
-    let silent_addr = silent_listener.local_addr().expect("silent app addr");
-    tokio::spawn(async move {
-        while let Ok((mut tcp, _)) = silent_listener.accept().await {
-            let mut preface = [0_u8; 24];
-            let _ = tcp.read_exact(&mut preface).await;
-        }
-    });
+    let closing_port = start_app_without_an_answer(true).await.port();
+    let silent_port = start_app_without_an_answer(false).await.port();
     let (h2c_addr, _h2c_observed_rx) =
         start_h2c_grpc_app(grpc_message(b"pong"), GrpcPeerBehavior::RespondAfterUpload).await;
 
-    let proxy = grpc_proxy_for_test();
-    let registry = Arc::new(BackendCapabilityRegistry::new());
-    let grpc_pool = GrpcConnectionPool::default();
-    grpc_pool.attach_backend_capabilities(Arc::clone(&registry));
-    let mesh_pool = mesh_mtls_pool(Arc::clone(&ids.gateway_slot));
-    let ambient_pool = hbone_pool(Arc::clone(&ids.gateway_slot));
-
-    for (app_port, served_http1, expected) in [
+    let nothing = ServedHttpVersions::default();
+    let http1 = ServedHttpVersions {
+        http1: true,
+        http2: false,
+    };
+    let http2 = ServedHttpVersions {
+        http1: false,
+        http2: true,
+    };
+    let failed = Outcome::Failed;
+    for (app_port, connect_timeout_ms, before, expected) in [
         (
-            silent_addr.port(),
-            false,
-            Some(GrpcBackendUnavailableKind::H2cHandshake),
+            closing_port,
+            5_000,
+            nothing,
+            failed(GrpcBackendUnavailableKind::ProtocolUnproven),
         ),
         (
-            silent_addr.port(),
-            true,
-            Some(GrpcBackendUnavailableKind::ProtocolMismatch),
+            closing_port,
+            5_000,
+            http1,
+            failed(GrpcBackendUnavailableKind::ProtocolMismatch),
         ),
-        (h2c_addr.port(), false, None),
+        (
+            closing_port,
+            5_000,
+            http2,
+            failed(GrpcBackendUnavailableKind::H2cHandshake),
+        ),
+        (silent_port, 1_500, nothing, Outcome::TimedOut),
+        (
+            silent_port,
+            1_500,
+            http1,
+            failed(GrpcBackendUnavailableKind::ProtocolMismatch),
+        ),
+        (silent_port, 1_500, http2, Outcome::TimedOut),
+        (h2c_addr.port(), 5_000, nothing, Outcome::Served),
     ] {
+        let mut proxy = grpc_proxy_for_test();
+        proxy.backend_connect_timeout_ms = connect_timeout_ms;
+        let registry = Arc::new(BackendCapabilityRegistry::new());
+        let grpc_pool = GrpcConnectionPool::default();
+        grpc_pool.attach_backend_capabilities(Arc::clone(&registry));
+        let mesh_pool = mesh_mtls_pool(Arc::clone(&ids.gateway_slot));
+        let ambient_pool = hbone_pool(Arc::clone(&ids.gateway_slot));
         let (relay_addr, _connect_observed_rx) =
             start_hbone_grpc_relay(Arc::clone(&ids.server_slot)).await;
         let target = hbone_target(app_port, relay_addr.port(), ids.peer_id.as_str());
-        registry.upsert(
-            capability_key_for_proxy_target(&proxy, Some(&target)),
-            BackendCapabilityRecord::default(),
-        );
-        if served_http1 {
+        if before.http1 {
             registry.note_http1_answer(&proxy, Some(&target));
+        }
+        if before.http2 {
+            registry.note_http2_handshake(&proxy, Some(&target));
         }
         let transport =
             GrpcDispatchTransport::for_target(&grpc_pool, &mesh_pool, &ambient_pool, Some(&target))
@@ -1497,15 +1540,23 @@ async fn grpc_over_ambient_hbone_uses_the_http_versions_the_app_has_served() {
             None,
         )
         .await;
-        let kind = match &result {
-            Ok(_) => None,
-            Err(GrpcProxyError::BackendUnavailable { kind, .. }) => Some(*kind),
+        let outcome = match &result {
+            Ok(_) => Outcome::Served,
+            Err(GrpcProxyError::BackendUnavailable { kind, .. }) => failed(*kind),
+            Err(GrpcProxyError::BackendTimeout {
+                kind: GrpcTimeoutKind::Connect,
+                ..
+            }) => Outcome::TimedOut,
             Err(other) => panic!("unexpected failure: {other:?}"),
         };
-        assert_eq!(kind, expected, "served_http1={served_http1}");
-        let record = registry.get(&proxy, Some(&target)).expect("record");
-        assert_eq!(record.observed.only_http2(), expected.is_none());
-        assert_eq!(record.observed.only_http1(), served_http1);
+        assert_eq!(outcome, expected, "{before:?}");
+        let after = if expected == Outcome::Served {
+            http2
+        } else {
+            before
+        };
+        assert_eq!(registry.served_http_versions(&proxy, Some(&target)), after);
+        assert!(registry.is_empty(), "evidence creates no capability record");
     }
 }
 
