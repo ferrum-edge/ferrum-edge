@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **A control plane broadcasts its own admin writes soon after the commit, not
+  at the next poll tick.** A config write through a control plane's admin API
+  used to reach the data planes only at the next `FERRUM_DB_POLL_INTERVAL` tick,
+  15 seconds later on average at the default of 30. The write now wakes that
+  control plane's poll loop. Responses are unchanged and do not wait for the
+  poll. Bursts share polls, and a long poll is followed by a longer pause, so a
+  bulk load does not turn into back-to-back reloads. Writes taken by another
+  control plane, direct database writes, and writes sent with `?apply=async`
+  still wait for the tick. See
+  [How soon an admin write reaches the data planes](docs/cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It

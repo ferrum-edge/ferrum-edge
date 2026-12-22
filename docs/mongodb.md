@@ -269,8 +269,9 @@ the configured gateway namespace; no resource IDs or URLs appear as labels):
 Counters refresh on watcher state transitions and on every completed poll, so
 they can lag a scrape by at most one poll interval.
 
-Scope: database mode only. Control-plane (`cp`) mode continues to use periodic
-polling for its distribution loop.
+Scope: database mode only. Control-plane (`cp`) mode opens no change stream: its
+distribution loop polls on the periodic interval and soon after an admin write
+that the same control plane took.
 
 ## Failover
 

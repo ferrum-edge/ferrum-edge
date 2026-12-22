@@ -412,7 +412,7 @@ The DPs' read-only Admin API binds to loopback inside each container and is not 
 1. Client connects to DP node (load balanced)
 2. DP requests config from CP
 3. CP manages all proxies/consumers in PostgreSQL
-4. Config changes reach the DPs after the CP's next database poll, not instantly: the CP polls every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) and then broadcasts the accepted changes from that poll to the connected DPs of each affected namespace (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
+4. Config changes reach the DPs after the CP's next database poll, not instantly: the CP polls soon after an admin write that it took itself, and every `FERRUM_DB_POLL_INTERVAL` seconds (default 30) for all other changes, and then broadcasts the accepted changes from that poll to the connected DPs of each affected namespace (see [Config Sync Flow](cp_dp_mode.md#config-sync-flow))
 5. If CP unavailable, DPs continue with cached config
 
 **Multi-CP failover**: For high availability, DPs can be configured with multiple CP URLs. Set `FERRUM_DP_CP_GRPC_URLS` to a comma-separated, priority-ordered list in the DP service environment. The DP automatically fails over to the next CP when the primary is unreachable. See [multi_region_ha.md](multi_region_ha.md) for multi-region deployment patterns.

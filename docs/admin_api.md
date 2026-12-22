@@ -1516,8 +1516,10 @@ covering cursor becomes unverifiable, the API returns `503` with
 `{"error":"...","applied":false,"reason":"config_rejected"|"reload_timeout"|"sequence_unavailable"}`.
 The row is durable; retry or repair the rejected candidate. Writes to a
 namespace this process does not serve, and writes in CP/file/DP modes, do not
-wait. External writers still become live on the next poll interval or
-change-stream wake.
+wait. A CP instead polls and broadcasts soon after the response; see
+[How soon an admin write reaches the data planes](cp_dp_mode.md#how-soon-an-admin-write-reaches-the-data-planes).
+External writers still become live on the next poll interval or change-stream
+wake.
 
 Every database-mode config mutation that captures a covering cursor also
 returns it as `X-Ferrum-Config-Cursor: {topology_epoch}:{sequence}` — on
@@ -1552,9 +1554,10 @@ gateway trust bundles, API specs, `/batch`, `/restore` — not `/namespaces`):
   mode therefore trades per-write rejection attribution for throughput — a
   rejected poll fails the whole pending range coarsely.
 - In CP/file/DP modes, and for writes to a namespace this process does not
-  serve, `apply=async` is accepted and has no effect (those writes never
-  wait). Exactly one occurrence of `sync` or `async` is accepted; anything
-  else is `400`.
+  serve, `apply=async` is accepted and does not change the response (those
+  writes never wait). On a CP it also leaves the change to the next
+  `FERRUM_DB_POLL_INTERVAL` tick instead of waking the poll loop. Exactly one
+  occurrence of `sync` or `async` is accepted; anything else is `400`.
 
 ### `GET /config/apply-status`
 
