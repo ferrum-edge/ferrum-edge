@@ -507,6 +507,47 @@ async fn sequential_traffic_stays_on_one_connection() {
     );
 }
 
+/// Issue #8094: the sender names the peer its own connection verified, and a
+/// pooled reuse hands out the same shared string instead of a new one. The
+/// checkout is unpinned, as a cross-cluster dial is.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_pooled_sender_names_the_peer_its_connection_verified() {
+    let fixture = fixture(1, None).await;
+    let trust_domain = TrustDomain::new("cluster.local").unwrap();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let mut sender = tokio::time::timeout(
+            Duration::from_secs(15),
+            fixture.pool.get_sender(
+                &fixture.proxy,
+                "127.0.0.1",
+                APP_PORT,
+                APP_PORT,
+                fixture.peer.addr.port(),
+                None,
+                Some(&trust_domain),
+                None,
+            ),
+        )
+        .await
+        .expect("timely checkout")
+        .expect("mesh-mTLS sender");
+        peers.push(
+            sender
+                .verified_peer_spiffe_id()
+                .cloned()
+                .expect("a mesh-mTLS connection has a verified peer"),
+        );
+        expect_ok(Box::pin(sender.send_request(request()).expect("send"))).await;
+    }
+    assert_eq!(fixture.peer.accepted(), 1, "the second checkout is a reuse");
+    assert_eq!(&*peers[0], fixture.peer_id.as_str());
+    assert!(
+        Arc::ptr_eq(&peers[0], &peers[1]),
+        "requests share the string captured at the handshake"
+    );
+}
+
 /// Issue #7182: an idle connection to a destination that receives no further
 /// lookups is still evicted once `idleTimeout` passes. The cold-create prune
 /// never runs for such a destination, so only the periodic sweep can reach it.
