@@ -1137,6 +1137,35 @@ schemas. Add `$.response_format.json_schema` and `$.chat_template_kwargs` to a
 configured `extraction.request_json_paths` list. Let clients send messages,
 tools, and a template in the request's own members.
 
+### AI request plugins read whole tool definitions
+
+**Behavior change.** `ai_semantic_firewall` and `ai_prompt_shield` (in its
+default `content` mode) now read the name, the description, and every schema of a
+tool definition in the shape of each supported API, and `ai_request_guard` also
+counts the definitions in `mcp_list_tools` and `tool_search_output` items. See
+[Tool definitions](plugins.md#tool-definitions).
+
+**Who is affected.**
+
+- `ai_prompt_shield`: a sample value in a tool definition, such as an email
+  address in a description or in `examples`, now matches a pattern. Under
+  `action: redact`, a match in a tool name, a property name, an `enum`, or a
+  `const` refuses the request, because a rewrite would change what the tool
+  accepts.
+- `ai_semantic_firewall`: every schema is one more text for the embedding
+  provider, and the built-in pack `indirect_prompt_injection` now applies to tool
+  definitions. A schema is read as its plain strings, one per line, and no longer
+  as JSON, so its similarity to an example can change slightly. An
+  `extraction.request_json_paths` list replaces the defaults, so it does not gain
+  the new paths by itself.
+- Your custom rules and deny topics judge the added text too.
+
+**What to do.** Watch the decisions of both plugins on tool-heavy routes, in
+`warn` mode at first. Remove real personal data from tool descriptions and
+examples. Add `$.tools[*].input_schema`, `$.tools[*].functionDeclarations[*]`,
+`$.toolConfig.tools[*].toolSpec`, and `$.functions[*]` to a configured
+`extraction.request_json_paths` list.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

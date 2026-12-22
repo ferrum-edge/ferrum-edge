@@ -144,6 +144,21 @@ fn members_below_the_request_are_compared_too() {
             json!([{"type": "function", "function": {"name": "a", "Description": "x"}}]),
         ),
         with_member("tools", json!([{"FunctionDeclarations": [{"name": "a"}]}])),
+        with_member(
+            "tools",
+            json!([{"type": "custom", "Custom": {"name": "a"}}]),
+        ),
+        with_member(
+            "tools",
+            json!([{"type": "custom", "custom": {"Name": "a"}}]),
+        ),
+        with_member(
+            "tools",
+            json!([{"type": "namespace", "name": "a", "tools": [{"Description": "x"}]}]),
+        ),
+        with_member("tools", json!([{"type": "mcp", "Server_Description": "x"}])),
+        json!({"input": [{"type": "mcp_list_tools", "Tools": []}]}),
+        json!({"input": [{"type": "mcp_list_tools", "tools": [{"Name": "a"}]}]}),
         with_member("toolConfig", json!({"Tools": []})),
         with_member("toolresults", json!([{"content": "x"}])),
         with_member("toolResults", json!([{"Content": "x"}])),

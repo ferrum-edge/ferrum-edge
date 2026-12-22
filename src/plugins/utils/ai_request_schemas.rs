@@ -1,25 +1,30 @@
 //! The structured parts of an AI request that the model reads.
 //!
 //! Not every text of a request is a prompt, a message or a document. A backend
-//! also shows the model the JSON schema of the answer, and it hands the client's
-//! template arguments to the chat template that renders the prompt. This module
-//! describes where a request keeps them, once for all plugins:
+//! also shows the model the tools it may call and the JSON schema of the answer,
+//! and it hands the client's template arguments to the chat template that renders
+//! the prompt. This module describes where a request keeps them, once for all
+//! plugins:
 //!
+//! * [`tool_lists`] and [`nested_tools`]: where a request lists its tools, and
+//!   how one entry of a list wraps a definition.
+//! * [`visit_tool_definitions`]: the names, descriptions and schemas of all these
+//!   definitions, for a reader that judges what they say.
+//! * [`visit_tool_texts`] and [`rewrite_tool_texts`]: their single strings, for a
+//!   reader that looks for a value and may have to replace it.
 //! * [`structured_members`]: the answer schemas and the template arguments of
 //!   one request.
-//! * [`StructuredMember::lines`]: such a value as one text, for a reader that
-//!   judges what it says.
-//! * [`visit_structured_texts`] and [`rewrite_structured_texts`]: the single
-//!   strings, for a reader that looks for a value and may have to replace it.
+//! * [`StructuredMember::lines`], [`visit_structured_texts`] and
+//!   [`rewrite_structured_texts`]: the same for their values.
 //! * [`request_conflict`]: whether the template arguments replace what the
 //!   plugins read elsewhere in the request.
 //!
 //! All walks are linear in the parsed body. Nesting is bounded by the JSON
 //! parser that produced the [`Value`].
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 
-use super::ai_message_shapes::for_each_request_document;
+use super::ai_message_shapes::{TextPath, for_each_request_document, one_or_many, one_or_many_mut};
 use super::json_member_case::request_case_conflict;
 use crate::util::json_dup_keys::str_ambiguity;
 
@@ -29,10 +34,10 @@ use crate::util::json_dup_keys::str_ambiguity;
 /// below it are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Position {
-    /// A schema, or an object that wraps one.
+    /// A schema, or an object that wraps one, such as a tool definition.
     Schema,
     /// A map from names of the client's choice to schemas, such as
-    /// `properties`.
+    /// `properties` or Cohere's `parameter_definitions`.
     Members,
     /// Text that explains: a description, or a sample value.
     Prose,
@@ -47,11 +52,19 @@ impl Position {
             Self::Members => Self::Schema,
             Self::Prose | Self::Accepted => self,
             Self::Schema => match name {
-                "description" | "title" | "$comment" if value.is_string() => Self::Prose,
-                "default" | "example" | "examples" => Self::Prose,
+                "description" | "server_description" | "title" | "$comment"
+                    if value.is_string() =>
+                {
+                    Self::Prose
+                }
+                "default" | "example" | "examples" | "input_examples" => Self::Prose,
                 "enum" | "const" => Self::Accepted,
-                "properties" | "patternProperties" | "$defs" | "definitions"
+                "properties"
+                | "patternProperties"
+                | "$defs"
+                | "definitions"
                 | "dependentSchemas"
+                | "parameter_definitions"
                     if value.is_object() =>
                 {
                     Self::Members
@@ -133,6 +146,405 @@ fn json_object_text(text: &str) -> Option<Value> {
     serde_json::from_str(text).ok()
 }
 
+/// Whether a request names a model or a prompt. A member whose name is an
+/// ordinary word counts only beside one of them.
+fn is_marked_request(request: &Value) -> bool {
+    ["model", "messages", "prompt", "input"]
+        .iter()
+        .any(|marker| request.get(marker).is_some())
+}
+
+// ── Tool definitions ─────────────────────────────────────────────────────
+
+/// A request member that lists tools.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolList {
+    /// `tools`, in every API but the two below.
+    Tools,
+    /// `toolConfig.tools` of Bedrock Converse.
+    ToolConfig,
+    /// `functions` of older Chat Completions requests, whose entries are
+    /// definitions without a wrapper.
+    Functions,
+}
+
+impl ToolList {
+    const ALL: [Self; 3] = [Self::Tools, Self::ToolConfig, Self::Functions];
+
+    fn path(self) -> &'static [&'static str] {
+        match self {
+            Self::Tools => &["tools"],
+            Self::ToolConfig => &["toolConfig", "tools"],
+            Self::Functions => &["functions"],
+        }
+    }
+
+    /// `functions` is an ordinary word in unrelated JSON.
+    fn counts(self, request: &Value) -> bool {
+        self != Self::Functions || is_marked_request(request)
+    }
+
+    fn shape(self) -> ToolShape {
+        match self {
+            Self::Tools => ToolShape::Function,
+            Self::ToolConfig => ToolShape::BedrockSpec,
+            Self::Functions => ToolShape::LegacyFunction,
+        }
+    }
+}
+
+/// The tool lists that one request has, whatever value they hold.
+pub fn tool_lists(request: &Value) -> impl Iterator<Item = (ToolList, &Value)> {
+    ToolList::ALL.into_iter().filter_map(move |list| {
+        list.path()
+            .iter()
+            .try_fold(request, |value, name| value.get(name))
+            .map(|value| (list, value))
+    })
+}
+
+/// Responses API input items that replay tools which a server or a search added
+/// to the conversation.
+const REPLAYED_TOOL_ITEMS: [&str; 2] = ["mcp_list_tools", "tool_search_output"];
+
+fn is_replayed_tool_item(item: &Value) -> bool {
+    item.get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|item_type| REPLAYED_TOOL_ITEMS.contains(&item_type))
+}
+
+/// The tool lists in the `input` items of one request, with the index of the
+/// item.
+pub fn replayed_tool_lists(request: &Value) -> impl Iterator<Item = (usize, &Value)> {
+    request
+        .get("input")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+        .filter(|(_, item)| is_replayed_tool_item(item))
+        .filter_map(|(index, item)| item.get("tools").map(|tools| (index, tools)))
+}
+
+/// A member under which an entry of a tool list keeps a definition, or several.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NestedTool {
+    /// `function`: Chat Completions, Mistral, Cohere v2, Ollama.
+    Function,
+    /// `toolSpec`: Bedrock Converse.
+    ToolSpec,
+    /// `functionDeclarations`: Gemini, in both ProtoJSON spellings.
+    Declarations,
+    /// `custom`: a tool of Chat Completions that takes free text.
+    Custom,
+    /// `tools`: the entries of a Responses API namespace.
+    Namespace,
+}
+
+const NESTED_TOOLS: &[(&str, NestedTool)] = &[
+    ("function", NestedTool::Function),
+    ("toolSpec", NestedTool::ToolSpec),
+    ("functionDeclarations", NestedTool::Declarations),
+    ("function_declarations", NestedTool::Declarations),
+    ("custom", NestedTool::Custom),
+    ("tools", NestedTool::Namespace),
+];
+
+/// The [`NestedTool`] members that an entry of a tool list has, whatever value
+/// they hold. An entry with several of them is read by a backend in one way, and
+/// the request does not say in which.
+pub fn nested_tools(entry: &Value) -> impl Iterator<Item = (NestedTool, &Value)> {
+    NESTED_TOOLS
+        .iter()
+        .filter_map(move |(name, nested)| entry.get(name).map(|value| (*nested, value)))
+}
+
+fn nested_tool(name: &str, value: &Value) -> Option<NestedTool> {
+    if !value.is_object() && !value.is_array() {
+        return None;
+    }
+    NESTED_TOOLS
+        .iter()
+        .find(|(known, _)| *known == name)
+        .map(|(_, nested)| *nested)
+}
+
+/// The provider shape of a visited definition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolShape {
+    /// An entry of `tools`, with or without a `function` wrapper: OpenAI,
+    /// Anthropic, Mistral, Cohere, Ollama, MCP.
+    Function,
+    /// An entry of Gemini's `functionDeclarations`.
+    GeminiDeclaration,
+    /// A Bedrock Converse `toolSpec`.
+    BedrockSpec,
+    /// An entry of `functions`.
+    LegacyFunction,
+}
+
+impl ToolShape {
+    /// The shape of what an entry of this shape keeps under `nested`.
+    fn below(self, nested: NestedTool) -> Self {
+        match nested {
+            NestedTool::ToolSpec => Self::BedrockSpec,
+            NestedTool::Declarations => Self::GeminiDeclaration,
+            NestedTool::Function | NestedTool::Custom | NestedTool::Namespace => self,
+        }
+    }
+}
+
+/// What an object in a tool list is, and so which of its members the model reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ToolEntry {
+    /// The object inside a wrapper. It holds nothing but the definition.
+    Wrapped,
+    /// An entry that is a definition itself.
+    Bare,
+    /// A tool that the provider or an MCP server runs. Its settings are not for
+    /// the model, and they can hold credentials.
+    Hosted,
+}
+
+impl ToolEntry {
+    fn of(object: &Map<String, Value>) -> Self {
+        let names_a_function = object.get("name").is_some_and(Value::is_string)
+            && matches!(
+                object.get("type").and_then(Value::as_str),
+                None | Some("function" | "custom")
+            );
+        if names_a_function {
+            Self::Bare
+        } else {
+            Self::Hosted
+        }
+    }
+
+    fn below(nested: NestedTool, value: &Value) -> Option<Self> {
+        match nested {
+            NestedTool::Namespace => value.as_object().map(Self::of),
+            NestedTool::Function
+            | NestedTool::ToolSpec
+            | NestedTool::Declarations
+            | NestedTool::Custom => Some(Self::Wrapped),
+        }
+    }
+
+    /// What the member `name` of this entry says, or `None` when the model does
+    /// not read it.
+    fn part(self, name: &str, value: &Value) -> Option<ToolPart> {
+        match name {
+            "name" => Some(ToolPart::Name),
+            "description" | "server_description" => Some(ToolPart::Description),
+            "parameters" => Some(ToolPart::Parameters),
+            "input_schema" | "inputSchema" | "parameter_definitions" | "input_examples" => {
+                Some(ToolPart::Other)
+            }
+            // Switches of the API.
+            "strict" | "defer_loading" if value.is_boolean() => None,
+            "type" | "cache_control" if self == Self::Bare => None,
+            // Some backends put the whole definition into the prompt.
+            _ => (self != Self::Hosted).then_some(ToolPart::Other),
+        }
+    }
+}
+
+/// What a member of a tool definition says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPart {
+    Name,
+    Description,
+    /// The `parameters` schema.
+    Parameters,
+    /// A schema under any other name, examples, and every member beside them.
+    Other,
+}
+
+/// One member of a tool definition.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolMember<'a> {
+    pub shape: ToolShape,
+    pub part: ToolPart,
+    name: &'a str,
+    pub value: &'a Value,
+}
+
+impl<'a> ToolMember<'a> {
+    /// The text of the member, with one string or name per line and no escape
+    /// sequences.
+    pub fn lines(&self) -> String {
+        let mut lines = String::new();
+        if self.part == ToolPart::Other {
+            push_line(self.name, &mut lines);
+        }
+        push_lines(self.value, &mut lines);
+        lines
+    }
+
+    /// Visit the strings and names that [`Self::lines`] has.
+    fn visit_texts(self, visit: &mut dyn FnMut(&'a str)) {
+        if self.part == ToolPart::Other {
+            visit(self.name);
+        }
+        visit_texts(self.value, visit);
+    }
+}
+
+type VisitTool<'v, 'a> = &'v mut dyn FnMut(&TextPath<'_>, ToolMember<'a>);
+
+/// Visit every member of every tool definition of one request that the model
+/// reads: its own [`tool_lists`], and the [`replayed_tool_lists`]. An entry is
+/// read in every shape it has.
+pub fn visit_tool_definitions<'a>(
+    request: &'a Value,
+    visit: &mut dyn FnMut(&TextPath<'_>, ToolMember<'a>),
+) {
+    let root = TextPath::ROOT;
+    let config = root.member("toolConfig");
+    for (list, value) in tool_lists(request) {
+        if !list.counts(request) {
+            continue;
+        }
+        let path = match list {
+            ToolList::Tools => root.member("tools"),
+            ToolList::ToolConfig => config.member("tools"),
+            ToolList::Functions => root.member("functions"),
+        };
+        visit_tool_list(value, list.shape(), &path, visit);
+    }
+    let input = root.member("input");
+    for (index, tools) in replayed_tool_lists(request) {
+        let item = input.index(index);
+        visit_tool_list(tools, ToolShape::Function, &item.member("tools"), visit);
+    }
+}
+
+fn visit_tool_list<'a>(
+    list: &'a Value,
+    shape: ToolShape,
+    path: &TextPath<'_>,
+    visit: VisitTool<'_, 'a>,
+) {
+    for (index, entry) in one_or_many(Some(list)).iter().enumerate() {
+        if let Some(object) = entry.as_object() {
+            visit_tool_entry(
+                object,
+                list_entry(shape, object),
+                shape,
+                &path.index(index),
+                visit,
+            );
+        }
+    }
+}
+
+/// What an entry of a request's own tool list is. `functions` has definitions
+/// only.
+fn list_entry(shape: ToolShape, object: &Map<String, Value>) -> ToolEntry {
+    if shape == ToolShape::LegacyFunction {
+        ToolEntry::Wrapped
+    } else {
+        ToolEntry::of(object)
+    }
+}
+
+fn visit_tool_entry<'a>(
+    object: &'a Map<String, Value>,
+    entry: ToolEntry,
+    shape: ToolShape,
+    path: &TextPath<'_>,
+    visit: VisitTool<'_, 'a>,
+) {
+    for (name, value) in object {
+        let path = path.member(name);
+        if let Some(nested) = nested_tool(name, value) {
+            let shape = shape.below(nested);
+            for (index, item) in one_or_many(Some(value)).iter().enumerate() {
+                let (Some(object), Some(entry)) =
+                    (item.as_object(), ToolEntry::below(nested, item))
+                else {
+                    continue;
+                };
+                if value.is_array() {
+                    visit_tool_entry(object, entry, shape, &path.index(index), visit);
+                } else {
+                    visit_tool_entry(object, entry, shape, &path, visit);
+                }
+            }
+        } else if let Some(part) = entry.part(name, value) {
+            let member = ToolMember {
+                shape,
+                part,
+                name,
+                value,
+            };
+            visit(&path, member);
+        }
+    }
+}
+
+/// Visit every string and every member name of the tool definitions of one
+/// request (see [`visit_tool_definitions`]).
+pub fn visit_tool_texts<'a>(request: &'a Value, visit: &mut dyn FnMut(&'a str)) {
+    visit_tool_definitions(request, &mut |_, member| member.visit_texts(visit));
+}
+
+/// Rewrite the texts of the tool definitions whose change keeps the tools the
+/// same: descriptions, titles, default values and examples. A name, or a value
+/// that a schema accepts, is not rewritten. The caller has to look for what is
+/// left.
+pub fn rewrite_tool_texts(request: &mut Value, rewrite: &mut dyn FnMut(&mut String)) {
+    for list in ToolList::ALL {
+        if !list.counts(request) {
+            continue;
+        }
+        let tools = list
+            .path()
+            .iter()
+            .try_fold(&mut *request, |value, name| value.get_mut(name));
+        rewrite_tool_list(tools, list.shape(), rewrite);
+    }
+    let items = request.get_mut("input").and_then(Value::as_array_mut);
+    for item in items.into_iter().flatten() {
+        if is_replayed_tool_item(item) {
+            rewrite_tool_list(item.get_mut("tools"), ToolShape::Function, rewrite);
+        }
+    }
+}
+
+fn rewrite_tool_list(
+    list: Option<&mut Value>,
+    shape: ToolShape,
+    rewrite: &mut dyn FnMut(&mut String),
+) {
+    for entry in one_or_many_mut(list) {
+        if let Some(object) = entry.as_object_mut() {
+            let entry = list_entry(shape, object);
+            rewrite_tool_entry(object, entry, rewrite);
+        }
+    }
+}
+
+fn rewrite_tool_entry(
+    object: &mut Map<String, Value>,
+    entry: ToolEntry,
+    rewrite: &mut dyn FnMut(&mut String),
+) {
+    for (name, value) in object.iter_mut() {
+        if let Some(nested) = nested_tool(name, value) {
+            for item in one_or_many_mut(Some(value)) {
+                let entry = ToolEntry::below(nested, item);
+                if let (Some(object), Some(entry)) = (item.as_object_mut(), entry) {
+                    rewrite_tool_entry(object, entry, rewrite);
+                }
+            }
+        } else if entry.part(name, value).is_some() {
+            let position = Position::Schema.member(name, value);
+            rewrite_prose(value, position, rewrite);
+        }
+    }
+}
+
 // ── Answer schemas and template arguments ────────────────────────────────
 
 /// What a structured member of a request is.
@@ -204,9 +616,6 @@ const STRUCTURED_PLACES: &[StructuredPlace] = &[
     template_arguments(&["chat_template_args"]),
 ];
 
-/// Members that mark an AI request for a member whose name is an ordinary word.
-const REQUEST_MARKERS: [&str; 4] = ["model", "messages", "prompt", "input"];
-
 /// Whether an answer format holds a schema. The plain formats do not: `"json"`,
 /// `{"type": "text"}` and `{"type": "json_object"}`.
 fn holds_schema(format: &Value) -> bool {
@@ -229,12 +638,7 @@ impl StructuredPlace {
             StructuredKind::AnswerSchema => holds_schema(value),
             StructuredKind::TemplateArguments => value.is_object(),
         };
-        (counts
-            && (!self.ordinary_word
-                || REQUEST_MARKERS
-                    .iter()
-                    .any(|marker| request.get(marker).is_some())))
-        .then_some(value)
+        (counts && (!self.ordinary_word || is_marked_request(request))).then_some(value)
     }
 
     /// The position of the value for [`rewrite_prose`]. A template argument is

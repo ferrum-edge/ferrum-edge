@@ -190,19 +190,19 @@ enum PathStep<'p> {
 }
 
 impl<'p> TextPath<'p> {
-    const ROOT: TextPath<'static> = TextPath {
+    pub(super) const ROOT: TextPath<'static> = TextPath {
         parent: None,
         step: PathStep::Root,
     };
 
-    fn member(&'p self, name: &'p str) -> TextPath<'p> {
+    pub(super) fn member(&'p self, name: &'p str) -> TextPath<'p> {
         TextPath {
             parent: Some(self),
             step: PathStep::Member(name),
         }
     }
 
-    fn index(&'p self, index: usize) -> TextPath<'p> {
+    pub(super) fn index(&'p self, index: usize) -> TextPath<'p> {
         TextPath {
             parent: Some(self),
             step: PathStep::Index(index),

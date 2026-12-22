@@ -166,7 +166,8 @@ use super::utils::ai_message_shapes::{
     visit_json_strings, visit_prompt_side_texts, visit_rag_document,
 };
 use super::utils::ai_request_schemas::{
-    replaces_request_members, rewrite_structured_texts, visit_structured_texts,
+    replaces_request_members, rewrite_structured_texts, rewrite_tool_texts, visit_structured_texts,
+    visit_tool_texts,
 };
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_member_case::request_case_conflict;
@@ -1000,8 +1001,9 @@ impl AiPromptShield {
                 texts.push(text);
             }
         });
-        // The schema of the answer and the template arguments reach the model
-        // too, names included.
+        // The tool definitions, the schema of the answer and the template
+        // arguments reach the model too, names included.
+        visit_tool_texts(json, &mut |text| texts.push(text));
         visit_structured_texts(json, &mut |text| texts.push(text));
         // Google Gemini / Vertex carries no `messages` array at all:
         // turns live in `contents[].parts[].text` and the system prompt
@@ -1999,6 +2001,9 @@ impl AiPromptShield {
         // Only the texts that explain are rewritten here. A match in a name or
         // in a value that a schema accepts stays, and the check of the result
         // then refuses the request.
+        rewrite_tool_texts(json, &mut |text| {
+            redact_string_in_place(text, &|text| self.redact_text(text, budget));
+        });
         rewrite_structured_texts(json, &mut |text| {
             redact_string_in_place(text, &|text| self.redact_text(text, budget));
         });

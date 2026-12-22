@@ -214,6 +214,7 @@ const BLOCK_MEMBERS: &[&str] = &[
     "result",
     "error",
     "summary",
+    "tools",
 ];
 
 const CALL_MEMBERS: &[&str] = &[
@@ -240,6 +241,11 @@ const TOOL_MEMBERS: &[&str] = &[
     "toolSpec",
     "functionDeclarations",
     "function_declarations",
+    "custom",
+    "tools",
+    "server_description",
+    "parameter_definitions",
+    "input_examples",
 ];
 
 const SETTINGS_MEMBERS: &[&str] = &[
@@ -374,6 +380,7 @@ impl Shape {
                 "content" | "parts" | "source" | "document" | "searchResult" | "toolResult"
                 | "guardContent" | "text" | "summary" | "tool_results" => Some(Self::Block),
                 "output" | "outputs" | "results" | "result" | "error" => Some(Self::ToolOutput),
+                "tools" => Some(Self::Tool),
                 "tool_calls"
                 | "function_call"
                 | "functionCall"
@@ -390,7 +397,12 @@ impl Shape {
             Self::Call => (name == "function").then_some(Self::Call),
             Self::Tool => matches!(
                 name,
-                "function" | "toolSpec" | "functionDeclarations" | "function_declarations"
+                "function"
+                    | "toolSpec"
+                    | "functionDeclarations"
+                    | "function_declarations"
+                    | "custom"
+                    | "tools"
             )
             .then_some(Self::Tool),
             Self::Settings => match name {

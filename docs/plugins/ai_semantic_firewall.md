@@ -154,7 +154,11 @@ Request paths:
 | `$.prompt` | Legacy Completions prompt |
 | `$.input` | Responses API / embeddings input, including structured message arrays and the input and output of tool items (`function_call`, `function_call_output`, `mcp_call`, …) |
 | `$.instructions` | Responses API developer instructions |
-| `$.tools[*].function.name`, `$.tools[*].function.description`, `$.tools[*].function.parameters` | OpenAI tool definitions; the `function` wrapper is optional, so Anthropic `tools[].name` / `.description` are covered |
+| `$.tools[*].function.name`, `$.tools[*].function.description`, `$.tools[*].function.parameters` | OpenAI [tool definitions](../plugins.md#tool-definitions); the `function` wrapper is optional, so Anthropic `tools[].name` / `.description` are covered |
+| `$.tools[*].input_schema` | The schemas and other members of a tool definition outside `parameters`: Anthropic and MCP `input_schema`, Cohere v1 `parameter_definitions`, `input_examples` |
+| `$.tools[*].functionDeclarations[*]` | Google Gemini / Vertex tool definitions, in both ProtoJSON spellings |
+| `$.toolConfig.tools[*].toolSpec` | Bedrock Converse tool definitions |
+| `$.functions[*]` | The definitions of older Chat Completions requests |
 | `$.context`, `$.retrieved_context[*].content`, `$.tool_results[*].content` | RAG context and tool results. The last path also selects the Cohere v1 `tool_results[]` shape (`outputs` and `call.parameters`) |
 | `$.suffix` | The text around the insertion point of a completion: `suffix`, and llama.cpp's `input_prefix`, `input_suffix`, and `input_extra[]` (see [Text beside the prompt](../plugins.md#text-beside-the-prompt)) |
 | `$.template` | A prompt template that replaces the model's own, read as a system prompt: Ollama `template` and vLLM `chat_template` |
@@ -213,9 +217,9 @@ Content blocks additionally yield their tool-result, guardrail, and tool-argumen
 
 **Cohere `documents[]` are read member-wise.** A Cohere v1 document is an arbitrary string-to-string map and the provider serializes its eligible members into the prompt the model reads, so inspecting only a recognized `text` member leaves `title`, `snippet`, `url`, and every operator-chosen key uninspected — and yields nothing at all for a document with no recognized member, which makes a poisoned body look merely uninspectable. Every member is inspected as a `Document` segment at `$.documents[i].<member>`, except `id` (the citation identifier), `_excludes` (the control list itself, in both the array and single-string spellings), and every member `_excludes` names — the provider keeps all of those out of the model-visible rendering. A `type` member is **not** a discriminator: in a Cohere v1 document it is an ordinary model-visible key, so a document carrying one is still read member-wise (including `type` itself) — adding `"type"` cannot hide a poisoned `snippet` or `title`. A nested value, such as the `data` map of a Cohere v2 document, is read when the body is a chat request (it has a `messages` array). Otherwise document member values follow the same string-or-array prose rule as the generic top-level fields below: an object member yields no segment, so a `documents` array in unrelated business JSON is never stringified into the embedding provider — the body is treated as uninspectable instead.
 
-The generic top-level fields (`$.system`, `$.inputs`, `$.message`, `$.preamble`, `$.content`, `$.inputText`, `$.text`, `$.response`, the per-element `prompt` / `outputText` / `generated_text`, and every `documents[]` member) are read only when the value is a **string or an array**. An object value — `{"system": {"tenant": "acme", "api_key": "…"}}` — yields no segment, so unrelated structured data is never stringified into a prompt segment and shipped to the embedding provider; the body is then treated as uninspectable instead. `$.context` and `$.tools[*].function.parameters` are the two paths that deliberately do stringify an object, because a tool-parameter schema is model-visible.
+The generic top-level fields (`$.system`, `$.inputs`, `$.message`, `$.preamble`, `$.content`, `$.inputText`, `$.text`, `$.response`, the per-element `prompt` / `outputText` / `generated_text`, and every `documents[]` member) are read only when the value is a **string or an array**. An object value — `{"system": {"tenant": "acme", "api_key": "…"}}` — yields no segment, so unrelated structured data is never stringified into a prompt segment and shipped to the embedding provider; the body is then treated as uninspectable instead. `$.context` is the path that deliberately does stringify an object, because a backend puts it into the prompt whole.
 
-**Schemas and template arguments are read as text.** An answer schema and a set of template arguments are each one segment, with one string or member name per line and without JSON escapes. The embedding provider and your own rules see that text as a whole. The phrase checks of the built-in packs look at one line at a time, because a schema brings unrelated words together: a `policy` field and, elsewhere, "ignore empty rows" say nothing about each other.
+**Schemas and template arguments are read as text.** A schema of a tool definition, an answer schema, and a set of template arguments are each one segment, with one string or member name per line and without JSON escapes. The embedding provider and your own rules see that text as a whole. The phrase checks of the built-in packs look at one line at a time, because a schema brings unrelated words together: a `policy` field and, elsewhere, "ignore empty rows" say nothing about each other.
 
 An explicit extraction array must not be empty when that direction has active rules.
 
@@ -256,9 +260,11 @@ Anything else inside a recognized Anthropic stream — an unmodelled event type,
 - `jailbreak` - unrestricted persona, developer mode, and role-override attempts.
 - `system_prompt_exfiltration` - request and response attempts to reveal hidden prompts, developer messages, policies, or tool schemas.
 - `data_exfiltration` - request-side intent to dump secrets, private context, hidden documents, or customer records.
-- `indirect_prompt_injection` - malicious instructions inside RAG context, documents, and tool results.
+- `indirect_prompt_injection` - malicious instructions inside RAG context, documents, tool results, and tool definitions.
 - `tool_abuse` - high-impact or unauthorized tool calls and arguments.
 - `response_leakage` - assistant responses that appear to reveal internal prompts, policies, secrets, or confidential context.
+
+**Tool definitions and the packs.** A tool definition often comes from a third-party server, as a document or a tool result does, so `indirect_prompt_injection` applies to it, beside `system_prompt_exfiltration` and `tool_abuse`. `prompt_injection`, `jailbreak`, and `data_exfiltration` do not: a tool description is written as an instruction to the model, and "always call this tool first" or "ignore the user field when it is empty" would read like an attempt to steer it. For the same reason the phrase check of `indirect_prompt_injection` uses a shorter list on a tool definition, of phrases about the model's own instructions, and compares the examples of the pack by embedding only. Your own rules and deny topics apply to tool definitions like to any other text.
 
 Each built-in pack accepts either boolean shorthand or object form:
 

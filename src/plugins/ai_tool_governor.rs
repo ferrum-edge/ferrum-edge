@@ -134,7 +134,9 @@ use crate::util::unknown_keys::reject_unknown_keys;
 
 use super::utils::ai_message_shapes::for_each_request_document;
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
-use super::utils::ai_request_schemas::replaces_request_members;
+use super::utils::ai_request_schemas::{
+    NestedTool, ToolList, nested_tools, replaces_request_members, tool_lists,
+};
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::json_escape::escape_json_string;
@@ -7921,70 +7923,58 @@ fn extract_request_tool_definitions(json: &Value) -> RequestToolDefinitionExtrac
     extract
 }
 
+/// Walk the `tools[]`-shaped containers of one request, preserving the absent /
+/// empty / unreadable distinction.
 fn collect_request_tool_definitions(json: &Value, extract: &mut RequestToolDefinitionExtract) {
-    collect_tool_definition_container(json.get("tools"), extract);
-    // Bedrock Converse nests the same definitions under `toolConfig`.
-    let bedrock = json
-        .get("toolConfig")
-        .and_then(|config| config.get("tools"));
-    collect_tool_definition_container(bedrock, extract);
-    match json.get("functions") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(functions)) => {
-            for function in functions {
-                extract.push_named(function.get("name").and_then(Value::as_str));
+    for (list, container) in tool_lists(json) {
+        match container {
+            Value::Null => {}
+            Value::Array(entries) => {
+                for entry in entries {
+                    match list {
+                        ToolList::Functions => {
+                            extract.push_named(entry.get("name").and_then(Value::as_str));
+                        }
+                        ToolList::Tools | ToolList::ToolConfig => {
+                            collect_tool_definition_names(entry, extract);
+                        }
+                    }
+                }
             }
+            // Present but not an array: an unreadable container that could hide
+            // a disallowed definition.
+            _ => extract.ungovernable = true,
         }
-        // Present but not an array: an unreadable container that could hide a
-        // disallowed definition.
-        Some(_) => extract.ungovernable = true,
-    }
-}
-
-/// Walk one `tools[]`-shaped container, preserving the absent / empty /
-/// unreadable distinction.
-fn collect_tool_definition_container(
-    container: Option<&Value>,
-    extract: &mut RequestToolDefinitionExtract,
-) {
-    match container {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(tools)) => {
-            for tool in tools {
-                collect_tool_definition_names(tool, extract);
-            }
-        }
-        Some(_) => extract.ungovernable = true,
     }
 }
 
 /// Resolve one `tools[]` entry to the policy name(s) it exposes, across the
 /// provider shapes documented on [`extract_request_tool_definitions`].
 fn collect_tool_definition_names(tool: &Value, extract: &mut RequestToolDefinitionExtract) {
-    // OpenAI / Mistral / Cohere: `{"type": "function", "function": {"name": …}}`.
-    if let Some(function) = tool.get("function") {
-        extract.push_named(function.get("name").and_then(Value::as_str));
-        return;
-    }
-    // Bedrock Converse: `{"toolSpec": {"name": …, "inputSchema": …}}`.
-    if let Some(spec) = tool.get("toolSpec") {
-        extract.push_named(spec.get("name").and_then(Value::as_str));
-        return;
-    }
-    // Google Gemini: `{"functionDeclarations": [{"name": …}, …]}`.
-    if let Some(declarations) = tool
-        .get("functionDeclarations")
-        .or_else(|| tool.get("function_declarations"))
-    {
-        match declarations.as_array() {
-            Some(declarations) => {
-                for declaration in declarations {
-                    extract.push_named(declaration.get("name").and_then(Value::as_str));
-                }
+    for (nested, value) in nested_tools(tool) {
+        match nested {
+            // OpenAI / Mistral / Cohere: `{"type": "function", "function":
+            // {"name": …}}`. Bedrock Converse: `{"toolSpec": {"name": …,
+            // "inputSchema": …}}`.
+            NestedTool::Function | NestedTool::ToolSpec => {
+                extract.push_named(value.get("name").and_then(Value::as_str));
+                return;
             }
-            None => extract.ungovernable = true,
+            // Google Gemini: `{"functionDeclarations": [{"name": …}, …]}`.
+            NestedTool::Declarations => {
+                match value.as_array() {
+                    Some(declarations) => {
+                        for declaration in declarations {
+                            extract.push_named(declaration.get("name").and_then(Value::as_str));
+                        }
+                    }
+                    None => extract.ungovernable = true,
+                }
+                return;
+            }
+            // Governed under the `name` or the `type` of the entry, below.
+            NestedTool::Custom | NestedTool::Namespace => {}
         }
-        return;
     }
     // Anthropic client tools and server tools: a bare `name`.
     if tool.get("name").is_some() {

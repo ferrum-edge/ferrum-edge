@@ -129,7 +129,9 @@ use super::utils::ai_output_caps::{
     largest_output_cap, output_cap_field, replace_no_limit, spelling_in_use,
 };
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
-use super::utils::ai_request_schemas::{request_conflict, structured_members};
+use super::utils::ai_request_schemas::{
+    replayed_tool_lists, request_conflict, structured_members, tool_lists,
+};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
 use super::utils::json_sniff;
@@ -2291,22 +2293,18 @@ fn count_prompt_characters(json: &Value) -> u64 {
         }
     }
 
-    count_tool_definition_text(json.get("tools"), &mut total);
-    count_tool_definition_text(json.get("functions"), &mut total);
-    // Amazon Bedrock Converse nests its tool definitions (`toolSpec` name,
-    // description, and `inputSchema.json`) under `toolConfig.tools[]` rather
-    // than a top-level `tools` array; they are model-visible all the same.
-    count_tool_definition_text(
-        json.get("toolConfig")
-            .and_then(|config| config.get("tools")),
-        &mut total,
-    );
+    // Tool definitions, under every member that a provider lists them in.
+    let definitions = tool_lists(json)
+        .map(|(_, tools)| tools)
+        .chain(replayed_tool_lists(json).map(|(_, tools)| tools));
+    for tools in definitions {
+        count_definition_text(tools, &mut total);
+    }
     count_tool_argument_fields(json, &mut total);
 
-    // The schema of the answer and the template arguments: string values only,
-    // as in a tool definition.
+    // The schema of the answer and the template arguments.
     for member in structured_members(json) {
-        visit_json_strings(member.value, &mut |text| add_chars(&mut total, text));
+        count_definition_text(member.value, &mut total);
     }
 
     total
@@ -2414,27 +2412,14 @@ fn is_typed_non_text_content_part(obj: &serde_json::Map<String, Value>) -> bool 
         && !obj.contains_key("message")
 }
 
-/// Counts text in tool/function definitions. Only string *values* are counted,
-/// mirroring `count_text_value`: JSON-Schema boilerplate keys (`type`,
-/// `properties`, `description`, `parameters`, `enum`, ...) describe the tool's
-/// structure rather than model-visible prompt text, so counting them would
+/// Counts the text of a definition: of tools, or of the answer. Only string
+/// *values* are counted, mirroring `count_text_value`: JSON-Schema boilerplate
+/// keys (`type`, `properties`, `description`, `parameters`, `enum`, ...) describe
+/// the structure rather than model-visible prompt text, so counting them would
 /// inconsistently inflate `max_prompt_characters` and push otherwise small
 /// requests over the limit.
-fn count_tool_definition_text(value: Option<&Value>, total: &mut u64) {
-    match value {
-        Some(Value::String(text)) => add_chars(total, text),
-        Some(Value::Array(items)) => {
-            for item in items {
-                count_tool_definition_text(Some(item), total);
-            }
-        }
-        Some(Value::Object(obj)) => {
-            for value in obj.values() {
-                count_tool_definition_text(Some(value), total);
-            }
-        }
-        _ => {}
-    }
+fn count_definition_text(value: &Value, total: &mut u64) {
+    visit_json_strings(value, &mut |text| add_chars(total, text));
 }
 
 /// Counts assistant tool-call argument payloads, scoped to the *legitimate*

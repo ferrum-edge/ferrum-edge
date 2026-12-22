@@ -481,6 +481,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   messages, its tools, or the model's template cannot be judged by its own
   members; these plugins and `ai_tool_governor` treat it like one with ambiguous
   member names. See the upgrade guide.
+- **AI request plugins read whole tool definitions.** `ai_semantic_firewall` and
+  `ai_prompt_shield` now read the name, the description, and every schema of a
+  tool definition in the shape of each supported API: OpenAI, Anthropic, Gemini,
+  Bedrock Converse, Cohere, and the older `functions` list. The built-in
+  `indirect_prompt_injection` pack applies to tool definitions, and the shield's
+  `redact` action rewrites their descriptions, titles, default values, and
+  examples. See the upgrade guide.
 
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery

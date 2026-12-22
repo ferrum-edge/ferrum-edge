@@ -40067,6 +40067,10 @@ components:
                   - "$.tools[*].function.name"
                   - "$.tools[*].function.description"
                   - "$.tools[*].function.parameters"
+                  - "$.tools[*].input_schema"
+                  - "$.tools[*].functionDeclarations[*]"
+                  - "$.toolConfig.tools[*].toolSpec"
+                  - "$.functions[*]"
                   - "$.context"
                   - "$.documents[*].text"
                   - "$.retrieved_context[*].content"
@@ -40099,6 +40103,10 @@ components:
                 - "$.tools[*].function.name"
                 - "$.tools[*].function.description"
                 - "$.tools[*].function.parameters"
+                - "$.tools[*].input_schema"
+                - "$.tools[*].functionDeclarations[*]"
+                - "$.toolConfig.tools[*].toolSpec"
+                - "$.functions[*]"
                 - "$.context"
                 - "$.documents[*].text"
                 - "$.retrieved_context[*].content"
@@ -41165,7 +41173,7 @@ components:
           type: string
           enum: [content, all, mcp_arguments]
           default: content
-          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), accepts the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), and refuses a body with duplicate member names, or a tools/call with a member name in another letter case, under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), Azure On Your Data role_information, answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema), and template arguments (chat_template_kwargs) — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set; a match in a member name, an enum, or a const of a schema cannot be rewritten and refuses the request. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
+          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), accepts the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), and refuses a body with duplicate member names, or a tools/call with a member name in another letter case, under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), Azure On Your Data role_information, tool definitions (tools, functions, toolConfig.tools), answer schemas (response_format, text.format, format, output_config.format, generationConfig.responseSchema), and template arguments (chat_template_kwargs) — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set; a match in a tool name, or in a member name, an enum, or a const of a schema, cannot be rewritten and refuses the request. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
         exclude_roles:
           type: array
           items:
