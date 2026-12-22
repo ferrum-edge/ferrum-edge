@@ -451,6 +451,28 @@ place until the acme build has renewed each certificate (see
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
 
+### Backend TLS sessions end with the server certificate
+
+**Behaviour change.** A TLS session with a backend is now reused only until the
+certificate chain the gateway accepted for it expires (see
+[Session resumption](backend_mtls.md#session-resumption)). On 1.1.1 a session
+could be resumed after that, and a resumed handshake does not check the
+certificate again.
+
+**Who is affected.** Backends and other TLS servers (health-check targets, log
+sinks, LDAP, SMTP and plugin HTTP endpoints) that keep serving an expired
+certificate while verification is on. New connections to them now fail as soon
+as the certificate expires; before, they could keep working until the sessions
+ran out or the gateway restarted. Established connections are not closed.
+
+**What else changes.** When a server renews its certificate, new connections to
+it do full handshakes from the moment the old certificate expires until the
+gateway rebuilds that client's TLS config (a backend TLS reload, a change of
+the backend's TLS settings, or a restart).
+
+**Operator action:** renew server certificates before they expire. None if they
+already are.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
