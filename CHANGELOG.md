@@ -1144,7 +1144,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a bundle froze X.509 trust updates.
 
 - **BREAKING: gRPC handling follows the response, not only the request's
-  `Content-Type`.** A backend may answer a request sent as gRPC or gRPC-Web with
+  `Content-Type` (issue #8132).** A backend may answer a request sent as gRPC or gRPC-Web with
   an ordinary HTTP response. `api_chargeback` and `api_chargeback_sink` now bill
   that answer at its HTTP status instead of as gRPC `UNKNOWN` (`500`), the
   transaction log marks it with `metadata.non_grpc_response`, and an

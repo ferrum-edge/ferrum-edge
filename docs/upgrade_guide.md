@@ -299,7 +299,7 @@ inspected).
 
 ### gRPC handling follows the response, not only the request label
 
-**Behavior change.** A backend that ignores the request's `Content-Type` can
+**Behavior change (#8132).** A backend that ignores the request's `Content-Type` can
 answer a request sent as gRPC or gRPC-Web with an ordinary HTTP response. That
 answer is now treated as the HTTP response it is:
 

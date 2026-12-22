@@ -851,8 +851,11 @@ fn timestamp_only_soap_config() -> serde_json::Value {
 /// cache so one plugin's composition cannot mask another's verdict, and each
 /// row first proves the plugin runs on the HTTP view so a silently omitted
 /// instance cannot pass as "not refused".
-#[test]
-fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
+///
+/// Runs on a runtime because `ai_transcript_audit` starts its sink writer when
+/// the cache is built.
+#[tokio::test]
+async fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
     let mut a2a_deny = minimal_plugin_config("a2a_gateway");
     a2a_deny["policy"] = json!({"methods": {"message/send": {"action": "deny"}}});
     let mut log_only_validator = minimal_plugin_config("openapi_validator");
