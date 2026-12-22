@@ -53,6 +53,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **BREAKING: `FERRUM_FIPS_MODE=enforce` refuses a PostgreSQL or MySQL config
+  store that logs in with a password (issue #8110).** The SQL drivers compute
+  SCRAM, MD5, `mysql_native_password` and `caching_sha2_password` outside the
+  validated module, but such a store was admitted. Startup and `validate` now
+  require every configured store URL (primary, failover, read replica) to have
+  a client certificate and key and no password from any source the driver reads:
+  the URL, and for PostgreSQL `PGPASSWORD` and the password file.
+  `FERRUM_DB_TYPE` must also be exactly `postgres` or `mysql` and match the URL.
+  SQLite and `FERRUM_FIPS_MODE=off` are unchanged. See `docs/fips.md` and
+  `docs/upgrade_guide.md`.
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the
