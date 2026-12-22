@@ -865,9 +865,17 @@ pub struct CaptureConfig {
     /// listed port emits a `RETURN` rule placed BEFORE the inbound REDIRECT,
     /// so traffic to the port bypasses the mesh sidecar entirely.
     pub exclude_inbound_ports: Vec<u16>,
-    /// Additional TCP-only destination ports excluded from inbound capture.
-    /// These are not mirrored into the UDP TPROXY chain.
-    pub exclude_inbound_tcp_ports: Vec<u16>,
+    /// The sidecar's own TCP ports excluded from IPv4 (`iptables`) inbound
+    /// capture. Not mirrored into the UDP TPROXY chain.
+    ///
+    /// The two lists are separate because every container in the pod shares the
+    /// network namespace: list a port only in the address families whose
+    /// wildcard the sidecar itself binds, so the other family stays captured
+    /// whoever listens there.
+    pub exclude_inbound_tcp_ports_v4: Vec<u16>,
+    /// The IPv6 (`ip6tables`) counterpart of
+    /// [`Self::exclude_inbound_tcp_ports_v4`].
+    pub exclude_inbound_tcp_ports_v6: Vec<u16>,
     pub ip6tables_mode: Ip6TablesMode,
     /// Whether UDP TPROXY capture rules are emitted (F3 §3.3 Stage 2). Default
     /// `false`: UDP cannot use the TCP REDIRECT model (REDIRECT rewrites the
@@ -961,7 +969,8 @@ impl CaptureConfig {
             exclude_ports: Vec::new(),
             exclude_ports_explicit: false,
             exclude_inbound_ports: Vec::new(),
-            exclude_inbound_tcp_ports: Vec::new(),
+            exclude_inbound_tcp_ports_v4: Vec::new(),
+            exclude_inbound_tcp_ports_v6: Vec::new(),
             ip6tables_mode: Ip6TablesMode::Auto,
             udp_capture_enabled: false,
             udp_outbound_port: DEFAULT_UDP_OUTBOUND_PORT,
@@ -1028,7 +1037,8 @@ impl CaptureConfig {
             exclude_ports,
             exclude_ports_explicit,
             exclude_inbound_ports,
-            exclude_inbound_tcp_ports: Vec::new(),
+            exclude_inbound_tcp_ports_v4: Vec::new(),
+            exclude_inbound_tcp_ports_v6: Vec::new(),
             ip6tables_mode,
             udp_capture_enabled,
             udp_outbound_port,
@@ -2280,7 +2290,11 @@ fn commands_for_family(
             &format!("-p tcp --dport {port} -j RETURN"),
         ));
     }
-    for port in &config.exclude_inbound_tcp_ports {
+    let own_tcp_ports = match family {
+        CidrFamily::V4 => &config.exclude_inbound_tcp_ports_v4,
+        CidrFamily::V6 => &config.exclude_inbound_tcp_ports_v6,
+    };
+    for port in own_tcp_ports {
         commands.push(idempotent_append(
             binary,
             "nat",
