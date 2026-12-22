@@ -24,7 +24,6 @@ use crate::modes::mesh::metric_tag_cel::{
     parse_metric_tag_cel_expression, validate_metric_tag_cel_for_families,
 };
 
-use super::gateway_api::{GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN, route_resource_id};
 use super::{
     K8sAccumulator, K8sObject, K8sTranslateError, K8sTranslationOptions,
     MeshRouteDispatchDestination, MeshRouteDispatchPolicy, ProxyUpsert, RouteBackend,
@@ -6165,7 +6164,7 @@ fn virtual_service_routes(
             } else {
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backends);
-                let upstream_id = route_resource_id(
+                let upstream_id = super::gateway_api::route_resource_id(
                     "istio-vs-upstream",
                     object,
                     &object.metadata.namespace,
@@ -6202,12 +6201,12 @@ fn virtual_service_routes(
             } else {
                 format!("{index}-{match_index}")
             };
-            let proxy_id = route_resource_id(
+            let proxy_id = super::gateway_api::route_resource_id(
                 "istio-vs",
                 object,
                 &object.metadata.namespace,
                 &suffix,
-                GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
+                super::gateway_api::GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
             );
 
             // Istio `http[].mirror`: attach a proxy-scoped `request_mirror`
