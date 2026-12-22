@@ -192,7 +192,15 @@ impl Server {
         self.state.name()
     }
 
+    /// The states that send our random rely on it being set.
+    fn ensure_random(&mut self) {
+        if self.random.is_none() {
+            self.random = Some(Random::new_with_time(self.last_now, &mut self.engine.rng));
+        }
+    }
+
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        self.ensure_random();
         self.engine.parse_packet(packet)?;
         self.make_progress()?;
         Ok(())
@@ -207,9 +215,7 @@ impl Server {
 
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
-        if self.random.is_none() {
-            self.random = Some(Random::new_with_time(now, &mut self.engine.rng));
-        }
+        self.ensure_random();
         self.engine.handle_timeout(now)?;
         self.make_progress()?;
         Ok(())
@@ -420,7 +426,7 @@ impl State {
                     if let Ok((_, use_srtp)) = UseSrtpExtension::parse(ext_data) {
                         client_srtp_profiles = Some(use_srtp.profiles);
                     } else {
-                        warn!("Failed to parse UseSrtp extension");
+                        debug!("Failed to parse UseSrtp extension");
                     }
                 }
                 ExtensionType::ExtendedMasterSecret => {
@@ -431,7 +437,7 @@ impl State {
                     if let Ok((_, groups)) = SupportedGroupsExtension::parse(ext_data) {
                         client_supported_groups = Some(groups.groups);
                     } else {
-                        warn!("Failed to parse SupportedGroups extension");
+                        debug!("Failed to parse SupportedGroups extension");
                     }
                 }
                 ExtensionType::SignatureAlgorithms => {
@@ -439,7 +445,7 @@ impl State {
                     if let Ok((_, sigs)) = SignatureAlgorithmsExtension::parse(ext_data) {
                         client_signature_algorithms = Some(sigs.supported_signature_algorithms);
                     } else {
-                        warn!("Failed to parse SignatureAlgorithms extension");
+                        debug!("Failed to parse SignatureAlgorithms extension");
                     }
                 }
                 _ => {}
@@ -489,7 +495,7 @@ impl State {
         server.engine.flight_begin(4);
 
         let session_id = server.session_id.unwrap_or_else(SessionId::empty);
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         let random = server.random.unwrap();
         let negotiated_srtp_profile = server.negotiated_srtp_profile;
         let extension_data = &mut server.extension_data;
@@ -546,7 +552,7 @@ impl State {
         let client_random = server
             .client_random
             .ok_or_else(|| Error::UnexpectedMessage("No client random".to_string()))?;
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         let server_random = server.random.unwrap();
 
         // Select ECDHE group from the intersection of:
@@ -839,7 +845,7 @@ impl State {
         };
         let server_random_buf = {
             let mut b = Buf::new();
-            // unwrap: is ok because we set the random in handle_timeout
+            // unwrap: is ok because ensure_random() runs before the state machine
             server.random.unwrap().serialize(&mut b);
             b
         };
@@ -951,6 +957,12 @@ impl State {
     }
 
     fn await_change_cipher_spec(self, server: &mut Server) -> Result<Self, Error> {
+        // An earlier call can enable peer encryption and then report a queued record
+        // that does not decrypt. The ChangeCipherSpec is consumed by then.
+        if server.engine.is_peer_encryption_enabled() {
+            return Ok(Self::AwaitFinished);
+        }
+
         let maybe = server.engine.next_record(ContentType::ChangeCipherSpec);
 
         let Some(_) = maybe else {

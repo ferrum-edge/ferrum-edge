@@ -784,7 +784,7 @@ async fn test_request_transformer_body_non_json_content_type_skipped() {
 }
 
 #[tokio::test]
-async fn test_request_transformer_body_invalid_json_skipped() {
+async fn test_request_transformer_body_invalid_json_is_not_forwarded() {
     let plugin = RequestTransformer::new(&json!({
         "rules": [
             {"operation": "add", "target": "body", "key": "field", "value": "val"}
@@ -792,11 +792,13 @@ async fn test_request_transformer_body_invalid_json_skipped() {
     }))
     .unwrap();
 
+    // The context-free hook has no rejection channel: an empty replacement is
+    // its fail-closed answer.
     let body = b"this is not json";
     let result = plugin
         .transform_request_body(body, Some("application/json"), &HashMap::new())
         .await;
-    assert!(result.is_none());
+    assert_eq!(result, Some(Vec::new()));
 }
 
 #[tokio::test]
@@ -2867,7 +2869,7 @@ async fn body_skip_is_reconsidered_after_deferred_header_relabels() {
         assert!(!ctx.metadata.contains_key(BODY_SKIPPED_METADATA_KEY));
 
         for (bytes, reason) in [
-            (b"not json".as_slice(), "parse_error"),
+            (b"[]".as_slice(), "no_rule_applied"),
             (b"{}".as_slice(), "no_rule_applied"),
         ] {
             assert!(
@@ -2976,11 +2978,6 @@ async fn assert_egress_overlay_preserves_body_outcome(bytes: &[u8], expected_ski
             }
         }
     }
-}
-
-#[tokio::test]
-async fn egress_header_relabel_preserves_body_parse_error() {
-    assert_egress_overlay_preserves_body_outcome(b"not json", Some("parse_error")).await;
 }
 
 #[tokio::test]
@@ -3506,12 +3503,7 @@ async fn body_non_application_publishes_a_value_free_reason() {
 
     let mut ctx = post_ctx();
     let out = plugin
-        .transform_request_body_with_context(
-            &mut ctx,
-            b"{not json SENSITIVE",
-            Some("application/json"),
-            &headers,
-        )
+        .transform_request_body_with_context(&mut ctx, b"role=SENSITIVE", None, &headers)
         .await;
     assert!(out.is_none());
     assert_eq!(
@@ -3954,16 +3946,16 @@ async fn bom_prefixed_json_body_has_remove_and_rename_applied() {
     }
 }
 
-/// Bytes that are not JSON at all keep their existing behavior: unchanged,
-/// `parse_error` published, and no refusal.
+/// An upload with no `Content-Type` whose bytes are not JSON-shaped is an
+/// ordinary upload: unchanged, `parse_error` published, and no refusal.
 #[tokio::test]
-async fn non_json_body_keeps_parse_error_behavior() {
+async fn untyped_non_json_body_keeps_parse_error_behavior() {
     use ferrum_edge::plugins::request_transformer::BODY_SKIPPED_METADATA_KEY;
 
     let plugins = vec![privileged_field_stripper()];
     for body in [
         b"role=admin&role=viewer".to_vec(),
-        br#"{"user":{"role":"admin"},"user":"#.to_vec(),
+        b"\x89PNG\r\n\x1a\n".to_vec(),
     ] {
         let mut ctx = post_ctx();
         let (transformed, result) =
@@ -3986,6 +3978,177 @@ async fn non_json_body_keeps_parse_error_behavior() {
             Some("parse_error")
         );
     }
+}
+
+fn utf16(text: &str, big_endian: bool) -> Vec<u8> {
+    text.encode_utf16()
+        .flat_map(|unit| {
+            if big_endian {
+                unit.to_be_bytes()
+            } else {
+                unit.to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+fn utf32(text: &str, big_endian: bool) -> Vec<u8> {
+    text.chars()
+        .flat_map(|ch| {
+            if big_endian {
+                u32::from(ch).to_be_bytes()
+            } else {
+                u32::from(ch).to_le_bytes()
+            }
+        })
+        .collect()
+}
+
+/// Runs the transform and the final hook on both production body stages and
+/// asserts that each one refuses the request.
+async fn assert_body_is_refused(headers: &HashMap<String, String>, body: &[u8], case: &str) {
+    let plugins = vec![privileged_field_stripper()];
+    let mut ctx = post_ctx();
+    retain_client_wire_headers(&mut ctx, headers);
+    let (_, result) =
+        ferrum_edge::_test_support::run_buffered_request_body_hook_round_trip_for_test(
+            &plugins,
+            &mut ctx,
+            headers,
+            body.to_vec(),
+        )
+        .await;
+    assert_ambiguous_body_rejected(&result, &format!("H1/H2 {case}"));
+
+    let mut ctx = post_ctx();
+    retain_client_wire_headers(&mut ctx, headers);
+    let (_, result) = ferrum_edge::_test_support::run_request_body_stage_with_context_for_test(
+        &plugins, &mut ctx, headers, body,
+    )
+    .await;
+    assert_ambiguous_body_rejected(&result, &format!("H3 {case}"));
+}
+
+/// The rules read plain bytes, so a coded JSON upload is refused whatever its
+/// coding is; `identity` is no coding.
+#[tokio::test]
+async fn content_coded_json_body_is_refused() {
+    use std::io::Write;
+
+    let document = br#"{"user":{"role":"admin"}}"#;
+    let mut encoder = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    encoder.write_all(document).unwrap();
+    let gzip = encoder.finish().unwrap();
+
+    for content_type in [
+        Some("application/json"),
+        Some("application/grpc+json"),
+        None,
+    ] {
+        for encoding in [
+            "gzip",
+            "x-gzip",
+            "br",
+            "gzip, gzip",
+            "zstd",
+            "identity, gzip",
+            "",
+        ] {
+            let mut headers =
+                HashMap::from([("content-encoding".to_string(), encoding.to_string())]);
+            if let Some(content_type) = content_type {
+                headers.insert("content-type".to_string(), content_type.to_string());
+            }
+            let case = format!("{content_type:?} {encoding:?}");
+            assert_body_is_refused(&headers, &gzip, &case).await;
+            assert_body_is_refused(&headers, document, &case).await;
+        }
+    }
+
+    let plugin = privileged_field_stripper();
+    let mut headers = json_request_headers();
+    headers.insert("content-encoding".to_string(), "Identity".to_string());
+    let mut ctx = post_ctx();
+    let rewritten = plugin
+        .transform_request_body_with_context(&mut ctx, document, Some("application/json"), &headers)
+        .await
+        .expect("an identity-coded document is rewritten");
+    assert_eq!(rewritten, br#"{"user":{}}"#);
+}
+
+/// Declared JSON the rules cannot read as one UTF-8 document is refused: other
+/// encodings, declared charsets, and documents only a lenient parser accepts.
+#[tokio::test]
+async fn unreadable_json_body_is_refused() {
+    let document = r#"{"user":{"role":"admin"}}"#;
+    let json = json_request_headers();
+    for (case, body) in [
+        ("UTF-16LE", utf16(document, false)),
+        ("UTF-16BE", utf16(document, true)),
+        ("UTF-32LE", utf32(document, false)),
+        ("UTF-32BE", utf32(document, true)),
+        ("NaN", br#"{"user":{"role":"admin"},"x":NaN}"#.to_vec()),
+        ("trailing bytes", br#"{"user":{"role":"admin"}} x"#.to_vec()),
+        ("comment", br#"/**/{"user":{"role":"admin"}}"#.to_vec()),
+        (
+            "invalid UTF-8",
+            b"{\"user\":{\"role\":\"admin\"},\"x\":\"\xff\"}".to_vec(),
+        ),
+        ("truncated", br#"{"user":{"role":"admin"},"user":"#.to_vec()),
+    ] {
+        assert_body_is_refused(&json, &body, case).await;
+        // The same bytes with no `Content-Type` still look like JSON.
+        assert_body_is_refused(&HashMap::new(), &body, &format!("untyped {case}")).await;
+        // And a framed label does not make them frames.
+        let framed = HashMap::from([(
+            "content-type".to_string(),
+            "application/grpc+json".to_string(),
+        )]);
+        assert_body_is_refused(&framed, &body, &format!("framed label {case}")).await;
+    }
+
+    // A declared charset is decided before parsing: these bytes are valid JSON.
+    for charset in ["utf-7", "utf-16le", "shift_jis"] {
+        let headers = HashMap::from([(
+            "content-type".to_string(),
+            format!("application/json; charset={charset}"),
+        )]);
+        assert_body_is_refused(&headers, document.as_bytes(), charset).await;
+    }
+}
+
+#[tokio::test]
+async fn utf8_charset_and_empty_bodies_are_accepted() {
+    let plugin = privileged_field_stripper();
+    let mut ctx = post_ctx();
+    let content_type = "application/json; charset=\"UTF-8\"";
+    let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+    let rewritten = plugin
+        .transform_request_body_with_context(
+            &mut ctx,
+            br#"{"user":{"role":"admin"}}"#,
+            Some(content_type),
+            &headers,
+        )
+        .await
+        .expect("a UTF-8 document is rewritten");
+    assert_eq!(rewritten, br#"{"user":{}}"#);
+
+    // An empty body carries no document in any coding.
+    headers.insert("content-encoding".to_string(), "gzip".to_string());
+    let mut ctx = post_ctx();
+    assert!(
+        plugin
+            .transform_request_body_with_context(&mut ctx, b"", Some(content_type), &headers)
+            .await
+            .is_none()
+    );
+    assert!(matches!(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, b"")
+            .await,
+        ferrum_edge::plugins::PluginResult::Continue
+    ));
 }
 
 /// An instance with only header/query rules does not screen bodies at all: it
@@ -4217,7 +4380,7 @@ async fn ambiguous_body_refusal_is_a_gateway_representation_terminal() {
 }
 
 /// Genuine framed gRPC `+json` uploads the client declared skip the
-/// duplicate-member screen: frames never start like a JSON document, so even a
+/// duplicate-member screen: complete frames are not a JSON document, so even a
 /// frame payload that repeats a member (or a body above the screen memo's
 /// threshold) is neither screened nor refused, keeps the `parse_error` outcome
 /// it always had, and stays on the buffered path as before.
@@ -4230,8 +4393,10 @@ async fn framed_grpc_json_requests_skip_screening() {
     let mut framed = vec![0u8];
     framed.extend_from_slice(&(message.len() as u32).to_be_bytes());
     framed.extend_from_slice(message);
-    let mut large = framed.clone();
-    large.resize(8192, b' ');
+    let padded_message = [message.as_slice(), " ".repeat(8192).as_bytes()].concat();
+    let mut large = vec![0u8];
+    large.extend_from_slice(&(padded_message.len() as u32).to_be_bytes());
+    large.extend_from_slice(&padded_message);
     use base64::Engine;
     let text = base64::engine::general_purpose::STANDARD
         .encode(&framed)
@@ -4586,5 +4751,70 @@ async fn query_template_never_copies_a_raw_spelling_marked_credential() {
         let forwarded = ferrum_edge::_test_support::effective_backend_query_string_for_test(&ctx);
         assert!(!forwarded.contains("raw-secret"), "{target}: {forwarded}");
         assert!(!forwarded.contains("x-copied"), "{target}: {forwarded}");
+    }
+}
+
+/// The older JSON labels take every request-side path `application/json` takes:
+/// buffering, the rewrite, the refusal, and integrity-field retirement.
+#[tokio::test]
+async fn legacy_json_labels_are_json_for_request_body_rules() {
+    let plugin = RequestTransformer::new(&json!({"rules": [
+        {"operation": "remove", "target": "body", "key": "user.role"}
+    ]}))
+    .unwrap();
+    for content_type in [
+        "text/json",
+        "Text/JSON; charset=utf-8",
+        "application/x-json",
+    ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        let mut ctx = post_ctx();
+        ctx.headers = headers.clone();
+        assert!(plugin.should_buffer_request_body(&ctx), "{content_type}");
+        let rewritten = plugin
+            .transform_request_body_with_context(
+                &mut ctx,
+                br#"{"user":{"role":"admin"}}"#,
+                Some(content_type),
+                &headers,
+            )
+            .await;
+        assert_eq!(
+            rewritten.as_deref(),
+            Some(br#"{"user":{}}"#.as_slice()),
+            "{content_type}"
+        );
+        assert_body_is_refused(&headers, br#"{"user":{"role":1}"#, content_type).await;
+
+        let outbound = run_chain_then_retire(
+            &[&plugin],
+            &mut post_ctx(),
+            integrity_headers(Some(content_type)),
+        )
+        .await
+        .expect("stale integrity fields are retired");
+        assert!(!outbound.contains_key("content-digest"), "{content_type}");
+    }
+
+    for content_type in ["text/plain", "text/jsonp", "application/x-json-seq"] {
+        let mut ctx = post_ctx();
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(!plugin.should_buffer_request_body(&ctx), "{content_type}");
+    }
+}
+
+/// The refusal for a member that differs from a rule only in letter case
+/// reaches the client on both production body stages.
+#[tokio::test]
+async fn member_case_variant_of_a_body_rule_is_refused() {
+    let headers = json_request_headers();
+    for body in [
+        br#"{"user":{"Role":"admin"}}"#.as_slice(),
+        br#"{"user":{"role":"x","ROLE":"admin"}}"#,
+        br#"{"user":{"Token":"admin"}}"#,
+        br#"{"user":{"\u0052ole":"admin"}}"#,
+    ] {
+        assert_body_is_refused(&headers, body, &String::from_utf8_lossy(body)).await;
     }
 }
