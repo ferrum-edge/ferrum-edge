@@ -157,6 +157,7 @@ mod k8s_service_port_ambiguity_tests;
 mod k8s_status_budget_tests;
 mod k8s_status_planning_tests;
 mod k8s_status_snapshot_tests;
+mod k8s_tlsroute_serving_namespace_tests;
 mod k8s_udp_amplification_policy_tests;
 mod k8s_udproute_translation_tests;
 mod k8s_watch_failure_policy_tests;
