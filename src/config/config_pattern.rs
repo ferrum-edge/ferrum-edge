@@ -145,7 +145,8 @@ thread_local! {
 ///
 /// For admin admission, which has already compared the namespace before and
 /// after the write. Applying the bound again would refuse the write that
-/// repairs a namespace already over it.
+/// repairs a namespace already over it. The Kubernetes publication gate uses it
+/// too, to find the generated configs that are refused on their own account.
 pub(crate) fn with_namespace_budget_already_checked<T>(work: impl FnOnce() -> T) -> T {
     struct Restore(bool);
     impl Drop for Restore {

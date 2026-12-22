@@ -11,6 +11,7 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
+use crate::config::config_pattern::with_namespace_budget_already_checked;
 use crate::config::types::{GatewayConfig, K8sMeshOverlay, PluginConfig};
 use crate::config::validation_pipeline::{
     collect_rejecting_generated_plugin_config_errors,
@@ -1301,8 +1302,12 @@ fn route_proxies_of_rejected_plugins(
             .collect(),
         ..GatewayConfig::default()
     };
-    let unconstructible = collect_rejecting_generated_plugin_config_errors(&generated)
-        .into_iter()
+    // The regular-expression bound of a whole namespace is no route's own fault,
+    // and charging it here would name whichever route comes last.
+    let unconstructible = with_namespace_budget_already_checked(|| {
+        collect_rejecting_generated_plugin_config_errors(&generated)
+    })
+    .into_iter()
         .filter_map(|rejected| generated.plugin_configs.get(rejected.index));
     generated
         .plugin_configs

@@ -157,7 +157,7 @@ pub(crate) fn collect_rejecting_generated_plugin_config_errors(
             Err(_) => return Vec::new(),
         },
     };
-    collect_rejecting_plugin_config_errors(config, client)
+    collect_rejecting_plugin_config_errors(config, client, &mut NamespacePatternBudgets::default())
 }
 
 /// The one plugin-construction client a validation sweep uses.
