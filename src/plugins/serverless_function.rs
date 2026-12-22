@@ -1133,7 +1133,7 @@ impl ServerlessFunction {
         proxy_headers: &HashMap<String, String>,
         finalized_body: &[u8],
     ) -> Result<Vec<u8>, InvocationFailure> {
-        let headers = self.forwarded_headers(ctx, proxy_headers);
+        let headers = self.forwarded_headers(ctx, proxy_headers)?;
 
         let query_params = if self.forward_query_params {
             unambiguous_query_params(ctx)?
@@ -1220,11 +1220,16 @@ impl ServerlessFunction {
     }
 
     /// The configured headers present in the finalized backend-visible view.
+    ///
+    /// Before a backend call (`pre_proxy`) a request that also carries another
+    /// spelling of a configured name (`x_tenant` for `x-tenant`) is refused: a
+    /// backend may read that field as the configured one, and the function would
+    /// decide without having seen it.
     fn forwarded_headers<'a>(
         &'a self,
         ctx: &RequestContext,
         proxy_headers: &'a HashMap<String, String>,
-    ) -> Vec<(&'a str, &'a str)> {
+    ) -> Result<Vec<(&'a str, &'a str)>, InvocationFailure> {
         let mut headers = Vec::with_capacity(self.forward_headers.len());
         for key in &self.forward_headers {
             // Read only the effective `before_proxy` header map. Falling back
@@ -1247,11 +1252,23 @@ impl ServerlessFunction {
             {
                 continue;
             }
+            if self.mode == InvocationMode::PreProxy
+                && proxy_headers.keys().any(|name| {
+                    name != key
+                        && crate::proxy::headers::field_names_equivalent_for_backends(name, key)
+                        && !self.forward_headers.contains(name)
+                })
+            {
+                return Err(InvocationFailure::governed_input(
+                    "ambiguous_header_spelling",
+                    format!("request carries another spelling of the forwarded header {key}"),
+                ));
+            }
             if let Some(value) = proxy_headers.get(key) {
                 headers.push((key.as_str(), value.as_str()));
             }
         }
-        headers
+        Ok(headers)
     }
 
     /// Invoke the serverless function and return (status_code, headers, body_bytes).
@@ -4082,6 +4099,15 @@ impl Plugin for ServerlessFunction {
 
     fn supported_protocols(&self) -> &'static [super::ProxyProtocol] {
         super::HTTP_GRPC_PROTOCOLS
+    }
+
+    /// The backend relies on the function in both modes: a `pre_proxy` function
+    /// may refuse the request and authors backend-visible headers, and a
+    /// `terminate` route must never reach the backend. A WebSocket upgrade does
+    /// not run this plugin, so the route refuses it. `on_error: continue`
+    /// tolerates a failed call, not a request that never made one.
+    fn gates_request_admission(&self) -> bool {
+        true
     }
 
     /// A `pre_proxy` function still publishes backend-visible request headers.
