@@ -349,6 +349,13 @@ pub fn remaining_connect_timeout(
 ///   `max_concurrent_reset_streams(4096)`. The nested-HBONE connection takes
 ///   them too: its outer carrier's PINGs prove only the tunnel to the
 ///   destination relay, not the app behind it;
+/// - with those PINGs, `keep_alive_while_idle`: hyper otherwise pauses them
+///   while a connection carries no stream, so a pooled connection whose peer
+///   went silent (a crashed host, a dropped NAT entry) stayed open and ready
+///   and failed the next request. With it, an open connection has heard from
+///   its peer within the interval plus the timeout. The cost is one PING and
+///   one ACK (17 bytes each) per idle connection and interval. An interval of
+///   `0` never pings an idle connection: hyper would send PINGs back to back;
 /// - both initial flow-control windows,
 ///   `adaptive_window(pool_config.http2_adaptive_window)` (issue #5464: the
 ///   fixed-window default must reach every builder), and `max_frame_size`. The
@@ -374,6 +381,7 @@ pub(crate) fn hyper_h2_client_builder(
             .keep_alive_timeout(Duration::from_secs(
                 pool_config.http2_keep_alive_timeout_seconds,
             ))
+            .keep_alive_while_idle(pool_config.http2_keep_alive_interval_seconds > 0)
             .max_concurrent_reset_streams(4096);
     }
 
@@ -392,6 +400,58 @@ pub(crate) fn hyper_h2_client_builder(
     }
 
     builder
+}
+
+/// Where a pool acquisition got the sender it returned.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SenderOrigin {
+    /// The connection was already in the pool.
+    Pooled,
+    /// The connection was established by this acquisition, or by a concurrent
+    /// one it joined.
+    Dialed,
+}
+
+/// How long a capability probe waits for a pooled connection's driver to answer
+/// [`pooled_h2_connection_accepts_streams`]. The answer is local to the
+/// process; only a connection at its peer's concurrent-stream limit is slower.
+const H2_STREAM_ADMISSION_CHECK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// Whether an open pooled HTTP/2 connection still accepts new streams.
+///
+/// `is_closed()` alone cannot tell. After a backend's `GOAWAY`, a connection
+/// that still carries streams stays open, and hyper notices the `GOAWAY` only
+/// when the next request reaches the connection's dispatch task. Until then the
+/// sender reports ready although no new stream can be opened on it.
+///
+/// This hands that task a request it refuses locally: a `CONNECT` that declares
+/// a body, which hyper rejects after it has checked the connection and before
+/// it opens a stream. Nothing reaches the backend and the streams in flight are
+/// untouched. A connection the backend is closing has its dispatch task end
+/// instead, which closes the sender, so the pool drops it on its next lookup.
+///
+/// A connection at its peer's concurrent-stream limit does not answer before
+/// [`H2_STREAM_ADMISSION_CHECK_TIMEOUT`]. It is alive and only busy, so it
+/// counts as accepting; the abandoned request is discarded, never sent.
+pub(crate) async fn pooled_h2_connection_accepts_streams<B>(
+    sender: &mut hyper::client::conn::http2::SendRequest<B>,
+    unsent_body: B,
+) -> bool
+where
+    B: hyper::body::Body + 'static,
+{
+    let mut refused = hyper::Request::new(unsent_body);
+    *refused.method_mut() = http::Method::CONNECT;
+    refused.headers_mut().insert(
+        http::header::CONTENT_LENGTH,
+        http::HeaderValue::from_static("1"),
+    );
+    let _ = tokio::time::timeout(
+        H2_STREAM_ADMISSION_CHECK_TIMEOUT,
+        sender.send_request(refused),
+    )
+    .await;
+    !sender.is_closed()
 }
 
 #[allow(clippy::double_must_use)] // async-trait adds a bare #[must_use]

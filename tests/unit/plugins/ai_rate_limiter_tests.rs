@@ -7932,7 +7932,8 @@ async fn a_never_ending_stream_forwards_incrementally_without_retaining_the_body
     // 4 MiB of keep-alive comments and content deltas, never terminated.
     let chunk = sse_frame(json!({"choices": [{"delta": {"content": "x".repeat(512)}}]}));
     let mut forwarded_total = 0usize;
-    for _ in 0..(4 * 1024 * 1024 / chunk.len()) {
+    let events = 4 * 1024 * 1024 / chunk.len();
+    for _ in 0..events {
         match inspector.on_chunk(&Bytes::copy_from_slice(&chunk)).await {
             ResponseStreamAction::Forward(bytes) => {
                 assert_eq!(
@@ -7951,10 +7952,12 @@ async fn a_never_ending_stream_forwards_incrementally_without_retaining_the_body
     plugin
         .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::client_disconnect(0))
         .await;
+    // The reservation is the prompt estimate plus the 400-token cap. Each event
+    // delivers 512 ASCII characters, 128 tokens at the estimate rate.
     assert_eq!(
         observed_usage(&plugin).await,
-        reserved,
-        "a never-ending stream resolves through the unmetered policy exactly once"
+        reserved - 400 + events as u64 * 128,
+        "a never-ending stream is charged once, for the output it delivered"
     );
 }
 
@@ -8827,6 +8830,363 @@ async fn content_coded_streams_are_declined_and_resolved_by_the_unmetered_policy
         reserved,
         "the declined stream resolves through on_unmetered_response, fail-closed by default"
     );
+}
+
+// ─── Record streams, array streams, and output no usage report covers ────
+
+fn metering_limiter(count_mode: &str, on_unmetered_response: &str) -> Arc<AiRateLimiter> {
+    Arc::new(
+        AiRateLimiter::new(
+            &json!({
+                "token_limit": 1_000_000,
+                "window_seconds": 60,
+                "limit_by": "ip",
+                "count_mode": count_mode,
+                "expose_headers": true,
+                "on_unmetered_response": on_unmetered_response
+            }),
+            PluginHttpClient::default(),
+        )
+        .unwrap(),
+    )
+}
+
+/// An AI request without an output cap, so `completion_tokens` mode reserves
+/// nothing for it.
+fn uncapped_ai_request_ctx(prompt: &str) -> RequestContext {
+    let mut ctx = ai_request_ctx(0, prompt);
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": true
+        })
+        .to_string(),
+    );
+    ctx
+}
+
+fn content_type_headers(content_type: &str) -> HashMap<String, String> {
+    HashMap::from([("content-type".to_string(), content_type.to_string())])
+}
+
+/// Run one response from its headers on, streamed or buffered as the limiter
+/// itself asks for its media type, and return the charge.
+async fn charge_for_response(
+    plugin: &Arc<AiRateLimiter>,
+    ctx: &mut RequestContext,
+    content_type: &str,
+    body: &[u8],
+) -> u64 {
+    let mut headers = content_type_headers(content_type);
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(ctx, 200, &headers);
+    assert_continue(plugin.after_proxy(ctx, 200, &mut headers).await);
+    if plugin.should_buffer_response_body_for_content_type(ctx, Some(content_type), 200, &headers) {
+        assert_continue(plugin.on_response_body(ctx, 200, &mut headers, body).await);
+    } else {
+        let (forwarded, inspected) = drive_stream(
+            plugin,
+            ctx,
+            200,
+            content_type,
+            &body.chunks(7).collect::<Vec<_>>(),
+            BodyOutcome::success(body.len() as u64),
+        )
+        .await;
+        assert!(inspected, "{content_type}");
+        assert_eq!(forwarded, body, "{content_type}");
+    }
+    observed_usage(plugin).await
+}
+
+#[tokio::test]
+async fn every_gemini_response_form_is_charged_the_same() {
+    let frames = [
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "hel"}]}}],
+            "usageMetadata": {"promptTokenCount": 3000, "totalTokenCount": 3000}
+        }),
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "lo"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 3000, "candidatesTokenCount": 1500,
+                "thoughtsTokenCount": 500, "totalTokenCount": 5000
+            }
+        }),
+    ];
+    let forms = [
+        ("generateContent", "application/json", frames[1].to_string()),
+        (
+            "streamGenerateContent",
+            "application/json; charset=UTF-8",
+            serde_json::to_string_pretty(&frames).unwrap(),
+        ),
+        (
+            "streamGenerateContent?alt=sse",
+            "text/event-stream",
+            format!("data: {}\r\n\r\ndata: {}\r\n\r\n", frames[0], frames[1]),
+        ),
+    ];
+    for (count_mode, expected) in [
+        ("prompt_tokens", 3000),
+        ("completion_tokens", 2000),
+        ("total_tokens", 5000),
+    ] {
+        for (form, content_type, body) in &forms {
+            let plugin = metering_limiter(count_mode, "reject");
+            let mut ctx = ai_request_ctx(400, "gemini prompt");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            assert_eq!(
+                charge_for_response(&plugin, &mut ctx, content_type, body.as_bytes()).await,
+                expected,
+                "{form} in {count_mode}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_record_streams_are_charged_from_their_terminal_usage() {
+    let ollama = format!(
+        "{}\n{}\n",
+        json!({"message": {"role": "assistant", "content": "hello"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true,
+            "prompt_eval_count": 3000, "eval_count": 2000}),
+    );
+    let cohere = format!(
+        "{}\n{}\n",
+        json!({"event_type": "text-generation", "text": "hello"}),
+        json!({"event_type": "stream-end", "response": {"text": "hello", "meta":
+            {"tokens": {"input_tokens": 3000, "output_tokens": 2000}}}}),
+    );
+    for (content_type, body) in [
+        ("application/x-ndjson", &ollama),
+        ("application/stream+json", &cohere),
+    ] {
+        for (count_mode, expected) in [
+            ("prompt_tokens", 3000),
+            ("completion_tokens", 2000),
+            ("total_tokens", 5000),
+        ] {
+            let plugin = metering_limiter(count_mode, "reject");
+            let mut ctx = ai_request_ctx(400, "record stream");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let headers = content_type_headers(content_type);
+            assert!(!plugin.should_buffer_response_body_for_content_type(
+                &ctx,
+                Some(content_type),
+                200,
+                &headers
+            ));
+            assert_eq!(
+                charge_for_response(&plugin, &mut ctx, content_type, body.as_bytes()).await,
+                expected,
+                "streamed {content_type} in {count_mode}"
+            );
+
+            // Another plugin can still collect the body, and a server can label
+            // its records as plain JSON.
+            for collected_type in [content_type, "application/json"] {
+                let plugin = metering_limiter(count_mode, "reject");
+                let mut ctx = ai_request_ctx(400, "record stream");
+                assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+                assert_continue(
+                    plugin
+                        .on_response_body(
+                            &mut ctx,
+                            200,
+                            &mut content_type_headers(collected_type),
+                            body.as_bytes(),
+                        )
+                        .await,
+                );
+                assert_eq!(
+                    observed_usage(&plugin).await,
+                    expected,
+                    "collected {collected_type} in {count_mode}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_buffered_ollama_response_is_charged_from_its_root_counters() {
+    let plugin = metering_limiter("total_tokens", "reject");
+    let mut ctx = ai_request_ctx(400, "ollama");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let body = json!({"model": "llama-test", "response": "hello", "done": true,
+        "prompt_eval_count": 3000, "eval_count": 2000})
+    .to_string();
+    assert_eq!(
+        charge_for_response(&plugin, &mut ctx, "application/json", body.as_bytes()).await,
+        5000
+    );
+}
+
+/// 400 ASCII characters of output, 100 tokens at the estimate rate.
+fn stream_without_usage() -> Vec<u8> {
+    let mut body = sse_frame(json!({"choices": [{"delta": {"content": "x".repeat(300)}}]}));
+    body.extend(sse_frame(json!({"choices": [{"delta": {"tool_calls": [
+        {"function": {"name": "lookup", "arguments": "y".repeat(100)}}]}}]})));
+    body
+}
+
+#[tokio::test]
+async fn a_stream_without_usage_is_charged_for_the_output_it_delivered() {
+    let mut finished = stream_without_usage();
+    finished.extend_from_slice(b"data: [DONE]\n\n");
+    let abandoned = stream_without_usage();
+    for (case, body, outcome) in [
+        (
+            "finished without usage",
+            finished.as_slice(),
+            BodyOutcome::success(finished.len() as u64),
+        ),
+        (
+            "left by the client",
+            abandoned.as_slice(),
+            BodyOutcome::client_disconnect(abandoned.len() as u64),
+        ),
+    ] {
+        for (count_mode, reserves_prompt) in [("completion_tokens", false), ("total_tokens", true)]
+        {
+            let plugin = metering_limiter(count_mode, "charge_estimate");
+            let mut ctx = uncapped_ai_request_ctx("a prompt that is not empty");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let reserved = instance_reserved(&plugin, &ctx);
+            assert_eq!(reserved > 0, reserves_prompt, "{case} in {count_mode}");
+            assert_continue(plugin.after_proxy(&mut ctx, 200, &mut sse_headers()).await);
+            drive_stream(
+                &plugin,
+                &mut ctx,
+                200,
+                "text/event-stream",
+                &[body],
+                outcome.clone(),
+            )
+            .await;
+            assert_eq!(
+                observed_usage(&plugin).await,
+                reserved + 100,
+                "{case} in {count_mode}"
+            );
+            assert!(instance_released(&plugin, &ctx));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delivered_output_estimate_only_raises_the_charge() {
+    // (policy, output cap, expected charge) in `completion_tokens` mode, for
+    // 100 tokens of delivered output.
+    for (policy, cap, expected) in [
+        ("charge_estimate", 400, 400),
+        ("charge_estimate", 10, 100),
+        ("reject", 400, 400),
+        ("reject", 10, 100),
+        ("warn", 400, 0),
+        ("warn", 10, 0),
+    ] {
+        let plugin = metering_limiter("completion_tokens", policy);
+        let mut ctx = ai_request_ctx(cap, "capped");
+        assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+        assert_eq!(instance_reserved(&plugin, &ctx), cap);
+        let body = stream_without_usage();
+        drive_stream(
+            &plugin,
+            &mut ctx,
+            200,
+            "text/event-stream",
+            &[&body],
+            BodyOutcome::success(body.len() as u64),
+        )
+        .await;
+        assert_eq!(
+            observed_usage(&plugin).await,
+            expected,
+            "{policy} with a cap of {cap}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_usage_is_raised_to_cover_the_rest_of_the_output() {
+    // The prompt was reported, the output was not.
+    let plugin = metering_limiter("total_tokens", "charge_estimate");
+    let mut ctx = uncapped_ai_request_ctx("hi");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let mut body = sse_frame(json!({"type": "message_start", "message":
+        {"usage": {"input_tokens": 77, "output_tokens": 1}}}));
+    body.extend(sse_frame(json!({"type": "content_block_delta", "delta":
+        {"type": "text_delta", "text": "x".repeat(400)}})));
+    drive_stream(
+        &plugin,
+        &mut ctx,
+        200,
+        "text/event-stream",
+        &[&body],
+        BodyOutcome::client_disconnect(body.len() as u64),
+    )
+    .await;
+    assert_eq!(observed_usage(&plugin).await, 177);
+}
+
+#[tokio::test]
+async fn a_buffered_response_without_usage_is_charged_for_its_output() {
+    let body = json!({"choices": [{"message": {"content": "x".repeat(400)}}]}).to_string();
+
+    let plugin = metering_limiter("completion_tokens", "charge_estimate");
+    let mut ctx = uncapped_ai_request_ctx("hello");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    assert_eq!(instance_reserved(&plugin, &ctx), 0);
+    assert_eq!(
+        charge_for_response(&plugin, &mut ctx, "application/json", body.as_bytes()).await,
+        100
+    );
+
+    // `reject` can still withhold this response, so it does.
+    let plugin = metering_limiter("completion_tokens", "reject");
+    let mut ctx = uncapped_ai_request_ctx("hello");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let result = plugin
+        .on_response_body(&mut ctx, 200, &mut json_headers(), body.as_bytes())
+        .await;
+    assert_reject(result, Some(502));
+}
+
+#[tokio::test]
+async fn an_unreadable_model_stream_needs_a_reservation() {
+    for (encoding, capped, refused) in [
+        (Some("gzip"), false, true),
+        (Some("gzip"), true, false),
+        (Some("identity"), false, false),
+        (None, false, false),
+    ] {
+        for content_type in ["text/event-stream", "application/x-ndjson"] {
+            let plugin = metering_limiter("completion_tokens", "charge_estimate");
+            let mut ctx = if capped {
+                ai_request_ctx(400, "hello")
+            } else {
+                uncapped_ai_request_ctx("hello")
+            };
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let mut headers = content_type_headers(content_type);
+            if let Some(encoding) = encoding {
+                headers.insert("content-encoding".to_string(), encoding.to_string());
+            }
+            ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+                &mut ctx, 200, &headers,
+            );
+            let result = plugin.after_proxy(&mut ctx, 200, &mut headers).await;
+            if refused {
+                assert_reject(result, Some(502));
+            } else {
+                assert_continue(result);
+            }
+        }
+    }
 }
 
 // ─── GHSA-pqjf-4jcj-34rp #2: multi-line SSE `data:` assembly ─────────────

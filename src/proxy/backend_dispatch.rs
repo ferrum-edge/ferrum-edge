@@ -299,17 +299,8 @@ pub(crate) fn select_upstream_target<H: RequestHeaderLookup + ?Sized>(
     // Resolve the ejection cap with the SAME precedence the passive-health
     // thresholds use in `passive_health_for_target` (per-port > per-subset >
     // upstream) so the cap and the thresholds are always drawn from one tier.
-    let dispatch_port = initial_dispatch_port(
-        proxy,
-        LoadBalancerCache::initial_dispatch_port_override_from(
-            balancers,
-            &proxy.namespace,
-            upstream_id,
-        ),
-    );
-    let has_port_override =
-        has_effective_port_override(proxy, balancers, upstream_id, dispatch_port);
-    let port_scope = has_port_override.then_some(dispatch_port);
+    let (dispatch_port, port_scope) = initial_dispatch_lane(proxy, balancers, upstream_id);
+    let has_port_override = port_scope.is_some();
     let health_ctx = health_context_for_selection(
         proxy,
         &state.health_checker,
@@ -562,6 +553,31 @@ pub(crate) fn initial_dispatch_port(proxy: &Proxy, upstream_port_override: u16) 
     }
 
     proxy.backend_port
+}
+
+/// The policy port of an initial pick on this route, and the per-port LB lane
+/// that pick is confined to: `Some(port)` when a live port override governs it,
+/// `None` when the whole upstream (or the route's subset) is the pool.
+///
+/// CONNECT-UDP destination admission resolves the same lane, so a client-named
+/// target is judged against the pool ordinary requests are balanced over.
+#[inline]
+pub(crate) fn initial_dispatch_lane(
+    proxy: &Proxy,
+    balancers: &LoadBalancerCacheInner,
+    upstream_id: &str,
+) -> (u16, Option<u16>) {
+    let dispatch_port = initial_dispatch_port(
+        proxy,
+        LoadBalancerCache::initial_dispatch_port_override_from(
+            balancers,
+            &proxy.namespace,
+            upstream_id,
+        ),
+    );
+    let port_scope = has_effective_port_override(proxy, balancers, upstream_id, dispatch_port)
+        .then_some(dispatch_port);
+    (dispatch_port, port_scope)
 }
 
 #[inline]

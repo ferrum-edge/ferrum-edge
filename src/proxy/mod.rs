@@ -8194,7 +8194,7 @@ pub(crate) fn rebase_route_override_path(
     // equal the original path. Backend base-path composition is independent.
     *strip_len = 0;
     ctx.matched_path_strip_len = 0;
-    ctx.path.clone_from(&rewritten);
+    ctx.rewrite_path_for_route(rewritten.clone());
     rewritten
 }
 
@@ -39803,6 +39803,16 @@ async fn handle_proxy_request_inner(
         req.headers_mut(),
         state.env_config.real_ip_header.as_deref(),
     );
+    // Keep one spelling of the fields that describe the request body, so the
+    // body plugins and the backend read the same `Content-Type` and
+    // `Content-Encoding`.
+    headers_mod::drop_request_representation_header_aliases(req.headers_mut());
+    // Classify RFC 8470 early data on the stored block, so the method gate below
+    // and every later consumer read one normalized field. The refusal itself
+    // waits for the protocol checks.
+    if !state.early_data_methods.is_empty() {
+        ctx.is_early_data = headers_mod::own_upstream_early_data_request_header(req.headers_mut());
+    }
     // Store raw headers for deferred materialization. The clone is a single
     // contiguous allocation (HeaderMap's internal Vec) — much cheaper than
     // N individual String allocations from the previous eager conversion.
@@ -40078,40 +40088,33 @@ async fn handle_proxy_request_inner(
     }
 
     // TLS 1.3 0-RTT early data enforcement (RFC 8470).
-    // On the HTTPS path, we detect early data via the `Early-Data: 1` header
-    // that upstream proxies/CDNs add per RFC 8470. Direct-client 0-RTT detection
-    // is not possible with the current rustls+tokio-rustls API (the early data
-    // state is consumed during the handshake and not exposed afterwards).
+    // On the HTTPS path, early data is known only from the `Early-Data` field an
+    // upstream proxy or CDN relays (classified at ingress above, by presence and
+    // not by value). Direct-client 0-RTT detection is not possible with the
+    // current rustls+tokio-rustls API (the early data state is consumed during
+    // the handshake and not exposed afterwards).
     // HTTP/3 0-RTT is detected natively via quinn's into_0rtt() in the H3 path.
-    if !state.early_data_methods.is_empty() {
-        // Raw byte comparison avoids UTF-8 validation on the hot path.
-        let is_early_data = req
-            .headers()
-            .get("early-data")
-            .is_some_and(|v| v.as_bytes() == b"1");
-        if is_early_data {
-            ctx.is_early_data = true;
-            // Gate the wire method, not the policy method. An RFC 8441
-            // WebSocket was normalized to `GET` above, but the replayable
-            // request is a `CONNECT` stream; HTTP/3 gates its RFC 9220
-            // WebSocket on `CONNECT` before the same rewrite.
-            let wire_method = req.method().as_str();
-            if !state.early_data_methods.contains(wire_method) {
-                warn!(
-                    "Rejected 0-RTT request: method {} not in allowed early data methods",
-                    wire_method
-                );
-                ctx.terminal_record.mark_counted();
-                record_request(&state, 425);
-                return Ok(pre_routing_refusal_response(
-                    grpc_web_response_content_type,
-                    request_uses_grpc_content_type,
-                    StatusCode::TOO_EARLY,
-                    r#"{"error":"Method not allowed in 0-RTT early data"}"#,
-                    grpc_proxy::grpc_status::UNAVAILABLE,
-                    "Method not allowed in 0-RTT early data",
-                ));
-            }
+    if ctx.is_early_data {
+        // Gate the wire method, not the policy method. An RFC 8441 WebSocket
+        // was normalized to `GET` above, but the replayable request is a
+        // `CONNECT` stream; HTTP/3 gates its RFC 9220 WebSocket on `CONNECT`
+        // before the same rewrite.
+        let wire_method = req.method().as_str();
+        if !state.early_data_methods.contains(wire_method) {
+            warn!(
+                "Rejected 0-RTT request: method {} not in allowed early data methods",
+                wire_method
+            );
+            ctx.terminal_record.mark_counted();
+            record_request(&state, 425);
+            return Ok(pre_routing_refusal_response(
+                grpc_web_response_content_type,
+                request_uses_grpc_content_type,
+                StatusCode::TOO_EARLY,
+                r#"{"error":"Method not allowed in 0-RTT early data"}"#,
+                grpc_proxy::grpc_status::UNAVAILABLE,
+                "Method not allowed in 0-RTT early data",
+            ));
         }
     }
 

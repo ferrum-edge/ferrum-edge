@@ -3094,3 +3094,440 @@ async fn full_reload_preserves_discovered_passive_ejection_and_failure_history()
 async fn incremental_reload_preserves_discovered_passive_ejection_and_failure_history() {
     passive_discovery_ejection_survives_reload(true).await;
 }
+
+// ── #8179: a reload keeps every other upstream's discovered targets ───
+
+/// Closed loopback ports: these tests publish targets and never route to them.
+fn closed_target(port: u16) -> UpstreamTarget {
+    target("127.0.0.1", port)
+}
+
+/// A gateway with two discovered upstreams (`discovered` also has a static
+/// target) and two static ones, plus a proxy for each discovered upstream.
+///
+/// Reloads start real discovery tasks. `registry` fails every poll, so only
+/// `publish_discovered` installs discovered targets.
+struct UpstreamEditGateway {
+    state: ferrum_edge::proxy::ProxyState,
+    passive: ferrum_edge::config::types::PassiveHealthCheck,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+    _registry: wiremock::MockServer,
+}
+
+impl Drop for UpstreamEditGateway {
+    fn drop(&mut self) {
+        self.state.service_discovery_manager.stop();
+        for handle in &self.handles {
+            handle.abort();
+        }
+    }
+}
+
+impl UpstreamEditGateway {
+    async fn start() -> Self {
+        let registry = wiremock::MockServer::start().await;
+        wiremock::Mock::given(wiremock::matchers::any())
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&registry)
+            .await;
+        let sd = |service: &str| -> ServiceDiscoveryConfig {
+            serde_json::from_value(serde_json::json!({
+                "provider": "consul", "consul": {
+                    "address": registry.uri(), "service_name": service,
+                    "poll_interval_seconds": 3600
+                }
+            }))
+            .unwrap()
+        };
+        let passive = serde_json::json!({
+            "unhealthy_status_codes": [503], "unhealthy_threshold": 2,
+            "unhealthy_window_seconds": 600, "healthy_after_seconds": 600
+        });
+
+        let mut discovered = upstream_with_sd(
+            "discovered",
+            vec![closed_target(11)],
+            Some(sd("discovered")),
+        );
+        // Probe verdicts never reach these thresholds, so only a prune can
+        // change the active marks a test sets.
+        discovered.health_checks = Some(
+            serde_json::from_value(serde_json::json!({
+                "passive": passive,
+                "active": {
+                    "interval_seconds": 3600,
+                    "healthy_threshold": 10000, "unhealthy_threshold": 10000
+                }
+            }))
+            .unwrap(),
+        );
+        let mut config = config_with(vec![
+            discovered,
+            upstream_with_sd("withdrawn", vec![], Some(sd("withdrawn"))),
+            upstream_with_sd("neighbor", vec![closed_target(21)], None),
+            upstream_with_sd("leaver", vec![closed_target(22)], None),
+        ]);
+        for upstream_id in ["discovered", "withdrawn"] {
+            config.proxies.push(
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("to-{upstream_id}"), "listen_path": format!("/{upstream_id}"),
+                    "backend_scheme": "http", "backend_host": "127.0.0.1", "backend_port": 1,
+                    "upstream_id": upstream_id
+                }))
+                .unwrap(),
+            );
+        }
+        config.normalize_fields();
+        let (state, handles) = ferrum_edge::proxy::ProxyState::new(
+            config,
+            DnsCache::new(Default::default()),
+            ferrum_edge::config::EnvConfig {
+                pool_warmup_enabled: false,
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .unwrap();
+        Self {
+            state,
+            passive: serde_json::from_value(passive).unwrap(),
+            handles,
+            _registry: registry,
+        }
+    }
+
+    /// Install discovery snapshots through the production publication path.
+    async fn publish_discovered(&self, upstream_id: &str, snapshots: Vec<Vec<UpstreamTarget>>) {
+        let state = &self.state;
+        let static_targets = self.configured(upstream_id).targets;
+        let request_epoch = Some(Arc::clone(&state.request_epoch));
+        let mut discovery = ferrum_edge::_test_support::DiscoveryLoopStateForTest::new();
+        let (_cancel, cancel_rx) = tokio::sync::watch::channel(false);
+        for targets in snapshots {
+            let control = ferrum_edge::_test_support::apply_service_discovery_snapshot_for_test(
+                "ferrum",
+                upstream_id,
+                "scripted",
+                DiscoverySnapshot::from_targets(targets),
+                &mut discovery,
+                &state.load_balancer_cache,
+                &request_epoch,
+                &static_targets,
+                LoadBalancerAlgorithm::RoundRobin,
+                &None,
+                &cancel_rx,
+                &None,
+                &state.dns_cache,
+                &state.health_checker,
+                &state.circuit_breaker_cache,
+            )
+            .await;
+            assert_eq!(
+                control,
+                ferrum_edge::_test_support::DiscoveryApplyControlForTest::Continue
+            );
+        }
+    }
+
+    /// The authored value of one upstream.
+    fn configured(&self, upstream_id: &str) -> Upstream {
+        self.state
+            .config
+            .load_full()
+            .upstreams
+            .iter()
+            .find(|upstream| upstream.id == upstream_id)
+            .expect("configured upstream")
+            .clone()
+    }
+
+    /// [`Self::configured`] with the timestamp an operator's edit moves.
+    fn edited(&self, upstream_id: &str) -> Upstream {
+        let mut upstream = self.configured(upstream_id);
+        upstream.updated_at = upstream
+            .updated_at
+            .checked_add(::time::SignedDuration::seconds(1))
+            .unwrap();
+        upstream
+    }
+
+    /// Reload with `changed` added or replaced and `removed` deleted.
+    async fn reload(&self, incremental: bool, changed: Vec<Upstream>, removed: &[&str]) {
+        use ferrum_edge::config::db_backend::NamespacedResourceId;
+        use ferrum_edge::config::db_loader::IncrementalResult;
+
+        let outcome = if incremental {
+            self.state
+                .apply_incremental(IncrementalResult {
+                    added_or_modified_proxies: vec![],
+                    removed_proxy_ids: vec![],
+                    added_or_modified_consumers: vec![],
+                    removed_consumer_ids: vec![],
+                    added_or_modified_plugin_configs: vec![],
+                    removed_plugin_config_ids: vec![],
+                    added_or_modified_upstreams: changed,
+                    removed_upstream_ids: removed
+                        .iter()
+                        .map(|id| NamespacedResourceId::new("ferrum", *id))
+                        .collect(),
+                    sequence_cursor: 0,
+                    poll_timestamp: UtcTimestamp::now(),
+                })
+                .await
+        } else {
+            let mut next = (*self.state.config.load_full()).clone();
+            next.upstreams.retain(|upstream| {
+                !removed.contains(&upstream.id.as_str())
+                    && !changed.iter().any(|change| change.id == upstream.id)
+            });
+            next.upstreams.extend(changed);
+            self.state.update_config(next)
+        };
+        assert_eq!(outcome, ferrum_edge::proxy::ConfigApplyOutcome::Applied);
+    }
+
+    fn balancer(&self, upstream_id: &str) -> Arc<ferrum_edge::load_balancer::LoadBalancer> {
+        self.state
+            .load_balancer_cache
+            .load()
+            .get_balancer("ferrum", upstream_id)
+            .expect("published balancer")
+    }
+
+    /// Sorted `host:port` of an upstream's indexed targets, after checking
+    /// that the balancer published in the same snapshot has the same ones.
+    fn agreed_targets(&self, upstream_id: &str) -> Vec<String> {
+        let snapshot = self.state.load_balancer_cache.load();
+        let mut indexed: Vec<String> =
+            LoadBalancerCache::get_upstream_from(&snapshot, "ferrum", upstream_id)
+                .expect("indexed upstream")
+                .targets
+                .iter()
+                .map(ferrum_edge::load_balancer::target_host_port_key)
+                .collect();
+        let mut balanced: Vec<String> = snapshot
+            .get_balancer("ferrum", upstream_id)
+            .expect("published balancer")
+            .active_connection_counts()
+            .into_iter()
+            .map(|(key, _)| key)
+            .collect();
+        indexed.sort();
+        balanced.sort();
+        assert_eq!(
+            indexed, balanced,
+            "index and balancer must agree on `{upstream_id}`'s targets"
+        );
+        indexed
+    }
+}
+
+async fn discovered_targets_survive_upstream_edits(incremental: bool) {
+    use ferrum_edge::circuit_breaker::target_key as breaker_key;
+    use ferrum_edge::config::types::CircuitBreakerConfig;
+
+    const LIVE: [&str; 3] = ["127.0.0.1:11", "127.0.0.1:12", "127.0.0.1:13"];
+
+    let _guard = isolated().await;
+    let gateway = UpstreamEditGateway::start().await;
+    let state = &gateway.state;
+    let ejected = closed_target(12);
+    let failing_once = closed_target(13);
+    let retired = closed_target(14);
+    gateway
+        .publish_discovered(
+            "discovered",
+            vec![vec![ejected.clone(), failing_once.clone()]],
+        )
+        .await;
+    gateway
+        .publish_discovered("withdrawn", vec![vec![retired.clone()], vec![]])
+        .await;
+    assert_eq!(gateway.agreed_targets("discovered"), LIVE);
+    assert!(gateway.agreed_targets("withdrawn").is_empty());
+
+    // State in every health layer for the discovered targets.
+    let breakers = &state.circuit_breaker_cache;
+    let ejected_key = breaker_key(&ejected.host, ejected.port);
+    let retired_key = breaker_key(&retired.host, retired.port);
+    let breaker_config = CircuitBreakerConfig::default();
+    let breaker = breakers.get_or_create(
+        "ferrum",
+        "to-discovered",
+        Some(&ejected_key),
+        &breaker_config,
+    );
+    for failed in [&ejected, &ejected, &failing_once] {
+        state.health_checker.report_response(
+            "ferrum",
+            "to-discovered",
+            "discovered",
+            failed,
+            503,
+            false,
+            Some(&gateway.passive),
+        );
+    }
+    let active_mark =
+        ferrum_edge::load_balancer::target_key(&task_key("discovered"), &failing_once);
+    state
+        .health_checker
+        .active_unhealthy_targets
+        .insert(active_mark.clone(), 1);
+    // Late state for a target discovery already withdrew.
+    breakers.get_or_create(
+        "ferrum",
+        "to-withdrawn",
+        Some(&retired_key),
+        &breaker_config,
+    );
+
+    let assert_survived = |edit: &str| {
+        assert_eq!(gateway.agreed_targets("discovered"), LIVE, "after {edit}");
+        assert!(
+            breakers.is_current("ferrum", "to-discovered", Some(&ejected_key), &breaker),
+            "{edit} dropped a live target's breaker"
+        );
+        assert!(
+            state
+                .health_checker
+                .passive_health
+                .get("ferrum|to-discovered")
+                .is_some_and(|health| health.unhealthy.contains_key(&ejected_key)),
+            "{edit} re-admitted an ejected target"
+        );
+        assert_eq!(
+            state.health_checker.passive_recent_failure_len_for_test(
+                "ferrum",
+                "to-discovered",
+                "127.0.0.1:13"
+            ),
+            1,
+            "{edit} dropped a live target's failure history"
+        );
+        assert!(
+            state
+                .health_checker
+                .active_unhealthy_targets
+                .contains_key(&active_mark),
+            "{edit} dropped a live target's active-probe mark"
+        );
+        assert!(
+            gateway.agreed_targets("withdrawn").is_empty(),
+            "{edit} brought back a withdrawn target"
+        );
+    };
+    assert_survived("setup");
+
+    // Edits to other upstreams leave the discovered upstream alone.
+    let balancer = gateway.balancer("discovered");
+    let mut neighbor = gateway.edited("neighbor");
+    neighbor.targets = vec![closed_target(23)];
+    gateway.reload(incremental, vec![neighbor], &[]).await;
+    assert_survived("modifying another upstream");
+    assert_eq!(gateway.agreed_targets("neighbor"), ["127.0.0.1:23"]);
+    assert!(
+        breakers
+            .peek("ferrum", "to-withdrawn", Some(&retired_key))
+            .is_none(),
+        "an installed empty set is still the live set"
+    );
+
+    let joiner = upstream_with_sd("joiner", vec![closed_target(24)], None);
+    gateway.reload(incremental, vec![joiner], &[]).await;
+    assert_survived("adding another upstream");
+    assert_eq!(gateway.agreed_targets("joiner"), ["127.0.0.1:24"]);
+
+    gateway.reload(incremental, vec![], &["leaver"]).await;
+    assert_survived("removing another upstream");
+    let lb_cache = &state.load_balancer_cache;
+    assert!(lb_cache.get_upstream("ferrum", "leaver").is_none());
+    assert!(lb_cache.load().get_balancer("ferrum", "leaver").is_none());
+
+    if !incremental {
+        // A file reload can change content without moving the timestamp. It
+        // publishes through the projected-upstream path, not a resource delta.
+        let mut neighbor = gateway.configured("neighbor");
+        neighbor.algorithm = LoadBalancerAlgorithm::LeastConnections;
+        gateway.reload(incremental, vec![neighbor], &[]).await;
+        assert_survived("modifying another upstream in place");
+    }
+    assert!(
+        Arc::ptr_eq(&balancer, &gateway.balancer("discovered")),
+        "an untouched upstream keeps its balancer"
+    );
+
+    // An edit of the discovered upstream itself rebuilds its balancer. The
+    // discovery source and the authored targets are the same, so the
+    // discovered targets stay.
+    let mut discovered = gateway.edited("discovered");
+    discovered.algorithm = LoadBalancerAlgorithm::LeastConnections;
+    gateway.reload(incremental, vec![discovered], &[]).await;
+    assert!(!Arc::ptr_eq(&balancer, &gateway.balancer("discovered")));
+    assert_survived("changing the discovered upstream's algorithm");
+
+    // New authored targets replace the set until discovery publishes again.
+    let mut discovered = gateway.edited("discovered");
+    discovered.targets = vec![closed_target(15)];
+    gateway.reload(incremental, vec![discovered], &[]).await;
+    assert_eq!(gateway.agreed_targets("discovered"), ["127.0.0.1:15"]);
+    assert!(!breakers.is_current("ferrum", "to-discovered", Some(&ejected_key), &breaker));
+}
+
+#[tokio::test]
+async fn full_reload_of_upstreams_preserves_other_discovered_targets() {
+    discovered_targets_survive_upstream_edits(false).await;
+}
+
+#[tokio::test]
+async fn incremental_reload_of_upstreams_preserves_other_discovered_targets() {
+    discovered_targets_survive_upstream_edits(true).await;
+}
+
+/// Reloads and discovery publish from different threads. Each publication
+/// starts from the one before it, so a reload never installs a target set
+/// older than the last one discovery published.
+#[tokio::test]
+async fn a_reload_never_rolls_back_a_concurrent_discovery_publication() {
+    let _guard = isolated().await;
+    let gateway = UpstreamEditGateway::start().await;
+    let state = gateway.state.clone();
+    let mut neighbor = gateway.configured("neighbor");
+    let reloads = tokio::task::spawn_blocking(move || {
+        for _ in 0..20 {
+            neighbor.updated_at = neighbor
+                .updated_at
+                .checked_add(::time::SignedDuration::seconds(1))
+                .unwrap();
+            let mut next = (*state.config.load_full()).clone();
+            next.upstreams.retain(|upstream| upstream.id != neighbor.id);
+            next.upstreams.push(neighbor.clone());
+            assert_eq!(
+                state.update_config(next),
+                ferrum_edge::proxy::ConfigApplyOutcome::Applied
+            );
+        }
+    });
+
+    // Every publication differs from the one before it.
+    for port in (101..200).cycle() {
+        let finished = reloads.is_finished();
+        gateway
+            .publish_discovered("discovered", vec![vec![closed_target(port)]])
+            .await;
+        let mut live = ["127.0.0.1:11".to_string(), format!("127.0.0.1:{port}")];
+        live.sort();
+        assert_eq!(gateway.agreed_targets("discovered"), live);
+        tokio::task::yield_now().await;
+        assert_eq!(
+            gateway.agreed_targets("discovered"),
+            live,
+            "a reload replaced the set discovery published"
+        );
+        if finished {
+            break;
+        }
+    }
+    reloads.await.unwrap();
+}

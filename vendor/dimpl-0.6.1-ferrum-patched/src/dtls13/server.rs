@@ -246,7 +246,16 @@ impl Server {
         self.state.name()
     }
 
+    /// The states that send our random rely on it being set.
+    fn ensure_random(&mut self) {
+        if self.random.is_none() {
+            self.random = Some(self.engine.random());
+        }
+    }
+
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        self.ensure_random();
+
         // In auto-sense mode, buffer raw packets while still waiting for
         // the ClientHello so they can be replayed to Server12 on fallback.
         if self.auto_mode && self.state == State::AwaitClientHello {
@@ -279,9 +288,7 @@ impl Server {
     /// Handle a timeout event.
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
-        if self.random.is_none() {
-            self.random = Some(self.engine.random());
-        }
+        self.ensure_random();
         self.engine.handle_timeout(now)?;
         self.make_progress()?;
         Ok(())
@@ -426,7 +433,9 @@ impl State {
 
         // Parse extensions
         let mut supported_versions_ok = false;
-        let mut client_key_shares: Option<ArrayVec<(NamedGroup, std::ops::Range<usize>), 2>> = None;
+        let mut client_key_shares: Option<
+            ArrayVec<(NamedGroup, std::ops::Range<usize>), { NamedGroup::supported().len() }>,
+        > = None;
         let mut client_supported_groups: Option<ArrayVec<NamedGroup, 4>> = None;
         let mut client_srtp_profiles: Option<ArrayVec<crate::dtls13::message::SrtpProfileId, 3>> =
             None;
@@ -448,11 +457,13 @@ impl State {
                     let ext_data = ext.extension_data(&server.defragment_buffer);
                     let ext_data_start = ext.extension_data_range.start;
                     if let Ok((_, ks)) = KeyShareClientHello::parse(ext_data, ext_data_start) {
-                        let mut entries = ArrayVec::new();
-                        for entry in &ks.entries {
-                            entries.push((entry.group, entry.key_exchange_range.clone()));
-                        }
-                        client_key_shares = Some(entries);
+                        // Both vectors have room for every supported group.
+                        client_key_shares = Some(
+                            ks.entries
+                                .iter()
+                                .map(|entry| (entry.group, entry.key_exchange_range.clone()))
+                                .collect(),
+                        );
                     }
                 }
                 ExtensionType::SupportedGroups => {
@@ -746,7 +757,7 @@ impl State {
     }
 
     fn send_server_hello(self, server: &mut Server) -> Result<Self, Error> {
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         let random = server.random.unwrap();
 
         // Extract stored data from extension_data
