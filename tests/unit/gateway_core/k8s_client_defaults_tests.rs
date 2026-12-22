@@ -1,14 +1,17 @@
 //! Every Ferrum Kubernetes client keeps kube 3's response read timeout and
 //! leaves request retry to its caller (`k8s_controller::with_ferrum_client_defaults`),
-//! and kubeconfig errors never carry kubeconfig source text
-//! (`k8s_controller::redacted_kube_config_error`).
+//! verifies the API server on every connection, and kubeconfig errors never carry
+//! kubeconfig source text (`k8s_controller::redacted_kube_config_error`).
 
 use std::time::Duration;
 
 use ferrum_edge::k8s_controller::{
     KUBE_AUTH_EXEC_PARSE_ERROR_REDACTED, KUBE_CLIENT_READ_TIMEOUT, KUBECONFIG_PARSE_ERROR_REDACTED,
-    redact_kube_auth_error, redacted_kube_config_error, with_ferrum_client_defaults,
+    build_kube_client_from_config, redact_kube_auth_error, redacted_kube_config_error,
+    with_ferrum_client_defaults,
 };
+
+use crate::session_ticket_server::{Exchange, SessionTicketServer};
 
 const SENTINEL_TOKEN: &str = "sentinel-token-7f3c9a";
 const SENTINEL_PASSWORD: &str = "sentinel-password-2b8e41";
@@ -126,13 +129,15 @@ fn unrelated_client_errors_pass_through_unchanged() {
 
 /// Every production Kubernetes client must come from
 /// `k8s_controller::build_kube_client_from_config`, which applies the kube 3
-/// read timeout / no-retry defaults and the credential-redacting error layer.
+/// read timeout / no-retry defaults, turns TLS session reuse off, and adds the
+/// credential-redacting error layer.
 #[test]
 fn production_kube_clients_use_the_shared_constructor() {
     let forbidden = [
         "kube::Client::try_from",
         "Client::try_default(",
         "ClientBuilder::try_from",
+        "client::ClientBuilder::new(",
         "Config::infer(",
         "kube::Client::new(",
     ];
@@ -155,7 +160,7 @@ fn production_kube_clients_use_the_shared_constructor() {
                 let code = line.split("//").next().unwrap_or("");
                 for needle in forbidden {
                     let hit = code.contains(needle);
-                    let allowed = is_constructor_home && needle == "ClientBuilder::try_from";
+                    let allowed = is_constructor_home && needle == "client::ClientBuilder::new(";
                     if hit && !allowed {
                         offenders.push(format!(
                             "{}:{}: {}",
@@ -180,8 +185,6 @@ fn production_kube_clients_use_the_shared_constructor() {
 #[cfg(unix)]
 #[test]
 fn malformed_exec_plugin_output_is_redacted_when_the_client_is_built() {
-    use ferrum_edge::k8s_controller::build_kube_client_from_config;
-
     // `expirationTimestamp` must be a string, so serde-saphyr rejects the
     // document and its error would quote the token next to it.
     let output = format!(
@@ -204,4 +207,100 @@ fn malformed_exec_plugin_output_is_redacted_when_the_client_is_built() {
         "expected the redacted exec parse error, got: {error}"
     );
     assert!(!error.contains(SENTINEL_TOKEN), "{error}");
+}
+
+async fn api_server() -> SessionTicketServer {
+    SessionTicketServer::start(Exchange::Http {
+        content_type: "text/plain",
+        body: "ok".to_string(),
+    })
+    .await
+}
+
+fn cluster_config(url: String, server: &SessionTicketServer) -> kube::Config {
+    let mut config = kube::Config::new(url.parse().expect("valid URI"));
+    config.root_cert = Some(vec![server.root().to_vec()]);
+    config.auth_info.token = Some(SENTINEL_TOKEN.to_string().into());
+    config
+}
+
+async fn get_readyz(client: &kube::Client) {
+    let request = http::Request::get("/readyz")
+        .body(Vec::new())
+        .expect("valid request");
+    let body = client.request_text(request).await.expect("request");
+    assert_eq!(body, "ok");
+}
+
+/// A resumed handshake carries no certificate, so a client that reused sessions
+/// could keep reaching an API server whose certificate has expired.
+#[tokio::test]
+async fn every_connection_verifies_the_api_server() {
+    let server = api_server().await;
+    let url = format!("https://127.0.0.1:{}/cluster", server.port());
+    let config = cluster_config(url, &server);
+
+    let client = build_kube_client_from_config(config.clone()).expect("client");
+    get_readyz(&client).await;
+    get_readyz(&client).await;
+    assert_eq!(
+        server.resumed(),
+        [false, false],
+        "each connection must be a full handshake"
+    );
+    for head in server.request_heads() {
+        assert!(head.starts_with("GET /cluster/readyz HTTP/1.1"), "{head}");
+        assert!(
+            head.contains(&format!("authorization: Bearer {SENTINEL_TOKEN}")),
+            "{head}"
+        );
+    }
+
+    // The same server does resume sessions for a client that offers them.
+    let stock = kube::Client::try_from(config).expect("stock client");
+    get_readyz(&stock).await;
+    get_readyz(&stock).await;
+    assert_eq!(server.resumed(), [false, false, false, true]);
+}
+
+#[tokio::test]
+async fn the_configured_server_name_is_the_one_verified() {
+    let server = api_server().await;
+    let url = format!("https://localhost:{}", server.port());
+
+    // The certificate names 127.0.0.1 only.
+    let config = cluster_config(url, &server);
+    let client = build_kube_client_from_config(config.clone()).expect("client");
+    let request = http::Request::get("/readyz")
+        .body(Vec::new())
+        .expect("valid request");
+    client
+        .request_text(request)
+        .await
+        .expect_err("the certificate does not name localhost");
+
+    let mut config = config;
+    config.tls_server_name = Some("127.0.0.1".to_string());
+    let client = build_kube_client_from_config(config).expect("client");
+    get_readyz(&client).await;
+}
+
+/// The client has no proxy support, and must not ignore a configured proxy. The
+/// proxy URL can carry credentials, so the error does not quote it.
+#[tokio::test]
+async fn a_cluster_proxy_is_refused_without_quoting_its_url() {
+    let mut config = kube::Config::new("https://127.0.0.1:6443".parse().expect("valid URI"));
+    config.proxy_url = Some(
+        format!("http://user:{SENTINEL_PASSWORD}@proxy.test:3128")
+            .parse()
+            .expect("valid URI"),
+    );
+
+    let Err(error) = build_kube_client_from_config(config) else {
+        panic!("a cluster proxy must be refused");
+    };
+
+    assert!(error.contains("proxy"), "{error}");
+    assert!(!error.contains(SENTINEL_PASSWORD), "{error}");
+    assert!(!error.contains("proxy.test"), "{error}");
 }

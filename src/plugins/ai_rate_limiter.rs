@@ -26,10 +26,21 @@
 //! gRPC-Web is likewise unsupported, but it rides the HTTP (and composed H3
 //! gRPC-Web) view, so this plugin can still observe it. Framed
 //! `application/grpc-web*` bodies — including the `+json` variants that
-//! `is_json_content_type` matches — are never buffered, never parsed as a
-//! bare JSON AI request, and never treated as a JSON usage document on the
-//! response side. They are classified as non-AI traffic and left untouched
-//! rather than being charged zero tokens against a budget.
+//! `is_json_content_type` matches — are never read as a bare JSON AI request,
+//! and never treated as a JSON usage document on the response side. They are
+//! classified as non-AI traffic and left untouched rather than being charged
+//! zero tokens against a budget. The label alone does not make a body framed:
+//! see "Which requests are AI calls".
+//!
+//! ## Which requests are AI calls
+//!
+//! The body decides, not its `Content-Type`. A `POST` that parses is judged by
+//! its LLM shape under any label. One that does not parse is an AI candidate
+//! this limiter cannot inspect when its label declares JSON, or when the shared
+//! sniff (`utils::json_sniff`) says some JSON decoder may read a document from
+//! it (UTF-16 and UTF-32 text, for example). A declared `charset` other than
+//! UTF-8 makes a readable body uninspectable as well. Forms, prose, uploads and
+//! gRPC-Web frames stay outside the budget.
 
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::plugins::utils::principal::{self, Principal};
@@ -44,14 +55,15 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::utils::ai_providers::{
-    AiProvider, IntegerControl, detect_response_provider, extract_response_usage,
-    parse_ai_provider, parse_integer_control,
+    AiProvider, AiTokenUsage, IntegerControl, parse_ai_provider, parse_integer_control,
 };
 use super::utils::ai_usage_stream::{
-    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, is_aws_event_stream_content_type,
+    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, extract_collected_usage,
+    text_estimate_units,
 };
-use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
+use super::utils::body_transform::is_json_content_type;
 use super::utils::content_encoding::{DecodeLimits, parse_content_codings};
+use super::utils::json_sniff;
 use super::utils::rate_limit::{
     AiRateLimitOp, AiTokenRateAlgorithm, ENFORCEMENT_UNAVAILABLE_BODY,
     ENFORCEMENT_UNAVAILABLE_STATUS, LocalStateSemantics, RATE_LIMIT_REDIS_CONFIG_KEYS,
@@ -116,6 +128,10 @@ mod meta {
     /// Estimate this instance reserved before dispatch. Absent when the
     /// estimate was 0 (no pre-reservation was taken).
     pub const RESERVED_TOKENS: &str = "ai_ratelimit_reserved_tokens";
+    /// The part of that estimate that stands for the prompt; the rest is the
+    /// requested output cap. Stands in for a prompt count the provider did not
+    /// report when the output has to be estimated from what was delivered.
+    pub const RESERVED_PROMPT_TOKENS: &str = "ai_ratelimit_reserved_prompt_tokens";
     /// Local-window reservation id, so reconciliation releases the exact entry
     /// this instance created under concurrent, out-of-order completions.
     pub const RESERVATION_ID: &str = "ai_ratelimit_reservation_id";
@@ -259,6 +275,7 @@ static INSTANCE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// load-bearing.
 struct InstanceKeys {
     reserved_tokens: String,
+    reserved_prompt_tokens: String,
     reservation_id: String,
     reserved_window_index: String,
     actual_tokens: String,
@@ -285,6 +302,7 @@ impl InstanceKeys {
         let scoped = |base: &str| format!("{base}#{instance_id}");
         Self {
             reserved_tokens: scoped(meta::RESERVED_TOKENS),
+            reserved_prompt_tokens: scoped(meta::RESERVED_PROMPT_TOKENS),
             reservation_id: scoped(meta::RESERVATION_ID),
             reserved_window_index: scoped(meta::RESERVED_WINDOW_INDEX),
             actual_tokens: scoped(meta::ACTUAL_TOKENS),
@@ -569,7 +587,7 @@ impl AiRateLimiter {
                 Some(parsed) => Some(parsed),
                 None => {
                     return Err(format!(
-                        "ai_rate_limiter: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, or `tgi`)",
+                        "ai_rate_limiter: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, `tgi`, or `ollama`)",
                         provider
                     ));
                 }
@@ -1318,6 +1336,23 @@ impl AiRateLimiter {
         self.store_metadata(ctx, outcome);
     }
 
+    /// Record which part of an admitted estimate stands for the prompt.
+    fn record_prompt_estimate(&self, ctx: &mut RequestContext, prompt_estimate: u64) {
+        if prompt_estimate > 0 {
+            ctx.metadata.insert(
+                self.keys.reserved_prompt_tokens.clone(),
+                prompt_estimate.to_string(),
+            );
+        }
+    }
+
+    fn reserved_prompt_tokens(&self, ctx: &RequestContext) -> u64 {
+        ctx.metadata
+            .get(&self.keys.reserved_prompt_tokens)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     async fn adjust_usage(
         &self,
         key: String,
@@ -1482,8 +1517,15 @@ impl AiRateLimiter {
     /// Used for the pre-`before_proxy` decompression path, where an
     /// unavailable or malformed view defers to the final request-body hook
     /// instead of deciding now.
-    fn classify_staged_json(&self, ctx: &RequestContext) -> Option<RequestClass> {
+    fn classify_staged_json(
+        &self,
+        ctx: &RequestContext,
+        content_type: Option<&str>,
+    ) -> Option<RequestClass> {
         let text = ctx.metadata.get("request_body")?;
+        if json_sniff::declares_unreadable_charset(content_type) {
+            return Some(self.classify_body_bytes(ctx, text.as_bytes(), content_type));
+        }
         let json = parse_request_json(text)?;
         Some(self.classify_json(ctx, &json))
     }
@@ -1499,12 +1541,12 @@ impl AiRateLimiter {
     /// JSON, so framed traffic stays out of scope.
     ///
     /// A `POST` whose body does NOT parse is an uninspectable AI candidate —
-    /// handled like a still-compressed body — when it is labelled JSON or
-    /// starts like a JSON object, under ANY label, gRPC-Web included: nesting
-    /// past the parser's depth limit or a document only a lenient upstream
-    /// accepts must not make a provider call free (`ai_rate_limiter-MUSE-2`,
-    /// `PR6847-SOL-1`). An empty body, prose, binary uploads, and genuine
-    /// frames stay non-AI.
+    /// handled like a still-compressed body — when it is labelled JSON or may
+    /// be a JSON document by the shared sniff, under ANY label, gRPC-Web
+    /// included (see [`Self::classify_body_bytes`]): nesting past the parser's
+    /// depth limit, or a document only a lenient upstream accepts, must not
+    /// make a provider call free (`ai_rate_limiter-MUSE-2`, `PR6847-SOL-1`). An
+    /// empty body, prose, binary uploads, and genuine frames stay non-AI.
     ///
     /// Only `POST` is in scope at all: a body-bearing `GET` (another plugin may
     /// stage one) never consults the budget (`PR6847-SOL-5`).
@@ -1512,42 +1554,65 @@ impl AiRateLimiter {
         &self,
         ctx: &RequestContext,
         is_post: bool,
-        json_label: bool,
+        content_type: Option<&str>,
     ) -> RequestClass {
         if !is_post {
             return RequestClass::NonAi;
         }
         let Some(text) = ctx.metadata.get("request_body") else {
             // No text view: an empty body, or bytes that are not UTF-8 (for
-            // example UTF-16 JSON, which lenient parsers accept). Only a JSON
-            // label on a non-empty body still suggests an AI call.
+            // example UTF-16 JSON, which lenient parsers accept). Under a JSON
+            // label a non-empty one is a candidate. Under any other label the
+            // bytes decide, and only the final request-body hook sees them: no
+            // digest is recorded here, so it classifies them.
             let non_empty = ctx
                 .metadata
                 .get("request_body_size_bytes")
                 .and_then(|size| size.parse::<u64>().ok())
                 .is_some_and(|size| size > 0);
-            return if json_label && non_empty {
+            return if declares_json_request(content_type) && non_empty {
                 RequestClass::Uninspectable
             } else {
                 RequestClass::NonAi
             };
         };
-        self.classify_body_bytes(ctx, text.as_bytes(), json_label)
+        self.classify_body_bytes(ctx, text.as_bytes(), content_type)
     }
 
-    /// Classify one candidate `POST` body from its bytes: a parsed document
-    /// by its LLM shape, an unparseable one by [`unparseable_body_class`].
-    /// Shared by `before_proxy` and the final request-body hook so the two
-    /// boundaries cannot disagree about a body (`PR6847-SOL-4`).
+    /// Classify one candidate `POST` body from its label and bytes: a parsed
+    /// document by its LLM shape, and one that cannot be read by whether it may
+    /// be a JSON document at all. Shared by `before_proxy` and the final
+    /// request-body hook so the two boundaries cannot disagree about a body
+    /// (`PR6847-SOL-4`).
+    ///
+    /// The body is read as UTF-8. Under a declared `charset` other than UTF-8
+    /// the provider may decode another document from the same bytes, so what
+    /// parses here is not evidence of anything: a JSON-labelled body, or one the
+    /// shared sniff says may be JSON, is then a candidate this limiter cannot
+    /// inspect. A native gRPC label (from a `grpc_web` translation) is not
+    /// sniffed: its length-prefixed frames begin with NUL bytes, as some JSON
+    /// encodings do.
     fn classify_body_bytes(
         &self,
         ctx: &RequestContext,
         body: &[u8],
-        json_label: bool,
+        content_type: Option<&str>,
     ) -> RequestClass {
-        match std::str::from_utf8(body).ok().and_then(parse_request_json) {
-            Some(json) => self.classify_json(ctx, &json),
-            None => unparseable_body_class(json_body_start(body), json_label),
+        if !json_sniff::declares_unreadable_charset(content_type)
+            && let Some(json) = std::str::from_utf8(body).ok().and_then(parse_request_json)
+        {
+            return self.classify_json(ctx, &json);
+        }
+        let may_be_json = if declares_json_request(content_type) {
+            !is_blank_body(body)
+        } else {
+            !json_sniff::is_native_grpc_label(content_type)
+                && json_sniff::sniffed_body_may_be_json(content_type, body)
+        };
+        if may_be_json {
+            RequestClass::Uninspectable
+        } else {
+            RequestClass::NonAi
         }
     }
 
@@ -1561,8 +1626,10 @@ impl AiRateLimiter {
         if !json_looks_like_ai_request(json, self.cohere_native_request(ctx)) {
             return RequestClass::NonAi;
         }
+        let estimate = self.estimate_request_tokens_from_json(json);
         RequestClass::Ai {
-            estimate: self.estimate_request_tokens_from_json(json),
+            estimate,
+            prompt_estimate: self.prompt_estimate(json, estimate),
             budget_model: self.matched_budget_model(json),
         }
     }
@@ -1599,6 +1666,15 @@ impl AiRateLimiter {
             "prompt_tokens" => prompt_tokens,
             "completion_tokens" => completion_tokens,
             _ => prompt_tokens.saturating_add(completion_tokens),
+        }
+    }
+
+    /// The part of `estimate` that stands for the prompt in this `count_mode`.
+    fn prompt_estimate(&self, json: &Value, estimate: u64) -> u64 {
+        match self.count_mode.as_str() {
+            "prompt_tokens" => estimate,
+            "completion_tokens" => 0,
+            _ => estimate.saturating_sub(requested_completion_tokens(json)),
         }
     }
 
@@ -1657,7 +1733,7 @@ impl AiRateLimiter {
         // `on_unmetered_response` policy. A JSON body that does not parse at
         // all is an uninspectable candidate (`ai_rate_limiter-MUSE-2`).
         let class = if inspectable {
-            self.classify_body_bytes(ctx, body, true)
+            self.classify_body_bytes(ctx, body, Some(content_type))
         } else {
             RequestClass::Uninspectable
         };
@@ -1665,6 +1741,7 @@ impl AiRateLimiter {
             RequestClass::Ai {
                 budget_model,
                 estimate,
+                ..
             } => (Some(budget_model), estimate),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
@@ -1735,9 +1812,16 @@ impl AiRateLimiter {
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> PluginResult {
-        if ctx.method != "POST" || has_non_identity_content_encoding(headers) || body.is_empty() {
+        // The representation gate stages the plaintext of a coded body this
+        // instance claimed (see `enforces_final_request_body_policy`). A coded
+        // body without one is either admitted already or not in scope.
+        let decoded_view = ctx.inspectable_final_request_body_owned();
+        let still_encoded = decoded_view.is_none() && has_non_identity_content_encoding(headers);
+        let body: &[u8] = decoded_view.as_deref().unwrap_or(body);
+        if ctx.method != "POST" || still_encoded || body.is_empty() {
             return PluginResult::Continue;
         }
+        let content_type = headers.get("content-type").map(String::as_str);
         let already_admitted = self.response_accounting_candidate(ctx);
         if already_admitted && self.model_limits.is_empty() {
             return PluginResult::Continue;
@@ -1746,26 +1830,28 @@ impl AiRateLimiter {
             .metadata
             .get(&self.keys.classified_body_digest)
             .and_then(|digest| digest.parse::<u64>().ok());
-        if classified_digest == Some(request_body_digest(body)) {
+        // Unchanged bytes keep their classification, unless a header rule may
+        // have changed the charset they are read in.
+        if classified_digest == Some(request_body_digest(body))
+            && !json_sniff::declares_unreadable_charset(content_type)
+        {
             return PluginResult::Continue;
         }
         if already_admitted {
-            return self.reattribute_final_model(ctx, body).await;
+            return self.reattribute_final_model(ctx, content_type, body).await;
         }
 
-        let content_type = headers.get("content-type").map(String::as_str);
-        let json_label = !content_type.is_some_and(is_framed_grpc_content_type)
-            && content_type.is_some_and(is_json_content_type);
-        let (estimate, budget_model, uninspectable) =
-            match self.classify_body_bytes(ctx, body, json_label) {
+        let (estimate, prompt_estimate, budget_model, uninspectable) =
+            match self.classify_body_bytes(ctx, body, content_type) {
                 RequestClass::Ai {
                     estimate,
+                    prompt_estimate,
                     budget_model,
-                } => (estimate, budget_model, false),
+                } => (estimate, prompt_estimate, budget_model, false),
                 RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                     return self.reject_unknown_model(false);
                 }
-                RequestClass::Uninspectable => (0, None, true),
+                RequestClass::Uninspectable => (0, 0, None, true),
                 RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
             };
         if let Some(model) = budget_model {
@@ -1784,6 +1870,7 @@ impl AiRateLimiter {
                 .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
         }
         self.record_admission(ctx, &outcome, estimate);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -1802,23 +1889,25 @@ impl AiRateLimiter {
     /// may now name any model, so it is refused like any other request whose
     /// model budget cannot be established (`PR6847-SOL-3`); the gateway
     /// rejection releases the admitted reservation.
-    async fn reattribute_final_model(&self, ctx: &mut RequestContext, body: &[u8]) -> PluginResult {
-        let Some(json) = std::str::from_utf8(body).ok().and_then(parse_request_json) else {
-            if json_body_start(body).is_some() {
-                return self.reject_unknown_model(false);
-            }
-            return PluginResult::Continue;
+    async fn reattribute_final_model(
+        &self,
+        ctx: &mut RequestContext,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> PluginResult {
+        let class = self.classify_body_bytes(ctx, body, content_type);
+        let (estimate, prompt_estimate, final_model) = match class {
+            RequestClass::Ai {
+                estimate,
+                prompt_estimate,
+                budget_model,
+            } => (estimate, prompt_estimate, budget_model),
+            RequestClass::Uninspectable => return self.reject_unknown_model(false),
+            RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
-        if !json_looks_like_ai_request(&json, self.cohere_native_request(ctx)) {
-            return PluginResult::Continue;
-        }
-        let final_model = self.matched_budget_model(&json);
         if final_model.as_deref() == self.budget_model(ctx) {
             return PluginResult::Continue;
         }
-        let estimate = self.estimate_request_tokens_from_json(&json);
-        // Release the parsed document before the backend round trips.
-        drop(json);
 
         let reserved_tokens = self.reserved_tokens(ctx);
         if reserved_tokens > 0 {
@@ -1837,6 +1926,7 @@ impl AiRateLimiter {
                 .await;
         }
         ctx.metadata.remove(&self.keys.reserved_tokens);
+        ctx.metadata.remove(&self.keys.reserved_prompt_tokens);
         ctx.metadata.remove(&self.keys.reservation_id);
         ctx.metadata.remove(&self.keys.reserved_window_index);
         // The telemetry staged by `before_proxy` describes the abandoned
@@ -1862,6 +1952,7 @@ impl AiRateLimiter {
             Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         self.record_admission(ctx, &outcome, estimate);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -2121,6 +2212,11 @@ impl AiRateLimiter {
 
     /// Bounded, budget-charged plaintext view of a buffered response body.
     ///
+    /// `coding` is what the bytes really carry
+    /// ([`super::response_representation::pre_transport_body_coding`]), not the
+    /// live header field: a co-located `compression` plugin has already announced
+    /// a coding it applies later.
+    ///
     /// Returns the body untouched when no content coding was applied, an owned
     /// plaintext buffer when one was, and a fixed unmetered reason when the
     /// representation cannot be reduced safely. A refusal never falls back to
@@ -2136,13 +2232,13 @@ impl AiRateLimiter {
     /// ordinary traffic on a shared proxy never pays for a decode.
     fn decoded_inspection_body<'a>(
         &self,
-        response_headers: &HashMap<String, String>,
+        coding: Option<&str>,
         body: &'a [u8],
     ) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
-        let Some(header) = response_headers.get("content-encoding") else {
+        let Some(coding) = coding else {
             return Ok(std::borrow::Cow::Borrowed(body));
         };
-        let Ok(codings) = parse_content_codings(header) else {
+        let Ok(codings) = parse_content_codings(coding) else {
             return Err("undecodable_content_encoding");
         };
         if codings.iter().all(|coding| coding == "identity") {
@@ -2176,60 +2272,105 @@ impl AiRateLimiter {
         }
     }
 
-    fn extract_token_count(&self, ctx: &RequestContext, body: &[u8]) -> Option<u64> {
-        let json: Value = serde_json::from_slice(body).ok()?;
-        let provider = match self.configured_provider {
-            Some(provider) => Some(provider),
-            None => detect_response_provider(&json),
-        };
-        if let Some(provider) = provider {
-            let usage = extract_response_usage(&json, provider);
-            let tokens = self.reconciliation_tokens(
-                ctx,
-                usage.total_for_mode(&self.count_mode),
-                usage.is_complete_for_mode(&self.count_mode),
-            );
-            if tokens.is_some() {
-                return tokens;
+    /// Usage of a collected response body.
+    ///
+    /// A body in a stream framing goes through the SAME extractor the streaming
+    /// inspector runs, so a provider event is interpreted identically whether
+    /// the response was streamed past the gateway or collected first. An event
+    /// stream only gets here when another plugin pinned it onto the buffered
+    /// path. A JSON body is one document or one array of stream frames, and one
+    /// that is neither is read as newline-delimited records.
+    fn collected_usage(
+        &self,
+        stream_format: Option<UsageStreamFormat>,
+        body: &[u8],
+    ) -> UsageAccumulator {
+        if let Some(format) = stream_format {
+            return extract_collected_usage(format, body, self.configured_provider);
+        }
+        let mut usage = UsageAccumulator::default();
+        match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Array(items)) => {
+                usage.apply_json_array(&items, self.configured_provider);
+            }
+            Ok(document) => {
+                usage.apply_document(&document, self.configured_provider);
+                if !usage.observed()
+                    && matches!(self.configured_provider, None | Some(AiProvider::Cohere))
+                    && let Some(input_tokens) = cohere_embed_billed_input_tokens(&document)
+                {
+                    // An embedding generates no output, so its billed input is
+                    // the complete count in every mode.
+                    usage.record(&AiTokenUsage {
+                        prompt_tokens: Some(input_tokens),
+                        completion_tokens: Some(0),
+                        total_tokens: Some(input_tokens),
+                        provider: Some(AiProvider::Cohere),
+                        ..AiTokenUsage::default()
+                    });
+                }
+            }
+            Err(_) => {
+                return extract_collected_usage(
+                    UsageStreamFormat::JsonRecords,
+                    body,
+                    self.configured_provider,
+                );
             }
         }
-        if matches!(self.configured_provider, None | Some(AiProvider::Cohere))
-            && let Some(input_tokens) = cohere_embed_billed_input_tokens(&json)
-        {
-            // An embedding generates no output, so its billed input is the
-            // complete count in every mode.
-            let tokens = match self.count_mode.as_str() {
-                "completion_tokens" => 0,
-                _ => input_tokens,
-            };
-            return self.reconciliation_tokens(ctx, Some(tokens), true);
-        }
-        None
+        usage
     }
 
-    /// Buffered-SSE usage extraction.
-    ///
-    /// Runs the SAME [`UsageStreamExtractor`] the streaming inspector uses, so
-    /// a provider event is interpreted identically whether the response was
-    /// streamed past the gateway or collected first. Sharing the extractor —
-    /// rather than repeating a per-line loop here — is what keeps the two
-    /// halves from disagreeing about event assembly: an SSE event may carry
-    /// several `data:` fields whose values the standard joins with newlines
-    /// before dispatch, and parsing each field on its own silently discarded a
-    /// legal usage document split across two of them
-    /// (`GHSA-pqjf-4jcj-34rp`). Only reachable when some other plugin pinned an
-    /// event stream onto the buffered path; this limiter no longer does
-    /// (GHSA-q2r2-6r7h-f69x).
-    fn extract_token_count_from_sse(&self, ctx: &RequestContext, body: &[u8]) -> Option<u64> {
-        let mut extractor =
-            UsageStreamExtractor::new(UsageStreamFormat::Sse, self.configured_provider);
-        extractor.push(body);
-        extractor.finish();
+    /// The charge the provider's own counters support, before any estimate.
+    fn reported_tokens(&self, ctx: &RequestContext, usage: &UsageAccumulator) -> Option<u64> {
         self.reconciliation_tokens(
             ctx,
-            extractor.usage().total_for_mode(&self.count_mode),
-            extractor.usage().is_complete_for_mode(&self.count_mode),
+            usage.total_for_mode(&self.count_mode),
+            usage.is_complete_for_mode(&self.count_mode),
         )
+    }
+
+    /// Raise a charge to cover output the provider delivered but no usage
+    /// report counted: a stream the client left before its terminal event, or a
+    /// response that carries usage only on request.
+    ///
+    /// The reservation alone does not cover it: it holds an output share only
+    /// when the request set an output cap, so in `completion_tokens` mode it can
+    /// be nothing at all. `None` still means "apply `on_unmetered_response`",
+    /// which keeps a reservation that already covers the delivered output.
+    /// `warn` charges reported usage only.
+    fn cover_unreported_output(
+        &self,
+        ctx: &mut RequestContext,
+        charge: Option<u64>,
+        usage: &UsageAccumulator,
+        detail: &str,
+    ) -> Option<u64> {
+        if self.on_unmetered_response == OnUnmeteredResponse::Warn || !self.request_was_ai_call(ctx)
+        {
+            return charge;
+        }
+        let already_charged = charge.unwrap_or_else(|| self.reserved_tokens(ctx));
+        let Some(estimate) = usage
+            .estimate_for_mode(&self.count_mode, self.reserved_prompt_tokens(ctx))
+            .filter(|estimate| *estimate > already_charged)
+        else {
+            return charge;
+        };
+        ctx.metadata.insert(
+            self.keys.unmetered_action.clone(),
+            self.on_unmetered_response.as_str().to_string(),
+        );
+        warn_sampled!(
+            limiter_instance = self.instance_id,
+            provider = %self.provider,
+            count_mode = %self.count_mode,
+            reserved_tokens = self.reserved_tokens(ctx),
+            estimated_tokens = estimate,
+            detail = %detail,
+            "ai_rate_limiter: response delivered output its token usage does not cover; charging an estimate of the delivered output"
+        );
+        Some(estimate)
     }
 
     /// Whether the buffered `on_unmetered_response` path would answer a
@@ -2526,27 +2667,22 @@ fn parse_request_json(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text).ok()
 }
 
-/// First significant byte of a request body (after a UTF-8 BOM and ASCII
-/// whitespace), or `None` for a blank body.
-fn json_body_start(body: &[u8]) -> Option<u8> {
-    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    body.iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
+/// Whether a request label declares a JSON document. A framed gRPC / gRPC-Web
+/// label never does: its `+json` suffix describes the messages inside the
+/// frames, so a body under it is sniffed like one under any other label.
+fn declares_json_request(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|content_type| {
+        is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
+    })
 }
 
-/// Scope of a `POST` body that does not parse, from its first significant
-/// byte: blank is non-AI; a body that begins like a JSON object — whatever its
-/// label — or any non-blank JSON-labelled body is an uninspectable AI
-/// candidate; anything else (prose, binary, a gRPC-Web frame's flag byte) is
-/// non-AI.
-fn unparseable_body_class(first: Option<u8>, json_label: bool) -> RequestClass {
-    match first {
-        None => RequestClass::NonAi,
-        Some(b'{') => RequestClass::Uninspectable,
-        Some(_) if json_label => RequestClass::Uninspectable,
-        Some(_) => RequestClass::NonAi,
-    }
+/// Whether a request body holds nothing but ASCII whitespace after an optional
+/// UTF-8 byte-order mark.
+fn is_blank_body(body: &[u8]) -> bool {
+    body.strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(body)
+        .iter()
+        .all(u8::is_ascii_whitespace)
 }
 
 /// Cheap in-process digest of a request body, used only to tell whether the
@@ -2618,10 +2754,12 @@ fn budget_overrides_fingerprint(overrides: &HashMap<String, u64>) -> String {
 
 /// How one instance classified a request for its token budget.
 enum RequestClass {
-    /// A parsed LLM request: its pre-dispatch estimate and, when a
-    /// `model_limits` entry names its model, the model whose budget it charges.
+    /// A parsed LLM request: its pre-dispatch estimate, the part of it that
+    /// stands for the prompt, and, when a `model_limits` entry names its model,
+    /// the model whose budget it charges.
     Ai {
         estimate: u64,
+        prompt_estimate: u64,
         budget_model: Option<String>,
     },
     /// A request that may be an AI call but cannot be inspected (still
@@ -2670,31 +2808,17 @@ fn is_framed_grpc_content_type(content_type: &str) -> bool {
         || crate::plugins::grpc_web::is_grpc_web_content_type(content_type)
 }
 
-fn estimate_prompt_tokens(json: &Value) -> u64 {
-    prompt_character_count(json).div_ceil(4)
+/// Whether a response of this media type is one JSON document, whose usage can
+/// only be read from the collected body. A JSON record stream is not, although
+/// `application/stream+json` carries the `+json` suffix.
+fn is_usage_document_content_type(content_type: &str) -> bool {
+    is_json_content_type(content_type)
+        && !is_framed_grpc_content_type(content_type)
+        && UsageStreamFormat::from_content_type(content_type).is_none()
 }
 
-/// Estimate units (quarter tokens) for one billed string.
-///
-/// `chars / 4` is only conservative for ASCII prose. Current BPE tokenizers
-/// spend roughly one token per CJK, kana, Hangul, Indic, or emoji scalar and
-/// one per two Cyrillic/Greek/Arabic/Hebrew scalars, so a `chars / 4` estimate
-/// under-reserved those prompts three- to eight-fold
-/// (`ai_rate_limiter-MUSE-6`). Weighting each scalar by its UTF-8 width — one
-/// unit for ASCII, two for a two-byte scalar, a full token (four units) for a
-/// three- or four-byte scalar — keeps ASCII exactly as before and errs high,
-/// never low, for everything else.
-fn text_estimate_units(text: &str) -> u64 {
-    if text.is_ascii() {
-        return text.len() as u64;
-    }
-    text.chars().fold(0_u64, |units, scalar| {
-        units.saturating_add(match scalar.len_utf8() {
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        })
-    })
+fn estimate_prompt_tokens(json: &Value) -> u64 {
+    prompt_character_count(json).div_ceil(4)
 }
 
 /// Recognized image / audio / file content parts in the request, the same
@@ -3328,14 +3452,15 @@ impl Plugin for AiRateLimiter {
     }
 
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
-        // This plugin cannot decode a compressed body itself. Withdraw its own
-        // buffering vote: a co-located `compression` plugin that supports the
-        // coding requests the pre-`before_proxy` buffer, normalizes it, and
-        // refreshes the plaintext view this limiter then reserves from. Without
-        // such a decoder the body stays encoded and takes the reconcile-only,
-        // fail-closed candidate path. Avoid buffering bytes this plugin cannot
-        // interpret merely to discover that they are encoded.
-        if has_non_identity_content_encoding(&ctx.headers) {
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        // A JSON-labelled coded body needs no buffer. A co-located
+        // `compression` plugin that supports the coding requests the
+        // pre-`before_proxy` buffer itself, normalizes the body, and refreshes
+        // the plaintext view this limiter then reserves from. Without such a
+        // decoder the label alone makes the request a reconcile-only,
+        // fail-closed candidate. Avoid buffering bytes merely to discover that
+        // they are encoded.
+        if has_non_identity_content_encoding(&ctx.headers) && declares_json_request(content_type) {
             return false;
         }
         // Every other `POST` is buffered, whatever its `Content-Type`: the label
@@ -3343,13 +3468,30 @@ impl Plugin for AiRateLimiter {
         // `text/plain`, with no label, or as `application/grpc-web+json` just
         // like `application/json` (`ai_rate_limiter-MUSE-3`). `before_proxy`
         // then classifies by the body itself; a genuine gRPC-Web frame never
-        // parses as JSON and stays out of scope. Native gRPC never reaches the
+        // parses as JSON and stays out of scope. A coded body among them is
+        // classified from the plaintext the representation gate decodes (see
+        // `enforces_final_request_body_policy`). Native gRPC never reaches the
         // HTTP view (see `supported_protocols`), and its streams are not
         // buffered here regardless.
+        ctx.method == "POST" && !json_sniff::is_native_grpc_label(content_type)
+    }
+
+    /// Claim a content-coded `POST` that `before_proxy` did not admit, so the
+    /// shared representation gate decodes it before the final hook classifies
+    /// it, or refuses it when it cannot. Under a JSON label the request is
+    /// already an admitted candidate and is not claimed. Under any other label
+    /// only the plaintext can tell an AI call from an ordinary upload.
+    fn enforces_final_request_body_policy(
+        &self,
+        ctx: &RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> bool {
         ctx.method == "POST"
-            && !ctx.headers.get("content-type").is_some_and(|content_type| {
-                crate::proxy::backend_dispatch::is_native_grpc_content_type(content_type.as_bytes())
-            })
+            && !body.is_empty()
+            && has_non_identity_content_encoding(headers)
+            && !json_sniff::is_native_grpc_label(headers.get("content-type").map(String::as_str))
+            && !self.response_accounting_candidate(ctx)
     }
 
     fn needs_final_request_body_context(&self) -> bool {
@@ -3394,8 +3536,9 @@ impl Plugin for AiRateLimiter {
     ///
     /// Everything else is released to the streaming path and resolved without a
     /// buffer:
-    ///   * event streams (SSE) and AWS Bedrock event-stream framing are metered
-    ///     incrementally by [`Self::response_stream_inspector`];
+    ///   * event streams (SSE), AWS Bedrock event-stream framing, and JSON record
+    ///     streams are metered incrementally by
+    ///     [`Self::response_stream_inspector`];
     ///   * a non-2xx response only needs its reservation released, which is a
     ///     status-only decision `after_proxy` already made;
     ///   * framed gRPC-Web and other non-JSON media carry no usage document this
@@ -3416,9 +3559,7 @@ impl Plugin for AiRateLimiter {
         if !(200..300).contains(&response_status) {
             return false;
         }
-        content_type.is_some_and(|content_type| {
-            is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
-        })
+        content_type.is_some_and(is_usage_document_content_type)
     }
 
     /// A retry-eligible response may still be released to the streaming path.
@@ -3472,8 +3613,7 @@ impl Plugin for AiRateLimiter {
         response_headers
             .get("content-type")
             .is_some_and(|content_type| {
-                is_event_stream_content_type(content_type)
-                    || is_aws_event_stream_content_type(content_type)
+                UsageStreamFormat::from_content_type(content_type).is_some()
             })
     }
 
@@ -3506,13 +3646,16 @@ impl Plugin for AiRateLimiter {
         //   Case B — the body stays compressed end to end (no co-located
         //     decompression, or an encoding `compression` does not support):
         //     `content-encoding` is still present and the body is never
-        //     inspectable, so fail closed — mark a POST JSON body as an AI
-        //     candidate so the unmetered policy still applies, leaving
-        //     GET/empty/non-JSON traffic exempt.
+        //     inspectable here, so fail closed — mark a POST JSON body as an
+        //     AI candidate so the unmetered policy still applies. A `POST` under
+        //     any other label may still be an AI call: the final request-body
+        //     hook classifies it from the plaintext the representation gate
+        //     decodes. A `GET` stays exempt.
         //   Case C — uncompressed: classify the staged body itself, whatever
         //     its label (see `classify_staged_body`): a parseable LLM-shaped
-        //     body is an AI call, an unparseable JSON-looking `POST` is an
-        //     uninspectable candidate, and everything else is out of scope.
+        //     body is an AI call, a `POST` that may be JSON but cannot be read
+        //     is an uninspectable candidate, and everything else is out of
+        //     scope.
         //
         // Read headers from the `headers` parameter, not `ctx.headers`: when no
         // plugin advertises `modifies_request_headers()` the handler `mem::take`s
@@ -3524,9 +3667,7 @@ impl Plugin for AiRateLimiter {
         // only if its staged body is in fact a bare LLM JSON document.
         let content_type = headers.get("content-type").map(String::as_str);
         let is_post = ctx.method == "POST";
-        let framed_label = content_type.is_some_and(is_framed_grpc_content_type);
-        let json_label = !framed_label && content_type.is_some_and(is_json_content_type);
-        let is_post_json = is_post && json_label;
+        let is_post_json = is_post && declares_json_request(content_type);
         let still_compressed = has_non_identity_content_encoding(headers);
         // Detect the decompressed-by-`compression` (Case A) path from the
         // compression-owned metadata, NOT a client-settable header. See
@@ -3536,7 +3677,8 @@ impl Plugin for AiRateLimiter {
                 .metadata
                 .contains_key(COMPRESSION_REQUEST_ENCODING_METADATA_KEY);
         let class = if still_compressed {
-            // Case B: uninspectable compressed body — fail closed for POST JSON.
+            // Case B: uninspectable compressed body — fail closed for POST
+            // JSON, and leave the rest to the final request-body hook.
             if is_post_json {
                 RequestClass::Uninspectable
             } else {
@@ -3545,11 +3687,11 @@ impl Plugin for AiRateLimiter {
         } else if decompressed_by_compression && is_post_json {
             // Case A: classify the refreshed plaintext, or defer the rare
             // fallback without a parseable text view to the final-body hook.
-            self.classify_staged_json(ctx)
+            self.classify_staged_json(ctx, content_type)
                 .unwrap_or(RequestClass::Deferred)
         } else {
             // Case C: uncompressed — classify the buffered inbound body.
-            self.classify_staged_body(ctx, is_post, json_label)
+            self.classify_staged_body(ctx, is_post, content_type)
         };
 
         // Out-of-scope traffic — a `GET`, a framed gRPC-Web call, a parsed
@@ -3653,9 +3795,13 @@ impl Plugin for AiRateLimiter {
             );
             return PluginResult::Continue;
         }
-        let reserved_tokens = match &class {
-            RequestClass::Ai { estimate, .. } => *estimate,
-            _ => 0,
+        let (reserved_tokens, prompt_estimate) = match &class {
+            RequestClass::Ai {
+                estimate,
+                prompt_estimate,
+                ..
+            } => (*estimate, *prompt_estimate),
+            _ => (0, 0),
         };
         let key = self.budget_key(ctx);
         let limit = self.effective_limit(ctx);
@@ -3695,6 +3841,7 @@ impl Plugin for AiRateLimiter {
         }
 
         self.record_admission(ctx, &outcome, reserved_tokens);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -3847,9 +3994,9 @@ impl Plugin for AiRateLimiter {
         // headers are committed. Streams backed by a non-zero reservation keep
         // their incremental, bounded accounting path.
         let response_content_type = response_headers.get("content-type").map(String::as_str);
-        let response_will_stream = !response_content_type.is_some_and(|content_type| {
-            is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
-        });
+        let response_will_stream =
+            !response_content_type.is_some_and(is_usage_document_content_type);
+        let stream_format = response_content_type.and_then(UsageStreamFormat::from_content_type);
         // Last hook that sees the response header map before a streamed body
         // commits. The stream-inspector factory is handed only the content
         // TYPE, and the incremental parsers understand SSE / AWS event-stream
@@ -3861,12 +4008,23 @@ impl Plugin for AiRateLimiter {
             ctx.metadata
                 .insert(self.keys.encoded_stream.clone(), "true".to_string());
         }
+        // `charge_estimate` needs something to charge. A usage-less stream is
+        // normally charged for the output it delivered, but a model stream that
+        // is content-coded, or that starts while every accounting slot is taken,
+        // is never read, so without a reservation it would cost nothing.
+        let stream_cannot_be_charged = self.unmetered_policy_would_reject(ctx)
+            || (self.on_unmetered_response == OnUnmeteredResponse::ChargeEstimate
+                && stream_format.is_some()
+                && (ctx
+                    .metadata
+                    .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
+                    || StreamAccountingPermit::exhausted()));
         if !in_rejection_context
             && (200..300).contains(&response_status)
             && response_will_stream
             && self.request_was_ai_call(ctx)
             && self.reserved_tokens(ctx) == 0
-            && self.unmetered_policy_would_reject(ctx)
+            && stream_cannot_be_charged
         {
             ctx.metadata.insert(
                 self.keys.unmetered_action.clone(),
@@ -3947,11 +4105,12 @@ impl Plugin for AiRateLimiter {
     /// (GHSA-rxj9-f483-g53f): Gemini SSE `usageMetadata`, AWS Bedrock
     /// `application/vnd.amazon.eventstream` framing, and TGI
     /// `details.generated_tokens`, alongside the existing OpenAI, Anthropic, and
-    /// Cohere signals.
+    /// Cohere signals. [`UsageStreamFormat::from_content_type`] lists the
+    /// framings.
     ///
     /// Bytes are forwarded unchanged and never held, so SSE delivery latency is
     /// unaffected. Retention per stream is one bounded parser carry plus a
-    /// four-scalar accumulator, and the process-wide inspector count is capped
+    /// small fixed-size accumulator, and the process-wide inspector count is capped
     /// by [`MAX_CONCURRENT_STREAM_ACCOUNTING`]; over that cap no inspector is
     /// attached and the response resolves through `on_unmetered_response`,
     /// which is fail-closed by default.
@@ -3980,14 +4139,7 @@ impl Plugin for AiRateLimiter {
         if is_framed_grpc_content_type(content_type) {
             return None;
         }
-        let format = if is_event_stream_content_type(content_type) {
-            UsageStreamFormat::Sse
-        } else if is_aws_event_stream_content_type(content_type) {
-            UsageStreamFormat::AwsEventStream
-        } else {
-            return None;
-        };
-
+        let format = UsageStreamFormat::from_content_type(content_type)?;
         let handoff = ctx.response_stream_handoff()?;
         let Some(permit) = StreamAccountingPermit::acquire() else {
             // Aggregate accounting state is saturated. Forward the stream
@@ -4050,19 +4202,20 @@ impl Plugin for AiRateLimiter {
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
                 if usage.observed() {
+                    let detail = "stream_usage";
+                    let reported = self.reported_tokens(ctx, &usage);
                     (
-                        self.reconciliation_tokens(
-                            ctx,
-                            usage.total_for_mode(&self.count_mode),
-                            usage.is_complete_for_mode(&self.count_mode),
-                        ),
-                        "stream_usage",
+                        self.cover_unreported_output(ctx, reported, &usage, detail),
+                        detail,
                     )
                 } else {
-                    (
-                        self.read_tokens_from_metadata(&ctx.metadata),
-                        "stream_without_usage",
-                    )
+                    let detail = "stream_without_usage";
+                    // Usage a co-located plugin published is the provider's own
+                    // count, so it needs no estimate beside it.
+                    let tokens = self
+                        .read_tokens_from_metadata(&ctx.metadata)
+                        .or_else(|| self.cover_unreported_output(ctx, None, &usage, detail));
+                    (tokens, detail)
                 }
             }
             // No inspector ran: a non-meterable streamed representation, or the
@@ -4177,7 +4330,8 @@ impl Plugin for AiRateLimiter {
 
         let metadata_tokens = self.read_tokens_from_metadata(&ctx.metadata);
         let mut unmetered_detail = "metadata_without_usage";
-        let tokens = metadata_tokens.or_else(|| {
+        let mut collected_usage = None;
+        let mut tokens = metadata_tokens.or_else(|| {
             if body.is_empty() {
                 unmetered_detail = "empty_body";
                 return None;
@@ -4196,13 +4350,12 @@ impl Plugin for AiRateLimiter {
                 return None;
             }
 
-            let is_sse = is_event_stream_content_type(content_type);
-            // A Bedrock event stream normally reaches the incremental
-            // inspector; it can still land here when an unrelated plugin pins
-            // the response onto the buffered path. Decode it with the same
-            // bounded framing parser so both paths charge identically.
-            let is_aws_event_stream = is_aws_event_stream_content_type(content_type);
-            if !is_sse && !is_aws_event_stream && !is_json_content_type(content_type) {
+            // A model stream normally reaches the incremental inspector; it can
+            // still land here when an unrelated plugin pins the response onto
+            // the buffered path. Decode it with the same bounded framing parser
+            // so both paths charge identically.
+            let stream_format = UsageStreamFormat::from_content_type(content_type);
+            if stream_format.is_none() && !is_json_content_type(content_type) {
                 unmetered_detail = "unsupported_content_type";
                 return None;
             }
@@ -4217,38 +4370,33 @@ impl Plugin for AiRateLimiter {
             // working set is reserved against the shared retained-response
             // budget BEFORE it is allocated, so the fix cannot become an
             // uncharged decompression path.
-            let decoded = match self.decoded_inspection_body(response_headers, body) {
+            let coding =
+                super::response_representation::pre_transport_body_coding(ctx, response_headers);
+            let decoded = match self.decoded_inspection_body(coding, body) {
                 Ok(decoded) => decoded,
                 Err(detail) => {
                     unmetered_detail = detail;
                     return None;
                 }
             };
-            let inspected: &[u8] = &decoded;
-
-            if is_sse {
-                unmetered_detail = "sse_without_usage";
-                return self.extract_token_count_from_sse(ctx, inspected);
-            }
-
-            if is_aws_event_stream {
-                unmetered_detail = "event_stream_without_usage";
-                let mut extractor = UsageStreamExtractor::new(
-                    UsageStreamFormat::AwsEventStream,
-                    self.configured_provider,
-                );
-                extractor.push(inspected);
-                extractor.finish();
-                return self.reconciliation_tokens(
-                    ctx,
-                    extractor.usage().total_for_mode(&self.count_mode),
-                    extractor.usage().is_complete_for_mode(&self.count_mode),
-                );
-            }
-
-            unmetered_detail = "json_without_usage";
-            self.extract_token_count(ctx, inspected)
+            unmetered_detail = match stream_format {
+                Some(UsageStreamFormat::Sse) => "sse_without_usage",
+                Some(UsageStreamFormat::AwsEventStream) => "event_stream_without_usage",
+                Some(UsageStreamFormat::JsonRecords) => "json_records_without_usage",
+                None => "json_without_usage",
+            };
+            let usage = self.collected_usage(stream_format, &decoded);
+            let reported = self.reported_tokens(ctx, &usage);
+            collected_usage = Some(usage);
+            reported
         });
+        // A response that reported no usage at all can still be refused here,
+        // so an estimate must not stand in for the refusal the policy asks for.
+        if let Some(usage) = &collected_usage
+            && (tokens.is_some() || !self.unmetered_policy_would_reject(ctx))
+        {
+            tokens = self.cover_unreported_output(ctx, tokens, usage, unmetered_detail);
+        }
 
         let result = self
             .reconcile_usage(ctx, response_status, tokens, unmetered_detail)
@@ -4297,10 +4445,14 @@ impl StreamAccountingPermit {
         }
     }
 
-    /// Live inspector count. Test/diagnostic accessor.
-    #[allow(dead_code)] // used only by tests/
+    /// Live inspector count.
     fn active() -> usize {
         ACTIVE_STREAM_ACCOUNTING.load(Ordering::Relaxed)
+    }
+
+    /// Whether a stream starting now would get no slot.
+    fn exhausted() -> bool {
+        Self::active() >= MAX_CONCURRENT_STREAM_ACCOUNTING
     }
 }
 

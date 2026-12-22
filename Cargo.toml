@@ -90,13 +90,20 @@ hyper = { version = "=1.10.0", features = ["full"] }
 # from the frontends' auto builder. Dropping the vendored copy fails the build
 # here instead of silently losing the bound.
 hyper-util = { version = "0.1", features = ["full", "ferrum-h2-response-write-timeout"] }
-# ACME wraps hyper-rustls around Ferrum's policy-aware connector so the
-# original hostname remains the SNI/certificate identity while only screened
-# resolved addresses are dialed.
+# The Kubernetes client is assembled from the same connector parts kube-client
+# uses (hyper-rustls, hyper-timeout, tower-http's tracing layer), because
+# kube-client's own builder accepts no TLS configuration and Ferrum turns session
+# reuse off (`k8s_controller::build_kube_client_from_config`). All three are
+# already in the graph through kube-client; keep them on its version lines.
+# ACME (`acme` feature) also wraps hyper-rustls around Ferrum's policy-aware
+# connector, so the original hostname remains the SNI/certificate identity while
+# only screened resolved addresses are dialed.
 # The crypto backend is NOT selected here: it comes from the mutually exclusive
 # `crypto-ring` / `fips` features below, so a nominal FIPS build cannot leave
-# `hyper-rustls/ring` in control of ACME's TLS.
-hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "native-tokio", "tls12", "rustls-platform-verifier"], optional = true }
+# `hyper-rustls/ring` in control of either client's TLS.
+hyper-rustls = { version = "0.27.9", default-features = false, features = ["http1", "http2", "native-tokio", "tls12", "rustls-platform-verifier"] }
+hyper-timeout = "0.5.2"
+tower-http = { version = "0.7", default-features = false, features = ["trace"] }
 h2 = "0.4"
 http-body = "1"
 http-body-util = "0.1"
@@ -134,6 +141,10 @@ aws-lc-rs = { version = "1.16", default-features = false, features = ["alloc", "
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 webpki-roots = "1.0"
+# The verifier reqwest already installs when no CA bundle is configured. Plugin
+# HTTP clients build it themselves so the rustls config around it can bound
+# session reuse by the server certificate (`tls::client_sessions`).
+rustls-platform-verifier = "0.7"
 zeroize = "1"
 
 # Serialization
@@ -224,7 +235,11 @@ futures-util = "0.3"
 # default features (`log`, `platform-verifier`, `runtime-tokio`, `bloom`) are
 # re-enabled explicitly; the provider arm comes from `crypto-ring` / `fips`.
 quinn = { version = "0.11.9", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
-h3 = "0.0.9"
+# The feature only makes more of the same h3 code public. The backend pool needs
+# `ConnectionState::is_closing`, the one way to learn that a peer sent GOAWAY
+# before a request is tried on the connection. h3 is vendored, so the feature's
+# API is pinned with it.
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.12"
 
 # Time/date (timestamps use `time` through `src/time_compat.rs`; issue #7419)
@@ -363,6 +378,12 @@ opentelemetry_sdk = { version = "0.32.1", default-features = false, optional = t
 # resolve a second copy and constrain nothing (issue #6755). Move it together
 # with the SDK crates; the dependency-chain check requires one copy.
 aws-smithy-json = { version = "0.65.0", optional = true }
+# Already in the graph through `aws-config`; named directly only to give the
+# default credential chain an HTTPS client that does not reuse TLS sessions
+# (`plugins::utils::aws_refreshing_credentials`). Same connector and crypto arm as
+# the SDK's own default client. Move both together with the SDK crates.
+aws-smithy-http-client = { version = "1.5", default-features = false, features = ["rustls-aws-lc"], optional = true }
+aws-smithy-runtime-api = { version = "1.19", features = ["client"], optional = true }
 # Azure SDK 1.x trio: upgrade all three together (`azure_identity` and the
 # Key Vault client implement/consume `azure_core`'s `TokenCredential`, so a
 # mixed major line does not compile). 1.x refuses bearer auth over non-TLS
@@ -470,7 +491,7 @@ crypto-ring = [
     "rcgen/ring",
     "x509-parser/verify",
     "reqwest/__rustls-ring",
-    "hyper-rustls?/ring",
+    "hyper-rustls/ring",
     "instant-acme?/ring",
     "kube/ring",
     "mongodb/rustls-tls",
@@ -509,7 +530,7 @@ fips = [
     "rcgen/fips",
     "x509-parser/verify-aws",
     "reqwest/__rustls-aws-lc-rs",
-    "hyper-rustls?/fips",
+    "hyper-rustls/fips",
     "instant-acme?/fips",
     "kube/aws-lc-rs",
     "mongodb/rustls-tls-aws-lc",
@@ -524,11 +545,17 @@ fuzzing = []
 # get it on both crypto profiles while `cargo build --release` (release,
 # Docker and FIPS artifacts) never resolves dev-dependencies and leaves it off.
 test-support = []
-acme = ["dep:instant-acme", "dep:hyper-rustls"]
+acme = ["dep:instant-acme"]
 pkcs11 = ["dep:cryptoki"]
 cloud-secrets = ["secrets-vault", "secrets-aws", "secrets-gcp", "secrets-azure"]
 secrets-vault = ["dep:vaultrs", "dep:rustify"]
-secrets-aws = ["dep:aws-config", "dep:aws-sdk-secretsmanager", "dep:aws-smithy-json"]
+secrets-aws = [
+    "dep:aws-config",
+    "dep:aws-sdk-secretsmanager",
+    "dep:aws-smithy-http-client",
+    "dep:aws-smithy-json",
+    "dep:aws-smithy-runtime-api",
+]
 secrets-gcp = [
     "dep:google-cloud-secretmanager-v1",
     "dep:google-cloud-auth",
@@ -723,6 +750,8 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # off: non-WebRTC DTLS servers reject or drop an unsolicited `use_srtp` offer
 # (issue #7646). See
 # `docs/upstream-dimpl-patches/002-optional-use-srtp-offer/README.md`.
+# Patch 003 drops records the engine cannot use and keeps the session going. See
+# `docs/upstream-dimpl-patches/003-record-handling/README.md`.
 #
 # We also carry a vendored copy of h3-quinn 0.0.12 whose `RecvStream` owns its
 # `quinn::RecvStream` inline instead of moving it into a `ReusableBoxFuture` for

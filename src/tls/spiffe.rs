@@ -46,6 +46,7 @@ use tracing::{debug, warn};
 use crate::identity::spiffe::{SpiffeId, extract_spiffe_id_from_parsed};
 use crate::identity::{SvidBundle, TrustBundle, TrustBundleSet, TrustDomain};
 use crate::tls::CrlList;
+use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
 use crate::tls::crl_policy::{EnforcedCrlSet, SharedEnforcedCrlSet, enforced_crl_set};
 
 /// Errors raised by the SPIFFE TLS builders.
@@ -316,26 +317,24 @@ pub fn build_spiffe_outbound_config(
         return Err(SpiffeTlsError::NoSvid);
     }
     let provider = Arc::new(crate::fips::base_crypto_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    let builder = OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
         .map_err(|e| SpiffeTlsError::Rustls(e.to_string()))?;
 
     let verifier = SpiffeServerCertVerifier::new(
         bundle_slot.clone(),
         expected_peer,
         expected_trust_domain,
-        Arc::clone(&crls),
+        crls,
     );
     let resolver = SpiffeClientCertResolver::new(bundle_slot);
 
+    // Never resume: the verifier reads the live trust bundle and CRLs, so each
+    // connection must reach it. Pools build one config per dial, so nothing is
+    // lost.
     let mut cfg: ClientConfig = builder
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(verifier))
+        .with_server_verifier(Arc::new(verifier), SessionReuse::Never)
         .with_client_cert_resolver(Arc::new(resolver));
     cfg.alpn_protocols = alpn_protocols;
-    // Pools build one config per dial today; the shared CRL resumption policy
-    // keeps a reused config from skipping the CRL expiration check.
-    crate::tls::apply_crl_enforced_client_resumption(&mut cfg, &crls);
     Ok(Arc::new(cfg))
 }
 

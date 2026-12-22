@@ -13,6 +13,7 @@ mod granted_references;
 mod istio;
 mod istio_gateway;
 pub(crate) mod listenerset;
+mod mesh_admission;
 mod mesh_config;
 pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
@@ -1262,6 +1263,10 @@ pub(crate) struct K8sAccumulator {
     core: core::CoreState,
     explicit_workload_services: HashSet<K8sServiceKey>,
     explicit_service_entries: HashSet<K8sServiceKey>,
+    /// The WorkloadEntry behind each leading element of `mesh.workloads`:
+    /// entry `i` published workload `i`. Pod-derived workloads are appended
+    /// after them.
+    workload_entry_sources: Vec<K8sResourceKey>,
     pub(crate) gateway_api_conflict_losers: HashMap<K8sResourceKey, Vec<GatewayApiRouteConflict>>,
     /// The route table is port-aware: cross-kind proxies on distinct listeners
     /// keep separate `listen_port` identities and must not collapse across
@@ -1456,6 +1461,7 @@ impl K8sAccumulator {
             core: core::CoreState::default(),
             explicit_workload_services: HashSet::new(),
             explicit_service_entries: HashSet::new(),
+            workload_entry_sources: Vec::new(),
             gateway_api_conflict_losers: HashMap::new(),
             gateway_api_route_proxy_kinds: HashMap::new(),
             gateway_api_route_proxy_default_owners: HashMap::new(),
@@ -2827,6 +2833,16 @@ where
         return Err(first);
     }
 
+    // Refuse every object a mesh data plane would refuse, before arbitration:
+    // a data plane rejects its whole slice, so one such object would hold back
+    // every other object's configuration.
+    let mut mesh_refusals =
+        mesh_admission::refuse_data_plane_rejected_istio_objects(&mut acc).into_iter();
+    if let Some(first) = mesh_refusals.next() {
+        passes.further_refusals.extend(mesh_refusals);
+        return Err(first);
+    }
+
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
     // mesh-bound VirtualService binding and every Service-parent route.
     gateway_api::finalize_gamma_routes(&mut acc);
@@ -2869,6 +2885,9 @@ where
         return Err(first);
     }
 
+    // Every ServiceEntry is translated: list them in precedence order.
+    istio::order_service_entries_by_age(&mut acc, &included_objects);
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from
@@ -2876,10 +2895,21 @@ where
     // (`acc.mesh.workloads`); when pod discovery is off it still selects from
     // `WorkloadEntry`s.
     core::resolve_service_entry_workload_selectors(&mut acc);
+    let mut service_entry_refusals =
+        mesh_admission::refuse_data_plane_rejected_service_entries(&mut acc).into_iter();
+    if let Some(first) = service_entry_refusals.next() {
+        passes.further_refusals.extend(service_entry_refusals);
+        return Err(first);
+    }
+
+    // Every Service is collected: settle which two-label ServiceEntry hosts
+    // are Service names.
+    core::qualify_foreign_service_hosts(&mut acc);
 
     if acc.options.pod_discovery_enabled {
         core::finalize(&mut acc)?;
     }
+    mesh_admission::withhold_data_plane_rejected_workload_inventory(&mut acc);
 
     // Issue #7863: place the targets of every AuthorizationPolicy this pass
     // left out (the refused ones, when called from

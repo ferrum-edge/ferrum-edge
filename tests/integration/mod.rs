@@ -183,6 +183,9 @@ mod tcp_fast_path_l4_plugins_tests;
 mod tcp_frontend_tls_order_tests;
 mod transformer_runtime_overlay_generation_tests;
 mod udp_fault_injection_tests;
+// The name starts with the module above, so the same CI shard selects it.
+#[path = "udp_fault_injection/listener_warning_tests.rs"]
+mod udp_fault_injection_tests_listener_warnings;
 mod udp_hook_concurrency_tests;
 mod udp_placement_migration_tests;
 mod upstream_name_uniqueness_tests;

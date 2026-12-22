@@ -975,8 +975,9 @@ impl JwksAuth {
                 Arc::new(ArcSwap::from_pointee(None));
 
             let jwks_source = if let Some(ref jwks_json) = inline_jwks {
-                let store = JwksKeyStore::from_inline_jwks(jwks_json)
-                    .map_err(|error| format!("jwks_auth: `provider[{idx}].jwks`: {error}"))?;
+                let store =
+                    JwksKeyStore::from_inline_jwks_with_client(jwks_json, http_client.clone())
+                        .map_err(|error| format!("jwks_auth: `provider[{idx}].jwks`: {error}"))?;
                 jwks_store_slot.store(Arc::new(Some(Arc::new(store))));
                 JwksSource::Inline
             } else if let Some(ref uri) = jwks_uri {
@@ -2343,9 +2344,9 @@ impl super::Plugin for JwksAuth {
                 headers.retain(|name, _| {
                     let strip_current = (strip_authorization
                         && name.eq_ignore_ascii_case("authorization"))
-                        || strip_headers
-                            .iter()
-                            .any(|header| name.eq_ignore_ascii_case(header));
+                        || strip_headers.iter().any(|header| {
+                            crate::proxy::headers::field_names_equivalent_for_backends(name, header)
+                        });
                     !strip_current
                 });
             }

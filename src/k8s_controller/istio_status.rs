@@ -119,6 +119,7 @@ use crate::k8s_controller::status_budget::{
 use crate::k8s_controller::status_plan::{
     StatusPlanBudget, fair_work_window_iter, select_fair_work_window,
 };
+use crate::modes::mesh::dns_proxy::{DnsAudience, service_entry_dns_audience};
 
 const ISTIO_STATUS_PATCH_MAX_ATTEMPTS: usize = 5;
 const ISTIO_STATUS_PATCH_RETRY_BASE_MS: u64 = 10;
@@ -617,7 +618,7 @@ pub fn plan_istio_status_updates_budgeted(
             }
             "DestinationRule" => destination_rule_status(object, result),
             "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
-            "ServiceEntry" => service_entry_status(object, result),
+            "ServiceEntry" => service_entry_status(object, result, &options.cluster_domain),
             "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
@@ -1985,10 +1986,11 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 ///
 /// A wildcard `spec.hosts[]` element on a stream-family port is reported the
 /// same way (issue #4535): the stream materialization branch refuses a wildcard
-/// host unless the entry declares `resolution: STATIC` with a non-empty
-/// `endpoints[]`, because a raw stream has no request authority from which to
-/// concretize the dial target. HTTP-family `DNS`/`NONE` ports are exempt —
-/// dispatch replaces the wildcard target with the matching request authority. That detection
+/// host unless the entry declares `resolution: STATIC` or `DNS` with a
+/// non-empty `endpoints[]`, because a raw stream has no request authority from
+/// which to concretize the dial target. HTTP-family ports with no `endpoints[]`
+/// under `DNS`/`NONE` are exempt — dispatch replaces the wildcard target with
+/// the matching request authority. That detection
 /// routes through the SHARED `service_entry_spec_has_unresolvable_stream_wildcard_host`
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
@@ -1998,9 +2000,13 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
 /// an HTTP-family wildcard host under `resolution: STATIC` with no usable
 /// endpoint.
+///
+/// Hosts the mesh DNS proxy does not answer from this entry are reported the
+/// same way, through the proxy's own rule (`service_entry_dns_audience`).
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    cluster_domain: &str,
 ) -> (Value, Option<Value>) {
     let resolution = object
         .spec
@@ -2087,7 +2093,7 @@ fn service_entry_status(
 
     // A wildcard `spec.hosts[]` element is only materializable on the
     // stream-family branch when the operator declared concrete `endpoints[]`
-    // under `resolution: STATIC` — a raw stream has no request authority from
+    // under `resolution: STATIC` or `DNS` — a raw stream has no request authority from
     // which to concretize the dial target, so the materializer skips the host.
     // Report that through the SAME shared predicate, keeping
     // `FerrumAccepted=True` (the resource IS translated, just inert for that
@@ -2101,7 +2107,7 @@ fn service_entry_status(
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
              deferred (a stream-family wildcard host is only materializable with \
-             resolution: STATIC and a non-empty endpoints[]; a raw stream has no request \
+             resolution: STATIC or DNS and a non-empty endpoints[]; a raw stream has no request \
              authority from which to concretize the dial target)",
         );
     }
@@ -2132,8 +2138,39 @@ fn service_entry_status(
     if static_http_wildcard_refused {
         deferred.push(
             "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
-             and no usable endpoint — not materialized (STATIC never falls back to the \
-             route host or request authority)",
+             (or DNS with endpoints[]) and no usable endpoint — not materialized (declared \
+             endpoints never fall back to the route host or request authority)",
+        );
+    }
+
+    // Names in the cluster's own DNS domain belong to their namespace. Ask the
+    // mesh DNS proxy's own rule which hosts it leaves out, on the translated
+    // entry, where a Service's two-label name is already written out in full.
+    let root_namespace = result
+        .ok()
+        .and_then(|translation| translation.config.mesh.as_deref())
+        .map(|mesh| mesh.istio_root_namespace.as_str())
+        .unwrap_or_default();
+    let some_host_is_answered_for = |audience: DnsAudience| {
+        translated_entry.is_some_and(|entry| {
+            entry.hosts.iter().any(|host| {
+                service_entry_dns_audience(host, &entry.namespace, root_namespace, cluster_domain)
+                    == audience
+            })
+        })
+    };
+    if some_host_is_answered_for(DnsAudience::Nobody) {
+        deferred.push(
+            "spec.hosts[]: Service or pod name of another namespace, or cluster-domain name \
+             of no namespace — not answered by the mesh DNS proxy (only a ServiceEntry in \
+             the named namespace or in the mesh root namespace is)",
+        );
+    }
+    if some_host_is_answered_for(DnsAudience::OwnNamespace) {
+        deferred.push(
+            "spec.hosts[]: wildcard over a single label, which also covers Service names of \
+             another namespace — answered by the mesh DNS proxy only for workloads in this \
+             ServiceEntry's namespace",
         );
     }
 

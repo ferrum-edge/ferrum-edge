@@ -87,6 +87,25 @@
 //! preserved exactly across a rewrite (see
 //! `body_transform::apply_request_body_rules`).
 //!
+//! ## JSON bodies the rules cannot read
+//!
+//! A body rule states what the backend must or must not receive, so a JSON body
+//! the rules cannot be applied to is refused with `400`, never forwarded with
+//! its original bytes. That covers a `Content-Encoding` other than `identity`
+//! (configure `compression` with `decompress_request: true` ahead of the rules
+//! to accept coded uploads), a declared charset other than UTF-8, and bytes
+//! that do not parse as one UTF-8 JSON document. An upload with no
+//! `Content-Type` is held to the same rule when its bytes may be a JSON
+//! document (`json_sniff::may_be_json_document`); other untyped bytes, declared
+//! non-JSON types and genuine gRPC frames pass through unchanged.
+//!
+//! ## Members that differ from a rule only in letter case
+//!
+//! Rules match member names exactly, but many backends bind them ignoring case.
+//! A document with a member that a `remove`, `update` or `rename` rule misses
+//! only because of letter case is refused with the same `400`, unless a rule
+//! names that spelling too (see `body_transform`).
+//!
 //! ## Ambiguous JSON bodies (GHSA-pq95-952r-2x32)
 //!
 //! Body rules strip one optional leading UTF-8 BOM and screen the candidate
@@ -100,8 +119,7 @@
 //! and the same instance's `on_final_request_body_with_context` returns the
 //! rejection. Only an instance with enabled body rules screens;
 //! header/query-only instances never do, and a framed gRPC `+json` upload the
-//! client declared skips screening only when its bytes do not start like a
-//! JSON document.
+//! client declared skips screening only when its bytes are complete gRPC frames.
 //!
 //! ## Non-application signal
 //!
@@ -163,8 +181,12 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
-use super::utils::body_transform::{self, BodyRule, RequestBodyRulesOutcome};
+use super::grpc_web::{self, GrpcFramingRepresentation};
+use super::utils::body_transform::{self, BodyRule, BodyRulesSkipReason, RequestBodyRulesOutcome};
+use super::utils::json_sniff;
+use super::utils::mcp_jsonrpc::content_type_charset_is_utf8;
 use super::utils::query::OrderedQuery;
+use super::utils::route_header_transform::remove_other_header_spellings;
 use super::utils::transformer_gate;
 use super::{MetadataMap, Plugin, PluginResult, RequestContext};
 use crate::util::json_dup_keys::JsonScanMemo;
@@ -200,6 +222,11 @@ pub const BODY_SKIPPED_METADATA_KEY: &str = "request_transformer.body_skipped";
 const RULE_SKIPPED_TEMPLATE_UNRESOLVED: &str = "template_unresolved";
 const RULE_SKIPPED_TEMPLATE_INVALID_HEADER_VALUE: &str = "template_invalid_header_value";
 const BODY_SKIPPED_NON_JSON_CONTENT_TYPE: &str = "non_json_content_type";
+
+/// Fixed debug-log reasons for refusing a JSON body the rules cannot read.
+const BODY_REFUSED_CONTENT_CODING: &str = "content_coding";
+const BODY_REFUSED_CHARSET: &str = "charset";
+const BODY_REFUSED_NOT_ONE_JSON_DOCUMENT: &str = "not_one_json_document";
 
 /// Request fields whose value is computed over the request content. A body
 /// rewrite invalidates every one of them, and on several dispatch ladders the
@@ -1063,37 +1090,53 @@ impl RequestTransformer {
     /// Shared body pass for the context-free and context-aware hooks.
     ///
     /// `memo` is the request's duplicate-member screen memo when the caller has
-    /// a context; the context-free hook screens directly.
+    /// a context; the context-free hook screens directly. `wire_framing` is the
+    /// gRPC framing the client's own request declared, if any
+    /// ([`request_wire_grpc_framing`]).
     fn transform_body(
         &self,
         body: &[u8],
         content_type: Option<&str>,
+        headers: &HashMap<String, String>,
         memo: Option<&mut JsonScanMemo>,
-        wire_framed: bool,
+        wire_framing: Option<GrpcFramingRepresentation>,
     ) -> BodyPass {
         // The same immutable decision `before_proxy` used. A marker header and
         // its paired body removal therefore cannot straddle a gate flip.
-        if !self.rules_enabled {
+        if !self.rules_enabled || self.body_rules.is_empty() || body.is_empty() {
             return BodyPass::Unchanged;
         }
-        // Only transform JSON bodies. When Content-Type is absent, attempt
-        // JSON parse anyway — the body_transform helper short-circuits on
-        // parse failure, so the cost is one failed parse per non-JSON request.
+        // Only transform JSON bodies. An absent Content-Type is still a JSON
+        // candidate.
         if let Some(ct) = content_type
-            && !body_transform::is_json_content_type(ct)
+            && !body_transform::is_json_request_content_type(ct)
         {
             return BodyPass::Skipped(BODY_SKIPPED_NON_JSON_CONTENT_TYPE);
+        }
+        // The rules read plain UTF-8. A coded body, or one declared in another
+        // charset, is a different document to a backend that decodes it, even
+        // when these bytes happen to parse, so it is refused before parsing.
+        if headers.get("content-encoding").is_some_and(|encoding| {
+            crate::plugins::request_representation::requires_decode_judgment(encoding)
+        }) {
+            return BodyPass::Refused(BODY_REFUSED_CONTENT_CODING);
+        }
+        if content_type.is_some_and(|ct| !content_type_charset_is_utf8(ct)) {
+            return BodyPass::Refused(BODY_REFUSED_CHARSET);
         }
         // Framed gRPC / gRPC-Web `+json` carries length-prefixed frames, never
         // one JSON document, so it skips the duplicate-member screen (which
         // would otherwise hash or scan it) and keeps the parse-error outcome it
-        // always had (GHSA-pq95-952r-2x32). Neither a label nor the client's
-        // own declaration is proof of framing on its own, so the skip needs
-        // both: the client's wire `Content-Type` declared framed gRPC
-        // (`wire_framed`) AND the bytes do not even start like a JSON document.
-        // A bare JSON body under a framed label is screened and transformed.
-        if wire_framed && !body_looks_like_json_document(body) {
-            return BodyPass::Skipped(body_transform::BodyRulesSkipReason::ParseError.as_str());
+        // always had (GHSA-pq95-952r-2x32). A label is no proof of framing, so
+        // the skip needs both: the client's wire `Content-Type` declared framed
+        // gRPC AND the bytes are complete frames of that kind that do not also
+        // read as UTF-16 / UTF-32 JSON. Any other body under a framed label is
+        // held to the rules of a declared JSON body.
+        if wire_framing.is_some_and(|framing| {
+            grpc_web::bytes_are_complete_grpc_frames(body, framing)
+                && !json_sniff::may_be_wide_encoded_json_document(body)
+        }) {
+            return BodyPass::Skipped(BodyRulesSkipReason::ParseError.as_str());
         }
         let outcome = match memo {
             Some(memo) => {
@@ -1103,6 +1146,15 @@ impl RequestTransformer {
         };
         match outcome {
             RequestBodyRulesOutcome::Replaced(bytes) => BodyPass::Replaced(bytes),
+            // Backends accept documents this parser refuses (a `NaN`, trailing
+            // bytes, an invalid UTF-8 byte in a string), so an unreadable JSON
+            // body may still carry the field a rule removes. Untyped bytes that
+            // are not JSON-shaped at all are an ordinary upload.
+            RequestBodyRulesOutcome::Skipped(BodyRulesSkipReason::ParseError)
+                if content_type.is_some() || json_sniff::may_be_json_document(body) =>
+            {
+                BodyPass::Refused(BODY_REFUSED_NOT_ONE_JSON_DOCUMENT)
+            }
             RequestBodyRulesOutcome::Skipped(reason) => BodyPass::Skipped(reason.as_str()),
             RequestBodyRulesOutcome::Unchanged => BodyPass::Unchanged,
             RequestBodyRulesOutcome::Ambiguous(reason) => BodyPass::Refused(reason),
@@ -1110,52 +1162,47 @@ impl RequestTransformer {
     }
 }
 
-/// Whether `body` starts like a JSON document: after one optional UTF-8 BOM
-/// and leading JSON whitespace, the first byte can begin a JSON value
-/// (`{ [ " - 0-9 t f n`). A gRPC / gRPC-Web frame starts with its flag byte
-/// (binary) or base64 text, neither of which can.
-fn body_looks_like_json_document(body: &[u8]) -> bool {
-    body_transform::strip_utf8_bom(body)
-        .iter()
-        .copied()
-        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\n' | b'\r'))
-        .is_some_and(|byte| {
-            matches!(
-                byte,
-                b'{' | b'[' | b'"' | b'-' | b'0'..=b'9' | b't' | b'f' | b'n'
-            )
-        })
-}
-
-/// Whether the client's own request declared a framed gRPC / gRPC-Web media
-/// type: exactly one `Content-Type` field line in the immutable retained wire
-/// headers, and that value is a framed gRPC type. A context without retained
-/// wire headers, or with several `Content-Type` lines, proves nothing and keeps
-/// the body eligible for the JSON body rules. This alone never exempts a body:
-/// see [`body_looks_like_json_document`].
-pub(crate) fn request_wire_declares_framed_grpc(ctx: &RequestContext) -> bool {
+/// The framed gRPC / gRPC-Web grammar the client's own request declared: exactly
+/// one `Content-Type` field line in the immutable retained wire headers, and
+/// that value is a framed gRPC type. A context without retained wire headers, or
+/// with several `Content-Type` lines, proves nothing and keeps the body eligible
+/// for the JSON body rules. A declaration alone never exempts a body: its bytes
+/// must also be complete frames.
+fn request_wire_grpc_framing(ctx: &RequestContext) -> Option<GrpcFramingRepresentation> {
     let mut values = ctx.raw_header_value_bytes("content-type");
-    match (values.next(), values.next()) {
-        (Some(value), None) => {
-            std::str::from_utf8(value).is_ok_and(body_transform::is_framed_grpc_content_type)
-        }
-        _ => false,
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return None;
+    };
+    let content_type = std::str::from_utf8(value).ok()?;
+    if !body_transform::is_framed_grpc_content_type(content_type) {
+        return None;
     }
+    // `WebText` also admits the binary frames `grpc_web` translation leaves
+    // here.
+    Some(if grpc_web::is_grpc_web_text(content_type) {
+        GrpcFramingRepresentation::WebText
+    } else if grpc_web::is_grpc_web_content_type(content_type) {
+        GrpcFramingRepresentation::WebBinary
+    } else {
+        GrpcFramingRepresentation::Native
+    })
 }
 
 enum BodyPass {
     Replaced(Vec<u8>),
     Skipped(&'static str),
     Unchanged,
-    /// The JSON body is ambiguous (GHSA-pq95-952r-2x32); the request must be
-    /// refused rather than forwarded with the original bytes.
+    /// The JSON body is ambiguous (GHSA-pq95-952r-2x32), has a member a rule
+    /// misses only because of letter case, or cannot be read as one plain UTF-8
+    /// JSON document; the request must be refused rather than forwarded with the
+    /// original bytes.
     Refused(&'static str),
 }
 
-/// Fixed client-visible error for a request refused because its JSON body is
-/// ambiguous to the configured body rules (GHSA-pq95-952r-2x32). Never echoes
-/// body bytes or the screen's internal reason.
-const AMBIGUOUS_JSON_BODY_ERROR: &str = r#"{"error":"Request body contains duplicate JSON object member names or a JSON document the gateway could not evaluate"}"#;
+/// Fixed client-visible error for a request refused because the configured body
+/// rules cannot be applied to its JSON body (GHSA-pq95-952r-2x32). Never echoes
+/// body bytes, header values or the internal reason.
+const AMBIGUOUS_JSON_BODY_ERROR: &str = r#"{"error":"Request body contains duplicate JSON object member names or a member name that differs from a configured one only in letter case, or is not one uncompressed UTF-8 JSON document the gateway could evaluate"}"#;
 
 fn ambiguous_json_body_reject() -> PluginResult {
     PluginResult::Reject {
@@ -1178,7 +1225,7 @@ pub(crate) fn is_body_bound_request_integrity_header(name: &str) -> bool {
 /// with these FINAL outbound headers: the body is not proven empty and the
 /// effective `Content-Type` is absent or a JSON document type. A framed gRPC
 /// `+json` label is exempt only when the client's own wire `Content-Type`
-/// declared that framing ([`request_wire_declares_framed_grpc`]): a header rule
+/// declared that framing ([`request_wire_grpc_framing`]): a header rule
 /// that relabels a JSON upload does not stop the transform from rewriting it
 /// (GHSA-pq95-952r-2x32), so its stale integrity fields must still be retired.
 ///
@@ -1205,9 +1252,9 @@ pub(crate) fn request_body_rules_may_rewrite(
             .get("content-type")
             .map(String::as_str)
             .is_none_or(|content_type| {
-                body_transform::is_json_content_type(content_type)
+                body_transform::is_json_request_content_type(content_type)
                     && !(body_transform::is_framed_grpc_content_type(content_type)
-                        && request_wire_declares_framed_grpc(ctx))
+                        && request_wire_grpc_framing(ctx).is_some())
             })
 }
 
@@ -1221,9 +1268,9 @@ pub(crate) fn record_body_rule_header_skip(
     metadata: &mut MetadataMap,
 ) {
     let skipped = crate::proxy::request_may_have_body(method, headers)
-        && headers
-            .get("content-type")
-            .is_some_and(|content_type| !body_transform::is_json_content_type(content_type));
+        && headers.get("content-type").is_some_and(|content_type| {
+            !body_transform::is_json_request_content_type(content_type)
+        });
     let previous = metadata.get(BODY_SKIPPED_METADATA_KEY).map(String::as_str);
     if skipped {
         if previous.is_none() {
@@ -1330,7 +1377,7 @@ impl Plugin for RequestTransformer {
         self.rules_enabled
     }
 
-    /// An enabled body-rule instance refuses an ambiguous JSON body from its
+    /// An enabled body-rule instance refuses an unreadable JSON body from its
     /// final request-body hook (GHSA-pq95-952r-2x32), so it is a finalized
     /// request policy for composition admission: nothing that answers or
     /// egresses from that phase (an `ai_semantic_cache` hit, early egress) may
@@ -1359,8 +1406,8 @@ impl Plugin for RequestTransformer {
         // declines on media type: a DECLARED non-JSON type is released; an
         // ABSENT `Content-Type` keeps the buffered path because the transform
         // still attempts a JSON parse for it. Framed gRPC `+json` satisfies
-        // `is_json_content_type` and so also stays buffered, matching the
-        // transform, which declines it only after inspecting the bytes.
+        // `is_json_request_content_type` and so also stays buffered, matching
+        // the transform, which declines it only after inspecting the bytes.
         //
         // Safe against a header rewrite that changes eligibility: proxy core
         // (and the H3 path) re-evaluates `final_request_body_requirements`
@@ -1373,7 +1420,7 @@ impl Plugin for RequestTransformer {
         }
         ctx.headers
             .get("content-type")
-            .is_none_or(|ct| body_transform::is_json_content_type(ct))
+            .is_none_or(|ct| body_transform::is_json_request_content_type(ct))
     }
 
     async fn before_proxy(
@@ -1390,6 +1437,13 @@ impl Plugin for RequestTransformer {
             HashMap::new()
         };
         let mut rule_skipped: Option<&'static str> = None;
+        remove_other_header_spellings(
+            headers,
+            self.header_rules
+                .iter()
+                .flat_map(|rule| std::iter::once(&rule.key).chain(&rule.new_key))
+                .map(String::as_str),
+        );
         for rule in &self.header_rules {
             match rule.operation {
                 HeaderOp::Add => {
@@ -1469,10 +1523,10 @@ impl Plugin for RequestTransformer {
         &self,
         body: &[u8],
         content_type: Option<&str>,
-        _request_headers: &std::collections::HashMap<String, String>,
+        request_headers: &std::collections::HashMap<String, String>,
     ) -> Option<Vec<u8>> {
         // No context, so no wire evidence: a framed label never exempts here.
-        match self.transform_body(body, content_type, None, false) {
+        match self.transform_body(body, content_type, request_headers, None, None) {
             BodyPass::Replaced(bytes) => Some(bytes),
             BodyPass::Skipped(_) | BodyPass::Unchanged => None,
             // This compatibility API has no rejection channel, and returning
@@ -1490,7 +1544,7 @@ impl Plugin for RequestTransformer {
         ctx: &mut RequestContext,
         body: &[u8],
         content_type: Option<&str>,
-        _request_headers: &std::collections::HashMap<String, String>,
+        request_headers: &std::collections::HashMap<String, String>,
     ) -> Option<Vec<u8>> {
         // A refusal this instance recorded for an earlier pass (a retry or a
         // second finalization on the same context) does not describe these
@@ -1498,12 +1552,13 @@ impl Plugin for RequestTransformer {
         if ctx.request_transformer_ambiguous_body_refusal == Some(self.instance_id) {
             ctx.request_transformer_ambiguous_body_refusal = None;
         }
-        let wire_framed = request_wire_declares_framed_grpc(ctx);
+        let wire_framing = request_wire_grpc_framing(ctx);
         match self.transform_body(
             body,
             content_type,
+            request_headers,
             Some(&mut ctx.json_scan_memo),
-            wire_framed,
+            wire_framing,
         ) {
             BodyPass::Replaced(bytes) => {
                 // A provisional final-header skip is superseded when a later
@@ -1526,7 +1581,7 @@ impl Plugin for RequestTransformer {
                 // the refusal; a later producer's refusal is redundant.
                 debug!(
                     reason,
-                    "request_transformer: refusing an ambiguous JSON request body"
+                    "request_transformer: refusing a JSON request body the body rules cannot read"
                 );
                 ctx.metadata.remove(BODY_SKIPPED_METADATA_KEY);
                 if ctx.request_transformer_ambiguous_body_refusal.is_none() {
@@ -1644,6 +1699,7 @@ fn apply_query_rules(
             }
             QueryOp::Rename => {
                 if let Some(ref new_key) = rule.new_key {
+                    query_mutated |= ordered.remove_semicolon_hidden(&rule.key);
                     let changed = ordered.rename(&rule.key, new_key);
                     if changed {
                         debug!(

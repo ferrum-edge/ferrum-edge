@@ -77,25 +77,89 @@ pub fn content_type_is_json(value: &str) -> bool {
 /// any RFC 2231 form (`charset*`, `charset*0`, ...): Go's `mime` package and
 /// Werkzeug decode it into the charset and let it override a plain one.
 pub fn content_type_charset_is_utf8(value: &str) -> bool {
-    value.split(';').skip(1).all(|parameter| {
-        let Some((name, charset)) = parameter.split_once('=') else {
-            return true;
-        };
+    charset_parameters(value).all(|charset| {
+        charset.is_some_and(|charset| {
+            charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8")
+        })
+    })
+}
+
+/// Whether the bytes of a body still show how its text opens under every
+/// `charset` a `Content-Type` value declares: UTF-8, a superset of ASCII (each
+/// ASCII byte ahead of the text's first other character stands for itself),
+/// UTF-16 / UTF-32, which the shared JSON sniff reads directly, or `binary`,
+/// which names no text at all.
+///
+/// Under any other charset the first bytes say nothing about the document.
+/// UTF-7, EBCDIC and the ISO-2022 family can all spell `{` in bytes that look
+/// like prose, so a caller that sniffs must not conclude "not JSON" from them.
+/// A charset that is not on the list, or that cannot be read (an RFC 2231
+/// form, an empty value), counts as hidden. A value without a `charset` does
+/// not.
+pub fn content_type_charset_keeps_openings_visible(value: &str) -> bool {
+    /// Charset families, matched by prefix.
+    const FAMILIES: [&str; 8] = [
+        "utf-16",
+        "utf-32",
+        "ucs-2",
+        "iso-8859-",
+        "windows-125",
+        "cp125",
+        "koi8-",
+        "euc-",
+    ];
+    /// Single charset names, matched whole.
+    const NAMES: [&str; 15] = [
+        "utf-8",
+        "utf8",
+        "us-ascii",
+        "ascii",
+        "binary",
+        "latin1",
+        "gbk",
+        "gb2312",
+        "gb18030",
+        "big5",
+        "big5-hkscs",
+        "shift_jis",
+        "sjis",
+        "windows-31j",
+        "windows-874",
+    ];
+    charset_parameters(value).all(|charset| {
+        charset.is_some_and(|charset| {
+            NAMES.iter().any(|name| charset.eq_ignore_ascii_case(name))
+                || FAMILIES.iter().any(|family| {
+                    charset
+                        .get(..family.len())
+                        .is_some_and(|head| head.eq_ignore_ascii_case(family))
+                })
+        })
+    })
+}
+
+/// Every `charset` parameter of a `Content-Type` value: its unquoted value, or
+/// `None` for an RFC 2231 form (`charset*`, `charset*0`, ...), whose value is
+/// not read here. An unterminated quote is left in the value.
+fn charset_parameters(value: &str) -> impl Iterator<Item = Option<&str>> {
+    value.split(';').skip(1).filter_map(|parameter| {
+        let (name, charset) = parameter.split_once('=')?;
         let name = name.trim();
         let base = name.split('*').next().unwrap_or(name);
         if !base.eq_ignore_ascii_case("charset") {
-            return true;
+            return None;
         }
         if base.len() != name.len() {
-            return false;
+            return Some(None);
         }
         let charset = charset.trim();
-        let charset = charset
-            .strip_prefix('"')
-            .and_then(|quoted| quoted.strip_suffix('"'))
-            .unwrap_or(charset)
-            .trim();
-        charset.eq_ignore_ascii_case("utf-8") || charset.eq_ignore_ascii_case("utf8")
+        Some(Some(
+            charset
+                .strip_prefix('"')
+                .and_then(|quoted| quoted.strip_suffix('"'))
+                .unwrap_or(charset)
+                .trim(),
+        ))
     })
 }
 
@@ -223,6 +287,28 @@ pub fn may_carry_tool_call(body: &[u8]) -> bool {
         Some(0x80..=0xFF) => starts_with_utf8_char(rest),
         _ => false,
     }
+}
+
+/// Whether a body sent under a label that does not declare JSON may carry a
+/// `tools/call` a policy must judge.
+///
+/// The label is the client's choice, and an MCP server may read the body
+/// without looking at it, so a governance plugin asks this instead of passing
+/// everything such a label covers. It holds when the body may be a JSON
+/// document at all ([`super::json_sniff::sniffed_body_may_be_json`]) and could
+/// name the method. Read as UTF-8 without NUL bytes, `tools/call` shows as
+/// itself or behind a JSON escape, so prose, a form or a file that opens like
+/// JSON but contains neither is not MCP traffic. Under another declared
+/// charset, with NUL bytes, or in bytes that are not UTF-8, the name may be
+/// spelled in a way this search cannot see, and the body stays in scope.
+///
+/// A body this holds for is judged exactly like a declared JSON one.
+pub fn undeclared_body_may_carry_tool_call(content_type: Option<&str>, body: &[u8]) -> bool {
+    super::json_sniff::sniffed_body_may_be_json(content_type, body)
+        && (super::json_sniff::declares_unreadable_charset(content_type)
+            || memchr::memchr(0, body).is_some()
+            || may_name_tools_call(body)
+            || std::str::from_utf8(body).is_err())
 }
 
 /// Whether `bytes` opens with one complete, valid UTF-8 character.

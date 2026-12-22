@@ -6,19 +6,20 @@
 //! downstream logging plugins. Prometheus receives the same usage through a
 //! private typed snapshot rather than trusting public metadata provenance.
 //!
-//! Supports OpenAI, Anthropic, Google Gemini, Cohere, Mistral, AWS Bedrock, and TGI
-//! response formats. Auto-detection inspects the JSON structure to determine
+//! Supports OpenAI, Anthropic, Google Gemini, Cohere, Mistral, AWS Bedrock, TGI, and
+//! Ollama response formats. Auto-detection inspects the JSON structure to determine
 //! the provider when `provider` is set to `"auto"` (the default).
 //!
-//! Streamed responses (`text/event-stream` and AWS
-//! `application/vnd.amazon.eventstream`) are metered by default WITHOUT
+//! Streamed responses (`text/event-stream`, AWS
+//! `application/vnd.amazon.eventstream`, and newline-delimited JSON records such
+//! as `application/x-ndjson`) are metered by default WITHOUT
 //! buffering: a pass-through stream inspector feeds every chunk to the shared
 //! bounded [`UsageStreamExtractor`] as it is forwarded, and the terminal
 //! stream hook publishes the observed usage exactly once before the
 //! transaction is logged. A streamed request (client `Accept:
 //! text/event-stream` or a `stream: true` request another AI plugin flagged)
 //! is therefore never buffered by default, on every backend dispatch path.
-//! Under retries the plugin also confirms release of both stream framings.
+//! Under retries the plugin also confirms release of every stream framing.
 //! `buffer_streaming_responses: true` instead collects the complete SSE
 //! response before inspection (disabling live delivery); buffered SSE joins
 //! each event's `data:` fields as JSON and merges provider cumulative/partial
@@ -43,18 +44,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use tracing::{debug, warn};
 
+use super::response_representation::pre_transport_body_coding;
 use super::utils::ai_model_glob::{
     MAX_MODEL_PATTERNS_PER_PROVIDER, is_valid_model_pattern, matches_model_glob,
 };
 use super::utils::ai_providers::{
-    AiProvider, AiTokenUsage, detect_response_provider, detect_sse_provider,
+    AiProvider, AiTokenUsage, cohere_v1_stream_end, detect_response_provider, detect_sse_provider,
     extract_response_usage, parse_ai_provider,
 };
 use super::utils::ai_usage_stream::{
-    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, is_aws_event_stream_content_type,
+    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, extract_collected_usage,
     is_publishable_model_name,
 };
-use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
+use super::utils::body_transform::is_json_content_type;
 use super::utils::content_encoding::{DecodeLimits, decode_content_encoding};
 use super::utils::sse::{is_sse_request, strip_sse_boms};
 use super::{
@@ -168,7 +170,7 @@ impl AiTokenMetrics {
         };
         if provider != "auto" && parse_ai_provider(&provider).is_none() {
             return Err(format!(
-                "ai_token_metrics: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, or `tgi`)",
+                "ai_token_metrics: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, `tgi`, or `ollama`)",
                 provider
             ));
         }
@@ -318,6 +320,8 @@ impl AiTokenMetrics {
                 continue;
             } else if event_type == Some("message_start") {
                 json.get("message").unwrap_or(&json)
+            } else if let Some(response) = cohere_v1_stream_end(&json) {
+                response
             } else {
                 &json
             };
@@ -589,7 +593,21 @@ impl AiTokenMetrics {
     fn origin_stream_is_meterable(ctx: &RequestContext) -> bool {
         ctx.metadata
             .get(crate::proxy::ORIGINAL_RESPONSE_CONTENT_TYPE_METADATA_KEY)
-            .is_some_and(|content_type| stream_usage_format(content_type).is_some())
+            .is_some_and(|content_type| {
+                UsageStreamFormat::from_content_type(content_type).is_some()
+            })
+    }
+
+    /// Publish the usage of a stream that was collected, or label it unmetered.
+    fn publish_collected_stream(&self, ctx: &mut RequestContext, usage: &UsageAccumulator) {
+        let usage = self.label_stream_usage(usage.token_usage());
+        if has_usable_counter(&usage) {
+            self.write_metadata(ctx, &usage);
+            ctx.metadata
+                .insert(self.streaming_key.clone(), "true".to_string());
+        } else {
+            self.record_unmetered(ctx, UNMETERED_NO_USAGE);
+        }
     }
 }
 
@@ -600,17 +618,6 @@ fn has_usable_counter(usage: &AiTokenUsage) -> bool {
     usage.prompt_tokens.is_some()
         || usage.completion_tokens.is_some()
         || usage.total_tokens.is_some()
-}
-
-/// Incremental usage framing for a streamed response content type.
-fn stream_usage_format(content_type: &str) -> Option<UsageStreamFormat> {
-    if is_event_stream_content_type(content_type) {
-        Some(UsageStreamFormat::Sse)
-    } else if is_aws_event_stream_content_type(content_type) {
-        Some(UsageStreamFormat::AwsEventStream)
-    } else {
-        None
-    }
 }
 
 /// Validate one optional cost rate (`null` or omitted disables it). Negative,
@@ -771,12 +778,13 @@ impl Plugin for AiTokenMetrics {
         _response_status: u16,
         response_headers: &HashMap<String, String>,
     ) -> bool {
-        // Confirm every streamed representation the observer meters (SSE and
-        // AWS event-stream), so a retry-enabled route keeps live delivery for
-        // Bedrock streams as well as SSE.
+        // Confirm every streamed representation the observer meters, so a
+        // retry-enabled route keeps live delivery for Bedrock and JSON record
+        // streams as well as SSE.
         self.may_release_response_body_under_retries(ctx)
-            && header_value(response_headers, "content-type")
-                .is_some_and(|content_type| stream_usage_format(content_type).is_some())
+            && header_value(response_headers, "content-type").is_some_and(|content_type| {
+                UsageStreamFormat::from_content_type(content_type).is_some()
+            })
     }
 
     fn should_buffer_response_body_for_content_type(
@@ -790,12 +798,10 @@ impl Plugin for AiTokenMetrics {
         // (an upstream error storm included) would only retain and delay it.
         (200..300).contains(&response_status)
             && self.should_buffer_response_body(ctx)
-            && content_type.is_some_and(|ct| {
-                if is_event_stream_content_type(ct) {
-                    self.buffer_streaming_responses
-                } else {
-                    is_json_content_type(ct)
-                }
+            && content_type.is_some_and(|ct| match UsageStreamFormat::from_content_type(ct) {
+                Some(UsageStreamFormat::Sse) => self.buffer_streaming_responses,
+                Some(UsageStreamFormat::AwsEventStream | UsageStreamFormat::JsonRecords) => false,
+                None => is_json_content_type(ct),
             })
     }
 
@@ -806,8 +812,8 @@ impl Plugin for AiTokenMetrics {
         true
     }
 
-    /// Attach a pass-through usage observer to a streamed 2xx SSE or AWS
-    /// event-stream response.
+    /// Attach a pass-through usage observer to a streamed 2xx SSE, AWS
+    /// event-stream, or JSON record response.
     ///
     /// Every chunk is forwarded unchanged and immediately while the shared
     /// bounded [`UsageStreamExtractor`] parses it, so live delivery is
@@ -831,7 +837,7 @@ impl Plugin for AiTokenMetrics {
         {
             return None;
         }
-        let format = stream_usage_format(content_type?)?;
+        let format = UsageStreamFormat::from_content_type(content_type?)?;
         let handoff = ctx.response_stream_handoff()?;
         let Some(permit) = StreamObservationPermit::acquire() else {
             let refused = STREAM_OBSERVATION_REFUSALS.fetch_add(1, Ordering::Relaxed);
@@ -954,9 +960,8 @@ impl Plugin for AiTokenMetrics {
         // collected body never reaches the stream observer, so it is metered
         // here regardless of `buffer_streaming_responses`; otherwise a
         // sibling's buffering would silently drop the request's usage.
-        let is_sse = is_event_stream_content_type(content_type);
-        let is_aws_event_stream = is_aws_event_stream_content_type(content_type);
-        if !is_sse && !is_aws_event_stream && !is_json_content_type(content_type) {
+        let stream_format = UsageStreamFormat::from_content_type(content_type);
+        if stream_format.is_none() && !is_json_content_type(content_type) {
             debug!(
                 "ai_token_metrics: skipping non-JSON response (content-type: {})",
                 content_type
@@ -978,8 +983,11 @@ impl Plugin for AiTokenMetrics {
             return PluginResult::Continue;
         }
 
+        // What the bytes carry, not the live header field: a co-located
+        // `compression` plugin has already announced a coding it applies after
+        // this hook.
         let inspection_body = match decode_content_encoding(
-            header_value(response_headers, "content-encoding"),
+            pre_transport_body_coding(ctx, response_headers),
             body,
             DecodeLimits {
                 max_decoded_bytes: MAX_INSPECTION_BYTES,
@@ -997,7 +1005,7 @@ impl Plugin for AiTokenMetrics {
         };
 
         // Handle SSE streaming responses
-        if is_sse {
+        if stream_format == Some(UsageStreamFormat::Sse) {
             debug!("ai_token_metrics: parsing SSE streaming response");
             if let Some(usage) = self
                 .extract_from_sse(&inspection_body)
@@ -1012,29 +1020,49 @@ impl Plugin for AiTokenMetrics {
             return PluginResult::Continue;
         }
 
-        // A collected AWS event-stream body (a sibling, a route policy, or a
-        // retry decision buffered it) is parsed with the same bounded
-        // extractor the live observer uses.
-        if is_aws_event_stream {
-            let mut extractor =
-                UsageStreamExtractor::new(UsageStreamFormat::AwsEventStream, self.fixed_provider);
-            extractor.push(&inspection_body);
-            extractor.finish();
-            let usage = self.label_stream_usage(extractor.usage().token_usage());
-            if has_usable_counter(&usage) {
-                self.write_metadata(ctx, &usage);
-                ctx.metadata
-                    .insert(self.streaming_key.clone(), "true".to_string());
-            } else {
-                self.record_unmetered(ctx, UNMETERED_NO_USAGE);
-            }
+        // A collected AWS event-stream or JSON record body (a sibling, a route
+        // policy, or a retry decision buffered it) is parsed with the same
+        // bounded extractor the live observer uses.
+        if let Some(format) = stream_format {
+            let usage = extract_collected_usage(format, &inspection_body, self.fixed_provider);
+            self.publish_collected_stream(ctx, &usage);
             return PluginResult::Continue;
         }
 
         // Parse the response body as JSON
         let json: Value = match serde_json::from_slice(&inspection_body) {
+            Ok(Value::Array(items)) => {
+                // Gemini's stream without `alt=sse`, or a list of results.
+                let mut usage = UsageAccumulator::default();
+                let stream = usage.apply_json_array(&items, self.fixed_provider);
+                if stream {
+                    self.publish_collected_stream(ctx, &usage);
+                } else if has_usable_counter(&usage.token_usage()) {
+                    self.write_metadata(ctx, &usage.token_usage());
+                } else {
+                    self.record_unmetered(
+                        ctx,
+                        if self.fixed_provider.is_some() {
+                            UNMETERED_NO_USAGE
+                        } else {
+                            UNMETERED_PROVIDER_UNDETECTED
+                        },
+                    );
+                }
+                return PluginResult::Continue;
+            }
             Ok(v) => v,
             Err(e) => {
+                // Records under a plain JSON label are not one document.
+                let usage = extract_collected_usage(
+                    UsageStreamFormat::JsonRecords,
+                    &inspection_body,
+                    self.fixed_provider,
+                );
+                if has_usable_counter(&usage.token_usage()) {
+                    self.publish_collected_stream(ctx, &usage);
+                    return PluginResult::Continue;
+                }
                 debug!("ai_token_metrics: failed to parse response JSON: {}", e);
                 self.record_unmetered(ctx, UNMETERED_MALFORMED_BODY);
                 return PluginResult::Continue;

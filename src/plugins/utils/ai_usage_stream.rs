@@ -7,16 +7,18 @@
 //! provides the alternative: a state machine that is fed the response bytes as
 //! they flow past, forwards nothing, and retains only
 //!
-//!   * a bounded partial-unit carry buffer ([`MAX_SSE_EVENT_BYTES`] for SSE,
-//!     [`MAX_EVENT_STREAM_MESSAGE_BYTES`] for AWS event-stream framing), and
-//!   * four small scalars of accumulated usage ([`UsageAccumulator`]).
+//!   * a bounded partial-unit carry buffer ([`MAX_SSE_EVENT_BYTES`] for SSE and
+//!     JSON records, [`MAX_EVENT_STREAM_MESSAGE_BYTES`] for AWS event-stream
+//!     framing), and
+//!   * a few small scalars of accumulated usage ([`UsageAccumulator`]).
 //!
 //! Retention is therefore independent of stream length: a never-ending stream
 //! costs one carry buffer, not one copy of the response.
 //!
-//! The same [`UsageAccumulator`] is used for the buffered (non-streaming) SSE
-//! path, so a provider event is interpreted identically whether the response
-//! was streamed or collected.
+//! The same [`UsageAccumulator`] is used for a collected body, so a provider
+//! event is interpreted identically whether the response was streamed or
+//! collected, and whatever framing carried it: SSE events, newline-delimited
+//! JSON records, or the elements of one JSON array.
 //!
 //! # Supported terminal-usage signals
 //!
@@ -25,34 +27,57 @@
 //! | OpenAI / Mistral / Azure | root `usage` object on a chunk (`stream_options.include_usage`) |
 //! | Anthropic | `message_start.message.usage.input_tokens`, `message_delta.usage.output_tokens` |
 //! | Cohere v2 | `message-end` event's `delta.usage.tokens.*` |
-//! | Google Gemini / Vertex | `usageMetadata` on a `GenerateContentResponse` SSE event |
+//! | Cohere v1 | `stream-end` event's `response.meta.tokens.*`, as SSE or as `application/stream+json` records |
+//! | Google Gemini / Vertex | `usageMetadata` on a `GenerateContentResponse`, as an SSE event or as an element of the JSON array sent without `alt=sse` |
 //! | AWS Bedrock | `application/vnd.amazon.eventstream` framing with verified prelude and message CRC32; `amazon-bedrock-invocationMetrics` in the base64 `bytes` chunk payload, or a `ConverseStream` `metadata` event's `usage` |
 //! | Hugging Face TGI | terminal `details.generated_tokens` (`/generate_stream`) |
+//! | Ollama | `prompt_eval_count` and `eval_count` on the final `application/x-ndjson` record |
 //!
 //! Anything else is left unobserved, which the caller must treat as "no
 //! authoritative usage" and resolve through its configured unmetered policy —
 //! never as a charge of zero. Bedrock frames whose prelude or message CRC
 //! fails verification are never admitted as usage (already-observed counters
 //! from earlier valid frames are retained).
+//!
+//! # Output without a usage report
+//!
+//! Most providers report usage last, and some only when the request asks for
+//! it, so a stream can deliver output that no report covers. The accumulator
+//! therefore also keeps a running size estimate of the output delivered since
+//! the last report that counted it (see [`UsageAccumulator::estimate_for_mode`]).
 
 use base64::Engine;
 use serde_json::Value;
 
 use super::ai_providers::{
-    AiProvider, AiTokenUsage, UsageCategories, detect_sse_provider, extract_response_usage,
+    AiProvider, AiTokenUsage, UsageCategories, cohere_v1_stream_end, detect_response_provider,
+    detect_sse_provider, extract_response_usage,
 };
-use super::sse::{sse_line_end, strip_sse_boms};
+use super::body_transform::is_event_stream_content_type;
+use super::sse::{is_gemini_stream_frame, sse_line_end, strip_sse_boms};
 
 /// Media type AWS Bedrock uses for `InvokeModelWithResponseStream` and
 /// `ConverseStream` responses.
 pub const AWS_EVENT_STREAM_MEDIA_TYPE: &str = "application/vnd.amazon.eventstream";
 
-/// Largest single SSE line retained while waiting for its line terminator. A
-/// longer line is discarded and the parser resynchronizes at the next line
-/// terminator, so a provider (or an attacker-controlled upstream) cannot turn
-/// one unterminated line into unbounded gateway memory. A discarded `data`
-/// line abandons its whole event, exactly like an event whose joined `data`
-/// fields exceed this cap.
+/// Media types whose body is a sequence of newline-delimited JSON documents.
+/// Ollama streams `application/x-ndjson`, and Cohere v1 `/v1/chat` streams
+/// `application/stream+json`; the others are common labels for the same framing.
+const JSON_RECORD_MEDIA_TYPES: &[&str] = &[
+    "application/x-ndjson",
+    "application/ndjson",
+    "application/jsonl",
+    "application/x-jsonl",
+    "application/x-jsonlines",
+    "application/jsonlines",
+    "application/stream+json",
+];
+
+/// Largest single line (SSE or JSON record) retained while waiting for its line
+/// terminator. A longer line is discarded and the parser resynchronizes at the
+/// next line terminator, so an upstream cannot turn one unterminated line into
+/// unbounded gateway memory. A discarded `data` line abandons its whole event,
+/// exactly like an event whose joined `data` fields exceed this cap.
 pub const MAX_SSE_EVENT_BYTES: usize = 64 * 1024;
 
 /// Largest AWS event-stream message retained whole. Larger messages are skipped
@@ -105,10 +130,149 @@ pub fn is_aws_event_stream_content_type(content_type: &str) -> bool {
         .eq_ignore_ascii_case(AWS_EVENT_STREAM_MEDIA_TYPE)
 }
 
+/// Estimate units (quarter tokens) for one billed string.
+///
+/// `chars / 4` is only conservative for ASCII prose. Current BPE tokenizers
+/// spend roughly one token per CJK, kana, Hangul, Indic, or emoji scalar and
+/// one per two Cyrillic/Greek/Arabic/Hebrew scalars, so `chars / 4` would
+/// underestimate those texts three- to eight-fold. Weighting each scalar by its
+/// UTF-8 width (one unit for ASCII, two for a two-byte scalar, a full token, four
+/// units, for a three- or four-byte scalar) counts ASCII at `chars / 4` and errs
+/// high, never low, for everything else.
+pub fn text_estimate_units(text: &str) -> u64 {
+    if text.is_ascii() {
+        return text.len() as u64;
+    }
+    text.chars().fold(0_u64, |units, scalar| {
+        units.saturating_add(match scalar.len_utf8() {
+            1 => 1,
+            2 => 2,
+            _ => 4,
+        })
+    })
+}
+
+/// Members whose string value is text the model generated.
+const OUTPUT_TEXT: &[&str] = &[
+    "code",              // Gemini `executableCode`
+    "completion",        // Anthropic text completions
+    "content",           // OpenAI, Mistral, Ollama
+    "delta",             // OpenAI Responses `response.*.delta` events
+    "generated_text",    // TGI
+    "generation",        // Llama on Bedrock
+    "outputText",        // Titan
+    "reasoning",         // OpenAI-compatible reasoning
+    "reasoning_content", // OpenAI-compatible reasoning
+    "refusal",           // OpenAI
+    "response",          // Ollama `/api/generate`
+    "text",              // every provider's text part
+    "thinking",          // Anthropic, Cohere v2, Ollama
+    "tool_plan",         // Cohere v2
+    "transcript",        // OpenAI audio
+];
+
+/// Members that hold generated tool arguments, as text or as a JSON document.
+const OUTPUT_ARGUMENTS: &[&str] = &[
+    "args",         // Gemini `functionCall`
+    "arguments",    // OpenAI, Cohere v2, Ollama
+    "input",        // Anthropic `tool_use`, Bedrock `toolUse`, OpenAI custom tools
+    "parameters",   // Cohere v1
+    "partial_json", // Anthropic `input_json_delta`
+];
+
+/// Members that lead to generated output. Everything else in a response stays
+/// uncounted: citations, documents, log probabilities, grounding metadata.
+const OUTPUT_CARRIERS: &[&str] = &[
+    "audio",
+    "candidates",
+    "choices",
+    "content",
+    "contentBlockDelta",
+    "custom",
+    "delta",
+    "executableCode",
+    "function",
+    "functionCall",
+    "function_call",
+    "generations",
+    "message",
+    "output",
+    "outputs",
+    "parts",
+    "reasoningContent",
+    "reasoningText",
+    "results",
+    "summary",
+    "thinking",
+    "token",
+    "toolUse",
+    "tool_call_delta",
+    "tool_calls",
+];
+
+/// Estimate units of the model output one event or response document delivers.
+///
+/// A positive list of members, so an unknown one is left out rather than
+/// guessed at. The parser's own nesting limit bounds the recursion.
+fn output_estimate_units(value: &Value) -> u64 {
+    match value {
+        Value::Array(items) => items.iter().fold(0, |units: u64, item| {
+            units.saturating_add(output_estimate_units(item))
+        }),
+        Value::Object(members) => {
+            // OpenAI Responses events repeat finished output in every event but
+            // the `.delta` ones, and an audio delta is encoded sound, not text.
+            if let Some(kind) = members.get("type").and_then(Value::as_str)
+                && kind.starts_with("response.")
+                && (!kind.ends_with(".delta") || kind.ends_with("audio.delta"))
+            {
+                return 0;
+            }
+            members.iter().fold(0, |units: u64, (name, value)| {
+                let name = name.as_str();
+                // The same output under a second name.
+                let repeated = match name {
+                    "message" => members.contains_key("delta"),
+                    "generated_text" => members.contains_key("token"),
+                    "reasoning_content" => members.get("reasoning").is_some_and(Value::is_string),
+                    _ => false,
+                };
+                units.saturating_add(match value {
+                    _ if repeated => 0,
+                    _ if OUTPUT_ARGUMENTS.contains(&name) => generated_json_units(value),
+                    Value::String(text) if OUTPUT_TEXT.contains(&name) => text_estimate_units(text),
+                    Value::Array(_) | Value::Object(_) if OUTPUT_CARRIERS.contains(&name) => {
+                        output_estimate_units(value)
+                    }
+                    _ => 0,
+                })
+            })
+        }
+        _ => 0,
+    }
+}
+
+/// Estimate units of a generated JSON value: member names and string values by
+/// their text, any other scalar at the width of a short literal.
+fn generated_json_units(value: &Value) -> u64 {
+    match value {
+        Value::String(text) => text_estimate_units(text),
+        Value::Null | Value::Bool(_) | Value::Number(_) => 4,
+        Value::Array(items) => items.iter().fold(0, |units: u64, item| {
+            units.saturating_add(generated_json_units(item))
+        }),
+        Value::Object(members) => members.iter().fold(0, |units: u64, (name, value)| {
+            units
+                .saturating_add(text_estimate_units(name))
+                .saturating_add(generated_json_units(value))
+        }),
+    }
+}
+
 /// Accumulated provider usage counters.
 ///
-/// Bounded size (three `Option<u64>`, a flag, the provider family of the
-/// first observed usage, and at most one [`MAX_USAGE_MODEL_BYTES`] model name)
+/// Bounded size (four integers, a flag, the provider family of the first
+/// observed usage, and at most one [`MAX_USAGE_MODEL_BYTES`] model name)
 /// regardless of how many events the stream carried. Later explicit values
 /// replace earlier ones; an absent field never erases a previously observed
 /// one, because supported providers report cumulative counters and split them
@@ -127,6 +291,9 @@ pub struct UsageAccumulator {
     provider: Option<AiProvider>,
     /// First publishable provider-reported model name.
     model: Option<String>,
+    /// Estimate units of the output delivered since the last report that
+    /// counted output tokens.
+    unreported_output_units: u64,
 }
 
 impl UsageAccumulator {
@@ -216,7 +383,38 @@ impl UsageAccumulator {
         self.as_usage().is_complete_for_mode(count_mode)
     }
 
-    fn record(&mut self, usage: &AiTokenUsage) {
+    /// What the response cost in `count_mode`, when it delivered output that no
+    /// usage report covers. `None` when the reports cover everything delivered,
+    /// or when the mode does not count output.
+    ///
+    /// Reported counters are kept as they are and only the uncovered output is
+    /// estimated, at the rate prompts are ([`text_estimate_units`]).
+    /// `prompt_estimate` stands in for a prompt count that was not reported.
+    pub fn estimate_for_mode(&self, count_mode: &str, prompt_estimate: u64) -> Option<u64> {
+        if self.unreported_output_units == 0 || count_mode == "prompt_tokens" {
+            return None;
+        }
+        let output = self
+            .completion_tokens
+            .unwrap_or(0)
+            .saturating_add(self.unreported_output_units.div_ceil(4));
+        if count_mode == "completion_tokens" {
+            return Some(output);
+        }
+        // A total above its own prompt count already includes the output, even
+        // if the provider does not state the two parts.
+        if self.completion_tokens.is_none() && self.total_tokens > self.prompt_tokens {
+            return None;
+        }
+        let prompt = self.prompt_tokens.unwrap_or(prompt_estimate);
+        Some(prompt.saturating_add(output))
+    }
+
+    /// Record one usage report.
+    pub fn record(&mut self, usage: &AiTokenUsage) {
+        if usage.completion_tokens.is_some() {
+            self.unreported_output_units = 0;
+        }
         let has_categories = usage.categories != UsageCategories::default();
         let folded = self.categories.absorb(usage.clone());
         if has_categories {
@@ -304,7 +502,51 @@ impl UsageAccumulator {
         true
     }
 
-    /// Apply one parsed provider event or terminal document.
+    /// Apply one complete response document. An explicitly configured provider
+    /// selects the counters here, and detection only stands in for `auto`.
+    pub fn apply_document(&mut self, json: &Value, configured: Option<AiProvider>) {
+        self.capture_model(json);
+        self.count_output(json);
+        if let Some(provider) = configured.or_else(|| detect_response_provider(json)) {
+            self.record(&extract_response_usage(json, provider));
+        }
+    }
+
+    /// Apply a response body that is one JSON array. Returns whether it was a
+    /// stream of provider frames.
+    ///
+    /// Gemini and Vertex answer `streamGenerateContent` without `alt=sse` with
+    /// an array of the frames the SSE form sends one per event, so the elements
+    /// fold as those events do and the last cumulative counters win. An array of
+    /// one holds one response document (TGI's compatibility route). In any other
+    /// array the elements are independent results. Their counters must not
+    /// replace each other, so only their output is counted.
+    pub fn apply_json_array(&mut self, items: &[Value], configured: Option<AiProvider>) -> bool {
+        let is_frame =
+            |item: &Value| is_gemini_stream_frame(item) || item.get("usageMetadata").is_some();
+        if items.iter().any(is_frame) {
+            for frame in items {
+                self.apply_event_json(frame, configured);
+            }
+            return true;
+        }
+        if let [document] = items {
+            self.apply_document(document, configured);
+        } else {
+            for item in items {
+                self.count_output(item);
+            }
+        }
+        false
+    }
+
+    fn count_output(&mut self, json: &Value) {
+        self.unreported_output_units = self
+            .unreported_output_units
+            .saturating_add(output_estimate_units(json));
+    }
+
+    /// Apply one parsed provider event of a stream.
     ///
     /// Every recognized shape is checked independently rather than dispatching
     /// on a single detected provider: a stream may interleave shapes (a Bedrock
@@ -313,6 +555,8 @@ impl UsageAccumulator {
     /// authoritative terminal signal of the format the backend actually sent.
     pub fn apply_event_json(&mut self, json: &Value, configured: Option<AiProvider>) {
         self.capture_model(json);
+        // Before any counter of the same event, which then covers it.
+        self.count_output(json);
         // OpenAI Responses streaming (`response.*` events). The authoritative
         // counters ride the TERMINAL event and live under `response.usage`, not
         // root `usage`, so without this arm a completed Responses stream
@@ -420,6 +664,16 @@ impl UsageAccumulator {
             self.record(&extract_response_usage(json, AiProvider::Tgi));
         }
 
+        // Ollama reports its counters at the root of the final record.
+        if json.get("eval_count").is_some() || json.get("prompt_eval_count").is_some() {
+            self.record(&extract_response_usage(json, AiProvider::Ollama));
+        }
+
+        // Cohere v1 ends its stream with the finished response.
+        if let Some(response) = cohere_v1_stream_end(json) {
+            self.record(&extract_response_usage(response, AiProvider::Cohere));
+        }
+
         // Bedrock `InvokeModelWithResponseStream` terminal chunk metrics.
         // Read independently of any native `usage` in the same event, which
         // the arms above already recorded.
@@ -438,8 +692,7 @@ impl UsageAccumulator {
 /// one oversized `data` line, is abandoned and the parser resumes at the next
 /// dispatch. Dropping only the oversized field would dispatch the event's
 /// other fields as if they were the whole payload, which is not what a
-/// conforming parser reassembles. A usage event is never 64 KiB, so no real
-/// charge is lost.
+/// conforming parser reassembles. Usage events are normally far smaller.
 #[derive(Debug, Default)]
 enum SseEventBuffer {
     /// No `data` field since the last dispatch.
@@ -542,6 +795,39 @@ pub enum UsageStreamFormat {
     Sse,
     /// `application/vnd.amazon.eventstream` binary message framing.
     AwsEventStream,
+    /// Newline-delimited JSON documents (`application/x-ndjson`,
+    /// `application/stream+json`).
+    JsonRecords,
+}
+
+impl UsageStreamFormat {
+    /// The framing of a streamed response of this media type, or `None` when it
+    /// is not one the extractor reads.
+    pub fn from_content_type(content_type: &str) -> Option<Self> {
+        if is_event_stream_content_type(content_type) {
+            Some(Self::Sse)
+        } else if is_aws_event_stream_content_type(content_type) {
+            Some(Self::AwsEventStream)
+        } else {
+            let media_type = content_type.split(';').next().unwrap_or("").trim();
+            JSON_RECORD_MEDIA_TYPES
+                .iter()
+                .any(|record_type| media_type.eq_ignore_ascii_case(record_type))
+                .then_some(Self::JsonRecords)
+        }
+    }
+}
+
+/// Usage of a collected body in one of the stream framings.
+pub fn extract_collected_usage(
+    format: UsageStreamFormat,
+    body: &[u8],
+    configured: Option<AiProvider>,
+) -> UsageAccumulator {
+    let mut extractor = UsageStreamExtractor::new(format, configured);
+    extractor.push(body);
+    extractor.finish();
+    extractor.usage
 }
 
 /// Incremental terminal-usage extractor over a streaming response body.
@@ -554,19 +840,19 @@ pub struct UsageStreamExtractor {
     format: UsageStreamFormat,
     configured_provider: Option<AiProvider>,
     usage: UsageAccumulator,
-    /// Partial SSE line, or partial AWS event-stream message.
+    /// Partial SSE or JSON-record line, or partial AWS event-stream message.
     carry: Vec<u8>,
     /// Assembled `data` field values for the SSE event currently being built.
     event: SseEventBuffer,
     /// Remaining bytes of an oversized unit to discard without buffering.
     skip_remaining: u64,
-    /// The current SSE line exceeded the cap: discard through the next line
+    /// The current line exceeded the cap: discard through the next line
     /// terminator.
     resyncing: bool,
     /// The previous chunk ended with a CR, so an LF that starts the next chunk
     /// completes that CRLF instead of adding a blank line.
     after_cr: bool,
-    /// No SSE line has been applied yet, so leading BOMs are still stripped.
+    /// No line has been applied yet, so leading BOMs are still stripped.
     at_stream_start: bool,
     /// Total length of the AWS event-stream message currently being filled.
     pending_message_len: usize,
@@ -608,7 +894,7 @@ impl UsageStreamExtractor {
             return;
         }
         match self.format {
-            UsageStreamFormat::Sse => self.push_sse(chunk),
+            UsageStreamFormat::Sse | UsageStreamFormat::JsonRecords => self.push_lines(chunk),
             UsageStreamFormat::AwsEventStream => self.push_event_stream(chunk),
         }
     }
@@ -616,14 +902,14 @@ impl UsageStreamExtractor {
     /// Flush any trailing partial unit at end of stream.
     ///
     /// A provider that omits the final line terminator after its terminal usage
-    /// event must still be charged, so the SSE carry is applied here. An
-    /// incomplete AWS event-stream message is discarded: a truncated binary
+    /// event or record must still be charged, so the line carry is applied here.
+    /// An incomplete AWS event-stream message is discarded: a truncated binary
     /// frame carries no trustworthy counters.
     pub fn finish(&mut self) {
-        if self.format == UsageStreamFormat::Sse {
+        if self.format != UsageStreamFormat::AwsEventStream {
             if !self.resyncing && !self.carry.is_empty() {
                 let line = std::mem::take(&mut self.carry);
-                self.apply_sse_line(&line);
+                self.apply_line(&line);
             }
             // A provider that omits the terminating blank line after its final
             // usage event must still be charged, so the event assembled so far
@@ -635,9 +921,10 @@ impl UsageStreamExtractor {
         self.pending_message_len = 0;
     }
 
-    /// Split SSE lines on CRLF, LF, or a lone CR, mixed freely, including a
-    /// CRLF split across two chunks.
-    fn push_sse(&mut self, chunk: &[u8]) {
+    /// Split lines on CRLF, LF, or a lone CR, mixed freely, including a CRLF
+    /// split across two chunks. JSON escapes a line break inside a string, so
+    /// the same rule separates JSON records.
+    fn push_lines(&mut self, chunk: &[u8]) {
         let mut rest = chunk;
         // An LF that starts this chunk completes a CRLF whose CR ended the
         // previous one; it is not an extra blank line.
@@ -670,11 +957,11 @@ impl UsageStreamExtractor {
                 continue;
             }
             if self.carry.is_empty() {
-                self.apply_sse_line(line);
+                self.apply_line(line);
             } else {
                 let mut merged = std::mem::take(&mut self.carry);
                 merged.extend_from_slice(line);
-                self.apply_sse_line(&merged);
+                self.apply_line(&merged);
             }
             self.carry.clear();
         }
@@ -683,9 +970,8 @@ impl UsageStreamExtractor {
             return;
         }
         if self.carry.len().saturating_add(rest.len()) > MAX_SSE_EVENT_BYTES {
-            // Drop the oversized line entirely and resynchronize; a usage event
-            // is never 64 KiB, so this cannot silently lose a real charge. An
-            // oversized `data` line abandons its whole event.
+            // Drop the oversized line entirely and resynchronize. An oversized
+            // `data` line abandons its whole event.
             let is_data_field = sse_line_is_data_field(&self.carry, rest, self.at_stream_start);
             self.discard_oversized_line(is_data_field);
             self.carry = Vec::new();
@@ -704,6 +990,28 @@ impl UsageStreamExtractor {
         self.at_stream_start = false;
         if is_data_field {
             self.event.step(SseEventStep::OversizedData);
+        }
+    }
+
+    fn apply_line(&mut self, line: &[u8]) {
+        match self.format {
+            UsageStreamFormat::JsonRecords => self.apply_record_line(line),
+            _ => self.apply_sse_line(line),
+        }
+    }
+
+    /// Apply the JSON documents on one line of a record stream: normally one,
+    /// but nothing stops a server from writing two without a separator. A
+    /// malformed line ends there and the next one is read as usual.
+    fn apply_record_line(&mut self, line: &[u8]) {
+        let mut line = line;
+        if std::mem::take(&mut self.at_stream_start) {
+            line = line.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(line);
+        }
+        let records = serde_json::Deserializer::from_slice(line).into_iter::<Value>();
+        for record in records.map_while(Result::ok) {
+            self.usage
+                .apply_event_json(&record, self.configured_provider);
         }
     }
 

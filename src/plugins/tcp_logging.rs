@@ -22,6 +22,7 @@
 
 use async_trait::async_trait;
 use futures_util::FutureExt as _;
+use rustls::client::danger::ServerCertVerifier;
 use rustls::pki_types::{CertificateRevocationListDer, ServerName};
 use serde_json::{Map, Value};
 use std::sync::{Arc, Mutex};
@@ -41,6 +42,7 @@ use super::utils::{
 };
 use super::{Plugin, StreamTransactionSummary, TransactionSummary, WsDisconnectContext};
 use crate::dns::DnsCache;
+use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 use crate::util::unknown_keys::reject_unknown_keys;
 
@@ -537,11 +539,10 @@ async fn connect_tcp(cfg: &TcpFlushConfig) -> Result<TcpWriter, String> {
     }
 }
 
-/// A rustls `ClientConfig` builder with the provider named explicitly, so the
-/// sink does not depend on a process-default provider having been installed.
-fn tls_client_config_builder()
--> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, String> {
-    crate::tls::backend_client_config_builder(None)
+/// A client config builder with the provider named explicitly, so the sink does
+/// not depend on a process-default provider having been installed.
+fn tls_client_config_builder() -> Result<OutboundClientConfigBuilder, String> {
+    crate::tls::auxiliary_client_config_builder()
         .map_err(|_| "TCP logging: failed to build TLS client configuration".to_string())
 }
 
@@ -586,8 +587,7 @@ pub(crate) fn build_tls_connector(
         // hard-coded list.
         warn!("TCP logging TLS certificate verification DISABLED (FERRUM_TLS_NO_VERIFY)");
         tls_client_config_builder()?
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::tls::NoVerifier))
+            .without_server_verification()
             .with_no_client_auth()
     } else {
         let root_store = if let Some(root_store) = custom_root_store {
@@ -603,32 +603,25 @@ pub(crate) fn build_tls_connector(
         // shared `tls::crl_policy` (applied inside
         // `build_server_verifier_with_crls`) decides the posture over the
         // snapshot list.
-        match live_source {
-            Some(client) => {
-                let verifier = client
+        //
+        // The connector is reused across reconnects: enforced CRLs disable
+        // resumption, which would skip the CRL expiration check.
+        let (verifier, reuse): (Arc<dyn ServerCertVerifier>, _) = match live_source {
+            Some(client) => (
+                client
                     .crl_server_verifier(root_store)
-                    .map_err(|_| "TCP logging: failed to build TLS verifier".to_string())?;
-                let mut config = tls_client_config_builder()?
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                if client.enforces_gateway_crls() {
-                    config.resumption = rustls::client::Resumption::disabled();
-                }
-                config
-            }
-            None => {
-                let verifier = crate::tls::build_server_verifier_with_crls(root_store, tls_crls)
-                    .map_err(|_| "TCP logging: failed to build TLS verifier".to_string())?;
-                let mut config = tls_client_config_builder()?
-                    .with_webpki_verifier(verifier)
-                    .with_no_client_auth();
-                // The connector is reused across reconnects; resumption would skip the
-                // CRL expiration check on a resumed handshake.
-                crate::tls::apply_crl_enforced_client_resumption(&mut config, tls_crls);
-                config
-            }
-        }
+                    .map_err(|_| "TCP logging: failed to build TLS verifier".to_string())?,
+                SessionReuse::for_revocation(client.enforces_gateway_crls()),
+            ),
+            None => (
+                crate::tls::build_server_verifier_with_crls(root_store, tls_crls)
+                    .map_err(|_| "TCP logging: failed to build TLS verifier".to_string())?,
+                SessionReuse::for_crls(tls_crls),
+            ),
+        };
+        tls_client_config_builder()?
+            .with_server_verifier(verifier, reuse)
+            .with_no_client_auth()
     };
 
     Ok(tokio_rustls::TlsConnector::from(Arc::new(tls_config)))
