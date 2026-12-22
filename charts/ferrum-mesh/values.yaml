@@ -320,6 +320,11 @@ injector:
     keyPath: /etc/ferrum/injector/tls/tls.key
   # Set FERRUM_MESH_CAPTURE_MODE=iptables here to inject pod capture rules.
   # The chart then promotes the injected sidecar/init image to -ebpf-tools.
+  # Injected pods capture IPv4 and IPv6. A pod with a routable IPv6 address on
+  # a node that cannot install the IPv6 rules fails its init container.
+  # FERRUM_MESH_IP6TABLES_ENABLED: "false" here opts out and leaves the pod's
+  # IPv6 traffic outside the mesh. See docs/mesh.md "Port and IP-Range Capture
+  # Overrides".
   # An explicit FERRUM_INJECTOR_SIDECAR_IMAGE must already have a tools tag
   # (optionally tag@digest); it is preserved once, never silently rewritten.
   # Injected sidecars need an identity source to start: set

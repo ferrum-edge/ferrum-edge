@@ -16,6 +16,8 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+use super::utils::body_transform::is_framed_grpc_content_type;
+use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc::{self, RequestScan};
 use super::utils::principal::{self, Principal};
 use super::utils::rate_limit::{
@@ -1097,39 +1099,35 @@ impl RateLimiting {
     /// forwarded in part). Charges admitted before that refusal stay charged:
     /// a batch that crosses the budget boundary consumes what was left of it,
     /// which is the conservative direction.
+    ///
+    /// The `Content-Type` never exempts a body. `mcp_gateway` admits a JSON
+    /// label or none at all, and refuses every other one; without the gateway
+    /// on the route, an MCP server may read the body whatever its label says.
+    /// So a body under any other label is judged too, once it may carry a
+    /// `tools/call` ([`mcp_jsonrpc::undeclared_body_may_carry_tool_call`]), and
+    /// ordinary forms, prose and uploads pass uncounted.
     async fn check_mcp_tool_calls(
         &self,
         mcp: &McpToolCallCounting,
         ctx: &mut RequestContext,
         headers: &HashMap<String, String>,
     ) -> PluginResult {
-        // `mcp_gateway` admits JSON (`application/json`, `application/json-rpc`,
-        // `+json`) and a request with no `Content-Type` at all, so the counter
-        // must see exactly that set: a narrower one would let a client omit
-        // the header and call tools uncounted.
-        if !mcp.applies_to(ctx)
-            || headers
-                .get("content-type")
-                .is_some_and(|value| !mcp_jsonrpc::content_type_is_json(value))
-        {
+        let content_type = headers.get("content-type").map(String::as_str);
+        if !mcp.applies_to(ctx) || json_sniff::is_native_grpc_label(content_type) {
             return PluginResult::Continue;
         }
-        // A JSON body declared in another charset (UTF-7 is plain ASCII and
-        // still parses) would be counted as one text here and decoded as
-        // another by an upstream that honours the charset — the same refusal
-        // `mcp_gateway` and `ai_prompt_shield` apply (GHSA-4f9m-cfqg-fhx9).
-        if headers
-            .get("content-type")
-            .is_some_and(|value| !mcp_jsonrpc::content_type_charset_is_utf8(value))
-        {
+        let declared = declares_mcp_json(content_type);
+        if declared && json_sniff::declares_unreadable_charset(content_type) {
             return mcp_uninspectable_refusal(ctx, MCP_UNINSPECTABLE_UNSUPPORTED_CHARSET);
         }
-        if headers.get("content-encoding").is_some_and(|value| {
-            value
-                .split(',')
-                .map(str::trim)
-                .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
-        }) {
+        if has_non_identity_content_encoding(headers) {
+            // Coded bytes under a label that does not declare JSON say nothing
+            // about the document in them. The final request-body hook judges
+            // the plaintext the shared representation gate decodes for this
+            // instance (see `enforces_final_request_body_policy`).
+            if !declared {
+                return PluginResult::Continue;
+            }
             ctx.metadata.insert(
                 "ratelimit_mcp_uninspectable".to_string(),
                 "unsupported_content_encoding".to_string(),
@@ -1146,9 +1144,40 @@ impl RateLimiting {
         // that is not UTF-8 is retained. A missing snapshot means the body was
         // never inspected, which is not evidence that it calls no tool.
         let plan = match mcp_request_body(ctx) {
-            Some(body) => self.mcp_tool_call_plan(mcp, body),
+            Some(body) => self.mcp_body_plan(mcp, content_type, declared, body),
             None => McpToolCallPlan::Refuse(MCP_UNINSPECTABLE_MISSING_BODY),
         };
+        self.settle_mcp_tool_call_plan(plan, ctx).await
+    }
+
+    /// What to do with one plaintext in-scope body, from its label and bytes.
+    ///
+    /// A JSON body declared in another charset (UTF-7 is plain ASCII and still
+    /// parses) would be counted as one text here and decoded as another by an
+    /// upstream that honours the charset, so it is refused, as `mcp_gateway` and
+    /// the AI request policies do.
+    fn mcp_body_plan(
+        &self,
+        mcp: &McpToolCallCounting,
+        content_type: Option<&str>,
+        declared: bool,
+        body: &[u8],
+    ) -> McpToolCallPlan {
+        if !declared && !mcp_jsonrpc::undeclared_body_may_carry_tool_call(content_type, body) {
+            return McpToolCallPlan::Skip;
+        }
+        if json_sniff::declares_unreadable_charset(content_type) {
+            return McpToolCallPlan::Refuse(MCP_UNINSPECTABLE_UNSUPPORTED_CHARSET);
+        }
+        self.mcp_tool_call_plan(mcp, body)
+    }
+
+    /// Charge, refuse or pass the request as `plan` says.
+    async fn settle_mcp_tool_call_plan(
+        &self,
+        plan: McpToolCallPlan,
+        ctx: &mut RequestContext,
+    ) -> PluginResult {
         let (charges, replies) = match plan {
             McpToolCallPlan::Skip => return PluginResult::Continue,
             McpToolCallPlan::Refuse(reason) => return mcp_uninspectable_refusal(ctx, reason),
@@ -1304,17 +1333,68 @@ impl Plugin for RateLimiting {
         self.mcp_tool_calls.is_some()
     }
 
-    /// Only an in-scope MCP `POST` is buffered: JSON (the media types
-    /// `mcp_gateway` admits) or no `Content-Type` at all, and only on
-    /// `mcp_tool_calls.endpoint_path` when one is configured.
+    /// Every in-scope MCP `POST` is buffered, whatever its `Content-Type`
+    /// says (only on `mcp_tool_calls.endpoint_path` when one is configured).
+    /// Native gRPC labels are length-prefixed frames and stay streaming.
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
         self.mcp_tool_calls.as_ref().is_some_and(|mcp| {
             mcp.applies_to(ctx)
-                && ctx
-                    .headers
-                    .get("content-type")
-                    .is_none_or(|value| mcp_jsonrpc::content_type_is_json(value))
+                && !json_sniff::is_native_grpc_label(
+                    ctx.headers.get("content-type").map(String::as_str),
+                )
         })
+    }
+
+    /// The final hook records its decision in `ctx.metadata` and charges the
+    /// caller's budget key, so it needs the real context.
+    fn needs_final_request_body_context(&self) -> bool {
+        self.mcp_tool_calls.is_some()
+    }
+
+    /// Claim the finalized body of an in-scope `POST` that is still
+    /// content-coded, so the shared representation gate decodes it before the
+    /// hook below counts its `tools/call` members, or refuses the request when
+    /// it cannot. `before_proxy` refused a coded body under a JSON label, so
+    /// one that gets this far arrived under another label and was not counted,
+    /// whatever a later header rule made of that label.
+    fn enforces_final_request_body_policy(
+        &self,
+        ctx: &RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> bool {
+        !body.is_empty()
+            && self
+                .mcp_tool_calls
+                .as_ref()
+                .is_some_and(|mcp| defers_coded_mcp_body(mcp, ctx, headers))
+    }
+
+    /// Count the `tools/call` members of a body `before_proxy` could not read
+    /// because it was content-coded under a label that does not declare JSON.
+    /// Every other in-scope body was already counted there.
+    async fn on_final_request_body_with_context(
+        &self,
+        ctx: &mut RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> PluginResult {
+        let Some(mcp) = self
+            .mcp_tool_calls
+            .as_ref()
+            .filter(|mcp| !body.is_empty() && defers_coded_mcp_body(mcp, ctx, headers))
+        else {
+            return PluginResult::Continue;
+        };
+        // The gate stages plaintext for every request this instance claims or
+        // refuses it, so there is always a view here.
+        let Some(plaintext) = ctx.inspectable_final_request_body_owned() else {
+            return mcp_uninspectable_refusal(ctx, MCP_UNINSPECTABLE_MISSING_BODY);
+        };
+        let content_type = headers.get("content-type").map(String::as_str);
+        let declared = declares_mcp_json(content_type);
+        let plan = self.mcp_body_plan(mcp, content_type, declared, &plaintext);
+        self.settle_mcp_tool_call_plan(plan, ctx).await
     }
 
     fn modifies_request_headers(&self) -> bool {
@@ -1599,6 +1679,37 @@ const MCP_UNINSPECTABLE_UNSUPPORTED_CHARSET: &str = "unsupported_charset";
 /// `ratelimit_mcp_uninspectable` value for an in-scope POST with no buffered
 /// body snapshot to inspect.
 const MCP_UNINSPECTABLE_MISSING_BODY: &str = "missing_body";
+
+/// Whether a request label declares the JSON an MCP endpoint accepts: the media
+/// types `mcp_gateway` admits, or no `Content-Type` at all. A gRPC-Web label
+/// ends in `+json` too, but carries frames unless its bytes say otherwise.
+fn declares_mcp_json(content_type: Option<&str>) -> bool {
+    content_type.is_none_or(|value| {
+        mcp_jsonrpc::content_type_is_json(value) && !is_framed_grpc_content_type(value)
+    })
+}
+
+fn has_non_identity_content_encoding(headers: &HashMap<String, String>) -> bool {
+    headers.get("content-encoding").is_some_and(|value| {
+        value
+            .split(',')
+            .map(str::trim)
+            .any(|token| !token.is_empty() && !token.eq_ignore_ascii_case("identity"))
+    })
+}
+
+/// Whether an in-scope finalized body can only be counted once its content
+/// coding is removed.
+fn defers_coded_mcp_body(
+    mcp: &McpToolCallCounting,
+    ctx: &RequestContext,
+    headers: &HashMap<String, String>,
+) -> bool {
+    let content_type = headers.get("content-type").map(String::as_str);
+    mcp.applies_to(ctx)
+        && has_non_identity_content_encoding(headers)
+        && !json_sniff::is_native_grpc_label(content_type)
+}
 
 /// Refuse an in-scope MCP request whose body cannot be counted faithfully:
 /// JSON-RPC `-32600` on HTTP `200`, with `reason` recorded as

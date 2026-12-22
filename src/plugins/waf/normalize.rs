@@ -390,40 +390,107 @@ fn media_type_is_multipart(content_type: &str) -> bool {
         .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
 }
 
-/// The `Content-Type` lines of a multipart body, folded continuations included.
-/// Every line that starts like one is read, wherever it stands: where the part
+/// Whether the part headers of a multipart body name an uninspectable charset:
+/// in a `Content-Type`, or as the value of a `_charset_` field.
+///
+/// Every line that starts like a header is read, folded continuations included,
+/// and any later line of a `_charset_` part may be its value: where the part
 /// headers end depends on the parser.
 fn multipart_part_names_uninspectable_charset(body: &[u8]) -> bool {
-    const NAME: &[u8] = b"content-type";
     let mut in_content_type = false;
+    let mut in_disposition = false;
+    let mut in_charset_field = false;
     body.split(|byte| matches!(byte, b'\r' | b'\n'))
         .filter(|line| !line.is_empty())
         .any(|line| {
-            let folded = matches!(line[0], b' ' | b'\t');
-            in_content_type = (in_content_type && folded)
-                || line
-                    .get(..NAME.len())
-                    .is_some_and(|name| name.eq_ignore_ascii_case(NAME));
-            in_content_type && parameters_name_uninspectable_charset(&String::from_utf8_lossy(line))
+            if !matches!(line[0], b' ' | b'\t') {
+                in_content_type = starts_with_ignore_case(line, b"content-type");
+                in_disposition = starts_with_ignore_case(line, b"content-disposition");
+            }
+            // A boundary line starts the next part. One that could be a header
+            // to a lenient parser does not count as a boundary.
+            let boundary = line.starts_with(b"--") && !line.contains(&b':');
+            in_charset_field = (in_charset_field && !boundary)
+                || (in_disposition && disposition_may_name_charset_field(line));
+            (in_content_type
+                && parameters_name_uninspectable_charset(&String::from_utf8_lossy(line)))
+                || (in_charset_field && is_uninspectable_form_label(line))
         })
 }
 
-/// A form's `_charset_` field, urlencoded (`_charset_=<label>`) or multipart
-/// (`name="_charset_"`, a blank line, `<label>`).
+fn starts_with_ignore_case(line: &[u8], prefix: &[u8]) -> bool {
+    line.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether a `Content-Disposition` line names the `_charset_` field, or writes a
+/// parameter in a form that is not decoded here: an RFC 2231 continuation or an
+/// RFC 2047 encoded word.
+fn disposition_may_name_charset_field(line: &[u8]) -> bool {
+    let decoded: Vec<u8> = percent_encoding::percent_decode(line)
+        .filter(|byte| *byte != b'\\')
+        .collect();
+    [FORM_CHARSET_FIELD.as_bytes(), b"*0", b"=?"]
+        .iter()
+        .any(|text| memchr::memmem::find(&decoded, text).is_some())
+}
+
+/// Whether a `_charset_` field of a urlencoded or `text/plain` form names an
+/// uninspectable charset. The name and the label are read form-decoded.
+///
+/// Every `=` in the body is a candidate, whatever the media type is. The text
+/// read on either side of one never reaches past its neighbours, so the work
+/// stays linear in the body.
 fn form_field_names_uninspectable_charset(body: &[u8]) -> bool {
-    const FIELD: &[u8] = FORM_CHARSET_FIELD.as_bytes();
-    memchr::memmem::find_iter(body, FIELD).any(|at| {
-        let label: String = body[at + FIELD.len()..]
+    /// Three bytes for each character of the name when all are escaped, and
+    /// some room for escaped blanks.
+    const MAX_NAME: usize = 3 * FORM_CHARSET_FIELD.len() + 16;
+
+    memchr::memchr_iter(b'=', body).any(|equals| {
+        let before = body[..equals].trim_ascii_end();
+        let window = &before[before.len().saturating_sub(MAX_NAME)..];
+        let name = match window
             .iter()
-            .skip_while(|byte| matches!(**byte, b'=' | b'"' | b'\r' | b'\n' | b' '))
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(**byte, b'-' | b'_' | b'.' | b':')
-            })
-            .take(48)
-            .map(|byte| char::from(*byte))
-            .collect();
-        label_is_uninspectable(&label)
+            .rposition(|byte| matches!(byte, b'&' | b';' | b'=' | b'\r' | b'\n'))
+        {
+            Some(separator) => &window[separator + 1..],
+            None if window.len() == before.len() => window,
+            None => return false,
+        };
+        percent_encoding::percent_decode(name)
+            .filter(|byte| !is_form_blank(byte))
+            .eq(FORM_CHARSET_FIELD.bytes())
+            && is_uninspectable_form_label(
+                body[equals + 1..]
+                    .trim_ascii_start()
+                    .split(|byte| matches!(byte, b'&' | b';' | b'=' | b'\r' | b'\n'))
+                    .next()
+                    .unwrap_or_default(),
+            )
     })
+}
+
+/// A blank or control character, or the `+` that spells a space in a form.
+fn is_form_blank(byte: &u8) -> bool {
+    *byte == b'+' || *byte <= b' '
+}
+
+/// Whether `raw`, form-decoded and without surrounding blanks and quotes, is an
+/// uninspectable charset label and nothing else.
+fn is_uninspectable_form_label(raw: &[u8]) -> bool {
+    let is_padding = |byte: &u8| *byte == b'"' || is_form_blank(byte);
+    let mut text = percent_encoding::percent_decode(raw)
+        .skip_while(is_padding)
+        .peekable();
+    let mut label = String::new();
+    while label.len() < 48
+        && let Some(byte) = text.next_if(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+        })
+    {
+        label.push(char::from(byte));
+    }
+    label_is_uninspectable(&label) && text.all(|byte| is_padding(&byte))
 }
 
 /// Whether an XML document in `body` names an encoding this WAF cannot read.

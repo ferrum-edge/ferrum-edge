@@ -3084,6 +3084,44 @@ pub fn service_entry_exported_to_namespace(entry: &ServiceEntry, workload_namesp
     export_visibility_admits(&entry.export_to, &entry.namespace, workload_namespace)
 }
 
+/// The order in which a mesh node in `namespace` settles competing
+/// ServiceEntries. The first entry to make a claim holds it.
+///
+/// ServiceEntries compete when only one of them can supply something: the
+/// route of an external host on an EgressGateway, a TCP egress port, a UDP
+/// `(host, port)`, or the namespace whose DestinationRules govern a host.
+/// Every one of those decisions walks the entries in this order, on the
+/// control plane and on the data plane, so the entry that supplies a host's
+/// route is also the entry whose namespace may shape it:
+///
+/// 1. entries in the node's own namespace;
+/// 2. entries in the mesh root namespace;
+/// 3. all other entries, in the order the configuration lists them. The
+///    Kubernetes translator lists them oldest first, and slices and carriers keep
+///    that order, so a namespace's name never decides and a newer entry never
+///    displaces an older one.
+pub(crate) fn service_entries_by_precedence<'a>(
+    service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
+    namespace: &str,
+    root_namespace: &str,
+) -> Vec<&'a ServiceEntry> {
+    let namespace = namespace.trim();
+    let root_namespace = root_namespace.trim();
+    let mut ordered: Vec<&'a ServiceEntry> = service_entries.into_iter().collect();
+    // `sort_by_key` is stable: entries of one rank keep their listed order.
+    ordered.sort_by_key(|entry| {
+        let declaring_namespace = entry.namespace.trim();
+        if declaring_namespace == namespace {
+            0u8
+        } else if declaring_namespace == root_namespace {
+            1
+        } else {
+            2
+        }
+    });
+    ordered
+}
+
 /// The ONE `exportTo` visibility evaluator, shared by ServiceEntry,
 /// DestinationRule, and VirtualService-derived CORS policy so the three can
 /// never drift apart.
@@ -3356,9 +3394,27 @@ pub struct ServiceEntry {
     pub workload_selector: Option<WorkloadSelector>,
 }
 
+impl ServiceEntry {
+    /// Whether traffic for this entry is dialed at its declared `endpoints[]`
+    /// instead of at the ServiceEntry host itself.
+    ///
+    /// `STATIC` never dials the host, even with no usable endpoint. `DNS`
+    /// dials the endpoints when any are declared (each address is a DNS name
+    /// or an IP), otherwise the host. `NONE` declares no endpoints.
+    pub fn dials_declared_endpoints(&self) -> bool {
+        match self.resolution {
+            Resolution::Static => true,
+            Resolution::Dns => !self.endpoints.is_empty(),
+            Resolution::None => false,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Resolution {
+    /// Resolve through DNS: the declared `endpoints[]` addresses when there
+    /// are any, otherwise the ServiceEntry host.
     Dns,
     Static,
     #[default]
@@ -3369,11 +3425,11 @@ pub enum Resolution {
 /// be materialized into a dialable upstream target.
 ///
 /// **Invariant: a wildcard host is only materializable when the operator
-/// declared concrete endpoints.** Under `resolution: STATIC` with a non-empty
-/// `endpoints[]`, the dial targets are those declared addresses and the host is
-/// used only as the routing/authority identity, so `*.example.com` is a
-/// perfectly serviceable route selector. Under `DNS`/`NONE` (or `STATIC` with no
-/// endpoints) there is no declared endpoint set, so the ServiceEntry host ITSELF
+/// declared concrete endpoints.** Under `resolution: STATIC` or `DNS` with a
+/// non-empty `endpoints[]`, the dial targets are those declared addresses and
+/// the host is used only as the routing/authority identity, so `*.example.com`
+/// is a perfectly serviceable route selector. Without endpoints (or under
+/// `NONE`) there is no declared endpoint set, so the ServiceEntry host ITSELF
 /// becomes the upstream target host — and the literal string `*.example.com` is
 /// not resolvable by any resolver. HTTP-family DNS/NONE requests are exempt:
 /// dispatch replaces a matching wildcard target with the concrete request
@@ -3390,7 +3446,8 @@ pub fn egress_host_is_unresolvable_wildcard(
     resolution: Resolution,
     endpoint_count: usize,
 ) -> bool {
-    host.contains('*') && !(resolution == Resolution::Static && endpoint_count > 0)
+    let endpoints_are_dialed = matches!(resolution, Resolution::Static | Resolution::Dns);
+    host.contains('*') && !(endpoints_are_dialed && endpoint_count > 0)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -7197,9 +7254,10 @@ impl MeshConfig {
 /// precomputed set the gateway's socket may actually dial. Under `STATIC`
 /// resolution the dial set is the operator-declared endpoints, so the gateway
 /// NEVER DNS-resolves the ServiceEntry host — collapsing the two would silently
-/// bypass STATIC endpoint semantics. Under `DNS`/`NONE` resolution the entry
+/// bypass STATIC endpoint semantics. `DNS` resolution with declared endpoints
+/// dials those too, resolving any DNS name at dial time. Otherwise the entry
 /// declares no dialable endpoint set, so the single dial endpoint is the
-/// authority host itself (resolved at dial time, which is what those modes mean).
+/// authority host itself, resolved at dial time.
 /// The post-route-override guard admits only dial endpoints, so an override that
 /// lands on a STATIC hostname authority cannot DNS-bypass `endpoints[]`.
 ///
@@ -7229,7 +7287,8 @@ pub struct MeshEgressUdpDestination {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct MeshEgressUdpDialEndpoint {
     /// Host the gateway's `UdpSocket` dials. An IP literal for every `STATIC`
-    /// destination; the authority host itself for `DNS`/`NONE` resolution.
+    /// destination; under `DNS` a declared endpoint (a DNS name or an IP), or
+    /// the authority host itself when none is declared.
     pub host: String,
     /// Port the gateway's `UdpSocket` dials — the ServiceEntry's numeric
     /// `targetPort` (or the endpoint's named port) when declared, otherwise the
@@ -7463,7 +7522,29 @@ pub enum OutboundTrafficPolicy {
 }
 
 impl MeshConfig {
+    /// Validate a complete mesh configuration, whose `services` and
+    /// `waypoint_bindings` are the whole inventory a reference can name.
     pub fn validate(&self) -> Vec<String> {
+        self.validate_with_references(MeshReferenceInventory::Complete {
+            services: &self.services,
+            waypoint_bindings: &self.waypoint_bindings,
+        })
+    }
+
+    /// Validate a mesh configuration rebuilt from one data plane's slice.
+    ///
+    /// A slice carries only the Services that data plane may see, and no
+    /// waypoint bindings, so a `targetRefs` arm whose target is missing here
+    /// is not an error: it matches nothing on this data plane. The complete
+    /// configuration is where a missing target is judged. Every other check is
+    /// the one [`Self::validate`] runs.
+    pub fn validate_slice(&self) -> Vec<String> {
+        self.validate_with_references(MeshReferenceInventory::Slice {
+            services: &self.services,
+        })
+    }
+
+    fn validate_with_references(&self, references: MeshReferenceInventory<'_>) -> Vec<String> {
         // `normalize()` folds a blank root namespace back to the default;
         // validation may run before it, so resolve the same effective value
         // here rather than skipping the GatewayClass ownership rule.
@@ -7472,17 +7553,19 @@ impl MeshConfig {
             trimmed => trimmed.to_string(),
         };
         let mut errors = validate_mesh_config_internal(
-            &self.workloads,
-            &self.services,
-            &self.mesh_policies,
-            &self.peer_authentications,
-            &self.service_entries,
-            &self.request_authentications,
-            &self.telemetry_resources,
-            &self.destination_rules,
-            &self.proxy_configs,
-            &self.sidecars,
-            &self.waypoint_bindings,
+            &MeshValidationSubjects {
+                workloads: &self.workloads,
+                services: &self.services,
+                policies: &self.mesh_policies,
+                peer_auths: &self.peer_authentications,
+                service_entries: &self.service_entries,
+                request_authentications: &self.request_authentications,
+                telemetry_resources: &self.telemetry_resources,
+                destination_rules: &self.destination_rules,
+                proxy_configs: &self.proxy_configs,
+                sidecars: &self.sidecars,
+            },
+            references,
             &root_namespace,
             self.trust_bundles.as_ref(),
             self.multi_cluster.as_ref(),
@@ -7935,17 +8018,19 @@ pub fn validate_mesh_config(
     trust_bundles: Option<&TrustBundleSet>,
 ) -> Vec<String> {
     validate_mesh_config_internal(
-        workloads,
-        services,
-        policies,
-        peer_auths,
-        service_entries,
-        request_authentications,
-        &[],
-        &[],
-        &[],
-        &[],
-        &[],
+        &MeshValidationSubjects {
+            workloads,
+            services,
+            policies,
+            peer_auths,
+            service_entries,
+            request_authentications,
+            ..MeshValidationSubjects::default()
+        },
+        MeshReferenceInventory::Complete {
+            services,
+            waypoint_bindings: &[],
+        },
         // Trust-bundle-only entrypoint: no root-namespace concept is available
         // here, so GatewayClass ownership is not evaluated (see
         // `validate_mesh_policy_target_refs_scope`).
@@ -8300,23 +8385,170 @@ fn validate_virtual_service_cors_policies(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// The mesh objects one validation pass checks.
+#[derive(Clone, Copy, Default)]
+struct MeshValidationSubjects<'a> {
+    workloads: &'a [Workload],
+    services: &'a [MeshService],
+    policies: &'a [MeshPolicy],
+    peer_auths: &'a [PeerAuthentication],
+    service_entries: &'a [ServiceEntry],
+    request_authentications: &'a [MeshRequestAuthentication],
+    telemetry_resources: &'a [MeshTelemetryResource],
+    destination_rules: &'a [MeshDestinationRule],
+    proxy_configs: &'a [MeshProxyConfig],
+    sidecars: &'a [MeshSidecar],
+}
+
+/// What a validation pass knows about the objects a subject refers to.
+#[derive(Clone, Copy)]
+enum MeshReferenceInventory<'a> {
+    /// The whole configuration: a Service these do not list does not exist.
+    /// An empty `waypoint_bindings` still proves nothing (native and file
+    /// sources may omit bindings).
+    Complete {
+        services: &'a [MeshService],
+        waypoint_bindings: &'a [MeshWaypointBinding],
+    },
+    /// One data plane's narrowed view: a missing Service proves nothing about
+    /// a policy target, but a workload attached to another namespace's Service
+    /// must still travel with the Service that authorizes it.
+    Slice { services: &'a [MeshService] },
+    /// A single object checked on its own: references are not judged.
+    Object,
+}
+
+impl<'a> MeshReferenceInventory<'a> {
+    fn waypoint_bindings(self) -> &'a [MeshWaypointBinding] {
+        match self {
+            Self::Complete {
+                waypoint_bindings, ..
+            } => waypoint_bindings,
+            Self::Slice { .. } | Self::Object => &[],
+        }
+    }
+
+    /// Whether a policy target naming this Service is known to be missing.
+    fn service_is_missing(self, namespace: &str, name: &str) -> bool {
+        match self {
+            Self::Complete { services, .. } => !services
+                .iter()
+                .any(|service| service.namespace == namespace && service.name == name),
+            Self::Slice { .. } | Self::Object => false,
+        }
+    }
+
+    /// Whether a class name Ferrum does not ship as a waypoint class is known
+    /// to be carried by no waypoint. Only the whole configuration can tell: a
+    /// slice names its own waypoint class outside `MeshConfig`.
+    fn gateway_class_is_unknown(self, name: &str) -> bool {
+        match self {
+            Self::Complete {
+                waypoint_bindings, ..
+            } => !waypoint_bindings.iter().any(|binding| {
+                binding
+                    .gateway_class_name
+                    .as_deref()
+                    .is_some_and(|class| class == name)
+            }),
+            Self::Slice { .. } | Self::Object => false,
+        }
+    }
+
+    /// The Services a cross-namespace workload attachment must be listed by,
+    /// or `None` when this pass does not judge attachments.
+    fn attachment_services(self) -> Option<&'a [MeshService]> {
+        match self {
+            Self::Complete { services, .. } | Self::Slice { services } => Some(services),
+            Self::Object => None,
+        }
+    }
+}
+
+/// One mesh object, for [`validate_mesh_object`].
+#[derive(Clone, Copy)]
+pub(crate) enum MeshObjectRef<'a> {
+    Workload(&'a Workload),
+    Service(&'a MeshService),
+    Policy(&'a MeshPolicy),
+    PeerAuthentication(&'a PeerAuthentication),
+    ServiceEntry(&'a ServiceEntry),
+    RequestAuthentication(&'a MeshRequestAuthentication),
+    Telemetry(&'a MeshTelemetryResource),
+    DestinationRule(&'a MeshDestinationRule),
+    ProxyConfig(&'a MeshProxyConfig),
+    Sidecar(&'a MeshSidecar),
+    VirtualServiceCorsPolicy(&'a MeshVirtualServiceCorsPolicy),
+    VirtualServiceHttpRoutes(&'a MeshVirtualServiceHttpRoutes),
+}
+
+/// Validate one normalized mesh object with exactly the checks
+/// [`MeshConfig::validate`] applies to it, so a producer can refuse the object
+/// that would make a data plane refuse its whole slice.
+///
+/// References to other objects (a policy's `targetRefs`, a workload's
+/// cross-namespace Service) are not judged here: the producer resolves them
+/// against its own inventory, and [`MeshConfig::validate_slice`] drops or
+/// tolerates them per data plane.
+pub(crate) fn validate_mesh_object(
+    object: MeshObjectRef<'_>,
+    istio_root_namespace: &str,
+) -> Vec<String> {
+    use std::slice::from_ref;
+
+    let mut subjects = MeshValidationSubjects::default();
+    match object {
+        MeshObjectRef::Workload(workload) => subjects.workloads = from_ref(workload),
+        MeshObjectRef::Service(service) => subjects.services = from_ref(service),
+        MeshObjectRef::Policy(policy) => subjects.policies = from_ref(policy),
+        MeshObjectRef::PeerAuthentication(policy) => subjects.peer_auths = from_ref(policy),
+        MeshObjectRef::ServiceEntry(entry) => subjects.service_entries = from_ref(entry),
+        MeshObjectRef::RequestAuthentication(policy) => {
+            subjects.request_authentications = from_ref(policy)
+        }
+        MeshObjectRef::Telemetry(telemetry) => subjects.telemetry_resources = from_ref(telemetry),
+        MeshObjectRef::DestinationRule(rule) => subjects.destination_rules = from_ref(rule),
+        MeshObjectRef::ProxyConfig(config) => subjects.proxy_configs = from_ref(config),
+        MeshObjectRef::Sidecar(sidecar) => subjects.sidecars = from_ref(sidecar),
+        MeshObjectRef::VirtualServiceCorsPolicy(policy) => {
+            let mut errors = Vec::new();
+            validate_virtual_service_cors_policies(from_ref(policy), &mut errors);
+            return errors;
+        }
+        MeshObjectRef::VirtualServiceHttpRoutes(routes) => {
+            let mut errors = Vec::new();
+            validate_virtual_service_http_routes(from_ref(routes), &mut errors);
+            return errors;
+        }
+    }
+    validate_mesh_config_internal(
+        &subjects,
+        MeshReferenceInventory::Object,
+        istio_root_namespace,
+        None,
+        None,
+    )
+}
+
 fn validate_mesh_config_internal(
-    workloads: &[Workload],
-    services: &[MeshService],
-    policies: &[MeshPolicy],
-    peer_auths: &[PeerAuthentication],
-    service_entries: &[ServiceEntry],
-    request_authentications: &[MeshRequestAuthentication],
-    telemetry_resources: &[MeshTelemetryResource],
-    destination_rules: &[MeshDestinationRule],
-    proxy_configs: &[MeshProxyConfig],
-    sidecars: &[MeshSidecar],
-    waypoint_bindings: &[MeshWaypointBinding],
+    subjects: &MeshValidationSubjects<'_>,
+    references: MeshReferenceInventory<'_>,
     istio_root_namespace: &str,
     trust_bundles: Option<&TrustBundleSet>,
     multi_cluster: Option<&MultiClusterConfig>,
 ) -> Vec<String> {
+    let MeshValidationSubjects {
+        workloads,
+        services,
+        policies,
+        peer_auths,
+        service_entries,
+        request_authentications,
+        telemetry_resources,
+        destination_rules,
+        proxy_configs,
+        sidecars,
+    } = *subjects;
     let mut errors = Vec::new();
 
     // Workloads
@@ -8346,7 +8578,9 @@ fn validate_mesh_config_internal(
                     "Workload {:?}.service_namespace: must not be empty when set",
                     wl.spiffe_id
                 ));
-            } else if service_namespace != wl.namespace {
+            } else if service_namespace != wl.namespace
+                && let Some(services) = references.attachment_services()
+            {
                 // Cross-namespace attachment is only valid when an authoritative
                 // MeshService in the target namespace names this workload. A bare
                 // service_namespace stamp without membership is fail-closed so
@@ -8529,8 +8763,7 @@ fn validate_mesh_config_internal(
                 policy_namespace: &policy.namespace,
             },
             &policy.scope,
-            services,
-            waypoint_bindings,
+            references,
             istio_root_namespace,
             &mut errors,
         );
@@ -8698,9 +8931,11 @@ fn validate_mesh_config_internal(
                 ));
             }
         }
-        if se.resolution != Resolution::Static && !se.endpoints.is_empty() {
+        // `NONE` forwards to the address the client dialed, so declared
+        // endpoints could never be used (Istio refuses the pair too).
+        if se.resolution == Resolution::None && !se.endpoints.is_empty() {
             errors.push(format!(
-                "ServiceEntry {:?}: endpoints are only valid when resolution=static",
+                "ServiceEntry {:?}: endpoints are only valid when resolution is static or dns",
                 se.name
             ));
         }
@@ -9035,18 +9270,19 @@ struct MeshPolicyTargetRefsIdentity<'a> {
 ///   Service/Gateway, unsupported class names, and non-root `GatewayClass`
 ///   ownership — are always hard errors, because those arms stay live and
 ///   matchable in the retained scope.
-/// * Gateway presence is checked only when `waypoint_bindings` is a real
-///   inventory. DP slices reconstruct `MeshConfig` without bindings (matching
-///   uses the live `waypoint_name` / class stamp), so an empty bindings list
-///   cannot prove a Gateway target is missing.
+/// * A target or class is only missing where the inventory can prove it
+///   ([`MeshReferenceInventory`]). A data plane rebuilds `MeshConfig` from a
+///   slice that carries no bindings and only the Services it may see, so there
+///   an absent Service, Gateway or class is not an error: matching stays
+///   exact, and the arm applies to nothing.
 fn validate_mesh_policy_target_refs_scope(
     identity: &MeshPolicyTargetRefsIdentity<'_>,
     scope: &PolicyScope,
-    services: &[MeshService],
-    waypoint_bindings: &[MeshWaypointBinding],
+    references: MeshReferenceInventory<'_>,
     istio_root_namespace: &str,
     errors: &mut Vec<String>,
 ) {
+    let waypoint_bindings = references.waypoint_bindings();
     let PolicyScope::TargetRefs { attachments } = scope else {
         return;
     };
@@ -9112,16 +9348,13 @@ fn validate_mesh_policy_target_refs_scope(
                 }
                 let is_service = matches!(attachment, PolicyTargetAttachment::Service { .. });
                 if is_service {
-                    let present = services
-                        .iter()
-                        .any(|service| service.namespace == *namespace && service.name == *name);
-                    if present {
-                        valid_attachments += 1;
-                    } else {
+                    if references.service_is_missing(namespace, name) {
                         unresolved.push(format!(
                             "{path}: Service {namespace:?}/{name:?} was not found in services; \
                              targeted policies fail closed when the target is missing"
                         ));
+                    } else {
+                        valid_attachments += 1;
                     }
                 } else if waypoint_bindings.is_empty() {
                     // No bindings inventory on this validation path (typical DP
@@ -9176,22 +9409,16 @@ fn validate_mesh_policy_target_refs_scope(
                     ));
                     continue;
                 }
-                if !is_supported_waypoint_gateway_class_name(name) {
-                    let known_on_binding = waypoint_bindings.iter().any(|binding| {
-                        binding
-                            .gateway_class_name
-                            .as_deref()
-                            .is_some_and(|class| class == name.as_str())
-                    });
-                    if !known_on_binding {
-                        // Unsupported class name is a structural refusal, not an
-                        // inventory miss — always hard-fail.
-                        errors.push(format!(
-                            "{path}: GatewayClass {name:?} is unsupported; \
-                             Ferrum accepts istio-waypoint/ferrum-waypoint class attachments"
-                        ));
-                        continue;
-                    }
+                if !is_supported_waypoint_gateway_class_name(name)
+                    && references.gateway_class_is_unknown(name)
+                {
+                    // Unsupported class name is a structural refusal, not an
+                    // inventory miss — always hard-fail.
+                    errors.push(format!(
+                        "{path}: GatewayClass {name:?} is unsupported; \
+                         Ferrum accepts istio-waypoint/ferrum-waypoint class attachments"
+                    ));
+                    continue;
                 }
                 valid_attachments += 1;
             }
@@ -9952,6 +10179,15 @@ fn validate_dr_connection_pool(
             "{context}.connection_pool_http.max_concurrent_streams must be positive (Istio `connectionPool.http.maxConcurrentStreams`; 0 would stall every HTTP/2 stream to the destination)"
         ));
     }
+}
+
+/// Whether every egress host of a Sidecar passes [`MeshConfig::validate`]
+/// once normalized.
+pub(crate) fn sidecar_egress_hosts_are_valid(egress: &[MeshSidecarEgress]) -> bool {
+    egress
+        .iter()
+        .flat_map(|entry| &entry.hosts)
+        .all(|host| is_valid_sidecar_host_pattern(&normalize_sidecar_egress_host_entry(host)))
 }
 
 fn is_valid_sidecar_host_pattern(pattern: &str) -> bool {

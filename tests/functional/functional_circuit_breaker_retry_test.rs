@@ -657,6 +657,140 @@ async fn stalled_streaming_upload_does_not_open_the_circuit_breaker() {
     }
 }
 
+/// A client that ends its own upload early is not a backend failure on either
+/// HTTP/1.1 dispatcher (the direct pool and reqwest), with the gateway-owned
+/// upload pump (a live `backend_write_timeout_ms`) and without one. A client
+/// that half-closes mid-body may still be reading, so it is answered `400`; one
+/// whose connection resets is gone, and only the access log sees its `499`.
+/// One charged `503` is seeded under `failure_threshold: 2`, so the streak
+/// tells a neutral outcome from both a failure and a success.
+#[tokio::test]
+#[ignore]
+async fn client_aborted_http1_upload_does_not_open_the_circuit_breaker() {
+    for (direct_h1, write_timeout_ms) in [
+        ("true", 30_000u64),
+        ("false", 30_000),
+        ("true", 0),
+        ("false", 0),
+    ] {
+        let case = format!("direct_h1={direct_h1} write_timeout_ms={write_timeout_ms}");
+        let request_count = Arc::new(AtomicU32::new(0));
+        let (backend_port, _backend) = start_complete_body_backend(request_count.clone()).await;
+        let proxy_id = "proxy-cb-aborted-upload";
+        let config = json!({
+            "version": "1",
+            "proxies": [{
+                "id": proxy_id,
+                "listen_path": "/cb-aborted",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": backend_port,
+                "strip_listen_path": true,
+                "backend_read_timeout_ms": 20000,
+                "backend_write_timeout_ms": write_timeout_ms,
+                "circuit_breaker": {
+                    "failure_threshold": 2,
+                    "timeout_seconds": 60,
+                    "success_threshold": 1
+                }
+            }],
+            "consumers": [],
+            "upstreams": [],
+            "plugin_configs": [{
+                "id": "access-log",
+                "plugin_name": "stdout_logging",
+                "config": {},
+                "scope": "global",
+                "enabled": true
+            }]
+        });
+        let mut gateway = TestGateway::builder()
+            .mode_file(serde_yaml::to_string(&config).expect("serialize abort config"))
+            .log_level("debug")
+            .env("FERRUM_POOL_HTTP1_DIRECT", direct_h1)
+            .capture_output()
+            .spawn()
+            .await
+            .expect("start gateway");
+        let client = reqwest::Client::new();
+        let seeded = client
+            .post(gateway.proxy_url("/cb-aborted/fail"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(seeded.status().as_u16(), 503, "{case}");
+        let streak = ("closed".to_string(), 1);
+        assert_eq!(
+            breaker_streak(&client, &gateway, proxy_id).await,
+            streak,
+            "{case}: the seeded 503 is one charged failure"
+        );
+
+        for reset in [false, true] {
+            let mut upload = tokio::net::TcpStream::connect(("127.0.0.1", gateway.proxy_port))
+                .await
+                .unwrap();
+            upload
+                .write_all(
+                    b"POST /cb-aborted/upload HTTP/1.1\r\nHost: localhost\r\n\
+                      Transfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n",
+                )
+                .await
+                .unwrap();
+            // Let the exchange reach the backend, which waits for the rest.
+            tokio::time::sleep(Duration::from_millis(500)).await;
+            if reset {
+                upload.set_zero_linger().expect("set abortive close");
+                drop(upload);
+                // The log line may carry the summary as an escaped string.
+                let client_closed = |logs: &str| {
+                    logs.replace('\\', "")
+                        .contains("\"response_status_code\":499")
+                };
+                let logs = gateway
+                    .wait_for_captured_output(client_closed, Duration::from_secs(15))
+                    .await
+                    .expect("read gateway output");
+                assert!(
+                    client_closed(&logs),
+                    "{case}: a reset client connection is a client-closed request: {logs}"
+                );
+            } else {
+                upload.shutdown().await.expect("half-close the upload");
+                let response = tokio::time::timeout(
+                    Duration::from_secs(10),
+                    read_one_http1_response(&mut upload),
+                )
+                .await
+                .expect("the half-closed client still gets its response");
+                assert!(
+                    response.starts_with("HTTP/1.1 400"),
+                    "{case}: an upload the client cut short is the client's failure: {response}"
+                );
+            }
+            assert_eq!(
+                breaker_streak(&client, &gateway, proxy_id).await,
+                streak,
+                "{case} reset={reset}: neither a backend failure nor a backend success"
+            );
+        }
+
+        let next = client
+            .post(gateway.proxy_url("/cb-aborted/upload"))
+            .body("0123456789")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            next.status().as_u16(),
+            200,
+            "{case}: the healthy backend must keep serving"
+        );
+        gateway.shutdown();
+    }
+}
+
 /// The HTTP/3 streaming bridge carries the same rule as the HTTP/1.1 and
 /// HTTP/2 dispatchers: an HTTP/3 client that opens an upload, sends one DATA
 /// frame and stops is answered `408` (health-neutral) when the response-header

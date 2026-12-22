@@ -24,6 +24,7 @@ use crate::modes::mesh::metric_tag_cel::{
     parse_metric_tag_cel_expression, validate_metric_tag_cel_for_families,
 };
 
+use super::gateway_api::{compare_creation_timestamps, parse_k8s_timestamp};
 use super::{
     K8sAccumulator, K8sObject, K8sTranslateError, K8sTranslationOptions,
     MeshRouteDispatchDestination, MeshRouteDispatchPolicy, ProxyUpsert, RouteBackend,
@@ -33,22 +34,23 @@ use super::{
     mesh_route_dispatch_published_config_bytes, mesh_route_dispatch_rules_for_proxy,
     namespaced_resource_key, optional_port_field, optional_target_weight_field,
     parse_istio_duration_ms, port_from_u64, proxy_for_route, request_termination_plugin_for_proxy,
-    resolve_workload_entry_service_attachment, resource_id,
-    route_backends_require_node_waypoint_authz, route_listen_path_admission_errors,
-    route_local_fault_delay_for_rule, route_local_fault_value_for_rule,
-    route_request_transformer_plugin_for_proxy, route_response_transformer_plugin_for_proxy,
-    sidecar_selector_from_istio, string_array, string_field, string_map, upstream_for_route,
-    workload_selector_from_istio,
+    resolve_workload_entry_service_attachment, route_backends_require_node_waypoint_authz,
+    route_listen_path_admission_errors, route_local_fault_delay_for_rule,
+    route_local_fault_value_for_rule, route_request_transformer_plugin_for_proxy,
+    route_response_transformer_plugin_for_proxy, sidecar_selector_from_istio, string_array,
+    string_field, string_map, upstream_for_route, workload_selector_from_istio,
 };
 use crate::config::types::{
     BackendScheme, MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRIES,
-    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_PLUGIN_CONFIG_SIZE, MAX_RETRIES,
-    MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy, RetryConfig,
-    validate_backend_tls_san_allow_list_entry, validate_backend_tls_sni,
-    validate_system_trust_roots_skip_verify_pairing, validate_tls_material_source_field,
+    MAX_BACKEND_TLS_SAN_ALLOW_LIST_ENTRY_LENGTH, MAX_ID_LENGTH, MAX_PLUGIN_CONFIG_SIZE,
+    MAX_RETRIES, MAX_TARGET_WEIGHT, MAX_TARGETS_PER_UPSTREAM, MAX_TIMEOUT_MS, PluginConfig, Proxy,
+    RetryConfig, digest_bound_resource_id, validate_backend_tls_san_allow_list_entry,
+    validate_backend_tls_sni, validate_system_trust_roots_skip_verify_pairing,
+    validate_tls_material_source_field,
 };
 use crate::plugins::mesh::workload_metrics::validate_istio_telemetry_config;
 use crate::startup::sanitize_startup_cause;
+use crate::time_compat::UtcTimestamp;
 
 const URI_LESS_MATCH_LISTEN_PATH: &str = "~.*";
 
@@ -85,6 +87,8 @@ pub(super) fn translate(
         }
         "WorkloadEntry" => {
             acc.mesh.workloads.push(workload_entry(acc, object)?);
+            acc.workload_entry_sources
+                .push(super::K8sResourceKey::from_object(object));
             Ok(true)
         }
         "VirtualService" => {
@@ -1547,8 +1551,9 @@ fn sidecar(object: &K8sObject) -> Result<MeshSidecar, K8sTranslateError> {
 /// namespace and `workloadSelector`) and every block that could not be
 /// translated takes its most restrictive form:
 ///
-/// * a declared `egress` that does not translate becomes an explicit empty
-///   `egress: []` (block all) with `outboundTrafficPolicy` `REGISTRY_ONLY`;
+/// * a declared `egress` that does not translate, or names a host no data
+///   plane accepts, becomes an explicit empty `egress: []` (block all) with
+///   `outboundTrafficPolicy` `REGISTRY_ONLY`;
 /// * a declared `ingress` that does not translate becomes an explicit empty
 ///   `ingress: []`, which replaces the default inbound listeners with none.
 ///
@@ -1558,12 +1563,16 @@ fn sidecar(object: &K8sObject) -> Result<MeshSidecar, K8sTranslateError> {
 pub(crate) fn refused_sidecar(object: &K8sObject) -> MeshSidecar {
     let workload_selector = sidecar_workload_selector(object);
     let (egress_inherits_defaults, egress, outbound_traffic_policy) = match sidecar_egress(object) {
-        Ok((inherits, egress)) => (
-            inherits,
-            egress,
-            classify_sidecar_outbound_traffic_policy(&object.spec).policy,
-        ),
-        Err(_) => (
+        Ok((inherits, egress))
+            if crate::modes::mesh::config::sidecar_egress_hosts_are_valid(&egress) =>
+        {
+            (
+                inherits,
+                egress,
+                classify_sidecar_outbound_traffic_policy(&object.spec).policy,
+            )
+        }
+        Ok(_) | Err(_) => (
             false,
             Vec::new(),
             Some(crate::modes::mesh::config::OutboundTrafficPolicy::RegistryOnly),
@@ -3686,6 +3695,49 @@ fn mtls_mode(value: &str) -> Result<MtlsMode, String> {
     }
 }
 
+/// List the translated ServiceEntries oldest `creationTimestamp` first, then by
+/// `namespace/name`: the order every Gateway API conflict uses.
+///
+/// `MeshConfig.service_entries` is a precedence list
+/// (`service_entries_by_precedence`): when two entries need the same external
+/// host, TCP port or UDP destination, the earlier one supplies it. Objects
+/// arrive sorted by namespace, so without this step the namespace's name would
+/// decide, and a new entry could displace one that is already in use. Slices
+/// and carriers keep the order, so data planes reach the same answer.
+pub(super) fn order_service_entries_by_age(acc: &mut K8sAccumulator, objects: &[&K8sObject]) {
+    if acc.mesh.service_entries.len() < 2 {
+        return;
+    }
+    let created_at: HashMap<(&str, &str), Option<UtcTimestamp>> = objects
+        .iter()
+        .filter(|object| object.kind == "ServiceEntry")
+        .map(|object| {
+            let created = object
+                .metadata
+                .creation_timestamp
+                .as_deref()
+                .and_then(parse_k8s_timestamp);
+            (
+                (
+                    object.metadata.namespace.as_str(),
+                    object.metadata.name.as_str(),
+                ),
+                created,
+            )
+        })
+        .collect();
+    let created = |entry: &ServiceEntry| {
+        created_at
+            .get(&(entry.namespace.as_str(), entry.name.as_str()))
+            .copied()
+            .flatten()
+    };
+    acc.mesh.service_entries.sort_by(|left, right| {
+        compare_creation_timestamps(&created(left), &created(right))
+            .then_with(|| (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name)))
+    });
+}
+
 fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> {
     let hosts = string_array(&object.spec, "hosts");
     if hosts.is_empty() {
@@ -3960,8 +4012,13 @@ fn workload_entry(acc: &K8sAccumulator, object: &K8sObject) -> Result<Workload, 
         ports: workload_ports(object)?,
         trust_domain: acc.options.trust_domain.clone(),
         namespace: object.metadata.namespace.clone(),
-        network: string_field(&object.spec, "network").map(ToOwned::to_owned),
-        cluster: string_field(&object.spec, "cluster").map(ToOwned::to_owned),
+        // An empty string is "unset", as for `locality` above.
+        network: string_field(&object.spec, "network")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned),
+        cluster: string_field(&object.spec, "cluster")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned),
         weight,
         locality,
         service_account: service_account_raw.map(ToOwned::to_owned),
@@ -4953,21 +5010,6 @@ fn l4_route_backend_binding(
 /// copy instead of replacing it.
 const L4_UPSTREAM_ID_PREFIX: &str = crate::proxy::stream_match::ISTIO_VS_L4_UPSTREAM_ID_PREFIX;
 
-/// Hex characters of the identity digest every generated L4 upstream id
-/// carries. 64 bits is far past birthday relevance for the per-cluster
-/// population of VirtualService `tcp[]`/`tls[]` route blocks.
-const L4_UPSTREAM_ID_DIGEST_HEX_LEN: usize = 16;
-
-/// The `__` separator plus the digest: the fixed tail every generated id ends
-/// with, reserved out of the id budget below.
-const L4_UPSTREAM_ID_SUFFIX_LEN: usize = 2 + L4_UPSTREAM_ID_DIGEST_HEX_LEN;
-
-/// Budget for the human-readable half of the id, so the whole id always fits
-/// `config::types::MAX_ID_LENGTH` and can never be rejected by
-/// `GatewayConfig::validate_resource_ids` for a long VirtualService name.
-const L4_UPSTREAM_ID_BODY_BUDGET: usize =
-    crate::config::types::MAX_ID_LENGTH - L4_UPSTREAM_ID_PREFIX.len() - L4_UPSTREAM_ID_SUFFIX_LEN;
-
 fn virtual_service_l4_upstream_id(
     route_kind: &str,
     namespace: &str,
@@ -4995,19 +5037,10 @@ fn virtual_service_l4_upstream_id(
     let name_len = vs_name.len();
     let identity =
         format!("{kind_len}|{route_kind}|{ns_len}|{namespace}|{name_len}|{vs_name}|{block_index}");
-    let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
-    let digest = &digest[..L4_UPSTREAM_ID_DIGEST_HEX_LEN];
-
-    let readable = format!("{route_kind}__{namespace}__{vs_name}__{block_index}");
-    let mut body = readable.replace(['/', '.'], "-");
-    if body.len() > L4_UPSTREAM_ID_BODY_BUDGET {
-        let mut end = L4_UPSTREAM_ID_BODY_BUDGET;
-        while end > 0 && !body.is_char_boundary(end) {
-            end -= 1;
-        }
-        body.truncate(end);
-    }
-    format!("{L4_UPSTREAM_ID_PREFIX}{body}__{digest}")
+    let readable =
+        format!("{L4_UPSTREAM_ID_PREFIX}{route_kind}__{namespace}__{vs_name}__{block_index}")
+            .replace(['/', '.'], "-");
+    digest_bound_resource_id(readable, &identity, 0)
 }
 
 fn virtual_service_l4_proxy_id(
@@ -5022,11 +5055,23 @@ fn virtual_service_l4_proxy_id(
     // underscores, and the generated numeric suffix does not either, so HTTP
     // VirtualService IDs built as `istio-vs-<namespace>-<name>-<suffix>` cannot
     // collide with L4 IDs for hyphenated names such as `foo-tls`.
-    format!(
+    let id = format!(
         "{}{route_kind}__{namespace}__{vs_name}__{block_index}-{match_index}",
         crate::proxy::stream_match::ISTIO_VS_L4_PROXY_ID_PREFIX
     )
-    .replace(['/', '.'], "-")
+    .replace(['/', '.'], "-");
+    if id.len() <= MAX_ID_LENGTH {
+        return id;
+    }
+    // A name too long for the id keeps the same prefix. The digest it ends in
+    // has no `-`, so it never equals an id that fits.
+    let identity = format!(
+        "{}|{route_kind}|{}|{namespace}|{}|{vs_name}|{block_index}|{match_index}",
+        route_kind.len(),
+        namespace.len(),
+        vs_name.len()
+    );
+    digest_bound_resource_id(id, &identity, 0)
 }
 
 /// Strictly parse top-level `spec.gateways` for the L4 translation path.
@@ -6176,11 +6221,12 @@ fn virtual_service_routes(
             } else {
                 let requires_node_waypoint_authz =
                     route_backends_require_node_waypoint_authz(&backends);
-                let upstream_id = resource_id(
+                let upstream_id = super::gateway_api::route_resource_id(
                     "istio-vs-upstream",
+                    object,
                     &object.metadata.namespace,
-                    &object.metadata.name,
                     &index.to_string(),
+                    0,
                 );
                 upstreams.push(upstream_for_route(
                     upstream_id.clone(),
@@ -6212,11 +6258,12 @@ fn virtual_service_routes(
             } else {
                 format!("{index}-{match_index}")
             };
-            let proxy_id = resource_id(
+            let proxy_id = super::gateway_api::route_resource_id(
                 "istio-vs",
+                object,
                 &object.metadata.namespace,
-                &object.metadata.name,
                 &suffix,
+                super::gateway_api::GATEWAY_API_ROUTE_DERIVED_PLUGIN_ID_PREFIX_LEN,
             );
 
             // Istio `http[].mirror`: attach a proxy-scoped `request_mirror`
@@ -7644,9 +7691,9 @@ pub(crate) fn cors_policy_translatable(cors: &Value) -> bool {
     );
     // Exact `*`, opaque exact `null`, effectively universal prefixes and
     // probe-universal regexes are screened here (issue #4269). A credentialed
-    // regex that only fails the host-pinning proof is projected on purpose:
-    // fail-closed `cors` construction rejects the update, so the route never
-    // loses CORS ownership. Credentialed
+    // regex that only fails the host-pinning proof is projected on purpose: the
+    // object checks (`mesh_admission`) then refuse this VirtualService, so its
+    // route is never published without the CORS policy it declares. Credentialed
     // exact `*` stays deferred because projecting it would drop credentials;
     // credentialed opaque/universal matcher is refused at construction, so it
     // must be deferred here rather than failing plugin construction later.
@@ -9527,7 +9574,9 @@ fn proxy_config(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config_sources::k8s::{K8sMetadata, K8sTranslationOptions, translate_k8s_objects};
+    use crate::config_sources::k8s::{
+        K8sMetadata, K8sTranslationOptions, resource_id, translate_k8s_objects,
+    };
     use crate::identity::spiffe::{SpiffeId, TrustDomain};
     use crate::modes::mesh::access_log_filter::AccessLogFilterExpr;
     use crate::modes::mesh::config::ParsedCidr;
@@ -14072,7 +14121,7 @@ extensionProviders:
                 serde_json::json!({
                     "jwtRules": [{
                         "issuer": "https://auth.example.com",
-                        "jwks": "{\"keys\":[{\"kty\":\"RSA\"}]}"
+                        "jwks": "{\"keys\":[]}"
                     }]
                 }),
             )],
@@ -14083,7 +14132,7 @@ extensionProviders:
         let mesh = result.config.mesh.expect("mesh config");
         let rule = &mesh.request_authentications[0].jwt_rules[0];
         assert!(rule.jwks_uri.is_none());
-        assert_eq!(rule.jwks.as_deref(), Some("{\"keys\":[{\"kty\":\"RSA\"}]}"));
+        assert_eq!(rule.jwks.as_deref(), Some("{\"keys\":[]}"));
     }
 
     #[test]

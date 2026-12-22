@@ -244,17 +244,46 @@ the end rather than refused because it is large. Empty and `null` containers
 (`"tool_calls": []`, `"tool_calls": null`) are the documented provider "no
 calls" shapes and are not markers.
 
+## Which request bodies are governed
+
+The client chooses the `Content-Type`, and an upstream may read a body without
+looking at it, so the label does not decide whether a request is governed.
+Every `POST` but native gRPC is buffered while a request surface or streaming
+response inspection is enabled:
+
+- **Declared JSON** — `application/json`, any `+json` (gRPC-Web excepted), and
+  `application/json-rpc` when `mcp_tool_calls` or `a2a_methods` is on — is
+  always in scope.
+- **Any other label, or none**: the body is in scope when it **may be a JSON
+  document**, by the same shared predicate `ai_prompt_shield`,
+  `ai_request_guard`, and `ai_semantic_firewall` use, and is then held to
+  exactly the declared-JSON rules. Forms, prose, uploads, and genuine gRPC-Web
+  frames are released.
+- **A `Content-Encoding`d body under one of those other labels** cannot be told
+  apart until it is decoded. In `mode: enforce` with a request surface enabled,
+  the shared
+  [representation gate](../plugin_execution_order.md#authoritative-backend-visible-request-representation-phase)
+  decodes it, the final request-body hook governs the plaintext, and a coding
+  the gate cannot decode is refused with `400`. `dry_run` never asks for that
+  decode.
+
+The global request-body limit and the gate's decode limits therefore apply to
+non-AI uploads on the same route too; keep the governor off routes that carry
+large ones.
+
 ## Fail-closed handling of uninspectable bodies
 
 In `mode: enforce`, a body the plugin is configured to govern but cannot
 inspect is **rejected** with `502 Bad Gateway` rather than
 forwarded ungoverned:
 
-- **Request path** (when any request surface is enabled, for JSON `POST`
-  bodies): a `Content-Encoding`d body (request decompression runs in later
-  body-transform hooks, so it is opaque here), a body larger than **4 MiB**, a
-  non-UTF-8 body, or a body that does not parse as JSON despite a JSON
-  content-type.
+- **Request path** (when any request surface is enabled, for `POST` bodies that
+  are JSON or may be): a `Content-Encoding`d body under a JSON media type
+  (request decompression runs in later body-transform hooks, so it is opaque
+  here), a body larger than **4 MiB**, a non-UTF-8 body, a body whose
+  `Content-Type` declares a `charset` other than UTF-8 (including any RFC 2231
+  `charset*` form), or a body that does not parse as JSON. See
+  [Which request bodies are governed](#which-request-bodies-are-governed).
 - **Response path** (when `response_tool_calls` is enabled): a 2xx
   **plaintext** (identity-encoded) JSON response body larger than **4 MiB**
   (padding must not smuggle tool calls past the parse limit) — for a body
