@@ -914,6 +914,24 @@ For a client that builds multipart bodies by hand, set
 `openapi_validator.request_error` in the transaction log. The accepted form is
 described in [Multipart bodies](openapi_validator.md#multipart-bodies).
 
+### Streamed uploads to an HTTP/3 backend are bounded by `backend_read_timeout_ms`
+
+**Behaviour change.** A streamed request body forwarded to a native HTTP/3
+backend must now finish within the route's `backend_read_timeout_ms` (default
+`30000`), as it already had to on HTTP/1.1 and HTTP/2 backends. Up to 1.1.1
+only the wait for the response head was bounded, so a route could behave
+differently once the capability probe moved its backend to HTTP/3.
+
+**Who is affected.** Routes whose backend is reached over HTTP/3 and whose
+clients need longer than `backend_read_timeout_ms` to send a request body. An
+upload that runs into the bound is answered `408` when the gateway is waiting
+for the client, and `504` when the client is still sending or the backend has
+stopped reading.
+
+**How to adjust.** Raise `backend_read_timeout_ms` on those routes above the
+longest upload you expect, or set it to `0` to remove the bound. The response
+head keeps its own full `backend_read_timeout_ms` after the upload ends.
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`

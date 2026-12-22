@@ -1428,6 +1428,21 @@ pub(crate) enum H3ClientRequestFault {
     /// (gRPC `RESOURCE_EXHAUSTED`), typed so no consumer keys the refusal on
     /// the error text (issue #7187).
     BodyTooLarge,
+    /// The client had not finished its upload when the response-header bound
+    /// (`backend_read_timeout_ms`) expired, and the gateway was waiting for its
+    /// next frame: `408`, as on every other streamed-upload dispatcher.
+    UploadStalled,
+}
+
+/// The typed [`H3PoolError`] for a client that had not finished its upload when
+/// the response-header bound expired.
+fn h3_client_upload_stalled_error() -> H3PoolError {
+    H3PoolError::client_request(
+        H3ClientRequestFault::UploadStalled,
+        anyhow::anyhow!(
+            "client had not finished its request upload when the response-header bound expired"
+        ),
+    )
 }
 
 /// The typed [`H3PoolError`] for a client upload that exceeded the effective
@@ -2149,6 +2164,10 @@ fn should_probe_selected_h3_cache_after_fast_path(fast_path_failed_pre_wire: boo
 pub(crate) struct H3Authorization<'a> {
     plan: Option<&'a crate::proxy::RequestAuthLifetimePlan>,
     client_deadline_at: Option<tokio::time::Instant>,
+    /// When a streamed client upload must have reached the backend whole
+    /// ([`Self::bounding_upload`]). `None` outside the upload phase, and for a
+    /// route with no `backend_read_timeout_ms`.
+    upload_at: Option<tokio::time::Instant>,
 }
 
 impl<'a> H3Authorization<'a> {
@@ -2159,6 +2178,34 @@ impl<'a> H3Authorization<'a> {
         Self {
             plan,
             client_deadline_at,
+            upload_at: None,
+        }
+    }
+
+    /// These bounds for the upload phase of a streamed request, which also has
+    /// to end within the route's response-header bound (`timeout_ms`, `0` =
+    /// unbounded), measured from now: the moment the backend stream opened.
+    ///
+    /// The other streamed-upload dispatchers count the client's upload time
+    /// against that bound too, so an upload that stops arriving cannot hold a
+    /// request stream on the shared backend connection. The bound is absolute,
+    /// so frames that trickle in do not extend it.
+    pub(crate) fn bounding_upload(self, timeout_ms: u64) -> Self {
+        let upload_at = if timeout_ms > 0 {
+            tokio::time::Instant::now().checked_add(Duration::from_millis(timeout_ms))
+        } else {
+            None
+        };
+        Self { upload_at, ..self }
+    }
+
+    /// Refuse an upload whose bound has passed, for a frame that carries no
+    /// payload: it is no progress, and no backend write follows that would
+    /// check the bound.
+    fn refuse_elapsed_upload(self) -> H3PoolResult<()> {
+        match self.upload_at {
+            Some(at) if tokio::time::Instant::now() >= at => Err(h3_client_upload_stalled_error()),
+            _ => Ok(()),
         }
     }
 
@@ -2172,10 +2219,15 @@ impl<'a> H3Authorization<'a> {
         self,
         protocol_at: Option<tokio::time::Instant>,
     ) -> crate::proxy::DispatchPhaseBound {
-        let phase_at = match (self.client_deadline_at, protocol_at) {
-            (Some(client), Some(protocol)) => Some(client.min(protocol)),
-            (client, protocol) => client.or(protocol),
-        };
+        let earliest =
+            |a: Option<tokio::time::Instant>, b: Option<tokio::time::Instant>| match (a, b) {
+                (Some(a), Some(b)) => Some(a.min(b)),
+                (a, b) => a.or(b),
+            };
+        let phase_at = earliest(
+            self.client_deadline_at,
+            earliest(self.upload_at, protocol_at),
+        );
         crate::proxy::compose_dispatch_phase_auth_bound(phase_at, self.plan)
     }
 }
@@ -2452,9 +2504,61 @@ where
     }
 }
 
+/// Wait for the client's next read of a streamed upload (a DATA frame, the
+/// trailer section, or the end) under `auth`'s bounds, including the upload
+/// bound ([`H3Authorization::bounding_upload`]).
+///
+/// The gateway has handed the backend everything the client sent when it waits
+/// here, so an upload bound that ends this wait is the client's timeout
+/// ([`H3ClientRequestFault::UploadStalled`]), never the backend's. A frame that
+/// is already there is returned even at the bound: the write that relays it
+/// checks the same bound and settles as the backend timeout, as an upload that
+/// is still arriving does on the other dispatchers. An authorization lifetime
+/// or client deadline is still checked before every poll.
+///
+/// `timer` belongs to the whole upload. Every instant `auth` composes is
+/// absolute, so the first read that has to wait arms it, later reads poll the
+/// same timer, and an upload that never waits arms none.
+pub(crate) async fn await_h3_client_upload<F>(
+    auth: H3Authorization<'_>,
+    mut timer: std::pin::Pin<&mut Option<tokio::time::Sleep>>,
+    read: F,
+) -> H3PoolResult<F::Output>
+where
+    F: std::future::Future,
+{
+    let bound = auth.compose(None);
+    let Some(at) = bound.at else {
+        return Ok(read.await);
+    };
+    let lifetime_owns = bound.authorization_wins || bound.at == auth.client_deadline_at;
+    tokio::pin!(read);
+    let output = std::future::poll_fn(|cx| {
+        if lifetime_owns && tokio::time::Instant::now() >= at {
+            return std::task::Poll::Ready(None);
+        }
+        if let std::task::Poll::Ready(output) = std::future::Future::poll(read.as_mut(), cx) {
+            return std::task::Poll::Ready(Some(output));
+        }
+        if timer.is_none() {
+            timer.set(Some(tokio::time::sleep_until(at)));
+        }
+        match timer.as_mut().as_pin_mut() {
+            Some(expiry) => std::future::Future::poll(expiry, cx).map(|()| None),
+            None => std::task::Poll::Pending,
+        }
+    })
+    .await;
+    match output {
+        Some(output) => Ok(output),
+        None if lifetime_owns => Err(h3_authorization_error(bound, auth, true)),
+        None => Err(h3_client_upload_stalled_error()),
+    }
+}
+
 /// A write keeps its own idle watermark and the request's absolute lifetime.
 /// Capturing their winner before polling preserves attribution on a late wake.
-async fn await_h3_write_under_authorization<F, T, E>(
+pub(crate) async fn await_h3_write_under_authorization<F, T, E>(
     auth: H3Authorization<'_>,
     timeout_ms: u64,
     write: F,
@@ -2486,6 +2590,13 @@ where
             if dispatch.authorization_wins || dispatch.at == auth.client_deadline_at =>
         {
             Err(h3_authorization_error(dispatch, auth, true))
+        }
+        // The response-header bound passed while the backend still had upload
+        // data to take: the backend's timeout, like the write watermark.
+        Ok(Err(_)) | Err(_) if auth.upload_at.is_some() && dispatch.at == auth.upload_at => {
+            Err(H3PoolError::write_timeout(anyhow::anyhow!(
+                "the response-header bound expired while the request upload was still being relayed"
+            )))
         }
         Ok(Err(_)) | Err(_) => Err(H3PoolError::write_timeout(anyhow::anyhow!(
             "backend request body write timeout after {timeout_ms}ms"
@@ -4757,6 +4868,8 @@ impl Http3ConnectionPool {
         // `proxy.backend_read_timeout_ms`, but the native-H3 gRPC path overrides it
         // with `0` when a client `grpc-timeout` is present so the outer absolute
         // deadline governs the header wait instead of the (shorter) read timeout.
+        // It also bounds the upload phase, measured from the opened stream
+        // (`H3Authorization::bounding_upload`).
         header_read_timeout_ms: u64,
         // Set to `true` the instant `send_request` opens the backend stream (the
         // request reaches the wire). The native-H3 gRPC dispatch wraps this future
@@ -4806,10 +4919,16 @@ impl Http3ConnectionPool {
         let mut declared_length =
             crate::http3::stream_util::H3RequestBodyLength::new(declared_content_length);
         let mut grpc_tap = grpc_messages;
+        // The upload phase ends within the response-header bound; the wait for
+        // the response head after it keeps its own.
+        let response_auth = auth;
+        let auth = auth.bounding_upload(header_read_timeout_ms);
+        let upload_timer: Option<tokio::time::Sleep> = None;
+        tokio::pin!(upload_timer);
         let uploaded = async {
             loop {
-                let recv_res = await_h3_dispatch(auth, true, None, async {
-                    Ok(frontend_stream.recv_data().await)
+                let recv_res = await_h3_client_upload(auth, upload_timer.as_mut(), async {
+                    frontend_stream.recv_data().await
                 })
                 .await?;
                 // Only a read failure the client caused (a reset or a lost
@@ -4840,6 +4959,7 @@ impl Http3ConnectionPool {
                     }
                 }
                 if len == 0 {
+                    auth.refuse_elapsed_upload()?;
                     continue;
                 }
                 let data = chunk.copy_to_bytes(len);
@@ -4877,8 +4997,8 @@ impl Http3ConnectionPool {
             // or a lost connection after the trailers is the client cancelling the
             // request (issue #6022): it takes the client-disconnect arm, and the
             // upload guard resets the backend stream instead of finishing it.
-            let trailers = await_h3_dispatch(auth, true, None, async {
-                Ok(frontend_stream.recv_trailers().await)
+            let trailers = await_h3_client_upload(auth, upload_timer.as_mut(), async {
+                frontend_stream.recv_trailers().await
             })
             .await?;
             match trailers {
@@ -4935,9 +5055,12 @@ impl Http3ConnectionPool {
         // stalled client upload.
         upload_complete.store(true, Ordering::Release);
 
-        let response =
-            recv_h3_response_under_authorization(&mut backend_stream, header_read_timeout_ms, auth)
-                .await?;
+        let response = recv_h3_response_under_authorization(
+            &mut backend_stream,
+            header_read_timeout_ms,
+            response_auth,
+        )
+        .await?;
         let status = response.status().as_u16();
 
         let response_headers = collect_h3_response_headers(response.headers());
@@ -5319,10 +5442,15 @@ impl Http3ConnectionPool {
         let mut upload = H3UploadResetGuard::new(&mut backend_stream);
         let mut total_sent: usize = 0;
         let mut grpc_tap = grpc_messages;
+        // The upload phase ends within the response-header bound; the wait for
+        // the response head after it keeps its own.
+        let response_auth = auth;
+        let auth = auth.bounding_upload(proxy.backend_read_timeout_ms);
+        let upload_timer: Option<tokio::time::Sleep> = None;
+        tokio::pin!(upload_timer);
         let uploaded = async {
             while let Some(frame_result) =
-                await_h3_dispatch(auth, true, None, async { Ok(frontend_body.frame().await) })
-                    .await?
+                await_h3_client_upload(auth, upload_timer.as_mut(), frontend_body.frame()).await?
             {
                 let frame = frame_result.map_err(|e| h1h2_client_upload_read_error(&e))?;
                 let Ok(mut chunk) = frame.into_data() else {
@@ -5336,6 +5464,7 @@ impl Http3ConnectionPool {
                     }
                 }
                 if len == 0 {
+                    auth.refuse_elapsed_upload()?;
                     continue;
                 }
                 let data = chunk.copy_to_bytes(len);
@@ -5381,7 +5510,7 @@ impl Http3ConnectionPool {
         let response = recv_h3_response_under_authorization(
             &mut backend_stream,
             proxy.backend_read_timeout_ms,
-            auth,
+            response_auth,
         )
         .await?;
         let status = response.status().as_u16();

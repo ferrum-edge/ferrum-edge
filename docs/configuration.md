@@ -1506,10 +1506,16 @@ proxies it has three roles:
   outcome is not counted against the backend: it is neutral to the circuit
   breaker, passive health checks, adaptive concurrency, and least-latency. It
   applies to every streamed-upload dispatcher (HTTP/1.1 direct pool and
-  reqwest, direct HTTP/2 including its unlimited passthrough arm, native gRPC,
-  sidecar mesh-mTLS, HBONE, Unix sockets, and the HTTP/3 streaming bridges),
-  whatever `backend_write_timeout_ms` is and whether or not the request
-  carries an authorization lifetime.
+  reqwest, direct HTTP/2 including its unlimited passthrough arm, native
+  HTTP/3 backends, native gRPC, sidecar mesh-mTLS, HBONE, Unix sockets, and
+  the HTTP/3 streaming bridges), whatever `backend_write_timeout_ms` is and
+  whether or not the request carries an authorization lifetime.
+
+  On a native HTTP/3 backend the upload and the response head each get the
+  bound: the upload must finish within `backend_read_timeout_ms` of the
+  backend stream opening, and the head wait after it starts a new one. Give
+  routes that carry longer uploads a larger value, or `0`, on every backend
+  protocol.
 
   **Unfinished uploads end the connection.** Whenever the gateway answers a
   request itself before the backend answered (this `408`, a `504`, a `502`,
@@ -1546,8 +1552,9 @@ proxies it has three roles:
   - A backend that stops reading the upload is charged (`504` /
     `read_write_timeout`) once it has stopped the gateway from sending: its
     HTTP/2 flow-control window (stream or connection) is exhausted (hyper holds
-    the next chunk and stops polling the body), or, over HTTP/1.1, the
-    gateway's write buffer and the kernel socket buffers are full. Until
+    the next chunk and stops polling the body), its HTTP/3 stream or
+    connection credit is exhausted, or, over HTTP/1.1, the gateway's write
+    buffer and the kernel socket buffers are full. Until
     then the gateway keeps taking client data, and if the client has also
     paused, the timeout is attributed to the client.
   - An upload that is still arriving when the bound fires stays a `504`.

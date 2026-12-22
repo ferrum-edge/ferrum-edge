@@ -781,6 +781,261 @@ async fn stalled_h3_streaming_upload_does_not_open_the_circuit_breaker() {
     gateway.shutdown();
 }
 
+/// A client upload to a native HTTP/3 backend takes the same rule on every
+/// client protocol: one that sends a frame and stops is answered `408` at the
+/// response-header bound, its backend stream is reset rather than finished,
+/// and neither the breaker (which here opens on one charged failure, `408`
+/// included) nor the pooled QUIC connection pays for it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn stalled_upload_to_an_http3_backend_does_not_open_the_circuit_breaker() {
+    use super::functional_h3_drain_refusal_hooks_test::{
+        UPLOAD_PATH, base_proxy, gateway_yaml, open_upload_stream_with_headers, proxy_url,
+        spawn_h3_gateway, spawn_native_h3_backend, wait_for_h3_supported,
+    };
+    use crate::scaffolding::backends::H3Step;
+    use futures_util::StreamExt;
+
+    const HEADER_BOUND: Duration = Duration::from_millis(1_500);
+    const ANSWER_LIMIT: Duration = Duration::from_secs(10);
+
+    for frontend in ["http/1.1", "h2c", "h3"] {
+        let (backend_port, backend) = spawn_native_h3_backend(
+            "stalled-upload-native-h3",
+            vec![
+                H3Step::AcceptStream,
+                H3Step::ReadRequestData,
+                H3Step::ExpectRequestReset,
+                // The follow-up request, on this same QUIC connection.
+                H3Step::AcceptStream,
+                H3Step::RespondHeadersEndStream(vec![(":status", "200".to_string())]),
+                H3Step::StallFor(Duration::from_secs(30)),
+            ],
+        )
+        .await;
+        let mut proxy = base_proxy("https", backend_port);
+        proxy["backend_read_timeout_ms"] = json!(HEADER_BOUND.as_millis() as u64);
+        proxy["pool_http3_connections_per_backend"] = json!(1);
+        proxy["circuit_breaker"] = json!({
+            "failure_threshold": 1,
+            "timeout_seconds": 60,
+            "success_threshold": 1,
+            "failure_status_codes": [408, 502, 503, 504],
+        });
+        let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, Vec::new()), &[]).await;
+        wait_for_h3_supported(&harness).await;
+
+        // One frame, then silence on an open connection.
+        let started = Instant::now();
+        let (status, body) = match frontend {
+            "http/1.1" => {
+                let address = harness.proxy_base_url().trim_start_matches("http://");
+                let mut stream = tokio::net::TcpStream::connect(address)
+                    .await
+                    .expect("HTTP/1.1 client");
+                let request = format!(
+                    "POST {UPLOAD_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+                );
+                stream
+                    .write_all(request.as_bytes())
+                    .await
+                    .expect("first chunk");
+                let response =
+                    tokio::time::timeout(ANSWER_LIMIT, read_one_http1_response(&mut stream))
+                        .await
+                        .expect("a stalled HTTP/1.1 upload must get a bounded answer");
+                let status = response
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|status| status.parse::<u16>().ok())
+                    .expect("HTTP/1.1 status line");
+                (status, response)
+            }
+            "h2c" => {
+                let client = reqwest::Client::builder()
+                    .http2_prior_knowledge()
+                    .build()
+                    .expect("h2c client");
+                let upload = futures_util::stream::once(async {
+                    Ok::<_, std::io::Error>(bytes::Bytes::from_static(b"hello"))
+                })
+                .chain(futures_util::stream::pending());
+                let response = tokio::time::timeout(
+                    ANSWER_LIMIT,
+                    client
+                        .post(harness.proxy_url(UPLOAD_PATH))
+                        .header("content-type", "application/octet-stream")
+                        .body(reqwest::Body::wrap_stream(upload))
+                        .send(),
+                )
+                .await
+                .expect("a stalled HTTP/2 upload must get a bounded answer")
+                .expect("HTTP/2 response");
+                let status = response.status().as_u16();
+                (status, response.text().await.expect("HTTP/2 body"))
+            }
+            _ => {
+                let mut stream = open_upload_stream_with_headers(
+                    &proxy_url(https_port, UPLOAD_PATH),
+                    "application/octet-stream",
+                    &[],
+                )
+                .await;
+                stream
+                    .send_raw_data(bytes::Bytes::from_static(b"hello"))
+                    .await
+                    .expect("first DATA frame");
+                let (status, _headers) = tokio::time::timeout(ANSWER_LIMIT, stream.recv_response())
+                    .await
+                    .expect("a stalled HTTP/3 upload must get a bounded answer")
+                    .expect("HTTP/3 response");
+                let (body, _trailers) = stream
+                    .recv_body_and_trailers()
+                    .await
+                    .expect("HTTP/3 response body");
+                (status.as_u16(), String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let elapsed = started.elapsed();
+        let logs = harness.captured_combined().unwrap_or_default();
+        assert_eq!(
+            status, 408,
+            "{frontend}: a stalled upload is the client's timeout, got {body:?}; logs:\n{logs}"
+        );
+        assert!(
+            body.contains(r#"{"error":"Request body read timed out"}"#),
+            "{frontend}: {body:?}"
+        );
+        assert!(
+            elapsed >= HEADER_BOUND.saturating_sub(Duration::from_millis(100)),
+            "{frontend}: ended before the response-header bound: {elapsed:?}"
+        );
+
+        // The backend saw the partial upload reset, never a clean end.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while backend.request_resets() == 0 {
+            let errors = backend.step_errors().await;
+            assert!(
+                errors.is_empty() && Instant::now() < deadline,
+                "{frontend}: the backend stream was not reset: {errors:?}; logs:\n{logs}"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        assert_eq!(
+            backend.received_requests().await[0].body,
+            b"hello",
+            "{frontend}"
+        );
+
+        // The breaker is still closed and the connection still pooled.
+        let connections = backend.accepted_connections();
+        let next = reqwest::Client::new()
+            .get(harness.proxy_url("/api/next"))
+            .send()
+            .await
+            .expect("follow-up request");
+        assert_eq!(
+            next.status().as_u16(),
+            200,
+            "{frontend}: the healthy backend must keep serving; logs:\n{}",
+            harness.captured_combined().unwrap_or_default()
+        );
+        assert_eq!(
+            backend.accepted_connections(),
+            connections,
+            "{frontend}: a stalled upload must not cost the shared QUIC connection"
+        );
+    }
+}
+
+/// The response-header bound covers a native HTTP/3 upload and the head wait
+/// after it separately: an upload that used most of the bound still leaves the
+/// backend all of it to answer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore]
+async fn slow_upload_to_an_http3_backend_keeps_the_full_response_head_wait() {
+    use super::functional_h3_drain_refusal_hooks_test::{
+        UPLOAD_PATH, base_proxy, gateway_yaml, open_upload_stream_with_headers, proxy_url,
+        spawn_h3_gateway, spawn_native_h3_backend, wait_for_h3_supported,
+    };
+    use crate::scaffolding::backends::H3Step;
+
+    // Upload 2 s of a 3 s bound; the head arrives 4 s after the first frame.
+    const HEADER_BOUND_MS: u64 = 3_000;
+    const UPLOAD_PAUSE: Duration = Duration::from_secs(2);
+    const HEAD_DELAY: Duration = Duration::from_secs(4);
+
+    for frontend in ["http/1.1", "h3"] {
+        let (backend_port, _backend) = spawn_native_h3_backend(
+            "slow-upload-native-h3",
+            vec![
+                H3Step::AcceptStream,
+                H3Step::ReadRequestData,
+                H3Step::StallFor(HEAD_DELAY),
+                H3Step::RespondHeadersEndStream(vec![(":status", "200".to_string())]),
+                H3Step::StallFor(Duration::from_secs(30)),
+            ],
+        )
+        .await;
+        let mut proxy = base_proxy("https", backend_port);
+        proxy["backend_read_timeout_ms"] = json!(HEADER_BOUND_MS);
+        let (harness, https_port) = spawn_h3_gateway(gateway_yaml(proxy, Vec::new()), &[]).await;
+        wait_for_h3_supported(&harness).await;
+
+        let status = if frontend == "h3" {
+            let mut stream = open_upload_stream_with_headers(
+                &proxy_url(https_port, UPLOAD_PATH),
+                "application/octet-stream",
+                &[],
+            )
+            .await;
+            stream
+                .send_raw_data(bytes::Bytes::from_static(b"hello"))
+                .await
+                .expect("first DATA frame");
+            tokio::time::sleep(UPLOAD_PAUSE).await;
+            stream.finish().await.expect("request end");
+            let (status, _headers) =
+                tokio::time::timeout(Duration::from_secs(15), stream.recv_response())
+                    .await
+                    .expect("bounded HTTP/3 answer")
+                    .expect("HTTP/3 response");
+            status.as_u16()
+        } else {
+            let address = harness.proxy_base_url().trim_start_matches("http://");
+            let mut stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("HTTP/1.1 client");
+            let request = format!(
+                "POST {UPLOAD_PATH} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nhello\r\n"
+            );
+            stream
+                .write_all(request.as_bytes())
+                .await
+                .expect("first chunk");
+            tokio::time::sleep(UPLOAD_PAUSE).await;
+            stream.write_all(b"0\r\n\r\n").await.expect("request end");
+            let response = tokio::time::timeout(
+                Duration::from_secs(15),
+                read_one_http1_response(&mut stream),
+            )
+            .await
+            .expect("bounded HTTP/1.1 answer");
+            response
+                .split_whitespace()
+                .nth(1)
+                .and_then(|status| status.parse::<u16>().ok())
+                .expect("HTTP/1.1 status line")
+        };
+        assert_eq!(
+            status,
+            200,
+            "{frontend}: a finished upload must not shorten the response-head wait; logs:\n{}",
+            harness.captured_combined().unwrap_or_default()
+        );
+    }
+}
+
 // ============================================================================
 // Retry Logic Test
 // ============================================================================

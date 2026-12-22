@@ -1784,6 +1784,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
   Status, body and `X-Gateway-Error` are unchanged.
 
+- **A streamed upload to an HTTP/3 backend is bounded by
+  `backend_read_timeout_ms`.** On HTTP/1.1 and HTTP/2 backends the
+  response-header bound already covers the time the client takes to send its
+  body. On a native HTTP/3 backend it started only after the upload ended, so
+  an upload that stopped arriving held its request stream on the shared
+  backend connection with no limit. The upload must now finish within the
+  bound, for HTTP/1.1, HTTP/2 and HTTP/3 clients. A client that had not
+  finished is answered `408` with `error_class=client_disconnect`, which
+  counts for nothing in the circuit breaker, passive health or adaptive
+  concurrency; an upload that is still arriving, or that the backend stopped
+  taking, is the ordinary `504`. The backend stream is reset and the QUIC
+  connection stays pooled. The response head keeps its own full bound after
+  the upload. **Upgrade note:** routes to HTTP/3 backends with uploads longer
+  than `backend_read_timeout_ms` (default 30 seconds) need a larger value, or
+  `0`.
+
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,
   `X-Forwarded-Proto` and `X-Forwarded-Host` (and of an untrusted peer's

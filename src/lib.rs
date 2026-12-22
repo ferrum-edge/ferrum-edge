@@ -14749,6 +14749,82 @@ pub mod _test_support {
         })
     }
 
+    /// How a streamed upload to a native-H3 backend ended under its bounds.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum NativeH3UploadEndForTest {
+        /// Every frame was read and relayed.
+        Relayed,
+        /// The bound expired while the gateway waited for the client.
+        ClientStalled,
+        /// The bound expired while a frame was still being relayed.
+        BackendTimeout,
+        ClientDeadline,
+        AuthorizationLifetime,
+        Other,
+    }
+
+    /// Drive the production bounds of the native-H3 upload relay loops: each
+    /// `(client_gap, backend_gap)` frame takes that long to arrive and then
+    /// that long to relay. Returns how the upload ended and whether it armed
+    /// the upload's one timer.
+    pub async fn drive_native_h3_upload_for_test(
+        client_at: Option<tokio::time::Instant>,
+        auth: Option<&RequestAuthLifetimePlanForTest>,
+        upload_timeout_ms: u64,
+        write_timeout_ms: u64,
+        frames: &[(std::time::Duration, std::time::Duration)],
+    ) -> (NativeH3UploadEndForTest, bool) {
+        async fn pause(gap: std::time::Duration) {
+            if !gap.is_zero() {
+                tokio::time::sleep(gap).await;
+            }
+        }
+        let auth = crate::http3::client::H3Authorization::new(client_at, auth)
+            .bounding_upload(upload_timeout_ms);
+        let timer: Option<tokio::time::Sleep> = None;
+        tokio::pin!(timer);
+        let relayed: crate::http3::client::H3PoolResult<()> = async {
+            for &(client_gap, backend_gap) in frames {
+                crate::http3::client::await_h3_client_upload(
+                    auth,
+                    timer.as_mut(),
+                    pause(client_gap),
+                )
+                .await?;
+                crate::http3::client::await_h3_write_under_authorization(
+                    auth,
+                    write_timeout_ms,
+                    async {
+                        pause(backend_gap).await;
+                        Ok::<(), std::io::Error>(())
+                    },
+                    "send_data",
+                )
+                .await?;
+            }
+            Ok(())
+        }
+        .await;
+        let end = match relayed {
+            Ok(()) => NativeH3UploadEndForTest::Relayed,
+            Err(error) if error.authorization_expiry().is_some() => {
+                NativeH3UploadEndForTest::AuthorizationLifetime
+            }
+            Err(error) if error.client_deadline_expired() => {
+                NativeH3UploadEndForTest::ClientDeadline
+            }
+            Err(error)
+                if error.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled) =>
+            {
+                NativeH3UploadEndForTest::ClientStalled
+            }
+            Err(error) if error.is_read_timeout() => NativeH3UploadEndForTest::BackendTimeout,
+            Err(_) => NativeH3UploadEndForTest::Other,
+        };
+        (end, timer.is_some())
+    }
+
     /// Exercise the production native-H3 pool with a captured plan and a
     /// controlled TLS-config checkout, including the explicit-target path.
     /// Supply finalized backend headers, including Host: the pool uses a
