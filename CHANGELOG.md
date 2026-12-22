@@ -998,6 +998,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `workloads`), keep only mesh-wide policies, or leave NodeWaypoint UDP/DTLS
     authorization to the mesh-injected `__mesh_authz`.
 
+- **`ai_rate_limiter` and `ai_token_metrics` read usage from every stream form
+  the providers document.** Gemini's `streamGenerateContent` without `alt=sse`
+  answers with one JSON array of stream frames, Ollama and Cohere v1 stream
+  newline-delimited JSON, and none of the three was read, so those calls were
+  charged the estimate instead of the reported tokens. All of them are now read
+  by the shared usage extractor, and `provider` accepts `ollama`. When a response
+  delivers output that no usage report covers (the client left early, or the
+  provider reports usage only on request), `ai_rate_limiter` now charges at least
+  an estimate of that output, so `count_mode: completion_tokens` no longer
+  charges nothing for a request without an output cap. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-token-budgets-cover-more-stream-forms-and-unreported-output).
+
 - **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
