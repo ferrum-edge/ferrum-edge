@@ -7,6 +7,7 @@ usage() {
     'Usage: dispatch-agent.sh --worktree ABS_PATH --prompt-file ABS_PATH' \
     '                         [--effort low|medium|high|xhigh]' \
     '                         [--name NAME]' \
+    '                         [--allow-agent-config-changes]' \
     '' \
     'Runs the standalone Google Antigravity agy CLI headless (agy --print)' \
     'against Gemini 4 Neon (gemini-4-neon). --effort selects the Neon thinking' \
@@ -16,6 +17,7 @@ usage() {
 
 model='gemini-4-neon'
 worktree=''
+allow_config_changes='false'
 prompt_file=''
 effort='high'
 name=''
@@ -67,6 +69,10 @@ while (($#)); do
       name=${2-}
       shift 2
       ;;
+    --allow-agent-config-changes)
+      allow_config_changes='true'
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -109,6 +115,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../../_lib/resolve-agent-bin.sh
 . "$script_dir/../../_lib/resolve-agent-bin.sh"
+# shellcheck source=../../_lib/worktree-isolation.sh
+. "$script_dir/../../_lib/worktree-isolation.sh"
 
 agy_bin=$(resolve_agent_bin agy AGY_BIN \
   "${HOME}/.local/bin/agy" \
@@ -123,6 +131,7 @@ if [[ "$physical_worktree" != "$physical_root" ]]; then
   printf 'Launch path must be the git worktree root: %s\n' "$physical_root" >&2
   exit 2
 fi
+require_unchanged_agent_config "$physical_root" "$allow_config_changes" || exit 2
 
 # agy --print takes the prompt as its value and does not read stdin, so the
 # prompt travels on argv. Prompts must never contain secrets (see SKILL.md).
@@ -160,6 +169,8 @@ printf '[antigravity-neon-agents] dispatch model=%s effort=%s worktree=%s bin=%s
 # --disable-slash-commands:      no slash-command or skill expansion in print
 #                                mode, so candidate-authored skills (including
 #                                these dispatch skills) are not expanded.
+# Hooks, MCP servers and plugins under .agents are covered by
+# require_unchanged_agent_config above.
 # --output-format stream-json:   one NDJSON event per step for liveness; the
 #                                final `result` event carries status and the
 #                                conversation_id for `agy --conversation`.

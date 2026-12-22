@@ -4564,6 +4564,7 @@ pub mod client {
     use std::io;
     use std::net::{IpAddr, SocketAddr};
     use std::pin::Pin;
+    use std::sync::Arc;
     use std::task::{Context, Poll};
     use std::time::Duration;
 
@@ -4585,6 +4586,7 @@ pub mod client {
 
     use crate::config::BackendEgressPolicy;
     use crate::dns::{DnsCache, DnsConfig};
+    use crate::tls::client_sessions::SessionReuse;
     use crate::tls::source::SecretString;
 
     #[derive(Debug, Clone)]
@@ -5120,17 +5122,24 @@ pub mod client {
             .map_err(|error| AcmeClientError::DeserializeCredentials(error.to_string()))
     }
 
+    /// Verifies the directory with the platform's trust store. ALPN is left
+    /// empty: hyper-rustls sets it from the protocols the connector enables.
+    fn acme_tls_config() -> Result<rustls::ClientConfig, rustls::Error> {
+        let provider = Arc::new(crate::fips::base_crypto_provider());
+        let verifier = rustls_platform_verifier::Verifier::new(provider)?;
+        Ok(crate::tls::auxiliary_client_config_builder()?
+            .with_server_verifier(Arc::new(verifier), SessionReuse::UntilChainExpires)
+            .with_no_client_auth())
+    }
+
     fn build_policy_http_client(
         endpoint_policy: super::AcmeEndpointPolicy,
         dns_cache: DnsCache,
     ) -> Result<Box<dyn HttpClient>, AcmeClientError> {
         let connector = ScreenedAcmeConnector::new(dns_cache);
-        // The provider is named rather than left to rustls's process-default
-        // lookup, which panics when both of its providers are linked and no
-        // default was installed.
+        let tls = acme_tls_config().map_err(|error| AcmeClientError::Client(error.to_string()))?;
         let https = HttpsConnectorBuilder::new()
-            .with_provider_and_platform_verifier(crate::fips::base_crypto_provider())
-            .map_err(|error| AcmeClientError::Client(error.to_string()))?
+            .with_tls_config(tls)
             .https_only()
             .enable_http1()
             .enable_http2()

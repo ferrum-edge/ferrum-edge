@@ -8,16 +8,16 @@ use aya_ebpf::maps::lpm_trie::Key as LpmKey;
 use aya_ebpf::programs::SockAddrContext;
 use aya_ebpf::EbpfContext;
 
+use crate::capture_port::outbound_capture_port;
 use crate::maps::{
-    FERRUM_BYPASS_UIDS, FERRUM_CAPTURE_CONFIG, FERRUM_CIDR_EXCLUDE6, FERRUM_CIDR_INCLUDE6,
-    FERRUM_INCLUDE_PORTS, FERRUM_ORIG_DST6, FERRUM_PORT_EXCLUDE, FERRUM_WORKLOAD_IDENTITY,
+    FERRUM_BYPASS_UIDS, FERRUM_CIDR_EXCLUDE6, FERRUM_CIDR_INCLUDE6, FERRUM_INCLUDE_PORTS,
+    FERRUM_ORIG_DST6, FERRUM_PORT_EXCLUDE, FERRUM_WORKLOAD_IDENTITY,
 };
 use crate::sock_ops_emit::emit_drop_reason;
 use ferrum_ebpf_common::{
     host_port_to_sock_addr_user_port, is_tcp_stream_connect, sock_addr_user_port_to_host, CidrKey6,
-    IncludePortsPolicy, OrigDst6, OrigDstKey, WorkloadIdentity, FERRUM_CAPTURE_CONFIG_KEY,
-    IPV6_LOOPBACK_NBO, OUTBOUND_CAPTURE_PORT, SOCK_OPS_DROP_BYPASS_UID_HIT,
-    SOCK_OPS_DROP_EXCLUDE_CIDR_HIT, SOCK_OPS_DROP_EXCLUDE_PORT_HIT,
+    IncludePortsPolicy, OrigDst6, OrigDstKey, WorkloadIdentity, IPV6_LOOPBACK_NBO,
+    SOCK_OPS_DROP_BYPASS_UID_HIT, SOCK_OPS_DROP_EXCLUDE_CIDR_HIT, SOCK_OPS_DROP_EXCLUDE_PORT_HIT,
     SOCK_OPS_DROP_NOT_IN_INCLUDE_CIDR,
 };
 
@@ -120,15 +120,6 @@ fn source_workload_identity() -> WorkloadIdentity {
     match unsafe { FERRUM_WORKLOAD_IDENTITY.get(&cgroup_id) } {
         Some(identity) => *identity,
         None => WorkloadIdentity::unknown(),
-    }
-}
-
-#[inline(always)]
-fn outbound_capture_port() -> u32 {
-    let key = FERRUM_CAPTURE_CONFIG_KEY;
-    match unsafe { FERRUM_CAPTURE_CONFIG.get(&key) } {
-        Some(config) if config.outbound_capture_port != 0 => config.outbound_capture_port & 0xffff,
-        _ => OUTBOUND_CAPTURE_PORT as u32,
     }
 }
 

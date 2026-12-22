@@ -134,6 +134,19 @@ impl GatewayTrustEpoch {
         self.live && self.svid.is_some()
     }
 
+    /// Whether the accepted generation settled on having NO workload identity.
+    ///
+    /// Unlike the negation of [`Self::admits_gateway_identity`], a fenced
+    /// generation is not a withdrawal: its trust material is still being
+    /// installed, and the commit that ends the fence publishes the answer. A
+    /// caller that ends work already in flight reads this, so an ordinary trust
+    /// rotation does not cut every live transport while it is mid-publication
+    /// (issue #8086).
+    #[inline]
+    pub fn withdraws_gateway_identity(&self) -> bool {
+        self.live && self.svid.is_none()
+    }
+
     /// Fence this generation: published, but not yet authenticating.
     pub(crate) fn fenced(&self) -> Arc<Self> {
         Arc::new(Self {
@@ -435,6 +448,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

@@ -26,10 +26,10 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use crate::capture::{
-    CaptureConfig, CaptureMode, DEFAULT_PROXY_UID, FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
-    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, Ip6TablesMode, IptablesPlan,
-    UdpCaptureSettings, include_outbound_ports_from_annotations, udp_capture_settings_from_env,
-    validate_cidr_list,
+    CaptureConfig, CaptureMode, DEFAULT_PROXY_UID, DEFAULT_SIDECAR_INCLUDE_CIDRS,
+    FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION, ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
+    IncludeOutboundPorts, Ip6TablesMode, IptablesPlan, UdpCaptureSettings,
+    include_outbound_ports_from_annotations, udp_capture_settings_from_env, validate_cidr_list,
 };
 use crate::config::EnvConfig;
 use crate::config::conf_file::resolve_ferrum_var;
@@ -204,7 +204,8 @@ pub struct InjectorConfig {
     /// listener binds the pod address, admits only the configured sources plus
     /// loopback (the exec health probe), grants them the metrics tier, declares
     /// the `ferrum-admin` container port, leaves that port out of iptables
-    /// inbound capture, and labels the pod with [`SIDECAR_METRICS_LABEL`].
+    /// inbound capture for the address families of the configured sources, and
+    /// labels the pod with [`SIDECAR_METRICS_LABEL`].
     pub sidecar_metrics: Option<SidecarMetricsConfig>,
     pub trust_domain: String,
     pub tls_cert_path: Option<String>,
@@ -267,6 +268,13 @@ impl InjectorConfig {
             &resolve_ferrum_var("FERRUM_MESH_IP6TABLES_ENABLED")
                 .unwrap_or_else(|| "auto".to_string()),
         )?;
+        if capture_mode == CaptureMode::Iptables && ip6tables_mode == Ip6TablesMode::Disabled {
+            warn!(
+                "FERRUM_MESH_IP6TABLES_ENABLED=false: injected pods capture IPv4 only. A pod with \
+                 an IPv6 address receives and sends IPv6 traffic outside the mesh, without mTLS \
+                 or authorization. Use auto unless no injected pod has IPv6"
+            );
+        }
         let UdpCaptureSettings {
             udp_capture_enabled,
             udp_outbound_port,
@@ -568,31 +576,40 @@ pub fn parse_sidecar_metrics_allowed_cidrs(raw: Option<&str>) -> Result<Vec<Stri
 struct SidecarMetricsScrape {
     bind_address: &'static str,
     /// The loopback address the exec health probes dial: one the bind always
-    /// serves, whatever the pod's `net.ipv6.bindv6only`.
+    /// serves.
     probe_host: &'static str,
     admin_allowed_cidrs: String,
     metrics_allowed_cidrs: String,
+    /// Whether a listed source is IPv4, so the scrape needs
+    /// [`SIDECAR_ADMIN_PORT`] left out of `iptables` inbound capture.
+    ipv4_sources: bool,
+    /// Whether a listed source is IPv6, so the scrape needs
+    /// [`SIDECAR_ADMIN_PORT`] left out of `ip6tables` inbound capture.
+    ipv6_sources: bool,
 }
 
 fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrape> {
     let metrics = config.sidecar_metrics.as_ref()?;
     // The family is read the way the sidecar's allowlist parser reads it: an
     // IPv4-mapped IPv6 network (`::ffff:10.42.0.0/112`) is an IPv4 range.
-    let ipv6 = metrics.allowed_cidrs.iter().any(|cidr| {
+    let mut ipv4_sources = false;
+    let mut ipv6_sources = false;
+    for network in metrics.allowed_cidrs.iter().filter_map(|cidr| {
         cidr.split_once('/')
             .and_then(|(addr, _)| addr.trim().parse::<std::net::IpAddr>().ok())
-            .is_some_and(|addr| match addr {
-                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none(),
-                std::net::IpAddr::V4(_) => false,
-            })
-    });
-    // An IPv6 source needs the IPv6 wildcard, which also accepts IPv4 on a
-    // dual-stack pod; an IPv4-only list keeps the IPv4 wildcard so a pod without
-    // IPv6 never fails to bind. Loopback stays admitted for the exec health
-    // probe. The admin listener leaves `IPV6_V6ONLY` to the pod's
-    // `net.ipv6.bindv6only`, so with that set the `::` wildcard refuses
-    // 127.0.0.1: the probe then dials `::1`, which `::` always serves.
-    let (bind_address, probe_host, loopback) = if ipv6 {
+    }) {
+        match network.to_canonical() {
+            std::net::IpAddr::V4(_) => ipv4_sources = true,
+            std::net::IpAddr::V6(_) => ipv6_sources = true,
+        }
+    }
+    // An IPv6 source needs the IPv6 wildcard. A Sidecar binds it with
+    // `IPV6_V6ONLY` off (`bind_mesh_admin_listener`), so it owns the IPv4 half
+    // of the port too, whatever the pod's `net.ipv6.bindv6only`. An IPv4-only
+    // list keeps the IPv4 wildcard so a pod without IPv6 never fails to bind;
+    // the IPv6 half of the port then belongs to no sidecar socket and must stay
+    // captured. Loopback stays admitted for the exec health probe.
+    let (bind_address, probe_host, loopback) = if ipv6_sources {
         ("::", "::1", "127.0.0.1/32,::1/128")
     } else {
         ("0.0.0.0", SIDECAR_PROBE_LOOPBACK_HOST, "127.0.0.1/32")
@@ -603,6 +620,8 @@ fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrap
         probe_host,
         admin_allowed_cidrs: format!("{loopback},{metrics_allowed_cidrs}"),
         metrics_allowed_cidrs,
+        ipv4_sources,
+        ipv6_sources,
     })
 }
 
@@ -2078,9 +2097,11 @@ fn sidecar_udp_capture_active(config: &InjectorConfig) -> bool {
         && config.capture_mode == CaptureMode::Iptables
 }
 
-/// Whether this pod's rendered capture plan actually installs `ip6tables`
-/// REDIRECT rules, so the sidecar must plan an IPv6-capable TCP capture
-/// listener (issue #4271).
+/// Whether this pod's rendered capture plan contains `ip6tables` REDIRECT
+/// rules, so the sidecar must plan an IPv6-capable TCP capture listener
+/// (issue #4271). Every iptables-captured pod does unless the operator set
+/// `FERRUM_MESH_IP6TABLES_ENABLED=false`; a pod that turns out to have no IPv6
+/// drops the IPv6 half of the listener plan at bind time.
 ///
 /// Gated on `CaptureMode::Iptables` for the same reason
 /// [`sidecar_udp_capture_active`] is: the netfilter rules come from the iptables
@@ -2141,14 +2162,19 @@ fn sidecar_env(
         }));
     }
     // Tell the sidecar which address families its capture listeners must serve
-    // (issue #4271). The init container emits `ip6tables` REDIRECT rules
-    // whenever the pod's resolved capture scope carries an IPv6 CIDR; without
-    // this signal the runtime would bind an IPv4-only listener and every
-    // captured IPv6 connection would be refused with `ECONNREFUSED` while the
-    // pod reports ready. Derived from the SAME rendered plan the init container
-    // runs, so producer and consumer cannot disagree.
+    // (issue #4271). Without this signal the runtime could bind an IPv4-only
+    // listener and every captured IPv6 connection would be refused with
+    // `ECONNREFUSED` while the pod reports ready. Derived from the SAME rendered
+    // plan the init container runs, so producer and consumer cannot disagree.
+    // The operator's opt-out travels as the rule producer's own setting, because
+    // the sidecar derives IPv6 capture from its iptables capture mode otherwise.
     if sidecar_capture_ipv6_active(config, pod) {
         env.push(json!({"name": "FERRUM_MESH_CAPTURE_IPV6_ENABLED", "value": "true"}));
+    } else if config.capture_mode == CaptureMode::Iptables {
+        env.push(json!({
+            "name": "FERRUM_MESH_IP6TABLES_ENABLED",
+            "value": Ip6TablesMode::Disabled.as_env_value()
+        }));
     }
     // Rewritten kubelet application probes (issue #4533). Emitted ONLY when
     // the pod actually has rewritten probes, so an unprobed workload does not
@@ -2445,17 +2471,33 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
     // that merely LOOKS rewritten with no recorded original is not served, so
     // its port stays captured: an application could otherwise bind 15020 and
     // sit outside mesh mTLS / `mesh_authz`. The exclusion is TCP-only; the
-    // probe server speaks no UDP.
+    // probe server speaks no UDP. It covers both address families because the
+    // probe listener owns both (`bind_app_probe_listener`).
     if rewrite_app_probes_enabled(pod) && !app_probe_rewrite_for_pod(pod)?.probes.is_empty() {
         capture
-            .exclude_inbound_tcp_ports
+            .exclude_inbound_tcp_ports_v4
+            .push(DEFAULT_APP_PROBE_PORT);
+        capture
+            .exclude_inbound_tcp_ports_v6
             .push(DEFAULT_APP_PROBE_PORT);
     }
     // An opted-in sidecar scrape (issue #8057) terminates on the sidecar's own
     // admin listener, which admits only the configured sources; inbound capture
-    // would otherwise redirect the scrape into the mesh mTLS listener.
-    if sidecar_metrics_scrape(config).is_some() {
-        capture.exclude_inbound_tcp_ports.push(SIDECAR_ADMIN_PORT);
+    // would otherwise redirect the scrape into the mesh mTLS listener. Only the
+    // address families the scrape uses are excluded: with an IPv4-only list the
+    // sidecar binds `0.0.0.0` and owns no IPv6 socket on the port, so IPv6 stays
+    // captured like any other port.
+    if let Some(scrape) = sidecar_metrics_scrape(config) {
+        if scrape.ipv4_sources {
+            capture
+                .exclude_inbound_tcp_ports_v4
+                .push(SIDECAR_ADMIN_PORT);
+        }
+        if scrape.ipv6_sources {
+            capture
+                .exclude_inbound_tcp_ports_v6
+                .push(SIDECAR_ADMIN_PORT);
+        }
     }
     capture.ip6tables_mode = config.ip6tables_mode;
     // UDP TPROXY capture (F3 §3.3 Stage 2), flag-gated default-off. When off the
@@ -2471,7 +2513,9 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
     capture.tproxy_mark = config.tproxy_mark;
     capture.udp_dns_capture_enabled = config.udp_dns_capture_enabled;
 
-    // CIDR resolution layered on top of injector-level defaults:
+    // CIDR resolution layered on top of injector-level defaults. These lists
+    // scope OUTBOUND capture only; inbound capture covers both address families
+    // whatever they contain.
     //   - `includeOutboundIPRanges` REPLACES the env-derived include list when
     //     present (Istio semantics: include-overrides-include).
     //   - `excludeOutboundIPRanges` APPENDS to the env-derived exclude list.
@@ -2495,7 +2539,10 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
         _ if !config.include_outbound_cidrs.is_empty() => {
             (config.include_outbound_cidrs.clone(), true)
         }
-        _ => (vec!["0.0.0.0/0".to_string()], false),
+        _ => (
+            Vec::from(DEFAULT_SIDECAR_INCLUDE_CIDRS.map(str::to_string)),
+            false,
+        ),
     };
     capture.include_cidrs = resolved_include;
     capture.include_cidrs_explicit = include_cidrs_explicit;
@@ -5524,7 +5571,7 @@ mod tests {
 
         let capture = capture_config(&config, &pod).expect("capture config");
 
-        assert_eq!(capture.include_cidrs, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(capture.include_cidrs, DEFAULT_SIDECAR_INCLUDE_CIDRS);
         assert!(
             !capture.include_cidrs_explicit,
             "implicit catch-all include must be distinguishable from operator-provided CIDRs"
@@ -5602,9 +5649,8 @@ mod tests {
         let capture = capture_config(&config, &pod).expect("capture config");
 
         assert_eq!(
-            capture.include_cidrs,
-            vec!["0.0.0.0/0".to_string()],
-            "empty annotation + empty env must default to 0.0.0.0/0 (must NOT produce zero include rules)"
+            capture.include_cidrs, DEFAULT_SIDECAR_INCLUDE_CIDRS,
+            "empty annotation + empty env must default to every destination (must NOT produce zero include rules)"
         );
         assert!(!capture.include_cidrs_explicit);
     }

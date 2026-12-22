@@ -30,6 +30,13 @@
 #[path = "../support/ring_provider.rs"]
 pub(crate) mod ring_provider;
 
+// A TLS server that reports session reuse, for clients a library builds (see
+// tests/support/session_ticket_server.rs).
+#[cfg(feature = "secrets-aws")]
+#[allow(dead_code)]
+#[path = "../support/session_ticket_server.rs"]
+pub(crate) mod session_ticket_server;
+
 mod common;
 // The registry-backed port allocator and the shared gateway harness, included
 // the same way `service_integration` does, so the startup smoke spawns the

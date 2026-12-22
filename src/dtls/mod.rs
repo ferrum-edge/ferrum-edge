@@ -36,18 +36,40 @@ const DEFAULT_DTLS_RECORD_OVERHEAD: usize = 64;
 
 /// Default maximum plaintext payload per DTLS record: 2^14 (16,384) bytes per the DTLS
 /// spec (RFC 9147 §4.1). Datagrams exceeding this are dropped with a warning before
-/// reaching dimpl (which would panic on buffer overflow).
+/// reaching dimpl. In the other direction, dimpl drops a record from the peer that
+/// does not fit the output buffer.
 ///
 /// Override: `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` (default: 16384).
 const DEFAULT_DTLS_MAX_PLAINTEXT: usize = 16_384;
+
+/// Smallest output buffer, whatever the two settings above say. Handshake flights
+/// leave through the same buffer in datagrams of up to dimpl's MTU (1,150 bytes), and
+/// dimpl drops a datagram that does not fit, so a smaller buffer would never complete
+/// a handshake.
+const MIN_DTLS_OUTPUT_BUF_SIZE: usize = 2_048;
+
 const DEFAULT_DTLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Cached DTLS buffer configuration, initialized from `EnvConfig` at startup.
 struct DtlsBufConfig {
     /// Max plaintext payload that can be encrypted.
     max_plaintext: usize,
-    /// Output buffer size = max_plaintext + record_overhead.
+    /// See [`output_buf_size`].
     output_buf_size: usize,
+}
+
+/// Output buffer size = max_plaintext + record_overhead, but at least
+/// [`MIN_DTLS_OUTPUT_BUF_SIZE`].
+fn output_buf_size(max_plaintext: usize, record_overhead: usize) -> usize {
+    max_plaintext
+        .saturating_add(record_overhead)
+        .max(MIN_DTLS_OUTPUT_BUF_SIZE)
+}
+
+/// Pin the output buffer size for external hosted tests.
+#[allow(dead_code)] // used through library `_test_support`
+pub(crate) fn output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+    output_buf_size(max_plaintext, record_overhead)
 }
 
 static DTLS_BUF_CONFIG: std::sync::OnceLock<DtlsBufConfig> = std::sync::OnceLock::new();
@@ -58,7 +80,7 @@ static DTLS_BUF_CONFIG: std::sync::OnceLock<DtlsBufConfig> = std::sync::OnceLock
 pub fn init_dtls_buf_config(max_plaintext: usize, record_overhead: usize) {
     let _ = DTLS_BUF_CONFIG.set(DtlsBufConfig {
         max_plaintext,
-        output_buf_size: max_plaintext.saturating_add(record_overhead),
+        output_buf_size: output_buf_size(max_plaintext, record_overhead),
     });
 }
 
@@ -77,8 +99,10 @@ fn dtls_buf_config() -> &'static DtlsBufConfig {
         // Fallback if init_dtls_buf_config() was never called (e.g. tests).
         DtlsBufConfig {
             max_plaintext: DEFAULT_DTLS_MAX_PLAINTEXT,
-            output_buf_size: DEFAULT_DTLS_MAX_PLAINTEXT
-                .saturating_add(DEFAULT_DTLS_RECORD_OVERHEAD),
+            output_buf_size: output_buf_size(
+                DEFAULT_DTLS_MAX_PLAINTEXT,
+                DEFAULT_DTLS_RECORD_OVERHEAD,
+            ),
         }
     })
 }
@@ -966,9 +990,14 @@ fn apply_scoped_dtls_socket_options(
 ///   observed. But a policy whose ENTIRE TLS 1.2 selection is `ECDHE-RSA-*`
 ///   while TLS 1.2 is enabled WOULD silently lose DTLS 1.2, so that is a
 ///   startup error naming the suites and the surface.
-/// * **Key-exchange groups.** `FERRUM_TLS_KEY_EXCHANGE_GROUPS` parses to exactly X25519,
-///   secp256r1 and secp384r1, which are exactly the three groups dimpl
-///   implements, so the mapping is faithful and is applied.
+/// * **Key-exchange groups.** X25519, secp256r1 and secp384r1 are exactly the
+///   three groups dimpl implements, so they map one-for-one.
+/// * **`X25519MLKEM768`.** dimpl has no post-quantum group, so the hybrid is
+///   inapplicable to DTLS. One list serves every TLS and DTLS surface, and
+///   refusing the hybrid here would keep a gateway with any DTLS listener from
+///   using it on TCP and QUIC. Beside a classical group it is therefore skipped,
+///   and the gap is logged once per process. Alone it would leave DTLS with no
+///   key exchange at all, so that is refused.
 ///
 /// Anything else — a suite this build learns to parse later that has no DTLS
 /// counterpart, or a policy that leaves every enabled DTLS version with no
@@ -1083,6 +1112,7 @@ impl DtlsSuitePolicy {
         }
 
         let mut kx_groups: Vec<dimpl::crypto::NamedGroup> = Vec::new();
+        let mut skipped_hybrid = false;
         for group in &policy.crypto_provider.kx_groups {
             match group.name() {
                 rustls::NamedGroup::X25519 => kx_groups.push(dimpl::crypto::NamedGroup::X25519),
@@ -1092,6 +1122,7 @@ impl DtlsSuitePolicy {
                 rustls::NamedGroup::secp384r1 => {
                     kx_groups.push(dimpl::crypto::NamedGroup::Secp384r1)
                 }
+                rustls::NamedGroup::X25519MLKEM768 => skipped_hybrid = true,
                 other => {
                     return Err(anyhow::anyhow!(
                         "Key-exchange group {:?} selected by FERRUM_TLS_KEY_EXCHANGE_GROUPS has no DTLS \
@@ -1102,11 +1133,22 @@ impl DtlsSuitePolicy {
                 }
             }
         }
+        if kx_groups.is_empty() && skipped_hybrid {
+            return Err(anyhow::anyhow!(
+                "FERRUM_TLS_KEY_EXCHANGE_GROUPS selects only X25519MLKEM768, which the DTLS stack \
+                 does not implement, so the {} would have no key-exchange group. Add X25519, \
+                 secp256r1, or secp384r1 to the list, or stop terminating/originating DTLS.",
+                surface
+            ));
+        }
         if kx_groups.is_empty() {
             return Err(anyhow::anyhow!(
                 "The configured TLS policy leaves the {} with no usable key-exchange group.",
                 surface
             ));
+        }
+        if skipped_hybrid {
+            log_hybrid_skipped_for_dtls();
         }
 
         Ok(Self {
@@ -1138,6 +1180,47 @@ impl DtlsSuitePolicy {
             .dtls13_cipher_suites(self.dtls13_cipher_suites())
             .kx_groups(self.kx_groups())
     }
+}
+
+/// Tell the operator, once per process, that DTLS does not get the hybrid group
+/// their list names.
+///
+/// The mapping runs for every DTLS listener, reload and backend configuration,
+/// and the answer is the same each time, so repeating it would only be noise.
+/// The message states a fact about the whole process and names no surface.
+fn log_hybrid_skipped_for_dtls() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        warn!(
+            group = %crate::secrets::report_env_field(
+                "FERRUM_TLS_KEY_EXCHANGE_GROUPS",
+                "X25519MLKEM768",
+            ),
+            "DTLS does not implement the post-quantum group in FERRUM_TLS_KEY_EXCHANGE_GROUPS; \
+             every DTLS listener and DTLS backend uses only the classical groups in that list and \
+             has no post-quantum key exchange"
+        );
+    });
+}
+
+/// Refuse a TLS policy that `proxy`'s DTLS backend could not be dialled with.
+///
+/// The mapping otherwise runs when a session first builds the backend
+/// configuration, so a list with no DTLS group would start cleanly and then fail
+/// every session. The stream listener and `ferrum-edge validate` both ask here,
+/// before serving. A proxy that originates no DTLS always passes.
+pub fn check_backend_dtls_policy(
+    proxy: &Proxy,
+    tls_policy: &crate::tls::TlsPolicy,
+) -> Result<(), anyhow::Error> {
+    if proxy.effective_scheme() != crate::config::types::BackendScheme::Dtls || proxy.passthrough {
+        return Ok(());
+    }
+    DtlsSuitePolicy::from_tls_policy(tls_policy, &backend_dtls_surface(proxy)).map(|_| ())
+}
+
+fn backend_dtls_surface(proxy: &Proxy) -> String {
+    format!("backend DTLS client for proxy '{}'", proxy.id)
 }
 
 /// Start a dimpl `ConfigBuilder` already carrying the gateway TLS policy.
@@ -1237,7 +1320,7 @@ pub fn build_backend_dtls_config(
     let config = Arc::new(
         dtls_client_config_builder(policy_config_builder(
             tls_policy,
-            &format!("backend DTLS client for proxy '{}'", proxy.id),
+            &backend_dtls_surface(proxy),
         )?)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build backend DTLS config: {}", e))?,
@@ -2143,6 +2226,9 @@ pub struct DtlsServer {
     /// suppressed. Reported on every warning so the withheld volume stays
     /// visible without one record per peer.
     handshake_timeouts: Arc<AtomicU64>,
+    /// Counts and rate-limits this listener's warnings about handshakes that
+    /// failed, shared with every spawned session driver.
+    handshake_failures: Arc<DtlsHandshakeFailureLogs>,
     /// The owning stream listener's claim on this server's UDP port in the
     /// in-process UDP port ledger (issue #5843). Every session driver keeps a
     /// clone next to its clone of `socket`, so the claim is released only once
@@ -2336,6 +2422,49 @@ fn record_dtls_handshake_timeout(
         "DTLS handshake timed out"
     );
     Some(suppressed)
+}
+
+/// The ways a frontend handshake can fail before the session is accepted. Each has
+/// its own [`DtlsHandshakeFailureLog`], so that many failures of one kind do not
+/// hide the first one of another.
+#[derive(Default)]
+struct DtlsHandshakeFailureLogs {
+    /// The engine could not use the datagram that opened the session.
+    opening_packet: DtlsHandshakeFailureLog,
+    /// The server's first flight could not be sent.
+    opening_flight: DtlsHandshakeFailureLog,
+    /// The client sent no certificate, or one that does not verify.
+    client_certificate: DtlsHandshakeFailureLog,
+}
+
+/// How often one kind of handshake failure happened, and the limiter for its warning.
+///
+/// The session ends with the failure and frees its slots right away, so neither the
+/// session limit nor the per-source limit bounds how often a client can cause one.
+/// The warning is therefore emitted at most once per limiter window, with the
+/// listener's running total and the number of records withheld since the last one.
+/// The peer address rides only on the records that are emitted.
+#[derive(Default)]
+struct DtlsHandshakeFailureLog {
+    limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
+    failures: AtomicU64,
+}
+
+impl DtlsHandshakeFailureLog {
+    /// Count one failure and warn about it unless the limiter withholds the record.
+    /// `what` is only formatted for a record that is emitted.
+    fn record(&self, peer_addr: SocketAddr, what: std::fmt::Arguments<'_>) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = crate::proxy::udp_proxy::coarse_epoch_millis();
+        if let Some(suppressed) = self.limiter.on_event(now_ms) {
+            warn!(
+                client = %crate::util::client_identity::canonical_socket_addr(peer_addr),
+                failures = failures,
+                suppressed = suppressed,
+                "{what}"
+            );
+        }
+    }
 }
 
 /// Regression harness for the DTLS refusal diagnostic (issue #3289): every
@@ -2560,6 +2689,73 @@ pub(crate) async fn dtls_pre_handshake_per_source_ip_admission_for_test(
         second,
         server.per_source_ip_rejections.load(Ordering::Relaxed),
     ))
+}
+
+/// Regression harness for the opening-packet diagnostic: opens `sessions` sessions,
+/// each from its own source port, with a ClientHello whose only cipher suite does not
+/// exist. The engine refuses it, so every session driver ends right away.
+///
+/// Drives [`DtlsServer::spawn_session`] and the real session driver. The caller
+/// captures the log; the returned count is what the listener recorded.
+#[allow(dead_code)] // used through library `_test_support`
+pub(crate) async fn dtls_unusable_client_hello_failures_for_test(
+    sessions: u16,
+) -> Result<u64, String> {
+    let mut body = vec![0xFE, 0xFD];
+    body.extend_from_slice(&[0x42; 32]);
+    // Empty session id and cookie, one unknown cipher suite, null compression.
+    body.extend_from_slice(&[0, 0, 0, 2, 0, 1, 1, 0]);
+    let body_len = [0, 0, body.len() as u8];
+    let mut hello = vec![0x16, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    hello.push(12 + body.len() as u8);
+    hello.push(1);
+    hello.extend_from_slice(&body_len);
+    hello.extend_from_slice(&[0; 5]); // message_seq and fragment_offset
+    hello.extend_from_slice(&body_len);
+    hello.extend_from_slice(&body);
+    if !dtls_datagram_opens_session(&hello) {
+        return Err("the datagram must open a session".into());
+    }
+
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind DTLS test socket: {e}"))?;
+    let config = Config::builder()
+        .build()
+        .map_err(|e| format!("build DTLS config: {e}"))?;
+    let certificate = dimpl::certificate::generate_self_signed_certificate()
+        .map_err(|e| format!("generate server certificate: {e}"))?;
+    let server = DtlsServer::from_socket_with_limits(
+        socket,
+        FrontendDtlsConfig {
+            dimpl_config: Arc::new(config),
+            certificate: certificate.into(),
+            client_cert_verifier: None,
+            client_trust: None,
+        },
+        DtlsServerLimits::default(),
+    )
+    .map_err(|e| format!("construct DTLS test server: {e}"))?;
+
+    for index in 0..sessions {
+        let peer = SocketAddr::from(([203, 0, 113, 20], 40_000u16.wrapping_add(index)));
+        server.spawn_session(peer, hello.clone(), None, None);
+        // Let the driver end, as it does between two datagrams from the socket.
+        tokio::task::yield_now().await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while server.active_session_count() > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("a session driver did not end".into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    Ok(server
+        .handshake_failures
+        .opening_packet
+        .failures
+        .load(Ordering::Relaxed))
 }
 
 /// Remove the demux entry for `peer_addr` only when it still belongs to
@@ -2905,6 +3101,7 @@ impl DtlsServer {
                 crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter::new(),
             ),
             handshake_timeouts: Arc::new(AtomicU64::new(0)),
+            handshake_failures: Arc::new(DtlsHandshakeFailureLogs::default()),
             udp_port_hold: None,
         }
     }
@@ -3486,6 +3683,7 @@ impl DtlsServer {
             .map(|timeout| tokio::time::Instant::now() + timeout);
         let handshake_timeout_warn = self.handshake_timeout_warn.clone();
         let handshake_timeouts = self.handshake_timeouts.clone();
+        let handshake_failures = self.handshake_failures.clone();
         let udp_port_hold = self.udp_port_hold.clone();
         let server_shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -3551,7 +3749,9 @@ impl DtlsServer {
 
             // Process the initial ClientHello packet
             if let Err(e) = dtls.handle_packet(&initial_packet) {
-                warn!(client = %peer_addr, "DTLS initial packet error: {}", e);
+                handshake_failures
+                    .opening_packet
+                    .record(peer_addr, format_args!("DTLS initial packet error: {e}"));
                 return;
             }
 
@@ -3568,7 +3768,9 @@ impl DtlsServer {
             {
                 Ok(_) => {}
                 Err(e) => {
-                    warn!(client = %peer_addr, "DTLS initial drain error: {}", e);
+                    handshake_failures
+                        .opening_flight
+                        .record(peer_addr, format_args!("DTLS initial drain error: {e}"));
                     return;
                 }
             }
@@ -3874,9 +4076,9 @@ impl DtlsServer {
                                 // with `tls_client_cert_der = None`, bypassing DTLS
                                 // frontend mTLS. Refuse to deliver such a session.
                                 if client_cert_verifier.is_some() && !verified_peer_cert {
-                                    warn!(
-                                        client = %peer_addr,
-                                        "DTLS frontend mTLS required but client presented no verified certificate; dropping session"
+                                    handshake_failures.client_certificate.record(
+                                        peer_addr,
+                                        format_args!("DTLS frontend mTLS required but client presented no verified certificate; dropping session"),
                                     );
                                     refuse_dtls_handshake(
                                         &mut dtls,
@@ -3977,7 +4179,10 @@ impl DtlsServer {
                             Output::PeerCertChain(chain) => {
                                 if let Some(verifier) = client_cert_verifier.as_deref() {
                                     if let Err(e) = validate_client_cert(&chain, verifier) {
-                                        warn!(client = %peer_addr, "Client cert validation failed: {}", e);
+                                        handshake_failures.client_certificate.record(
+                                            peer_addr,
+                                            format_args!("Client cert validation failed: {e}"),
+                                        );
                                         refuse_dtls_handshake(
                                             &mut dtls,
                                             socket.as_ref(),

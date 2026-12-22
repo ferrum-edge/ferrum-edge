@@ -15,6 +15,8 @@
 
 use std::borrow::Cow;
 
+use crate::plugins::utils::declared_encoding::{FORM_CHARSET_FIELD, read_xml_declaration};
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Utf16Endian {
     Little,
@@ -168,9 +170,9 @@ fn decoded_variants(text: &str, escapes: StringEscapes) -> (Vec<String>, bool) {
 pub(super) struct WideCharsetViews {
     views: [Option<String>; MAX_WIDE_CHARSET_VIEWS + MAX_SIGNATURE_VIEWS],
     /// The body declares a charset this WAF cannot transcode at all (UTF-7,
-    /// ISO-2022-*, HZ-GB-2312, EBCDIC). Its encoded form can hide ASCII text
-    /// from the raw scan, so the caller reports it rather than treating the
-    /// wire bytes as cover text.
+    /// ISO-2022-*, HZ-GB-2312, EBCDIC), in its `Content-Type` or in the body
+    /// itself. Its encoded form can hide ASCII text from the raw scan, so the
+    /// caller reports it rather than treating the wire bytes as cover text.
     uninspectable_charset: bool,
 }
 
@@ -283,7 +285,7 @@ impl WideCharsetViews {
     }
 
     /// Whether the declared charset is one the WAF cannot transcode; see
-    /// [`UNINSPECTABLE_CHARSET_LABELS`].
+    /// [`label_is_uninspectable`].
     pub(super) fn uninspectable_charset(&self) -> bool {
         self.uninspectable_charset
     }
@@ -293,40 +295,230 @@ impl WideCharsetViews {
     }
 }
 
-/// Charsets whose encoded form can hide ASCII text from a raw byte scan and
-/// which this WAF does not transcode: the UTF-7 family (`+ADw-script+AD4-`
-/// is `<script>`), the ISO-2022 / HZ escape-shift families, and EBCDIC.
+/// Whether `label` names a charset whose encoded form can hide ASCII text from a
+/// raw byte scan and which this WAF does not transcode: the UTF-7 family
+/// (`+ADw-script+AD4-` is `<script>`), the ISO-2022 / HZ escape-shift families,
+/// EBCDIC, the Unicode compression schemes, and codecs that read escapes.
 ///
-/// The list is deliberately explicit rather than the inverse of an allowlist:
-/// inverting one would flag `iso-8859-1`, `windows-1252`, Shift_JIS, GBK, and
-/// Big5, all of which keep ASCII as ASCII and scan correctly today.
-const UNINSPECTABLE_CHARSET_LABELS: &[&str] = &[
-    // UTF-7
-    "utf-7",
-    "unicode-1-1-utf-7",
-    "csunicode11utf7",
-    // ISO-2022 / HZ escape-shift encodings
-    "iso-2022-jp",
-    "iso-2022-kr",
-    "iso-2022-cn",
-    "csiso2022jp",
-    "csiso2022kr",
-    "hz-gb-2312",
-    // EBCDIC
-    "ibm037",
-    "cp037",
-    "ibm500",
-    "cp500",
-    "ibm1047",
-    "cp1047",
-    "ebcdic-cp-us",
+/// The families are deliberately explicit rather than the inverse of an
+/// allowlist: inverting one would flag `iso-8859-1`, `windows-1252`, Shift_JIS,
+/// GBK, and Big5, all of which keep ASCII as ASCII and scan correctly today.
+fn label_is_uninspectable(label: &str) -> bool {
+    if label.eq_ignore_ascii_case("utf-8") {
+        return false;
+    }
+    let folded = fold_label(label);
+    ["utf7", "iso2022", "ebcdic", "unicodeescape"]
+        .iter()
+        .any(|family| folded.contains(family))
+        || matches!(
+            folded.as_str(),
+            "u7" | "hz" | "hzgb" | "hzgb2312" | "scsu" | "bocu1"
+        )
+        || ["xibm", "csibm", "ibm", "cp"]
+            .iter()
+            .find_map(|prefix| folded.strip_prefix(prefix))
+            .and_then(|page| page.parse::<u16>().ok())
+            .is_some_and(|page| EBCDIC_CODE_PAGES.contains(&page))
+}
+
+/// The letters and digits of a charset label in lowercase. Decoders ignore case
+/// and punctuation in it (`UTF_7`, `utf7`).
+fn fold_label(label: &str) -> String {
+    label
+        .chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .take(48)
+        .collect()
+}
+
+/// Whether `label` names UTF-16, UTF-32, or one of their UCS spellings.
+fn label_is_wide(label: &str) -> bool {
+    let folded = fold_label(label);
+    ["utf16", "utf32", "ucs2", "ucs4", "unicode"]
+        .iter()
+        .any(|family| folded.contains(family))
+}
+
+/// IBM code pages that are EBCDIC. The other `ibm` / `cp` pages keep ASCII.
+const EBCDIC_CODE_PAGES: &[u16] = &[
+    37, 273, 274, 275, 277, 278, 280, 281, 284, 285, 290, 297, 420, 423, 424, 500, 803, 838, 870,
+    871, 875, 880, 905, 918, 924, 930, 931, 933, 935, 937, 939, 1025, 1026, 1047, 1097, 1112, 1122,
+    1123, 1130, 1132, 1137, 1140, 1141, 1142, 1143, 1144, 1145, 1146, 1147, 1148, 1149, 1153, 1154,
+    1155, 1156, 1157, 1158, 1160, 1164, 1166, 1364, 1371, 1388, 1390, 1399, 4517, 4899, 4971, 5123,
+    9030, 9066, 12712, 16804,
 ];
 
-fn charset_is_uninspectable(content_type: Option<&str>) -> bool {
-    charset_value(content_type).is_some_and(|value| {
-        UNINSPECTABLE_CHARSET_LABELS
+/// Whether a body names an encoding this WAF cannot read, in any of the places
+/// a backend takes it from: the `Content-Type`, a multipart part's own
+/// `Content-Type`, a form's `_charset_` field, or an XML declaration.
+fn body_declares_uninspectable_encoding(body: &[u8], content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        parameters_name_uninspectable_charset(value)
+            || (media_type_is_multipart(value) && multipart_part_names_uninspectable_charset(body))
+    }) || form_field_names_uninspectable_charset(body)
+        || xml_names_uninspectable_encoding(body)
+}
+
+/// Whether any `charset` parameter of a header value names an uninspectable
+/// charset. Every one counts, including RFC 2231 forms (`charset*`), because
+/// parsers disagree on which one wins.
+fn parameters_name_uninspectable_charset(value: &str) -> bool {
+    value.split([';', ',']).any(|parameter| {
+        let Some((name, label)) = parameter.split_once('=') else {
+            return false;
+        };
+        let (base, extended) = match name.split_once('*') {
+            Some((base, _)) => (base, true),
+            None => (name, false),
+        };
+        // `charset*=us-ascii''<label>`: the label follows the last quote, and
+        // may spell any of its characters as `%XX`.
+        let label = label.trim().trim_matches(['"', '\'']);
+        base.trim().eq_ignore_ascii_case("charset")
+            && ((extended && label.contains('%'))
+                || label_is_uninspectable(label.rsplit('\'').next().unwrap_or(label)))
+    })
+}
+
+fn media_type_is_multipart(content_type: &str) -> bool {
+    const PREFIX: &str = "multipart/";
+    content_type
+        .trim_start()
+        .get(..PREFIX.len())
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(PREFIX))
+}
+
+/// Whether the part headers of a multipart body name an uninspectable charset:
+/// in a `Content-Type`, or as the value of a `_charset_` field.
+///
+/// Every line that starts like a header is read, folded continuations included,
+/// and any later line of a `_charset_` part may be its value: where the part
+/// headers end depends on the parser.
+fn multipart_part_names_uninspectable_charset(body: &[u8]) -> bool {
+    let mut in_content_type = false;
+    let mut in_disposition = false;
+    let mut in_charset_field = false;
+    body.split(|byte| matches!(byte, b'\r' | b'\n'))
+        .filter(|line| !line.is_empty())
+        .any(|line| {
+            if !matches!(line[0], b' ' | b'\t') {
+                in_content_type = starts_with_ignore_case(line, b"content-type");
+                in_disposition = starts_with_ignore_case(line, b"content-disposition");
+            }
+            // A boundary line starts the next part. One that could be a header
+            // to a lenient parser does not count as a boundary.
+            let boundary = line.starts_with(b"--") && !line.contains(&b':');
+            in_charset_field = (in_charset_field && !boundary)
+                || (in_disposition && disposition_may_name_charset_field(line));
+            (in_content_type
+                && parameters_name_uninspectable_charset(&String::from_utf8_lossy(line)))
+                || (in_charset_field && is_uninspectable_form_label(line))
+        })
+}
+
+fn starts_with_ignore_case(line: &[u8], prefix: &[u8]) -> bool {
+    line.get(..prefix.len())
+        .is_some_and(|start| start.eq_ignore_ascii_case(prefix))
+}
+
+/// Whether a `Content-Disposition` line names the `_charset_` field, or writes a
+/// parameter in a form that is not decoded here: an RFC 2231 continuation or an
+/// RFC 2047 encoded word.
+fn disposition_may_name_charset_field(line: &[u8]) -> bool {
+    let decoded: Vec<u8> = percent_encoding::percent_decode(line)
+        .filter(|byte| *byte != b'\\')
+        .collect();
+    [FORM_CHARSET_FIELD.as_bytes(), b"*0", b"=?"]
+        .iter()
+        .any(|text| memchr::memmem::find(&decoded, text).is_some())
+}
+
+/// Whether a `_charset_` field of a urlencoded or `text/plain` form names an
+/// uninspectable charset. The name and the label are read form-decoded.
+///
+/// Every `=` in the body is a candidate, whatever the media type is. The text
+/// read on either side of one never reaches past its neighbours, so the work
+/// stays linear in the body.
+fn form_field_names_uninspectable_charset(body: &[u8]) -> bool {
+    /// Three bytes for each character of the name when all are escaped, and
+    /// some room for escaped blanks.
+    const MAX_NAME: usize = 3 * FORM_CHARSET_FIELD.len() + 16;
+
+    memchr::memchr_iter(b'=', body).any(|equals| {
+        let before = body[..equals].trim_ascii_end();
+        let window = &before[before.len().saturating_sub(MAX_NAME)..];
+        let name = match window
             .iter()
-            .any(|label| value.eq_ignore_ascii_case(label))
+            .rposition(|byte| matches!(byte, b'&' | b';' | b'=' | b'\r' | b'\n'))
+        {
+            Some(separator) => &window[separator + 1..],
+            None if window.len() == before.len() => window,
+            None => return false,
+        };
+        percent_encoding::percent_decode(name)
+            .filter(|byte| !is_form_blank(byte))
+            .eq(FORM_CHARSET_FIELD.bytes())
+            && is_uninspectable_form_label(
+                body[equals + 1..]
+                    .trim_ascii_start()
+                    .split(|byte| matches!(byte, b'&' | b';' | b'=' | b'\r' | b'\n'))
+                    .next()
+                    .unwrap_or_default(),
+            )
+    })
+}
+
+/// A blank or control character, or the `+` that spells a space in a form.
+fn is_form_blank(byte: &u8) -> bool {
+    *byte == b'+' || *byte <= b' '
+}
+
+/// Whether `raw`, form-decoded and without surrounding blanks and quotes, is an
+/// uninspectable charset label and nothing else.
+fn is_uninspectable_form_label(raw: &[u8]) -> bool {
+    let is_padding = |byte: &u8| *byte == b'"' || is_form_blank(byte);
+    let mut text = percent_encoding::percent_decode(raw)
+        .skip_while(is_padding)
+        .peekable();
+    let mut label = String::new();
+    while label.len() < 48
+        && let Some(byte) = text.next_if(|byte| {
+            byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b':')
+        })
+    {
+        label.push(char::from(byte));
+    }
+    label_is_uninspectable(&label) && text.all(|byte| is_padding(&byte))
+}
+
+/// Whether an XML document in `body` names an encoding this WAF cannot read.
+///
+/// The document may be the whole body or a part of it (a multipart part, a
+/// framed message), so every declaration is read. One that opens the body and
+/// cannot be read counts as well: its encoding is unknown.
+fn xml_names_uninspectable_encoding(body: &[u8]) -> bool {
+    // `<?xm` in EBCDIC, which XML parsers detect without any label.
+    if body.starts_with(&[0x4C, 0x6F, 0xA7, 0x94]) {
+        return true;
+    }
+    if read_xml_declaration(body).is_err() {
+        return true;
+    }
+    memchr::memmem::find_iter(body, b"<?xml").any(|at| {
+        let Ok(Some(declaration)) = read_xml_declaration(&body[at..]) else {
+            return false;
+        };
+        declaration.encoding.is_some_and(|label| {
+            label_is_uninspectable(label)
+                // An 8-bit declaration that names UTF-16 or UTF-32. A document
+                // that is mislabelled this way continues in 8-bit text; one a
+                // parser switches decoders for continues in wide characters,
+                // and its first one is `<` or white space.
+                || (label_is_wide(label)
+                    && declaration.rest.iter().take(4).any(|byte| *byte == 0))
+        })
     })
 }
 
@@ -374,9 +566,7 @@ pub(super) fn decode_wide_charset_body_views(
     content_type: Option<&str>,
 ) -> WideCharsetViews {
     let mut views = wide_charset_body_views(body, content_type);
-    if charset_is_uninspectable(content_type) {
-        views.uninspectable_charset = true;
-    }
+    views.uninspectable_charset = body_declares_uninspectable_encoding(body, content_type);
     views
 }
 

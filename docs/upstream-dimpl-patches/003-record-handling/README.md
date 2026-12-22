@@ -1,0 +1,140 @@
+# Patch 003 — dimpl drops the records it cannot use
+
+> Governance: tracked in [docs/dependency-policy.md](../../dependency-policy.md).
+> Any change to `vendor/dimpl-0.6.1-ferrum-patched/` must regenerate the
+> drift manifest (`scripts/update_vendor_integrity.sh`).
+
+## Status
+
+| Field | Value |
+|---|---|
+| Patch ID | `003-record-handling` |
+| Target crate | `dimpl` |
+| Target version | 0.6.1, applied after [patch 001](../001-certificate-chain-and-key-zeroization/README.md) and [patch 002](../002-optional-use-srtp-offer/README.md) |
+| Latest upstream audited | 0.9.0 (2026-12-21): has its own version of most of these changes, see [Relation to upstream](#relation-to-upstream) |
+| State | Applied through `vendor/dimpl-0.6.1-ferrum-patched` and `[patch.crates-io]` |
+| Upstream issue / PR | Deliberate fork — unfiled; governed by the [fork policy](../../dependency-policy.md#deliberate-fork-policy-and-sla). `issue.md` and `pr-description.md` are ready-to-file drafts |
+| Owner | `@jeremyjpj0916` |
+
+## Why the patch is required
+
+DTLS runs over UDP, so an endpoint receives records that are truncated,
+duplicated, reordered or stale, and RFC 6347 §4.1.2.7 and RFC 9147 §4.5.2 ask it
+to discard the ones that are not valid and to keep the association. Published
+0.6.1 does that for some of them and not for others.
+
+It also decides what to queue mostly by content type. What a record is worth
+depends on the phase as well: before the peer's keys are active a
+protected record can only be kept for later, and afterwards a plaintext record
+carries no information except that the peer may be missing the last flight.
+
+## Patch boundary
+
+[`dimpl-0.6.1-record-handling.patch`](dimpl-0.6.1-record-handling.patch) applies
+on top of the tree of patches 001 and 002. It changes no public type or
+signature.
+
+Records:
+
+- A protected record that is shorter than its explicit nonce and tag is dropped.
+- DTLS 1.2 records in an epoch above 1 are dropped (renegotiation is not
+  supported). A protected record that arrives before the peer's
+  ChangeCipherSpec stays opaque until it can be decrypted, and a second copy of it
+  is dropped.
+- Once peer encryption is active, every plaintext record is dropped, whatever its
+  type. A repeated handshake message of an earlier flight still triggers one
+  resend of the current flight per datagram, until the peer is known to have
+  completed the handshake.
+- Before that, only the types something consumes are queued. In DTLS 1.3 a
+  protected record is queued only when its epoch bits name the handshake or the
+  first application epoch.
+- Application data is delivered only from records this endpoint decrypted, and in
+  DTLS 1.3 only from the application epochs.
+- In DTLS 1.2 a record that fails to decrypt is dropped once an earlier one has
+  decrypted. Until then it is still reported, because it can mean that the two
+  sides derived different keys (a PSK mismatch, for example).
+- One record that cannot be used no longer takes the rest of its datagram, or the
+  rest of the receive queue, with it.
+- `poll_output` drops a packet or application data that does not fit the caller's
+  buffer.
+
+Messages:
+
+- Every list with a fixed capacity (extensions, groups, key shares, signature
+  algorithms, versions, SRTP profiles, point formats, certificate types and
+  authorities) reports a parse error when it is over-full, and so do lists with an
+  odd or zero length where the protocol does not allow one, trailing bytes, and an
+  extension that appears twice.
+- The DTLS 1.3 server accepts as many key shares as there are supported groups
+  (it accepted two).
+- Fragments of different handshake messages can be interleaved in one datagram.
+- Handshake message numbers and DTLS 1.3 epochs report an error at the end of
+  their range.
+
+State:
+
+- An auto-sense endpoint keeps an inner state when the first response is an error,
+  and every endpoint has its random before it handles its first datagram.
+- A flight that could not be resent completely is kept for the next attempt, and a
+  DTLS 1.3 flight can have any number of records (it had 12).
+- Received records are copied into buffers from the pool that consumed records are
+  returned to.
+- Full queues are logged at `debug`, because the returned error already tells the
+  caller.
+
+Behavior that a peer can notice: a DTLS 1.2 `NewSessionTicket` that arrives in
+plaintext before the ChangeCipherSpec is ignored once the ChangeCipherSpec is
+processed. A server only sends one to a client that offered the `session_ticket`
+extension, which dimpl does not.
+
+## Relation to upstream
+
+The parser changes are upstream's 0.6.2 hunks, taken verbatim with their unit
+tests, except in the DTLS 1.3 ClientHello, where only the duplicate and capacity
+checks are taken. The record and state changes follow these upstream changes, but
+are written against this tree:
+
+| Upstream | Subject | First release |
+|---|---|---|
+| #110, #115, #118, #125 | plaintext records after encryption, records that do not decrypt, when to stop resending | 0.6.2 |
+| #111, #114, #119 | list lengths, duplicate extensions, list capacity | 0.6.2 |
+| #112 | records shorter than their protection | 0.6.2 |
+| #150 | packets larger than the output buffer | 0.7.0 |
+| #151 | fragments of different messages | 0.7.0 |
+| #167 | receive buffers come from the pool | 0.7.5 |
+
+Two alternatives were considered:
+
+- **0.9.0** needs patches 001 and 002 ported to a different engine and API
+  (structured errors, `poll_output` and send results), and meets the retirement
+  condition of neither.
+- **0.6.2** is API-compatible, but has only the first four rows of the table, so
+  most of this patch would remain.
+
+## Regression coverage
+
+- `tests/unit/gateway_core/dtls_engine_record_tests.rs` drives two endpoints in
+  memory through the changes above that can be observed from outside the engine,
+  for DTLS 1.2, DTLS 1.3 and the auto-sense constructors, as client and as server.
+- `tests/integration/dtls_integration_tests.rs`
+  `test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer` sends
+  such records to Ferrum's real DTLS listener in the middle of a session.
+- The parser unit tests in the vendored `src/` modules came with the upstream
+  hunks. The `Vendored Patch Regressions` CI job compiles them; its filters do not
+  select them.
+
+The Ferrum tests must keep passing after retirement.
+
+## Retirement
+
+Upstream has been moving in the same direction, so this patch has no retirement
+condition that keeps the fork alive on its own. Ferrum cannot adopt a newer release
+until patch 001's condition is met. Then retire this patch together with the vendor
+directory, once the two Ferrum suites above pass against the adopted release.
+
+## Upstream hand-off
+
+`issue.md` and `pr-description.md` are drafts for two parts that upstream 0.9.0
+handles differently: the size of the saved DTLS 1.3 flight and when the handshake
+random is generated. When they are filed, record the links here, in
+`docs/dependency-policy.md`, and in `docs/vendored-patch-lifecycle.json`.

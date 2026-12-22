@@ -69,6 +69,10 @@ use crate::proxy::response_buffer_budget::{
 };
 use crate::util::json_dup_keys::{self, JsonScanMemo};
 
+use super::utils::declared_encoding::{
+    UNSUPPORTED_CHARSET_DETAIL, UNSUPPORTED_XML_ENCODING_DETAIL, content_type_reads_as_utf8,
+    xml_declaration_reads_as_utf8,
+};
 use super::utils::grpc_method::{canonical_grpc_method, resolve_grpc_method_path};
 use super::utils::sse::{is_text_event_stream_media_type, original_response_is_event_stream};
 use super::utils::synthetic_response::{
@@ -693,12 +697,12 @@ impl BodyValidator {
         // A body the configured JSON/XML rules cannot even decode is not
         // evidence that the policy passed. Reject with a fixed diagnostic
         // that never reproduces any of the offending bytes.
-        let body_str = match std::str::from_utf8(body) {
+        let body_str = match body_text(content_type, body, NON_UTF8_REQUEST_BODY) {
             Ok(value) => value,
-            Err(_) => {
+            Err(detail) => {
                 return RequestVerdict::Violation {
                     status: 400,
-                    detail: NON_UTF8_REQUEST_BODY.to_string(),
+                    detail: detail.to_string(),
                 };
             }
         };
@@ -1110,6 +1114,11 @@ impl BodyValidator {
             },
         )
         .map_err(|e| format!("Invalid XML: {}", xml_error_category(&e)))?;
+        // The parser ignores the encoding the document names for itself, and
+        // the backend's may not.
+        if !xml_declaration_reads_as_utf8(body) {
+            return Err(UNSUPPORTED_XML_ENCODING_DETAIL.to_string());
+        }
 
         if required_xml_elements.is_empty() {
             return Ok(());
@@ -4363,6 +4372,23 @@ const NON_UTF8_REQUEST_BODY: &str = "Request body is not valid UTF-8";
 /// upstream body is not described back to the client.
 const NON_UTF8_RESPONSE_BODY: &str = "Response body is not valid UTF-8";
 
+/// `body` as the text its consumer reads, or a fixed refusal detail.
+///
+/// The rules judge UTF-8 text and the original bytes are forwarded, so a body
+/// that declares an encoding with a different reading is refused.
+fn body_text<'a>(
+    content_type: &str,
+    body: &'a [u8],
+    not_utf8: &'static str,
+) -> Result<&'a str, &'static str> {
+    let text = std::str::from_utf8(body).map_err(|_| not_utf8)?;
+    if content_type_reads_as_utf8(content_type, body) {
+        Ok(text)
+    } else {
+        Err(UNSUPPORTED_CHARSET_DETAIL)
+    }
+}
+
 /// Fixed diagnostic for the case where this instance selected request-body
 /// buffering but no buffered representation reached the hook. That is a gateway
 /// inconsistency, not a validated request, so it fails closed.
@@ -4602,8 +4628,8 @@ impl Plugin for BodyValidator {
             // Present but encoded: the governed decode and the authoritative
             // verdict both belong to the final hook.
             Some(_) if defer_encoded_representation => Ok(None),
-            Some(body) => match std::str::from_utf8(body) {
-                Err(_) => Err(NON_UTF8_REQUEST_BODY.to_string()),
+            Some(body) => match body_text(content_type, body, NON_UTF8_REQUEST_BODY) {
+                Err(detail) => Err(detail.to_string()),
                 Ok(body_str) => {
                     let verdict = if validate_as_json {
                         Self::validate_json_body(
@@ -5024,11 +5050,11 @@ impl Plugin for BodyValidator {
         }
 
         // `log_only` mode never claims the representation gate, so an
-        // origin-encoded body it did not get decoded is not observable here.
+        // origin-encoded body it did not get decoded is not observable here. A
+        // coding the gateway has only announced is applied after this phase.
         if self.enforcement_mode == EnforcementMode::LogOnly
-            && response_headers
-                .get("content-encoding")
-                .is_some_and(|value| super::request_representation::requires_decode_judgment(value))
+            && super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .is_some_and(super::request_representation::requires_decode_judgment)
         {
             record_outcome(ctx, Direction::Response, OUTCOME_UNINSPECTED, None, None);
             return PluginResult::Continue;
@@ -5036,10 +5062,10 @@ impl Plugin for BodyValidator {
 
         // Convert body bytes to string for validation. A body the configured
         // rules cannot decode is not a passing response.
-        let body_str = match std::str::from_utf8(body) {
+        let body_str = match body_text(content_type, body, NON_UTF8_RESPONSE_BODY) {
             Ok(s) => s,
-            Err(_) => {
-                return self.violation(Some(ctx), Direction::Response, 502, NON_UTF8_RESPONSE_BODY);
+            Err(detail) => {
+                return self.violation(Some(ctx), Direction::Response, 502, detail);
             }
         };
 

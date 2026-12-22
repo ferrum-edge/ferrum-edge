@@ -12329,7 +12329,7 @@ components:
           format: uint64
           minimum: 1
           maximum: 86400
-          description: HTTP/2 PING interval in seconds (overrides global)
+          description: HTTP/2 PING interval in seconds, on active and idle pooled connections (overrides global)
         pool_http2_keep_alive_timeout_seconds:
           type: [integer, "null"]
           format: uint64
@@ -23137,8 +23137,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted log record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted log record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23273,8 +23273,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted NDJSON record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted NDJSON record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23478,8 +23478,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted JSON record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted JSON record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23668,7 +23668,10 @@ components:
           maximum: 1048576
           description: >-
             Maximum retained bytes for one pre-serialized Kafka payload plus its
-            optional partition key. Oversized entries are dropped before enqueue.
+            optional partition key. A larger payload is shortened and lists the
+            cut fields in `truncated_fields`; a partition key is cut to a
+            quarter of this limit. Below 256 bytes nothing is shortened and a
+            larger entry is dropped.
             An explicit producer_config message.max.bytes must be at least
             max_entry_bytes + 128 bytes of record framing (a cross-field bound
             the constructor enforces); without one, message.max.bytes defaults
@@ -24039,7 +24042,9 @@ components:
           default: 65536
           minimum: 1024
           maximum: 1048576
-          description: Maximum serialized size of one admitted log record
+          description: >-
+            Maximum serialized size of one admitted log record. A larger record
+            is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -24209,9 +24214,9 @@ components:
             Maximum retained bytes for one serialized JSON line plus its Loki
             labels. Configuration is rejected unless the configured
             serializer's minimum HTTP and stream lines plus static, reserved,
-            and worst-case dynamic label values fit this budget. Request-shaped
-            fields can still make an individual serialized line exceed the
-            budget; those oversized entries are dropped before enqueue.
+            and worst-case dynamic label values fit this budget. A line that
+            request-shaped fields make larger is shortened and lists the cut
+            fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -25840,7 +25845,9 @@ components:
         `TransactionSummary.error_class` / `StreamTransactionSummary.error_class`
         and used by alert rules. `graceful_remote_close` is the HTTP/3 backend's
         spec-legal teardown signal (RFC 9114 §8.1) — the request still 502s but
-        the connection stays H3-capable. `dispatch_policy_rejected` covers
+        the connection stays H3-capable. `connection_pool_error` also covers a
+        request an HTTP/3 backend refused without processing it
+        (`H3_REQUEST_REJECTED`). `dispatch_policy_rejected` covers
         terminal gateway decisions taken before any backend dial (for example
         an unsupportable backend TLS SNI override) and is intentionally not a
         connection error, so retry policies do not fire.
@@ -27805,7 +27812,8 @@ components:
             Remove the token-bearing header (for `header:Authorization`, only a
             `Bearer` value) or query parameter before forwarding an
             authenticated request upstream, including when another mechanism
-            wins a multi-auth chain. Defaults to false so backends that
+            wins a multi-auth chain. The header is removed in every ASCII
+            case and `_` / `-` spelling. Defaults to false so backends that
             re-verify the JWT keep receiving it.
 
     KeyAuthConfig:
@@ -27844,7 +27852,9 @@ components:
           description: >-
             Remove every configured API-key header and query parameter before
             forwarding an authenticated request upstream, including when
-            another mechanism wins a multi-auth chain. For each query location
+            another mechanism wins a multi-auth chain. A header is removed in
+            every ASCII case and `_` / `-` spelling (`X_Api_Key` goes with
+            `X-API-Key`). For each query location
             this also removes a `;`-separated sub-parameter alias. Disable only
             when a legacy backend explicitly requires the reusable credential.
 
@@ -33427,6 +33437,12 @@ components:
         neither). Every configured header `value` must be a valid HTTP
         `HeaderValue` (same complete syntax accepted at H1/H2/H3 emission),
         including rejection of CR/LF and other forbidden control bytes.
+        Body rules apply to application/json, +json, text/json and
+        application/x-json bodies, and to JSON sent without a Content-Type.
+        With body rules, a JSON body that is content-coded, declared in a
+        charset other than UTF-8, or not one JSON document is refused with 400.
+        So is one with a member that differs from the path of a remove, update
+        or rename rule only in letter case, unless a rule names that spelling.
         Unknown operations / targets and missing required fields are also
         rejected. Every rule must set an explicit `target` (`header`,
         `query`, or `body`); there is no default.
@@ -33534,6 +33550,8 @@ components:
             update: write the header value.
             remove: delete the header.
             rename: move old → new header name.
+            Before the rules run, request headers that differ from a rule's
+            `key` or `new_key` only in `_` versus `-` are removed.
             Operation-incompatible extras are rejected: only add/update
             may set `value`; only rename may set `new_key`; remove may
             set neither.
@@ -33617,6 +33635,9 @@ components:
             remove: delete every matching decoded-name pair.
             rename: rename every matching pair, preserving value encoding
             and key-without-equals shape; existing destination names stay.
+            update, remove and rename drop a whole `&` segment that carries
+            the name behind a raw `;` (`a=1;name=2`), and match `+` in a
+            name as a space.
             Mutations apply to an ordered, duplicate-aware representation of
             the retained raw query after authentication-owned credential
             pairs (`auth.strip_query_param.*`) are removed from that input,
@@ -34425,7 +34446,12 @@ components:
             is still charged); notifications/* methods, initialize, tools/list,
             and every other method pass uncounted. The charge runs in before_proxy over the buffered body,
             with the media types mcp_gateway admits (application/json,
-            application/json-rpc, +json, or no Content-Type); a body with
+            application/json-rpc, +json, or no Content-Type). A body under any
+            other label except native gRPC is held to the same rules when it may
+            be a JSON document that could carry a tools/call, and passes
+            uncounted otherwise; an encoded one is decoded by the shared
+            representation gate first and counted after request transforms (a
+            coding the gate cannot decode is refused with 400). A body with
             duplicate member names, or a batch past 32 members / 1 MiB / 256 KiB
             per member, is refused with JSON-RPC -32600. So is an in-scope
             request whose Content-Type declares a charset other than UTF-8, and
@@ -34434,9 +34460,10 @@ components:
             for a lenient upstream parser. These recognizer bounds
             are fixed at 32 members / 1 MiB / 256 KiB per member; setting
             mcp_gateway validation.max_batch_* above these values makes the
-            limiter refuse the larger request with -32600. An in-scope request
-            with non-identity Content-Encoding is refused with JSON-RPC -32017
-            unless an earlier decompression hook has removed the encoding.
+            limiter refuse the larger request with -32600. A request under one of
+            those media types (or with no Content-Type) with non-identity
+            Content-Encoding is refused with JSON-RPC -32017 unless an earlier
+            decompression hook has removed the encoding.
             An exhausted budget is
             answered on HTTP 200 with a JSON-RPC error (code -32015, one per
             request-form batch member) plus x-ratelimit-* headers when
@@ -35720,8 +35747,9 @@ components:
         configs) is buffered and validated, including GET, HEAD, OPTIONS,
         DELETE, PUT, PATCH, and non-standard methods. Once a configured rule
         applies, an empty, absent, or non-UTF-8 representation fails closed
-        (400 request, 502 response) instead of being skipped, and native gRPC
-        always runs frame validation. The only exemptions are protocol-defined:
+        (400 request, 502 response) instead of being skipped, as does one whose
+        Content-Type charset or XML declaration names an encoding that does not
+        read the same as UTF-8, and native gRPC always runs frame validation. The only exemptions are protocol-defined:
         empty terminal gRPC error replies (a single valid non-zero grpc-status),
         and responses that carry no content by status/method semantics (1xx,
         204, 205, 304, and responses to HEAD). Early before_proxy inspection
@@ -36134,7 +36162,11 @@ components:
         `filename` or a single bounded RFC 5987/8187 `filename*` (UTF-8 only;
         unquoted ext-value) and rejects continuations, quoted `filename*`,
         bare/non-token parameter segments, conflicts, and hostile extended
-        values.
+        values. Multipart framing is exact: a boundary on its own CRLF line
+        and nowhere else, one plain `boundary` and one plain `name`, no text
+        outside the parts, and no `Content-Transfer-Encoding` other than
+        7bit, 8bit or binary. A form or multipart body that supplies one
+        object property in two serializations is rejected.
         XML conversion honors OpenAPI XML Object fields
         `name`, `namespace`, `prefix`, `attribute`, and `wrapped` (namespace
         matching uses the URI; `prefix` is serialization metadata only;
@@ -36143,6 +36175,9 @@ components:
         Scalar elements contain text without structural members; namespace
         declarations remain valid. A present empty wrapped array becomes [];
         array containers reject unmodeled attributes, text, and wrapper children.
+        A declared encoding (Content-Type charset, XML declaration, multipart
+        part, or `_charset_` form field) must be UTF-8, or ASCII-compatible with
+        ASCII-only text; any other is a validation error.
         UTF-8 binary bodies receive full string-schema validation. Non-UTF-8
         binary bodies support boolean schemas, optional string-compatible type,
         byte-count minLength/maxLength, format: binary, and the annotations
@@ -37939,7 +37974,9 @@ components:
         circuit-breaker, or transport checks can still fail later. In
         `pre_proxy` mode the function response can inject request headers and
         metadata before the backend call. In `terminate` mode the function
-        response is returned directly to the client. Native gRPC terminate
+        response is returned directly to the client. The function is not called
+        for a WebSocket upgrade, so a route that carries the plugin refuses one
+        with 403. Native gRPC terminate
         requires a JSON contract with `grpc_status` plus optional
         `message_base64` (raw protobuf bytes), `grpc_message`,
         `status_details_base64`, and custom `trailers`; the gateway frames an
@@ -38246,7 +38283,7 @@ components:
             type: string
             minLength: 1
             pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
-          description: "Each entry must be a non-empty RFC 9110 HTTP field-name token (no empty string, spaces, or other separators), matching runtime admission. Header names to forward into the function payload (lowercased at config load). Values come from the finalized backend-visible header view (the function is invoked in the finalized-request-egress phase, after request-body transforms and every final request-policy hook), so a header an earlier plugin removed - authorization under strip_authorization_on_success, or a gateway-owned claim_headers destination with no verified claim - is omitted rather than re-read from the client's original request."
+          description: "Each entry must be a non-empty RFC 9110 HTTP field-name token (no empty string, spaces, or other separators), matching runtime admission. Header names to forward into the function payload (lowercased at config load). Values come from the finalized backend-visible header view (the function is invoked in the finalized-request-egress phase, after request-body transforms and every final request-policy hook), so a header an earlier plugin removed - authorization under strip_authorization_on_success, or a gateway-owned claim_headers destination with no verified claim - is omitted rather than re-read from the client's original request. In pre_proxy mode a request that carries another spelling of a listed name (x_tenant for x-tenant) is rejected before the call with code ambiguous_header_spelling, even with on_error=continue; list both spellings to forward both."
         forward_query_params:
           type: boolean
           default: false
@@ -38446,7 +38483,10 @@ components:
         GraphQL HTTP representations fail closed with HTTP 400 GraphQL-style
         JSON errors (non-POST methods including GraphQL GET/`?query=` and
         GraphQL-over-SSE GET, non-JSON content types including
-        `application/graphql`, missing or unparseable bodies, JSON batch arrays,
+        `application/graphql` and form bodies, JSON declared with a charset
+        other than UTF-8, `query`, `operationName`, `variables` or `extensions`
+        in the URL query of a POST, missing or unparseable bodies, JSON batch
+        arrays,
         APQ envelopes without an inline query document, and multipart
         `operations`). The plugin attaches to HTTP and WebSocket proxies so
         WebSocket upgrade handshakes are refused before uninspectable
@@ -39251,7 +39291,7 @@ components:
             mcp_tool_calls:
               type: [boolean, "null"]
               default: true
-              description: "Treat MCP JSON-RPC tools/call requests (a singleton, or a batch with a tools/call member) as audit candidates for JSON-ish content types. Content-Type-less POSTs are buffered and captured when they carry a tools/call (a byte pre-scan skips parsing and staging for anything else); set capture.mcp_endpoint_path to limit this to one exact path; add an mcp section to records with the public tool name, keyed arguments_hash, optional excerpt, outcome, and bounded gateway metadata. At most 32 calls per record; later ones are counted in calls_omitted."
+              description: "Treat MCP JSON-RPC tools/call requests (a singleton, or a batch with a tools/call member) as audit candidates for JSON-ish content types. Content-Type-less POSTs are buffered and captured when they carry a tools/call (a byte pre-scan skips parsing and staging for anything else); set capture.mcp_endpoint_path to limit this to one exact path; add an mcp section to records with the public tool name, keyed arguments_hash, optional excerpt, outcome (result is result, error, no_response, or undecodable), and bounded gateway metadata. At most 32 calls per record; later ones are counted in calls_omitted."
             mcp_endpoint_path:
               type: [string, "null"]
               pattern: '^/[^?#\x00-\x1f\x7f-\x9f]*$'
@@ -39264,7 +39304,7 @@ components:
               type: [string, "null"]
               enum: [capped, full, null]
               default: capped
-              description: "How much of a streamed (SSE) response the exported keyed HMAC-SHA256 response_hash covers. capped (default) stops hashing at limits.max_stream_capture_bytes, so limits.max_stream_capture_bytes bounds audit CPU as well as retained bytes and an indefinitely long high-bandwidth stream cannot keep a keyed hash running for the life of the connection; the digest is then marked response_hash_scope=partial, carries the exact response_hash_bytes it covered, and is domain-separated so it can never collide with or be presented as a full-stream digest. full is the explicit opt-in for deployments whose evidence chain genuinely re-derives the provider's complete response, and accepts unbounded per-byte keyed-hashing cost. The response_hash is a tamper-evidence/correlation token over the captured transcript, not an integrity attestation of the client's byte stream — abnormally terminated and downstream-cut streams already omit it entirely. Buffered (non-streamed) responses are complete by construction and always hash full."
+              description: "How much of a streamed (SSE) response the exported keyed HMAC-SHA256 response_hash covers. capped (default) stops hashing at limits.max_stream_capture_bytes, so limits.max_stream_capture_bytes bounds audit CPU as well as retained bytes and an indefinitely long high-bandwidth stream cannot keep a keyed hash running for the life of the connection; the digest is then marked response_hash_scope=partial, carries the exact response_hash_bytes it covered, and is domain-separated so it can never collide with or be presented as a full-stream digest. full is the explicit opt-in for deployments whose evidence chain genuinely re-derives the provider's complete response, and accepts unbounded per-byte keyed-hashing cost. The response_hash is a tamper-evidence/correlation token over the captured transcript, not an integrity attestation of the client's byte stream — abnormally terminated and downstream-cut streams already omit it entirely. Buffered (non-streamed) responses are complete by construction and hash full. A response under a Content-Encoding (gzip, br, or zstd) is decoded first, so equal answers have equal digests; when it cannot be decoded the digest covers its coded bytes and response_hash_scope is coded, or coded_partial for a bounded stream prefix."
         sampling:
           type: [object, "null"]
           additionalProperties: false
@@ -39283,7 +39323,7 @@ components:
             always_capture_on_error:
               type: [boolean, "null"]
               default: true
-              description: "Override a losing sampling roll for a failed transaction. Fires on an HTTP status >= 400, on a streamed body that did not complete, and on the final client-visible gRPC application status: a native gRPC call normally fails under HTTP 200 with a non-zero grpc-status, and that status (from the terminal trailers, a Trailers-Only header block, or the UNKNOWN a gRPC transaction with no terminal status carries) is treated as an error at buffered commit, stream termination, and the transaction-log fallback alike. grpc-status 0 remains a success and stays subject to ordinary sampling."
+              description: "Override a losing sampling roll for a failed transaction. Fires on an HTTP status >= 400, on a streamed body that did not complete, on a buffered answer to a recorded MCP tools/call that is a JSON-RPC error, an isError tool result, or undecodable under its Content-Encoding, and on the final client-visible gRPC application status: a native gRPC call normally fails under HTTP 200 with a non-zero grpc-status, and that status (from the terminal trailers, a Trailers-Only header block, or the UNKNOWN a gRPC transaction with no terminal status carries) is treated as an error at buffered commit, stream termination, and the transaction-log fallback alike. grpc-status 0 remains a success and stays subject to ordinary sampling."
             max_records_per_minute:
               type: [integer, "null"]
               minimum: 0
@@ -39389,7 +39429,13 @@ components:
                 fragment. The keyed digest still follows capture.stream_hash
                 until reservation expiry revokes all audit work. mode=full_body
                 caps on a UTF-8 boundary first and never scans past the cap, so
-                it is unaffected.
+                it is unaffected. In every mode this also bounds the text
+                decoded from a response under a Content-Encoding. A response
+                that decodes to more records response_body_omitted_reason =
+                decoded_size_limit; one whose coding is unknown or whose coded
+                bytes are malformed records undecodable_content_encoding; one
+                the gateway-wide response-buffer budget has no room to decode
+                records decode_capacity.
             max_entry_bytes:
               type: [integer, "null"]
               minimum: 1
@@ -39835,7 +39881,7 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: When true, missing, empty, malformed, non-UTF-8, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). A body under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar) is held to the same rules, so one the strict parser refuses is uninspectable rather than forwarded. In enforce mode with on_error=reject this also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
+          description: When true, missing, empty, malformed, non-UTF-8, declared in a charset other than UTF-8, encoded, oversized (above the 10 MiB inspection ceiling), governed LLM JSON with no extractable content, or a body yielding more than 1024 segments is handled through on_error (rejecting by default in enforce mode). A body under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar) is held to the same rules, so one the strict parser refuses is uninspectable rather than forwarded. In enforce mode with on_error=reject an encoded body under such a label is decoded by the shared request representation gate and inspected as plaintext (refused with 400 when the gate cannot decode it), and this setting also caps buffered governed request bodies at 10 MiB, refused at collection. Set false only as an explicit compatibility opt-out on a generic shared JSON proxy that intentionally forwards such bodies uninspected.
         streaming_response:
           type: string
           enum: [skip, reject, buffer, inspect]
@@ -40623,7 +40669,8 @@ components:
       additionalProperties: false
       description: >-
         Plugin: ai_token_metrics — Extracts token usage from HTTP JSON LLM
-        response bodies and from streamed SSE / AWS event-stream responses.
+        response bodies and from streamed SSE, AWS event-stream, and
+        newline-delimited JSON responses.
         Native gRPC protobuf messages are unsupported and the plugin is not
         registered for the Grpc protocol view. Unknown keys are rejected.
         Streamed responses are metered incrementally without buffering;
@@ -40636,8 +40683,8 @@ components:
         provider:
           type: string
           default: auto
-          enum: [auto, openai, anthropic, google, cohere, mistral, bedrock, tgi]
-          description: "Exact lowercase LLM provider format; surrounding whitespace and alternate casing are rejected. `tgi` selects Hugging Face TGI native `/generate` shapes (`details.generated_tokens`)."
+          enum: [auto, openai, anthropic, google, cohere, mistral, bedrock, tgi, ollama]
+          description: "Exact lowercase LLM provider format; surrounding whitespace and alternate casing are rejected. `tgi` selects Hugging Face TGI native `/generate` shapes (`details.generated_tokens`). `ollama` selects Ollama native `/api/*` shapes (`prompt_eval_count`, `eval_count`)."
         include_model:
           type: boolean
           default: true
@@ -40713,7 +40760,8 @@ components:
       additionalProperties: false
       description: >-
         Plugin: ai_request_guard — Validates and constrains AI/LLM API
-        requests. All five numeric limits (`max_tokens_limit`,
+        requests. It does not read WebSocket messages, so a route that carries
+        it refuses a WebSocket upgrade with 403. All five numeric limits (`max_tokens_limit`,
         `default_max_tokens`, `max_choices`, `max_messages`,
         `max_prompt_characters`) are unsigned 64-bit integers: negative, fractional, and above-`uint64`
         values are rejected at plugin construction, and `0` is a valid,
@@ -40873,12 +40921,12 @@ components:
         fail_on_uninspectable_body:
           type: boolean
           default: true
-          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), or still compressed after request transforms (no compression/decompress_request decoded it). In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests (for application/grpc+json the request is buffered, every message must be an uncompressed gRPC DATA frame and is evaluated as a JSON request, with malformed_grpc_frames / compressed_grpc_message otherwise; for other native gRPC labels a bounded prefix decides whether the body is gRPC-framed — non-framed bodies are buffered and inspected as JSON or refused as malformed_grpc_frames, while valid gRPC streams pass through with incremental frame validation and fail closed only on strict JSON documents in the bounded first frame or malformed/truncated frames). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
+          description: Reject in-scope POST requests whose body cannot be inspected because the buffered body is missing, empty, non-UTF-8, malformed JSON, ambiguous JSON (duplicate object member names, including escaped spellings, or a document over the duplicate-scan budgets), declared in a charset other than UTF-8, or still compressed after request transforms (no compression/decompress_request decoded it). A compressed body under a label that does not declare JSON is decoded by the shared request representation gate and evaluated as plaintext, and refused with 400 when the gate cannot decode it. In scope are declared-JSON bodies, bodies under a missing or non-JSON Content-Type that may be a JSON document to some decoder (strict JSON, a BOM, UTF-16/UTF-32, NUL bytes or Unicode whitespace ahead of a JSON-shaped character, a leading comment, a root array or scalar; the same sniff ai_prompt_shield and ai_semantic_firewall use), and native gRPC requests (for application/grpc+json the request is buffered, every message must be an uncompressed gRPC DATA frame and is evaluated as a JSON request, with malformed_grpc_frames / compressed_grpc_message otherwise; for other native gRPC labels a bounded prefix decides whether the body is gRPC-framed — non-framed bodies are buffered and inspected as JSON or refused as malformed_grpc_frames, while valid gRPC streams pass through with incremental frame validation and fail closed only on strict JSON documents in the bounded first frame or malformed/truncated frames). Set false only for compatibility when the backend must handle such uninspectable bodies itself.
 
     AiRateLimiterConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every uncompressed POST is classified from its bytes whatever its Content-Type label, and a body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. A request whose own reservation estimate exceeds the effective token ceiling can never be admitted and is refused with a non-retryable 400 without Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered/federated successful responses still receive 503 and committed streams retain their response."
+      description: "Plugin: ai_rate_limiter — HTTP-only token-aware rate limiting for LLM APIs. Native gRPC is unsupported (not registered for the Grpc protocol view): protobuf message frames have no supported usage schema, so an attachment there would never charge the budget. Framed gRPC-Web bodies are likewise never classified as JSON AI traffic and are never charged as zero usage. Pre-dispatch prompt estimates walk the request JSON once, counting billable string values, visited object member names (including tool/function schema property names), and JSON scalar literals at serialized width so a present recognized field cannot suppress unknown billed text; exclusions are path/context aware (unsigned numeric output caps only at the exact paths also read for completion-budget reservation — negative/fractional values count fail-closed; multimodal URL/base64/file leaves only inside matching provider content-part family and part type — member names and unrelated textual siblings still count; wrong-family/malformed parts and ordinary strings including data: URLs in instructions/schemas always count). The estimate weights each character by its UTF-8 width (ASCII at chars/4 as before; two-byte scalars such as Cyrillic or Greek at two per token; CJK, kana, Hangul, Indic, and emoji at one token each) and adds media_token_estimate per recognized image/audio/file part; it is a reservation heuristic, not provider tokenizer parity. Only identified AI calls (or POST bodies it cannot inspect) consult the budget: GETs, framed gRPC-Web, and parsed non-LLM JSON are never refused or counted. Every POST is classified from its bytes whatever its Content-Type label: an encoded body under a label that does not declare JSON is decoded by the shared representation gate and classified at the final request-body stage (a coding the gate cannot decode is refused with 400), and a body that may be a JSON document but cannot be read as UTF-8 JSON, or that declares a charset other than UTF-8, is an uninspectable AI candidate. A body a request transform turns into an AI call is re-classified and admitted at the final request-body stage. Budget refusals (429) carry Retry-After. A request whose own reservation estimate exceeds the effective token ceiling can never be admitted and is refused with a non-retryable 400 without Retry-After. Supports centralized Redis-backed mode for cross-instance token budget coordination. Counter storage supports only local memory and Redis; database-backed counters are intentionally unsupported. When Redis is unavailable at terminal reconciliation, actual usage is charged locally within the existing identity cap and the reservation lifecycle is finalized, including zero-token reservations and committed streams. Successful fallback sets instance-scoped ai_ratelimit_locally_accounted=true. Local usage is not replayed to Redis. Process counters ferrum_ai_rate_limit_local_accounting_tokens_total and ferrum_ai_rate_limit_unaccounted_tokens_total expose fallback charges and capacity-limited accounting gaps. Admission remains fail closed; buffered/federated successful responses still receive 503 and committed streams retain their response."
       required: [token_limit]
       allOf:
         - if:
@@ -40942,18 +40990,20 @@ components:
             after_proxy.
         provider:
           type: string
-          pattern: "^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*(?:[Aa][Uu][Tt][Oo]|[Oo][Pp][Ee][Nn][Aa][Ii]|[Aa][Nn][Tt][Hh][Rr][Oo][Pp][Ii][Cc]|[Gg][Oo][Oo][Gg][Ll][Ee]|[Cc][Oo][Hh][Ee][Rr][Ee]|[Mm][Ii][Ss][Tt][Rr][Aa][Ll]|[Bb][Ee][Dd][Rr][Oo][Cc][Kk]|[Tt][Gg][Ii])[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$"
+          pattern: "^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*(?:[Aa][Uu][Tt][Oo]|[Oo][Pp][Ee][Nn][Aa][Ii]|[Aa][Nn][Tt][Hh][Rr][Oo][Pp][Ii][Cc]|[Gg][Oo][Oo][Gg][Ll][Ee]|[Cc][Oo][Hh][Ee][Rr][Ee]|[Mm][Ii][Ss][Tt][Rr][Aa][Ll]|[Bb][Ee][Dd][Rr][Oo][Cc][Kk]|[Tt][Gg][Ii]|[Oo][Ll][Ll][Aa][Mm][Aa])[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$"
           default: auto
           description: >-
             LLM provider format for token extraction. Accepted values: auto,
-            openai, anthropic, google, cohere, mistral, bedrock, tgi. The
+            openai, anthropic, google, cohere, mistral, bedrock, tgi, ollama. The
             constructor trims surrounding Unicode whitespace and lower-cases the
             value, so `" OpenAI "` is accepted and normalizes to `openai`; the
             pattern above admits exactly those spellings and no others.
             Gemini/Vertex payloads use `google`; Hugging Face TGI native
             `/generate` and `/generate_stream` shapes use `tgi`, whose
             authoritative counter is `details.generated_tokens` (TGI's
-            OpenAI-compatible surface stays `openai`).
+            OpenAI-compatible surface stays `openai`). Ollama native `/api/*`
+            shapes use `ollama`, whose counters are `prompt_eval_count` and
+            `eval_count`.
         on_unmetered_response:
           type: string
           enum: [reject, charge_estimate, warn]
@@ -40963,7 +41013,11 @@ components:
             charge_estimate keeps the pre-request reservation, reject returns a
             502 and keeps the reservation (the 502 carries the x-ai-ratelimit-*
             headers when expose_headers is on), warn logs and releases the
-            reservation. On a STREAMED response the headers are already
+            reservation. Except under warn, a response that delivered more
+            output than its usage reports and reservation cover is charged an
+            estimate of that output, and a model stream charge_estimate cannot
+            read is refused with a 502 before its headers are sent when the
+            request reserved nothing. On a STREAMED response the headers are already
             committed, so reject cannot substitute a 502; it degrades to its
             fail-closed accounting half (the reservation stays charged) and logs
             the violation.
@@ -41138,7 +41192,7 @@ components:
           type: string
           enum: [content, all, mcp_arguments]
           default: content
-          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), accepts the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), and refuses a body with duplicate member names under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), and Azure On Your Data role_information — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
+          description: "Which parts of the request to scan. 'mcp_arguments' scans only params.arguments of MCP JSON-RPC tools/call requests (a singleton or every tools/call member of a batch), reads the media types mcp_gateway admits (application/json, application/json-rpc, +json, or no Content-Type), holds a body under any other label except native gRPC to the same rules when it may be a JSON document that could carry a tools/call, and refuses a body with duplicate member names under reject/redact (400, ai_shield_rejected=ambiguous_json). 'content' scans LLM prompt fields only: chat messages[].content plus top-level prompt, input, instructions, system, inputText, message, preamble, and inputs (completions/responses/embeddings/Anthropic-system/Bedrock-Titan/Cohere-v1/HuggingFace-TGI shapes), Google Gemini contents[].parts[].text and systemInstruction/system_instruction parts, Cohere chat_history[].message, Google Vertex legacy predict instances[].prompt, Bedrock Converse messages[].content[].toolResult content and guardContent text, Anthropic tool_result block content, tool-call arguments replayed in the history (OpenAI messages[].tool_calls[].function.arguments and function_call.arguments, Responses input[] function_call arguments, Anthropic tool_use/server_tool_use/mcp_tool_use input, Bedrock Converse toolUse.input, Gemini parts[].functionCall.args), and Azure On Your Data role_information — including content blocks that carry no type discriminator (Bedrock Converse) and matches split across adjacent text parts. Detection and redaction cover the same field set. 'all' scans the entire request body recursively while exempting only top-level structural scalar values such as model/id/role and numeric tuning parameters; nested occurrences remain scannable. Use 'all' for request shapes that carry prompt text in non-standard fields."
         exclude_roles:
           type: array
           items:
@@ -41494,7 +41548,7 @@ components:
 
     AiToolGovernorConfig:
       type: object
-      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies are rejected when request inspection is enabled, oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
+      description: "Plugin: ai_tool_governor — Deterministic allow/deny/approval policy for AI tool/function calls. Inspects request tool definitions across every provider shape (OpenAI tools[].function.name / functions[].name, Anthropic tools[].name, Google tools[].functionDeclarations[].name, Bedrock toolConfig.tools[].toolSpec.name), buffered response tool calls (OpenAI choices[].message.tool_calls[] and legacy function_call, OpenAI Responses output[] function_call items, Anthropic content[] tool_use blocks, Google candidates[].content.parts[].functionCall, Cohere v2 message.tool_calls[], Bedrock Converse output.message.content[].toolUse), streaming SSE tool-call deltas in the OpenAI Chat Completions, OpenAI Responses (response.output_item.added / response.function_call_arguments.delta, with every .done / response.completed restatement required to match the accumulated call exactly), Anthropic (content_block_start / input_json_delta), Cohere v2 (tool-call-start / tool-call-delta), and Google shapes (held until complete and cleared by policy/approval, then released — or the stream is cut with an SSE error event, never leaking the held call), and optionally MCP tools/call and A2A JSON-RPC methods. A payload carrying a tool-call marker this plugin cannot read is ungovernable and fails closed in enforce mode by default (see unknown_shape_action). Complements ai_semantic_firewall (which catches intent): every decision here is a deterministic function of names, arguments, JSON Schema, regexes, identity, and an optional approval webhook. In enforce mode, governed bodies the plugin cannot inspect fail closed: Content-Encoding'd, oversized (>4 MiB), non-UTF-8, or unparseable JSON request bodies, and ones whose Content-Type declares a charset other than UTF-8, are rejected when request inspection is enabled; the request Content-Type does not narrow the scope, so a POST body under any other label (native gRPC excepted) is governed like declared JSON when it may be a JSON document, and an encoded one is decoded by the shared representation gate first; oversized JSON responses are rejected, a JSON response that is well-formed but beyond the inspection parser's nesting/numeric limits is rejected (malformed JSON is still forwarded), an SSE event that is not valid UTF-8 or carries such JSON cuts the stream, and streaming holds past the 4 MiB cap cut the stream. Configuration is strict: unknown root, inspect, tool-policy, blocked-pattern, approval, response, and observability properties are rejected (with path-qualified diagnostics). The free-form `tools` name map and arbitrary per-tool `json_schema` document remain open. Does not execute tools or replace mcp_gateway/A2A routing. HTTP-family only."
       properties:
         enabled:
           type: boolean
@@ -43094,8 +43148,9 @@ components:
                   every gateway-originated request to this MCP server —
                   initialize, notifications/initialized, every */list page, and
                   the session DELETE — and installed on every routed call to it,
-                  replacing any client-supplied spelling (re-asserted over the
-                  final backend headers after later header rules). Use it for a service
+                  replacing any client-supplied spelling, `_` and `-` read as
+                  the same (re-asserted over the final backend headers after
+                  later header rules). Use it for a service
                   credential such as Authorization or an API-key header. A value
                   that is exactly `${FERRUM_PLUGIN_SECRET_<NAME>}` is resolved
                   from the process environment at plugin load (any other `${...}`
@@ -43104,7 +43159,8 @@ components:
                   valid HTTP header value. Names are case-insensitive and join
                   the route's credential-header registry (redacted, withheld
                   from secondary egress). Rejected at plugin load: duplicate
-                  names differing only in case, hop-by-hop and framing names,
+                  names differing only in case or in `_` versus `-`,
+                  hop-by-hop and framing names,
                   Host, Content-Type, Accept, MCP-Protocol-Version,
                   Last-Event-ID, Forwarded / X-Forwarded-*, X-Ferrum-Hops,
                   gateway x-consumer-* assertion names, and the configured
@@ -43145,7 +43201,7 @@ components:
                     enum: [allow, deny]
             resources:
               type: [object, "null"]
-              description: Public resource URI (mcp://{server_id}/...) or public resource-template URI (as resources/templates/list publishes it) to policy. A resource or template whose action is not allow is omitted from resources/list or resources/templates/list. resources/read is decided once the URI resolves to an upstream binding, before any upstream initialize or dispatch, and answers JSON-RPC -32001 when refused; an entry for the exact requested public URI wins, otherwise every catalog binding of the same upstream URI decides and any deny wins (each exact resource with that upstream URI and each matching template), so a denied resource cannot be read through an allowed template under another public spelling and a denied template covers the exact resources it matches (they are not listed either). Configured denies are decided from configuration against the resolved upstream URI (a deny key in mcp://{server_id}/... form is decoded at plugin load, and a template deny key must be a valid public resource-template URI or the configuration is rejected), so a deny holds even when that server's resources or templates have never listed; with a deny default, a template-routed read whose server's resources/list has never succeeded fails closed with -32006. The key set is operator-defined; each entry is a closed object.
+              description: Public resource URI (mcp://{server_id}/...) or public resource-template URI (as resources/templates/list publishes it) to policy. A resource or template whose action is not allow is omitted from resources/list or resources/templates/list. resources/read is decided once the URI resolves to an upstream binding, before any upstream initialize or dispatch, and answers JSON-RPC -32001 when refused; an entry for the exact requested public URI wins, otherwise every catalog binding of the same upstream URI decides and any deny wins (each exact resource with that upstream URI and each matching template), so a denied resource cannot be read through an allowed template under another public spelling and a denied template covers the exact resources it matches (they are not listed either). Configured denies are decided from configuration against the resolved upstream URI (a deny key in mcp://{server_id}/... form is decoded at plugin load, and a template deny key must be a valid public resource-template URI or the configuration is rejected), so a deny holds even when that server's resources or templates have never listed. Denies compare the resource rather than its spelling, so percent-encoding, scheme and authority case, dot and empty path segments, and a fragment do not distinguish resources, and while the policy can deny a resource a URI percent-encoded more than 8 levels deep answers -32001 (a deny key nested that deep is rejected at plugin load). With a deny default, an allowed template covers only the resources below it, so a read whose decoded and resolved URI matches no allowed template or allowed exact resource is refused. Also with a deny default, a template-routed read whose server's resources/list has never succeeded fails closed with -32006. The key set is operator-defined; each entry is a closed object.
               additionalProperties:
                 type: object
                 additionalProperties: false
@@ -47061,7 +47117,8 @@ components:
               re-entry rather than after exhausting the depth limit; `details` carries the chain of
               `$ref` literals that closed the cycle
             - `SchemaTooLarge` — reference expansion exceeded the per-expansion or cumulative
-              per-document materialized-node / byte budget, an external `$ref` document exceeded
+              per-document materialized-node / byte budget (which substituted server URLs also
+              count against), an external `$ref` document exceeded
               its per-document or aggregate byte budget, the persisted external-ref snapshot
               exceeded the 128 MiB normalized or 64 MiB compressed ceiling, or the generated
               operation table exceeded the generated-config byte ceiling

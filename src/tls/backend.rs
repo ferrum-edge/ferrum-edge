@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use reqwest::ClientBuilder;
 #[cfg(feature = "pkcs11")]
 use rustls::client::ResolvesClientCert;
+use rustls::client::WebPkiServerVerifier;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
-use rustls::client::{WantsClientCert, WebPkiServerVerifier};
 use rustls::pki_types::{
     CertificateDer, CertificateRevocationListDer, PrivateKeyDer, ServerName, UnixTime,
 };
@@ -17,14 +17,15 @@ use rustls::{ClientConfig, DigitallySignedStruct, Error as RustlsError, RootCert
 use x509_parser::extensions::{GeneralName, ParsedExtension};
 
 use crate::config::types::{BackendTlsConfig, Proxy, validate_backend_tls_san_allow_list_entry};
+use crate::tls::client_sessions::{
+    OutboundClientConfigBuilder, OutboundClientIdentityBuilder, SessionReuse,
+};
 use crate::tls::san::ip_addr_from_san_bytes;
 use crate::tls::source::{
     CertSource, CertSourceUri, MaterialError, MaterialKind, SourceScheme, TlsSourceAdmission,
     TlsSourceExecutor, TlsSourcePermits, load_material_blocking,
 };
-use crate::tls::{
-    NoVerifier, TlsPolicy, backend_client_config_builder, build_server_verifier_with_crls,
-};
+use crate::tls::{TlsPolicy, backend_client_config_builder, build_server_verifier_with_crls};
 
 #[derive(Debug)]
 pub enum TlsError {
@@ -281,11 +282,13 @@ impl OwnedBackendTlsConfigInputs {
 /// keying by endpoint would retain a duplicate trust store per pod IP under
 /// EDS/mesh churn.
 ///
-/// Reusing the same `Arc<ClientConfig>` lets protocol pools share rustls'
-/// in-memory session resumption state across new backend connections instead
-/// of resetting it on every reconnect, unless the verifier enforces CRLs. Those
-/// configs disable resumption so each reconnect checks CRL expiration even when
-/// the cached config and CRL source bytes have not changed.
+/// Reusing the same `Arc<ClientConfig>` lets protocol pools share its in-memory
+/// session resumption state across new backend connections instead of resetting
+/// it on every reconnect. A session is reused only until the certificate chain
+/// accepted for its server name expires, however long the config stays cached
+/// (see [`crate::tls::client_sessions`]). Configs whose verifier enforces CRLs
+/// disable resumption, so each reconnect checks CRL expiration even when the
+/// cached config and CRL source bytes have not changed.
 ///
 /// Cache keys MUST be tagged with the backend SVID generation marker (or the
 /// `static` sentinel for operator-supplied certs) via
@@ -1571,12 +1574,12 @@ impl<'a> BackendTlsConfigBuilder<'a> {
 
     fn build_rustls_with_builder(
         &self,
-        builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>,
+        builder: OutboundClientConfigBuilder,
         skip_verify_warning: &'static str,
     ) -> Result<ClientConfig, TlsError> {
         let client_auth = self.load_client_auth()?;
 
-        let mut client_config = if self.skip_verification() {
+        let builder = if self.skip_verification() {
             tracing::warn!("{}", skip_verify_warning);
             if !self.proxy.resolved_tls.san_allow_list.is_empty() {
                 tracing::warn!(
@@ -1585,33 +1588,15 @@ impl<'a> BackendTlsConfigBuilder<'a> {
                     "Backend TLS SAN allow-list is configured but certificate verification is disabled; SAN allow-list will not be enforced"
                 );
             }
-            let dangerous = builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(NoVerifier));
-            finish_client_config_with_auth(dangerous, client_auth)
+            builder.without_server_verification()
         } else {
-            let verifier = self.build_server_verifier()?;
-            match verifier {
-                BackendServerVerifier::WebPki(verifier) => {
-                    let builder = builder.with_webpki_verifier(verifier);
-                    finish_client_config_with_auth(builder, client_auth)
-                }
-                BackendServerVerifier::SanAllowList(verifier) => {
-                    let dangerous = builder
-                        .dangerous()
-                        .with_custom_certificate_verifier(verifier);
-                    finish_client_config_with_auth(dangerous, client_auth)
-                }
-            }
-        }?;
-
-        let enforced_crls = if self.skip_verification() {
-            &[][..]
-        } else {
-            self.crls
+            let verifier: Arc<dyn ServerCertVerifier> = match self.build_server_verifier()? {
+                BackendServerVerifier::WebPki(verifier) => verifier,
+                BackendServerVerifier::SanAllowList(verifier) => verifier,
+            };
+            builder.with_server_verifier(verifier, SessionReuse::for_crls(self.crls))
         };
-        crate::tls::apply_client_session_resumption(&mut client_config, self.policy, enforced_crls);
-        Ok(client_config)
+        finish_client_config_with_auth(builder, client_auth)
     }
 
     pub fn build_reqwest(&self) -> Result<ClientBuilder, TlsError> {
@@ -1797,7 +1782,7 @@ impl<'a> BackendTlsConfigBuilder<'a> {
 }
 
 fn finish_client_config_with_auth(
-    builder: rustls::ConfigBuilder<ClientConfig, WantsClientCert>,
+    builder: OutboundClientIdentityBuilder,
     client_auth: BackendClientAuth,
 ) -> Result<ClientConfig, TlsError> {
     match client_auth {

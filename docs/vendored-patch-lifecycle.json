@@ -104,6 +104,41 @@
       ]
     },
     {
+      "id": "sqlx-core-003-process-default-crypto-provider",
+      "label": "SQLx rustls connector prefers the process-default CryptoProvider",
+      "crate": "sqlx-core",
+      "vendored_version": "0.9.1",
+      "vendor_path": "vendor/sqlx-core-0.9.1-ferrum-patched",
+      "docs_path": "docs/upstream-sqlx-patches/003-process-default-crypto-provider/",
+      "owner": "Ferrum Edge maintainers",
+      "owner_github": null,
+      "reason": "Upstream sqlx-core constructs rustls::crypto::{ring,aws_lc_rs}::default_provider() directly and ignores CryptoProvider::get_default(), bypassing Ferrum's pinned key-exchange group order (X25519 first on ordinary builds, secp256r1 first on fips builds) and CPU-selected record-layer suites on PostgreSQL and MySQL TLS handshakes (#8098).",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "launchbadge/sqlx",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": null
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "A compatible SQLx release ships transact-rs/sqlx#4553, whose AnyConnectOptions::rustls_config lets Ferrum pass a ClientConfig built from its own provider to PostgreSQL and MySQL connections. SQLx deliberately does not read CryptoProvider::get_default(), which rustls 0.24 deletes, so this patch must also be gone before Ferrum moves to rustls 0.24.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "not_started",
+          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-21 (newest: 0.9.1)."
+        }
+      },
+      "regression_tests": [
+        "vendor/sqlx-core-0.9.1-ferrum-patched (tls_rustls::tests::connector_prefers_installed_process_default_provider)",
+        "vendor/sqlx-core-0.9.1-ferrum-patched (tls_rustls::tests::connector_falls_back_to_feature_provider_when_no_default_is_installed)",
+        "vendor/sqlx-core-0.9.1-ferrum-patched (tls_rustls::tests::connector_errors_without_panicking_when_installed_provider_has_no_suites)",
+        "tests/unit/tls/fips_kx_group_order_tests.rs::sqlx_postgres_and_mysql_tls_use_process_default_provider_order",
+        "tests/unit/tls/fips_kx_group_order_tests.rs::sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run",
+        "tests/unit/tls/fips_kx_group_order_tests.rs::fips_sqlx_tls_refuses_non_fips_process_default_provider"
+      ]
+    },
+    {
       "id": "reqwest-001-per-request-connect-timeout",
       "label": "reqwest per-request connect_timeout",
       "crate": "reqwest",
@@ -751,6 +786,37 @@
         "vendor/dimpl-0.6.1-ferrum-patched/tests/auto/srtp_offer.rs",
         "tests/integration/dtls_integration_tests.rs (test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hello_verify_request)",
         "tests/unit/plugins/udp_logging_tests.rs (test_udp_logging_dtls_client_hello_does_not_offer_use_srtp)"
+      ]
+    },
+    {
+      "id": "dimpl-003-record-handling",
+      "label": "dimpl record handling",
+      "crate": "dimpl",
+      "vendored_version": "0.6.1",
+      "vendor_path": "vendor/dimpl-0.6.1-ferrum-patched",
+      "docs_path": "docs/upstream-dimpl-patches/003-record-handling/",
+      "owner": "@jeremyjpj0916",
+      "owner_github": "jeremyjpj0916",
+      "reason": "Published 0.6.1 does not discard every record that is malformed, out of phase or repeated, which RFC 6347 and RFC 9147 ask an endpoint to do while it keeps the session. Newer releases do most of it, but patches 001 and 002 keep Ferrum on 0.6.1.",
+      "upstream": {
+        "filing": "deliberate_fork_unfiled",
+        "github_repo": "algesten/dimpl",
+        "pr_number": null,
+        "issue_number": null,
+        "fork_ref": "37bb0fa83f4167420729de5ea71c61852f82e9ed"
+      },
+      "reaffirmation": null,
+      "retirement": {
+        "trigger": "Ferrum adopts a dimpl release that meets patch 001's trigger, and the Ferrum record-handling tests pass against it.",
+        "co_retirement_group": null,
+        "compatible_release_test": {
+          "status": "failed",
+          "notes": "Reviewed 2026-12-21: dimpl 0.9.0 has its own version of most of these changes, but it does not meet the triggers of patches 001 and 002, so it cannot replace the vendored copy yet."
+        }
+      },
+      "regression_tests": [
+        "tests/unit/gateway_core/dtls_engine_record_tests.rs",
+        "tests/integration/dtls_integration_tests.rs (test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer)"
       ]
     },
     {

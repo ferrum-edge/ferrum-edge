@@ -21,6 +21,12 @@ pub(crate) mod diagnostic_test_interest;
 #[path = "support/ring_provider.rs"]
 pub(crate) mod ring_provider;
 
+// A TLS server that reports session reuse, for clients a library builds (see
+// tests/support/session_ticket_server.rs).
+#[allow(dead_code)]
+#[path = "support/session_ticket_server.rs"]
+pub(crate) mod session_ticket_server;
+
 mod unit {
     pub mod client_trust_registry_lock;
     pub mod env_lock;

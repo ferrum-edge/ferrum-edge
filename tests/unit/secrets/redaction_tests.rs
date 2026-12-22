@@ -776,6 +776,43 @@ fn parse_record(line: &str) -> serde_json::Value {
         .unwrap_or_else(|error| panic!("emitted record must stay valid JSON ({error}): {line}"))
 }
 
+/// Redaction replaces a whole resolved value, so a record that is cut short
+/// must not end one of its strings in the middle of such a value.
+#[test]
+fn a_shortened_record_does_not_keep_part_of_a_secret() {
+    // The default per-value cut lands inside the value: 65535 / 32 = 2047.
+    let user_agent = format!("{}{PLAIN_VALUE}{}", "x".repeat(2_030), "x".repeat(70_000));
+    let line = through_sink(|sink| emit(sink, &serde_json::json!({ "ua": user_agent })));
+
+    let record = parse_record(&line);
+    assert_eq!(record["truncated_fields"], serde_json::json!(["ua"]));
+    assert_eq!(record["ua"], "x".repeat(2_030));
+}
+
+/// The placeholder is longer than most values it replaces, so redaction can
+/// push a record that fits over the limit. It is shortened then, too.
+#[test]
+fn a_record_that_redaction_grows_past_the_limit_is_shortened() {
+    let user_agent = PLAIN_VALUE.repeat(2_000);
+    let line = through_sink(|sink| {
+        emit(
+            sink,
+            &serde_json::json!({ "status": 200, "ua": user_agent }),
+        );
+    });
+
+    assert!(line.len() <= 64 * 1024);
+    let record = parse_record(&line);
+    assert_eq!(record["status"], 200);
+    assert_eq!(record["truncated_fields"], serde_json::json!(["ua"]));
+    let user_agent = record["ua"].as_str().expect("ua is a string");
+    assert_eq!(
+        user_agent.replace(EXTERNAL_SECRET_PLACEHOLDER, ""),
+        "",
+        "only whole placeholders are left"
+    );
+}
+
 /// The headline defect: a resolved value has no minimum length, so a secret can
 /// be a single `"`. A flat text pass over the serialized record replaces every
 /// structural quote with the placeholder and emits a line nothing can parse.

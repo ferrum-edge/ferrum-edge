@@ -219,6 +219,16 @@ an X.509 CA certificate, so operators must separately provide a valid PEM CA
 certificate appropriate for the serving certificate. The chart never changes
 `failurePolicy` to `Ignore` to make a broken configuration render.
 
+## Injected pod capture
+
+With `injector.env.FERRUM_MESH_CAPTURE_MODE: iptables`, injected pods capture
+IPv4 and IPv6. A pod that has a routable IPv6 address fails its init container
+when the IPv6 rules cannot be installed; pods and nodes without IPv6 are
+unaffected. `injector.env.FERRUM_MESH_IP6TABLES_ENABLED: "false"` opts out: IPv6
+traffic to and from those pods then bypasses mesh mTLS and authorization.
+`FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` scopes outbound capture only. See
+[docs/mesh.md](../../docs/mesh.md#port-and-ip-range-capture-overrides).
+
 ## High availability and disruption
 
 Data-path Deployments default to **two replicas** where the chart ships an HA
@@ -388,7 +398,8 @@ source ranges. The chart sets `FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS`
 on the injector, so sidecars injected from then on bind admin on the pod
 address, admit only those sources plus loopback, serve them `/metrics` without
 a token, declare a `ferrum-admin` port, leave it out of iptables inbound
-capture, and carry a `ferrum.io/sidecar-metrics` label naming this release.
+capture in the address families of `allowedCidrs` only, and carry a
+`ferrum.io/sidecar-metrics` label naming this release.
 With `observability.enabled` the chart also renders the
 `ferrum-mesh-sidecar-metrics` PodMonitor, which scrapes `ferrum-admin` on pods
 carrying this release's label value in every namespace

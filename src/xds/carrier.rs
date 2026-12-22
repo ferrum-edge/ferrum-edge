@@ -1093,8 +1093,9 @@ pub struct XdsNodeMetadata {
     pub egress_admitted_workload_import: bool,
 }
 
-/// Per-node scoping flags the CP remembers for an ADS stream and replays into
-/// every `MeshSliceRequest` it builds for that node.
+/// Capability flags one ADS stream declared, replayed by the CP into every
+/// `MeshSliceRequest` it builds for that stream and never for another stream of
+/// the same node (issue #8088).
 ///
 /// Kept as one value rather than parallel booleans so a call site cannot thread
 /// one flag and silently drop the other — the two select DIFFERENT

@@ -8046,11 +8046,17 @@ fn handle_pod_added_inner(
         // Attaching immediately is fail-closed until the proxy opens the
         // pod-loopback listener (connects may be refused, but they cannot bypass
         // policy).
+        //
+        // The bind hooks go first: once a connect hook redirects to the capture
+        // port, no process of the pod may still be able to take that port. They
+        // have nothing to guard when outbound capture is off.
         let outbound_enabled = config.capture_config.outbound_capture_enabled;
         let programs: &[&str] = if !outbound_enabled {
             &["ferrum_getpeername4", "ferrum_getpeername6"]
         } else {
             &[
+                "ferrum_bind4",
+                "ferrum_bind6",
                 "ferrum_connect4",
                 "ferrum_connect6",
                 "ferrum_getpeername4",
@@ -10416,7 +10422,8 @@ fn initialize_backend_after_load(
             anyhow::bail!(
                 "node-waypoint eBPF capture requires the SOCK_OPS identity bridge to attach; \
                  source workload identity resolution would be unavailable. SOCK_OPS attachment \
-                 failed (backend details withheld). Verify the cgroup root and BPF permissions"
+                 failed (backend details withheld). Verify the cgroup root and BPF permissions, \
+                 and that the node runs Linux 5.15 or later"
             );
         }
     }
@@ -11133,6 +11140,10 @@ pub mod startup_cleanup_test_seams {
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_capture_boundary_tests.rs"]
 mod capture_boundary_tests;
+
+#[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_capture_port_hook_tests.rs"]
+mod capture_port_hook_tests;
 
 #[cfg(test)]
 #[path = "../../tests/unit/gateway_core/node_agent_log_identifier_tests.rs"]
@@ -12569,7 +12580,8 @@ mod tests {
                 exclude_ports: vec![15020],
                 exclude_ports_explicit: true,
                 exclude_inbound_ports: Vec::new(),
-                exclude_inbound_tcp_ports: Vec::new(),
+                exclude_inbound_tcp_ports_v4: Vec::new(),
+                exclude_inbound_tcp_ports_v6: Vec::new(),
                 ip6tables_mode: Ip6TablesMode::Auto,
                 udp_capture_enabled: false,
                 udp_outbound_port: crate::capture::DEFAULT_UDP_OUTBOUND_PORT,
@@ -12707,6 +12719,7 @@ mod tests {
             rendered.contains("Verify the cgroup root and BPF permissions"),
             "{rendered}"
         );
+        assert!(rendered.contains("Linux 5.15 or later"), "{rendered}");
 
         assert!(rendered.contains("SOCK_OPS identity bridge"), "{rendered}");
         assert!(backend.cleaned_up);
@@ -14594,6 +14607,10 @@ mod tests {
             "outbound redirect must not attach when outbound capture is disabled, got {attached:?}"
         );
         assert!(
+            !attached.contains(&"ferrum_bind4") && !attached.contains(&"ferrum_bind6"),
+            "with no redirect there is no capture port to keep free, got {attached:?}"
+        );
+        assert!(
             attached.contains(&"ferrum_getpeername4"),
             "inbound capture still attaches when outbound is disabled, got {attached:?}"
         );
@@ -14917,7 +14934,7 @@ mod tests {
         handle_pod_added(&mut backend, &pod_states, &config, &metrics, &event);
 
         assert!(pod_states.contains_key("pod-uid-1"));
-        assert_eq!(backend.cgroup_attachments.len(), 4);
+        assert_eq!(backend.cgroup_attachments.len(), 6);
         assert!(
             backend
                 .pod_ips

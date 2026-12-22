@@ -31,18 +31,23 @@
 //! connect-side record is re-keyed by `(netns cookie, connection tuple)` into
 //! `FERRUM_ORIG_DST_BY_TUPLE4`/`FERRUM_ORIG_DST_BY_TUPLE6`; at passive-established
 //! the mirror tuple is looked up and the record re-stamped under the accept-side
-//! cookie. The netns cookie is the preferred discriminator: captured connections
-//! all target `127.0.0.1:15001` / `[::1]:15001`, so the tuple alone collapses to
-//! loopback + an ephemeral port that can collide across pods in this one global
-//! map. Live NodeWaypoint CI exposed one more kernel/runtime wrinkle: because
-//! the proxy accepts on a socket originally bound in the workload netns but the
-//! accept syscall runs on the proxy task, some passive sock-ops callbacks report
-//! the accepting task's netns cookie rather than the workload socket's netns
-//! cookie. For that case the bridge publishes and probes a secondary
-//! `netns_cookie = 0` key. Userspace validates the resolved pod UID against the
-//! pod-specific in-netns listener before admitting traffic, so an any-netns hit
-//! can only repair the active/passive join; it cannot silently authorize a
-//! different pod.
+//! cookie. The netns cookie is a required part of the key: captured connections
+//! all target `127.0.0.1:15001` / `[::1]:15001`, so the rest of the tuple
+//! collapses to loopback + a source port, and every network namespace has its
+//! own source ports. Pods on one node therefore present the same tuple into this
+//! one global map, and only the netns cookie tells them apart.
+//!
+//! Both callbacks always report the same netns cookie. The kernel reads it from
+//! the socket (`sock_net(sk)`), not from the running task, and the accepted
+//! socket is cloned from the listener, so it stays in the pod netns the listener
+//! was bound in even though the proxy task that calls `accept()` is in another
+//! namespace. `bpf_get_netns_cookie` exists for sock_ops programs since Linux
+//! 5.15; an older kernel rejects this whole program at load, so there is no
+//! kernel on which the program runs without the cookie.
+//!
+//! The passive side acts only on sockets accepted on the outbound capture port
+//! ([`outbound_capture_port`]). Every other accepted socket on the node belongs
+//! to a connection the connect hooks did not redirect.
 //!
 //! The two callbacks can arrive in either order for local loopback:
 //! active-first stores the original destination until passive consumes it, while
@@ -85,16 +90,16 @@ use aya_ebpf::programs::SockOpsContext;
 use aya_ebpf::EbpfContext;
 use ferrum_ebpf_common::{
     sock_ops_peer_port_host_order, AcceptFirstByteState, ConnTuple4, ConnTuple6, OrigDst4,
-    OrigDst6, OrigDstKey, SockOpsRecord, FERRUM_CAPTURE_CONFIG_KEY, SOCK_OPS_DIRECTION_RECEIVED,
-    SOCK_OPS_DIRECTION_SENT, SOCK_OPS_EVENT_ACCEPT_ESTABLISHED, SOCK_OPS_EVENT_CONNECT,
-    SOCK_OPS_EVENT_FIN, SOCK_OPS_EVENT_RST, SOCK_OPS_EVENT_RTT_SAMPLE,
-    SOCK_OPS_EVENT_SYN_TO_ACK_LATENCY,
+    OrigDst6, OrigDstKey, SockOpsRecord, SOCK_OPS_DIRECTION_RECEIVED, SOCK_OPS_DIRECTION_SENT,
+    SOCK_OPS_EVENT_ACCEPT_ESTABLISHED, SOCK_OPS_EVENT_CONNECT, SOCK_OPS_EVENT_FIN,
+    SOCK_OPS_EVENT_RST, SOCK_OPS_EVENT_RTT_SAMPLE, SOCK_OPS_EVENT_SYN_TO_ACK_LATENCY,
 };
 
+use crate::capture_port::outbound_capture_port;
 use crate::maps::{
     FERRUM_ACCEPT_COOKIE_BY_TUPLE4, FERRUM_ACCEPT_COOKIE_BY_TUPLE6,
-    FERRUM_ACCEPT_FIRST_BYTE_SOCKETS, FERRUM_ACCEPT_FIRST_BYTE_STATE, FERRUM_CAPTURE_CONFIG,
-    FERRUM_ORIG_DST4, FERRUM_ORIG_DST6, FERRUM_ORIG_DST_BY_TUPLE4, FERRUM_ORIG_DST_BY_TUPLE6,
+    FERRUM_ACCEPT_FIRST_BYTE_SOCKETS, FERRUM_ACCEPT_FIRST_BYTE_STATE, FERRUM_ORIG_DST4,
+    FERRUM_ORIG_DST6, FERRUM_ORIG_DST_BY_TUPLE4, FERRUM_ORIG_DST_BY_TUPLE6,
     FERRUM_SOCK_OPS_CONNECT_TS,
 };
 use crate::sock_ops_emit::emit;
@@ -179,9 +184,13 @@ fn handle_sock_ops(ctx: &SockOpsContext) {
             // capture FIN/RST/RTT for inbound connections too.
             let _ = ctx.set_cb_flags(ALL_SOCK_OPS_CB_FLAGS);
             // GAP-2M: re-stamp the orig-dst record under this accept-side
-            // socket's cookie so the node-waypoint proxy can resolve it.
-            let capture_confirmed = bridge_passive_established(ctx);
-            track_accept_first_byte(ctx, capture_confirmed, accepted_ns);
+            // socket's cookie so the node-waypoint proxy can resolve it. Only a
+            // socket accepted on the capture port can be the server side of a
+            // redirected connection.
+            if read_ctx_u32(ctx, SK_OPS_LOCAL_PORT_OFF) == outbound_capture_port() {
+                let capture_confirmed = bridge_passive_established(ctx);
+                track_accept_first_byte(ctx, capture_confirmed, accepted_ns);
+            }
             emit(SockOpsRecord {
                 event_type: SOCK_OPS_EVENT_ACCEPT_ESTABLISHED,
                 direction: 0,
@@ -407,14 +416,12 @@ fn bridge_active_established_v4(ctx: &SockOpsContext) {
     // cookie disambiguates pods that share the loopback 4-tuple.
     if let Some(orig) = unsafe { FERRUM_ORIG_DST4.get(&OrigDstKey { cookie }) }.copied() {
         let tuple = active_tuple4(ctx);
-        let any_tuple = tuple.any_netns();
         let _ = FERRUM_ORIG_DST_BY_TUPLE4.insert(&tuple, &orig, 0);
-        let _ = FERRUM_ORIG_DST_BY_TUPLE4.insert(&any_tuple, &orig, 0);
-        if let Some(accept_cookie) = accept_cookie_for_tuple4(&tuple, &any_tuple) {
+        if let Some(accept_cookie) = unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE4.get(&tuple) }.copied()
+        {
             stamp_accept_orig_dst4(accept_cookie, &orig);
             confirm_accept_first_byte(accept_cookie);
             cleanup_tuple4(&tuple);
-            cleanup_tuple4(&any_tuple);
         }
     }
 }
@@ -429,14 +436,12 @@ fn bridge_active_established_v6(ctx: &SockOpsContext) {
     let cookie = socket_cookie(ctx);
     if let Some(orig) = unsafe { FERRUM_ORIG_DST6.get(&OrigDstKey { cookie }) }.copied() {
         let tuple = active_tuple6(ctx);
-        let any_tuple = tuple.any_netns();
         let _ = FERRUM_ORIG_DST_BY_TUPLE6.insert(&tuple, &orig, 0);
-        let _ = FERRUM_ORIG_DST_BY_TUPLE6.insert(&any_tuple, &orig, 0);
-        if let Some(accept_cookie) = accept_cookie_for_tuple6(&tuple, &any_tuple) {
+        if let Some(accept_cookie) = unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE6.get(&tuple) }.copied()
+        {
             stamp_accept_orig_dst6(accept_cookie, &orig);
             confirm_accept_first_byte(accept_cookie);
             cleanup_tuple6(&tuple);
-            cleanup_tuple6(&any_tuple);
         }
     }
 }
@@ -446,7 +451,8 @@ fn bridge_active_established_v6(ctx: &SockOpsContext) {
 /// Recover the original-destination record by the mirror connection tuple and
 /// re-stamp it under this accept-side cookie, so the proxy's existing
 /// `FERRUM_ORIG_DST4`/`FERRUM_ORIG_DST6` lookup resolves the source identity.
-/// The tuple entry is consumed on a hit. Dispatches by address family; any
+/// The tuple entry is consumed on a hit. The caller has already checked that the
+/// socket was accepted on the capture port. Dispatches by address family; any
 /// non-IP family is ignored.
 #[inline(always)]
 fn bridge_passive_established(ctx: &SockOpsContext) -> bool {
@@ -461,19 +467,15 @@ fn bridge_passive_established(ctx: &SockOpsContext) -> bool {
 fn bridge_passive_established_v4(ctx: &SockOpsContext) -> bool {
     let cookie = socket_cookie(ctx);
     // Passive side mirrors the active tuple: the remote socket addr/port is the
-    // client, the local addr/port is the loopback server. The netns cookie is
-    // the same as the active side for a same-netns connection; the any-netns
-    // fallback covers kernels that report the accepting task's netns here.
+    // client, the local addr/port is the loopback server. The connection never
+    // leaves loopback, so both of its sockets have the same netns cookie.
     let tuple = passive_tuple4(ctx);
-    let any_tuple = tuple.any_netns();
-    if let Some(orig) = orig_dst_for_tuple4(&tuple, &any_tuple) {
+    if let Some(orig) = unsafe { FERRUM_ORIG_DST_BY_TUPLE4.get(&tuple) }.copied() {
         stamp_accept_orig_dst4(cookie, &orig);
         cleanup_tuple4(&tuple);
-        cleanup_tuple4(&any_tuple);
         true
     } else {
         let _ = FERRUM_ACCEPT_COOKIE_BY_TUPLE4.insert(&tuple, &cookie, 0);
-        let _ = FERRUM_ACCEPT_COOKIE_BY_TUPLE4.insert(&any_tuple, &cookie, 0);
         false
     }
 }
@@ -486,30 +488,22 @@ fn bridge_passive_established_v4(ctx: &SockOpsContext) -> bool {
 fn bridge_passive_established_v6(ctx: &SockOpsContext) -> bool {
     let cookie = socket_cookie(ctx);
     let tuple = passive_tuple6(ctx);
-    let any_tuple = tuple.any_netns();
-    if let Some(orig) = orig_dst_for_tuple6(&tuple, &any_tuple) {
+    if let Some(orig) = unsafe { FERRUM_ORIG_DST_BY_TUPLE6.get(&tuple) }.copied() {
         stamp_accept_orig_dst6(cookie, &orig);
         cleanup_tuple6(&tuple);
-        cleanup_tuple6(&any_tuple);
         true
     } else {
         let _ = FERRUM_ACCEPT_COOKIE_BY_TUPLE6.insert(&tuple, &cookie, 0);
-        let _ = FERRUM_ACCEPT_COOKIE_BY_TUPLE6.insert(&any_tuple, &cookie, 0);
         false
     }
 }
 
 /// Enroll one accepted capture-listener socket for SK_SKB first-data
-/// observation. Port matching only bounds candidate enrollment; the orig-dst
-/// bridge must independently confirm the connection before it can emit.
+/// observation. The caller's capture-port check only bounds candidate
+/// enrollment; the orig-dst bridge must independently confirm the connection
+/// before it can emit.
 #[inline(always)]
 fn track_accept_first_byte(ctx: &SockOpsContext, capture_confirmed: bool, accepted_ns: u64) {
-    let Some(config) = (unsafe { FERRUM_CAPTURE_CONFIG.get(&FERRUM_CAPTURE_CONFIG_KEY) }) else {
-        return;
-    };
-    if read_ctx_u32(ctx, SK_OPS_LOCAL_PORT_OFF) != config.outbound_capture_port {
-        return;
-    }
     if read_ctx_u64(ctx, SK_OPS_BYTES_RECEIVED_OFF) != 0 {
         // TCP Fast Open or already-queued data predates enrollment. Sampling a
         // later parser callback would fabricate the first-byte boundary.
@@ -589,38 +583,6 @@ fn cleanup_accept_first_byte_on_close(ctx: &SockOpsContext) {
     // delete here: map deletion stops the attached SK_SKB callbacks by taking
     // the socket callback write lock, which must never be attempted from a BPF
     // callback on that same socket.
-}
-
-#[inline(always)]
-fn accept_cookie_for_tuple4(tuple: &ConnTuple4, any_tuple: &ConnTuple4) -> Option<u64> {
-    if let Some(cookie) = unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE4.get(tuple) }.copied() {
-        return Some(cookie);
-    }
-    unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE4.get(any_tuple) }.copied()
-}
-
-#[inline(always)]
-fn accept_cookie_for_tuple6(tuple: &ConnTuple6, any_tuple: &ConnTuple6) -> Option<u64> {
-    if let Some(cookie) = unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE6.get(tuple) }.copied() {
-        return Some(cookie);
-    }
-    unsafe { FERRUM_ACCEPT_COOKIE_BY_TUPLE6.get(any_tuple) }.copied()
-}
-
-#[inline(always)]
-fn orig_dst_for_tuple4(tuple: &ConnTuple4, any_tuple: &ConnTuple4) -> Option<OrigDst4> {
-    if let Some(orig) = unsafe { FERRUM_ORIG_DST_BY_TUPLE4.get(tuple) }.copied() {
-        return Some(orig);
-    }
-    unsafe { FERRUM_ORIG_DST_BY_TUPLE4.get(any_tuple) }.copied()
-}
-
-#[inline(always)]
-fn orig_dst_for_tuple6(tuple: &ConnTuple6, any_tuple: &ConnTuple6) -> Option<OrigDst6> {
-    if let Some(orig) = unsafe { FERRUM_ORIG_DST_BY_TUPLE6.get(tuple) }.copied() {
-        return Some(orig);
-    }
-    unsafe { FERRUM_ORIG_DST_BY_TUPLE6.get(any_tuple) }.copied()
 }
 
 #[inline(always)]
@@ -710,7 +672,9 @@ fn stamp_accept_orig_dst6(accept_cookie: u64, orig: &OrigDst6) {
 /// connection — keeps a removed pod's lazy identity and policy scope pinned.
 /// Best-effort and ENOENT-tolerant: sockets that never carried a record
 /// (non-captured traffic) simply miss. The socket cookie is globally unique
-/// across address families, so only the family-matching map can hold it.
+/// across address families, so only the family-matching map can hold it. The
+/// tuple entries removed with it carry this socket's netns cookie, so a close
+/// never touches another namespace's entry for the same addresses and ports.
 #[inline(always)]
 fn cleanup_orig_dst_on_close(ctx: &SockOpsContext) {
     let key = OrigDstKey {
@@ -718,24 +682,12 @@ fn cleanup_orig_dst_on_close(ctx: &SockOpsContext) {
     };
     if ctx.family() == AF_INET {
         let _ = FERRUM_ORIG_DST4.remove(&key);
-        let active = active_tuple4(ctx);
-        let passive = passive_tuple4(ctx);
-        let any_active = active.any_netns();
-        let any_passive = passive.any_netns();
-        cleanup_tuple4(&active);
-        cleanup_tuple4(&passive);
-        cleanup_tuple4(&any_active);
-        cleanup_tuple4(&any_passive);
+        cleanup_tuple4(&active_tuple4(ctx));
+        cleanup_tuple4(&passive_tuple4(ctx));
     } else if ctx.family() == AF_INET6 {
         let _ = FERRUM_ORIG_DST6.remove(&key);
-        let active = active_tuple6(ctx);
-        let passive = passive_tuple6(ctx);
-        let any_active = active.any_netns();
-        let any_passive = passive.any_netns();
-        cleanup_tuple6(&active);
-        cleanup_tuple6(&passive);
-        cleanup_tuple6(&any_active);
-        cleanup_tuple6(&any_passive);
+        cleanup_tuple6(&active_tuple6(ctx));
+        cleanup_tuple6(&passive_tuple6(ctx));
     }
 }
 

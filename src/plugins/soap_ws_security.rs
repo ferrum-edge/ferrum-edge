@@ -358,7 +358,11 @@ use super::utils::auth_attempt::AuthenticationAttempt;
 use super::utils::auth_flow;
 use super::utils::auth_flow::constant_time_eq;
 use super::utils::cert_hash::sha256_hex_lower;
+use super::utils::declared_encoding::{XmlDeclarationError, read_xml_declaration};
 use super::utils::http_client::PluginHttpClient;
+use super::utils::multipart_framing::{
+    InexactFraming, MultipartScanner, is_extended_parameter_for, transfer_encoding_is_identity,
+};
 use super::utils::plugin_secret_env::resolve_plugin_secret_env;
 use super::utils::redis_rate_limiter::{
     REDIS_PLUGIN_CONFIG_KEYS, RedisConfig, RedisRateLimitClient,
@@ -5093,20 +5097,6 @@ fn classify_soap_media_type(
 /// framed and which part is its root.
 const MTOM_PACKAGE_PARAMETERS: &[&str] = &["boundary", "type", "start"];
 
-/// Whether `name` is an RFC 2231 extended or continuation form (`name*`,
-/// `name*0`, `name*0*`, ...) of one of `bases`, compared case-insensitively.
-///
-/// Ferrum reads only the plain form, while parsers that implement RFC 2231
-/// decode the extended form and let it replace or supply the plain value. A
-/// request carrying one would be framed, typed, or rooted differently by such
-/// a backend, so it is refused rather than ignored.
-fn is_extended_parameter_for(name: &str, bases: &[&str]) -> bool {
-    let Some((base, _)) = name.split_once('*') else {
-        return false;
-    };
-    bases.iter().any(|known| base.eq_ignore_ascii_case(known))
-}
-
 /// RFC 2046 `bcharsnospace` plus space. The caller separately rejects a final
 /// space, which is forbidden by the boundary grammar.
 fn is_multipart_boundary_byte(byte: u8) -> bool {
@@ -8070,6 +8060,12 @@ impl SoapBodyDecodeError {
     }
 }
 
+impl From<InexactFraming> for SoapBodyDecodeError {
+    fn from(_: InexactFraming) -> Self {
+        Self::MalformedEncoding
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SoapXmlEncoding {
     Utf8,
@@ -8159,123 +8155,6 @@ impl MtomPart<'_> {
         self.content_id
             .as_deref()
             .is_some_and(|own| content_ids_match(own, id))
-    }
-}
-
-/// A recognized boundary delimiter *line*.
-struct MtomDelimiter {
-    /// Offset of the first `-` of `--boundary`.
-    line_start: usize,
-    /// Offset just past the delimiter line, i.e. past its terminating CRLF (or
-    /// at end of input for a closing delimiter that ends the body).
-    next: usize,
-    closing: bool,
-}
-
-/// Classify what follows `--boundary` on a line it opens.
-///
-/// Returns how many bytes the line occupies after the boundary token plus
-/// whether this is the closing delimiter, or `None` when anything else follows
-/// the token. The caller refuses the whole package on `None`; the line is never
-/// skipped as payload.
-///
-/// Framing is exact CRLF and nothing else. RFC 2046 transport padding is
-/// deliberately *not* accepted, on a part delimiter or on the close-delimiter:
-/// a padded line is precisely the construct one parser treats as framing and
-/// another as payload. Skipping it would frame the package from a later
-/// delimiter while a padding-tolerant backend frames it from this one, so it
-/// fails closed instead of choosing a reading the backend may not share.
-fn mtom_delimiter_tail(rest: &[u8]) -> Option<(usize, bool)> {
-    let Some(after_dashes) = rest.strip_prefix(b"--") else {
-        // A part delimiter line ends in exactly CRLF and nothing else.
-        return rest.starts_with(b"\r\n").then_some((2, false));
-    };
-    // Close-delimiter. RFC 2046 allows an epilogue after its CRLF, and allows
-    // the body to simply end here.
-    if after_dashes.starts_with(b"\r\n") {
-        return Some((4, true));
-    }
-    if after_dashes.is_empty() {
-        return Some((2, true));
-    }
-    None
-}
-
-/// A line-anchored scanner over one package's delimiter lines.
-///
-/// A delimiter line exists only at the very start of the body or immediately
-/// after a CRLF, and the boundary token may appear nowhere else. An unanchored
-/// byte-substring search would let an attacker plant a fake part inside a
-/// payload and have Ferrum validate it while the backend consumed the real
-/// root part (GHSA-435h-f785-wmm4). Skipping a mid-line token as payload is
-/// not safe either: several widely deployed parsers find the first delimiter
-/// without requiring it to open a line, or match the token inside a part
-/// body, so a mid-line token in the preamble or in a part frames a different
-/// root for them than CRLF framing does.
-///
-/// Every boundary token is therefore decided, never skipped. After CRLF (or at
-/// the body start) it must be an exact delimiter line; anywhere else —
-/// mid-line, or opened by a bare LF or a bare CR — it refuses the package.
-/// RFC 2046 already requires generators to choose a boundary that does not
-/// occur in the encapsulated material, and generated boundaries (random UUIDs
-/// or hex) never do in practice.
-struct MtomScanner<'a> {
-    bytes: &'a [u8],
-    dash_boundary: Vec<u8>,
-}
-
-impl<'a> MtomScanner<'a> {
-    fn new(bytes: &'a [u8], boundary: &str) -> Self {
-        Self {
-            bytes,
-            dash_boundary: format!("--{boundary}").into_bytes(),
-        }
-    }
-
-    /// The next delimiter line at or after `from`, or `Ok(None)` when the
-    /// package has none left.
-    ///
-    /// Fails closed on the first boundary token that is not an exact delimiter
-    /// line: a padded or otherwise non-CRLF tail, a token that does not open a
-    /// line, or a line opened by a bare LF or bare CR. Each call stops at the
-    /// first token it finds, so the work across a whole package is one forward
-    /// pass bounded by the part ceiling.
-    fn next_from(&self, from: usize) -> Result<Option<MtomDelimiter>, SoapBodyDecodeError> {
-        let Some(tail) = self.bytes.get(from..) else {
-            return Ok(None);
-        };
-        let Some(offset) = find_subslice(tail, &self.dash_boundary) else {
-            return Ok(None);
-        };
-        let line_start = from + offset;
-        let before = self
-            .bytes
-            .get(..line_start)
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        if !before.is_empty() && !before.ends_with(b"\r\n") {
-            return Err(SoapBodyDecodeError::MalformedEncoding);
-        }
-        let after_boundary = line_start + self.dash_boundary.len();
-        let rest = self
-            .bytes
-            .get(after_boundary..)
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        let (tail_len, closing) =
-            mtom_delimiter_tail(rest).ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        Ok(Some(MtomDelimiter {
-            line_start,
-            next: after_boundary + tail_len,
-            closing,
-        }))
-    }
-
-    /// Whether the boundary token occurs anywhere in `bytes[from..]`, anchored
-    /// or not. Used for the epilogue, where any boundary-shaped bytes are
-    /// ambiguous rather than ignorable.
-    fn boundary_occurs_after(&self, from: usize) -> bool {
-        self.bytes
-            .get(from..)
-            .is_some_and(|tail| find_subslice(tail, &self.dash_boundary).is_some())
     }
 }
 
@@ -8409,7 +8288,7 @@ fn extract_mtom_root_part<'a>(
     boundary: &str,
     start: Option<&str>,
 ) -> Result<MtomRootPart<'a>, SoapBodyDecodeError> {
-    let scanner = MtomScanner::new(bytes, boundary);
+    let scanner = MultipartScanner::new(bytes, boundary);
 
     // Anything before the first delimiter line is the RFC 2046 preamble, which
     // every conforming parser ignores. It is skipped rather than inspected,
@@ -8499,11 +8378,9 @@ fn extract_mtom_root_part<'a>(
     // MTOM mandates a binary-safe transfer encoding. Anything that re-encodes
     // the payload would make the bytes Ferrum validates differ from the bytes
     // the backend decodes.
-    if let Some(encoding) = root.transfer_encoding
-        && !matches!(
-            encoding.trim().to_ascii_lowercase().as_str(),
-            "7bit" | "8bit" | "binary"
-        )
+    if root
+        .transfer_encoding
+        .is_some_and(|encoding| !transfer_encoding_is_identity(encoding))
     {
         return Err(SoapBodyDecodeError::UnsupportedCharset);
     }
@@ -8563,12 +8440,9 @@ pub(crate) fn extract_mtom_root_part_for_test(
 
 /// First offset of `needle` in `haystack`, or `None` for an empty needle.
 ///
-/// The MTOM scanner runs this over every byte of an unauthenticated package
-/// against an attacker-chosen boundary of up to 70 bytes. A naive
-/// `windows().position()` search is O(body × boundary) on a near-match payload
-/// (a boundary of dashes plus one byte, attachment octets all dashes);
-/// `memchr::memmem` is a linear-time substring search, so the scan stays
-/// proportional to the package size whatever the payload holds.
+/// This runs over unauthenticated bytes, so the search must stay linear in the
+/// input whatever it holds; `memchr::memmem` does, a naive
+/// `windows().position()` does not.
 fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return None;
@@ -8922,79 +8796,25 @@ fn validate_xml_declaration_encoding(
     xml: &str,
     resolved: SoapXmlEncoding,
 ) -> Result<(), SoapBodyDecodeError> {
-    let trimmed = xml.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
-    let bytes = trimmed.as_bytes();
-    if !bytes.starts_with(b"<?xml") || !bytes.get(5).is_some_and(|byte| byte.is_ascii_whitespace())
-    {
-        return Ok(());
-    }
-    let Some(end) = trimmed.find("?>") else {
-        return Err(SoapBodyDecodeError::MalformedEncoding);
-    };
-    let decl = &trimmed[..end + 2];
-    let Some(label) = extract_xml_decl_encoding(decl)? else {
+    let declaration = read_xml_declaration(xml.as_bytes()).map_err(|error| match error {
+        XmlDeclarationError::Malformed => SoapBodyDecodeError::MalformedEncoding,
+        XmlDeclarationError::AmbiguousEncoding => SoapBodyDecodeError::ConflictingCharset,
+    })?;
+    let Some(label) = declaration.and_then(|declaration| declaration.encoding) else {
         return Ok(());
     };
-    if resolved.accepts_xml_decl_label(&label) {
+    if resolved.accepts_xml_decl_label(label) {
         Ok(())
-    } else if matches_utf8_label(&label)
-        || matches_utf16le_label(&label)
-        || matches_utf16be_label(&label)
-        || matches_utf16_unspecified_label(&label)
+    } else if matches_utf8_label(label)
+        || matches_utf16le_label(label)
+        || matches_utf16be_label(label)
+        || matches_utf16_unspecified_label(label)
     {
         Err(SoapBodyDecodeError::ConflictingCharset)
     } else {
         // Unknown declaration encodings (e.g. iso-8859-1) are unsupported.
         Err(SoapBodyDecodeError::UnsupportedCharset)
     }
-}
-
-fn extract_xml_decl_encoding(decl: &str) -> Result<Option<String>, SoapBodyDecodeError> {
-    let Some(mut rest) = decl.strip_prefix("<?xml") else {
-        return Err(SoapBodyDecodeError::MalformedEncoding);
-    };
-    rest = rest
-        .strip_suffix("?>")
-        .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-
-    let mut encoding = None;
-    while !rest.trim_start().is_empty() {
-        rest = rest.trim_start();
-        let name_len = rest
-            .bytes()
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-' | b'.')
-            })
-            .count();
-        if name_len == 0 {
-            return Err(SoapBodyDecodeError::MalformedEncoding);
-        }
-        let (name, after_name) = rest.split_at(name_len);
-        rest = after_name.trim_start();
-        rest = rest
-            .strip_prefix('=')
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?
-            .trim_start();
-        let quote = rest
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '"' | '\''))
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        rest = &rest[quote.len_utf8()..];
-        let end = rest
-            .find(quote)
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        let value = &rest[..end];
-        rest = &rest[end + quote.len_utf8()..];
-
-        if name.eq_ignore_ascii_case("encoding") {
-            if encoding.is_some() || value.trim().is_empty() {
-                return Err(SoapBodyDecodeError::ConflictingCharset);
-            }
-            encoding = Some(value.trim().to_string());
-        }
-    }
-    Ok(encoding)
 }
 
 // Reached only via the lib target's `_test_support` shim (external unit tests).

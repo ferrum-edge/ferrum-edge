@@ -189,7 +189,7 @@ when verification is disabled.
 > The proxy backend path (HTTP/1.1, H2, HTTP/3, gRPC, WebSocket, TCP/TLS) builds its trust store in-house from `webpki-roots`'s `TLS_SERVER_ROOTS` and hands the resulting `rustls::ClientConfig` to reqwest via `use_preconfigured_tls(...)`. That means the "no custom CA" fallback always uses bundled webpki on every platform — Linux, macOS, and Windows — regardless of OS keychain contents. Only the `FERRUM_TLS_CA_BUNDLE_PATH` / `_SOURCE` or per-proxy CA paths can change which roots the gateway trusts for backend traffic.
 
 > **Trust roots — internal helper clients.**
-> A few internal-helper reqwest clients (plugin outbound HTTP via `PluginHttpClient` and the plugins with their own client such as `spec_expose`, when no gateway CRL is enforced, and skip-verify health-check probes) do not preconfigure TLS the way the proxy backend path does. When `FERRUM_TLS_CRL_FILE_PATH` is configured and verification is on, `PluginHttpClient` and those plugin-owned clients instead preconfigure rustls with the shared CRL verifier over `FERRUM_TLS_CA_BUNDLE_PATH` exclusively or, without it, the bundled webpki roots: an OS-installed private CA is then **not** trusted for plugin egress, so configure it in `FERRUM_TLS_CA_BUNDLE_PATH`. Those clients use `rustls-platform-verifier`, which resolves trust roots from the **OS keychain on macOS/Windows** and from the host CA bundle on Linux (`rustls-native-certs`, typically `/etc/ssl/certs` via `ca-certificates`). Linux does **not** fall through to bundled webpki when that host bundle is missing or empty: verifier construction fails instead. `PluginHttpClient` then constructs a fail-closed client — native/built-in roots disabled, empty trust store, certificate verification still enabled — so the gateway stays up and plugin HTTPS calls fail at handshake rather than aborting the process. If even that bounded empty-trust construction fails, the shared client stays inert and outbound plugin HTTP fails closed without hanging, panicking, or restoring ambient proxy, redirects, or an unapproved crypto provider. Ambient proxy environment and redirect following stay disabled on that fallback. When the gateway DNS resolver is present, every fallback retains it so hostname resolution cannot bypass `FERRUM_BACKEND_ALLOW_IPS`; the HTTP/2 companion likewise retains prior-knowledge mode instead of downgrading h2c. Operators running the gateway locally on macOS/Windows will see helper-client TLS verified against their OS keychain unless a `FERRUM_TLS_CA_BUNDLE_PATH` / `_SOURCE` or per-plugin CA is configured (in which case the custom CA replaces the trust store wholesale, per the exclusivity rule above). Production images should still ship CA certificates so ordinary plugin HTTPS can authenticate public peers.
+> A few internal-helper reqwest clients (plugin outbound HTTP via `PluginHttpClient` and the plugins with their own client such as `spec_expose`, when no gateway CRL is enforced, and skip-verify health-check probes) do not take their trust roots from the proxy backend path. When `FERRUM_TLS_CRL_FILE_PATH` is configured and verification is on, `PluginHttpClient` and those plugin-owned clients instead use the shared CRL verifier over `FERRUM_TLS_CA_BUNDLE_PATH` exclusively or, without it, the bundled webpki roots: an OS-installed private CA is then **not** trusted for plugin egress, so configure it in `FERRUM_TLS_CA_BUNDLE_PATH`. Those clients use `rustls-platform-verifier`, which resolves trust roots from the **OS keychain on macOS/Windows** and from the host CA bundle on Linux (`rustls-native-certs`, typically `/etc/ssl/certs` via `ca-certificates`). Linux does **not** fall through to bundled webpki when that host bundle is missing or empty: verifier construction fails instead. `PluginHttpClient` then constructs a fail-closed client — native/built-in roots disabled, empty trust store, certificate verification still enabled — so the gateway stays up and plugin HTTPS calls fail at handshake rather than aborting the process. If even that bounded empty-trust construction fails, the shared client stays inert and outbound plugin HTTP fails closed without hanging, panicking, or restoring ambient proxy, redirects, or an unapproved crypto provider. Ambient proxy environment and redirect following stay disabled on that fallback. When the gateway DNS resolver is present, every fallback retains it so hostname resolution cannot bypass `FERRUM_BACKEND_ALLOW_IPS`; the HTTP/2 companion likewise retains prior-knowledge mode instead of downgrading h2c. Operators running the gateway locally on macOS/Windows will see helper-client TLS verified against their OS keychain unless a `FERRUM_TLS_CA_BUNDLE_PATH` / `_SOURCE` or per-plugin CA is configured (in which case the custom CA replaces the trust store wholesale, per the exclusivity rule above). Production images should still ship CA certificates so ordinary plugin HTTPS can authenticate public peers.
 >
 > Verified HTTPS and gRPC health-check probes are not in that helper-client group: they preconfigure rustls with the same server verifier and shared CRL snapshot as proxy backend traffic.
 
@@ -419,8 +419,10 @@ outbound:
   notifications, and mesh SPIFFE outbound configs. This also adds
   full-handshake latency and cryptographic work for uncovered issuers sharing
   those configs; their chains remain accepted. Connection reuse and established
-  in-flight traffic are unaffected. Empty-CRL and skip-verify configs keep
-  resumption. DTLS clients (`udp_logging`, backend DTLS) never resume sessions.
+  in-flight traffic are unaffected. Without an enforced CRL, clients resume
+  until the server certificate expires (see
+  [Session resumption](#session-resumption)). DTLS clients (`udp_logging`,
+  backend DTLS) never resume sessions.
 - **A candidate CRL outside its validity window is refused whole.** Startup
   fails; a live reload keeps the previously accepted CRL slot, backend pools, and
   health checks exactly as they were, and logs a redacted warning.
@@ -517,6 +519,48 @@ variables.
 - Replacing the contents of a watched cert/key/CA/CRL file at the **same path** refreshes already-built HTTP-family backend TLS configs (reqwest, direct HTTP/2, gRPC, and HTTP/3) and cached `wss://` WebSocket backend TLS configs when backend TLS live reload is enabled; a gateway SVID rotation likewise drains the WebSocket configs built from the rotated SVID, so the next upgrade uses the new material. If you disable it, use a process restart, Kubernetes rolling redeploy, or a config change that produces a new backend TLS identity (a different CA, client certificate or key source, SNI, SAN allow-list, or verify setting) to pick up in-place rotations; a new pool entry that shares an existing TLS identity reuses that identity's cached config.
 - If certificate source loading or parsing fails at request time (e.g., file deleted after startup), the request fails with an error. This behavior is consistent across all backend protocols (HTTP/1.1, H2, and HTTP/3). The gateway continues running and serves other proxies normally.
 - Connection reuse respects the original mTLS configuration
+
+### Session resumption
+
+A new connection to a backend resumes an earlier TLS session when it can. A
+resumed handshake carries no certificate, so nothing about the server
+certificate is checked again. Ferrum therefore reuses a session only while the
+certificate chain it accepted for that server is valid:
+
+- **The first expiration in the chain ends reuse.** The leaf and every
+  certificate the server sent with it count. Afterwards the next connection does
+  a full handshake, so a backend that keeps serving an expired certificate is
+  refused, and one that renewed its certificate is verified again and accepted.
+- **The bound is kept per server name.** Backends that share one client config
+  and differ only in server name do not affect each other. When several backends
+  answer for one server name with different certificates, the earliest expiration
+  applies to that name.
+- **After a renewal, reuse resumes with the next client config.** Old and new
+  sessions of a server cannot be told apart, so once the first certificate has
+  expired, new connections to that server name do full handshakes until the
+  client config is rebuilt: by a backend TLS reload, a change of the backend's TLS
+  settings, or a restart. This costs handshake time only; pooled connections are
+  reused as before.
+
+The rule covers every client that verifies its server and resumes sessions:
+backend traffic, HTTPS and gRPC health probes, the `tcp_logging` and
+`ws_logging` sinks, `ldap_auth`, SMTP notifications, and plugin HTTP calls.
+Enforced CRLs disable resumption altogether ([Backend CRL Policy](#backend-crl-policy)).
+With verification turned off there is no certificate check to repeat, and
+sessions are reused for as long as the backend accepts them.
+
+Clients whose TLS a library sets up:
+
+- **Kubernetes API and AWS default credential chain:** sessions are never
+  reused; every new connection verifies the server in full.
+- **PostgreSQL and MySQL:** every pooled connection has its own TLS
+  configuration, so there is no earlier session to reuse.
+- **ACME:** the rule above applies. A client also serves only one step of an
+  order.
+- **MongoDB:** the driver has no setting for session reuse, so the rule does not
+  apply; see [Database TLS](database_tls.md#server-certificate-expiration).
+
+Established connections are never closed by an expiration.
 
 ### Server-name override (SNI) transport
 
