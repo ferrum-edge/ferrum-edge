@@ -161,6 +161,11 @@ mod mesh_topology_hbone_tests;
 mod mesh_unix_h2c_websocket_tests;
 mod mesh_waypoint_request_auth_tests;
 mod mesh_xds_stream_lifecycle_tests;
+// The name keeps this module on the CI shard that already runs the ADS stream
+// tests: shard filters match a module-name prefix. The file sits in a
+// subdirectory because every file directly in this one needs its own shard entry.
+#[path = "mesh_xds_stream_lifecycle/per_stream_capabilities_tests.rs"]
+mod mesh_xds_stream_lifecycle_tests_per_stream_capabilities;
 mod node_agent_topology_metrics_tests;
 mod policy_path_canonicalization_tests;
 mod port_aware_route_traffic_tests;

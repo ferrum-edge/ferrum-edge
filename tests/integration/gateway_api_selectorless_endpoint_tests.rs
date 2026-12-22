@@ -685,6 +685,11 @@ fn special_malformed_and_fqdn_endpoints_are_refused_even_when_opted_in() {
         "fe80::1",
         "ff02::1",
         "fd00:ec2::254",
+        "fd00:ec2::23",
+        "fd20:ce::254",
+        "fd00:c1::a9fe:a9fe",
+        "fd00:42::42",
+        "fd00:a9fe:a9fe::1",
         "::ffff:127.0.0.1",
         "::ffff:169.254.169.254",
         // NAT64 and deprecated IPv4-compatible spellings of special addresses.

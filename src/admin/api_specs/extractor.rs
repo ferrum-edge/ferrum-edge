@@ -27,6 +27,7 @@ use crate::plugins::utils::sse::is_text_event_stream_media_type;
 use crate::time_compat::UtcTimestamp;
 use crate::util::media_type::is_concrete_http_media_type;
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use url::Url;
@@ -149,7 +150,7 @@ pub enum ExtractError {
     UnsupportedExternalRef { reference: String },
     #[error("schema reference error: {0}")]
     SchemaReference(String),
-    #[error("schema reference depth exceeded while resolving '{location}'")]
+    #[error("schema reference depth exceeded while resolving '{}'", short_location(.location))]
     SchemaTooDeep { location: String },
     /// A local `$ref` chain re-entered a target that is still being expanded.
     ///
@@ -159,15 +160,32 @@ pub enum ExtractError {
     /// resolver-internal state and no operator secret.
     #[error("schema reference cycle detected: {path}")]
     SchemaReferenceCycle { path: String },
-    #[error("resolved schema exceeds the expansion limit while resolving '{location}'")]
+    #[error("resolved schema exceeds the expansion limit while resolving '{}'", short_location(.location))]
     SchemaTooLarge { location: String },
     /// A Path Item declares an OpenAPI 3.2 `query` operation or
     /// `additionalOperations`, which the importer cannot serve or validate.
     /// `location` names document structure only (`paths.<template>.<field>`).
     #[error(
-        "'{location}' is not supported: OpenAPI 3.2 `query` and `additionalOperations` operations cannot be imported"
+        "'{}' is not supported: OpenAPI 3.2 `query` and `additionalOperations` operations cannot be imported",
+        short_location(.location)
     )]
     UnsupportedOperationField { location: String },
+}
+
+/// Longest document location an error message quotes, in bytes.
+const MAX_ERROR_LOCATION_BYTES: usize = 256;
+
+/// `location` as an error message shows it. A location is built from document
+/// keys such as path templates, which have no length limit of their own.
+fn short_location(location: &str) -> Cow<'_, str> {
+    if location.len() <= MAX_ERROR_LOCATION_BYTES {
+        Cow::Borrowed(location)
+    } else {
+        Cow::Owned(format!(
+            "{}...",
+            truncate_utf8(location, MAX_ERROR_LOCATION_BYTES)
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -256,7 +274,8 @@ pub(crate) const MAX_SPEC_LICENSE_IDENTIFIER_BYTES: usize = 128;
 pub(crate) const MAX_SPEC_TAG_BYTES: usize = 128;
 /// Maximum number of stored tag names after sort/dedup.
 pub(crate) const MAX_SPEC_TAGS: usize = 64;
-/// Maximum UTF-8 byte length for one stored server URL.
+/// Maximum UTF-8 byte length for one stored server URL, and for one server URL
+/// a generator expands.
 pub(crate) const MAX_SPEC_SERVER_URL_BYTES: usize = 2048;
 /// Maximum number of stored server URLs.
 pub(crate) const MAX_SPEC_SERVER_URLS: usize = 32;
@@ -1849,11 +1868,10 @@ fn extract_mcp_bridge_operations(
     let Some(paths) = root.get("paths").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
-    let root_server_bases = match openapi_server_bases(root.get("servers"), "servers")? {
-        None => vec![SERVER_BASE_ROOT.to_string()],
-        Some(bases) => bases,
-    };
     let mut resolution_state = ResolutionState::new();
+    let root_server_bases =
+        openapi_server_bases(root.get("servers"), "servers", &mut resolution_state)?
+            .unwrap_or_else(|| vec![SERVER_BASE_ROOT.to_string()]);
     let mut operations = Vec::new();
     let mut overlap_checks = 0usize;
     let mut overlap_bytes = 0usize;
@@ -1875,6 +1893,7 @@ fn extract_mcp_bridge_operations(
         let path_item_bases = openapi_server_bases(
             path_object.get("servers"),
             &format!("paths.{path_template}.servers"),
+            &mut resolution_state,
         )?;
         for method in HTTP_METHODS {
             let Some(operation) = path_object.get(*method).and_then(Value::as_object) else {
@@ -1885,8 +1904,11 @@ fn extract_mcp_bridge_operations(
             // as the validator resolves them. The first effective base is the
             // one the bridge dispatches under. Borrowed, not cloned: this runs
             // for every operation, and the inherited lists can be long.
-            let operation_bases =
-                openapi_server_bases(operation.get("servers"), &format!("{location}.servers"))?;
+            let operation_bases = openapi_server_bases(
+                operation.get("servers"),
+                &format!("{location}.servers"),
+                &mut resolution_state,
+            )?;
             let effective_bases: &[String] = match operation_bases.as_deref() {
                 Some(bases) => bases,
                 None => path_item_bases
@@ -2609,15 +2631,6 @@ fn extract_operation_schemas(
     let Some(paths) = root.get("paths").and_then(Value::as_object) else {
         return Ok(Vec::new());
     };
-    let root_server_bases = if version == "2.0" {
-        swagger_base_path_bases(root)?
-    } else {
-        // Absent root `servers` inherits raw Paths-key matching (no base prefix).
-        match openapi_server_bases(root.get("servers"), "servers")? {
-            None => vec![SERVER_BASE_ROOT.to_string()],
-            Some(bases) => bases,
-        }
-    };
     let mut operations = Vec::new();
     let mut generated_operation_bytes = 0usize;
     // One reference-resolution account for the whole document. Cycle
@@ -2626,6 +2639,14 @@ fn extract_operation_schemas(
     // spreading expansion across many paths, operations, or media types
     // (GHSA-8jc7-c52g-85xr).
     let mut resolution_state = ResolutionState::new();
+    // Substituted server URLs draw on the same account.
+    let root_server_bases = if version == "2.0" {
+        swagger_base_path_bases(root)?
+    } else {
+        // Absent root `servers` inherits raw Paths-key matching (no base prefix).
+        openapi_server_bases(root.get("servers"), "servers", &mut resolution_state)?
+            .unwrap_or_else(|| vec![SERVER_BASE_ROOT.to_string()])
+    };
     // Draft selection is emitted once on the top-level openapi_validator config
     // (`schema_draft`). Runtime compiles every operation with that selector;
     // per-operation copies are not part of the published Admin schema.
@@ -2654,6 +2675,7 @@ fn extract_operation_schemas(
             openapi_server_bases(
                 path_object.get("servers"),
                 &format!("paths.{path_template}.servers"),
+                &mut resolution_state,
             )?
         };
         for method in HTTP_METHODS {
@@ -2663,21 +2685,22 @@ fn extract_operation_schemas(
             let mut operation_budget = GeneratedOperationBudget {
                 remaining_bytes: MAX_OPENAPI_VALIDATOR_CONFIG_SIZE,
             };
-            let effective_bases = if version == "2.0" {
-                root_server_bases.clone()
+            // Operation servers > Path Item servers > root servers. Absence at
+            // a narrower scope inherits the next outer scope; Swagger 2.0 has
+            // only the root one.
+            let operation_bases = if version == "2.0" {
+                None
             } else {
-                // Operation servers > Path Item servers > root servers.
-                // Absence at a narrower scope inherits the next outer scope.
-                match openapi_server_bases(
+                openapi_server_bases(
                     operation.get("servers"),
                     &format!("paths.{path_template}.{method}.servers"),
-                )? {
-                    Some(bases) => bases,
-                    None => path_item_bases
-                        .clone()
-                        .unwrap_or_else(|| root_server_bases.clone()),
-                }
+                    &mut resolution_state,
+                )?
             };
+            let effective_bases: &[String] = operation_bases
+                .as_deref()
+                .or(path_item_bases.as_deref())
+                .unwrap_or(root_server_bases.as_slice());
             let request_body = if version == "2.0" {
                 extract_swagger_request_body(
                     resolver.primary_root(),
@@ -2733,7 +2756,7 @@ fn extract_operation_schemas(
             // One matcher per distinct effective pathname. Equivalent server
             // pathnames are deduplicated while preserving document order.
             let mut seen_templates = HashSet::new();
-            for base in &effective_bases {
+            for base in effective_bases {
                 let spec_template = join_server_base_and_path(base, path_template)?;
                 // A root operation must match the literal route key. In
                 // particular, the router preserves a trailing slash on a listen
@@ -2837,13 +2860,18 @@ fn swagger_base_path_bases(root: &Value) -> Result<Vec<String>, ExtractError> {
 /// Explicit empty arrays fail closed. Each server URL contributes only its pathname
 /// (authority, scheme, query, and fragment never enter matchers). Server variables
 /// are substituted with declared defaults only — enum members are not explored.
+///
+/// Every substituted URL is charged to the document's expansion account, so
+/// many `servers` arrays together stay as bounded as reference expansion.
 fn openapi_server_bases(
     servers: Option<&Value>,
     location: &str,
+    state: &mut ResolutionState,
 ) -> Result<Option<Vec<String>>, ExtractError> {
     let Some(servers) = servers else {
         return Ok(None);
     };
+    let location = short_location(location);
     let Some(entries) = servers.as_array() else {
         return Err(ExtractError::MalformedExtension {
             which: "servers",
@@ -2877,6 +2905,7 @@ fn openapi_server_bases(
             object.get("variables"),
             &format!("{location}[{index}]"),
         )?;
+        consume_document_budget(state, &location, 1, substituted.len())?;
         let pathname =
             server_url_pathname(&substituted, &format!("{location}[{index}].url"), "servers")?;
         if seen.insert(pathname.clone()) {
@@ -2887,120 +2916,135 @@ fn openapi_server_bases(
 }
 
 /// Substitute `{variable}` placeholders using Server Variable Object defaults.
+///
+/// The result is held to [`MAX_SPEC_SERVER_URL_BYTES`] as it grows: a URL may
+/// repeat a placeholder, so its text says nothing about its expanded size.
 fn substitute_server_variables(
     url: &str,
     variables: Option<&Value>,
     location: &str,
 ) -> Result<String, ExtractError> {
+    let malformed = |error: String| ExtractError::MalformedExtension {
+        which: "servers",
+        error,
+    };
     let variable_map = match variables {
         None | Some(Value::Null) => None,
         Some(Value::Object(map)) => Some(map),
         Some(_) => {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!("{location}.variables must be an object"),
-            });
+            return Err(malformed(format!("{location}.variables must be an object")));
         }
     };
+    let too_long = || {
+        malformed(format!(
+            "{location}.url must not exceed {MAX_SPEC_SERVER_URL_BYTES} bytes, before and after its variables are substituted"
+        ))
+    };
+    if url.len() > MAX_SPEC_SERVER_URL_BYTES {
+        return Err(too_long());
+    }
 
+    // Each variable is validated once, however often the URL repeats it.
+    let mut defaults: HashMap<&str, &str> = HashMap::new();
     let mut out = String::with_capacity(url.len());
-    let mut chars = url.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '}' {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!("{location}.url has an unmatched closing server-variable brace"),
-            });
-        }
-        if ch != '{' {
-            out.push(ch);
-            continue;
-        }
-        let mut name = String::new();
-        let mut closed = false;
-        for inner in chars.by_ref() {
-            if inner == '}' {
-                closed = true;
-                break;
+    let mut rest = url;
+    while let Some(brace) = rest.find(['{', '}']) {
+        let (literal, tail) = rest.split_at(brace);
+        out.push_str(literal);
+        let Some(tail) = tail.strip_prefix('{') else {
+            return Err(malformed(format!(
+                "{location}.url has an unmatched closing server-variable brace"
+            )));
+        };
+        let name = match tail.find(['{', '}']) {
+            Some(end) if tail[end..].starts_with('}') => {
+                rest = &tail[end + 1..];
+                &tail[..end]
             }
-            if inner == '{' {
-                return Err(ExtractError::MalformedExtension {
-                    which: "servers",
-                    error: format!("{location}.url has nested or malformed server variables"),
-                });
+            Some(_) => {
+                return Err(malformed(format!(
+                    "{location}.url has nested or malformed server variables"
+                )));
             }
-            name.push(inner);
-        }
-        if !closed {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!("{location}.url has an unclosed server variable"),
-            });
-        }
+            None => {
+                return Err(malformed(format!(
+                    "{location}.url has an unclosed server variable"
+                )));
+            }
+        };
         if name.is_empty() || name.trim() != name {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!(
-                    "{location}.url has an empty or whitespace-padded server variable name"
-                ),
-            });
+            return Err(malformed(format!(
+                "{location}.url has an empty or whitespace-padded server variable name"
+            )));
         }
-        let Some(vars) = variable_map else {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!(
-                    "{location}.url references server variable '{name}' but variables are missing"
-                ),
-            });
-        };
-        let Some(var_obj) = vars.get(&name).and_then(Value::as_object) else {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!("{location}.variables.{name} is required for substitution in url"),
-            });
-        };
-        let Some(default) = var_obj.get("default").and_then(Value::as_str) else {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!(
-                    "{location}.variables.{name}.default is required and must be a string"
-                ),
-            });
-        };
-        if let Some(enum_values) = var_obj.get("enum") {
-            let Some(enum_arr) = enum_values.as_array() else {
-                return Err(ExtractError::MalformedExtension {
-                    which: "servers",
-                    error: format!("{location}.variables.{name}.enum must be an array"),
-                });
-            };
-            let allowed: Vec<&str> = enum_arr.iter().filter_map(Value::as_str).collect();
-            if allowed.len() != enum_arr.len() {
-                return Err(ExtractError::MalformedExtension {
-                    which: "servers",
-                    error: format!("{location}.variables.{name}.enum entries must be strings"),
-                });
+        let default = match defaults.get(name) {
+            Some(default) => *default,
+            None => {
+                let default = server_variable_default(name, variable_map, location)?;
+                defaults.insert(name, default);
+                default
             }
-            if !allowed.is_empty() && !allowed.contains(&default) {
-                return Err(ExtractError::MalformedExtension {
-                    which: "servers",
-                    error: format!(
-                        "{location}.variables.{name}.default must be one of the declared enum values"
-                    ),
-                });
-            }
-        }
-        if default.contains(['{', '}', '?', '#']) {
-            return Err(ExtractError::MalformedExtension {
-                which: "servers",
-                error: format!(
-                    "{location}.variables.{name}.default contains characters that cannot be safely substituted into a server URL"
-                ),
-            });
+        };
+        if out.len().saturating_add(default.len()) > MAX_SPEC_SERVER_URL_BYTES {
+            return Err(too_long());
         }
         out.push_str(default);
     }
+    out.push_str(rest);
+    if out.len() > MAX_SPEC_SERVER_URL_BYTES {
+        return Err(too_long());
+    }
     Ok(out)
+}
+
+/// The validated default of one server variable a URL references.
+fn server_variable_default<'a>(
+    name: &str,
+    variables: Option<&'a Map<String, Value>>,
+    location: &str,
+) -> Result<&'a str, ExtractError> {
+    let malformed = |error: String| ExtractError::MalformedExtension {
+        which: "servers",
+        error,
+    };
+    let Some(variables) = variables else {
+        return Err(malformed(format!(
+            "{location}.url references server variable '{name}' but variables are missing"
+        )));
+    };
+    let Some(variable) = variables.get(name).and_then(Value::as_object) else {
+        return Err(malformed(format!(
+            "{location}.variables.{name} is required for substitution in url"
+        )));
+    };
+    let Some(default) = variable.get("default").and_then(Value::as_str) else {
+        return Err(malformed(format!(
+            "{location}.variables.{name}.default is required and must be a string"
+        )));
+    };
+    if let Some(enum_values) = variable.get("enum") {
+        let Some(allowed) = enum_values.as_array() else {
+            return Err(malformed(format!(
+                "{location}.variables.{name}.enum must be an array"
+            )));
+        };
+        if !allowed.iter().all(Value::is_string) {
+            return Err(malformed(format!(
+                "{location}.variables.{name}.enum entries must be strings"
+            )));
+        }
+        if !allowed.is_empty() && !allowed.iter().any(|value| value.as_str() == Some(default)) {
+            return Err(malformed(format!(
+                "{location}.variables.{name}.default must be one of the declared enum values"
+            )));
+        }
+    }
+    if default.contains(['{', '}', '?', '#']) {
+        return Err(malformed(format!(
+            "{location}.variables.{name}.default contains characters that cannot be safely substituted into a server URL"
+        )));
+    }
+    Ok(default)
 }
 
 /// Extract the pathname from a relative or absolute server URL / Swagger basePath.
@@ -3018,6 +3062,12 @@ fn server_url_pathname(
         return Err(ExtractError::MalformedExtension {
             which: error_surface,
             error: format!("{location} must not be empty"),
+        });
+    }
+    if raw.len() > MAX_SPEC_SERVER_URL_BYTES {
+        return Err(ExtractError::MalformedExtension {
+            which: error_surface,
+            error: format!("{location} must not exceed {MAX_SPEC_SERVER_URL_BYTES} bytes"),
         });
     }
     if raw.chars().any(|ch| ch.is_control() || ch == '\\') {
@@ -5830,6 +5880,30 @@ fn consume_resolution_budget(
         budget.remaining_bytes = remaining_bytes;
     }
     Ok(())
+}
+
+/// Charge the document account alone, for expansion that happens outside any
+/// one reference expansion.
+fn consume_document_budget(
+    state: &mut ResolutionState,
+    location: &str,
+    nodes: usize,
+    bytes: usize,
+) -> Result<(), ExtractError> {
+    let budget = &mut state.document;
+    match (
+        budget.remaining_nodes.checked_sub(nodes),
+        budget.remaining_bytes.checked_sub(bytes),
+    ) {
+        (Some(remaining_nodes), Some(remaining_bytes)) => {
+            budget.remaining_nodes = remaining_nodes;
+            budget.remaining_bytes = remaining_bytes;
+            Ok(())
+        }
+        _ => Err(ExtractError::SchemaTooLarge {
+            location: location.to_string(),
+        }),
+    }
 }
 
 /// Charge the weight of a subtree that is about to be cloned wholesale, minus

@@ -5802,6 +5802,28 @@ async fn ssrf_query_mirrors_fire_at_default_paranoia() {
     .await;
     assert!(monitored(&metadata, "FE-SSRF-001-Q"));
     assert!(!monitored(&metadata, "FE-SSRF-002-Q"));
+    for host in [
+        "169.254.170.2",
+        "169.254.170.23",
+        "169.254.42.42",
+        "[fd00:ec2::254]",
+        "[fd00:ec2::23]",
+        "[fd20:ce::254]",
+        "[fd00:c1::a9fe:a9fe]",
+        "[fd00:42::42]",
+        "[fd00:a9fe:a9fe::1]",
+        "100.100.100.200",
+        "168.63.129.16",
+        "metadata.google.internal",
+        "metadata.goog",
+    ] {
+        let named = authorize_query(&plugin, "/w/rec", &format!("u=http://{host}/x")).await;
+        assert!(monitored(&named, "FE-SSRF-001-Q"), "{host}");
+    }
+    for host in ["[fd20:ce::253]", "168.63.129.160", "metadata.google.com"] {
+        let other = authorize_query(&plugin, "/w/rec", &format!("u=http://{host}/x")).await;
+        assert!(!monitored(&other, "FE-SSRF-001-Q"), "{host}");
+    }
 
     let gopher = authorize_query(&plugin, "/w/rec", "u=gopher://example.com/").await;
     assert!(monitored(&gopher, "FE-SSRF-002-Q"));

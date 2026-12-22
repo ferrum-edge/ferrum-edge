@@ -921,12 +921,11 @@ impl NodeWaypointIdentityResolver {
     }
 
     /// Resolve an accepted stream and require the eBPF record's pod UID to
-    /// match the pod-specific in-netns listener that accepted it. This is a
-    /// defense-in-depth guard for the sock-ops bridge's `netns_cookie = 0`
-    /// compatibility key: the bridge may recover an accept-side cookie when the
-    /// passive callback reports the proxy task's netns, but userspace still
-    /// refuses to admit a connection whose source pod does not match the
-    /// listener it arrived on.
+    /// match the pod-specific in-netns listener that accepted it. The sock-ops
+    /// bridge keys every record by network namespace, so the two agree for a
+    /// record written by the listener's own pod. This check is independent of the
+    /// bridge: a connection whose recorded source pod is not the listener's pod
+    /// is refused.
     pub fn resolve_stream_for_expected_pod(
         &self,
         stream: &TcpStream,
