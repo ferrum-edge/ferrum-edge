@@ -1500,6 +1500,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `proxy_alerts` see it as on HTTP/1.1 and HTTP/2. Before, the `413` was
   counted but never logged and carried no CORS header.
 
+- **UDP and DTLS listeners sample the warnings for refused and failed sessions.**
+  Each listener now writes at most one record per second for each kind: a failed
+  plain-UDP session setup, an open circuit breaker, a destination that mesh
+  `REGISTRY_ONLY` refuses, an error on the listening socket, and a reply that
+  could not be sent (Linux). Before, each one wrote a record, and a plain-UDP
+  session refused by an open breaker wrote two. The messages are the same and now
+  carry a running total and `suppressed`, the number of events not logged since
+  the previous record. Log alerts that count these lines should use those fields
+  instead.
+
 - **An Istio `ServiceEntry` port declared `protocol: HTTPS` gets TLS at the
   EgressGateway.** The Kubernetes Istio translator classified `HTTPS` as an
   unrecognized protocol, so the EgressGateway dialed such a port in plaintext
