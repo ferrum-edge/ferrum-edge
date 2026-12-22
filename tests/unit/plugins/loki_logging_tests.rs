@@ -835,7 +835,7 @@ async fn test_loki_gzip_body_and_header_are_reused_across_retry() {
 }
 
 #[tokio::test]
-async fn test_loki_oversized_entry_is_dropped_before_a_small_entry_is_sent() {
+async fn test_loki_oversized_entry_is_shortened() {
     let server = MockServer::start().await;
     Mock::given(method("POST"))
         .and(path("/loki/api/v1/push"))
@@ -849,16 +849,24 @@ async fn test_loki_oversized_entry_is_dropped_before_a_small_entry_is_sent() {
     plugin.start_background_tasks().expect("live start");
 
     plugin.commit_background_tasks();
-    let canary = "oversized-entry-secret-canary";
     let mut oversized = create_test_transaction_summary();
-    oversized.request_path = format!("/{canary}/{}", "x".repeat(32768));
+    oversized.request_path = format!("/orders/{}", "x".repeat(32768));
     plugin.log(&oversized).await;
-    plugin.log(&create_test_transaction_summary()).await;
 
     let requests = wait_for_requests(&server, 1).await;
-    assert_eq!(requests.len(), 1);
-    let body = String::from_utf8(requests[0].body.to_vec()).unwrap();
-    assert!(!body.contains(canary));
+    let payload: serde_json::Value = serde_json::from_slice(&requests[0].body).unwrap();
+    let line = payload["streams"][0]["values"][0][1].as_str().unwrap();
+    assert!(line.len() < 16384, "{}", line.len());
+    let record: serde_json::Value = serde_json::from_str(line).unwrap();
+    assert_eq!(record["client_ip"], "127.0.0.1");
+    assert_eq!(record["response_status_code"], 200);
+    assert!(
+        record["request_path"]
+            .as_str()
+            .unwrap()
+            .starts_with("/orders/x")
+    );
+    assert_eq!(record["truncated_fields"], json!(["request_path"]));
 }
 
 #[tokio::test]

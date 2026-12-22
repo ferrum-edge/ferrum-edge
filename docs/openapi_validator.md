@@ -327,6 +327,26 @@ A missing required parameter, a scalar parameter that occurs more than once, a v
 
 The supported subset is each location's default serialization over scalar, array-of-scalar, and object-of-scalar schemas. Other `style` values (`matrix`, `label`, `spaceDelimited`, `pipeDelimited`, `deepObject`), `content`-form parameters, arrays of arrays or objects, and `form` + `explode: true` objects are not deserialized: a hand-authored descriptor using them is rejected at construction. By default, the importer omits such a parameter when it is optional, logging a `warn` naming the operation, parameter, and reason at import time. With `x-ferrum-validate.reject_unsupported_parameters: true`, optional unsupported parameters also refuse import. Required unsupported parameters always refuse import (HTTP 400 `MalformedExtension { which: "x-ferrum-validate" }`), so a required parameter is never silently left unenforced.
 
+## Declared encodings
+
+The plugin judges UTF-8 text and forwards the original bytes, so an encoding
+that the body declares must read the same as UTF-8. The rule covers requests and
+responses, and every place that can name an encoding:
+
+- the `charset` parameter of `Content-Type`;
+- the `encoding` of an XML declaration, also in an XML part of a multipart body;
+- the `charset` of a multipart part's own `Content-Type`;
+- a form's `_charset_` field.
+
+UTF-8 is accepted. An ASCII-compatible charset (`us-ascii`, `iso-8859-*`,
+`windows-125x`, `gbk`, `big5`, `euc-*`, `koi8-*`) is accepted when the text holds
+only ASCII, which is what HTTP libraries that label forms or XML `ISO-8859-1` by
+default usually send. For a urlencoded form, `%80` to `%FF` count as non-ASCII.
+Anything else is a validation error: UTF-16, UTF-7, Shift_JIS, an unknown label,
+the RFC 2231 form `charset*`, or a parameter that mentions `charset` in another
+way. A body or file part that is not UTF-8 and that the schema judges as opaque
+bytes is not affected.
+
 ## Metadata
 
 Validation outcomes are written to transaction metadata for all logging plugins:
