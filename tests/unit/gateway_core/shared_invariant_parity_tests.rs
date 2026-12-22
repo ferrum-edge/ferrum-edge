@@ -4979,20 +4979,26 @@ fn every_functional_gateway_spawner_launches_the_harness_selected_binary() {
 // The scan covers the files inside the two suite directories only. Both suites
 // also compile the shared `tests/scaffolding` helpers through `#[path]`, and
 // those legitimately re-execute the test executable for their child fixtures;
-// they stay out of the scan. No file inside either suite directory has that
-// reason, so one that reads the test executable's path is that spelling again.
-// The match is textual and deliberately broad (a comment trips it too): if a
-// suite-local test ever needs to re-execute itself, exempt that file here by
-// name rather than loosening the rule for the gateway locator.
+// they stay out of the scan. Inside the suite directories only the files named
+// in `FEATURE_SUITE_SELF_REEXEC` have that reason, so any other file that reads
+// the test executable's path is that spelling again. The match is textual and
+// deliberately broad (a comment trips it too): if another suite-local test needs
+// to re-execute itself, exempt that file by name rather than loosening the rule
+// for the gateway locator.
 
 const FEATURE_SUITE_SOURCES: [&str; 2] = ["tests/secrets_functional", "tests/service_integration"];
+/// Suite-local tests that run themselves in a child process: the AWS SDK reads
+/// its trust store once per process, so each client needs a process of its own.
+const FEATURE_SUITE_SELF_REEXEC: [&str; 1] = ["tests/secrets_functional/aws_backend.rs"];
 const SECRETS_STARTUP_SMOKE: &str = "tests/secrets_functional/startup_smoke.rs";
 
 #[test]
 fn feature_suite_gateway_spawners_use_the_binary_cargo_built_for_them() {
     let offenders: Vec<String> = rust_sources_under(&FEATURE_SUITE_SOURCES)
         .into_iter()
-        .filter(|(_, text)| text.contains("current_exe("))
+        .filter(|(path, text)| {
+            text.contains("current_exe(") && !FEATURE_SUITE_SELF_REEXEC.contains(&path.as_str())
+        })
         .map(|(path, _)| path)
         .collect();
     assert!(
