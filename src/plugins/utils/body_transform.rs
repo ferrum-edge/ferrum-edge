@@ -1111,6 +1111,18 @@ pub fn is_json_content_type(content_type: &str) -> bool {
         || ascii_ends_with_ignore_case(media_type, "+json")
 }
 
+/// Whether a request body with this `Content-Type` is JSON to the request body
+/// rules: [`is_json_content_type`], plus the older labels `text/json` and
+/// `application/x-json`, which common backends (ASP.NET Core for `text/json`)
+/// also parse as JSON. Every request-side eligibility decision uses this one
+/// test. Response rules do not need it: there the backend chooses the label.
+pub fn is_json_request_content_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    is_json_content_type(content_type)
+        || media_type.eq_ignore_ascii_case("text/json")
+        || media_type.eq_ignore_ascii_case("application/x-json")
+}
+
 /// Check if a content-type header value carries length-prefixed gRPC framing.
 ///
 /// Covers native gRPC (`application/grpc`, `application/grpc+proto`,

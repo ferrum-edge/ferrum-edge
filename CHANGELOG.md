@@ -1125,7 +1125,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   JSON body the rules cannot read (a `Content-Encoding` other than `identity`,
   a charset other than UTF-8, or bytes that are not one UTF-8 JSON document) is
   now refused with `400` instead of being forwarded without the configured
-  changes. Add `compression` with `decompress_request: true` to accept
+  changes. The request labels `text/json` and `application/x-json` count as
+  JSON. Add `compression` with `decompress_request: true` to accept
   compressed uploads. See `docs/upgrade_guide.md`.
 
 - **One non-numeric MongoDB `config_changes.sequence` no longer fails every

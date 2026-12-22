@@ -1101,7 +1101,7 @@ impl RequestTransformer {
         // Only transform JSON bodies. An absent Content-Type is still a JSON
         // candidate.
         if let Some(ct) = content_type
-            && !body_transform::is_json_content_type(ct)
+            && !body_transform::is_json_request_content_type(ct)
         {
             return BodyPass::Skipped(BODY_SKIPPED_NON_JSON_CONTENT_TYPE);
         }
@@ -1243,7 +1243,7 @@ pub(crate) fn request_body_rules_may_rewrite(
             .get("content-type")
             .map(String::as_str)
             .is_none_or(|content_type| {
-                body_transform::is_json_content_type(content_type)
+                body_transform::is_json_request_content_type(content_type)
                     && !(body_transform::is_framed_grpc_content_type(content_type)
                         && request_wire_grpc_framing(ctx).is_some())
             })
@@ -1259,9 +1259,9 @@ pub(crate) fn record_body_rule_header_skip(
     metadata: &mut MetadataMap,
 ) {
     let skipped = crate::proxy::request_may_have_body(method, headers)
-        && headers
-            .get("content-type")
-            .is_some_and(|content_type| !body_transform::is_json_content_type(content_type));
+        && headers.get("content-type").is_some_and(|content_type| {
+            !body_transform::is_json_request_content_type(content_type)
+        });
     let previous = metadata.get(BODY_SKIPPED_METADATA_KEY).map(String::as_str);
     if skipped {
         if previous.is_none() {
@@ -1397,8 +1397,8 @@ impl Plugin for RequestTransformer {
         // declines on media type: a DECLARED non-JSON type is released; an
         // ABSENT `Content-Type` keeps the buffered path because the transform
         // still attempts a JSON parse for it. Framed gRPC `+json` satisfies
-        // `is_json_content_type` and so also stays buffered, matching the
-        // transform, which declines it only after inspecting the bytes.
+        // `is_json_request_content_type` and so also stays buffered, matching
+        // the transform, which declines it only after inspecting the bytes.
         //
         // Safe against a header rewrite that changes eligibility: proxy core
         // (and the H3 path) re-evaluates `final_request_body_requirements`
@@ -1411,7 +1411,7 @@ impl Plugin for RequestTransformer {
         }
         ctx.headers
             .get("content-type")
-            .is_none_or(|ct| body_transform::is_json_content_type(ct))
+            .is_none_or(|ct| body_transform::is_json_request_content_type(ct))
     }
 
     async fn before_proxy(

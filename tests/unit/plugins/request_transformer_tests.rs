@@ -4753,3 +4753,53 @@ async fn query_template_never_copies_a_raw_spelling_marked_credential() {
         assert!(!forwarded.contains("x-copied"), "{target}: {forwarded}");
     }
 }
+
+/// The older JSON labels take every request-side path `application/json` takes:
+/// buffering, the rewrite, the refusal, and integrity-field retirement.
+#[tokio::test]
+async fn legacy_json_labels_are_json_for_request_body_rules() {
+    let plugin = RequestTransformer::new(&json!({"rules": [
+        {"operation": "remove", "target": "body", "key": "user.role"}
+    ]}))
+    .unwrap();
+    for content_type in [
+        "text/json",
+        "Text/JSON; charset=utf-8",
+        "application/x-json",
+    ] {
+        let headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        let mut ctx = post_ctx();
+        ctx.headers = headers.clone();
+        assert!(plugin.should_buffer_request_body(&ctx), "{content_type}");
+        let rewritten = plugin
+            .transform_request_body_with_context(
+                &mut ctx,
+                br#"{"user":{"role":"admin"}}"#,
+                Some(content_type),
+                &headers,
+            )
+            .await;
+        assert_eq!(
+            rewritten.as_deref(),
+            Some(br#"{"user":{}}"#.as_slice()),
+            "{content_type}"
+        );
+        assert_body_is_refused(&headers, br#"{"user":{"role":1}"#, content_type).await;
+
+        let outbound = run_chain_then_retire(
+            &[&plugin],
+            &mut post_ctx(),
+            integrity_headers(Some(content_type)),
+        )
+        .await
+        .expect("stale integrity fields are retired");
+        assert!(!outbound.contains_key("content-digest"), "{content_type}");
+    }
+
+    for content_type in ["text/plain", "text/jsonp", "application/x-json-seq"] {
+        let mut ctx = post_ctx();
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(!plugin.should_buffer_request_body(&ctx), "{content_type}");
+    }
+}
