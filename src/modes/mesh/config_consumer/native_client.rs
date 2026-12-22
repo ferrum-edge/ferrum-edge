@@ -506,8 +506,10 @@ pub async fn start_native_mesh_client_with_shutdown(
 fn connection_error_diagnostic(error: &anyhow::Error, attempt: MeshStreamAttempt) -> &'static str {
     // Local refusals have a closed reason enum. Provider and peer errors can
     // carry arbitrary text; the existing attempt classification is safe.
-    if let Some(MeshStreamConnectError::TimedOut(_)) = error.downcast_ref() {
-        return "connect_timeout";
+    if let Some(timeout @ MeshStreamConnectError::TimedOut(_)) =
+        error.downcast_ref::<MeshStreamConnectError>()
+    {
+        return timeout.reason_label();
     }
     error
         .downcast_ref::<MeshApplyError>()

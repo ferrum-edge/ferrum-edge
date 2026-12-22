@@ -95,7 +95,7 @@ impl XdsAttemptError {
         match self {
             Self::Transport(error)
                 if matches!(
-                    error.downcast_ref(),
+                    error.downcast_ref::<MeshStreamConnectError>(),
                     Some(MeshStreamConnectError::TimedOut(_))
                 ) =>
             {
