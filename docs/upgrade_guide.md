@@ -383,6 +383,12 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
