@@ -252,7 +252,9 @@ services:
         condition: service_healthy
     ports:
       - "9445:9443"     # Admin API HTTPS (set FERRUM_ADMIN_TLS_* to serve; admin is loopback-only by default)
-      - "50051:50051"   # gRPC config distribution
+      # gRPC config distribution, on host loopback only: it runs in plaintext here,
+      # and the data planes below reach it over the compose network.
+      - "127.0.0.1:50051:50051"
     environment:
       FERRUM_MODE: cp
       FERRUM_DB_TYPE: postgres

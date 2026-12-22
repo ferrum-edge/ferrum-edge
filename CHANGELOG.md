@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **The sample `docker-compose.yml` publishes the control plane's gRPC port on
+  host loopback only.** The `cp-dp` profile runs configuration sync in
+  plaintext and published port `50051` on every host interface. The sample data
+  planes use the compose network and are unaffected. To connect a data plane
+  from another host, configure TLS on the control plane and publish the port
+  explicitly.
+
 ## [1.2.0] - 2026-12-22
 
 1.2.0 is a minor release of Ferrum Edge on the 1.x line. It adds an opt-in
