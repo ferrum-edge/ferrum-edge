@@ -39,16 +39,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **Concurrent xDS streams of one node no longer take over each other's
-  capabilities, identity, or acknowledgements (#8088).** The control plane kept
-  the capabilities, workload identity, waypoint name, cached snapshot, and
-  nonces of an ADS stream per node, so when an old and a new data plane shared a
-  `Node.id` during a rollout, or a reconnect overlapped its predecessor, the
-  stream that spoke last decided what both were served: one of them received a
-  slice for capabilities, or a workload or waypoint, it had not declared, and
-  its ACKs could be ignored as stale. All of this now belongs to the stream.
-  Streams of one node that declare the same metadata still share one cached
-  snapshot.
+- **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
+  is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
+  no `resourceNames` rendered a Role that could read every Secret in the
+  namespace. Such an entry now fails render unless it sets the new
+  `allowAllSecrets: true`. An entry that inherits a `ferrumNamespace` which is
+  not a valid Kubernetes namespace name fails render too, and
+  `values.schema.json` now checks `ferrumNamespace` against the gateway's own
+  namespace rule. The chart's messages and docs no longer say `extraEnv` can set
+  `FERRUM_NAMESPACE`; the chart has always refused that. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -206,9 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
   keep their schedule while the data plane is disconnected, between connection
-  attempts. Establishing a ConfigSync connection is now bounded end to end
-  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
-  longer hold a data plane in one attempt forever.
+  attempts. Connecting to a control plane for ConfigSync (the TCP connect and
+  the TLS and HTTP/2 handshakes) now times out after 20s, so a control plane
+  that stalls a handshake can no longer hold a data plane in one attempt
+  forever. The Subscribe call and the pauses between attempts are not part of
+  that bound.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -1733,6 +1735,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
+
+- **Concurrent xDS streams of one node no longer take over each other's
+  capabilities, identity, or acknowledgements (#8088).** The control plane kept
+  the capabilities, workload identity, waypoint name, cached snapshot, and
+  nonces of an ADS stream per node, so when an old and a new data plane shared a
+  `Node.id` during a rollout, or a reconnect overlapped its predecessor, the
+  stream that spoke last decided what both were served: one of them received a
+  slice for capabilities, or a workload or waypoint, it had not declared, and
+  its ACKs could be ignored as stale. All of this now belongs to the stream.
+  Streams of one node that declare the same metadata still share one cached
+  snapshot.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port
