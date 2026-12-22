@@ -153,6 +153,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   "FERRUM_MODE is not set". An empty or whitespace-only value now configures
   nothing at either level, as a blank `FERRUM_MODE` in `ferrum.conf` and an
   empty `FERRUM_CONF_PATH` already did.
+- **PostgreSQL and MySQL TLS now use the process-default rustls provider
+  (#8098).** The SQL driver built its own crypto provider, so database
+  handshakes ignored Ferrum's pinned key-exchange group order (`X25519` first
+  on ordinary builds, `secp256r1` first on `fips` builds) and
+  `FERRUM_TLS_AEAD_BACKEND`. Vendored `sqlx-core` patch 003 makes it use the
+  installed provider. On a `fips` build, a PostgreSQL or MySQL TLS connection
+  is refused if an embedding application installed a non-FIPS provider. The
+  MongoDB driver has no such option; `docs/database_tls.md` documents what its
+  TLS connections use instead.
+
 - **Mesh: buffered gRPC-Web responses translated over a Sidecar mTLS hop now
   record their `grpc_status` (#8060).** When another response policy buffered
   a translated gRPC-Web response on the mesh-mTLS path, the gateway rebuilt the
