@@ -1235,20 +1235,6 @@ pub mod _test_support {
         crate::proxy::validate_mesh_route_dispatch_upstream_references(config)
     }
 
-    /// Release an xDS node permit through the production last-stream cleanup
-    /// fence. The closure runs while same-key registration is excluded, which
-    /// lets external tests prove a departing generation cannot delete its
-    /// successor's node-scoped state.
-    pub fn release_xds_node_with_cleanup_for_test<F>(
-        permit: &mut crate::xds::admission::XdsStreamPermit,
-        cleanup: F,
-    ) -> bool
-    where
-        F: FnOnce(),
-    {
-        permit.release_node_with_cleanup(cleanup)
-    }
-
     pub type TestSemaphorePermit = tokio::sync::OwnedSemaphorePermit;
 
     /// Hold the process-wide external CP-token read slot so tests can prove a
@@ -2633,6 +2619,17 @@ pub mod _test_support {
         ctx: &mut crate::plugins::RequestContext,
         tags: std::collections::HashMap<String, String>,
     ) {
+        annotate_gateway_mesh_dispatch_with_peer_for_test(ctx, tags, None);
+    }
+
+    /// `annotate_gateway_mesh_dispatch_for_test` for an attempt carried
+    /// by a connection whose handshake verified `verified_peer_spiffe_id`
+    /// (issue #8094).
+    pub fn annotate_gateway_mesh_dispatch_with_peer_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        tags: std::collections::HashMap<String, String>,
+        verified_peer_spiffe_id: Option<Arc<str>>,
+    ) {
         let target = crate::config::types::UpstreamTarget {
             host: "10.0.0.8".to_string(),
             port: 8443,
@@ -2642,7 +2639,17 @@ pub mod _test_support {
             locality: None,
             path: None,
         };
-        crate::proxy::annotate_gateway_mesh_metadata(ctx, Some(&target), Some("mtls"), None);
+        let undeclared_principal = crate::proxy::hbone_pool::undeclared_destination_principal(
+            &target,
+            verified_peer_spiffe_id.as_ref(),
+        );
+        crate::proxy::annotate_gateway_mesh_metadata(
+            ctx,
+            Some(&target),
+            Some("mtls"),
+            None,
+            undeclared_principal.as_ref(),
+        );
     }
 
     /// Prepend a plugin onto one proxy's resolved list for external tests.

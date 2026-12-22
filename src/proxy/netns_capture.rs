@@ -16,10 +16,9 @@
 //! admitted. The GAP-2M `sock_ops` cookie bridge remains the source of
 //! original-destination metadata when available; it re-keys the orig-dst record
 //! by `(netns cookie, 4-tuple)` at active-established and recovers it at
-//! passive-established using the accept-side callback's netns cookie. Live
-//! kernels may report the proxy accepting task's netns for that passive callback
-//! even though the listener was bound in the workload netns. The eBPF bridge
-//! therefore has a best-effort any-netns fallback, and the accept path still
+//! passive-established using the accepted socket's netns cookie. The accepted
+//! socket belongs to the netns its listener was bound in, whichever task calls
+//! `accept()`, so both callbacks see the pod's cookie. The accept path also
 //! validates any resolved cookie record against the listener pod UID before
 //! using its original destination.
 //!
