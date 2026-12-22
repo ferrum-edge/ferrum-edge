@@ -1777,6 +1777,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   healthy two-target upstream showed 200%; it now divides unhealthy by the
   positive total.
 
+- **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
+  WebSocket upgrades (issue #8149).** Both plugins run on HTTP and gRPC only, and an upgrade
+  reached the backend without them. The gateway now answers `403`
+  (`route_protocol_admission`), as it already does for the other policies that
+  cannot run on a protocol. Serve WebSocket traffic from a separate route. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#websocket-upgrades-are-refused-on-routes-with-a-serverless-function-or-ai-request-guard).
+
 - **`request_size_limiting` and `request_mirror` log metadata is no longer
   redacted (#7654).** The value-free fields these plugins document for
   transaction logs (`request_size_limiting.reason` / `.instance` /
