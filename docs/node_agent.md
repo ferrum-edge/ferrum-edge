@@ -317,8 +317,13 @@ pipeline:
 > program (GAP-2M): at active-established it re-keys the IPv4 or IPv6 record by
 > `(netns cookie, connection tuple)`, and at passive-established it re-stamps it
 > under the accept-side cookie, so `resolve_stream` matches the mirrored
-> record. Pod-UID resolution (`identities_by_pod_uid`) is also wired — the
-> resolver lazily enrolls `pod_uid`→identity by hash-joining the slice's
+> record. The netns cookie is part of every such key. Each captured connection
+> is a loopback connection to the capture port, so pods on one node that use the
+> same source port differ only by network namespace, and a record is matched,
+> consumed or removed only within the namespace that created it. The accept side
+> acts only on sockets accepted on the outbound capture port. Pod-UID
+> resolution (`identities_by_pod_uid`) is also wired — the resolver lazily
+> enrolls `pod_uid`→identity by hash-joining the slice's
 > `workload_spiffe_hash`→SPIFFE index against the eBPF-stamped record. If two
 > SPIFFE IDs collide on that truncated hash, the proxy marks the hash unusable
 > and fails closed instead of picking either identity. The IPv4 and IPv6
@@ -340,7 +345,11 @@ node-waypoint accept fails closed.
 > the regular suite. End-to-end kernel verification runs in the
 > `node-waypoint-ebpf-live` workflow: it builds the `-ebpf` image, loads it into
 > a disposable dual-stack kind cluster, validates BPF attachments/maps, and
-> exercises same-node and cross-node policy-scoped traffic.
+> exercises same-node and cross-node policy-scoped traffic. The `ebpf-live` job
+> also attaches the bridge on a real kernel and holds the same loopback
+> connection (same source port, same capture port) open in three network
+> namespaces at once, for IPv4 and IPv6: each of the two enrolled pods must
+> resolve to its own record and the un-enrolled namespace to none.
 
 ## Pod registry for in-netns capture (node-waypoint TCP + Ambient UDP)
 
@@ -1893,7 +1902,7 @@ node.
 
 The node agent probes the kernel once at startup (see `KernelProbeResult::supports_ebpf`):
 
-1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs).
+1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs). `FERRUM_NODE_AGENT_PROXY_MODE=node_waypoint` needs a newer kernel; see [NodeWaypoint kernel floor](#nodewaypoint-kernel-floor).
 2. cgroup v2 mounted at `FERRUM_NODE_AGENT_CGROUP_ROOT` (default `/sys/fs/cgroup`).
 3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths). The probe checks the filesystem type (`statfs` magic `BPF_FS_MAGIC`), not just that the directory exists: where bpffs is not mounted, `/sys/fs/bpf` is still a plain sysfs directory, and the probe reports `bpffs_missing` (issue #7817).
 
@@ -1911,6 +1920,19 @@ Suggested remediations by reason label:
 | `kernel_too_old` | Upgrade the node to a kernel >= 5.7. Most modern distributions (RHEL 9 / Ubuntu 22.04 / Debian 12 / Amazon Linux 2023) already satisfy this. |
 | `cgroup_v1` | Mount the unified cgroup v2 hierarchy (`systemd.unified_cgroup_hierarchy=1` on systemd hosts). cgroup_sockaddr BPF programs require cgroup v2 and cannot attach to the v1 hierarchy. |
 | `bpffs_missing` | Mount `bpffs` at `/sys/fs/bpf` inside the node-agent container: `mount -t bpf bpffs /sys/fs/bpf`. The DaemonSet manifest in `charts/ferrum-mesh/` mounts this automatically when configured. |
+
+### NodeWaypoint kernel floor
+
+`FERRUM_NODE_AGENT_PROXY_MODE=node_waypoint` needs Linux >= 5.15, or a vendor
+kernel that backports `bpf_get_netns_cookie` for `sock_ops` programs. The
+`sock_ops` program behind source-identity resolution keys every record by the
+network namespace cookie that helper returns, and a kernel without the helper
+rejects the program at load. The startup probe checks only the 5.7 floor, so on
+such a kernel the node agent passes the probe and then refuses startup with
+`ferrum_mesh_node_topology_degraded{reason="node_waypoint_sock_ops_unavailable"}`
+set to `1`; its log carries the verifier error under `Failed to load SOCK_OPS
+program`. The `local_pod` mode does not need the program and keeps the 5.7
+floor.
 
 ### Mixed-kernel clusters
 
