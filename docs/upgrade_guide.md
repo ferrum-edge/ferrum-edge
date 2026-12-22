@@ -961,6 +961,33 @@ For a client that builds multipart bodies by hand, set
 `openapi_validator.request_error` in the transaction log. The accepted form is
 described in [Multipart bodies](openapi_validator.md#multipart-bodies).
 
+### `openapi_validator` reads an object form field as that object
+
+**Breaking for some schemas.** In a `multipart/form-data` schema, a property
+with an object schema was compared with the field's own JSON only when the part
+declared a JSON or XML content type, and through a metadata object
+(`content_type`, `size`, `content`) otherwise. The field is now always read as
+the object, and text that is not a JSON object is refused with the normal
+request error. The metadata object is kept for parts that have a file name.
+
+A part with a file name is also read as the object when its schema names a
+member that file metadata does not have. Browsers put a file name on every
+`Blob`, so `formData.append("profile", new Blob([json]))` is now validated as
+`profile`.
+
+**Who is affected.**
+
+- Schemas that describe `size`, `content` or `content_type` for a field that
+  clients send without a file name. Describe the field as a string, or let the
+  client send a file name.
+- Schemas that describe an uploaded file as an object with members of the
+  application's own, such as `url`. Name only `filename`, `content_type`,
+  `size` and `content`, or use `type: string` with `format: binary`.
+
+**How to check.** Set `enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The rules are in
+[Object fields and files](openapi_validator.md#object-fields-and-files).
+
 ### Streamed uploads to an HTTP/3 backend are bounded by `backend_read_timeout_ms`
 
 **Behaviour change.** A streamed request body forwarded to a native HTTP/3

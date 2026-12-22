@@ -36172,7 +36172,11 @@ components:
         and nowhere else, one plain `boundary` and one plain `name`, no text
         outside the parts, and no `Content-Transfer-Encoding` other than
         7bit, 8bit or binary. A form or multipart body that supplies one
-        object property in two serializations is rejected.
+        object property in two serializations is rejected. A multipart field
+        under an object schema is parsed as that object whatever content type
+        the part declares; file metadata (`filename`, `content_type`, `size`,
+        `content`) stands only for a part with a file name whose schema names
+        no other member.
         XML conversion honors OpenAPI XML Object fields
         `name`, `namespace`, `prefix`, `attribute`, and `wrapped` (namespace
         matching uses the URI; `prefix` is serialization metadata only;

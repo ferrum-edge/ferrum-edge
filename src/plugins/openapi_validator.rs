@@ -148,6 +148,8 @@ const MULTIPART_EMPTY_FILENAME_DETAIL: &str =
     "Malformed multipart part: empty filename on a part that has content";
 const MULTIPART_STRUCTURED_EXTENDED_FILENAME_DETAIL: &str =
     "Malformed multipart part: filename* on a JSON or XML part";
+const MULTIPART_NOT_AN_OBJECT_DETAIL: &str =
+    "Multipart field for an object schema does not contain a JSON object";
 const COMPOSED_SCALAR_CONVERSION_DETAIL: &str =
     "No compatible composed-schema scalar conversion for the supplied value";
 const SCALAR_CONVERSION_DETAIL: &str = "Unsupported scalar conversion for the supplied value";
@@ -5210,10 +5212,8 @@ fn multipart_parts_to_schema_object(
     for (property, property_schema) in properties {
         let property_encoding = encoding.get(property.as_str());
         if conversion.accepts_object(property_schema)
-            && let Some(values) = parts.get(property)
-            && values.len() == 1
-            && values[0].filename.is_none()
-            && is_structured_multipart_object_part(&values[0])
+            && let Some([part]) = parts.get(property).map(Vec::as_slice)
+            && part_is_whole_object(part, property_schema, conversion)
         {
             if property_encoding.is_some_and(|encoding| {
                 has_exploded_member_part(&parts, property, property_schema, encoding, conversion)
@@ -5224,7 +5224,7 @@ fn multipart_parts_to_schema_object(
             out.insert(
                 property.clone(),
                 multipart_part_to_schema_value(
-                    &values[0],
+                    part,
                     property_schema,
                     property_encoding,
                     conversion,
@@ -5473,6 +5473,12 @@ fn multipart_values_to_schema_value(
     encoding: Option<&PropertyEncoding>,
     conversion: &ConversionPlan,
 ) -> Result<Value, String> {
+    if let [part] = values
+        && conversion.accepts_object(schema)
+        && part_is_whole_object(part, schema, conversion)
+    {
+        return multipart_part_to_schema_value(part, schema, encoding, conversion);
+    }
     let explode = encoding.map(|enc| enc.explode).unwrap_or(true);
     if conversion.accepts_array(schema) && explode {
         let item_schema = array_item_schema_for_conversion(schema, conversion);
@@ -5684,56 +5690,17 @@ fn multipart_part_to_schema_value(
     validate_multipart_part_headers(part, encoding)?;
 
     if conversion.accepts_object(schema) || schema.get("properties").is_some() {
-        if part.filename.is_none()
-            && let Some(media_type) = part
-                .content_type
-                .as_deref()
-                .and_then(|value| content_type_base(Some(value)).map(str::to_ascii_lowercase))
-        {
-            if is_json_media_type(&media_type) {
-                // Form-derived embedded JSON is governed by the same schema, so
-                // it gets the same duplicate-member screen as a top-level JSON
-                // body — the enclosing multipart body is not itself JSON, so
-                // nothing else screens these bytes. No memo: a part is a
-                // bounded fragment that is never the whole body another plugin
-                // re-screens, so it could only evict useful entries.
-                if let Some(reason) = screen_json_ambiguity(&part.body, None) {
-                    return Err(format!("Multipart field: {reason}"));
-                }
-                return serde_json::from_slice(&part.body)
-                    .map_err(|error| format!("Multipart field contains invalid JSON: {error}"));
-            }
-            if is_xml_media_type(&media_type) {
-                let text = std::str::from_utf8(&part.body)
-                    .map_err(|_| "Multipart field is not UTF-8 XML".to_string())?;
-                return xml_body_to_value(text, schema, conversion);
-            }
+        if part_is_whole_object(part, schema, conversion) {
+            return multipart_object_part_to_value(part, schema, conversion);
         }
-        let mut out = serde_json::Map::new();
-        if let Some(filename) = &part.filename {
-            out.insert("filename".to_string(), Value::String(filename.clone()));
+        if part.filename.is_some() && named_members(schema, conversion) != NamedMembers::Other {
+            return Ok(multipart_file_metadata(part));
         }
-        if let Some(content_type) = &part.content_type {
-            out.insert(
-                "content_type".to_string(),
-                Value::String(content_type.clone()),
-            );
+        // The text is no JSON object. Where the schema also admits a scalar
+        // it is converted as one below; otherwise this reports what is wrong.
+        if !conversion.schema_types(schema).has_scalar_primitive() {
+            return multipart_object_part_to_value(part, schema, conversion);
         }
-        out.insert(
-            "size".to_string(),
-            Value::Number(serde_json::Number::from(part.body.len() as u64)),
-        );
-        // Materialize the part body as a `content` string so the schema can
-        // validate it. (A finding-#88 micro-optimization that skipped this copy
-        // when the schema "couldn't validate content" was reverted: it was NOT
-        // outcome-preserving — for `maxProperties` / `minProperties` /
-        // `propertyNames` / `patternProperties` / `dependentRequired` / `not` /
-        // `oneOf`-`anyOf` part schemas the mere presence of `content` changes
-        // validity. The body is already bounded, so the copy is cheap.)
-        if let Ok(text) = std::str::from_utf8(&part.body) {
-            out.insert("content".to_string(), Value::String(text.to_string()));
-        }
-        return Ok(Value::Object(out));
     }
     if schema_format(schema) == Some("binary") || part.filename.is_some() {
         return binary_to_schema_value(&part.body);
@@ -5747,14 +5714,148 @@ fn multipart_part_to_schema_value(
     scalar_to_schema_value(text, schema, conversion)
 }
 
-fn is_structured_multipart_object_part(part: &MultipartPart) -> bool {
+/// The members of the metadata object that stands for a file part.
+const FILE_METADATA_MEMBERS: [&str; 4] = ["filename", "content_type", "size", "content"];
+
+/// Which members an object schema names. For a part with a file name this tells
+/// whether the schema describes the file or the object inside it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NamedMembers {
+    None,
+    /// Only members of [`FILE_METADATA_MEMBERS`].
+    FileMetadata,
+    /// At least one member that file metadata does not have.
+    Other,
+}
+
+fn named_members(schema: &Value, conversion: &ConversionPlan) -> NamedMembers {
+    let schema = object_schema_for_conversion(schema, conversion);
+    let declared = schema
+        .get("properties")
+        .and_then(Value::as_object)
+        .into_iter()
+        .flat_map(|properties| properties.keys().map(String::as_str));
+    let required = schema
+        .get("required")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str);
+    let mut named = NamedMembers::None;
+    for member in declared.chain(required) {
+        if !FILE_METADATA_MEMBERS.contains(&member) {
+            return NamedMembers::Other;
+        }
+        named = NamedMembers::FileMetadata;
+    }
+    named
+}
+
+/// Whether one part holds the whole object that an object schema describes.
+///
+/// A server that expects an object in a form field parses the field's text, and
+/// commonly ignores the content type and the file name the client put on the
+/// part. So neither may switch the validator to a different instance: the text
+/// decides, and for a part with a file name also what the schema describes.
+/// Browsers put a file name on every `Blob`, a JSON one included.
+fn part_is_whole_object(part: &MultipartPart, schema: &Value, conversion: &ConversionPlan) -> bool {
+    let named = if part.filename.is_some() {
+        named_members(schema, conversion)
+    } else {
+        NamedMembers::Other
+    };
+    match named {
+        NamedMembers::FileMetadata => false,
+        NamedMembers::None => is_json_object(&part.body),
+        NamedMembers::Other => {
+            is_structured_multipart_object_part(part) || is_json_object(&part.body)
+        }
+    }
+}
+
+/// Whether `body` is one complete JSON object. Builds no value.
+fn is_json_object(body: &[u8]) -> bool {
+    body.iter()
+        .find(|byte| !matches!(byte, b' ' | b'\t' | b'\r' | b'\n'))
+        .is_some_and(|byte| *byte == b'{')
+        && serde_json::from_slice::<serde::de::IgnoredAny>(body).is_ok()
+}
+
+/// Parse a part as the object its schema describes: XML when the part says so,
+/// JSON otherwise.
+///
+/// Embedded JSON gets the same duplicate-member screen as a top-level JSON body,
+/// because the enclosing multipart body is not itself JSON and nothing else
+/// screens these bytes. No memo: a part is a bounded fragment that is never the
+/// whole body another plugin re-screens, so it could only evict useful entries.
+///
+/// A value of a kind the schema does not name is refused here. A schema that
+/// lists `properties` without a `type` would otherwise accept it unread.
+fn multipart_object_part_to_value(
+    part: &MultipartPart,
+    schema: &Value,
+    conversion: &ConversionPlan,
+) -> Result<Value, String> {
+    if multipart_part_media_type(part).is_some_and(|media_type| is_xml_media_type(&media_type)) {
+        let text = std::str::from_utf8(&part.body)
+            .map_err(|_| "Multipart field is not UTF-8 XML".to_string())?;
+        return xml_body_to_value(text, schema, conversion);
+    }
+    if let Some(reason) = screen_json_ambiguity(&part.body, None) {
+        return Err(format!("Multipart field: {reason}"));
+    }
+    let value: Value = serde_json::from_slice(&part.body)
+        .map_err(|error| format!("Multipart field contains invalid JSON: {error}"))?;
+    let types = conversion.schema_types(schema);
+    let named_by_schema = match &value {
+        Value::Object(_) => true,
+        Value::Array(_) => types.contains(ScalarType::Array),
+        Value::Null => types.contains(ScalarType::Null),
+        Value::Bool(_) | Value::Number(_) | Value::String(_) => types.has_scalar_primitive(),
+    };
+    if !named_by_schema {
+        return Err(MULTIPART_NOT_AN_OBJECT_DETAIL.to_string());
+    }
+    Ok(value)
+}
+
+/// The metadata object that stands for a file part.
+fn multipart_file_metadata(part: &MultipartPart) -> Value {
+    let mut out = serde_json::Map::new();
+    if let Some(filename) = &part.filename {
+        out.insert("filename".to_string(), Value::String(filename.clone()));
+    }
+    if let Some(content_type) = &part.content_type {
+        out.insert(
+            "content_type".to_string(),
+            Value::String(content_type.clone()),
+        );
+    }
+    out.insert(
+        "size".to_string(),
+        Value::Number(serde_json::Number::from(part.body.len() as u64)),
+    );
+    // Always present for UTF-8 content, whether or not the schema names
+    // `content`: for `maxProperties` / `minProperties` / `propertyNames` /
+    // `patternProperties` / `dependentRequired` / `not` / `oneOf`-`anyOf`
+    // schemas its mere presence changes validity. The body is already bounded,
+    // so the copy is cheap.
+    if let Ok(text) = std::str::from_utf8(&part.body) {
+        out.insert("content".to_string(), Value::String(text.to_string()));
+    }
+    Value::Object(out)
+}
+
+fn multipart_part_media_type(part: &MultipartPart) -> Option<String> {
     part.content_type
         .as_deref()
         .and_then(|value| content_type_base(Some(value)))
-        .is_some_and(|media_type| {
-            let media_type = media_type.to_ascii_lowercase();
-            is_json_media_type(&media_type) || is_xml_media_type(&media_type)
-        })
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_structured_multipart_object_part(part: &MultipartPart) -> bool {
+    multipart_part_media_type(part)
+        .is_some_and(|media_type| is_json_media_type(&media_type) || is_xml_media_type(&media_type))
 }
 
 fn content_type_matches_encoding(actual: &str, expected: &str) -> bool {
