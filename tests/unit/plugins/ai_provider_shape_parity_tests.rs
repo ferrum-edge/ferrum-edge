@@ -34,6 +34,7 @@
 //! shapes, not prompt text — its provider parity is covered by its own tests
 //! from #4165) and `ai_response_guard` (response direction).
 
+use ferrum_edge::plugins::utils::json_member_case::request_case_conflict;
 use ferrum_edge::plugins::{
     Plugin, PluginHttpClient, PluginResult, ai_prompt_shield::AiPromptShield,
     ai_request_guard::AiRequestGuard, ai_semantic_firewall::AiSemanticFirewall,
@@ -735,6 +736,13 @@ fn assert_coverage(plugin: &str, shape: &str, coverage: Coverage, result: Plugin
 /// was actually extracted, rather than that the advisory's fail-closed
 /// admission refused the body unread.
 async fn semantic_firewall_result(body: &Value) -> PluginResult {
+    semantic_firewall_result_with(body, false).await
+}
+
+async fn semantic_firewall_result_with(
+    body: &Value,
+    fail_on_uninspectable_body: bool,
+) -> PluginResult {
     let config = json!({
         "inspect": {"request": true, "response": false},
         "on_error": "reject",
@@ -752,7 +760,7 @@ async fn semantic_firewall_result(body: &Value) -> PluginResult {
             "tool_abuse": false,
             "response_leakage": false
         },
-        "fail_on_uninspectable_body": false
+        "fail_on_uninspectable_body": fail_on_uninspectable_body
     });
     let plugin = AiSemanticFirewall::new(&config, PluginHttpClient::default())
         .expect("ai_semantic_firewall config is valid");
@@ -971,4 +979,109 @@ async fn a_prompt_template_is_a_system_prompt() {
             "{member}: {result:?}"
         );
     }
+}
+
+fn holds_marker(value: &Value) -> bool {
+    value.to_string().contains(MARKER)
+}
+
+/// `value` with one of the member names above [`MARKER`] written as `respell`
+/// says. `skip` is the number of such names to pass over first. `None` when no
+/// name is left.
+fn respell_name_above_marker(
+    value: &Value,
+    respell: fn(&str) -> String,
+    skip: &mut usize,
+) -> Option<Value> {
+    match value {
+        Value::Object(object) => {
+            for (name, member) in object {
+                if !holds_marker(member) {
+                    continue;
+                }
+                let respelled = respell(name);
+                let changed = if respelled != *name && *skip == 0 {
+                    Some((respelled, member.clone()))
+                } else {
+                    if respelled != *name {
+                        *skip -= 1;
+                    }
+                    respell_name_above_marker(member, respell, skip)
+                        .map(|member| (name.clone(), member))
+                };
+                if let Some((new_name, member)) = changed {
+                    let mut object = object.clone();
+                    object.remove(name);
+                    object.insert(new_name, member);
+                    return Some(Value::Object(object));
+                }
+            }
+            None
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                if let Some(item) = respell_name_above_marker(item, respell, skip) {
+                    let mut items = items.clone();
+                    items[index] = item;
+                    return Some(Value::Array(items));
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn capitalized(name: &str) -> String {
+    let (first, rest) = name.split_at(1);
+    format!("{}{rest}", first.to_ascii_uppercase())
+}
+
+/// `s` and `k` as the other characters that fold to them.
+fn with_folding_letters(name: &str) -> String {
+    name.replacen('s', "\u{17f}", 1)
+        .replacen('k', "\u{212a}", 1)
+}
+
+/// Some backends accept a member name in another letter case. The text below it
+/// must not pass unread, whichever name of a shape is affected: a name that the
+/// plugins read makes the body ambiguous, and below any other name the client's
+/// data is read whole.
+#[tokio::test]
+async fn no_shape_passes_with_a_member_name_in_another_letter_case() {
+    let mut respelled_names = 0;
+    for shape in provider_shapes() {
+        let mut body = shape.body.clone();
+        // An ordinary word such as `system` marks an AI request beside a model.
+        if body.get("model").is_none() {
+            body["model"] = json!("m");
+        }
+        assert_eq!(request_case_conflict(&shape.body), None, "{}", shape.name);
+        assert_eq!(request_case_conflict(&body), None, "{}", shape.name);
+
+        for respell in [capitalized as fn(&str) -> String, with_folding_letters] {
+            for index in 0.. {
+                let mut skip = index;
+                let Some(respelled) = respell_name_above_marker(&body, respell, &mut skip) else {
+                    break;
+                };
+                respelled_names += 1;
+                for (plugin, result) in [
+                    (
+                        "ai_semantic_firewall",
+                        semantic_firewall_result_with(&respelled, true).await,
+                    ),
+                    ("ai_prompt_shield", prompt_shield_result(&respelled).await),
+                    ("ai_request_guard", request_guard_result(&respelled).await),
+                ] {
+                    assert!(
+                        matches!(result, PluginResult::Reject { .. }),
+                        "{plugin} must refuse `{}` as {respelled}, got {result:?}",
+                        shape.name
+                    );
+                }
+            }
+        }
+    }
+    assert!(respelled_names > provider_shapes().len());
 }

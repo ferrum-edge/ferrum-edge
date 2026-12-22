@@ -33,6 +33,7 @@ pub mod header_extract;
 pub mod http_client;
 pub mod introspection_cache;
 pub mod json_escape;
+pub mod json_member_case;
 pub mod json_sniff;
 pub mod jwks_cache;
 pub mod jwks_store;

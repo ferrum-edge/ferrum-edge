@@ -130,6 +130,7 @@ use super::utils::ai_output_caps::{
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::{Plugin, PluginResult, RequestContext};
 
@@ -1269,6 +1270,11 @@ impl AiRequestGuard {
                 );
             }
         };
+        if let Some(reason) = request_case_conflict(&json) {
+            return Some(
+                self.handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string()),
+            );
+        }
         self.validate_final_body(&json, route)
             .err()
             .map(|rejection| policy_reject(ctx, rejection, "final_request_body"))
@@ -1346,6 +1352,10 @@ impl AiRequestGuard {
                     });
                 }
             };
+            if let Some(reason) = request_case_conflict(&json) {
+                return self
+                    .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+            }
             let route = self.request_route(&ctx.path);
             if let Err(rejection) = self.validate_final_body(&json, &route) {
                 return policy_reject(ctx, rejection, "final_request_body");
@@ -3008,6 +3018,13 @@ impl Plugin for AiRequestGuard {
             }
         };
 
+        // The checks below read exact member names, while some backends accept
+        // `Messages` as `messages`, so such a body is ambiguous too.
+        if let Some(reason) = request_case_conflict(&json) {
+            return self
+                .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+        }
+
         // Run all validation checks
         let route = self.request_route(&ctx.path);
         if let Err(rejection) = self.validate(&json, &route) {
@@ -3178,6 +3195,10 @@ impl Plugin for AiRequestGuard {
                 });
             }
         };
+        if let Some(reason) = request_case_conflict(&json) {
+            return self
+                .handle_uninspectable_body(ctx, "ambiguous_json", 400, || reason.to_string());
+        }
 
         let route = self.request_route(&ctx.path);
         if let Err(rejection) = self.validate_final_body(&json, &route) {

@@ -462,6 +462,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   key). Existing cookie sessions stay on their bound target. See the upgrade
   guide: keys on unequal-weight upstreams remap once on upgrade.
 
+- **Breaking: AI and MCP requests with member names in another letter case are
+  refused.** Some backends read the JSON member `Messages` as `messages`, while
+  the plugins read exact names and forward the original bytes, so the two could
+  read different requests. `ai_request_guard`, `ai_semantic_firewall`,
+  `ai_prompt_shield`, `ai_rate_limiter`, and `ai_tool_governor` now treat a
+  request that spells a member name they read in another letter case like one with
+  duplicate member names. `ai_federation`, `ai_stream_router`, `mcp_gateway`, and
+  `rate_limiting` with `mcp_tool_calls` refuse it, and `ai_transcript_audit`
+  records it. Names inside tool schemas, tool arguments, and other client data are
+  not compared. See the upgrade guide.
+
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery
   poll, federation poll and slice change, and each one repeated the WARN for a

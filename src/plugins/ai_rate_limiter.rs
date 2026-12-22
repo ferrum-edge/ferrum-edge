@@ -57,6 +57,7 @@ use super::utils::ai_usage_stream::{
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::content_encoding::{DecodeLimits, parse_content_codings};
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::rate_limit::{
     AiRateLimitOp, AiTokenRateAlgorithm, ENFORCEMENT_UNAVAILABLE_BODY,
     ENFORCEMENT_UNAVAILABLE_STATUS, LocalStateSemantics, RATE_LIMIT_REDIS_CONFIG_KEYS,
@@ -2604,7 +2605,9 @@ fn is_cohere_v1_chat_path(path: &str) -> bool {
 /// upstreams keep the FIRST, so `{"model":"gpt-4o","model":"gpt-4o-mini"}`
 /// would be charged to the `gpt-4o-mini` budget and served as `gpt-4o`, and a
 /// duplicated `max_tokens` or `messages` would shrink the reservation
-/// (GHSA-c78j-5w9p-cpq6, GHSA-49cr-v28q-9hgp). Every caller already treats an
+/// (GHSA-c78j-5w9p-cpq6, GHSA-49cr-v28q-9hgp). The same holds for an AI request
+/// with a member name in another letter case, which some backends accept
+/// ([`request_case_conflict`]). Every caller already treats an
 /// object-shaped body that does not parse as an uninspectable AI call: refused
 /// when `model_limits` is configured (its budget cannot be established),
 /// otherwise admitted unmetered under `on_unmetered_response`.
@@ -2613,7 +2616,9 @@ fn parse_request_json(text: &str) -> Option<Value> {
     if json_dup_keys::str_ambiguity(text).is_some() {
         return None;
     }
-    serde_json::from_str::<Value>(text).ok()
+    serde_json::from_str::<Value>(text)
+        .ok()
+        .filter(|json| request_case_conflict(json).is_none())
 }
 
 /// First significant byte of a request body (after a UTF-8 BOM and ASCII

@@ -324,6 +324,11 @@ forwarded ungoverned:
   Bytes that are not valid JSON at all keep their existing uninspectable
   handling. Rejection details use a fixed set of reasons and never echo any
   byte of the governed body.
+  A governed request with a member name in
+  [another letter case](../plugins.md#member-names-in-another-letter-case) is
+  ambiguous in the same way: its tool definitions with
+  `inspect.request_tool_definitions`, a `tools/call` with
+  `inspect.mcp_tool_calls`, and every JSON-RPC method with `inspect.a2a_methods`.
 
 In `mode: dry_run` these bodies are forwarded uninspected (and a stream past
 the hold cap is released uninspected). An earlier inspector's deferred cut can
@@ -678,8 +683,8 @@ match), `approval_id`, `arguments_hashes`
 (SHA-256, when `hash_arguments` is on), `redacted_tools`, and
 `uninspectable_reason` (fixed values only, never raw body bytes):
 
-- `ambiguous_json` — recorded when global `mode: dry_run` observes
-  duplicate-key ambiguity without blocking.
+- `ambiguous_json` — recorded when global `mode: dry_run` observes duplicate
+  members, or a request member in another letter case, without blocking.
 - `unrecognized_tool_call_shape` — recorded when a payload carried an
   unreadable tool-call shape, in **both** modes and under **both**
   `unknown_shape_action` settings. The observation itself never sets

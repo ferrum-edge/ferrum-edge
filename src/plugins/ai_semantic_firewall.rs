@@ -26,6 +26,7 @@ use super::utils::ai_message_shapes::{
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
@@ -2841,6 +2842,15 @@ impl Plugin for AiSemanticFirewall {
                 );
             }
         };
+        // The same holds for a member name in another letter case: this plugin
+        // reads exact names, and some backends accept `Messages` as well.
+        if request_case_conflict(&json).is_some() {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "ambiguous_json",
+            );
+        }
         let request_hash = self
             .inspects_request_rules()
             .then(|| sha256_hex_bytes(buffered.as_bytes()));
@@ -2930,6 +2940,13 @@ impl Plugin for AiSemanticFirewall {
                     .handle_uninspectable_body(ctx, Direction::Request, reason);
             }
         };
+        if request_case_conflict(&json).is_some() {
+            return self.engine.handle_uninspectable_body(
+                ctx,
+                Direction::Request,
+                "ambiguous_json",
+            );
+        }
         // Reuse the digest the unchanged-body skip above already computed.
         self.inspect_request_json(ctx, &json, Some(final_hash), was_governed)
             .await

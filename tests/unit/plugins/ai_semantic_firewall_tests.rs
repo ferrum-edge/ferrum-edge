@@ -12664,6 +12664,42 @@ async fn duplicate_member_request_bodies_fail_closed() {
     );
 }
 
+/// A member name in another letter case is ambiguous like a duplicate one, in
+/// both passes. The names of a tool's own schema are not.
+#[tokio::test]
+async fn member_names_in_another_letter_case_fail_closed() {
+    let firewall = ambiguous_firewall("reject");
+    for body in [
+        r#"{"model":"m","Messages":[{"role":"user","content":"hello"}]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hello","Content":"other"}]}"#,
+        r#"{"model":"m","messages":[{"role":"user","content":"hello"}],"\u017fystem":"x"}"#,
+    ] {
+        let mut before = make_raw_post_ctx(body);
+        let mut last = make_raw_post_ctx(body);
+        assert_reject(
+            firewall
+                .before_proxy(&mut before, &mut json_headers())
+                .await,
+            Some(400),
+        );
+        assert_reject(
+            firewall
+                .on_final_request_body_with_context(&mut last, &json_headers(), body.as_bytes())
+                .await,
+            Some(400),
+        );
+        for ctx in [&before, &last] {
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_semantic_firewall.request.uninspectable_body")
+                    .map(String::as_str),
+                Some("ambiguous_json"),
+                "{body}"
+            );
+        }
+    }
+}
+
 /// The client receives the buffered JSON response bytes as-is, so a
 /// duplicate-member response is uninspectable too.
 #[tokio::test]

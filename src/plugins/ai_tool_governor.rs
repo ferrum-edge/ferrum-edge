@@ -137,6 +137,8 @@ use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::json_escape::escape_json_string;
+use super::utils::json_member_case::request_case_conflict;
+use super::utils::mcp_jsonrpc;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
 use super::utils::socket_host::is_loopback_ip_literal_endpoint;
@@ -305,6 +307,9 @@ const MAX_PARSE_BYTES: usize = 4 * 1024 * 1024;
 /// canonicalized.
 const AMBIGUOUS_REQUEST_JSON: &str =
     "request body contains duplicate JSON object member names and cannot be governed unambiguously";
+/// The same for a member name in another letter case. This plugin reads exact
+/// names, while some backends accept `Tools` or `Method` as well.
+const AMBIGUOUS_REQUEST_MEMBER_CASE: &str = "request body spells a JSON object member name in another letter case and cannot be governed unambiguously";
 /// Response-side counterpart of [`AMBIGUOUS_REQUEST_JSON`].
 const AMBIGUOUS_RESPONSE_JSON: &str = "response body contains duplicate JSON object member names and cannot be governed unambiguously";
 /// A governed tool call whose `arguments` JSON STRING carries duplicate member
@@ -2586,10 +2591,27 @@ impl AiToolGovernor {
         Some(self.uninspectable_governed_response(ctx, UNRECOGNIZED_RESPONSE_SHAPE))
     }
 
-    /// True when `reason` is one of the fixed duplicate-key ambiguity strings
+    /// Whether some backends read a member that this plugin does not, because
+    /// its name is a known one in another letter case.
+    fn has_case_conflict(&self, json: &Value) -> bool {
+        // Without `a2a_methods`, only `tools/call` is governed; with it, every
+        // JSON-RPC method is.
+        let json_rpc = if self.inspect.a2a_methods {
+            mcp_jsonrpc::has_case_variant_call(json, |_| true)
+        } else {
+            self.inspect.mcp_tool_calls && mcp_jsonrpc::has_case_variant_tool_call(json)
+        };
+        json_rpc
+            || ((self.inspect.request_tool_definitions
+                || self.inspect.streaming_response_tool_calls)
+                && request_case_conflict(json).is_some())
+    }
+
+    /// True when `reason` is one of the fixed ambiguity strings
     /// (not a generic uninspectable cause such as encoding or size).
     fn is_ambiguity_reason(reason: &str) -> bool {
         reason == AMBIGUOUS_REQUEST_JSON
+            || reason == AMBIGUOUS_REQUEST_MEMBER_CASE
             || reason == AMBIGUOUS_RESPONSE_JSON
             || reason == AMBIGUOUS_TOOL_ARGUMENTS
     }
@@ -3653,12 +3675,21 @@ impl Plugin for AiToolGovernor {
             uninspectable = Some(AMBIGUOUS_REQUEST_JSON);
         }
 
-        let json = match uninspectable {
+        let mut json = match uninspectable {
             Some(_) => None,
             // `request_body` metadata is absent for a non-UTF-8 (binary) body:
             // JSON must be UTF-8, so that is uninspectable too.
             None => body.and_then(|b| serde_json::from_str::<Value>(b).ok()),
         };
+        // A name in another letter case makes the body as ambiguous as a
+        // duplicate one does.
+        if json
+            .as_ref()
+            .is_some_and(|json| self.has_case_conflict(json))
+        {
+            uninspectable = Some(AMBIGUOUS_REQUEST_MEMBER_CASE);
+            json = None;
+        }
         let Some(json) = json else {
             let reason = uninspectable
                 .unwrap_or("request body is not parseable JSON despite a JSON content-type");
@@ -3804,12 +3835,20 @@ impl Plugin for AiToolGovernor {
         // this stage. Ambiguity makes the body uninspectable: these are the
         // exact bytes the backend will parse, and this plugin cannot rewrite
         // them (advisory `GHSA-c78j-5w9p-cpq6`).
-        let ambiguity = inspectable
+        let mut ambiguity = inspectable
             .then(|| ctx.json_scan_memo.ambiguity(body))
-            .flatten();
-        let json = (inspectable && ambiguity.is_none())
+            .flatten()
+            .map(|_| AMBIGUOUS_REQUEST_JSON);
+        let mut json = (inspectable && ambiguity.is_none())
             .then(|| serde_json::from_slice::<Value>(body).ok())
             .flatten();
+        if json
+            .as_ref()
+            .is_some_and(|json| self.has_case_conflict(json))
+        {
+            ambiguity = Some(AMBIGUOUS_REQUEST_MEMBER_CASE);
+            json = None;
+        }
 
         // Re-detect the stream mode on the FINAL backend-visible body: a
         // `request_transformer` body rule may have added OR removed `stream:
@@ -3894,11 +3933,9 @@ impl Plugin for AiToolGovernor {
                 return self.reject_uninspectable(
                     ctx,
                     "request body",
-                    if ambiguity.is_some() {
-                        AMBIGUOUS_REQUEST_JSON
-                    } else {
-                        "final request body cannot be inspected (encoded, oversized, or not JSON)"
-                    },
+                    ambiguity.unwrap_or(
+                        "final request body cannot be inspected (encoded, oversized, or not JSON)",
+                    ),
                 );
             }
             if ambiguity.is_some() {

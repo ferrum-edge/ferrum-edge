@@ -993,6 +993,35 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### AI and MCP requests with member names in another letter case are refused
+
+**Breaking.** Some backends, servers written in Go for example, read the JSON
+member `Messages` as `messages`. The AI and MCP plugins read exact names. They
+now refuse a request that spells a member name they read in another letter case,
+because they cannot know which value the backend would use.
+
+**Who is affected.** Clients that send such names to a route with one of these
+plugins. The usual provider SDKs send the exact names. The table in
+[Member names in another letter case](plugins.md#member-names-in-another-letter-case)
+lists the plugins and what each one does. In short:
+
+- `ai_request_guard`, `ai_semantic_firewall`, and `ai_prompt_shield` refuse the
+  request with `400` and the reason `ambiguous_json`, under the same settings as
+  a body with duplicate member names.
+- `ai_tool_governor` refuses it in `mode: enforce`.
+- `ai_rate_limiter` refuses it when `model_limits` is set. Otherwise the request
+  is charged from its response.
+- `ai_federation` and `ai_stream_router` refuse it with `400`.
+- `mcp_gateway`, and `rate_limiting` with `mcp_tool_calls`, refuse a JSON-RPC
+  message with such a name with `-32600`.
+
+Names inside tool schemas, tool arguments, the JSON that a tool returned,
+retrieval documents, and `metadata` are not compared.
+
+**What to do.** Before the upgrade, look for clients that build request JSON with
+their own types and serialize the type's field names, such as `Model` or
+`Messages`, and let them send the provider's exact names.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

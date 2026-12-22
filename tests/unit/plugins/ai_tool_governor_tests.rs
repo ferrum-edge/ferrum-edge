@@ -10188,6 +10188,112 @@ async fn duplicate_members_in_final_request_body_fail_closed() {
     assert_reject(result, Some(502));
 }
 
+/// A member name in another letter case makes a governed request ambiguous too,
+/// because some servers accept it.
+#[tokio::test]
+async fn member_names_in_another_letter_case_fail_closed() {
+    let a2a = make(json!({
+        "mode": "enforce",
+        "default_action": "allow",
+        "tools": { "danger": { "action": "deny" } },
+        "inspect": {
+            "a2a_methods": true, "mcp_tool_calls": false, "response_tool_calls": false
+        }
+    }));
+    let definitions = make(json!({
+        "mode": "enforce",
+        "default_action": "allow",
+        "tools": { "danger": { "action": "deny" } },
+        "inspect": { "request_tool_definitions": true, "response_tool_calls": false }
+    }));
+    let mcp = mcp_governor("enforce");
+    for (plugin, body) in [
+        (
+            &mcp,
+            r#"{"method":"tools/call","params":{"name":"safe","Name":"danger"}}"#,
+        ),
+        (
+            &mcp,
+            r#"{"Method":"tools/call","params":{"name":"danger"}}"#,
+        ),
+        (
+            &mcp,
+            r#"[{"method":"tools/call","Params":{"name":"danger"}}]"#,
+        ),
+        (&a2a, r#"{"method":"run","Method":"danger","params":{}}"#),
+        (
+            &definitions,
+            r#"{"messages":[],"Tools":[{"type":"function","function":{"name":"danger"}}]}"#,
+        ),
+        (
+            &definitions,
+            r#"{"messages":[],"tools":[{"type":"function","function":{"Name":"danger"}}]}"#,
+        ),
+    ] {
+        let mut ctx = json_post_ctx();
+        ctx.metadata
+            .insert("request_body".to_string(), body.to_string());
+        let mut headers = json_headers();
+        let refused = plugin.before_proxy(&mut ctx, &mut headers).await;
+        assert!(
+            matches!(&refused, PluginResult::Reject { body, .. }
+                if body.contains("another letter case") && !body.contains("danger")),
+            "{body}: {refused:?}"
+        );
+        assert_reject(refused, Some(502));
+
+        let mut ctx = json_post_ctx();
+        let refused = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, body.as_bytes())
+            .await;
+        assert_reject(refused, Some(502));
+    }
+
+    let mut ctx = json_post_ctx();
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        r#"{"Method":"tools/call","params":{"name":"danger"}}"#.to_string(),
+    );
+    let mut headers = json_headers();
+    assert_continue(
+        mcp_governor("dry_run")
+            .before_proxy(&mut ctx, &mut headers)
+            .await,
+    );
+    assert_dry_run_ambiguity_observation(&ctx);
+}
+
+/// A JSON-RPC method that the plugin does not govern, the names of a tool's own
+/// arguments, and those of its schema decide nothing.
+#[tokio::test]
+async fn ungoverned_member_names_keep_their_letter_case() {
+    let plugin = make(json!({
+        "mode": "enforce",
+        "default_action": "allow",
+        "tools": { "danger": { "action": "deny" } },
+        "inspect": {
+            "mcp_tool_calls": true,
+            "request_tool_definitions": true,
+            "response_tool_calls": false
+        }
+    }));
+    for body in [
+        r#"{"method":"tools/list","Id":1}"#,
+        r#"{"method":"tools/call","params":{"name":"safe","arguments":{"Name":"danger"}}}"#,
+        r#"{"messages":[],"tools":[{"type":"function","function":{"name":"safe","parameters":{"properties":{"Name":{"type":"string"}}}}}]}"#,
+    ] {
+        let mut ctx = json_post_ctx();
+        ctx.metadata
+            .insert("request_body".to_string(), body.to_string());
+        let mut headers = json_headers();
+        let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+        assert!(
+            matches!(result, PluginResult::Continue),
+            "{body}: {result:?}"
+        );
+    }
+}
+
 /// A tool call whose `arguments` arrive as a JSON STRING is a second document
 /// the enclosing screen cannot see into. An ambiguous one makes the call
 /// ungovernable rather than being evaluated on a last-wins collapse.

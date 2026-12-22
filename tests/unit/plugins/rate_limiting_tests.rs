@@ -2984,15 +2984,22 @@ async fn mcp_tool_calls_read_escaped_names_and_refuse_ambiguous_bodies() {
 
     // Which method a server executes would depend on its JSON parser.
     let plugin = mcp_limiter(json!({}));
-    let ambiguous = r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"tools/list"}"#;
-    let (result, ctx) = send_raw(&plugin, ambiguous).await;
-    let (body, _) = jsonrpc_refusal(result);
-    assert_eq!(body["error"]["code"], json!(-32600), "{body}");
-    assert_eq!(body["id"], Value::Null);
-    assert_eq!(
-        header(&ctx.metadata, "ratelimit_mcp_uninspectable"),
-        Some("true")
-    );
+    for ambiguous in [
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"tools/list"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"Method":"tools/call","params":{"name":"a"}}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/list","Method":"tools/call"}"#,
+        r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"a","Name":"b"}}"#,
+    ] {
+        let (result, ctx) = send_raw(&plugin, ambiguous).await;
+        let (body, _) = jsonrpc_refusal(result);
+        assert_eq!(body["error"]["code"], json!(-32600), "{body}");
+        assert_eq!(body["id"], Value::Null);
+        assert_eq!(
+            header(&ctx.metadata, "ratelimit_mcp_uninspectable"),
+            Some("true"),
+            "{ambiguous}"
+        );
+    }
 }
 
 #[tokio::test]

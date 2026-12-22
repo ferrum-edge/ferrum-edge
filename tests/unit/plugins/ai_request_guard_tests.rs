@@ -4693,6 +4693,67 @@ async fn final_hook_rejects_duplicate_members_introduced_by_a_later_transform() 
     assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
 }
 
+/// Some backends accept a member name in another letter case, so such a body is
+/// as ambiguous as one with a duplicate name.
+#[tokio::test]
+async fn member_names_in_another_letter_case_are_rejected_before_policy_evaluation() {
+    let plugin = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "max_tokens_limit": 4096
+    }))
+    .unwrap();
+    for raw in [
+        r#"{"model":"gpt-4o-mini","Model":"o3","messages":[]}"#,
+        r#"{"Model":"o3","messages":[]}"#,
+        r#"{"model":"gpt-4o-mini","messages":[],"Max_Tokens":64000}"#,
+        r#"{"model":"gpt-4o-mini","messages":[],"options":{"Num_Predict":64000}}"#,
+        // U+212A folds to `k`.
+        r#"{"model":"gpt-4o-mini","messages":[],"max_to\u212aens":64000}"#,
+    ] {
+        let (mut ctx, mut headers) = make_raw_post_ctx(raw, Some("application/json"));
+        assert_reject_error(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "Request body uninspectable",
+        );
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+        assert_eq!(decision(&ctx), (Some("reject"), Some("uninspectable_body")));
+
+        // A later transform may have introduced the name.
+        let mut ctx = admitted_final_ctx(&plugin);
+        let headers = make_post_headers();
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, raw.as_bytes())
+            .await;
+        assert_reject_error(result, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+
+        // A gRPC message is read by the same names.
+        let mut ctx = admitted_final_ctx(&plugin);
+        let result = plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &grpc_json_headers(),
+                &grpc_frames(&[raw.as_bytes()]),
+            )
+            .await;
+        assert_reject_error(result, 400, "Request body uninspectable");
+        assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"), "{raw}");
+    }
+
+    let plugin = AiRequestGuard::new(&json!({
+        "blocked_models": ["o3"],
+        "fail_on_uninspectable_body": false
+    }))
+    .unwrap();
+    let (mut ctx, mut headers) = make_raw_post_ctx(
+        r#"{"model":"gpt-4o-mini","Messages":[]}"#,
+        Some("application/json"),
+    );
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(uninspectable_reason(&ctx), Some("ambiguous_json"));
+}
+
 // SOL-1 / MUSE-2: every numeric spelling of a cap is evaluated by value, and an
 // unreadable cap fails closed instead of reading as "no cap".
 

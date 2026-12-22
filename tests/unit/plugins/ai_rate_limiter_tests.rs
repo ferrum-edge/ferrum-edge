@@ -11307,6 +11307,46 @@ async fn a_duplicated_model_member_cannot_select_a_model_budget() {
     assert!(has_scoped_meta(&ctx, "ai_ratelimit_compressed_ai_request"));
 }
 
+/// The same holds for a member name in another letter case, which some backends
+/// accept: the budget would be read from another name than the backend uses.
+#[tokio::test]
+async fn a_model_member_in_another_letter_case_cannot_select_a_model_budget() {
+    let plugin = model_budget_limiter();
+    let ambiguous = [
+        r#"{"model":"cheap","Model":"o1","messages":[{"role":"user","content":"hi"}],"max_tokens":10}"#,
+        r#"{"Model":"o1","messages":[{"role":"user","content":"hi"}],"max_tokens":10}"#,
+        r#"{"model":"o1","messages":[{"role":"user","content":"hi"}],"Max_Tokens":90000}"#,
+        r#"{"model":"o1","Messages":[{"role":"user","content":"a long prompt"}],"max_tokens":10}"#,
+    ];
+    for body in ambiguous {
+        let mut ctx = post_ctx_with_body(body);
+        assert_reject(
+            plugin.before_proxy(&mut ctx, &mut json_headers()).await,
+            Some(400),
+        );
+        assert!(
+            !has_scoped_meta(&ctx, "ai_ratelimit_budget_model"),
+            "{body}"
+        );
+
+        let mut ctx = post_ctx_with_body(&chat_body("cheap"));
+        assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &json_headers(), body.as_bytes())
+                .await,
+            Some(400),
+        );
+    }
+
+    // Without model budgets it is an AI candidate that cannot be read.
+    let plain = local_limiter(10_000, "total_tokens", "ip");
+    let mut ctx = post_ctx_with_body(ambiguous[0]);
+    assert_continue(plain.before_proxy(&mut ctx, &mut json_headers()).await);
+    assert!(has_scoped_meta(&ctx, "ai_ratelimit_request"));
+    assert!(has_scoped_meta(&ctx, "ai_ratelimit_compressed_ai_request"));
+}
+
 // ─── GHSA-rxwj-x6c6-f4j5: Consumer vs external identity ─────────────────
 
 /// `consumer_limits` names mapped Consumers only, and `limit_by: consumer`

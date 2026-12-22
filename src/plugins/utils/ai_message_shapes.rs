@@ -301,7 +301,7 @@ fn result_fields(object: &Map<String, Value>) -> impl Iterator<Item = &str> {
 
 /// Whether an object is an image, audio, video, or file part, whose payload is
 /// encoded bytes or a reference rather than prose.
-fn is_media_object(object: &Map<String, Value>) -> bool {
+pub(super) fn is_media_object(object: &Map<String, Value>) -> bool {
     match object.get("type").and_then(Value::as_str) {
         Some(part_type) => matches!(
             part_type,
@@ -1145,7 +1145,7 @@ impl<'a> HiddenMembers<'a> {
 /// document map: it declares a `type` and keeps its payload in a nested value.
 /// `type` alone decides nothing, because a document map may have a member of
 /// that name.
-fn is_typed_part(object: &Map<String, Value>) -> bool {
+pub(super) fn is_typed_part(object: &Map<String, Value>) -> bool {
     object.get("type").is_some_and(Value::is_string)
         && object.iter().any(|(name, value)| {
             name != DOCUMENT_EXCLUDES_MEMBER && (value.is_object() || value.is_array())

@@ -917,6 +917,50 @@ async fn batches_and_completions_without_a_prompt_are_candidates() {
     }
 }
 
+/// Some backends accept a member name in another letter case, so such a request
+/// is recorded too.
+#[tokio::test]
+async fn requests_with_member_names_in_another_letter_case_are_candidates() {
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink("https://audit.example.com/x", json!({})),
+        loopback_http_client(),
+    )
+    .unwrap();
+    for (body, candidate, streamed) in [
+        (json!({"model": "m", "Messages": []}), "true", false),
+        (
+            json!({"Prompt": "SSN 123-45-6789", "Stream": true}),
+            "true",
+            true,
+        ),
+        (json!({"messages": [], "Stream": true}), "true", true),
+        (json!({"OrderId": 42, "User": "a"}), "false", false),
+    ] {
+        let mut ctx = make_ctx();
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &json_headers(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        let metadata = |key: &str| ctx.metadata.get(key).map(String::as_str);
+        assert_eq!(
+            metadata("ai_transcript_audit.candidate"),
+            Some(candidate),
+            "{body}"
+        );
+        assert_eq!(
+            metadata("ai_transcript_audit.stream_request") == Some("true"),
+            streamed,
+            "{body}"
+        );
+        for value in ctx.metadata.values() {
+            assert!(!value.contains("123-45-6789"), "{value}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn non_ai_json_is_not_a_candidate() {
     let plugin = AiTranscriptAudit::new(
@@ -13703,6 +13747,34 @@ async fn mcp_audit_records_tool_calls_the_whole_document_parse_refuses() {
             assert!(call.get("arguments").is_none(), "arguments are opt-in");
         }
     }
+}
+
+/// A call that only a server without regard to letter case executes is recorded
+/// as an MCP exchange whose calls could not be read.
+#[tokio::test]
+async fn mcp_audit_records_calls_with_member_names_in_another_letter_case() {
+    let call = json!({
+        "jsonrpc": "2.0",
+        "id": 76,
+        "Method": "tools/call",
+        "params": {"name": "crm.lookup", "arguments": {"e": "alice@example.com"}}
+    });
+    let mut ctx = mcp_ctx(&call);
+    let records = mcp_roundtrip(
+        json!({}),
+        &mut ctx,
+        call.to_string().as_bytes(),
+        &json!({"jsonrpc": "2.0", "id": 76, "result": {"isError": false}}),
+    )
+    .await;
+    assert_eq!(records.len(), 1, "{records:#?}");
+    let mcp = &records[0]["mcp"];
+    assert_eq!(mcp["batch"], json!(false), "{records:#?}");
+    assert_eq!(mcp["calls"], json!([]), "{mcp}");
+    assert!(
+        !records[0].to_string().contains("alice@example.com"),
+        "{records:#?}"
+    );
 }
 
 #[tokio::test]

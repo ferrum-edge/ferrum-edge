@@ -14,7 +14,9 @@
 //! - member names are decoded before comparison, so `"m\u0065thod"` is
 //!   `method`, and a body with duplicate member names is ambiguous (the
 //!   gateway refuses it with `-32600`) rather than read one way here and
-//!   another way downstream;
+//!   another way downstream. The same holds for a call that spells one of its
+//!   member names in another letter case, which some decoders accept (see
+//!   [`super::json_member_case`]);
 //! - a batch reuses `mcp_gateway`'s default batch bounds
 //!   (`validation.max_batch_items` / `max_batch_bytes` /
 //!   `max_batch_item_bytes`) and never funds a `Value` tree for a member past
@@ -26,9 +28,11 @@
 //! all (no `tools/call` byte sequence and no JSON escape) are answered before
 //! any parse, so ordinary JSON traffic pays one `memchr` pass.
 
-use serde_json::Value;
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
+
+use super::json_member_case::{has_case_variant, is_any_case_of};
 
 /// The JSON-RPC method these helpers recognize.
 pub const TOOLS_CALL_METHOD: &str = "tools/call";
@@ -44,6 +48,18 @@ pub const MAX_BATCH_BYTES: usize = 1024 * 1024;
 /// Largest single batch member the byte scanner reads: `mcp_gateway`'s default
 /// `validation.max_batch_item_bytes`.
 pub const MAX_BATCH_ITEM_BYTES: usize = 256 * 1024;
+
+/// The members of a JSON-RPC envelope, which decide what a server does with it.
+const ENVELOPE_MEMBERS: &[&str] = &["jsonrpc", "id", "method", "params", "result", "error"];
+
+/// The members of `params` that a policy reads for `method`.
+fn policy_params(method: &str) -> &'static [&'static str] {
+    match method {
+        TOOLS_CALL_METHOD | "prompts/get" => &["name", "arguments"],
+        "resources/read" | "resources/subscribe" | "resources/unsubscribe" => &["uri"],
+        _ => &[],
+    }
+}
 
 /// Largest JSON-RPC id token a gateway-authored error may reflect verbatim,
 /// matching `mcp_gateway`'s reflected-id bound. A longer id is answered with
@@ -271,11 +287,17 @@ pub fn scan_request_bytes(body: &[u8]) -> RequestScan<'_> {
             if raw.get().len() > MAX_BATCH_ITEM_BYTES {
                 return RequestScan::Uninspectable("batch_item_too_large");
             }
-            members.push(scan_member(raw.get()));
+            let Some(member) = scan_member(raw.get()) else {
+                return RequestScan::Uninspectable("ambiguous_body");
+            };
+            members.push(member);
         }
         members
     } else {
-        vec![scan_member(text)]
+        let Some(member) = scan_member(text) else {
+            return RequestScan::Uninspectable("ambiguous_body");
+        };
+        vec![member]
     };
     if members.iter().all(|member| member.tool_call.is_none()) {
         return RequestScan::NoToolCall;
@@ -284,23 +306,41 @@ pub fn scan_request_bytes(body: &[u8]) -> RequestScan<'_> {
 }
 
 /// Read one JSON-RPC member from its raw text. A member that is not an object
-/// yields no id and no call.
-fn scan_member(text: &str) -> MemberRef<'_> {
+/// yields no id and no call. `None` is a `tools/call` with a member name in
+/// another letter case, which not every server reads the same way.
+fn scan_member(text: &str) -> Option<MemberRef<'_>> {
     let Some(fields) = object_members(text) else {
-        return MemberRef {
+        return Some(MemberRef {
             id: None,
             tool_call: None,
-        };
+        });
     };
     let id = fields.get("id").copied();
-    let is_tool_call = fields
-        .get("method")
-        .and_then(|method| serde_json::from_str::<String>(method.get()).ok())
-        .is_some_and(|method| method == TOOLS_CALL_METHOD);
-    let tool_call = is_tool_call.then(|| {
-        let params = fields
-            .get("params")
-            .and_then(|params| object_members(params.get()));
+    let is_tool_call = fields.iter().any(|(name, method)| {
+        is_any_case_of(name, "method")
+            && serde_json::from_str::<String>(method.get())
+                .is_ok_and(|method| method == TOOLS_CALL_METHOD)
+    });
+    if !is_tool_call {
+        return Some(MemberRef {
+            id,
+            tool_call: None,
+        });
+    }
+    let params = fields
+        .get("params")
+        .and_then(|params| object_members(params.get()));
+    let varies = has_case_variant(fields.keys().map(String::as_str), ENVELOPE_MEMBERS)
+        || params.as_ref().is_some_and(|params| {
+            has_case_variant(
+                params.keys().map(String::as_str),
+                policy_params(TOOLS_CALL_METHOD),
+            )
+        });
+    if varies {
+        return None;
+    }
+    let tool_call = {
         let name = params
             .as_ref()
             .and_then(|params| params.get("name"))
@@ -310,14 +350,55 @@ fn scan_member(text: &str) -> MemberRef<'_> {
             .and_then(|params| params.get("arguments"))
             .copied();
         ToolCallRef { name, arguments }
-    });
-    MemberRef { id, tool_call }
+    };
+    Some(MemberRef {
+        id,
+        tool_call: Some(tool_call),
+    })
 }
 
 /// The members of a JSON object, each as its exact raw text, or `None` when
 /// `text` is not an object. Member names are decoded.
 fn object_members(text: &str) -> Option<BTreeMap<String, &RawValue>> {
     serde_json::from_str(text).ok()
+}
+
+/// Whether an envelope spells one of its members, or one of the `params`
+/// members a policy reads for its method, in another letter case. Tool
+/// arguments and `_meta` are the client's own data and are not compared.
+pub fn envelope_case_varies(envelope: &Map<String, Value>) -> bool {
+    if has_case_variant(envelope.keys().map(String::as_str), ENVELOPE_MEMBERS) {
+        return true;
+    }
+    let method = envelope.get("method").and_then(Value::as_str);
+    let params = envelope.get("params").and_then(Value::as_object);
+    match (method, params) {
+        (Some(method), Some(params)) => {
+            has_case_variant(params.keys().map(String::as_str), policy_params(method))
+        }
+        _ => false,
+    }
+}
+
+/// Whether a JSON-RPC singleton or batch has a call with a member name in
+/// another letter case. Only members whose method, in any letter case of
+/// `method`, is one that `governed` accepts are calls.
+pub fn has_case_variant_call(document: &Value, governed: fn(&str) -> bool) -> bool {
+    let members: &[Value] = match document {
+        Value::Array(members) => members,
+        Value::Object(_) => std::slice::from_ref(document),
+        _ => return false,
+    };
+    members.iter().filter_map(Value::as_object).any(|member| {
+        member.iter().any(|(name, method)| {
+            is_any_case_of(name, "method") && method.as_str().is_some_and(governed)
+        }) && envelope_case_varies(member)
+    })
+}
+
+/// [`has_case_variant_call`] for `tools/call`.
+pub fn has_case_variant_tool_call(document: &Value) -> bool {
+    has_case_variant_call(document, |method| method == TOOLS_CALL_METHOD)
 }
 
 /// Whether a parsed JSON-RPC member is a `tools/call`.

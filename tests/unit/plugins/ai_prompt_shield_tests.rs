@@ -5740,6 +5740,33 @@ async fn mcp_arguments_mode_refuses_duplicate_member_names() {
 }
 
 #[tokio::test]
+async fn mcp_arguments_mode_refuses_call_members_in_another_letter_case() {
+    let plugin = mcp_shield("reject");
+    for body in [
+        r#"{"jsonrpc":"2.0","id":5,"Method":"tools/call","params":{"name":"a","arguments":{}}}"#,
+        r#"{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"a","Arguments":{}}}"#,
+        r#"[{"jsonrpc":"2.0","id":5,"method":"tools/call","Params":{"name":"a"}}]"#,
+    ] {
+        let mut ctx = make_post_ctx_with_raw_body(body);
+        let mut headers = make_post_headers();
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+        assert_eq!(
+            shield_metadata(&ctx, "ai_shield_rejected"),
+            Some("ambiguous_json"),
+            "{body}"
+        );
+    }
+    // The names of the arguments belong to the tool.
+    let body = mcp_tool_call(6, json!({"Name": "x", "Method": "y"}));
+    let mut ctx = make_post_ctx(&body);
+    assert_continue(
+        plugin
+            .before_proxy(&mut ctx, &mut make_post_headers())
+            .await,
+    );
+}
+
+#[tokio::test]
 async fn mcp_arguments_mode_redacts_arguments_in_place() {
     let plugin = mcp_shield("redact");
     let body = mcp_tool_call(6, json!({"note": "mail alice@example.com", "count": 2}));
@@ -6835,6 +6862,65 @@ async fn content_and_all_modes_refuse_duplicate_member_names() {
         let mut headers = make_post_headers();
         assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     }
+}
+
+/// `content` mode reads exact member names, while some backends accept them in
+/// another letter case, so such a body is refused in both passes. `all` mode
+/// scans every string under whatever name it has.
+#[tokio::test]
+async fn content_mode_refuses_member_names_in_another_letter_case() {
+    let body = r#"{"model":"m","messages":[{"role":"user","Content":"hi"}]}"#;
+    let shield = |action: &str, mode: &str| {
+        AiPromptShield::new(&json!({
+            "action": action,
+            "scan_fields": mode,
+            "patterns": ["ssn"]
+        }))
+        .unwrap()
+    };
+    for action in ["reject", "redact"] {
+        let plugin = shield(action, "content");
+        let mut before = make_post_ctx_with_raw_body(body);
+        let mut last = make_post_ctx_with_raw_body(body);
+        let mut headers = make_post_headers();
+        let refused = plugin.before_proxy(&mut before, &mut headers).await;
+        assert!(
+            matches!(&refused, PluginResult::Reject { body, .. }
+                if body.contains("spells a member name in another letter case")),
+            "{refused:?}"
+        );
+        assert_reject(refused, Some(400));
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut last, &headers, body.as_bytes())
+                .await,
+            Some(400),
+        );
+        for ctx in [&before, &last] {
+            assert_eq!(
+                shield_metadata(ctx, "ai_shield_rejected"),
+                Some("ambiguous_json"),
+                "{action}"
+            );
+        }
+    }
+
+    let mut ctx = make_post_ctx_with_raw_body(body);
+    let mut headers = make_post_headers();
+    let warn = shield("warn", "content");
+    assert_continue(warn.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(
+        shield_metadata(&ctx, "ai_shield_warnings"),
+        Some("ambiguous_json")
+    );
+
+    let all = shield("reject", "all");
+    let mut ctx = make_post_ctx_with_raw_body(body);
+    assert_continue(all.before_proxy(&mut ctx, &mut headers).await);
+    let pii = body.replace("hi", "SSN 123-45-6789");
+    let mut ctx = make_post_ctx_with_raw_body(&pii);
+    assert_reject(all.before_proxy(&mut ctx, &mut headers).await, Some(400));
+    assert_eq!(shield_metadata(&ctx, "ai_shield_rejected"), Some("ssn"));
 }
 
 /// A deferred compressed body is first readable in the final hook, so the

@@ -103,6 +103,7 @@ use super::utils::ai_pii::{KeyedBodyHasher, PiiRedactor};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::byte_budget::{ByteBudget, ByteLease};
 use super::utils::grpc_method::{canonical_grpc_method, resolve_grpc_method_path};
+use super::utils::json_member_case::{flag_in_any_case, request_case_conflict};
 use super::utils::mcp_jsonrpc;
 use super::utils::metadata_redaction::{
     REDACTED_PLACEHOLDER, is_sensitive_header_name, metadata_value_is_redacted,
@@ -3838,7 +3839,14 @@ impl AiTranscriptAudit {
             && !scan_limited
             && parsed.is_none()
             && mcp_jsonrpc::may_carry_tool_call(body);
+        // A call with a member name in another letter case is one to some
+        // servers. It stays an MCP candidate, with an empty section when it has
+        // no exact spelling to describe.
+        let case_variant_tool_call = parsed
+            .as_ref()
+            .is_some_and(mcp_jsonrpc::has_case_variant_tool_call);
         let carries_tool_call = parsed.as_ref().is_some_and(mcp_jsonrpc::has_tool_call)
+            || case_variant_tool_call
             || bounded_mcp_scan
                 .as_ref()
                 .is_some_and(|scan| !matches!(scan, mcp_jsonrpc::RequestScan::NoToolCall))
@@ -3880,9 +3888,7 @@ impl AiTranscriptAudit {
             || unreadable_document
             || parsed
                 .as_ref()
-                .and_then(|json| json.get("stream"))
-                .and_then(Value::as_bool)
-                == Some(true);
+                .is_some_and(|json| flag_in_any_case(json, "stream"));
 
         // Every staged AI candidate is eligible for stream capture.
         // `forces_reqwest_dispatch` and `response_stream_inspector` apply the
@@ -3917,6 +3923,7 @@ impl AiTranscriptAudit {
                 .as_ref()
                 .filter(|_| is_mcp)
                 .and_then(|json| self.mcp_section(json, exportable))
+                .or_else(|| (is_mcp && case_variant_tool_call).then(|| empty_mcp_section(body)))
         };
         let mcp_retained_bytes = staged_mcp.as_ref().map_or(0, |mcp| mcp.retained_bytes);
         let mcp_arguments_bytes = staged_mcp.as_ref().map_or(0, |mcp| mcp.arguments_bytes);
@@ -4099,9 +4106,7 @@ impl AiTranscriptAudit {
             || unreadable_document
             || parsed
                 .as_ref()
-                .and_then(|json| json.get("stream"))
-                .and_then(Value::as_bool)
-                == Some(true)
+                .is_some_and(|json| flag_in_any_case(json, "stream"))
         {
             ctx.metadata
                 .insert(MD_STREAM_REQUEST.to_string(), "true".to_string());
@@ -8976,7 +8981,8 @@ fn cfg_streaming(obj: &Value, key: &str) -> Result<StreamingCapture, String> {
 /// qualifies; a generic weak marker qualifies only alongside a top-level
 /// `model` field, so ordinary JSON on a shared proxy is not misclassified. A
 /// batch envelope of complete requests and a completion request with text beside
-/// its prompt qualify too.
+/// its prompt qualify too, and so does a request that only some backends can
+/// read, because a member name is in another letter case.
 fn json_looks_like_ai_request(json: &Value) -> bool {
     const STRONG_MARKERS: &[&str] = &[
         "messages",
@@ -9001,6 +9007,7 @@ fn json_looks_like_ai_request(json: &Value) -> bool {
     (object.contains_key("model") && WEAK_MARKERS.iter().any(|field| object.contains_key(*field)))
         || is_request_batch(json)
         || has_prompt_side_text(json)
+        || request_case_conflict(json).is_some()
 }
 
 // ══════════════════════════════════════════════════════════════════════

@@ -128,6 +128,7 @@ use super::utils::ambient_cloud_credentials::{
 use super::utils::aws_sigv4;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
 use super::utils::byte_budget::BoundedJsonWriter;
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::openai_error::openai_error_body;
 use super::utils::plugin_secret_env::resolve_plugin_secret_env;
 use super::utils::response_body::{BoundedReadError, read_response_body_bounded};
@@ -2694,6 +2695,13 @@ fn validate_openai_request(
     let object = openai_body
         .as_object()
         .ok_or("ai_federation: request body must be a JSON object")?;
+    // The provider is chosen by the exact `model`, and unknown members are
+    // forwarded, so a provider that also accepts `Model` could serve another.
+    if request_case_conflict(openai_body).is_some() {
+        return Err(
+            "ai_federation: request spells a member name in another letter case".to_string(),
+        );
+    }
     if object
         .get("stream")
         .is_some_and(|value| !value.is_boolean())
@@ -8633,6 +8641,16 @@ impl Plugin for AiFederation {
                 "model_policy_violation",
             );
         };
+        if request_case_conflict(&final_body).is_some() {
+            return self.reject_claimed_stream(
+                ctx,
+                400,
+                "The final AI provider request body spells a member name in another letter case",
+                "invalid_request_error",
+                None,
+                "model_policy_violation",
+            );
+        }
         let final_model = match final_body.get("model") {
             Some(Value::String(model)) if !model.is_empty() => model.clone(),
             _ => {

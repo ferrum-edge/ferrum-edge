@@ -166,6 +166,7 @@ use super::utils::ai_message_shapes::{
     visit_json_strings, visit_prompt_side_texts, visit_rag_document,
 };
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
+use super::utils::json_member_case::request_case_conflict;
 use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc;
 use super::{Plugin, PluginResult, RequestContext};
@@ -240,6 +241,11 @@ const CONTENT_SCAN_FIELDS: &[&str] = &[
 fn is_system_prompt_scan_field(field: &str) -> bool {
     matches!(field, "system" | "preamble")
 }
+
+/// Why a body is refused as ambiguous. See
+/// [`AiPromptShield::handle_ambiguous_body`].
+const DUPLICATE_MEMBERS: &str = "has duplicate member names";
+const MEMBER_CASE_CONFLICT: &str = "spells a member name in another letter case";
 
 /// Every accepted top-level configuration property. Configuration is parsed
 /// manually from `serde_json::Value`, so this allow-list is the fail-closed
@@ -1519,17 +1525,32 @@ impl AiPromptShield {
         self.reject_uninspectable_body(ctx, reason)
     }
 
-    /// Refuse (or, in warn mode, record) a body whose member names are
-    /// duplicated, in every scan mode. `serde_json` keeps the LAST duplicate
-    /// while many upstream parsers keep the FIRST, so the shield would scan one
-    /// document and forward another: `{"content":"<PII>","content":"hi"}` is
+    /// Whether some backends read a member of `json` that this scan mode does
+    /// not, because its name is a known one in another letter case. In `all`
+    /// mode every string is scanned under whatever name it has.
+    fn has_case_conflict(&self, json: &Value) -> bool {
+        match self.scan_mode {
+            ScanMode::All => false,
+            ScanMode::Content => request_case_conflict(json).is_some(),
+            ScanMode::McpArguments => mcp_jsonrpc::has_case_variant_tool_call(json),
+        }
+    }
+
+    /// Refuse (or, in warn mode, record) a body that other parsers may read
+    /// differently: one whose member names are duplicated, in every scan mode,
+    /// or one that [`Self::has_case_conflict`] finds. `cause` completes the
+    /// sentence "the request body ...".
+    ///
+    /// `serde_json` keeps the LAST duplicate while many upstream parsers keep
+    /// the FIRST, so the shield would scan one document and forward another:
+    /// `{"content":"<PII>","content":"hi"}` is
     /// scanned as `hi` and delivered as the PII (GHSA-c78j-5w9p-cpq6,
     /// GHSA-49cr-v28q-9hgp). In `mcp_arguments` mode it decides which
     /// `params.arguments` a server executes. Reject and redact refuse rather
     /// than canonicalize: reject forwards the original bytes, and a redact
     /// rewrite that collapsed the duplicates would silently change the
     /// request.
-    fn handle_ambiguous_body(&self, ctx: &mut RequestContext) -> PluginResult {
+    fn handle_ambiguous_body(&self, ctx: &mut RequestContext, cause: &'static str) -> PluginResult {
         if self.action == ShieldAction::Warn {
             ctx.metadata.insert(
                 "ai_shield_warnings".to_string(),
@@ -1545,11 +1566,10 @@ impl AiPromptShield {
             status_code: 400,
             body: serde_json::json!({
                 "error": "Request body could not be inspected",
-                "message": if self.scan_mode == ScanMode::McpArguments {
-                    "Request blocked because the MCP request body has duplicate member names."
-                } else {
-                    "Request blocked because the JSON request body has duplicate member names."
-                }
+                "message": format!(
+                    "Request blocked because the {} request body {cause}.",
+                    if self.scan_mode == ScanMode::McpArguments { "MCP" } else { "JSON" }
+                )
             })
             .to_string(),
             headers: HashMap::new(),
@@ -2406,7 +2426,7 @@ impl Plugin for AiPromptShield {
         // mode (see `handle_ambiguous_body`). Screen the exact bytes before any
         // parse; ordinary malformed JSON keeps its own disposition below.
         if ctx.json_scan_memo.ambiguity_str(body).is_some() {
-            return self.handle_ambiguous_body(ctx);
+            return self.handle_ambiguous_body(ctx, DUPLICATE_MEMBERS);
         }
 
         // Detect PII and capture streaming intent from the same parsed JSON.
@@ -2419,6 +2439,9 @@ impl Plugin for AiPromptShield {
         // because `body` borrows from `ctx.metadata.get("request_body")`.
         let (detected, is_streaming_request, parsed) = match self.scan_mode {
             ScanMode::All | ScanMode::Content => match serde_json::from_str::<Value>(body) {
+                Ok(json) if self.has_case_conflict(&json) => {
+                    return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
+                }
                 Ok(json) => {
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     let detected = if self.scan_mode == ScanMode::All {
@@ -2451,6 +2474,9 @@ impl Plugin for AiPromptShield {
             // budget (GHSA-f2jp-59r9-fp64), and a lenient upstream parser
             // accepts what serde refuses.
             ScanMode::McpArguments => match serde_json::from_str::<Value>(body) {
+                Ok(json) if self.has_case_conflict(&json) => {
+                    return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
+                }
                 Ok(json) => {
                     let is_streaming = json.get("stream").and_then(|s| s.as_bool()) == Some(true);
                     (
@@ -2874,9 +2900,12 @@ impl Plugin for AiPromptShield {
         // unambiguous document (see the matching screen in `before_proxy`).
         // This is also the first screen a deferred compressed body gets.
         if ctx.json_scan_memo.ambiguity_str(body_text).is_some() {
-            return self.handle_ambiguous_body(ctx);
+            return self.handle_ambiguous_body(ctx, DUPLICATE_MEMBERS);
         }
         let json = match serde_json::from_str::<Value>(body_text) {
+            Ok(json) if self.has_case_conflict(&json) => {
+                return self.handle_ambiguous_body(ctx, MEMBER_CASE_CONFLICT);
+            }
             Ok(json) => json,
             Err(_) => {
                 if deferred {
