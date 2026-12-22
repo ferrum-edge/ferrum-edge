@@ -340,6 +340,14 @@ impl MeshMtlsSender {
         }
     }
 
+    /// The SPIFFE ID the peer proved in this connection's handshake (issue
+    /// #8094). `None` for an ungoverned sender (a Unix h2c carrier), which has
+    /// no peer certificate.
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.gate.verified_peer_spiffe_id()
+    }
+
     /// True once the wall clock is past the connection's credential deadline
     /// (see `credential_not_after`). One integer compare against the
     /// `unix_secs()` the checkout scan already read.
@@ -2349,12 +2357,14 @@ impl MeshMtlsConnectionPool {
                 // The verified peer leaf's `notAfter`, folded with the
                 // gateway's own and the CRL bound: past it the pool never
                 // hands this connection to a new request.
+                let peer_certs = tls_stream.get_ref().1.peer_certificates();
                 let credential_not_after = crate::proxy::hbone_pool::pooled_credential_not_after(
-                    tls_stream.get_ref().1.peer_certificates(),
+                    peer_certs,
                     gateway_not_after,
                     &crl_index,
                     dial_started_unix_secs,
                 );
+                let peer_spiffe_id = crate::proxy::hbone_pool::verified_peer_spiffe_id(peer_certs);
 
                 // The shared builder every H2 pool family uses: the DR stream
                 // cap this pool keys on bounds outbound streams from the first
@@ -2374,7 +2384,7 @@ impl MeshMtlsConnectionPool {
                 // Admit the established transport under the generation it was
                 // dialed with, BEFORE the driver is spawned and before the
                 // sender can be pooled or served (issue #3859).
-                let gate = MeshTransportGate::new();
+                let gate = MeshTransportGate::with_verified_peer(peer_spiffe_id);
                 let registration: Option<Arc<MeshTransportRegistration>> =
                     match (trust_registry.as_ref(), admission_ticket) {
                         (Some(registry), Some(ticket)) => Some(

@@ -138,6 +138,7 @@ advisories against 0.4.20 manually.
 | Lifecycle ID | Crate | Vendored ver. | Patch | Upstream issue / PR | Owner | Reason | Removal trigger | Docs |
 |---|---|---|---|---|---|---|---|---|
 | `sqlx-core-001-verify-ca-name-context` | `sqlx-core` | 0.9.1 | Exclusive configured root CA and provider-pinned verify-ca verifier (the rustls context-bearing hostname-error waiver this patch once carried is upstream in 0.9.1) | **Deliberate fork** — unfiled upstream | Ferrum Edge maintainers | Upstream UNIONS the configured CA with the bundled public roots, so a name-waived verify-ca would trust any public certificate for any name (#5534 review); the provider-less verify-ca verifier builder panics when both `ring` and `aws-lc-rs` are compiled in and no process default is installed | A compatible SQLx release treats a configured root CA as exclusive and builds the verify-ca verifier with the selected crypto provider while retaining chain and signature verification | [Patch and retirement plan](upstream-sqlx-patches/001-verify-ca-name-context/README.md) |
+| `sqlx-core-003-process-default-crypto-provider` | `sqlx-core` | 0.9.1 | `tls_rustls::connector()` uses `rustls::crypto::CryptoProvider::get_default()`, falls back to the feature-selected provider only when none is installed, and refuses a non-FIPS process default on a FIPS rustls build | **Deliberate fork** — unfiled upstream ([policy](#deliberate-fork-policy-and-sla)); SQLx declines a process-default lookup and adds explicit provider options instead ([transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553), merged, not yet released) | Ferrum Edge maintainers | Upstream builds `ring::default_provider()` / `aws_lc_rs::default_provider()` directly, bypassing Ferrum's pinned key-exchange group order (`X25519` first on ordinary builds, `secp256r1` first on `fips` builds) and CPU-selected record-layer cipher suites on PostgreSQL and MySQL TLS handshakes (#8098) | A compatible SQLx release ships transact-rs/sqlx#4553 and Ferrum passes its own `ClientConfig` through `AnyConnectOptions::rustls_config`; in any case before Ferrum moves to rustls 0.24, which deletes `CryptoProvider::get_default()` | [docs/upstream-sqlx-patches/003-…](upstream-sqlx-patches/003-process-default-crypto-provider/README.md) |
 | `reqwest-001-per-request-connect-timeout` | `reqwest` | 0.13.4 | Per-request `RequestBuilder::connect_timeout` | [seanmonstar/reqwest#3017](https://github.com/seanmonstar/reqwest/pull/3017) (OPEN) | Ferrum Edge maintainers | Pool keys exclude request-only connect/read timeouts, so sibling proxies can share one client; without per-request connect timeout the first proxy's timeout leaks to all | PR #3017 merges and ships in a release we consume | [docs/upstream-reqwest-patches/001-…](upstream-reqwest-patches/001-per-request-connect-timeout/README.md) |
 | `reqwest-002-selectable-rustls-provider` | `reqwest` | 0.13.4 | Selectable Ring/AWS-LC rustls fallback | **Deliberate fork** — unfiled upstream | Ferrum Edge maintainers | Library/test reqwest clients run before binary bootstrap; upstream's only built-in fallback hard-wires AWS-LC and cannot preserve Ferrum's mutually exclusive backend pair | Reqwest ships a provider-neutral selectable fallback, or the vendored crate is retired | [docs/upstream-reqwest-patches/002-…](upstream-reqwest-patches/002-selectable-rustls-provider/README.md) |
 | `reqwest-003-connection-admission-hook` | `reqwest` | 0.13.4 | `ClientBuilder::connection_admission` physical-connection admission hook | **Deliberate fork** — unfiled upstream | Ferrum Edge maintainers | DestinationRule `connectionPool.tcp.maxConnections` is a physical-connection ceiling; reqwest owns its socket pool and exposes no connection-lifetime hook, so no public API can admit a new socket and release on its close | Reqwest exposes a connection-lifecycle/admission hook (or a non-sealed connector connection type a `connector_layer` can wrap), or the vendored crate is retired | [docs/upstream-reqwest-patches/003-…](upstream-reqwest-patches/003-connection-admission-hook/README.md) |
@@ -213,7 +214,7 @@ README and inventory row must carry the same "reported privately to …" record)
 It has no public issue or PR to poll and carries no reaffirmation; it moves to
 `filed` once a public upstream PR exists. Every other row in the inventory table is
 marked **Deliberate fork** (`upstream.filing: deliberate_fork_unfiled` in the
-lifecycle JSON): sqlx-core 001, reqwest 002–004, h3 002–004, both h3-quinn
+lifecycle JSON): sqlx-core 001 and 003, reqwest 002–004, h3 002–004, both h3-quinn
 patches, the tungstenite / tokio-tungstenite extensions other than lossless
 takeover (tungstenite 002–006, tokio-tungstenite 004), dimpl 001–002, Hyper 002–010,
 h2 003–004, and hyper-util 001–002 (001 has upstream issue
@@ -502,6 +503,18 @@ of the vendor copy and must keep passing after retirement:
   `tests/unit/config/env_config_tests.rs`. Upstream ADDS the configured CA to
   the bundled public roots, which combined with the `verify-ca` hostname waiver
   accepts any publicly-trusted certificate for any name.
+- PostgreSQL and MySQL TLS inherit Ferrum's process-default rustls
+  `CryptoProvider` (patch sqlx-core 003, issue #8098) — the vendored sqlx-core
+  regressions
+  (`net::tls::tls_rustls::tests::connector_prefers_installed_process_default_provider`,
+  `net::tls::tls_rustls::tests::connector_falls_back_to_feature_provider_when_no_default_is_installed`,
+  `net::tls::tls_rustls::tests::connector_errors_without_panicking_when_installed_provider_has_no_suites`,
+  run by the same `--lib tls_rustls::tests` command above) plus
+  `tests/unit/tls/fips_kx_group_order_tests.rs`
+  (`sqlx_postgres_and_mysql_tls_use_process_default_provider_order`,
+  `sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run`, and
+  the `fips`-only `fips_sqlx_tls_refuses_non_fips_process_default_provider`),
+  run on both ordinary CI and the hosted **FIPS Build & Test** lane.
 - Native REAL/DOUBLE typed-NULL parameter types through SQLx Any (retired
   patch sqlx-core 002; upstream since SQLx 0.9.1, the test now guards upstream
   behavior) — `tests/integration/admin_conditional_write_tests.rs`
