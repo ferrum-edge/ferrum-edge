@@ -115,6 +115,23 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -337,6 +354,29 @@ carry large or `zstd`-coded uploads (`mcp_tool_calls.endpoint_path` narrows
 inspect, set `fail_on_uninspectable_body: false` on `ai_request_guard` or
 `ai_semantic_firewall` (the request is then not inspected).
 
+### `graphql` accepts only a UTF-8 JSON body
+
+**Behavior change.** On a route with the `graphql` plugin, these `POST` requests
+now get HTTP 400 with a GraphQL-style error:
+
+- a URL query that names `query`, `operationName`, `variables` or `extensions`,
+  in any ASCII case or percent-encoding, including a bracketed form such as
+  `variables[id]`. Servers disagree on whether the URL or the body wins, so the
+  body alone does not say which operation runs. A parameter name with a broken
+  percent-encoding is refused too;
+- a `Content-Type` other than `application/json` or a `+json` type. The plugin
+  used to accept any value that contained `json`, such as `text/json` or
+  `application/x-json`;
+- `application/json` with a charset other than UTF-8.
+
+The checks also apply after `request_transformer` and other plugins have changed
+the request, so a rule that adds one of these query parameters or rewrites
+`Content-Type` on such a route makes every request fail.
+
+**What to do.** Send the whole GraphQL request in the body with
+`Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
+are unaffected.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -382,6 +422,12 @@ a previous order for that certificate) and skips the rest, for example
 certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
+
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
 
 ### Consistent hashing honours target weights (#8058)
 
@@ -471,6 +517,41 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### A TLS policy that DTLS cannot use stops startup (#8097)
+
+**Breaking.** The DTLS stack signs with ECDSA certificates only and has no
+post-quantum group, so some `FERRUM_TLS_*` policies leave DTLS with nothing to
+negotiate. The documentation already called that a startup failure, but 1.1.1
+started anyway: a DTLS listener was never opened (one warning, and a
+`frontend_dtls_build_failed` entry in `/overload`), and a proxy with a `dtls`
+backend opened its listener and then failed every session.
+
+**Who is affected.** A deployment that uses DTLS, and either
+
+- enables TLS 1.2 while every TLS 1.2 suite in `FERRUM_TLS_CIPHER_SUITES` is
+  `ECDHE-RSA-*`, or
+- has no suite in `FERRUM_TLS_CIPHER_SUITES` for any enabled version.
+
+The defaults are not affected. Whether DTLS is in use is decided like this:
+
+| DTLS use | What happens now |
+|----------|------------------|
+| `FERRUM_DTLS_CERT_PATH` and `FERRUM_DTLS_KEY_PATH` are both set, with or without a DTLS proxy | `file`, `database`, `dp` and `mesh` refuse to start with ``Invalid TLS policy for DTLS`` |
+| A `udp` proxy has a `dtls` backend | `file`, `database` and `mesh` refuse to start. A `dp` logs the failure and does not open that listener. A config reload reports `backend_tls_invalid` for it |
+
+**How to check before upgrading.** Run the new binary's `ferrum-edge validate`
+with the production settings. It covers the certificate case in every mode, and
+the backend case for a file-mode config. For `database` and `dp` with `dtls`
+backends, compare `FERRUM_TLS_CIPHER_SUITES` with the two conditions above.
+
+**How to fix.** Add the matching `ECDHE-ECDSA-*` suite, set
+`FERRUM_TLS_MIN_VERSION=1.3` with a TLS 1.3 suite in the list, or unset the DTLS
+certificate if nothing uses it. See
+[DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+
+The same check covers the new opt-in group: a list with only `X25519MLKEM768`
+is refused where DTLS is in use.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -492,7 +573,8 @@ path in the same namespace: the older route (oldest `creationTimestamp`, then
 reported `Conflicted=True` for that claim only. A route that served a
 hostnamed port alone in 1.1.1 can therefore lose that path to an older
 hostless route on the same Gateway, and a GRPCRoute on such a listener can
-lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule), as
+long as that HTTPRoute still serves something on the listener (#8091). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
@@ -663,6 +745,17 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
+
+`metadata.grpc_message` of a buffered response translated by the `grpc_web`
+plugin is now the `grpc-message` of the trailer frame the client receives,
+recorded together with `metadata.grpc_status`. Before, it was absent or held an
+earlier message that did not belong to that status.
+
+**Operator action:** none, unless backend `grpc-message` text must not reach
+your log sinks. In that case drop the `grpc_message` metadata key in the log
+pipeline.
+
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
 The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
@@ -698,6 +791,30 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### Sidecar admin and probe listeners serve both address families
+
+Inbound capture leaves out the ports the sidecar itself answers on: the
+application-probe port (15020), and the admin port (9000) when the opt-in
+metrics scrape is on. The sidecar now owns those ports in every address family
+that is left out:
+
+- `FERRUM_ADMIN_BIND_ADDRESS=::` in a mesh Sidecar accepts IPv4 and IPv6 even
+  where the pod sets `net.ipv6.bindv6only=1`. Before, that sysctl limited it to
+  IPv6. Other modes and topologies still follow the sysctl.
+- The application-probe listener falls back to `0.0.0.0` only on a host without
+  IPv6. When another socket holds the port in one address family, the sidecar
+  now stops with the bind error; before, it served IPv4 only.
+- Builds from `main` that already had the scrape setting: port 9000 is left out
+  of `iptables` or `ip6tables` only for the families of the allowed ranges. A
+  scrape over a family with no listed range was never admitted, so no scrape
+  configuration changes.
+
+**Operator action:** if a manually configured Sidecar relied on
+`net.ipv6.bindv6only=1` to keep admin off IPv4, bind a specific IPv6 address or
+set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
+the application container that binds it to another port. Re-create injected pods
+to apply the new capture rules.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -778,8 +895,12 @@ routes a data plane would refuse, instead of publishing them:
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
   port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
   TLSRoute on one port (a refused route reports `Accepted=False`).
-- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
-  but opens nothing there: `Programmed=False` / `Conflicted`.
+- Of two TCPRoutes on one listen port of a serving namespace, the newer one
+  stays attached but opens nothing there: `Programmed=False` / `Conflicted`.
+  This applies to one TCP Gateway listener and to listeners of two Gateways that
+  declare the same port, and the newer route's listeners on other ports keep
+  serving (#8085). Two UDPRoutes on one Gateway listener were already
+  arbitrated this way; two on one port of different Gateways now are too.
 - A TCPRoute with more than one rule on a Gateway listener is refused with
   `Accepted=False` / `UnsupportedValue`.
 
@@ -836,7 +957,11 @@ validation:
   refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
   GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
-  those ports.
+  those ports. A refused route no longer keeps other routes off a host and
+  path, so refusing one can uncover another. The controller follows that for
+  five rounds in one reconcile. In the fifth it decides everything that is
+  left: claims that conflicted with a route refused there stay withdrawn, with
+  `Conflicted=True`, until the refused route is fixed or removed.
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

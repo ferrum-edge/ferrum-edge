@@ -4919,6 +4919,17 @@ impl RequestContext {
         crate::plugins::mesh::telemetry_facts::apply_gateway_destination_overlay(shadow, tags);
     }
 
+    /// Record the verified peer of the connection that carried this request as
+    /// its destination principal, for a mesh target that declares none (issue
+    /// #8094). Shares the connection's string; allocates nothing for it.
+    pub(crate) fn record_mesh_gateway_destination_principal(&mut self, principal: &Arc<str>) {
+        let shadow = self.mesh_labels.get_or_insert_with(Default::default);
+        shadow.set_arc(
+            crate::plugins::mesh::telemetry_facts::MeshLabel::DestinationPrincipal,
+            principal,
+        );
+    }
+
     /// Attach the frontend's diagnostic-reference slot (issue #5767).
     pub(crate) fn set_diagnostic_slot(
         &mut self,
