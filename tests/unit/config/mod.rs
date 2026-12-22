@@ -47,6 +47,7 @@ mod istio_request_auth_output_claims_tests;
 mod istio_virtual_service_cross_namespace_tests;
 mod istio_virtual_service_id_collision_tests;
 mod jwt_secret_separation_tests;
+mod k8s_contained_reference_grant_tests;
 mod k8s_gateway_hostless_route_listener_tests;
 mod k8s_gateway_listener_overlay_tests;
 mod k8s_gateway_route_listener_fallback_tests;

@@ -1126,7 +1126,7 @@ fn sanitize_endpoint_for_logging(endpoint: &str) -> String {
 /// SSRF defense for federation endpoints. An IP-literal host in the
 /// gateway's dangerous-range baseline
 /// ([`crate::config::is_always_blocked_range`]: cloud metadata
-/// hosts such as `169.254.169.254`, `100.100.100.200` and `fd00:ec2::254`,
+/// hosts such as `169.254.169.254`, `100.100.100.200` and `fd20:ce::254`,
 /// link-local, multicast, unspecified / "this host", and limited broadcast,
 /// including their IPv4-mapped, IPv4-compatible and NAT64 encodings) is
 /// rejected, so a compromised control plane cannot pivot the poller into
@@ -2145,6 +2145,9 @@ mod tests {
         for endpoint in [
             // AWS EC2 IPv6 instance metadata (ULA, not link-local).
             "https://[fd00:ec2::254]/bundle",
+            // Google Cloud and Oracle Cloud IPv6 instance metadata.
+            "https://[fd20:ce::254]/bundle",
+            "https://[fd00:c1::a9fe:a9fe]/bundle",
             // Alibaba Cloud / ENS instance metadata (CGNAT, not link-local).
             "https://100.100.100.200/bundle",
             "https://[::ffff:100.100.100.200]/bundle",

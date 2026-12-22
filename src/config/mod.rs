@@ -79,5 +79,5 @@ pub use env_config::{
     EnvConfig, OperatingMode, check_backend_ip_allowed,
 };
 #[allow(unused_imports)] // Used by unit tests
-pub use env_config::{is_always_blocked_range, is_private_ip};
+pub use env_config::{is_always_blocked_range, is_cloud_metadata_host, is_private_ip};
 pub use pool_config::PoolConfig;

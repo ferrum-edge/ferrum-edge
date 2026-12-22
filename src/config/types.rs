@@ -4130,6 +4130,16 @@ pub struct GatewayConfig {
     /// controller. Nothing on the request path reads it.
     #[serde(skip)]
     pub k8s_mesh_overlay: K8sMeshOverlay,
+    /// The Gateway API `ReferenceGrant`s of a Kubernetes translation, and the
+    /// generated resources that depend on one.
+    ///
+    /// Only a translation carries a record, including the one the control
+    /// plane keeps as its last accepted Kubernetes overlay: a namespace held
+    /// on that overlay has the grants behind its resources checked again. It
+    /// is never composed into the served configuration, filtered to a
+    /// namespace, or sent to a data plane.
+    #[serde(skip)]
+    pub k8s_granted_references: crate::config_sources::k8s::K8sGrantedReferences,
     /// Process-local MMDB validation generation ID committed for this candidate
     /// config, if any. Lets rejection / no-op / topology-fence cleanup discard
     /// only *this* candidate's unclaimed handoff without disturbing a newer

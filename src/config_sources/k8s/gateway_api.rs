@@ -56,8 +56,8 @@ pub(super) use dispatch_budget::{
 
 // Use an absolute DNS name (trailing dot) so resolvers must query this exact
 // label and cannot append search domains from resolv.conf.
-const ZERO_WEIGHT_BACKEND_HOST: &str = "ferrum-zero-weight.invalid.";
-const ZERO_WEIGHT_BACKEND_PORT: u16 = 65535;
+pub(super) const ZERO_WEIGHT_BACKEND_HOST: &str = "ferrum-zero-weight.invalid.";
+pub(super) const ZERO_WEIGHT_BACKEND_PORT: u16 = 65535;
 const GATEWAY_API_DISPATCH_PRECEDENCE_KEY: &str = "_ferrum_gateway_api_precedence";
 const GATEWAY_API_REDIRECT_REPLACE_PREFIX_MATCH_KEY: &str =
     "_ferrum_gateway_api_replace_prefix_match";
@@ -2319,6 +2319,12 @@ pub(crate) fn finalize_frontend_tls_certificates(acc: &mut K8sAccumulator) {
                     )
                 }
             };
+            acc.granted_references.record_listener_certificate(
+                &listener.key,
+                &namespace,
+                &owner,
+                cert_path,
+            );
             sources.push(FrontendTlsCertificateSource {
                 namespace,
                 gateway: owner,
@@ -4305,6 +4311,11 @@ fn upsert_http_route_resources(
             continue;
         }
         if let Some(merged_into) = merge_http_route_proxy(acc, &proxy, &route_plugins, route_kind) {
+            // A merged claim that has a default backend replaces the proxy's.
+            if contribution.has_default {
+                acc.gateway_api_route_proxy_default_owners
+                    .insert(merged_into.clone(), route_key.clone());
+            }
             // The claim materializes through the proxy it collapsed into, so
             // credit that proxy: withdrawing the survivor must take the merged
             // claim's status down with it.
@@ -4632,14 +4643,33 @@ fn append_dispatch_rules(plugin: &mut PluginConfig, rules: Vec<Value>) {
     }
 }
 
-pub(super) fn finalize_dispatch_plugin_precedence(plugins: &mut [PluginConfig]) {
+/// Put the rules of every `mesh_route_dispatch` plugin in their final order.
+pub(super) fn sort_dispatch_plugins(plugins: &mut [PluginConfig]) {
     for plugin in plugins {
-        if plugin.plugin_name != "mesh_route_dispatch" {
-            continue;
+        if plugin.plugin_name == "mesh_route_dispatch" {
+            sort_dispatch_rules(plugin);
         }
-        sort_dispatch_rules(plugin);
-        strip_dispatch_rule_precedence(plugin);
     }
+}
+
+/// Remove the ordering metadata from every `mesh_route_dispatch` rule. Call
+/// after [`sort_dispatch_plugins`].
+pub(super) fn strip_dispatch_plugin_precedence(plugins: &mut [PluginConfig]) {
+    for plugin in plugins {
+        if plugin.plugin_name == "mesh_route_dispatch" {
+            strip_dispatch_rule_precedence(plugin);
+        }
+    }
+}
+
+/// `(namespace, name)` of the route a dispatch rule was translated from, while
+/// the rule still carries its ordering metadata.
+pub(super) fn dispatch_rule_source_route(rule: &Value) -> Option<(&str, &str)> {
+    let metadata = rule.get(GATEWAY_API_DISPATCH_PRECEDENCE_KEY)?;
+    Some((
+        metadata.get("namespace")?.as_str()?,
+        metadata.get("name")?.as_str()?,
+    ))
 }
 
 pub(super) fn dispatch_rule_internal_metadata_present(plugins: &[PluginConfig]) -> bool {
@@ -9364,6 +9394,11 @@ fn gateway_match_path_prefix(match_entry: &Value) -> Option<&str> {
     Some(path.get("value").and_then(Value::as_str).unwrap_or("/"))
 }
 
+/// The action of a rule none of whose backends a `ReferenceGrant` permits.
+pub(super) fn backend_ref_not_permitted_fault() -> Value {
+    backend_ref_fault_value_with_percentage(BackendRefFaultReason::RefNotPermitted, 100.0)
+}
+
 fn backend_ref_fault_value_with_percentage(
     reason: BackendRefFaultReason,
     percentage: f64,
@@ -9644,6 +9679,15 @@ fn route_backends(
                 ),
             )
         })?;
+        acc.record_granted_backends(
+            object,
+            backend_kind,
+            &backend_namespace,
+            backend_name,
+            endpoint_backends
+                .iter()
+                .map(|backend| (backend.host.as_str(), backend.port)),
+        );
         if pin_session_endpoints
             && backend_kind == super::backend_ref::BackendKind::Service
             && endpoint_backends
@@ -10638,15 +10682,23 @@ fn l4_rule_backends(
             })?
         }
     };
+    let host = super::backend_ref::backend_dns_name(
+        backend_kind,
+        backend_name,
+        &backend_namespace,
+        &acc.options.cluster_domain,
+    );
+    acc.record_granted_backends(
+        object,
+        backend_kind,
+        &backend_namespace,
+        backend_name,
+        [(host.as_str(), backend_port)],
+    );
     Ok(Some(L4RuleBackends {
         fallback_listen_port: backend_port,
         backends: vec![RouteBackend {
-            host: super::backend_ref::backend_dns_name(
-                backend_kind,
-                backend_name,
-                &backend_namespace,
-                &acc.options.cluster_domain,
-            ),
+            host,
             port: backend_port,
             weight: 1,
             service_namespace: None,
@@ -10747,7 +10799,7 @@ fn udp_rule_backends(
         // `classify_backend_kind_for_route`: UDPRoute rejects ServiceImport
         // (and every other non-Service kind) as InvalidKind before any
         // ReferenceGrant can authorize it, matching `ResolvedRefs` status.
-        let (_, backend_namespace) =
+        let (backend_kind, backend_namespace) =
             checked_backend_namespace(object, backend_ref, acc, object.kind.as_str())?;
         if weight == 0 {
             skipped_zero += 1;
@@ -10765,12 +10817,20 @@ fn udp_rule_backends(
             || (acc.service_exists(&backend_namespace, backend_name)
                 && acc.service_port_exists(&backend_namespace, backend_name, backend_port));
         if serviceable {
+            let host = service_dns_name(
+                backend_name,
+                &backend_namespace,
+                &acc.options.cluster_domain,
+            );
+            acc.record_granted_backends(
+                object,
+                backend_kind,
+                &backend_namespace,
+                backend_name,
+                [(host.as_str(), backend_port)],
+            );
             backends.push(RouteBackend {
-                host: service_dns_name(
-                    backend_name,
-                    &backend_namespace,
-                    &acc.options.cluster_domain,
-                ),
+                host,
                 port: backend_port,
                 weight,
                 service_namespace: Some(backend_namespace.clone()),

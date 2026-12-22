@@ -383,6 +383,12 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
@@ -425,6 +431,22 @@ affinity for unequal-weight upstreams, expect one remap at the upgrade, or
 set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
+
+### More metadata addresses are refused as backends by default
+
+**Who is affected:** a gateway that uses `168.63.129.16` (Azure), or one of the
+IPv6 metadata or credential hosts of Google Cloud, Oracle Cloud, Scaleway,
+Akamai or the EKS Pod Identity Agent, as a backend. One example is a UDP or TCP
+proxy that forwards DNS to `168.63.129.16`.
+
+**What changes on upgrade:** `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` (on by
+default) refuses these exact addresses, as it already refused the AWS and
+Alibaba Cloud ones. `FERRUM_BACKEND_ALLOW_IPS=public` treats `168.63.129.16` as
+private. Neighbouring addresses are not affected. The list is in
+[Backend Egress / SSRF Protection](configuration.md#backend-egress--ssrf-protection).
+
+**How to prepare:** if you need such a backend, add its exact address to
+`FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
 ### Configured regular expressions have size limits
 
@@ -657,6 +679,25 @@ own enabled header-only `response_transformer` (it replaces the global
 instance there), or move the download paths to a proxy that does not carry the body
 rules. Header-only
 `response_transformer` instances are not affected.
+
+### mTLS listeners do a full handshake on every connection
+
+A listener that verifies client certificates no longer resumes TLS sessions. A
+resumed session restores the client certificate without running the certificate
+checks. Every new connection is now a full handshake that runs all of them,
+including the certificate's validity period, so a client whose certificate has
+expired is refused when it reconnects. Listeners with a CRL, frontend TLS live
+reload or a SPIFFE verifier already worked this way.
+
+**Who is affected.** Frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3,
+admin HTTPS, control-plane gRPC and mesh inbound listeners that have a client CA
+configured. Listeners without client certificates keep resuming sessions.
+
+**Operator action:** renew client certificates before they expire. If mTLS
+clients open many short connections, let them keep connections open (HTTP
+keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
+handshake. See
+[Session Resumption](frontend_tls.md#session-resumption).
 
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 

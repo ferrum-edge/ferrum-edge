@@ -2362,8 +2362,7 @@ async fn stage_frontend_tls_snapshot(
             // Bound only under the same opt-in that can arm the scope. Without
             // `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED` no operator client-trust
             // generation is ever published, so the wrapper would only strip this
-            // listener's CertificateRequest CA-name hints and its TLS 1.3
-            // resumption for nothing.
+            // listener's CertificateRequest CA-name hints for nothing.
             let handshake_scope = proxy_state
                 .env_config
                 .frontend_tls_live_reload_enabled
@@ -4396,7 +4395,6 @@ mod tests {
             client_trust: crate::tls::AcceptedClientTrust {
                 verifier: None,
                 material: crate::tls::ClientTrustMaterial::from_test_digest([marker; 32]),
-                crls_enforced: false,
             },
         })
     }
@@ -5356,6 +5354,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
@@ -5406,6 +5405,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
@@ -5448,6 +5448,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
