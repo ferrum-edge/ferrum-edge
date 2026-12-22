@@ -53,19 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **Long VirtualService, TCPRoute, TLSRoute and UDPRoute names get bounded
-  ids.** The translator joined a route's namespace and name into the ids of the
-  proxies, upstreams and plugin configs it generates without checking their
-  length, so a long name could give an id above the 254-character limit. Such an
-  id now keeps its readable start and ends in a digest of the full identity, and
-  names that differ only in the part that was cut keep separate ids. The
-  per-destination upstreams a mesh data plane derives from a weighted split
-  follow the same rule. An id that fits is unchanged, with one exception: a
-  VirtualService `http[]` proxy id of 235 to 254 characters changes once on
-  upgrade, because it now leaves room for the ids of its plugin configs. The
-  per-object check also covers ids: an object with an invalid generated id
-  reports it in its own status.
-
+- **DTLS sessions keep going when a record cannot be used.** A record that is
+  malformed, repeated, plaintext after the handshake, or larger than the session's
+  output buffer is now dropped, and only decrypted application data is relayed.
+  Extension lists that are over-full, malformed or repeated are refused with an
+  error, and a client that offers key shares for more than two of the supported
+  groups can connect. With `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` and
+  `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` set very low, the output buffer is now at
+  least 2,048 bytes, so that handshake datagrams fit. The changes are patch 003 of
+  the vendored `dimpl` copy.
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the
@@ -91,6 +87,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   translations of the snapshot to one reconcile, however many routes there are.
   Gateway API routes that cannot be translated at all are now collected in a
   single pass. See the [upgrade guide](docs/upgrade_guide.md).
+
+
+- **ServiceWaypoint: `connect-udp` tunnels reach NodeWaypoint-enrolled pods, and live relays
+  follow the pod's NodeWaypoint (#8087, #8086).** The datagram relay opened a UDP socket
+  straight to the pod, so the CONNECT was answered `200` while the node-agent's direct-pod
+  guard dropped every datagram. It now opens a datagram tunnel to the pod's NodeWaypoint with
+  the byte-stream relay's rules: the NodeWaypoint's SPIFFE ID is pinned, the caller the
+  waypoint authorized is asserted as the source, a hop that cannot be opened is `504` or
+  `502`, disagreeing mesh records are `403`, and nothing falls back to a direct dial. The
+  admission fence also remembers the NodeWaypoint a live relay was opened through and ends
+  the relay (`relay_destination`) when a new configuration moves that NodeWaypoint, changes
+  its SPIFFE ID, enrolls or withdraws the pod, or when the gateway loses its mesh identity;
+  such relays used to keep running over the old path until they closed on their own.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -791,8 +800,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
   address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
   original client is asserted as the source. There is no direct-dial fallback, and the
-  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
-  remains unsupported.
+  direct-pod guard is unchanged. `connect-udp` tunnels take the same path (#8087).
 
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
@@ -1177,6 +1185,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget). Only a request racing that close gets the `421`. No request is
   admitted under the old class after the retirement; only the documented
   client outcome changed.
+
+- **Long VirtualService, TCPRoute, TLSRoute and UDPRoute names get bounded
+  ids.** The translator joined a route's namespace and name into the ids of the
+  proxies, upstreams and plugin configs it generates without checking their
+  length, so a long name could give an id above the 254-character limit. Such an
+  id now keeps its readable start and ends in a digest of the full identity, and
+  names that differ only in the part that was cut keep separate ids. The
+  per-destination upstreams a mesh data plane derives from a weighted split
+  follow the same rule. An id that fits is unchanged, with one exception: a
+  VirtualService `http[]` proxy id of 235 to 254 characters changes once on
+  upgrade, because it now leaves room for the ids of its plugin configs. The
+  per-object check also covers ids: an object with an invalid generated id
+  reports it in its own status.
 
 - **A request has one `Content-Type` and one `Content-Encoding` spelling, for
   plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can

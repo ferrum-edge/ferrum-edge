@@ -17250,6 +17250,12 @@ pub mod _test_support {
         crate::dtls::dtls_packet_error_is_droppable_for_test(error)
     }
 
+    /// The per-session DTLS output buffer for one pair of
+    /// `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` / `FERRUM_DTLS_RECORD_OVERHEAD_BYTES`.
+    pub fn dtls_output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+        crate::dtls::output_buf_size_for_test(max_plaintext, record_overhead)
+    }
+
     /// External regression coverage for issue #2959 (DTLS demux identity-aware
     /// session removal). See
     /// [`crate::dtls::dtls_stale_session_removal_preserves_newer_generation_for_test`].
