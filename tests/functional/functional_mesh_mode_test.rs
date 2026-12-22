@@ -15865,7 +15865,7 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
 
     // An application inside the pod, listening on both address families.
     let app = run_in_live_netns(veth.pod.pid(), || {
-        std::net::TcpListener::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))
+        std::net::TcpListener::bind_test((std::net::Ipv6Addr::UNSPECIFIED, 0))
             .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
             .map_err(|error| format!("bind the pod application: {error}"))
     })
