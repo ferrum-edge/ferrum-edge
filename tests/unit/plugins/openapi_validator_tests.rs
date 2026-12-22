@@ -6745,8 +6745,8 @@ async fn explode_false_arrays_require_one_serialized_property_occurrence() {
 
 #[tokio::test]
 async fn multipart_chooses_earliest_header_body_separator_over_later_crlf() {
-    // Hostile case from #3015: LF-LF terminates headers first; a later CRLF-CRLF
-    // in the body must not reclassify body bytes as part headers.
+    // Hostile case from #3015: LF-LF could end the headers for some parsers; a
+    // later CRLF-CRLF must not reclassify body bytes as part headers.
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
             "method": "POST",
@@ -6782,19 +6782,24 @@ async fn multipart_chooses_earliest_header_body_separator_over_later_crlf() {
         "body prefix must remain body bytes, not reclassified headers: {err}"
     );
 
-    // Valid LF-only and CRLF-only parts still accept.
-    for body in [
-        &b"--b\nContent-Disposition: form-data; name=\"payload\"\n\nsafe\n--b--\n"[..],
-        &b"--b\r\nContent-Disposition: form-data; name=\"payload\"\r\n\r\nsafe\r\n--b--\r\n"[..],
-    ] {
-        let mut ctx = post_ctx("/payload");
-        ctx.headers = headers.clone();
-        assert_continue(
-            plugin
-                .on_final_request_body_with_context(&mut ctx, &headers, body)
-                .await,
-        );
-    }
+    // Only the CRLF form is accepted; parsers disagree on the LF one.
+    let lf = b"--b\nContent-Disposition: form-data; name=\"payload\"\n\nsafe\n--b--\n";
+    let mut ctx = post_ctx("/payload");
+    ctx.headers = headers.clone();
+    assert_reject(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, lf)
+            .await,
+        Some(400),
+    );
+    let crlf = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\r\n\r\nsafe\r\n--b--\r\n";
+    let mut ctx = post_ctx("/payload");
+    ctx.headers = headers.clone();
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, crlf)
+            .await,
+    );
 }
 
 #[tokio::test]
@@ -7307,9 +7312,8 @@ async fn non_overlapping_exploded_objects_convert_one_wire_key_to_one_property()
 #[tokio::test]
 async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
     // Residual of #3015: a header block that ends with an LF line followed by a
-    // CRLF blank line (`...name"\n\r\n...`) matches neither `\n\n` nor
-    // `\r\n\r\n`. Recognizing only those two patterns lets a later `\r\n\r\n`
-    // win, promoting the intervening `X-Reclassified` line into part headers.
+    // CRLF blank line (`...name"\n\r\n...`). A later `\r\n\r\n` must not win and
+    // promote the intervening `X-Reclassified` line into part headers.
     let plugin = OpenapiValidator::new(&json!({
         "operations": [{
             "method": "POST",
@@ -7331,9 +7335,8 @@ async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
     .unwrap();
     let headers = content_type_headers("multipart/form-data; boundary=b");
 
-    // The mixed `\n\r\n` blank line must be the header/body separator, so the
-    // `X-Reclassified` line stays body bytes and the const check sees the whole
-    // smuggled prefix rather than a bare "safe".
+    // With the mixed `\n\r\n` blank line the `X-Reclassified` line may be body
+    // bytes, so the part must not validate as a bare "safe".
     let body = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\n\r\nX-Reclassified: attacker-controlled\r\n\r\nsafe\r\n--b--\r\n";
     let mut ctx = post_ctx("/payload");
     ctx.headers = headers.clone();
@@ -7349,15 +7352,16 @@ async fn multipart_earliest_separator_rejects_mixed_lf_crlf_blank_line() {
         "body prefix must remain body bytes, not reclassified headers: {err}"
     );
 
-    // A part that legitimately uses the mixed `\n\r\n` blank line as its sole
-    // header/body separator still parses, with the body consumed correctly.
+    // A part whose only blank line is the mixed one has no separator that every
+    // parser recognizes, so it is refused as well.
     let body = b"--b\r\nContent-Disposition: form-data; name=\"payload\"\n\r\nsafe\r\n--b--\r\n";
     let mut ctx = post_ctx("/payload");
     ctx.headers = headers.clone();
-    assert_continue(
+    assert_reject(
         plugin
             .on_final_request_body_with_context(&mut ctx, &headers, body)
             .await,
+        Some(400),
     );
 }
 
