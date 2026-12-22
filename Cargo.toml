@@ -235,7 +235,11 @@ futures-util = "0.3"
 # default features (`log`, `platform-verifier`, `runtime-tokio`, `bloom`) are
 # re-enabled explicitly; the provider arm comes from `crypto-ring` / `fips`.
 quinn = { version = "0.11.9", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
-h3 = "0.0.9"
+# The feature only makes more of the same h3 code public. The backend pool needs
+# `ConnectionState::is_closing`, the one way to learn that a peer sent GOAWAY
+# before a request is tried on the connection. h3 is vendored, so the feature's
+# API is pinned with it.
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.12"
 
 # Time/date (timestamps use `time` through `src/time_compat.rs`; issue #7419)
@@ -746,6 +750,8 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # off: non-WebRTC DTLS servers reject or drop an unsolicited `use_srtp` offer
 # (issue #7646). See
 # `docs/upstream-dimpl-patches/002-optional-use-srtp-offer/README.md`.
+# Patch 003 drops records the engine cannot use and keeps the session going. See
+# `docs/upstream-dimpl-patches/003-record-handling/README.md`.
 #
 # We also carry a vendored copy of h3-quinn 0.0.12 whose `RecvStream` owns its
 # `quinn::RecvStream` inline instead of moving it into a `ReusableBoxFuture` for

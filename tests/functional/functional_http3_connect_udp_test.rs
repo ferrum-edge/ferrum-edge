@@ -15,6 +15,10 @@
 //!   sibling is directly dialable: the requested member is still refused.
 //!   Reserved `mesh.*` tags enter through trusted projection (the same
 //!   boundary mesh materialization uses), not operator file YAML
+//! - a route pinned to one `upstream_subset` refusing the targets of the
+//!   others, and its live tunnel ending when a reload moves the target out of
+//!   the subset or pins the route to another one, but not on an unrelated
+//!   reload
 //! - an open backend circuit breaker not governing a tunnel that dials no
 //!   HTTP backend
 //! - malformed URI-template expansions
@@ -178,6 +182,125 @@ consumers: []
 plugin_configs: []
 "#
     )
+}
+
+/// A MASQUE route pinned to subset `route_subset` of a two-target upstream.
+///
+/// `targets` pairs each live UDP port with the subset it is labelled into.
+/// `extra_listen_path` adds a second route on subset `internal`, which a test
+/// uses to observe that a reload has been published.
+fn masque_subset_config(
+    route_subset: &str,
+    targets: [(u16, &str); 2],
+    extra_listen_path: Option<&str>,
+) -> String {
+    let [(first_port, first_tier), (second_port, second_tier)] = targets;
+    let extra_route = extra_listen_path
+        .map(|listen_path| {
+            format!(
+                r#"  - id: "masque-extra"
+    listen_path: "{listen_path}"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {first_port}
+    upstream_id: "masque-pool"
+    upstream_subset: internal
+    strip_listen_path: false
+"#
+            )
+        })
+        .unwrap_or_default();
+    format!(
+        r#"version: "1"
+upstreams:
+  - id: "masque-pool"
+    targets:
+      - host: "127.0.0.1"
+        port: {first_port}
+        tags:
+          tier: {first_tier}
+      - host: "127.0.0.1"
+        port: {second_port}
+        tags:
+          tier: {second_tier}
+    subsets:
+      - name: public
+        labels:
+          tier: public
+      - name: internal
+        labels:
+          tier: internal
+proxies:
+  - id: "masque"
+    listen_path: "{MASQUE_PREFIX}"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {first_port}
+    upstream_id: "masque-pool"
+    upstream_subset: {route_subset}
+    strip_listen_path: false
+{extra_route}consumers: []
+plugin_configs: []
+"#
+    )
+}
+
+/// Rewrite the file-mode config and ask the running gateway to reload it.
+#[cfg(unix)]
+fn reload_config(gateway: &TestGateway, config: &str) {
+    let config_path = gateway
+        .config_path
+        .as_ref()
+        .expect("file-mode harness must populate config_path");
+    std::fs::write(config_path, config).expect("rewrite config");
+    let pid = gateway.pid().expect("gateway still running");
+    let signalled = std::process::Command::new("kill")
+        .args(["-HUP", &pid.to_string()])
+        .status()
+        .expect("run kill");
+    assert!(signalled.success(), "SIGHUP must reach the gateway");
+}
+
+/// Retry `url` until the published config admits it.
+#[cfg(unix)]
+async fn open_tunnel_after_reload(client: &Http3Client, url: &str) -> Http3ConnectUdp {
+    let deadline = std::time::Instant::now() + Duration::from_secs(20);
+    loop {
+        let candidate = client.connect_udp(url).await.expect("CONNECT-UDP request");
+        if candidate.status.as_u16() == 200 {
+            return candidate;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the reloaded config never admitted {url}; last status {}",
+            candidate.status
+        );
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+async fn assert_relays(tunnel: &mut Http3ConnectUdp, payload: &[u8]) {
+    tunnel.send_datagram(payload).await.expect("send datagram");
+    let echoed = tunnel
+        .recv_datagram(Duration::from_secs(10))
+        .await
+        .expect("receive echoed datagram");
+    assert_eq!(echoed, payload, "UDP payload must round-trip");
+}
+
+/// Assert the uniform refusal and return its body.
+async fn assert_refused(client: &Http3Client, url: &str) -> String {
+    let mut refused = open_tunnel(client, url).await;
+    assert_eq!(refused.status.as_u16(), 403, "{url} must be refused");
+    let body = refused
+        .recv_body_text(Duration::from_secs(5))
+        .await
+        .expect("drain refusal body");
+    assert!(
+        body.contains("not an allowed destination"),
+        "unexpected refusal body: {body}"
+    );
+    body
 }
 
 async fn start_masque_gateway(config: String, extra_env: &[(&str, &str)]) -> (TestGateway, u16) {
@@ -902,6 +1025,113 @@ async fn functional_h3_connect_udp_closes_live_tunnels_on_route_withdrawal() {
         b"reloaded"
     );
     reopened.close().await;
+
+    gateway.shutdown();
+}
+
+#[ignore]
+#[tokio::test]
+async fn functional_h3_connect_udp_stays_inside_the_route_subset() {
+    // Three live UDP echo sockets, so only the route's configuration decides
+    // which of them a tunnel can reach.
+    let public = UdpEcho::spawn().await;
+    let internal = UdpEcho::spawn().await;
+    let unlisted = UdpEcho::spawn().await;
+    let (mut gateway, https_port) = start_masque_gateway(
+        masque_subset_config(
+            "public",
+            [(public.port, "public"), (internal.port, "internal")],
+            None,
+        ),
+        &[("FERRUM_HTTP3_CONNECT_UDP_ENABLED", "true")],
+    )
+    .await;
+
+    let client = Http3Client::insecure().expect("H3 client");
+    let mut tunnel = open_tunnel(&client, &tunnel_url(https_port, "127.0.0.1", public.port)).await;
+    assert_eq!(tunnel.status.as_u16(), 200, "the subset's own target");
+    assert_relays(&mut tunnel, b"public").await;
+    tunnel.close().await;
+
+    let other_subset =
+        assert_refused(&client, &tunnel_url(https_port, "127.0.0.1", internal.port)).await;
+    let not_listed =
+        assert_refused(&client, &tunnel_url(https_port, "127.0.0.1", unlisted.port)).await;
+    assert_eq!(
+        other_subset, not_listed,
+        "a target of another subset must be indistinguishable from an unlisted one"
+    );
+
+    gateway.shutdown();
+}
+
+#[cfg(unix)]
+#[ignore]
+#[tokio::test]
+async fn functional_h3_connect_udp_live_tunnel_follows_the_route_subset_across_reloads() {
+    const EXTRA_PREFIX: &str = "/extra/masque";
+    let first = UdpEcho::spawn().await;
+    let second = UdpEcho::spawn().await;
+    let (mut gateway, https_port) = start_masque_gateway(
+        masque_subset_config(
+            "public",
+            [(first.port, "public"), (second.port, "internal")],
+            None,
+        ),
+        &[("FERRUM_HTTP3_CONNECT_UDP_ENABLED", "true")],
+    )
+    .await;
+
+    let client = Http3Client::insecure().expect("H3 client");
+    let first_url = tunnel_url(https_port, "127.0.0.1", first.port);
+    let second_url = tunnel_url(https_port, "127.0.0.1", second.port);
+    let mut tunnel = open_tunnel(&client, &first_url).await;
+    assert_eq!(tunnel.status.as_u16(), 200);
+    assert_relays(&mut tunnel, b"before reload").await;
+
+    // Unrelated reload: another route appears. Its first admitted tunnel proves
+    // the new generation is published; the wait then covers several one-second
+    // re-check ticks of the live tunnel.
+    reload_config(
+        &gateway,
+        &masque_subset_config(
+            "public",
+            [(first.port, "public"), (second.port, "internal")],
+            Some(EXTRA_PREFIX),
+        ),
+    );
+    let extra_url = format!(
+        "https://localhost:{https_port}{EXTRA_PREFIX}/udp/127.0.0.1/{}/",
+        second.port
+    );
+    open_tunnel_after_reload(&client, &extra_url)
+        .await
+        .close()
+        .await;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert_relays(&mut tunnel, b"after unrelated reload").await;
+
+    // Both targets stay in the upstream, but they swap subsets.
+    let swapped = [(first.port, "internal"), (second.port, "public")];
+    reload_config(&gateway, &masque_subset_config("public", swapped, None));
+    tunnel
+        .expect_clean_stream_end(Duration::from_secs(20))
+        .await
+        .expect("a target that left the route's subset must end the live tunnel");
+    let mut tunnel = open_tunnel_after_reload(&client, &second_url).await;
+    assert_relays(&mut tunnel, b"swapped").await;
+    assert_refused(&client, &first_url).await;
+
+    // The upstream is unchanged, but the route is pinned to the other subset.
+    reload_config(&gateway, &masque_subset_config("internal", swapped, None));
+    tunnel
+        .expect_clean_stream_end(Duration::from_secs(20))
+        .await
+        .expect("a route pinned to another subset must end the live tunnel");
+    let mut tunnel = open_tunnel_after_reload(&client, &first_url).await;
+    assert_relays(&mut tunnel, b"repinned").await;
+    assert_refused(&client, &second_url).await;
+    tunnel.close().await;
 
     gateway.shutdown();
 }

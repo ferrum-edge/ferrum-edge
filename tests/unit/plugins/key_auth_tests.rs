@@ -280,6 +280,33 @@ async fn test_key_auth_strips_successful_header_credential_before_proxy() {
     );
 }
 
+/// Hiding the credential removes every spelling a backend reads as the
+/// configured header, not only the exact one.
+#[tokio::test]
+async fn test_key_auth_hides_backend_equivalent_spellings_of_the_key_header() {
+    let plugin = KeyAuth::new(&json!({
+        "key_location": "header:X-Tenant-Credential"
+    }))
+    .unwrap();
+    let mut ctx = create_test_context();
+    let mut backend_headers: HashMap<String, String> = [
+        "x-tenant-credential",
+        "X-Tenant-Credential",
+        "x_tenant_credential",
+        "X_Tenant-Credential",
+        "x_tenant_credentials",
+        "x-request-id",
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), "value".to_string()))
+    .collect();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut backend_headers).await);
+
+    let mut names: Vec<&str> = backend_headers.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["x-request-id", "x_tenant_credentials"]);
+}
+
 #[tokio::test]
 async fn test_key_auth_can_explicitly_preserve_successful_header_credential() {
     let plugin = KeyAuth::new(&json!({

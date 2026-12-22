@@ -48,8 +48,8 @@ use tracing::warn;
 use url::{Host, Url};
 
 use super::utils::byte_budget::{
-    BoundedJsonWriter, GrowableProcessReservation, ProcessByteReservation, RetainedByteCeiling,
-    process_ceiling,
+    GrowableProcessReservation, ProcessByteReservation, RetainedByteCeiling, process_ceiling,
+    serialize_bounded_record,
 };
 use super::utils::log_schema::view::{
     MetadataNested, emit_timestamp, extract_host_from_url, serialize_schema_metadata,
@@ -975,31 +975,34 @@ impl WsLogging {
             return;
         };
         let entry = WsDisconnectLogEntry::from(ctx);
-        let mut writer = BoundedJsonWriter::new(self.max_entry_bytes);
         let serialize_result = match self.schema.as_deref() {
-            Some(schema) if schema.applies_to_websocket_disconnect() => serde_json::to_writer(
-                &mut writer,
+            Some(schema) if schema.applies_to_websocket_disconnect() => serialize_bounded_record(
                 &SchemaView {
                     summary: &entry,
                     schema,
                 },
+                self.max_entry_bytes,
             ),
-            _ => serde_json::to_writer(&mut writer, &entry),
+            _ => serialize_bounded_record(&entry, self.max_entry_bytes),
         };
-        if let Err(error) = serialize_result {
-            if writer.limit_exceeded {
+        let bytes = match serialize_result {
+            Ok(Some(bytes)) => bytes,
+            Ok(None) => {
                 budget.record_drop(
                     SinkLossReason::RecordTooLarge,
-                    "serialized entry exceeded max_entry_bytes",
+                    "shortened entry exceeded max_entry_bytes",
                 );
-            } else {
+                decrement_outstanding(&self.outstanding_count, 1);
+                return;
+            }
+            Err(error) => {
                 budget.record_drop(SinkLossReason::SinkError, "entry serialization failed");
                 warn!("WebSocket logging: failed to serialize WebSocket disconnect entry: {error}");
+                decrement_outstanding(&self.outstanding_count, 1);
+                return;
             }
-            decrement_outstanding(&self.outstanding_count, 1);
-            return;
-        }
-        let json = match String::from_utf8(writer.bytes) {
+        };
+        let json = match String::from_utf8(bytes) {
             Ok(line) => line.into_boxed_str(),
             Err(error) => {
                 budget.record_drop(SinkLossReason::SinkError, "serialized entry was not UTF-8");
@@ -1020,8 +1023,9 @@ impl WsLogging {
     }
 }
 
-/// Acquire a provisional max-entry aggregate reservation, serialize under the
-/// per-entry bound, then shrink the lease to the exact retained charge.
+/// Acquire a provisional max-entry aggregate reservation, serialize within the
+/// per-entry bound (shortened when the record is larger), then shrink the lease
+/// to the exact retained charge.
 /// Returns `None` without invoking the serializer when the aggregate gate denies.
 fn serialize_under_byte_budget<T>(
     byte_budget: &WsByteBudget,
@@ -1034,20 +1038,22 @@ where
 {
     let provisional = retained_charge_for_serialized_len(max_entry_bytes);
     let lease = byte_budget.try_acquire(provisional)?;
-    let mut writer = BoundedJsonWriter::new(max_entry_bytes);
-    if let Err(error) = serde_json::to_writer(&mut writer, value) {
-        if writer.limit_exceeded {
+    let bytes = match serialize_bounded_record(value, max_entry_bytes) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
             byte_budget.record_drop(
                 SinkLossReason::RecordTooLarge,
-                "serialized entry exceeded max_entry_bytes",
+                "shortened entry exceeded max_entry_bytes",
             );
-        } else {
+            return None;
+        }
+        Err(error) => {
             byte_budget.record_drop(SinkLossReason::SinkError, "entry serialization failed");
             warn!("WebSocket logging: failed to serialize {kind}: {error}");
+            return None;
         }
-        return None;
-    }
-    match String::from_utf8(writer.bytes) {
+    };
+    match String::from_utf8(bytes) {
         Ok(line) => {
             let line = line.into_boxed_str();
             let retained_bytes = retained_charge_for_serialized_len(line.len());

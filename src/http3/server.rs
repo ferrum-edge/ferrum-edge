@@ -2651,11 +2651,11 @@ enum H3GoawayTrigger {
 /// `STOP_SENDING`, `quinn::SendStream::drop` issues `finish()`, which releases
 /// the QUIC stream slot, returns MAX_STREAMS credit, and frees the partial h3
 /// decoder buffer. The wire signal is therefore quinn's `STOP_SENDING(0)`
-/// rather than `H3_REQUEST_INCOMPLETE`: `FrameStream::reset` lives behind h3's
-/// `i-implement-a-third-party-backend-…` feature, which this build does not
-/// enable, so emitting the exact HTTP/3 code would require a new vendored h3
-/// patch. `Cargo.toml` already records that downgrade for the sibling teardown
-/// path; reclaiming the resource is the goal here, not the code on the wire.
+/// rather than `H3_REQUEST_INCOMPLETE`: `resolve_request()` consumes the
+/// resolver, so the stream goes with the dropped future and nothing is left to
+/// reset with a chosen code. `Cargo.toml` already records that downgrade for the
+/// sibling teardown path; reclaiming the resource is the goal here, not the code
+/// on the wire.
 pub async fn await_h3_request_headers<F>(
     resolve: F,
     header_deadline_seconds: u64,
@@ -3829,6 +3829,9 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
+    // Keep one spelling of the fields that describe the request body, as the
+    // HTTP/1.1 and HTTP/2 frontend does.
+    crate::proxy::headers::drop_request_representation_header_aliases(&mut raw_headers);
     // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
     crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
@@ -10565,6 +10568,10 @@ async fn handle_h3_request(
         // completed body is never clobbered; the `Drop` backstop still covers a
         // task that never reaches this statement at all.
         stream.settle_committed_terminal();
+        // The backend may have answered before it read the whole request (RFC
+        // 9114 §4.1). The client got that response, so tell it that no more of
+        // the body is needed. A no-op once the whole body was read.
+        halt_cancelled_h3_upload(&mut stream);
 
         // Record outcome.
         //

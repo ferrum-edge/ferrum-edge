@@ -25,7 +25,7 @@ Full policy: `docs/dependency-policy.md`. These are the load-bearing rules.
 - Ferrum carries vendored upstream crates under `vendor/**`, wired via
   `[patch.crates-io]` in `Cargo.toml`: `sqlx-core 0.9.1` (patches 001 and 003), `reqwest 0.13.4`,
   `h3 0.0.9` (patches 002–005), `h3-quinn 0.0.12`, `tungstenite 0.29.0`,
-  `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–002), `hyper-util 0.1.21`
+  `tokio-tungstenite 0.29.0`, `dimpl 0.6.1` (patches 001–003), `hyper-util 0.1.21`
   (patches 001–002), `hyper 1.10.0` (patches 001–012), and `h2 0.4.20` (coalescing,
   assigned-send-capacity, and reset-origin patches).
 - Each patch has a retirement plan under `docs/upstream-*-patches/` and a row in

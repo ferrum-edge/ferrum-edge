@@ -85,6 +85,9 @@ static CAPTURE_ADMISSION_REJECTED_MAX_CONNECTIONS_PER_IP: AtomicU64 = AtomicU64:
 /// without the listener owning a rendering path of its own.
 static CAPTURE_CONN_LIMITER: OnceLock<Arc<crate::util::conn_limit::ConnLimiter>> = OnceLock::new();
 
+static OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV4: AtomicU64 = AtomicU64::new(0);
+static OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV6: AtomicU64 = AtomicU64::new(0);
+
 static MISSING_DESTINATION_METADATA: AtomicU64 = AtomicU64::new(0);
 static PLAINTEXT_FALLBACK_ATTEMPTS: AtomicU64 = AtomicU64::new(0);
 
@@ -261,6 +264,23 @@ pub fn capture_admission_snapshot() -> NodeWaypointCaptureAdmissionSnapshot {
         max_connections_per_ip: limiter.map(|snapshot| snapshot.max_connections_per_ip),
         active_connections: limiter.map(|snapshot| snapshot.active_connections),
     }
+}
+
+/// Enrolled pod network namespaces, by address family, in which another socket
+/// holds the outbound capture port, so this proxy has no listener there.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct OutboundCapturePortConflicts {
+    pub ipv4: u64,
+    pub ipv6: u64,
+}
+
+/// Publish the state the in-netns capture manager found in its last pass.
+///
+/// A current-state gauge written by one task, so not gated on [`is_enabled`]:
+/// only the NodeWaypoint topology starts that manager.
+pub fn set_outbound_capture_port_conflicts(conflicts: OutboundCapturePortConflicts) {
+    OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV4.store(conflicts.ipv4, Ordering::Relaxed);
+    OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV6.store(conflicts.ipv6, Ordering::Relaxed);
 }
 
 /// Authenticated admin /health snapshot of the NodeWaypoint ADR counters.
@@ -599,7 +619,28 @@ NodeWaypoint (fail-closed instead of retaining a plaintext backend).\n",
         gateway_ns_label,
     );
 
+    render_outbound_capture_port_conflicts(output, gateway_ns_label);
     render_capture_admission(output, gateway_ns_label);
+}
+
+/// Render the in-pod outbound capture port conflicts, both families always, so
+/// an alert on a non-zero value has a zero baseline.
+fn render_outbound_capture_port_conflicts(output: &mut String, gateway_ns_label: &str) {
+    output.push_str(
+        "# HELP ferrum_mesh_node_waypoint_outbound_capture_port_conflicts Enrolled pods in which \
+another socket holds the outbound capture port, so the gateway cannot listen there, by address \
+family.\n",
+    );
+    output.push_str("# TYPE ferrum_mesh_node_waypoint_outbound_capture_port_conflicts gauge\n");
+    for (family, value) in [
+        ("ipv4", &OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV4),
+        ("ipv6", &OUTBOUND_CAPTURE_PORT_CONFLICTS_IPV6),
+    ] {
+        output.push_str(&format!(
+            "ferrum_mesh_node_waypoint_outbound_capture_port_conflicts{{family=\"{family}\"{gateway_ns_label}}} {}\n",
+            value.load(Ordering::Relaxed)
+        ));
+    }
 }
 
 /// Render the transparent inbound capture listener's admission families
