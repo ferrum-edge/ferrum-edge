@@ -180,7 +180,7 @@ impl Client {
         config: std::sync::Arc<crate::Config>,
         certificate: crate::DtlsCertificateChain,
         now: Instant,
-    ) -> Result<Client, Error> {
+    ) -> Client {
         let mut engine = Engine::new(config, certificate);
         engine.set_client(true);
 
@@ -190,7 +190,7 @@ impl Client {
 
         let active_key_exchange = hybrid.active_key_exchange.take();
 
-        let mut client = Client {
+        Client {
             state: State::AwaitServerHello,
             engine,
             random: Some(hybrid.random),
@@ -213,9 +213,7 @@ impl Client {
             handshake_secret: None,
             client_hs_traffic_secret: None,
             server_hs_traffic_secret: None,
-        };
-        client.handle_timeout(now)?;
-        Ok(client)
+        }
     }
 
     pub fn into_server(self) -> Server {
@@ -226,7 +224,15 @@ impl Client {
         self.state.name()
     }
 
+    /// The states that send our random rely on it being set.
+    fn ensure_random(&mut self) {
+        if self.random.is_none() {
+            self.random = Some(self.engine.random());
+        }
+    }
+
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        self.ensure_random();
         self.engine.parse_packet(packet)?;
         self.make_progress()?;
         Ok(())
@@ -242,9 +248,7 @@ impl Client {
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
-        if self.random.is_none() {
-            self.random = Some(self.engine.random());
-        }
+        self.ensure_random();
         self.engine.handle_timeout(now)?;
         self.make_progress()?;
         Ok(())
@@ -371,7 +375,7 @@ impl State {
     }
 
     fn send_client_hello(self, client: &mut Client) -> Result<Self, Error> {
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         let random = client.random.unwrap();
 
         // Determine flight number: 1 for initial CH, 3 for HRR retry

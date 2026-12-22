@@ -1844,9 +1844,9 @@ impl super::Plugin for Oauth2Introspection {
                 headers.retain(|name, _| {
                     let strip_current = (strip_authorization
                         && name.eq_ignore_ascii_case("authorization"))
-                        || strip_headers
-                            .iter()
-                            .any(|header| name.eq_ignore_ascii_case(header));
+                        || strip_headers.iter().any(|header| {
+                            crate::proxy::headers::field_names_equivalent_for_backends(name, header)
+                        });
                     !strip_current
                 });
             }

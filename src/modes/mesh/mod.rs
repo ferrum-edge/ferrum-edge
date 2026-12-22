@@ -2275,9 +2275,10 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Vec::new(),
         };
         // A NodeWaypoint-enrolled backing pod is reachable only through its
-        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
-        // to it over HBONE instead of dialing the pod (issue #7780). Built from
-        // the same backing set as the relay inventory; never admits anything.
+        // node's NodeWaypoint, so the ServiceWaypoint relays (byte stream, issue
+        // #7780; datagram, issue #8087) tunnel to it over HBONE instead of
+        // dialing the pod. Built from the same backing set as the relay
+        // inventory; never admits anything.
         let inbound_relay_node_waypoint_hops =
             crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
                 service_waypoint_backing.iter().copied(),

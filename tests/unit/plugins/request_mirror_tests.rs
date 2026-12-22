@@ -7247,9 +7247,13 @@ async fn route_credential_locations_are_withheld_from_the_mirror() {
     set_request_headers_to_redact_for_test(&mut ctx, route_headers);
     let mut headers = HashMap::new();
     headers.insert("x-proof".to_string(), "live-api-key".to_string());
+    // The spelling a backend reads as the same header is the same credential
+    // location, whatever its value.
+    headers.insert("x_proof".to_string(), "other-value".to_string());
     headers.insert("x-custom".to_string(), "keep-me".to_string());
     let observed = capture_mirror_request_headers(&mut ctx, &mut headers).await;
     assert!(!observed.contains_key("x-proof"), "{observed:?}");
+    assert!(!observed.contains_key("x_proof"), "{observed:?}");
     assert_eq!(
         observed.get("x-custom").map(String::as_str),
         Some("keep-me")

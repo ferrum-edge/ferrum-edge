@@ -1118,6 +1118,23 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
     ];
     bad_tag.extend_from_slice(&[0xa5; 32]);
 
+    // Plaintext records: the peer has protected everything since its handshake, so
+    // the engine ignores them. More ChangeCipherSpec records than its receive queue
+    // holds, a fatal alert, a close_notify and application data.
+    let plaintext_record = |content_type: u8, sequence: u8, body: &[u8]| {
+        let mut record = vec![content_type, 0xfe, 0xfd, 0, 0];
+        record.extend_from_slice(&[0, 0, 0, 0, 0x40, sequence]);
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(body);
+        record
+    };
+    let mut plaintext: Vec<Vec<u8>> = (0..40)
+        .map(|sequence| plaintext_record(0x14, sequence, &[1]))
+        .collect();
+    plaintext.push(plaintext_record(0x15, 40, &[2, 40]));
+    plaintext.push(plaintext_record(0x15, 41, &[1, 0]));
+    plaintext.push(plaintext_record(0x17, 42, b"plaintext"));
+
     for dtls13 in [false, true] {
         let label = if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" };
         let socket = UdpSocket::bind_test("127.0.0.1:0")
@@ -1162,6 +1179,13 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
                 }
                 if !dtls13 {
                     socket.send(&bad_tag).await.expect("send junk datagram");
+                    // Shorter than the explicit nonce and tag of its protection.
+                    let mut short = bad_tag[..17].to_vec();
+                    short[12] = 4;
+                    socket.send(&short).await.expect("send junk datagram");
+                }
+                for datagram in &plaintext {
+                    socket.send(datagram).await.expect("send junk datagram");
                 }
             }
             client
