@@ -16,8 +16,9 @@
 # Hosts whose root is an ordinary partition are left alone.
 set -euo pipefail
 
-# Read the list up front: `swapoff` below changes /proc/swaps.
-mapfile -t swaps < "${1:-/proc/swaps}"
+# Read the list up front: `swapoff` below changes /proc/swaps. Only the tests in
+# test_unit_ci.py name another list.
+mapfile -t swaps < "${SWAPS_FILE:-/proc/swaps}"
 
 for entry in "${swaps[@]}"; do
   read -r swap_path swap_type _ <<< "$entry"

@@ -1325,13 +1325,23 @@ minutes later as "The hosted runner lost communication with the server", or as
 `cancelled` when its own time limit comes first. There is no job log. The compile
 does not have to be too large for the host for this to happen.
 
-`setup-rust-ci` therefore starts with `prewrite-snapshot-swap.sh`: it fills every
-active swap file that sits on a snapshot device with zeros and enables it again.
-Later writes to those chunks are plain redirects. This takes about a minute for
-12 GiB on those hosts and does nothing on the others. `Lint` adds its swap file
-after the action, so its swap step calls the script itself. **A job that adds a
-swap file after `setup-rust-ci`, or without it, must run the script after
-`swapon`.**
+`.github/scripts/prewrite_snapshot_swap.sh` therefore fills every active swap file
+that sits on a snapshot device with zeros and enables it again. Later writes to
+those chunks are plain redirects. This takes about a minute for 12 GiB on those
+hosts and does nothing on the others. The snapshot store has room for it: it holds
+220.7 GiB for a 148.9 GiB root device and a chunk takes space only at its first
+write, so the filesystem always fills up first.
+
+The script runs as the first step of `setup-fast-linker`. The trusted build policy
+freezes `setup-rust-ci`, and `setup-rust-ci` runs `setup-fast-linker` before every
+compile. `Lint` adds its swap file after the action, so its swap step calls the
+script itself. **A job that adds a swap file after `setup-rust-ci`, or without it,
+must run the script after `swapon`.** These jobs do not do that yet:
+
+- `fuzz-smoke`, `fuzz-smoke-main.yml`, `fuzz.yml`, the two swap-using jobs of
+  `fips-build.yml` and `build-release-arm64-cross`. The build policy pins the text
+  of most of them.
+- The on-demand profile workflows for H1, H2, UDP and pool internals.
 
 Evidence (2026-12-22, two AWS hosts, a program that allocates 20 GiB on the
 16 GB host, the swap layouts tried in this order on each):

@@ -37,6 +37,16 @@ inputs:
 runs:
   using: composite
   steps:
+    # Not a linker step. It is here because setup-rust-ci/action.yml is frozen by
+    # the trusted build policy, and setup-rust-ci runs this action before every
+    # compile, after the job step that adds a swap file. It changes nothing on
+    # hosts with an ordinary root disk or in jobs without such a file. See
+    # docs/ci_cd.md, "Lost runners on snapshot-root hosts".
+    - name: Prepare swap files on snapshot-root runners
+      if: runner.os == 'Linux'
+      shell: bash
+      run: bash .github/scripts/prewrite_snapshot_swap.sh
+
     - name: Install mold + clang (Linux)
       if: runner.os == 'Linux' && inputs.install-linux-packages == 'true'
       shell: bash

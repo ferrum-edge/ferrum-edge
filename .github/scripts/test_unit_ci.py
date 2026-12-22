@@ -454,7 +454,6 @@ echo reporter-ran > reporter.marker
 class SnapshotSwapTests(unittest.TestCase):
     """Swap files on a dm-snapshot root are written out before a compile."""
 
-    SCRIPT = Path(".github/actions/setup-rust-ci/prewrite-snapshot-swap.sh").resolve()
     HEADER = "Filename\tType\tSize\tUsed\tPriority\n"
     SWAP_BYTES = 40 * 1024 * 1024
 
@@ -495,8 +494,9 @@ esac
                 tool.write_text("#!/usr/bin/env bash\n" + body)
                 tool.chmod(0o755)
             result = subprocess.run(
-                ["bash", str(self.SCRIPT), str(swaps)],
-                env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}"},
+                ["bash", ".github/scripts/prewrite_snapshot_swap.sh"],
+                env={**os.environ, "PATH": f"{tools}:{os.environ['PATH']}",
+                     "SWAPS_FILE": str(swaps)},
                 capture_output=True, text=True, check=False, timeout=60,
             )
             commands = [line.split()[0] for line in log.read_text().splitlines()]
@@ -533,13 +533,13 @@ esac
                 self.assertEqual(commands[-1], failing)
                 self.assertNotIn("Wrote out swap file", result.stdout)
 
-    def test_setup_action_prepares_swap_before_any_other_step(self):
-        action = Path(".github/actions/setup-rust-ci/action.yml").read_text()
-        steps = action.split("\n  steps:\n", 1)[1]
+    def test_rust_setup_prepares_swap_through_the_fast_linker_action(self):
+        linker = Path(".github/actions/setup-fast-linker/action.yml").read_text()
+        steps = linker.split("\n  steps:\n", 1)[1]
         runs = re.findall(r"^ +(?:- )?(?:run|uses): (.+)$", steps, re.MULTILINE)
-        self.assertEqual(
-            runs[0], "bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh",
-        )
+        self.assertEqual(runs[0], "bash .github/scripts/prewrite_snapshot_swap.sh")
+        setup = Path(".github/actions/setup-rust-ci/action.yml").read_text()
+        self.assertEqual(setup.count("- uses: ./.github/actions/setup-fast-linker\n"), 1)
 
     def test_lint_prepares_the_swap_file_it_adds_after_setup(self):
         workflow = Path(".github/workflows/ci.yml").read_text()
@@ -547,7 +547,7 @@ esac
         self.assertIsNotNone(lint)
         self.assertIn(
             '&& sudo swapon "$ferrum_swap" \\\n'
-            "            && bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh; then",
+            "            && bash .github/scripts/prewrite_snapshot_swap.sh; then",
             lint[1],
         )
 

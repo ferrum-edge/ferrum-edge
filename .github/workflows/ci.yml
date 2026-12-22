@@ -7256,7 +7256,7 @@ jobs:
             && sudo chmod 600 "$ferrum_swap" \
             && sudo mkswap "$ferrum_swap" \
             && sudo swapon "$ferrum_swap" \
-            && bash .github/actions/setup-rust-ci/prewrite-snapshot-swap.sh; then
+            && bash .github/scripts/prewrite_snapshot_swap.sh; then
             echo "Runner swap enlarged for Lint (additive 12 GiB Ferrum swapfile)."
           else
             echo "::warning::could not enlarge runner swap; continuing on image swap with CARGO_BUILD_JOBS=1" >&2
