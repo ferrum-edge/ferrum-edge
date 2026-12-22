@@ -559,6 +559,30 @@ rules match first, run `ai_semantic_firewall` with `mode: dry_run` and
 keeps exactly the paths it lists, so add `$.output[*].output` there if you want
 the results evaluated.
 
+### AI response plugins read the texts beside a Responses API answer
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- the `title` and `filename` of each source in a content part's `annotations[]`;
+- the `revised_prompt` of an image generation;
+- the `pending_safety_checks` of a computer call;
+- the `error.message` of a failed response.
+
+`ai_semantic_firewall` also reads an output item's `content` or `summary` that is
+one string instead of a list of parts, and `ai_response_guard` the `description`
+and `title` of each tool that an `mcp_list_tools` or `tool_search_output` item
+lists. All of them are read in a buffered response and in a stream.
+`max_completion_length` counts none of the texts that `ai_response_guard` now
+reads.
+
+**What to do.** Nothing if your rules should apply to this text. With
+`action: redact`, a match is replaced in the title, file name, or description that
+the client receives. To see what your rules match first, run
+`ai_semantic_firewall` with `mode: dry_run` and `ai_response_guard` with
+`action: warn`. A configuration that sets `extraction.response_json_paths` reads
+the sources, image prompts, and safety checks through `$.output[*].output`, and
+the error message through `$.output_text`.
+
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
 **Breaking.** The DTLS stack signs with ECDSA certificates only and has no

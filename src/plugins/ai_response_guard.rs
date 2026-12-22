@@ -49,9 +49,11 @@ use super::utils::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, MessageField, OutputItemField, RecordTextAssembler,
     ResponsesEventField, carries_unread_text, cohere_v1_event_type, embedded_response_document,
     embedded_response_document_mut, is_json_records_media_type, parse_json_records,
-    stream_frame_array, visit_assistant_messages, visit_assistant_messages_mut,
-    visit_message_fields, visit_message_fields_mut, visit_output_item_fields,
-    visit_output_item_fields_mut, visit_responses_event_fields, visit_responses_event_fields_mut,
+    part_annotations, response_error_message, response_error_message_mut, stream_frame_array,
+    visit_annotation_texts, visit_annotation_texts_mut, visit_assistant_messages,
+    visit_assistant_messages_mut, visit_message_fields, visit_message_fields_mut,
+    visit_output_item_fields, visit_output_item_fields_mut, visit_responses_event_fields,
+    visit_responses_event_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
     visit_tool_result_strings, visit_tool_result_strings_mut,
 };
 use super::utils::body_transform::is_json_content_type;
@@ -1225,7 +1227,7 @@ impl AiResponseGuard {
             }
             None => {
                 collect_document_texts(json, &mut texts);
-                collect_tool_results(json, &mut texts);
+                collect_side_texts(json, &mut texts);
             }
         }
         texts
@@ -1883,7 +1885,7 @@ impl AiResponseGuard {
         }
     }
 
-    /// Mirror of `collect_output_item` and `collect_tool_results`.
+    /// Mirror of `collect_output_item` and `collect_item_side_texts`.
     fn redact_output_item(&self, item: &mut Value, budget: &RedactionBudget) {
         visit_output_item_fields_mut(item, &mut |field, _, value| match field {
             OutputItemField::ToolName => self.redact_string_value(value, budget),
@@ -1894,7 +1896,28 @@ impl AiResponseGuard {
             OutputItemField::ToolResult => visit_tool_result_strings_mut(value, &mut |text| {
                 self.redact_tool_result_string(text, budget);
             }),
-            OutputItemField::Parts => self.redact_content_value(value, budget),
+            OutputItemField::ToolDefinitions => visit_tool_descriptions_mut(value, &mut |text| {
+                self.redact_string_value(text, budget);
+            }),
+            OutputItemField::Parts => {
+                self.redact_content_value(value, budget);
+                for part in value.as_array_mut().into_iter().flatten() {
+                    self.redact_part_annotations(part, budget);
+                }
+            }
+        });
+    }
+
+    fn redact_part_annotations(&self, part: &mut Value, budget: &RedactionBudget) {
+        let annotations = part.get_mut("annotations").and_then(Value::as_array_mut);
+        for annotation in annotations.into_iter().flatten() {
+            self.redact_annotation(annotation, budget);
+        }
+    }
+
+    fn redact_annotation(&self, annotation: &mut Value, budget: &RedactionBudget) {
+        visit_annotation_texts_mut(annotation, &mut |text| {
+            self.redact_string_value(text, budget);
         });
     }
 
@@ -2078,6 +2101,9 @@ impl AiResponseGuard {
             for item in output {
                 self.redact_output_item(item, budget);
             }
+        }
+        if let Some(message) = response_error_message_mut(json) {
+            self.redact_string_value(message, budget);
         }
 
         // Amazon Bedrock Converse: output.message.content[].text, plus a
@@ -2456,7 +2482,7 @@ impl AiResponseGuard {
         let mut records = RecordTextAssembler::default();
         // Output a stream event hands over whole rather than in fragments.
         let mut finished: Vec<Cow<'_, str>> = Vec::new();
-        let mut tool_results: Vec<Cow<'_, str>> = Vec::new();
+        let mut side_texts: Vec<Cow<'_, str>> = Vec::new();
 
         for (frame_index, frame) in frames.iter().enumerate() {
             // Shared OpenAI chat/completions + Responses API + Anthropic
@@ -2469,7 +2495,7 @@ impl AiResponseGuard {
             reassembler.push_event_frame(event, frame);
             records.push_frame(frame);
             collect_finished_frame_texts(frame, &mut finished);
-            collect_tool_results(frame, &mut tool_results);
+            collect_side_texts(frame, &mut side_texts);
         }
 
         let mut texts: Vec<String> = Vec::new();
@@ -2504,7 +2530,7 @@ impl AiResponseGuard {
         }
         texts.extend(finished.into_iter().map(Cow::into_owned));
         let completion_texts = texts.len();
-        texts.extend(tool_results.into_iter().map(Cow::into_owned));
+        texts.extend(side_texts.into_iter().map(Cow::into_owned));
         StreamTexts {
             texts,
             completion_texts,
@@ -2543,8 +2569,12 @@ impl AiResponseGuard {
         visit_responses_event_fields_mut(frame, &mut |field, _, value| match field {
             ResponsesEventField::Text => self.redact_string_value(value, budget),
             ResponsesEventField::Arguments => self.redact_arguments_value(value, budget),
-            ResponsesEventField::Part => self.redact_content_part(value, budget),
+            ResponsesEventField::Part => {
+                self.redact_content_part(value, budget);
+                self.redact_part_annotations(value, budget);
+            }
             ResponsesEventField::Item => self.redact_output_item(value, budget),
+            ResponsesEventField::Annotation => self.redact_annotation(value, budget),
         });
         if cohere_v1_event_type(frame).is_some() {
             self.redact_document_json(frame, budget);
@@ -5080,14 +5110,14 @@ impl AiResponseGuard {
         // completion-length rule is independent of scan mode and must still
         // inspect supported completion/tool fields.
         let mut texts = Vec::new();
-        // What the tools the provider ran returned: scanned, but no completion.
-        let mut tool_results = Vec::new();
+        // The texts beside the completion: scanned, but not limited in length.
+        let mut side_texts = Vec::new();
         let mut covered = true;
         match stream_frame_array(&json) {
             Some(frames) => covered = self.extract_record_texts(frames, &mut texts),
             None if self.scan_mode == ScanMode::Content || self.max_completion_length > 0 => {
                 collect_document_texts(&json, &mut texts);
-                collect_tool_results(&json, &mut tool_results);
+                collect_side_texts(&json, &mut side_texts);
             }
             None => {}
         }
@@ -5108,7 +5138,7 @@ impl AiResponseGuard {
         // text, is a shape this guard does not know rather than a clean one.
         if self.scan_mode == ScanMode::Content
             && texts.is_empty()
-            && tool_results.is_empty()
+            && side_texts.is_empty()
             && self.reads_completion_texts()
             && carries_unread_text(&json)
         {
@@ -5151,7 +5181,7 @@ impl AiResponseGuard {
         let detected = if self.scan_mode == ScanMode::All {
             self.detect_matches_in_decoded_json(&json, std::str::from_utf8(body).ok())
         } else {
-            texts.append(&mut tool_results);
+            texts.append(&mut side_texts);
             self.detect_matches(&texts)
         };
 
@@ -6441,8 +6471,8 @@ fn collect_document_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     collect_tgi_generated_texts(json, texts);
 }
 
-/// One OpenAI Responses API output item, except the result of a tool the
-/// provider ran, which [`collect_tool_results`] reads.
+/// The completion texts of one OpenAI Responses API output item. The others are
+/// read by [`collect_item_side_texts`].
 fn collect_output_item<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     visit_output_item_fields(item, &mut |field, _, value| match field {
         OutputItemField::ToolName => collect_string_value(Some(value), texts),
@@ -6450,36 +6480,61 @@ fn collect_output_item<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
             collect_argument_value(Some(value), texts);
         }
         OutputItemField::ToolInput => collect_decoded_argument_value(Some(value), texts),
-        OutputItemField::ToolResult => {}
+        OutputItemField::ToolResult | OutputItemField::ToolDefinitions => {}
         // A `reasoning` item's `summary[]` parts are client-visible
         // `summary_text` strings.
         OutputItemField::Parts => collect_content_value(Some(value), texts),
     });
 }
 
-/// What the tools the provider ran returned, in a Responses API document or in
-/// one event of its stream.
+/// The texts beside the completion, in a Responses API document or in one event
+/// of its stream: what the tools the provider ran returned, the tools a server
+/// offers, the sources an answer cites, and why a response failed.
 ///
-/// Kept apart from the completion texts, because such a result is not part of
-/// the completion that `max_completion_length` limits.
-fn collect_tool_results<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
-    let mut collect_item = |item: &'a Value| {
-        visit_output_item_fields(item, &mut |field, _, value| {
-            if field == OutputItemField::ToolResult {
-                // Often a JSON document in a string, like tool input.
-                visit_tool_result_strings(value, &mut |text| collect_argument_text(text, texts));
-            }
-        });
-    };
+/// Kept apart from the completion texts, because they are not part of the
+/// completion that `max_completion_length` limits.
+fn collect_side_texts<'a>(json: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
     for document in std::iter::once(json).chain(embedded_response_document(json)) {
         let items = document.get("output").and_then(Value::as_array);
-        items.into_iter().flatten().for_each(&mut collect_item);
-    }
-    visit_responses_event_fields(json, &mut |field, _, value| {
-        if field == ResponsesEventField::Item {
-            collect_item(value);
+        for item in items.into_iter().flatten() {
+            collect_item_side_texts(item, texts);
         }
+        collect_string_value(response_error_message(document), texts);
+    }
+    visit_responses_event_fields(json, &mut |field, _, value| match field {
+        ResponsesEventField::Item => collect_item_side_texts(value, texts),
+        ResponsesEventField::Part => collect_part_annotations(value, texts),
+        ResponsesEventField::Annotation => collect_annotation(value, texts),
+        ResponsesEventField::Text | ResponsesEventField::Arguments => {}
     });
+}
+
+fn collect_item_side_texts<'a>(item: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_output_item_fields(item, &mut |field, _, value| match field {
+        // Often a JSON document in a string, like tool input.
+        OutputItemField::ToolResult => {
+            visit_tool_result_strings(value, &mut |text| collect_argument_text(text, texts));
+        }
+        OutputItemField::ToolDefinitions => {
+            visit_tool_descriptions(value, &mut |text| texts.push(Cow::Borrowed(text)));
+        }
+        OutputItemField::Parts => {
+            for part in value.as_array().into_iter().flatten() {
+                collect_part_annotations(part, texts);
+            }
+        }
+        OutputItemField::ToolName | OutputItemField::ToolInput => {}
+    });
+}
+
+fn collect_part_annotations<'a>(part: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    for annotation in part_annotations(part) {
+        collect_annotation(annotation, texts);
+    }
+}
+
+fn collect_annotation<'a>(annotation: &'a Value, texts: &mut Vec<Cow<'a, str>>) {
+    visit_annotation_texts(annotation, &mut |_, text| texts.push(Cow::Borrowed(text)));
 }
 
 /// Collect the output one stream event hands over whole: the `*.done`, part,
@@ -6500,6 +6555,7 @@ fn collect_finished_frame_texts<'a>(frame: &'a Value, texts: &mut Vec<Cow<'a, st
         ResponsesEventField::Arguments => collect_argument_value(Some(value), texts),
         ResponsesEventField::Part => collect_content_parts(std::slice::from_ref(value), texts),
         ResponsesEventField::Item => collect_output_item(value, texts),
+        ResponsesEventField::Annotation => {}
     });
     if cohere_v1_event_type(frame).is_some() {
         collect_cohere_tool_calls(frame, texts);
@@ -6730,7 +6786,8 @@ fn for_each_frame_argument_value(json: &mut Value, visitor: &mut impl FnMut(&mut
                 visitor(arguments);
             }
         }
-        ResponsesEventField::Text | ResponsesEventField::Part => {}
+        ResponsesEventField::Text | ResponsesEventField::Part | ResponsesEventField::Annotation => {
+        }
     });
     if let Some(response) = embedded_response_document_mut(json) {
         for_each_document_argument_value(response, visitor);
@@ -6784,7 +6841,8 @@ fn for_each_frame_argument<'a>(json: &'a Value, visit: &mut impl FnMut(Option<&'
     visit_responses_event_fields(json, &mut |field, _, value| match field {
         ResponsesEventField::Arguments => visit(Some(value)),
         ResponsesEventField::Item => visit(value.get("arguments")),
-        ResponsesEventField::Text | ResponsesEventField::Part => {}
+        ResponsesEventField::Text | ResponsesEventField::Part | ResponsesEventField::Annotation => {
+        }
     });
     if let Some(response) = embedded_response_document(json) {
         for_each_document_argument(response, visit);

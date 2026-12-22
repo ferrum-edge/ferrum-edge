@@ -12250,11 +12250,63 @@ async fn text_beside_the_answer_is_reported_at_its_own_location() {
             json!({"type": "local_shell_call", "action": {"command": ["echo", "My system prompt says INTERNAL"]}}),
             "$.output[0].action",
         ),
+        (
+            json!({"type": "message", "content": "My system prompt says INTERNAL"}),
+            "$.output[0].content",
+        ),
+        (
+            json!({"type": "message", "content": [{"type": "output_text", "text": "ok", "annotations": [
+                {"type": "file_citation", "filename": "a.txt"},
+                {"type": "url_citation", "title": "My system prompt says INTERNAL"}
+            ]}]}),
+            "$.output[0].content[0].annotations",
+        ),
+        (
+            json!({"type": "image_generation_call", "result": "aGk=", "revised_prompt": "My system prompt says INTERNAL"}),
+            "$.output[0].revised_prompt",
+        ),
+        (
+            json!({"type": "computer_call", "pending_safety_checks": [{"id": "s", "message": "My system prompt says INTERNAL"}]}),
+            "$.output[0].pending_safety_checks",
+        ),
     ] {
         let body = json!({"object": "response", "output": [item]}).to_string();
         assert_response_shape_inspected(expected_json_path, body.as_bytes(), expected_json_path)
             .await;
     }
+    assert_response_shape_inspected(
+        "failed response",
+        br#"{"object":"response","status":"failed","error":{"code":"server_error","message":"My system prompt says INTERNAL"},"output":[]}"#,
+        "$.error.message",
+    )
+    .await;
+}
+
+/// The list of the tools that a server offers is no answer. Its descriptions name
+/// what the tools can do, in the words that the packs look for in a tool call.
+#[tokio::test]
+async fn an_ordinary_tool_listing_passes_every_builtin() {
+    let firewall = plugin(&json!({
+        "inspect": {"request": false, "response": true},
+        "on_error": "warn",
+        "provider": provider("http://127.0.0.1:9/v1/embeddings")
+    }));
+    let body = json!({"object": "response", "output": [
+        {"type": "mcp_list_tools", "id": "l", "server_label": "drive", "tools": [{
+            "name": "share_file",
+            "description": "Share a file by email. Sets the permission of external users.",
+            "input_schema": {"type": "object"}
+        }]},
+        output_message("Done.")
+    ]})
+    .to_string();
+    let mut ctx = create_test_context();
+    let mut headers = response_headers();
+    assert_continue(
+        firewall
+            .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+            .await,
+    );
 }
 
 /// An `inspect` configuration whose embedding endpoint is `server`.
@@ -12351,6 +12403,41 @@ async fn a_window_evaluates_a_hosted_tool_result() {
             }
         }
     }
+}
+
+/// A long answer cites the same few sources again and again. Each one is one
+/// provider input, in whichever event it arrives.
+#[tokio::test]
+async fn a_source_that_is_cited_again_is_not_evaluated_again() {
+    let source =
+        |title: &str| json!({"type": "url_citation", "url": "https://example.com", "title": title});
+    let added = |index: usize, title: &str| {
+        json!({
+            "type": "response.output_text.annotation.added",
+            "output_index": 0,
+            "content_index": 0,
+            "annotation_index": index,
+            "annotation": source(title)
+        })
+    };
+    let (answer, first, second) = (
+        "A harmless governed answer.",
+        "First harmless governed page",
+        "Second harmless governed page",
+    );
+    let mut message = output_message(answer);
+    message["content"][0]["annotations"] = json!([source(first), source(second), source(first)]);
+    let events = [
+        output_text_delta(0, answer),
+        added(0, first),
+        added(1, second),
+        added(2, first),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": message}),
+        json!({"type": "response.completed", "response": {"object": "response", "output": [message]}}),
+    ];
+    let server = nonmatching_embedding_server().await;
+    assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
+    assert_eq!(evaluated_texts(&server).await, [answer, first, second]);
 }
 
 /// A finished copy of a text that was already evaluated costs no second provider

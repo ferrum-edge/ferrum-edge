@@ -515,9 +515,9 @@ async fn output_repeated_whole_by_an_event_is_redacted_with_its_fragments() {
     }
 }
 
-/// Output items of a Responses API tool call, with `secret` where the call or
-/// what the tool returned carries it.
-fn tool_items(secret: &str) -> Vec<(&'static str, Value)> {
+/// Output items of a Responses API response, with `secret` where a tool call,
+/// what the tool returned, or another text beside the answer carries it.
+fn output_items(secret: &str) -> Vec<(&'static str, Value)> {
     vec![
         (
             "mcp output, a JSON document in a string",
@@ -558,19 +558,84 @@ fn tool_items(secret: &str) -> Vec<(&'static str, Value)> {
             "file search query",
             json!({"type": "file_search_call", "id": "f", "queries": [secret], "results": null}),
         ),
+        (
+            "image prompt",
+            json!({"type": "image_generation_call", "id": "i", "result": "aGk=", "revised_prompt": secret}),
+        ),
+        (
+            "safety check",
+            json!({"type": "computer_call", "call_id": "c", "action": {"type": "wait"}, "pending_safety_checks": [
+                {"id": "sc", "code": "malicious_instructions", "message": secret}
+            ]}),
+        ),
+        (
+            "tools of an mcp server",
+            json!({"type": "mcp_list_tools", "id": "l", "server_label": "crm", "tools": [{
+                "name": "lookup",
+                "description": secret,
+                "annotations": {"title": secret, "readOnlyHint": true},
+                "input_schema": {"type": "object", "properties": {
+                    "description": {"type": "string", "description": secret}
+                }}
+            }]}),
+        ),
+        (
+            "tools that a search found",
+            json!({"type": "tool_search_output", "call_id": "t", "tools": [{
+                "type": "namespace",
+                "name": "crm",
+                "description": secret,
+                "tools": [{"type": "function", "name": "lookup", "description": secret}]
+            }]}),
+        ),
+        (
+            "cited sources",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": "ok",
+                "annotations": [
+                    {"type": "url_citation", "url": "https://example.com", "title": secret},
+                    {"type": "file_citation", "file_id": "f", "filename": secret, "index": 0}
+                ]
+            }]}),
+        ),
+        (
+            "one text in place of the parts",
+            json!({"type": "message", "role": "assistant", "content": secret}),
+        ),
     ]
 }
 
+/// `body` is refused under `action: reject`, and delivered with every occurrence
+/// of the value replaced under `action: redact`.
+async fn assert_every_occurrence_is_governed(label: &str, content_type: &str, body: &str) {
+    assert_eq!(
+        deliver(guard("reject"), content_type, body).await,
+        Err("pii:ssn".to_string()),
+        "{label}: {body}"
+    );
+    let delivered = deliver(guard("redact"), content_type, body)
+        .await
+        .unwrap_or_else(|reason| panic!("{label}: refused with {reason}: {body}"));
+    assert!(!delivered.contains(SSN), "{label}: {delivered}");
+    assert_eq!(
+        delivered.matches("[REDACTED:pii:ssn]").count(),
+        body.matches(SSN).count(),
+        "{label}: {delivered}"
+    );
+}
+
 /// A tool the provider runs returns its result in no fragments: it is in the
-/// document, in the event that finishes the item, and in the closing event.
+/// document, in the event that finishes the item, and in the closing event. So
+/// are the other texts of an item beside the answer.
 #[tokio::test]
-async fn hosted_tool_calls_and_results_are_redacted_wherever_they_arrive() {
+async fn texts_of_an_output_item_are_redacted_wherever_they_arrive() {
     let answer = json!({
         "type": "message",
         "role": "assistant",
         "content": [{"type": "output_text", "text": "ok"}]
     });
-    for (label, item) in tool_items(&format!("ssn {SSN}")) {
+    for (label, item) in output_items(&format!("ssn {SSN}")) {
         let document = json!({"object": "response", "output": [item, answer]});
         let item_done =
             json!({"type": "response.output_item.done", "output_index": 0, "item": item});
@@ -581,21 +646,53 @@ async fn hosted_tool_calls_and_results_are_redacted_wherever_they_arrive() {
             (SSE, sse(std::slice::from_ref(&completed))),
             (SSE, sse(&[item_done, completed])),
         ] {
-            assert_eq!(
-                deliver(guard("reject"), content_type, &body).await,
-                Err("pii:ssn".to_string()),
-                "{label}: {body}"
-            );
-            let delivered = deliver(guard("redact"), content_type, &body)
-                .await
-                .unwrap_or_else(|reason| panic!("{label}: refused with {reason}: {body}"));
-            assert!(!delivered.contains(SSN), "{label}: {delivered}");
-            assert_eq!(
-                delivered.matches("[REDACTED:pii:ssn]").count(),
-                body.matches(SSN).count(),
-                "{label}: {delivered}"
-            );
+            assert_every_occurrence_is_governed(label, content_type, &body).await;
         }
+    }
+}
+
+/// The source of a citation also has an event of its own, and a failed response
+/// has a message in place of an answer.
+#[tokio::test]
+async fn cited_sources_and_the_reason_of_a_failure_are_redacted() {
+    let secret = format!("ssn {SSN}");
+    let annotation = json!({"type": "url_citation", "url": "https://example.com", "title": secret});
+    let failed = json!({
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": secret},
+        "output": []
+    });
+    for (label, content_type, body) in [
+        ("failed response", JSON, failed.to_string()),
+        (
+            "response.failed",
+            SSE,
+            sse(&[json!({"type": "response.failed", "response": failed})]),
+        ),
+        (
+            "response.output_text.annotation.added",
+            SSE,
+            sse(&[json!({
+                "type": "response.output_text.annotation.added",
+                "output_index": 0,
+                "content_index": 0,
+                "annotation_index": 0,
+                "annotation": annotation
+            })]),
+        ),
+        (
+            "response.content_part.done",
+            SSE,
+            sse(&[json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "ok", "annotations": [annotation]}
+            })]),
+        ),
+    ] {
+        assert_every_occurrence_is_governed(label, content_type, &body).await;
     }
 }
 
@@ -638,7 +735,9 @@ async fn identifiers_and_encoded_media_in_a_tool_result_are_left_alone() {
         {"type": "computer_call_output", "call_id": SSN, "output": {
             "type": "computer_screenshot", "file_id": SSN, "image_url": SSN
         }},
-        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok"}]}
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [
+            {"type": "file_citation", "file_id": SSN, "filename": "a.txt", "index": 0}
+        ]}]}
     ]})
     .to_string();
     for action in ["reject", "redact"] {
@@ -650,15 +749,19 @@ async fn identifiers_and_encoded_media_in_a_tool_result_are_left_alone() {
     }
 }
 
-/// `max_completion_length` limits what the model wrote. A tool result is not
-/// part of it, although it is scanned.
+/// `max_completion_length` limits what the model wrote. A tool result, a tool
+/// description and the title of a source are not part of it, although they are
+/// scanned.
 #[tokio::test]
-async fn completion_length_leaves_tool_results_out() {
+async fn completion_length_leaves_the_texts_beside_the_answer_out() {
     let config = json!({"max_completion_length": 6, "action": "reject"});
     let response = |answer: &str| {
         json!({"object": "response", "output": [
             {"type": "mcp_call", "id": "m", "name": "find", "arguments": "{}", "output": "a long tool result"},
-            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer}]}
+            {"type": "mcp_list_tools", "id": "l", "tools": [{"name": "find", "description": "a long tool description"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer, "annotations": [
+                {"type": "url_citation", "url": "https://example.com", "title": "the long title of a page"}
+            ]}]}
         ]})
     };
     for (answer, within) in [("short", true), ("too long", false)] {

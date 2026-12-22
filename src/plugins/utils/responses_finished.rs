@@ -19,7 +19,8 @@ use std::fmt;
 
 use super::ai_response_shapes::{
     CONTENT_PART_TEXT_MEMBERS, OutputItemField, ResponsesEventField, embedded_response_document,
-    is_responses_event, visit_output_item_fields, visit_responses_event_fields,
+    is_responses_event, part_annotations, response_error_message, visit_annotation_texts,
+    visit_output_item_fields, visit_responses_event_fields,
 };
 use super::sse::{MAX_OPENAI_STREAM_ACCUMULATORS, SseTextKind};
 use crate::fips::approved::Sha256;
@@ -29,6 +30,8 @@ use crate::fips::approved::Sha256;
 enum Place {
     /// `$.output_text`
     OutputText,
+    /// `$.error.message`
+    ErrorMessage,
     /// `$.output[item].<member>`
     Item { item: usize, member: &'static str },
     /// `$.output[item].<list>[part].<member>`
@@ -36,6 +39,14 @@ enum Place {
         item: usize,
         list: &'static str,
         part: usize,
+        member: &'static str,
+    },
+    /// `$.output[item].<list>[part].annotations[annotation].<member>`
+    Annotation {
+        item: usize,
+        list: &'static str,
+        part: usize,
+        annotation: usize,
         member: &'static str,
     },
 }
@@ -53,6 +64,7 @@ impl FinishedText<'_> {
     pub fn json_path(&self) -> String {
         match self.place {
             Place::OutputText => "$.output_text".to_string(),
+            Place::ErrorMessage => "$.error.message".to_string(),
             Place::Item { item, member } => format!("$.output[{item}].{member}"),
             Place::Part {
                 item,
@@ -60,6 +72,13 @@ impl FinishedText<'_> {
                 part,
                 member,
             } => format!("$.output[{item}].{list}[{part}].{member}"),
+            Place::Annotation {
+                item,
+                list,
+                part,
+                annotation,
+                member,
+            } => format!("$.output[{item}].{list}[{part}].annotations[{annotation}].{member}"),
         }
     }
 }
@@ -94,6 +113,10 @@ pub fn visit_finished_texts<'a>(frame: &'a Value, visit: &mut impl FnMut(Finishe
         }
         ResponsesEventField::Part => visit_part(value, (item, list, part), visit),
         ResponsesEventField::Item => visit_item(value, item, visit),
+        ResponsesEventField::Annotation => {
+            let annotation = index("annotation_index").unwrap_or(0);
+            visit_annotation(value, (item, list, part), annotation, visit);
+        }
     });
     let Some(response) = embedded_response_document(frame) else {
         return;
@@ -102,6 +125,12 @@ pub fn visit_finished_texts<'a>(frame: &'a Value, visit: &mut impl FnMut(Finishe
         borrowed(response.get("output_text")),
         SseTextKind::ResponsesText,
         Place::OutputText,
+        visit,
+    );
+    push_text(
+        borrowed(response_error_message(response)),
+        SseTextKind::ResponsesText,
+        Place::ErrorMessage,
         visit,
     );
     let items = response.get("output").and_then(Value::as_array);
@@ -127,6 +156,22 @@ fn visit_item_member<'a>(
         OutputItemField::ToolName => SseTextKind::ResponsesToolName,
         OutputItemField::ToolInput => SseTextKind::ResponsesArguments,
         OutputItemField::ToolResult => SseTextKind::ResponsesToolResult,
+        // A definition steers the model, so it is judged in the request that
+        // shows it to the model.
+        OutputItemField::ToolDefinitions => return,
+        OutputItemField::Parts if value.is_string() => {
+            let kind = match member {
+                "summary" => SseTextKind::ResponsesReasoningSummary,
+                _ => SseTextKind::ResponsesText,
+            };
+            push_text(
+                borrowed(Some(value)),
+                kind,
+                Place::Item { item, member },
+                visit,
+            );
+            return;
+        }
         OutputItemField::Parts => {
             for (part, value) in value.as_array().into_iter().flatten().enumerate() {
                 visit_part(value, (item, member, part), visit);
@@ -147,6 +192,30 @@ fn visit_part<'a>(
             visit_part_member(value, member, at, visit);
         }
     }
+    for (index, annotation) in part_annotations(part).iter().enumerate() {
+        visit_annotation(annotation, at, index, visit);
+    }
+}
+
+/// The sources an answer cites come from a tool that the provider ran.
+fn visit_annotation<'a>(
+    value: &'a Value,
+    at: (usize, &'static str, usize),
+    annotation: usize,
+    visit: &mut impl FnMut(FinishedText<'a>),
+) {
+    let (item, list, part) = at;
+    visit_annotation_texts(value, &mut |member, text| {
+        let place = Place::Annotation {
+            item,
+            list,
+            part,
+            annotation,
+            member,
+        };
+        let text = Some(Cow::Borrowed(text));
+        push_text(text, SseTextKind::ResponsesToolResult, place, visit);
+    });
 }
 
 /// `at` is the output index, `content` or `summary`, and the index in that list.

@@ -66,6 +66,36 @@ fn the_text_of_a_done_event_has_its_document_path() {
             SseTextKind::ResponsesRefusal,
             "$.output[1].content[1].refusal",
         ),
+        (
+            json!({"type": "response.output_text.annotation.added", "output_index": 1, "content_index": 2, "annotation_index": 3, "annotation": {"type": "url_citation", "url": "b", "title": "a"}}),
+            SseTextKind::ResponsesToolResult,
+            "$.output[1].content[2].annotations[3].title",
+        ),
+        (
+            json!({"type": "response.content_part.done", "output_index": 1, "part": {"type": "output_text", "annotations": [{"title": ""}, {"filename": "a"}]}}),
+            SseTextKind::ResponsesToolResult,
+            "$.output[1].content[0].annotations[1].filename",
+        ),
+        (
+            json!({"type": "response.failed", "response": {"object": "response", "error": {"code": "b", "message": "a"}, "output": []}}),
+            SseTextKind::ResponsesText,
+            "$.error.message",
+        ),
+        (
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "message", "content": "a"}}),
+            SseTextKind::ResponsesText,
+            "$.output[1].content",
+        ),
+        (
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "reasoning", "summary": "a"}}),
+            SseTextKind::ResponsesReasoningSummary,
+            "$.output[1].summary",
+        ),
+        (
+            json!({"type": "response.output_item.done", "output_index": 1, "item": {"type": "image_generation_call", "result": "b", "revised_prompt": "a"}}),
+            SseTextKind::ResponsesToolResult,
+            "$.output[1].revised_prompt",
+        ),
     ] {
         assert_eq!(finished(&frame), owned(&[(kind, path, "a")]), "{frame}");
     }

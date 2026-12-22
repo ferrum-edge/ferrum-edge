@@ -663,8 +663,8 @@ pub enum SseTextKind {
     /// (`response.function_call_arguments.delta` events; extended shapes add
     /// the other tool kinds, see [`is_responses_tool_input_delta`]).
     ResponsesArguments,
-    /// What a tool the provider ran returned (`$.output[*].output`). No event
-    /// streams it in fragments, so only
+    /// What a tool the provider ran returned (`$.output[*].output`), the sources
+    /// an answer cites included. No event streams it in fragments, so only
     /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
     /// produces it.
     ResponsesToolResult,

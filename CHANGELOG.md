@@ -1768,6 +1768,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   provider. The new extraction path is `$.output[*].output`. See the
   [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-hosted-tool-results-of-the-responses-api).
 
+- **AI response plugins read the texts beside a Responses API answer.**
+  `ai_semantic_firewall` and `ai_response_guard` now read the titles and file
+  names of the sources an answer cites, the `revised_prompt` of an image
+  generation, the `pending_safety_checks` of a computer call and the
+  `error.message` of a failed response, in a buffered response and in a stream.
+  The firewall also reads an output item whose `content` is one string, and the
+  guard the descriptions of the tools that an `mcp_list_tools` or
+  `tool_search_output` item lists. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-the-texts-beside-a-responses-api-answer).
+
 - **Security: a response-header timeout on a request whose upload the client
   has not finished is no longer charged to the backend.** When
   `backend_read_timeout_ms` expires before response headers while the backend

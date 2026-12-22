@@ -169,6 +169,77 @@ fn hosted_tool_results() -> Vec<(&'static str, Value)> {
     ]
 }
 
+/// Other output items of a Responses API response, with the marker in a text
+/// that a client shows beside the answer or in place of it.
+fn output_items_with_text() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "openai responses message output[].content as one text",
+            json!({"type": "message", "role": "assistant", "content": MARKER}),
+        ),
+        (
+            "openai responses reasoning output[].summary as one text",
+            json!({"type": "reasoning", "id": "rs_1", "summary": MARKER}),
+        ),
+        (
+            "openai responses output[].content[].annotations[].title",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": ANSWER,
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com",
+                    "title": MARKER,
+                    "start_index": 0,
+                    "end_index": 4
+                }]
+            }]}),
+        ),
+        (
+            "openai responses output[].content[].annotations[].filename",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": ANSWER,
+                "annotations": [
+                    {"type": "file_citation", "file_id": "file_1", "filename": MARKER, "index": 4}
+                ]
+            }]}),
+        ),
+        (
+            "openai responses image generation output[].revised_prompt",
+            json!({
+                "type": "image_generation_call",
+                "id": "ig_1",
+                "status": "completed",
+                "result": "aGk=",
+                "revised_prompt": MARKER
+            }),
+        ),
+        (
+            "openai responses computer call output[].pending_safety_checks[].message",
+            json!({
+                "type": "computer_call",
+                "id": "cu_1",
+                "call_id": "call_1",
+                "action": {"type": "wait"},
+                "pending_safety_checks": [
+                    {"id": "sc_1", "code": "malicious_instructions", "message": MARKER}
+                ]
+            }),
+        ),
+    ]
+}
+
+/// A Responses API response that failed, with the marker in the reason.
+fn failed_response() -> Value {
+    json!({
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": MARKER},
+        "output": []
+    })
+}
+
 /// A Bedrock Converse response with an unremarkable answer and `block` beside
 /// it.
 fn converse_content_with(block: Value) -> Value {
@@ -455,8 +526,13 @@ fn response_shapes() -> Vec<ResponseShape> {
     shapes.extend(
         hosted_tool_results()
             .into_iter()
+            .chain(output_items_with_text())
             .map(|(name, item)| read_by_both(name, responses_output_with(item))),
     );
+    shapes.push(read_by_both(
+        "openai responses error.message",
+        failed_response(),
+    ));
     shapes.extend([
         ResponseShape {
             name: "openai chat choices[].message.content",
@@ -1017,8 +1093,9 @@ fn stream_shapes_beside_the_answer() -> Vec<StreamShape> {
 }
 
 /// The marker whole in one event of a Responses API stream, beside a streamed
-/// answer: what a hosted tool returned, which no event delivers in fragments,
-/// and finished copies that say something else than their fragments.
+/// answer: what a hosted tool returned and the other texts that no event delivers
+/// in fragments, and finished copies that say something else than their
+/// fragments.
 fn responses_streams_with_finished_output() -> Vec<(String, String)> {
     let answer = |text: &str| {
         json!({
@@ -1042,7 +1119,10 @@ fn responses_streams_with_finished_output() -> Vec<(String, String)> {
     });
 
     let mut streams = Vec::new();
-    for (name, item) in hosted_tool_results() {
+    for (name, item) in hosted_tool_results()
+        .into_iter()
+        .chain(output_items_with_text())
+    {
         streams.push((
             format!("{name} in response.output_item.done"),
             vec![item_done(1, &item)],
@@ -1052,7 +1132,31 @@ fn responses_streams_with_finished_output() -> Vec<(String, String)> {
             vec![completed(json!([item]))],
         ));
     }
+    let annotation = json!({"type": "url_citation", "url": "https://example.com", "title": MARKER});
     streams.extend([
+        (
+            "response.output_text.annotation.added".to_string(),
+            vec![json!({
+                "type": "response.output_text.annotation.added",
+                "output_index": 0,
+                "content_index": 0,
+                "annotation_index": 0,
+                "annotation": annotation
+            })],
+        ),
+        (
+            "an annotation in response.content_part.done".to_string(),
+            vec![json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ANSWER, "annotations": [annotation]}
+            })],
+        ),
+        (
+            "response.failed".to_string(),
+            vec![json!({"type": "response.failed", "response": failed_response()})],
+        ),
         (
             "response.output_text.done".to_string(),
             vec![json!({
@@ -1421,7 +1525,8 @@ async fn every_response_plugin_reads_every_provider_stream() {
 }
 
 /// A Responses API stream hands some output over whole: every hosted-tool result,
-/// and a copy of each text when it is finished. Both plugins read it there.
+/// the sources an answer cites, the reason of a failure, and a copy of each text
+/// when it is finished. Both plugins read it there.
 #[tokio::test]
 async fn both_response_plugins_read_output_a_stream_hands_over_whole() {
     for (name, body) in responses_streams_with_finished_output() {

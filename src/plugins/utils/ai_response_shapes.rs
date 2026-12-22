@@ -22,7 +22,7 @@
 
 use serde_json::{Map, Value};
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use super::sse::is_gemini_stream_frame;
 
@@ -234,6 +234,8 @@ pub enum ResponsesEventField {
     Part,
     /// One output item, the element type of the buffered `output[]`.
     Item,
+    /// One annotation of a content part (see [`visit_annotation_texts`]).
+    Annotation,
 }
 
 /// What one member of an OpenAI Responses API output item holds.
@@ -246,7 +248,10 @@ pub enum OutputItemField {
     /// What a tool the provider ran returned: a string, or a JSON document (see
     /// [`visit_tool_result_strings`]).
     ToolResult,
-    /// An array of content or summary parts.
+    /// The definitions of the tools that a server or a search offers (see
+    /// [`visit_tool_descriptions`]).
+    ToolDefinitions,
+    /// Content or summary parts: an array of them, or one text.
     Parts,
 }
 
@@ -257,7 +262,9 @@ pub enum OutputItemField {
 /// call, the `action` of a shell, computer, or web search call (`actions` when
 /// it is a batch), the `operation` of a patch call, and the `queries` of a file
 /// search. Tool results: the `output` and `error` of an MCP call, the `outputs`
-/// of a code interpreter call, and the `results` of a file search.
+/// of a code interpreter call, the `results` of a file search, the
+/// `revised_prompt` of an image generation, and the `pending_safety_checks` that
+/// a computer call asks the user to confirm.
 const OUTPUT_ITEM_FIELDS: &[(&str, OutputItemField)] = &[
     ("name", OutputItemField::ToolName),
     ("arguments", OutputItemField::ToolInput),
@@ -272,6 +279,9 @@ const OUTPUT_ITEM_FIELDS: &[(&str, OutputItemField)] = &[
     ("results", OutputItemField::ToolResult),
     ("result", OutputItemField::ToolResult),
     ("error", OutputItemField::ToolResult),
+    ("revised_prompt", OutputItemField::ToolResult),
+    ("pending_safety_checks", OutputItemField::ToolResult),
+    ("tools", OutputItemField::ToolDefinitions),
     ("content", OutputItemField::Parts),
     ("summary", OutputItemField::Parts),
 ];
@@ -385,9 +395,132 @@ pub fn visit_tool_result_strings_mut(value: &mut Value, visit: &mut impl FnMut(&
     }
 }
 
+/// Visit the texts that describe the tools in a list of definitions: every
+/// `description` and `title`, those inside a schema included. The other strings
+/// of a definition are names and accepted values, which a caller that rewrites
+/// must leave alone.
+pub fn visit_tool_descriptions<'a>(value: &'a Value, visit: &mut impl FnMut(&'a str)) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_descriptions(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members {
+                match member {
+                    Value::String(text) if is_description_member(name) => visit(text),
+                    _ => visit_tool_descriptions(member, visit),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewriting twin of [`visit_tool_descriptions`]: every value it hands over is a
+/// string.
+pub fn visit_tool_descriptions_mut(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_descriptions_mut(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                if member.is_string() && is_description_member(name) {
+                    visit(member);
+                } else {
+                    visit_tool_descriptions_mut(member, visit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_description_member(name: &str) -> bool {
+    matches!(name, "description" | "title")
+}
+
+/// Members of an annotation that a client shows as the source of an answer: the
+/// title of a web page, or the name of a file.
+const ANNOTATION_TEXT_MEMBERS: &[&str] = &["title", "filename"];
+
+/// The annotations of one content part.
+pub fn part_annotations(part: &Value) -> &[Value] {
+    part.get("annotations")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Visit every text of one annotation, with the name of its member.
+pub fn visit_annotation_texts<'a>(
+    annotation: &'a Value,
+    visit: &mut impl FnMut(&'static str, &'a str),
+) {
+    for &name in ANNOTATION_TEXT_MEMBERS {
+        if let Some(text) = annotation.get(name).and_then(Value::as_str) {
+            visit(name, text);
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_annotation_texts`]: every value it hands over is a
+/// string.
+pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    for &name in ANNOTATION_TEXT_MEMBERS {
+        if let Some(text) = annotation.get_mut(name).filter(|text| text.is_string()) {
+            visit(text);
+        }
+    }
+}
+
+/// The texts of all annotations of one content part, each different one on a
+/// line of its own: a long answer cites the same few sources again and again.
+pub fn annotation_lines(part: &Value) -> String {
+    let mut seen = HashSet::new();
+    let mut lines = String::new();
+    for annotation in part_annotations(part) {
+        visit_annotation_texts(annotation, &mut |_, text| {
+            if seen.insert(text) {
+                if !lines.is_empty() {
+                    lines.push('\n');
+                }
+                lines.push_str(text);
+            }
+        });
+    }
+    lines
+}
+
+/// Whether a JSON document is a Responses API response, rather than an error
+/// body or another API's document.
+fn is_responses_document(document: &Value) -> bool {
+    document.get("object").and_then(Value::as_str) == Some("response")
+        || document.get("output").is_some_and(Value::is_array)
+}
+
+/// Why a Responses API response failed: its `error.message`, which a client
+/// shows in place of an answer.
+pub fn response_error_message(document: &Value) -> Option<&Value> {
+    if !is_responses_document(document) {
+        return None;
+    }
+    document.get("error")?.get("message")
+}
+
+/// Rewriting twin of [`response_error_message`].
+pub fn response_error_message_mut(document: &mut Value) -> Option<&mut Value> {
+    response_error_message(document)?;
+    document.get_mut("error")?.get_mut("message")
+}
+
 impl OutputItemField {
-    /// The value of such a member as one text. `None` for [`Self::Parts`], which
-    /// hold one text each, and for a value that is no text.
+    /// The value of such a member as one text. `None` for [`Self::Parts`] and
+    /// [`Self::ToolDefinitions`], which hold many texts, and for a value that is
+    /// no text.
     ///
     /// A string is read as it is. Of a JSON document, tool input is serialized
     /// compactly, and a tool result is reduced to its strings.
@@ -396,7 +529,7 @@ impl OutputItemField {
             Self::ToolName => value.as_str().map(Cow::Borrowed),
             Self::ToolInput => tool_input_text(value),
             Self::ToolResult => Some(tool_result_text(value)),
-            Self::Parts => None,
+            Self::ToolDefinitions | Self::Parts => None,
         }
     }
 }
@@ -435,8 +568,8 @@ pub const CONTENT_PART_TEXT_MEMBERS: &[&str] = &["text", "refusal", "transcript"
 /// piece of output whose fragments the `*.delta` events already streamed:
 /// `*.done` (`text`, `refusal`, `transcript`, `name`, and a tool's `arguments`,
 /// `input`, or `code`), `response.content_part.*` and
-/// `response.reasoning_summary_part.*` (`part`), and `response.output_item.*`
-/// (`item`).
+/// `response.reasoning_summary_part.*` (`part`), `response.output_item.*`
+/// (`item`), and `response.output_text.annotation.added` (`annotation`).
 const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("text", ResponsesEventField::Text),
     ("refusal", ResponsesEventField::Text),
@@ -447,6 +580,7 @@ const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("code", ResponsesEventField::Arguments),
     ("part", ResponsesEventField::Part),
     ("item", ResponsesEventField::Item),
+    ("annotation", ResponsesEventField::Annotation),
 ];
 
 /// Visit every finished piece of output an OpenAI Responses API stream event

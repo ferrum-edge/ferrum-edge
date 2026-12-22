@@ -21,9 +21,9 @@ use url::{Host, Url};
 
 use super::utils::ai_response_shapes::{
     JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
-    cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
-    is_responses_event, looks_like_json, parse_json_records, stream_frame_array, strip_json_bom,
-    visit_message_side_texts, visit_output_item_fields,
+    annotation_lines, cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
+    is_responses_event, looks_like_json, parse_json_records, response_error_message,
+    stream_frame_array, strip_json_bom, visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -137,7 +137,8 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.output[*].summary[*].text",
     "$.output[*].name",
     "$.output[*].arguments",
-    // What a tool the provider ran returned to the client beside the answer.
+    // What a tool the provider ran returned to the client beside the answer, and
+    // the sources that the answer cites.
     "$.output[*].output",
     // Google Gemini / Vertex `generateContent` — a buffered response, and the
     // document a streamed `streamGenerateContent?alt=sse` response is
@@ -7692,14 +7693,23 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.output_text" => extract_text_value(
-            json.get("output_text"),
-            direction,
-            SegmentKind::AssistantMessage,
-            Some("assistant".to_string()),
-            Some(prefixed_json_path(prefix, "$.output_text".to_string())),
-            segments,
-        ),
+        // The answer of a Responses API response, and the message that stands in
+        // for it when the response failed.
+        "$.output_text" => {
+            for (value, path) in [
+                (json.get("output_text"), "$.output_text"),
+                (response_error_message(json), "$.error.message"),
+            ] {
+                extract_text_value(
+                    value,
+                    direction,
+                    SegmentKind::AssistantMessage,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(prefix, path.to_string())),
+                    segments,
+                );
+            }
+        }
         // A Responses-API content part holds `text`, or the `transcript` of an
         // audio part.
         "$.output[*].content[*].text" => extract_output_part_fields(
@@ -7732,14 +7742,17 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.output[*].output" => extract_output_item_fields(
-            json,
-            direction,
-            SegmentKind::GenericText,
-            OutputItemField::ToolResult,
-            prefix,
-            segments,
-        ),
+        "$.output[*].output" => {
+            extract_output_item_fields(
+                json,
+                direction,
+                SegmentKind::GenericText,
+                OutputItemField::ToolResult,
+                prefix,
+                segments,
+            );
+            extract_output_annotations(json, direction, prefix, segments);
+        }
         "$.candidates[*].content.parts[*].text" => {
             extract_gemini_candidates(json, direction, prefix, segments)
         }
@@ -8497,6 +8510,37 @@ fn extract_output_item_fields(
     }
 }
 
+/// Push the sources that each Responses-API content part cites, as one text per
+/// part. They come from a tool that the provider ran, not from the model.
+fn extract_output_annotations(
+    json: &Value,
+    direction: Direction,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let output = json.get("output").and_then(Value::as_array);
+    for (output_index, item) in output.into_iter().flatten().enumerate() {
+        let parts = item.get("content").and_then(Value::as_array);
+        for (part_index, part) in parts.into_iter().flatten().enumerate() {
+            let sources = annotation_lines(part);
+            if sources.is_empty() {
+                continue;
+            }
+            push_segment(
+                direction,
+                SegmentKind::GenericText,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.output[{output_index}].content[{part_index}].annotations"),
+                )),
+                &sources,
+                segments,
+            );
+        }
+    }
+}
+
 /// Push the named `fields` of each part in the `list` (`content` or `summary`)
 /// of each Responses-API `output[]` item.
 fn extract_output_part_fields(
@@ -8511,6 +8555,22 @@ fn extract_output_part_fields(
         return;
     };
     for (output_index, item) in output.iter().enumerate() {
+        // One text in place of the parts.
+        if fields.contains(&"text")
+            && let Some(text) = item.get(list).and_then(Value::as_str)
+        {
+            push_segment(
+                direction,
+                SegmentKind::AssistantMessage,
+                Some("assistant".to_string()),
+                Some(prefixed_json_path(
+                    prefix,
+                    format!("$.output[{output_index}].{list}"),
+                )),
+                text,
+                segments,
+            );
+        }
         let parts = item.get(list).and_then(Value::as_array);
         for (part_index, part) in parts.into_iter().flatten().enumerate() {
             for field in fields {
