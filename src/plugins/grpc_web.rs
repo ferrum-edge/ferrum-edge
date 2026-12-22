@@ -1328,7 +1328,10 @@ impl GrpcWebPlugin {
         response_headers: &HashMap<String, String>,
         provenance: TrailerFrameProvenance,
         ceiling: usize,
-    ) -> (crate::plugins::BoundedResponseBodyConstruction, Option<u32>) {
+    ) -> (
+        crate::plugins::BoundedResponseBodyConstruction,
+        Option<GrpcWebTerminal>,
+    ) {
         use crate::plugins::BoundedResponseBodyConstruction;
 
         // Only transform if response content-type is gRPC-Web (set by after_proxy)
@@ -1398,7 +1401,7 @@ impl GrpcWebPlugin {
             provenance.shadowed_trailers,
             provenance.policy_state,
         );
-        let emitted_grpc_status = trailer_plan.emitted_grpc_status();
+        let emitted_terminal = trailer_plan.emitted_terminal();
         let mut counted = CountingTrailerPayloadSink::with_ceiling(payload_ceiling);
         if !trailer_plan.write(&mut counted) {
             return (BoundedResponseBodyConstruction::CapacityRefused, None);
@@ -1453,7 +1456,7 @@ impl GrpcWebPlugin {
             );
             (
                 BoundedResponseBodyConstruction::Replaced(encoded),
-                Some(emitted_grpc_status),
+                Some(emitted_terminal),
             )
         } else {
             for segment in [body, &frame_header[..]] {
@@ -1478,7 +1481,7 @@ impl GrpcWebPlugin {
             );
             (
                 BoundedResponseBodyConstruction::Replaced(framed),
-                Some(emitted_grpc_status),
+                Some(emitted_terminal),
             )
         }
     }
@@ -3521,6 +3524,31 @@ impl GrpcWebFrameScanner {
 /// a longer line is skipped without being retained.
 const TRAILER_STATUS_LINE_CAP: usize = 64;
 
+/// The terminal `grpc-status` and `grpc-message` of one gRPC-Web trailer frame.
+/// They are read and recorded together, so transaction metadata never pairs a
+/// frame's status with a message from another source (#8099).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GrpcWebTerminal {
+    pub(crate) status: u32,
+    /// `None` when the frame carries no `grpc-message` or only empty ones.
+    pub(crate) message: Option<String>,
+}
+
+impl GrpcWebTerminal {
+    /// Record both values, dropping any earlier message the frame does not
+    /// carry.
+    pub(crate) fn record<MS: std::hash::BuildHasher>(
+        &self,
+        metadata: &mut HashMap<String, String, MS>,
+    ) {
+        crate::proxy::insert_grpc_error_metadata(
+            metadata,
+            self.status,
+            self.message.as_deref().unwrap_or(""),
+        );
+    }
+}
+
 /// Why a pass-through gRPC-Web response's terminal status could not be read
 /// although its body carries one.
 ///
@@ -3577,7 +3605,9 @@ impl PassthroughGrpcStatus {
     }
 
     /// Record this outcome in transaction metadata, unless a status is already
-    /// recorded there: a gateway-authored terminal owns its own status.
+    /// recorded there: a gateway-authored terminal owns its own status. A
+    /// `grpc_message` without a status describes no response the client
+    /// receives, so it is dropped rather than paired with this outcome (#8099).
     pub(crate) fn record<MS: std::hash::BuildHasher>(
         self,
         metadata: &mut HashMap<String, String, MS>,
@@ -3585,6 +3615,7 @@ impl PassthroughGrpcStatus {
         if metadata.contains_key("grpc_status") {
             return;
         }
+        metadata.remove("grpc_message");
         match self {
             Self::Status(code) => {
                 metadata.insert("grpc_status".to_string(), code.to_string());
@@ -3697,6 +3728,11 @@ pub(crate) struct GrpcWebTrailerStatusObserver {
     terminal_status: Option<u32>,
     terminal_unreadable: bool,
     malformed: bool,
+    /// Payload of the latest uncompressed trailer frame, retained only for a
+    /// reader of a complete buffered body that also needs its `grpc-message`
+    /// ([`grpc_web_body_trailer_terminal`]). Streaming observers leave it unset
+    /// and retain nothing.
+    trailer_payload: Option<Vec<u8>>,
 }
 
 impl GrpcWebTrailerStatusObserver {
@@ -3719,6 +3755,7 @@ impl GrpcWebTrailerStatusObserver {
             terminal_status: None,
             terminal_unreadable: false,
             malformed: false,
+            trailer_payload: None,
         }
     }
 
@@ -3845,6 +3882,9 @@ impl GrpcWebTrailerStatusObserver {
         self.frame_status = None;
         self.line_len = 0;
         self.line_overflowed = false;
+        if let Some(payload) = self.trailer_payload.as_mut() {
+            payload.clear();
+        }
         self.frame = if flag & GRPC_FRAME_TRAILER == 0 {
             ObservedGrpcWebFrame::Message
         } else if flag == GRPC_FRAME_TRAILER {
@@ -3874,6 +3914,9 @@ impl GrpcWebTrailerStatusObserver {
     }
 
     fn read_trailer_bytes(&mut self, bytes: &[u8]) {
+        if let Some(payload) = self.trailer_payload.as_mut() {
+            payload.extend_from_slice(bytes);
+        }
         for &byte in bytes {
             if byte == b'\n' {
                 self.finish_trailer_line();
@@ -3991,14 +4034,30 @@ pub(crate) fn passthrough_body_trailer_status(
     observer.outcome()
 }
 
-/// The terminal status the final trailer frame of a complete gRPC-Web body
-/// names, read in the framing its own `content-type` declares, whether the
-/// exchange is pass-through or translated. `None` when the headers do not
-/// declare gRPC-Web or the body has no final trailer frame naming a status.
-pub(crate) fn grpc_web_body_trailer_status(
+/// The first non-empty `grpc-message` line of an uncompressed gRPC-Web trailer
+/// frame payload, as it is on the wire. A value that is not UTF-8 is skipped.
+fn trailer_payload_grpc_message(payload: &[u8]) -> Option<String> {
+    payload.split(|&byte| byte == b'\n').find_map(|line| {
+        let colon = line.iter().position(|&byte| byte == b':')?;
+        let (name, value) = (&line[..colon], &line[colon + 1..]);
+        if !name.trim_ascii().eq_ignore_ascii_case(b"grpc-message") {
+            return None;
+        }
+        // The trim also takes the line's own carriage return.
+        let value = std::str::from_utf8(value).ok()?.trim();
+        (!value.is_empty()).then(|| value.to_string())
+    })
+}
+
+/// The terminal status and message the final trailer frame of a complete
+/// gRPC-Web body carries, read in the framing its own `content-type` declares,
+/// whether the exchange is pass-through or translated. `Err` names why a frame
+/// that is present cannot be read. `None` when the headers do not declare
+/// gRPC-Web or the body has no final trailer frame naming a status.
+pub(crate) fn grpc_web_body_trailer_terminal(
     response_headers: &HashMap<String, String>,
     body: &[u8],
-) -> Option<PassthroughGrpcStatus> {
+) -> Option<Result<GrpcWebTerminal, GrpcWebTrailerUnreadable>> {
     let content_type = response_headers.get("content-type")?;
     if !is_grpc_web_content_type(content_type) {
         return None;
@@ -4006,8 +4065,18 @@ pub(crate) fn grpc_web_body_trailer_status(
     let mut observer =
         PassthroughFraming::from_response(is_grpc_web_text(content_type), response_headers)
             .observer();
+    observer.trailer_payload = Some(Vec::new());
     observer.push(body);
-    observer.outcome()
+    Some(match observer.outcome()? {
+        PassthroughGrpcStatus::Status(status) => Ok(GrpcWebTerminal {
+            status,
+            message: observer
+                .trailer_payload
+                .as_deref()
+                .and_then(trailer_payload_grpc_message),
+        }),
+        PassthroughGrpcStatus::Unreadable(reason) => Err(reason),
+    })
 }
 
 /// Record the authoritative response message count for a complete, buffered
@@ -4738,6 +4807,21 @@ impl<'a> TrailerFramePlan<'a> {
             .unwrap_or_else(|| http_response_status_to_grpc_status(self.http_status.unwrap_or(200)))
     }
 
+    /// The terminal status and message [`Self::write`] emits, for callers that
+    /// record what the client receives (#8099). The message is the first
+    /// non-empty `grpc-message` occurrence the frame forwards.
+    fn emitted_terminal(&self) -> GrpcWebTerminal {
+        GrpcWebTerminal {
+            status: self.emitted_grpc_status(),
+            message: self
+                .fields
+                .iter()
+                .filter(|(name, _)| &**name == "grpc-message")
+                .find_map(|(_, value)| first_emittable_grpc_message(value))
+                .map(str::to_owned),
+        }
+    }
+
     /// Emit the planned payload into `payload`. Returns `false` only when the
     /// sink refused a write.
     fn write<S: TrailerPayloadSink>(&self, payload: &mut S) -> bool {
@@ -4828,18 +4912,35 @@ pub(crate) fn first_emittable_grpc_status(value: &str) -> Option<u32> {
         .find_map(|occurrence| occurrence.trim().parse::<u32>().ok())
 }
 
-/// The terminal status of the trailer frame a buffered translated gRPC-Web
-/// response is reframed with: the frame
+/// The first non-empty `grpc-message` occurrence a gRPC-Web trailer frame
+/// forwards from a stored (LF-joined) value, under the same rules
+/// [`TrailerFramePlan::write`] applies: a value carrying a carriage return is
+/// rejected whole, and each occurrence must be printable ASCII
+/// ([`is_valid_trailer_value`]).
+fn first_emittable_grpc_message(value: &str) -> Option<&str> {
+    if value.contains('\r') {
+        return None;
+    }
+    value
+        .split('\n')
+        .filter(|occurrence| is_valid_trailer_value(occurrence))
+        .map(str::trim)
+        .find(|occurrence| !occurrence.is_empty())
+}
+
+/// The terminal status and message of the trailer frame a buffered translated
+/// gRPC-Web response is reframed with: the frame
 /// [`sync_translated_body_trailer_frame_into`] writes (or found already
 /// identical) from `reconciled_trailers` and `http_status`. The buffered
-/// gRPC paths record this value once that sync validated the body's trailer
-/// frame, so the logged status is the one the client receives (#7811); the
-/// map-based refresh reads `grpc-status` without the frame's value checks.
-pub(crate) fn translated_trailer_frame_grpc_status(
+/// gRPC paths record this pair once that sync validated the body's trailer
+/// frame, so the logged values are the ones the client receives (#7811,
+/// #8099); the map-based refresh reads `grpc-status` without the frame's value
+/// checks.
+pub(crate) fn translated_trailer_frame_terminal(
     reconciled_trailers: &HashMap<String, String>,
     http_status: Option<u16>,
-) -> u32 {
-    TrailerFramePlan::new(reconciled_trailers, http_status, None, None, None).emitted_grpc_status()
+) -> GrpcWebTerminal {
+    TrailerFramePlan::new(reconciled_trailers, http_status, None, None, None).emitted_terminal()
 }
 
 /// Parse gRPC length-prefixed frames from a byte buffer.
@@ -5534,7 +5635,7 @@ impl Plugin for GrpcWebPlugin {
         } else {
             body
         };
-        let (translated, emitted_grpc_status) = match self.transform_grpc_web_response_body(
+        let (translated, emitted_terminal) = match self.transform_grpc_web_response_body(
             body,
             content_type,
             response_headers,
@@ -5548,8 +5649,8 @@ impl Plugin for GrpcWebPlugin {
         ) {
             (
                 crate::plugins::BoundedResponseBodyConstruction::Replaced(bytes),
-                Some(emitted_grpc_status),
-            ) => (bytes, emitted_grpc_status),
+                Some(emitted_terminal),
+            ) => (bytes, emitted_terminal),
             _ => {
                 // Once this instance owns the translation, every construction
                 // failure is fail-closed. `after_proxy` has already relabelled
@@ -5561,14 +5662,14 @@ impl Plugin for GrpcWebPlugin {
                 return None;
             }
         };
-        // Record the exact status emitted in the trailer frame built above
-        // (#7811), so buffered translated paths without a subsequent trailer
-        // reframe (Trailers-Only mesh, native H3, generic buffered) log the
-        // same status the client receives. Later reframes (`store_charged_*` /
-        // `reconcile_mesh_translated_grpc_web_body`) and replacement terminals
-        // update this key if they rewrite or replace the response.
-        ctx.metadata
-            .insert("grpc_status".to_string(), emitted_grpc_status.to_string());
+        // Record the exact status and message emitted in the trailer frame
+        // built above (#7811, #8099), so buffered translated paths without a
+        // subsequent trailer reframe (Trailers-Only mesh, native H3, generic
+        // buffered) log the same pair the client receives. Later reframes
+        // (`store_charged_*` / `reconcile_mesh_translated_grpc_web_body`) and
+        // replacement terminals update both keys if they rewrite or replace
+        // the response.
+        emitted_terminal.record(&mut ctx.metadata);
         ctx.metadata.insert(
             META_GRPC_WEB_RESPONSE_TRANSLATED.to_string(),
             self.instance_id_str.clone(),

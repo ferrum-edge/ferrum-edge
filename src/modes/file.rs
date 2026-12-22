@@ -1126,7 +1126,7 @@ pub async fn serve(
         (&env_config.dtls_cert_path, &env_config.dtls_key_path)
     {
         // Shared DTLS expiry gate with `ferrum-edge validate` (issue #2976).
-        if let Err(e) = startup_security::validate_dtls_material(&env_config) {
+        if let Err(e) = startup_security::validate_dtls_material(&env_config, &tls_policy) {
             shutdown_file_background_startup_tasks(&shutdown_tx, &proxy_state, background_handles)
                 .await;
             return Err(e);

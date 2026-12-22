@@ -3122,6 +3122,11 @@ fn mesh_translated_reframe_records_the_trailer_frame_grpc_status() {
         "the recorded status must be the one in the client-visible trailer frame"
     );
     assert_eq!(
+        ctx.metadata.get("grpc_message").map(String::as_str),
+        Some("missing"),
+        "the recorded message must match the client-visible trailer frame (#8099)"
+    );
+    assert_eq!(
         response_headers
             .get("content-length")
             .and_then(|value| value.parse::<usize>().ok()),
@@ -3155,6 +3160,10 @@ async fn response_rejection_replaces_a_recorded_grpc_status() {
         ctx.metadata.get("grpc_status").map(String::as_str),
         Some("7")
     );
+    assert_eq!(
+        ctx.metadata.get("grpc_message").map(String::as_str),
+        Some("denied")
+    );
 
     // The gRPC-Web writer strips a `grpc-status` header, so the body trailer
     // frame the client receives wins over a header claiming success.
@@ -3175,6 +3184,7 @@ async fn response_rejection_replaces_a_recorded_grpc_status() {
         ctx.metadata.get("grpc_status").map(String::as_str),
         Some("7")
     );
+    assert!(!ctx.metadata.contains_key("grpc_message"));
 
     // A trailers-only rejection carries the status in its headers.
     let mut ctx = create_grpc_web_context("application/grpc-web");
@@ -6442,5 +6452,324 @@ async fn transform_response_body_records_emitted_trailer_frame_grpc_status() {
                 "logged grpc_status must match emitted frame for {request_ct} / {raw_status:?}"
             );
         }
+    }
+}
+
+/// #8099: `record_final_rejection_grpc_status` must never fall back to an
+/// unseen HTTP `grpc-status` header when a non-empty gRPC-Web body has an
+/// unreadable (compressed or content-encoded) or truncated trailer frame, must
+/// extract `grpc-message` from the final trailer frame (binary and text), and
+/// must refresh or clear `grpc_message` even when `grpc_status` matches an
+/// earlier hook's status.
+#[test]
+fn final_rejection_grpc_status_keeps_message_parity_and_never_falls_back_on_unreadable_frame() {
+    use base64::Engine;
+    use base64::engine::general_purpose::STANDARD as BASE64;
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, record_final_rejection_grpc_status_for_test,
+    };
+
+    // 1. Compressed trailer frame (0x81) with a leftover HTTP `grpc-status`
+    // header: records `grpc_status_unreadable`, omits `grpc_status` and
+    // `grpc_message`, and never falls back to the unseen header.
+    let mut compressed = vec![0x81, 0x00, 0x00, 0x00, 0x04];
+    compressed.extend_from_slice(b"gzip");
+    let headers_with_stale_status = HashMap::from([
+        (
+            "content-type".to_string(),
+            "application/grpc-web+proto".to_string(),
+        ),
+        ("grpc-status".to_string(), "0".to_string()),
+        ("grpc-message".to_string(), "unseen header".to_string()),
+    ]);
+    let mut metadata = HashMap::from([
+        ("grpc_status".to_string(), "13".to_string()),
+        ("grpc_message".to_string(), "stale".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(
+        &mut metadata,
+        &headers_with_stale_status,
+        &compressed,
+    );
+    assert!(!metadata.contains_key("grpc_status"));
+    assert!(!metadata.contains_key("grpc_message"));
+    assert_eq!(
+        metadata.get("grpc_status_unreadable").map(String::as_str),
+        Some("compressed_trailer_frame")
+    );
+
+    // Content-encoded non-empty gRPC-Web body with a leftover `grpc-status`
+    // header also records `content_encoded_body` without falling back.
+    let mut encoded_headers = headers_with_stale_status.clone();
+    encoded_headers.insert("content-encoding".to_string(), "gzip".to_string());
+    let mut metadata = HashMap::from([
+        ("grpc_status".to_string(), "13".to_string()),
+        ("grpc_message".to_string(), "stale".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(&mut metadata, &encoded_headers, b"opaque-bytes");
+    assert!(!metadata.contains_key("grpc_status"));
+    assert!(!metadata.contains_key("grpc_message"));
+    assert_eq!(
+        metadata.get("grpc_status_unreadable").map(String::as_str),
+        Some("content_encoded_body")
+    );
+
+    // Truncated gRPC-Web trailer frame with a leftover `grpc-status` header
+    // omits status instead of falling back to the stripped header.
+    let truncated = [0x80, 0x00, 0x00, 0x00, 0x20, b'g', b'r', b'p', b'c'];
+    let mut metadata = HashMap::from([
+        ("grpc_status".to_string(), "13".to_string()),
+        ("grpc_message".to_string(), "stale".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(
+        &mut metadata,
+        &headers_with_stale_status,
+        &truncated,
+    );
+    assert!(!metadata.contains_key("grpc_status"));
+    assert!(!metadata.contains_key("grpc_message"));
+    assert!(!metadata.contains_key("grpc_status_unreadable"));
+
+    // 2 & 3. Same status code with a different message, long message (> 64B,
+    // with colon), or absent message in a gRPC-Web trailer frame (binary and
+    // base64 text) refreshes or clears `grpc_message` and ignores headers.
+    let long_msg = "upstream policy rejected request: token scope mismatch on service.method/Call exceeding 64 bytes";
+    assert!(long_msg.len() > 64);
+    let binary_frame = build_trailer_frame(&HashMap::from([
+        ("grpc-status".to_string(), "13".to_string()),
+        ("grpc-message".to_string(), long_msg.to_string()),
+    ]));
+    for (ct, body) in [
+        ("application/grpc-web+proto", binary_frame.clone()),
+        (
+            "application/grpc-web-text+proto",
+            BASE64.encode(&binary_frame).into_bytes(),
+        ),
+    ] {
+        let mut metadata = HashMap::from([
+            ("grpc_status".to_string(), "13".to_string()),
+            ("grpc_message".to_string(), "old".to_string()),
+            (
+                "grpc_status_unreadable".to_string(),
+                "compressed_trailer_frame".to_string(),
+            ),
+        ]);
+        let headers = HashMap::from([
+            ("content-type".to_string(), ct.to_string()),
+            ("grpc-status".to_string(), "0".to_string()),
+            ("grpc-message".to_string(), "wrong header".to_string()),
+        ]);
+        record_final_rejection_grpc_status_for_test(&mut metadata, &headers, &body);
+        assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("13"));
+        assert_eq!(
+            metadata.get("grpc_message").map(String::as_str),
+            Some(long_msg)
+        );
+        assert!(!metadata.contains_key("grpc_status_unreadable"));
+    }
+
+    // Same status code with NO `grpc-message` in the trailer frame clears the
+    // earlier hook's `grpc_message`.
+    let status_only_frame = build_trailer_frame(&HashMap::from([(
+        "grpc-status".to_string(),
+        "13".to_string(),
+    )]));
+    let mut metadata = HashMap::from([
+        ("grpc_status".to_string(), "13".to_string()),
+        ("grpc_message".to_string(), "old".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(
+        &mut metadata,
+        &headers_with_stale_status,
+        &status_only_frame,
+    );
+    assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("13"));
+    assert!(!metadata.contains_key("grpc_message"));
+
+    // Only the final frame counts: neither value of an earlier trailer frame
+    // survives, and an empty `grpc-message` line is no message.
+    let mut two_frames = binary_frame.clone();
+    let last = b"grpc-status: 7\r\ngrpc-message: \r\n";
+    two_frames.push(0x80);
+    two_frames.extend_from_slice(&(last.len() as u32).to_be_bytes());
+    two_frames.extend_from_slice(last);
+    let mut metadata = HashMap::new();
+    record_final_rejection_grpc_status_for_test(
+        &mut metadata,
+        &headers_with_stale_status,
+        &two_frames,
+    );
+    assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("7"));
+    assert!(!metadata.contains_key("grpc_message"));
+
+    // Trailers-Only (empty body) with the same status code also refreshes or
+    // clears `grpc_message` from headers.
+    let mut metadata = HashMap::from([
+        ("grpc_status".to_string(), "13".to_string()),
+        ("grpc_message".to_string(), "old".to_string()),
+    ]);
+    let headers = HashMap::from([
+        ("content-type".to_string(), "application/grpc".to_string()),
+        ("grpc-status".to_string(), "13".to_string()),
+        ("grpc-message".to_string(), "new".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(&mut metadata, &headers, &[]);
+    assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("13"));
+    assert_eq!(
+        metadata.get("grpc_message").map(String::as_str),
+        Some("new")
+    );
+
+    let headers_without_msg = HashMap::from([
+        ("content-type".to_string(), "application/grpc".to_string()),
+        ("grpc-status".to_string(), "13".to_string()),
+    ]);
+    record_final_rejection_grpc_status_for_test(&mut metadata, &headers_without_msg, &[]);
+    assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("13"));
+    assert!(!metadata.contains_key("grpc_message"));
+}
+
+/// #8099: `GrpcWebPlugin::transform_response_body_with_context` and
+/// `reconcile_mesh_translated_grpc_web_body` update or clear `grpc_message`
+/// atomically alongside `grpc_status` so no stale `grpc_message` survives.
+#[tokio::test]
+async fn buffered_grpc_web_translation_and_mesh_reconcile_sync_grpc_message() {
+    use ferrum_edge::_test_support::{
+        build_trailer_frame, reconcile_mesh_translated_grpc_web_body_for_test,
+    };
+    use ferrum_edge::plugins::grpc_web::{
+        bridge_backend_trailer_provenance_for_frame, capture_bridged_trailer_split_for_policy,
+        promote_bridged_trailer_provenance,
+    };
+
+    let plugin = create_plugin_default();
+    let data_frame: &[u8] = &[0x00, 0x00, 0x00, 0x00, 0x04, b'p', b'o', b'n', b'g'];
+
+    // Part A: `GrpcWebPlugin::transform_response_body_with_context` replaces
+    // stale `grpc_message` with the emitted frame's message, and clears it when
+    // the frame emits no valid `grpc-message`.
+    for (request_ct, raw_status, raw_message, expected_status, expected_message) in [
+        (
+            "application/grpc-web+proto",
+            "13",
+            Some("fresh error"),
+            "13",
+            Some("fresh error"),
+        ),
+        ("application/grpc-web-text+proto", "0", None, "0", None),
+        (
+            "application/grpc-web+proto",
+            "13",
+            Some("\tnot-emittable"),
+            "13",
+            None,
+        ),
+    ] {
+        let mut ctx = create_grpc_web_context(request_ct);
+        assert!(matches!(
+            plugin.on_request_received(&mut ctx).await,
+            PluginResult::Continue
+        ));
+        let mut headers = ctx.headers.clone();
+        assert!(matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+
+        let mut response_headers = HashMap::from([
+            ("content-type".to_string(), "application/grpc".to_string()),
+            ("grpc-status".to_string(), raw_status.to_string()),
+        ]);
+        if let Some(msg) = raw_message {
+            response_headers.insert("grpc-message".to_string(), msg.to_string());
+        }
+        assert!(matches!(
+            plugin
+                .after_proxy(&mut ctx, 200, &mut response_headers)
+                .await,
+            PluginResult::Continue
+        ));
+        ctx.metadata
+            .insert("grpc_status".to_string(), "13".to_string());
+        ctx.metadata
+            .insert("grpc_message".to_string(), "stale".to_string());
+
+        let _ = plugin
+            .transform_response_body_with_context(
+                &mut ctx,
+                data_frame,
+                response_headers.get("content-type").map(String::as_str),
+                &response_headers,
+            )
+            .await
+            .expect("translated gRPC-Web response body");
+        assert_eq!(
+            ctx.metadata.get("grpc_status").map(String::as_str),
+            Some(expected_status)
+        );
+        assert_eq!(
+            ctx.metadata.get("grpc_message").map(String::as_str),
+            expected_message
+        );
+    }
+
+    // Part B: `reconcile_mesh_translated_grpc_web_body` clears stale
+    // `grpc_message` when the reconciled trailer frame carries none, and
+    // updates it when it carries a new message for the same status.
+    for (backend_trailers, expected_status, expected_message) in [
+        (
+            HashMap::from([
+                ("grpc-status".to_string(), "13".to_string()),
+                ("grpc-message".to_string(), "new".to_string()),
+            ]),
+            "13",
+            Some("new"),
+        ),
+        (
+            HashMap::from([("grpc-status".to_string(), "0".to_string())]),
+            "0",
+            None,
+        ),
+    ] {
+        let mut response_headers = HashMap::from([(
+            "content-type".to_string(),
+            "application/grpc-web".to_string(),
+        )]);
+        bridge_backend_trailer_provenance_for_frame(&mut response_headers, &backend_trailers);
+        response_headers.extend(backend_trailers.clone());
+        let split = capture_bridged_trailer_split_for_policy(&response_headers)
+            .expect("bridged trailer split");
+
+        let mut ctx = create_grpc_web_context("application/grpc-web");
+        promote_bridged_trailer_provenance(&mut ctx.metadata, &mut response_headers);
+        ctx.metadata
+            .insert("grpc_status".to_string(), "13".to_string());
+        ctx.metadata
+            .insert("grpc_message".to_string(), "old".to_string());
+
+        let mut body = data_frame.to_vec();
+        body.extend(build_trailer_frame(&HashMap::from([(
+            "grpc-status".to_string(),
+            "7".to_string(),
+        )])));
+        let mut body = bytes::Bytes::from(body);
+        let mut response_status = 200u16;
+
+        let refused = reconcile_mesh_translated_grpc_web_body_for_test(
+            &mut ctx,
+            &mut response_status,
+            &mut body,
+            &mut response_headers,
+            split,
+        );
+        assert!(!refused);
+        assert_eq!(
+            ctx.metadata.get("grpc_status").map(String::as_str),
+            Some(expected_status)
+        );
+        assert_eq!(
+            ctx.metadata.get("grpc_message").map(String::as_str),
+            expected_message
+        );
     }
 }
