@@ -39,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **ServiceWaypoint: `connect-udp` tunnels reach NodeWaypoint-enrolled pods, and live relays
+  follow the pod's NodeWaypoint (#8087, #8086).** The datagram relay opened a UDP socket
+  straight to the pod, so the CONNECT was answered `200` while the node-agent's direct-pod
+  guard dropped every datagram. It now opens a datagram tunnel to the pod's NodeWaypoint with
+  the byte-stream relay's rules: the NodeWaypoint's SPIFFE ID is pinned, the caller the
+  waypoint authorized is asserted as the source, a hop that cannot be opened is `504` or
+  `502`, disagreeing mesh records are `403`, and nothing falls back to a direct dial. The
+  admission fence also remembers the NodeWaypoint a live relay was opened through and ends
+  the relay (`relay_destination`) when a new configuration moves that NodeWaypoint, changes
+  its SPIFFE ID, enrolls or withdraws the pod, or when the gateway loses its mesh identity;
+  such relays used to keep running over the old path until they closed on their own.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
@@ -677,8 +688,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The relay now rides HBONE mTLS to the pod's NodeWaypoint, as the L7 path does: the pod's
   address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
   original client is asserted as the source. There is no direct-dial fallback, and the
-  direct-pod guard is unchanged. `connect-udp` to an enrolled pod is still dialed directly and
-  remains unsupported.
+  direct-pod guard is unchanged. `connect-udp` tunnels take the same path (#8087).
 
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 

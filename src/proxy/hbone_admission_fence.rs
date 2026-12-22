@@ -191,7 +191,8 @@ use tokio_util::sync::CancellationToken;
 use tracing::{debug, error, info, warn};
 
 use super::hbone_proxy::{
-    admitting_chain_allows_inner_reuse, inbound_hbone_relay_effective_destination_decision,
+    admitting_chain_allows_inner_reuse, effective_hbone_backend_target,
+    inbound_hbone_relay_effective_destination_decision,
     inbound_ingress_relay_effective_destination_allowed,
 };
 use super::{
@@ -200,6 +201,7 @@ use super::{
     sidecar_inbound_refuses_matched_http_connect,
 };
 use crate::config::types::{Consumer, Proxy, UpstreamTarget};
+use crate::modes::mesh::config::{MeshConfig, NodeWaypointEndpoint};
 use crate::plugin_cache::PluginCacheRequestView;
 use crate::plugins::mesh::authz::MESH_AUTHZ_REEVALUATION_METADATA_KEY;
 use crate::plugins::{HboneReuseContext, Plugin, PluginResult, ProxyProtocol, RequestContext};
@@ -279,7 +281,10 @@ pub enum HboneRevocationReason {
     /// The tunnel's transport no longer satisfies the effective
     /// PeerAuthentication mode for its application port.
     PeerAuthTransport,
-    /// The relay destination is no longer one this terminator owns.
+    /// The relay destination is no longer one this terminator owns, or a
+    /// ServiceWaypoint would no longer reach it the way this tunnel does: the
+    /// NodeWaypoint next hop changed or cannot be decided, or a hopped tunnel's
+    /// gateway has no mesh identity left (issue #8086).
     RelayDestination,
     /// This tunnel was admitted with INNER REUSE advertised, and the chain that
     /// would admit its peer's next CONNECT no longer permits reuse (issue
@@ -401,13 +406,15 @@ impl HboneRevocationReason {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HboneRelayDestinationGate {
     /// Synthesized Ambient/NodeWaypoint/ServiceWaypoint inbound relay: the
-    /// destination must remain one this proxy terminates for.
+    /// destination must remain one this proxy terminates for, reached the same
+    /// way ([`HboneAdmissionSnapshot::relay_next_hop`]).
     InboundRelay,
     /// Synthesized Sidecar `ingress[]` remap: the declared listener →
     /// `defaultEndpoint` mapping must remain intact.
     IngressRelay,
-    /// Datagram-over-HBONE relay: a terminator-owned local destination, or an
-    /// admitted EgressGateway external UDP endpoint.
+    /// Datagram-over-HBONE relay: a terminator-owned destination reached the
+    /// same way ([`HboneAdmissionSnapshot::relay_next_hop`]), or an admitted
+    /// EgressGateway external UDP endpoint.
     Datagram,
     /// Explicitly configured proxy: no ownership guard applies; presence in the
     /// published generation is the gate, plus the Sidecar refusal of a bare
@@ -781,6 +788,16 @@ pub struct HboneAdmissionSnapshot {
     /// matching admits a declared hostname without resolving it, so the
     /// authority decision alone cannot see a tunnel pinned to `127.0.0.0/8`.
     pub resolved_ip: Option<IpAddr>,
+    /// The NodeWaypoint this relay tunnels through to reach a
+    /// NodeWaypoint-enrolled pod (issues #7780, #8087), exactly as admission
+    /// dialed it; `None` for every relay that dialed its destination itself.
+    ///
+    /// The destination can stay owned while the way to it changes: a pod is
+    /// enrolled or withdrawn, its NodeWaypoint moves or gets another SVID, or
+    /// two records start to disagree about it. The `InboundRelay` and
+    /// `Datagram` gates therefore ask the current generation for the next hop
+    /// again and revoke a relay whose answer changed (issue #8086).
+    pub relay_next_hop: Option<NodeWaypointEndpoint>,
     /// `Some` only for a proxy present in the published configuration;
     /// synthesized relay proxies are absent from every generation by design.
     pub proxy_lifecycle_generation: Option<u64>,
@@ -2439,9 +2456,12 @@ impl HboneAdmissionFence {
                         crate::modes::mesh::service_waypoint_l7::ServiceWaypointConnectMode::NotL7Target
                     )
                 };
+                let (host, _) =
+                    effective_hbone_backend_target(proxy, snapshot.upstream_target.as_deref());
                 authority_owned
                     && inbound_relay_resolved_ip_admitted(mesh, snapshot.resolved_ip)
                     && still_l4
+                    && relay_next_hop_still_current(snapshot, host, mesh, epoch)
             }
             HboneRelayDestinationGate::IngressRelay => {
                 inbound_ingress_relay_effective_destination_allowed(
@@ -2452,19 +2472,24 @@ impl HboneAdmissionFence {
                 )
             }
             HboneRelayDestinationGate::Datagram => {
-                let (app_host, app_port) = snapshot
-                    .upstream_target
-                    .as_deref()
-                    .map(|target| (target.host.as_str(), target.port))
-                    .unwrap_or((proxy.backend_host.as_str(), proxy.backend_port));
-                inbound_hbone_relay_destination_decision(
+                let (app_host, app_port) =
+                    effective_hbone_backend_target(proxy, snapshot.upstream_target.as_deref());
+                // The CONNECT path's order: an owned destination picks its next
+                // hop, and only an unowned one is judged as external egress,
+                // which is always dialed directly.
+                if inbound_hbone_relay_destination_decision(
                     app_host,
                     app_port,
                     mesh,
                     snapshot.ctx.mesh_inbound_terminator_ip,
                 )
                 .is_ok()
-                    || mesh_egress_udp_destination_allowed(app_host, app_port, mesh)
+                {
+                    relay_next_hop_still_current(snapshot, app_host, mesh, epoch)
+                } else {
+                    snapshot.relay_next_hop.is_none()
+                        && mesh_egress_udp_destination_allowed(app_host, app_port, mesh)
+                }
             }
             HboneRelayDestinationGate::Configured => {
                 // A configured route has no ownership guard, but a reload can
@@ -2598,6 +2623,41 @@ impl HboneAdmissionFence {
             }
         }
         false
+    }
+}
+
+/// Whether a relay's next CONNECT would still take the path this one took
+/// (issue #8086): dialed directly, or tunneled through the same NodeWaypoint.
+///
+/// `false` covers a pod that became NodeWaypoint-enrolled or stopped being so, a
+/// NodeWaypoint that moved or presents another SVID, and records that no longer
+/// agree on one path, which the CONNECT path refuses.
+///
+/// A relay that goes through a NodeWaypoint also needs this gateway's own mesh
+/// identity. Only a generation that settled without one ends the relay: a sweep
+/// can run between a configuration publication and the trust commit that
+/// completes it, where the epoch is still fenced, and that commit always
+/// requests another sweep. An accepted generation that withdraws a trusted
+/// authority retires the hop's transport itself
+/// (`MeshTrustRegistry::retire_for_trust_withdrawal`), which ends the relay
+/// without waiting for a sweep.
+fn relay_next_hop_still_current(
+    snapshot: &HboneAdmissionSnapshot,
+    host: &str,
+    mesh: Option<&MeshConfig>,
+    epoch: &RequestEpoch,
+) -> bool {
+    let current = match mesh.map(|mesh| mesh.inbound_relay_node_waypoint_next_hop(host)) {
+        None => None,
+        Some(Ok(current)) => current,
+        Some(Err(_)) => return false,
+    };
+    match (snapshot.relay_next_hop.as_ref(), current) {
+        (None, None) => true,
+        (Some(admitted), Some(current)) => {
+            admitted.is_same_hop(current) && !epoch.gateway_trust().withdraws_gateway_identity()
+        }
+        _ => false,
     }
 }
 

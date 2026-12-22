@@ -3970,7 +3970,8 @@ pub struct RequestContext {
         Option<Arc<crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context>>,
     /// The caller principal `mesh_authz` honored from the OUTER `CONNECT`'s
     /// trusted HBONE `source.principal` assertion for a ServiceWaypoint L7
-    /// inner request (issue #7501). Set ONLY by `mesh_authz`, and only when
+    /// inner request (issue #7501) or L4 relay (issues #7780, #8087). Set ONLY
+    /// by `mesh_authz`, and only when
     /// the assertion passed every assertor gate; `None` everywhere else. Read
     /// through [`RequestContext::mesh_source_principal`], which source-based
     /// routing (`match.sourceNamespace`) and the outbound HBONE asserted
@@ -8962,7 +8963,7 @@ impl RequestContext {
     }
 
     /// The mesh source principal this request acts as: the caller principal
-    /// `mesh_authz` honored from a ServiceWaypoint L7 tunnel's outer trusted
+    /// `mesh_authz` honored from a ServiceWaypoint tunnel's outer trusted
     /// HBONE assertion when there is one, else the verified peer
     /// (`peer_spiffe_id`). Source-based routing and the outbound HBONE
     /// asserted source read this, so they follow the principal authorization

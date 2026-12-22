@@ -17,6 +17,9 @@
 //! * the relay-destination gate revokes a synthesized inbound relay whose
 //!   destination left this terminator's inventory, and one whose dialled
 //!   address is loopback after the own-namespace privilege is withdrawn;
+//! * the same gate revokes a ServiceWaypoint relay whose NodeWaypoint next hop
+//!   changed, can no longer be decided, or lost the gateway identity it is
+//!   opened with (issue #8086), on both the byte-stream and the datagram gate;
 //! * the same gate revokes a Sidecar `ingress[]` CONNECT remap once a reload
 //!   adds an HTTP listener on its `defaultEndpoint` port, and keeps it across
 //!   an `ingress[]` reload that leaves its mapping intact;
@@ -91,8 +94,9 @@ use ferrum_edge::identity::{
 };
 use ferrum_edge::modes::mesh::config::{
     AppProtocol, MeshConfig, MeshExtAuthzProvider, MeshInboundRelayDestination,
-    MeshInboundRelayHost, MeshPolicy, MeshRelayEnrollmentEvidence, MeshRule, MtlsMode,
-    OutboundTrafficPolicy, PolicyAction, PolicyScope, RequestMatch, ResolvedIngressListener,
+    MeshInboundRelayHost, MeshInboundRelayNodeWaypointHop, MeshPolicy, MeshRelayEnrollmentEvidence,
+    MeshRule, MtlsMode, NodeWaypointEndpoint, OutboundTrafficPolicy, PolicyAction, PolicyScope,
+    RequestMatch, ResolvedIngressListener,
 };
 use ferrum_edge::modes::mesh::{
     MeshRuntimeConfig, MeshTopology, MeshTrafficDirection,
@@ -104,7 +108,7 @@ use ferrum_edge::proxy::hbone_admission_fence::{
     HboneRelayDestinationGate, HboneRevocationReason,
 };
 use ferrum_edge::proxy::{
-    ConfigApplyOutcome, MeshInboundTlsPolicy, ProxyState,
+    ConfigApplyOutcome, GatewayTrustCommit, MeshInboundTlsPolicy, ProxyState,
     start_proxy_listener_with_bound_listener_and_mesh_direction,
 };
 use ferrum_edge::tls::{self, SharedBundleSlot};
@@ -482,6 +486,7 @@ fn synthetic_snapshot(
         destination_gate,
         connect_authority: None,
         resolved_ip,
+        relay_next_hop: None,
         proxy_lifecycle_generation: None,
         request_protocol: ProxyProtocol::Http,
         grpc_web_request: false,
@@ -536,6 +541,7 @@ fn dual_gate_snapshot(proxy: Arc<Proxy>, admission_sweep_epoch: u64) -> HboneAdm
         destination_gate: HboneRelayDestinationGate::Configured,
         connect_authority: None,
         resolved_ip: None,
+        relay_next_hop: None,
         proxy_lifecycle_generation: None,
         request_protocol: ProxyProtocol::Http,
         grpc_web_request: false,
@@ -1617,6 +1623,205 @@ async fn a_loopback_pinned_inbound_relay_is_revoked_when_the_namespace_privilege
         Some(HboneRevocationReason::RelayDestination),
         "the sweep must re-apply the post-DNS loopback screen to the dialled address"
     );
+}
+
+// ── NodeWaypoint next hop of a ServiceWaypoint relay (issue #8086) ─────────
+
+const NODE_WAYPOINT_SPIFFE: &str = "spiffe://cluster.local/ns/ferrum-system/sa/node-waypoint";
+
+fn node_waypoint(address: &str) -> NodeWaypointEndpoint {
+    NodeWaypointEndpoint {
+        address: address.to_string(),
+        hbone_port: 15008,
+        spiffe_id: SpiffeId::new(NODE_WAYPOINT_SPIFFE).expect("NodeWaypoint spiffe id"),
+        node_name: Some("node-a".to_string()),
+        node_uid: None,
+        network: None,
+        cluster: None,
+    }
+}
+
+/// A generation that owns the relay destination and reaches it as `records`
+/// say: one entry per backing workload record, `None` being a pod that is not
+/// NodeWaypoint-enrolled.
+fn next_hop_config(
+    records: Vec<Option<NodeWaypointEndpoint>>,
+    generation_tag: u16,
+) -> GatewayConfig {
+    let destination = relay_destination(RELAY_APP_HOST, RELAY_APP_PORT);
+    let mut config = relay_destination_config(vec![destination], false, generation_tag);
+    let mesh = config.mesh.as_mut().expect("fixture mesh block");
+    mesh.inbound_relay_node_waypoint_hops = records
+        .into_iter()
+        .map(|node_waypoint| MeshInboundRelayNodeWaypointHop {
+            host: MeshInboundRelayHost::Name(RELAY_APP_HOST.to_string()),
+            node_waypoint,
+        })
+        .collect();
+    config
+}
+
+/// A state that serves [`next_hop_config`] and holds `gateway`'s SVID, plus one
+/// live relay admitted over `admitted`.
+async fn admitted_relay(
+    gateway: &PeerChain,
+    destination_gate: HboneRelayDestinationGate,
+    admitted: Option<NodeWaypointEndpoint>,
+    generation_tag: u16,
+) -> (ProxyState, AdmittedHboneTunnel) {
+    let state = build_state(next_hop_config(vec![admitted.clone()], generation_tag));
+    publish_gateway_trust(
+        &state,
+        gateway,
+        PEER_TRUST_DOMAIN,
+        vec![gateway.ca_der.clone()],
+    );
+    wait_for_settled_sweeps(&state).await;
+    let mut snapshot = synthetic_snapshot(
+        inbound_relay_proxy(RELAY_APP_HOST, RELAY_APP_PORT),
+        destination_gate,
+        None,
+        state.hbone_admission_fence.sweep_epoch(),
+    );
+    snapshot.relay_next_hop = admitted;
+    let tunnel = state.hbone_admission_fence.admit(snapshot);
+    assert_eq!(tunnel.revoked_reason(), None);
+    (state, tunnel)
+}
+
+/// The destination stays owned in every case; only the way to it changes, so
+/// the next CONNECT would take another path or be refused.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_changed_node_waypoint_next_hop_revokes_a_live_relay() {
+    let gateway = mint_peer_chain(GATEWAY_SPIFFE);
+    let hop = node_waypoint("10.0.0.5");
+    let moved = node_waypoint("10.0.0.6");
+    let mut other_port = hop.clone();
+    other_port.hbone_port = 15009;
+    let mut other_identity = hop.clone();
+    other_identity.spiffe_id = SpiffeId::new(OTHER_SPIFFE).expect("other spiffe id");
+    let cases = [
+        ("moved", Some(hop.clone()), vec![Some(moved.clone())]),
+        ("other port", Some(hop.clone()), vec![Some(other_port)]),
+        ("other SVID", Some(hop.clone()), vec![Some(other_identity)]),
+        ("enrolled", None, vec![Some(hop.clone())]),
+        ("no longer enrolled", Some(hop.clone()), vec![None]),
+        ("hop index gone", Some(hop.clone()), Vec::new()),
+        (
+            "two NodeWaypoints claimed",
+            Some(hop.clone()),
+            vec![Some(hop.clone()), Some(moved)],
+        ),
+        (
+            "contested direct relay",
+            None,
+            vec![None, Some(hop.clone())],
+        ),
+    ];
+    let mut generation_tag = 9221;
+    for gate in [
+        HboneRelayDestinationGate::InboundRelay,
+        HboneRelayDestinationGate::Datagram,
+    ] {
+        for (case, admitted, published) in cases.clone() {
+            let (state, tunnel) =
+                admitted_relay(&gateway, gate.clone(), admitted, generation_tag).await;
+            let outcome = state.update_config(next_hop_config(published, generation_tag + 1));
+            assert_eq!(outcome, ConfigApplyOutcome::Applied, "{gate:?}: {case}");
+            generation_tag += 2;
+
+            wait_for_revocation(&tunnel).await;
+            assert_eq!(
+                tunnel.revoked_reason(),
+                Some(HboneRevocationReason::RelayDestination),
+                "{gate:?}: {case}"
+            );
+            assert_eq!(
+                revocation_counts(&state),
+                [0, 0, 0, 0, 0, 0, 1, 0, 0, 0],
+                "{gate:?}: {case}"
+            );
+        }
+    }
+}
+
+/// What does not change how the pod is reached must not cut its tunnels: an
+/// unrelated publication, a NodeWaypoint record whose descriptive fields
+/// changed, and a gateway trust rotation that only adds an authority.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unchanged_node_waypoint_next_hop_keeps_a_live_relay() {
+    let gateway = mint_peer_chain(GATEWAY_SPIFFE);
+    let joining = mint_peer_chain(OTHER_SPIFFE);
+    let hop = node_waypoint("10.0.0.5");
+    let mut redescribed = hop.clone();
+    redescribed.node_name = Some("node-a-renamed".to_string());
+    redescribed.node_uid = Some("6ba7b810-9dad-11d1-80b4-00c04fd430c8".to_string());
+    redescribed.cluster = Some("cluster-a".to_string());
+
+    let mut generation_tag = 9261;
+    for gate in [
+        HboneRelayDestinationGate::InboundRelay,
+        HboneRelayDestinationGate::Datagram,
+    ] {
+        for admitted in [Some(hop.clone()), None] {
+            let republished = admitted.as_ref().map(|_| redescribed.clone());
+            let (state, tunnel) =
+                admitted_relay(&gateway, gate.clone(), admitted, generation_tag).await;
+            let fence = &state.hbone_admission_fence;
+
+            let completed_before = fence.sweeps_completed();
+            let outcome =
+                state.update_config(next_hop_config(vec![republished], generation_tag + 1));
+            assert_eq!(outcome, ConfigApplyOutcome::Applied);
+            generation_tag += 2;
+            wait_for_sweep_after(&state, completed_before).await;
+            wait_for_settled_sweeps(&state).await;
+            assert_eq!(tunnel.revoked_reason(), None, "{gate:?}");
+
+            let completed_before = fence.sweeps_completed();
+            publish_gateway_trust(
+                &state,
+                &gateway,
+                PEER_TRUST_DOMAIN,
+                vec![gateway.ca_der.clone(), joining.ca_der.clone()],
+            );
+            wait_for_sweep_after(&state, completed_before).await;
+            wait_for_settled_sweeps(&state).await;
+            assert_eq!(tunnel.revoked_reason(), None, "{gate:?}");
+            assert_eq!(revocation_counts(&state), [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]);
+            assert_eq!(fence.live_tunnels(), 1);
+        }
+    }
+}
+
+/// A relay through a NodeWaypoint authenticates with this gateway's own SVID, so
+/// it does not outlive that identity. A direct relay never used it.
+#[tokio::test(flavor = "multi_thread")]
+async fn withdrawing_the_gateway_identity_revokes_only_relays_through_a_node_waypoint() {
+    let gateway = mint_peer_chain(GATEWAY_SPIFFE);
+    let hop = node_waypoint("10.0.0.5");
+    let mut generation_tag = 9281;
+    for gate in [
+        HboneRelayDestinationGate::InboundRelay,
+        HboneRelayDestinationGate::Datagram,
+    ] {
+        for admitted in [Some(hop.clone()), None] {
+            let expected = admitted
+                .as_ref()
+                .map(|_| HboneRevocationReason::RelayDestination);
+            let (state, tunnel) =
+                admitted_relay(&gateway, gate.clone(), admitted, generation_tag).await;
+            generation_tag += 1;
+
+            let completed_before = state.hbone_admission_fence.sweeps_completed();
+            state.gateway_svid_bundle.store(Arc::new(None));
+            state.commit_gateway_trust_generation(GatewayTrustCommit::Unchanged);
+            assert!(!state.admits_gateway_mesh_identity());
+            wait_for_sweep_after(&state, completed_before).await;
+            wait_for_settled_sweeps(&state).await;
+            assert_eq!(tunnel.revoked_reason(), expected, "{gate:?}");
+        }
+    }
 }
 
 /// A peer cannot steer the fence onto a plugin view the tunnel was never

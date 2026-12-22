@@ -1626,7 +1626,7 @@ async fn run_udp_egress_session(
                 expected_peer.as_ref(),
                 expected_trust_domain.as_ref(),
                 sni_override,
-                source_identity,
+                source_identity.into(),
             )
             .await
         {
