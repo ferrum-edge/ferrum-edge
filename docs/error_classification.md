@@ -19,7 +19,7 @@ Every classifier funnels its result into [`crate::retry::ErrorClass`](../src/ret
 | `DnsLookupError` | Hostname could not be resolved. | `false` (pre-wire) |
 | `TlsError` | TLS or DTLS handshake failed (certificate, ALPN, handshake alert, rustls error under an `io::Error` after TCP connected) **on independently established setup-phase evidence**: a caller that knows it is still dialing/handshaking, or a typed setup error such as `StreamSetupKind::BackendDtlsHandshake`, which is `TlsError` even with no underlying source. A typed `rustls::Error` found in the chain is `TlsError` only with that setup-phase evidence; without it the same error is `ConnectionReset`. Missing `close_notify` is teardown, not this class. | `false` (pre-wire) |
 | `ReadWriteTimeout` | Backend read or write exceeded the per-direction watermark. | `true` (post-wire) |
-| `ProtocolError` | HTTP/2 or HTTP/3 protocol-level error after a stream is opened (stream reset, GOAWAY, RST_STREAM), or RFC 6455 WebSocket protocol violation. NOTE: gRPC h2c handshake failure classifies as `ConnectionRefused` (pre-wire), or `BackendProtocolMismatch` when the backend answered in another protocol, NOT `ProtocolError` — see the gRPC kind table below. | `true` (post-wire) |
+| `ProtocolError` | HTTP/2 or HTTP/3 protocol-level error after a stream is opened (stream reset, GOAWAY, RST_STREAM), or RFC 6455 WebSocket protocol violation. NOTE: gRPC h2c handshake failure classifies as `ConnectionRefused` (pre-wire), or `BackendProtocolMismatch` when the backend has never shown that it serves HTTP/2, NOT `ProtocolError` — see the gRPC kind table below. | `true` (post-wire) |
 | `ResponseBodyTooLarge` | Backend response exceeded the configured maximum size. | `true` (post-wire) |
 | `GatewayBufferCapacity` | The gateway's process-wide budget for *retained* (buffered) response bodies could not admit this response (`FERRUM_RESPONSE_BUFFER_MAX_TOTAL_BYTES`). The backend answered correctly and within every per-response ceiling, so this is gateway-local transient capacity, not a backend fault: it is non-retryable and backend-health-neutral (`client_side_no_backend_signal`), and surfaces as HTTP `503` / gRPC `RESOURCE_EXHAUSTED`. | `true` (gateway-local terminal) |
 | `RequestBodyTooLarge` | Request body exceeded the configured maximum size. | `true` (post-wire) |
@@ -31,7 +31,7 @@ Every classifier funnels its result into [`crate::retry::ErrorClass`](../src/ret
 | `DispatchPolicyRejected` | Terminal gateway policy decision, including pre-dial egress/SNI policy, opaque-TLS SNI admission refusals (issue #4407), admission overflow, final request-body hook rejection, and response-transformer output above the effective response ceiling (issue #4784). It is non-retryable and backend-health-neutral. | `true` (gateway-local terminal) |
 | `BackendConnectionLimit` | The gateway refused to open a NEW physical backend connection because the destination is already at its DestinationRule `connectionPool.tcp.maxConnections` ceiling (`src/backend_conn_limit.rs`). Emitted by direct H2, gRPC, native H3, HBONE, and Sidecar mesh-mTLS. With `TrustWithdrawn` (the other gateway-side policy refusal) and a gRPC `BackendProtocolMismatch` it is one of only three classes that are simultaneously pre-wire (so `retry_on_connect_failure` may rotate to another target with its own admission lane) and backend-health-neutral (`client_side_no_backend_signal`) — a saturated operator-configured ceiling is gateway policy, not evidence about the backend, so it must not trip the circuit breaker, ding passive health, penalize the load balancer, or shrink the adaptive-concurrency permit. The raw-TCP over-cap path records `cb.record_neutral()` for the same reason. Every HTTP-family transport answers the terminal refusal with HTTP `503` (issue #6771) — no upstream response was invalid, so it is never a `502`. reqwest, direct H2, native H3 (from any frontend), HBONE and sidecar mTLS share the body `{"error":"Backend connection limit exceeded"}`; the Unix-socket pool keeps its `{"error":"Unix backend unavailable"}` wording. Native gRPC answers `UNAVAILABLE` under its HTTP `200` envelope. The reqwest/HTTP-1.1 and WebSocket lanes answer the same `503` but classify it `DispatchPolicyRejected` because they do not rotate. | `false` (pre-wire) |
 | `TrustWithdrawn` | An accepted gateway trust publication withdrew an authority, so a gateway-to-mesh TLS transport was refused (`src/proxy/mesh_trust_registry.rs`, issue #3859): either the connection was dialed under the outgoing trust generation and refused at registration, or a checked-out HBONE tunnel / mesh-mTLS sender was retired before it could open the next stream. Emitted by the HBONE and Sidecar mesh-mTLS pools and by native gRPC over either. Like `BackendConnectionLimit` it is simultaneously pre-wire (so `retry_on_connect_failure` may re-dial — and the redial succeeds, because the accepted generation is already published) and backend-health-neutral (`client_side_no_backend_signal`) — withdrawing a root is gateway policy, not evidence about the destination workload, so it must not trip the circuit breaker, ding passive health, penalize the load balancer, or shrink the adaptive-concurrency permit. The generic `ConnectionPoolError` would open breakers across every mesh destination live at the instant of a revocation. | `false` (pre-wire) |
-| `BackendProtocolMismatch` | The backend is up and answered, in the other HTTP version than the one the request selected. A gRPC `Content-Type` makes the gateway open HTTP/2 and every other request is HTTP/1.1 unless the backend negotiated something newer, so this describes the request, not the backend: it is backend-health-neutral (`client_side_no_backend_signal`) for the circuit breaker, passive health, load-balancer penalties, and adaptive concurrency, on every frontend protocol. It is assigned only on evidence of an answer; see [HTTP version mismatch](#http-version-mismatch). A refused, reset, timed-out, or unauthenticated connection keeps its own class and still counts. | `false` (pre-wire) for a gRPC dial. An HTTP/1.1 dispatch or WebSocket upgrade keeps the wire facts of the transport error it saw, so it is never replayed as a connect failure |
+| `BackendProtocolMismatch` | The backend accepted the connection but did not serve the HTTP version the request selected, and has never shown that it does. A gRPC `Content-Type` makes the gateway open HTTP/2 and every other request is HTTP/1.1 unless the backend negotiated something newer, so this describes the request, not the backend: it is backend-health-neutral (`client_side_no_backend_signal`) for the circuit breaker, passive health, load-balancer penalties, and adaptive concurrency, on every frontend protocol. A backend that has served the version before is charged with its ordinary transport class. See [HTTP version mismatch](#http-version-mismatch) for the whole rule. A refused or timed-out connection and a certificate failure keep their own class and count, with the one timeout exception listed there. | `false` (pre-wire) for a gRPC dial. An HTTP/1.1 dispatch or WebSocket upgrade keeps the wire facts of the transport error it saw, so it is never replayed as a connect failure |
 | `RequestError` | Catch-all for unclassified gateway-side rejections and unknown failure modes. | `true` (post-wire) |
 
 Two helpers live with the enum:
@@ -233,8 +233,9 @@ The cause/direction mappers walk the chain via `find_stream_setup_error()` — `
 | `Connect` | `ConnectionRefused` | TCP connect failed, post-DNS (pre-wire) |
 | `TlsHandshake` | `TlsError` | rustls handshake (pre-wire) |
 | `H2Handshake` | `TlsError` | HTTP/2 handshake over TLS (pre-wire) |
-| `H2cHandshake` | `ConnectionRefused` | HTTP/2 cleartext handshake — fails before any stream is opened, so request bytes never reach the application layer (pre-wire) |
-| `ProtocolMismatch` | `BackendProtocolMismatch` | The backend answered the HTTP/2 connection attempt in another protocol. Pre-wire and backend-health-neutral — see [HTTP version mismatch](#http-version-mismatch) |
+| `H2cHandshake` | `ConnectionRefused` | HTTP/2 cleartext handshake with a backend that has completed one before, or that failed after sending its `SETTINGS` — fails before any stream is opened, so request bytes never reach the application layer (pre-wire) |
+| `ProtocolMismatch` | `BackendProtocolMismatch` | The backend does not speak HTTP/2: it answered the connection attempt in another protocol, or it has only ever answered HTTP/1.1. Pre-wire and backend-health-neutral, `UNIMPLEMENTED` (12) to the client — see [HTTP version mismatch](#http-version-mismatch) |
+| `ProtocolUnproven` | `BackendProtocolMismatch` | The backend accepted the connection, ended it before HTTP/2 was established, and has shown nothing so far. Pre-wire and backend-health-neutral, `UNAVAILABLE` (14) to the client — see [HTTP version mismatch](#http-version-mismatch) |
 | `InvalidServerName` | `DnsLookupError` | rustls rejected the SNI name (pre-wire) |
 | `BackendRequest` | `ConnectionReset` | hyper `send_request` failed post-handshake — request bytes may already be on the wire, so this is **post-wire** by definition. Excluded from `is_connect_class()` so `retry_on_connect_failure` cannot bypass `retryable_methods` and replay non-idempotent POSTs |
 | `TrustWithdrawn` | `TrustWithdrawn` | An accepted gateway trust publication withdrew an authority while a mesh transport was being established, or after a pooled transport was checked out but before it opened a stream (issue #3859). Pre-wire and backend-health-neutral — see the taxonomy table above |
@@ -246,34 +247,66 @@ The cause/direction mappers walk the chain via `find_stream_setup_error()` — `
 
 The client's request picks the backend protocol, so a request of the wrong kind
 fails against a healthy backend. `BackendProtocolMismatch` is that failure, in
-both directions.
+both directions. Once the backend has accepted the TCP connection, a failure
+counts against it only if it has shown that it serves the HTTP version the
+request needs:
 
-**gRPC to a backend without HTTP/2.** Native gRPC over TCP and over HBONE
-report `ProtocolMismatch` when the target has never completed an HTTP/2
-handshake and
+| Failure after the connection was accepted | Counts against the target |
+|---|---|
+| gRPC: the HTTP/2 setup ends before the target's `SETTINGS`, the target answers it in another protocol, refuses the ALPN `h2` offer, or completes TLS without selecting `h2` | If it has completed an HTTP/2 handshake before |
+| gRPC: the HTTP/2 setup fails after the target's `SETTINGS`, or, over TLS, after it selected `h2` | Always |
+| gRPC: the HTTP/2 setup is still pending at the connect timeout | Unless it has answered HTTP/1.1 and never completed an HTTP/2 handshake |
+| HTTP/1.1 or WebSocket: the answer is not HTTP/1.x, or the target refuses the ALPN offer | If it has answered HTTP/1.1 before |
+| WebSocket: the upgrade is closed or reset without an answer | If it has answered HTTP/1.1 before |
+| HTTP/1.1: the request is closed, reset or dropped without an answer | Unless it has completed an HTTP/2 handshake and never answered HTTP/1.1 |
 
-- answers the cleartext HTTP/2 preface with text: an HTTP/1.x status line, or
-  the bare error page some servers send. The first byte of an HTTP/2 frame is
-  the high byte of its length and can never be printable text here;
-- ends the connection with the HTTP/2 error `HTTP_1_1_REQUIRED`;
-- refuses the ALPN `h2` offer, or completes the TLS handshake (certificate
-  verification included) without selecting it; or
-- closes the connection without a readable answer and has answered HTTP/1.1
-  before.
+Refused connections, DNS failures, certificate and other TLS failures, connect
+and read timeouts, and port exhaustion always count, apart from the timeout row
+above. The rule covers native gRPC over TCP and over HBONE, and HTTP/1.1
+requests and WebSocket upgrades from HTTP/1.1, HTTP/2, and HTTP/3 clients.
 
-**HTTP/1.1 to a backend that serves only HTTP/2.** A plain request (HTTP/1.1,
-HTTP/2, and HTTP/3 clients) or a WebSocket upgrade is a mismatch when the
-backend refused the ALPN offer or its bytes are not an HTTP/1.x response, and
-the target has completed an HTTP/2 handshake and has never answered HTTP/1.1.
-The same bytes from any other target count against it, because they may come
-from a broken HTTP/1.1 backend.
+An answer in another protocol to an HTTP/2 setup is text (an HTTP/1.x status
+line, or the bare error page some servers send) or the HTTP/2 error
+`HTTP_1_1_REQUIRED`. The first byte of an HTTP/2 frame is the high byte of its
+length and can never be printable text here.
 
-What a target has served is noted beside its backend capability record, once per
-new backend connection, and stays with the target until its last route is
-removed. It is evidence for this classification only: it never changes the
-`GET /backend-capabilities` verdicts or how a request is dispatched. A target
-that has served both versions is always charged, because a request it served
-before fails for a reason other than its HTTP version.
+A request without an answer is judged only on transports that note HTTP/1.1
+answers: the direct HTTP/1.1 pool, HBONE, and WebSocket. A plain request that
+goes out through reqwest or was still acquiring its connection, which includes
+the HTTP/3 to HTTP bridge, keeps its transport class when nothing answered.
+
+**What a target has shown.** The gateway notes a completed HTTP/2 handshake and
+an answered HTTP/1.1 request once per new backend connection, for every target:
+configured, discovered, or behind a remote cluster. It keeps the note until the
+target is withdrawn by service discovery or no route or upstream serves it any
+more, for at most 65,536 targets. A target beyond that is judged as one that has
+shown nothing until room is free, and a warning is logged. The note is evidence
+for this classification only: it never changes the `GET /backend-capabilities`
+verdicts or how a request is dispatched.
+
+**A target that changes protocol.** A target that gives a definite answer in
+another protocol (an answer that is not HTTP/2 or not HTTP/1.x, an ALPN refusal,
+or TLS without `h2`) no longer counts as serving the version the request needed.
+That failure is charged, because the same request used to work, and the next
+ones are not. The next completed handshake or HTTP/1.1 answer sets the note
+again. A connection that is closed, reset, or silent gives no definite answer and
+changes nothing. An answer on a connection that is older than the note, or whose
+age the gateway does not know (reqwest, or a reused idle connection), changes
+nothing either.
+
+**A target that has shown nothing yet.** A gRPC or WebSocket backend that has
+been broken since the gateway started, but still accepts connections, is not
+charged for the connections it drops until it has worked once. Use
+[active health checks](load_balancing.md#active-health-checks) to take such a
+target out of rotation: a `grpc` probe tests a gRPC backend, and an `http` probe
+a WebSocket one.
+
+**What a gRPC client sees.** `UNIMPLEMENTED` (12) when the target is known not to
+speak HTTP/2, and `UNAVAILABLE` (14) when that is not proven, because the target
+may still be starting. Both are pre-wire, so `retry_on_connect_failure` moves the
+call to another target. A gateway in front of this one maps 14 to HTTP `503`,
+which counts against this gateway there, and 12 to `501`, which by default does
+not.
 
 `GrpcBackendUnavailableKind::is_connect_class()` enumerates the pre-wire kinds; the gRPC and H3→gRPC retry loops use it to decide whether `retry_on_connect_failure` is eligible for a given failure. A regression test (`test_every_connect_class_kind_classifies_as_pre_wire`) enforces the invariant that every connect-class kind classifies to `!request_reached_wire(class)` so the retry-loop predicate and the canonical wire boundary cannot drift.
 
@@ -562,6 +595,7 @@ happened, following RFC 9110 and common reverse-proxy practice:
 | Situation | HTTP status | Native gRPC `grpc-status` |
 |---|---|---|
 | Backend refused / reset the connection, DNS or TLS failure, invalid upstream response | `502` | `UNAVAILABLE` (14) |
+| Backend that does not speak the HTTP version the request selected (`backend_protocol_mismatch`) | `502` | `UNIMPLEMENTED` (12) when that is known, otherwise `UNAVAILABLE` (14); see [HTTP version mismatch](#http-version-mismatch) |
 | Backend connect timeout or backend read/write timeout, including an established HTTP/3 (QUIC) connection that times out while the gateway waits on the backend (the upstream did not answer in time) | `504` | `DEADLINE_EXCEEDED` (4) |
 | Local capacity refusal before any dial (DestinationRule `maxConnections`, `http1MaxPendingRequests`, retained-response budget, overload, open circuit breaker) | `503` | `UNAVAILABLE` (14) for a pool `maxConnections` refusal; `RESOURCE_EXHAUSTED` (8) for the retained-response budget; other capacity paths as documented with them |
 | Request header or trailer section exceeds the backend's advertised `SETTINGS_MAX_FIELD_SECTION_SIZE` (native HTTP/3) | `431` (no `X-Gateway-Error`, health-neutral, non-retryable) | `RESOURCE_EXHAUSTED` (8) Trailers-Only under HTTP `200` before response headers, terminal `RESOURCE_EXHAUSTED` trailers after headers with zero response DATA offered, or stream reset (`H3_INTERNAL_ERROR`) once response DATA bytes have been offered; always health-neutral |

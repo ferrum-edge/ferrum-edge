@@ -469,9 +469,11 @@ circuit breakers and passive health starts fresh under it.
 
 ### Requests in an HTTP version the backend does not serve have their own error class
 
-A gRPC request to a backend that serves only HTTP/1.1, and any other request or
-WebSocket upgrade to a backend that serves only HTTP/2, still fails with the same
-status as before. What changes is how the failure is recorded:
+The client's request picks the HTTP version the gateway speaks to the backend: a
+gRPC `Content-Type` needs HTTP/2, and other requests and WebSocket upgrades are
+sent as HTTP/1.1. When the backend accepts the connection but has never shown
+that it serves that version, the failure is now recorded as a property of the
+request:
 
 - `error_class` in transaction logs, alert rules and
   `ferrum_requests_total{error_class}` is `backend_protocol_mismatch`. These
@@ -480,13 +482,32 @@ status as before. What changes is how the failure is recorded:
   values grows by one.
 - They no longer count toward the circuit breaker, passive health checks,
   load-balancer penalties or adaptive concurrency.
+- A gRPC client gets `grpc-status` 12 (`UNIMPLEMENTED`) instead of 14
+  (`UNAVAILABLE`) when the backend is known not to speak HTTP/2. It stays 14
+  when the backend dropped the connection and has shown nothing so far. The HTTP
+  status of every other request is unchanged.
 
-**What to do:** if an alert or dashboard matched the old classes to find a route
-whose `backend_scheme` or upstream does not serve the protocol its clients use,
-add `backend_protocol_mismatch`. If you relied on the circuit breaker to stop such
-a route, fix the route instead: the breaker no longer opens for it. Exhaustive
-`error_class` lists in log pipelines need the new value. A backend that refuses
-connections or lets them time out is accounted for as before.
+Refused connections, DNS and certificate failures, timeouts, and plain HTTP/1.1
+requests that a backend drops without an answer are accounted for as before.
+There are two exceptions, both for a target that has only ever spoken the other
+version: an HTTP/2-only target that drops a plain request, and an HTTP/1.1-only
+target that lets a gRPC connection attempt time out.
+[Error classification](error_classification.md#http-version-mismatch) has the
+whole rule.
+
+**What to do:**
+
+- Exhaustive `error_class` lists in log pipelines need the new value. If an alert
+  or dashboard matched the old classes to find a route whose backend does not
+  serve the protocol its clients use, add `backend_protocol_mismatch`. The
+  circuit breaker no longer opens for such a route; fix the route.
+- A gRPC or WebSocket backend that has been broken since the gateway started, but
+  still accepts connections, is no longer charged for the connections it drops
+  until it has worked once. If you relied on the circuit breaker or passive
+  health for that case, configure an
+  [active health check](load_balancing.md#active-health-checks) on the upstream.
+- Clients that retry on 14 do not retry on 12. That is intended: the same call
+  cannot succeed against that backend.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 

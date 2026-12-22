@@ -1410,16 +1410,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to the backend.** A gRPC `Content-Type` makes the gateway open HTTP/2 to the
   backend, and every other request, WebSocket upgrades included, is sent as
   HTTP/1.1. When the backend serves only the other version, the failed exchange
-  describes the request, but it was recorded as a backend failure. It is now
-  reported with the new `error_class: backend_protocol_mismatch` and leaves the
-  circuit breaker, passive health, load-balancer penalties and adaptive
-  concurrency alone, for HTTP/1.1, HTTP/2 and HTTP/3 clients. The class needs
-  evidence that the backend answered; a refused or timed-out connection, or one
-  dropped by a target that has not served the other version, still counts. A gRPC attempt may still move to another target
-  under `retry_on_connect_failure`. Attempts replaced by a retry, and failed
-  WebSocket upgrades, now follow the same class-based accounting as every
-  other failure, so a class with no backend-health signal no longer counts
-  there either. See `docs/error_classification.md`.
+  describes the request, but it was recorded as a backend failure. Once a
+  connection is accepted, a failure now counts only against a target that has
+  shown that it serves the version the request needs. Any other is reported with
+  the new `error_class: backend_protocol_mismatch` and leaves the circuit
+  breaker, passive health, load-balancer penalties and adaptive concurrency
+  alone, for HTTP/1.1, HTTP/2 and HTTP/3 clients and for configured, discovered
+  and cross-cluster targets. Refused connections, DNS and certificate failures,
+  timeouts, and plain HTTP/1.1 requests that nothing answers still count. A gRPC
+  attempt may still move to another target under `retry_on_connect_failure`, and
+  its client gets `UNIMPLEMENTED` (12) instead of `UNAVAILABLE` (14) when the
+  backend is known not to speak HTTP/2. A gRPC or WebSocket backend that accepts
+  connections but has not worked since the gateway started needs an active health
+  check to be taken out of rotation. Attempts replaced by a retry, and failed
+  WebSocket upgrades, now follow the same class-based accounting as every other
+  failure, so a class with no backend-health signal no longer counts there
+  either. See `docs/error_classification.md`.
 
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
