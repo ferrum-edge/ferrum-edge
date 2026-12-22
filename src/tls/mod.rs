@@ -554,6 +554,29 @@ where
     }
 }
 
+/// Outgoing TLS bytes one HTTP session over TCP may hold in rustls.
+///
+/// One write hands rustls at most this much plaintext. At its 64 KiB default,
+/// an h2 flush left its last few bytes behind as their own record in their own
+/// `writev`: h2 stages up to 64 KiB of frames and chains one more DATA frame
+/// behind them, so four 16 KiB frames are 65,572 bytes, and one 128 KiB frame
+/// is 131,081. 80 KiB takes a full batch plus a chained frame of the default
+/// 16 KiB size, and as a multiple of 16 KiB it splits a longer write into
+/// full-size records.
+///
+/// A peer that stops reading can pin this much ciphertext per connection, on
+/// top of the socket send buffer, so do not raise it without a measurement.
+pub const HTTP_TLS_WRITE_BUFFER_LIMIT: usize = 80 * 1024;
+
+/// Apply [`HTTP_TLS_WRITE_BUFFER_LIMIT`] to an established session that hyper
+/// or h2 is about to write into.
+///
+/// Raw TCP relays add no framing, so they have no leftover to save. QUIC and
+/// kTLS do not write through this buffer.
+pub fn raise_http_write_buffer_limit<D>(session: &mut rustls::ConnectionCommon<D>) {
+    session.set_buffer_limit(Some(HTTP_TLS_WRITE_BUFFER_LIMIT));
+}
+
 /// Seconds in one day, for revocation lead-time arithmetic.
 const SECONDS_PER_DAY: i64 = 86_400;
 

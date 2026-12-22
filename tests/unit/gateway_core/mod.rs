@@ -115,6 +115,7 @@ mod h1_send_release_tests;
 mod h1_write_recheck_flush_tests;
 mod h2_client_builder_tests;
 mod h2_dispatch_close_tests;
+mod h2_tls_write_batch_tests;
 mod h3_backend_upload_bound_tests;
 mod h3_cors_preflight_end_of_stream_tests;
 mod h3_cross_protocol_backend_header_tests;
