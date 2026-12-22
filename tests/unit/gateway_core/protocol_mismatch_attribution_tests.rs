@@ -245,7 +245,10 @@ fn registry_showing(
         registry.note_http2_handshake(proxy, target);
     }
     assert_eq!(registry.served_http_versions(proxy, target), served);
-    assert!(registry.is_empty(), "evidence creates no capability record");
+    assert!(
+        registry.snapshot().is_empty(),
+        "evidence creates no capability record"
+    );
     Arc::new(registry)
 }
 
@@ -666,7 +669,7 @@ async fn a_completed_grpc_dial_makes_a_target_without_a_record_accountable() {
         .expect("the peer completed the HTTP/2 handshake");
     assert!(registry.served_http_versions(&proxy, None).only_http2());
     assert!(
-        registry.is_empty(),
+        registry.snapshot().is_empty(),
         "live traffic must not create or rewrite a probe's record"
     );
 }

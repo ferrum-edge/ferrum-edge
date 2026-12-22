@@ -1593,7 +1593,10 @@ async fn grpc_over_ambient_hbone_uses_the_http_versions_the_app_has_served() {
             before
         };
         assert_eq!(registry.served_http_versions(&proxy, Some(&target)), after);
-        assert!(registry.is_empty(), "evidence creates no capability record");
+        assert!(
+            registry.snapshot().is_empty(),
+            "evidence creates no capability record"
+        );
     }
 }
 
