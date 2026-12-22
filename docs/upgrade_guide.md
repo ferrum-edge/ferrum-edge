@@ -324,6 +324,44 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
 - Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
   are judged as JSON and refused when they do not parse.
 
+**The label no longer narrows what is read.** The same check now also decides
+for the policies that still trusted a non-JSON `Content-Type`:
+
+- `rate_limiting` with `mcp_tool_calls`, and `ai_prompt_shield` with
+  `scan_fields: mcp_arguments`, buffer every in-scope `POST` but native gRPC. A
+  body under a label `mcp_gateway` does not admit is counted, scanned or refused
+  like a declared one when it may be a JSON document that could carry a
+  `tools/call`.
+- `ai_tool_governor` buffers and governs every `POST` whose body may be a JSON
+  document, not only JSON labels.
+- `ai_request_guard` buffers `multipart/*`, `application/octet-stream`,
+  `audio/*`, `image/*` and `video/*` bodies too and evaluates one that may be a
+  JSON document. Ordinary uploads still pass.
+- `ai_rate_limiter` treats a body that may be a JSON document but is not
+  readable UTF-8 JSON (UTF-16 or UTF-32, for example) as an AI call it cannot
+  inspect, whatever its label: it is admitted against the budget and settled
+  after the response, or refused with `400` when `model_limits` is set.
+- `ai_transcript_audit` captures AI requests under every label when
+  `sink.on_buffer_full` or `sink.on_sink_error` is `reject`.
+
+**Only UTF-8 JSON is read.** A JSON body whose `Content-Type` declares any other
+`charset` (`utf-7`, `utf-16`, `iso-8859-1`, `us-ascii`, or an RFC 2231
+`charset*` form) is uninspectable, even when it parses:
+
+- `ai_request_guard` and `ai_semantic_firewall` refuse it as
+  `unsupported_charset` unless they are configured to forward uninspectable
+  bodies; `ai_tool_governor` refuses it in `mode: enforce`; `a2a_gateway`
+  treats it as a request whose method is unknown.
+- `ai_rate_limiter` counts it as a call it cannot inspect, `ai_semantic_cache`
+  neither looks it up nor stores it, and a fail-closed `ai_transcript_audit`
+  records it with its excerpt withheld.
+
+**Compressed bodies under a non-JSON label.** An enforcing instance of these
+plugins (and `ai_rate_limiter` always) has the gateway decode such a `POST` to
+tell an AI call from an upload. The original bytes are forwarded when it is not
+one. A coding the gateway cannot decode (`zstd`, `deflate`) is refused with
+`400`.
+
 **Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
 requests are no longer skipped. Under `application/grpc+json`, the guard
 buffers the request, requires a complete sequence of uncompressed gRPC DATA
@@ -338,10 +376,12 @@ requests through without full buffering while checking framing incrementally
 Genuine protobuf frames pass untouched while bare JSON or strictly decoded
 JSON documents in the first frame fail closed.
 
-**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
-To keep passing bodies the plugins cannot inspect, set
-`fail_on_uninspectable_body: false` on the plugin (the request is then not
-inspected).
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8,
+without a `charset` or with `charset=utf-8`. Keep these plugins off routes that
+carry large or `zstd`-coded uploads (`mcp_tool_calls.endpoint_path` narrows
+`rate_limiting` to the MCP endpoint). To keep passing bodies the plugins cannot
+inspect, set `fail_on_uninspectable_body: false` on `ai_request_guard` or
+`ai_semantic_firewall` (the request is then not inspected).
 
 ### `ai_transcript_audit` hashes the decoded text of a compressed response
 
@@ -677,6 +717,20 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### Request header and query rules cover every spelling of a name
+
+`request_transformer` header rules and route-level request header transforms now
+also remove request headers that differ from a configured name only in `_`
+versus `-`. A rule for `X-Tenant` removes a client's `X_Tenant`, whatever the
+operation. If a backend needs such a header, name that spelling in a rule or
+rename the client's header. Query `remove`, `update`, and `rename` rules drop an
+`&` segment that carries the parameter behind a raw `;` (`a=1;tenant=x`), and
+match `+` in a name as a space.
+
+`serverless_function` in `pre_proxy` mode rejects a request that carries another
+`_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
+A header the function returns replaces every such spelling.
+
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
 **Breaking.** The DTLS stack signs with ECDSA certificates only and has no
@@ -916,6 +970,33 @@ keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
 handshake. See
 [Session Resumption](frontend_tls.md#session-resumption).
 
+### `openapi_validator` accepts one reading of a multipart or form body
+
+**Breaking for unusual clients.** On an operation with a `multipart/form-data`
+request schema, `openapi_validator` now refuses (`400` by default in `block`
+mode) forms that servers read differently. Some of them are legal MIME:
+
+- a body that uses LF line ends, padding after a boundary, or a boundary string
+  that also occurs in the content;
+- a preamble or an epilogue (line breaks alone are fine);
+- a part sent as `quoted-printable` or `base64`;
+- a field name written as `name*=`, with a backslash, `%22`, or as an RFC 2047
+  encoded word;
+- `filename=""` on a part that has content, and `filename*` on a part whose
+  content type is JSON or XML;
+- `boundary*=`, or a comma in the boundary.
+
+On form and multipart operations, an object property with `deepObject` or
+exploded `form` encoding must arrive in that one serialization. A body that also
+carries a single field of the property's own name is refused.
+
+**How to check.** Bodies from curl, browsers, Python `requests`, Go
+`mime/multipart` and common Java clients are not affected.
+For a client that builds multipart bodies by hand, set
+`enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The accepted form is
+described in [Multipart bodies](openapi_validator.md#multipart-bodies).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
@@ -1153,6 +1234,53 @@ covers.
 (`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
 upstream from compressing streams. `on_unmetered_response: warn` still charges
 reported usage only.
+
+### Injected sidecars capture IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods.** With `iptables` capture the
+injector rendered IPv6 rules only when a capture include or exclude range was
+IPv6. Now it always does:
+
+- Inbound IPv6 TCP, and UDP when UDP capture is on, is captured like IPv4,
+  whatever the outbound ranges say. A `STRICT` pod refuses plaintext on its IPv6
+  address too, and `mesh_authz` applies there.
+- With no include range configured, outbound IPv6 is captured as well
+  (`0.0.0.0/0` and `::/0`). An explicit IPv4-only list still leaves outbound
+  IPv6 alone.
+- `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address. If the pod has one and the rules cannot be installed,
+  the init container fails and says why. Ambient per-pod UDP capture applies the
+  same test when one of its ranges is IPv6.
+- `FERRUM_MESH_IP6TABLES_ENABLED=true` now needs working `ip6tables` for every
+  iptables-captured pod, not only for those with an IPv6 range.
+
+Pods and nodes without IPv6 keep starting under the default `auto`.
+
+**Who is affected.**
+
+- Clients that reach an injected pod in plaintext over IPv6: under `STRICT` they
+  are refused, and under `PERMISSIVE` the pod's authorization policies now apply
+  to them.
+- Injected pods that call out over IPv6: the sidecar now applies its outbound
+  policy, so `outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside
+  the registry.
+- Clusters that give pods IPv6 addresses on nodes whose kernel has no IPv6 `nat`
+  table: injected pods stay in init until it is available.
+- Hand-rolled sidecars that set `FERRUM_MESH_CAPTURE_MODE=iptables`: they now
+  serve captured IPv6 without an IPv6 range. If
+  `FERRUM_MESH_INBOUND_LISTEN_ADDR` or `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is a
+  specific address (neither a wildcard nor loopback), or
+  `FERRUM_MESH_CAPTURE_IPV6_ENABLED=false` is set, startup fails until you change
+  it or opt out. The rules you install yourself are not changed: add the
+  `ip6tables` half.
+
+**Operator action:** re-create injected pods to apply the new rules. To keep only
+outbound IPv6 uncaptured, set `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS=0.0.0.0/0` on the
+injector. To opt out of IPv6 capture entirely, set
+`FERRUM_MESH_IP6TABLES_ENABLED=false` on the injector (and on hand-rolled
+sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
+authorization, so do this only where pods have no routable IPv6 address or
+another control covers it.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -1392,6 +1520,43 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Invalid mesh objects are refused one by one
+
+A mesh data plane refuses its whole slice when one object in it fails
+validation. The Kubernetes translator now applies those checks per object, so
+an object that used to be reported `FerrumAccepted=True` while data planes
+refused everything delivered with it is now `FerrumAccepted=False` with the
+reason, and every other object keeps updating. A refused AuthorizationPolicy,
+PeerAuthentication, RequestAuthentication or Sidecar is published as its
+fail-closed marker, as before.
+
+**What changed.**
+
+- `ServiceEntry`: a blank endpoint address, or `endpoints[]` under
+  `resolution: NONE` (the default when `resolution` is omitted), refuses that
+  ServiceEntry. `endpoints[]` under `resolution: DNS` is now supported: the
+  gateway dials the declared addresses and no longer resolves the host.
+- `AuthorizationPolicy` patterns that are not valid globs,
+  `RequestAuthentication` keys or URLs that `jwks_auth` cannot load, `Sidecar`
+  egress hosts that are not `namespace/host` patterns, and a `VirtualService`
+  whose derived route ids exceed 254 characters refuse that object.
+- `DestinationRule` `trafficPolicy.tls` that a node cannot apply (for example
+  `ISTIO_MUTUAL` on a node without a file-based SVID) used to refuse the slice.
+  The slice now applies, and only the destination, port or subset the setting
+  covers fails closed.
+- A `RequestAuthentication` whose `jwksUri` names an address the node's backend
+  egress policy denies used to refuse the slice. The slice now applies, and
+  every token of that issuer is rejected.
+
+**How to check.** Look for `FerrumAccepted=False` on Istio objects after the
+control plane is upgraded, for `ferrum_backend_tls_refusals_total{surface="slice_apply"}`,
+and for data-plane warnings that name a refused `trafficPolicy.tls` or a denied
+`jwksUri`.
+
+**How to fix.** Correct the field the condition names. For `ISTIO_MUTUAL` on an
+external destination, use `MUTUAL` with an explicit client certificate or give
+the node a file-based SVID.
 
 ### Idle pooled HTTP/2 connections are pinged
 

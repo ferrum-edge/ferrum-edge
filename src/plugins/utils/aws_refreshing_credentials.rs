@@ -452,11 +452,15 @@ fn unix_millis(time: SystemTime) -> u64 {
 /// is used for STS web-identity exchanges). The chain is built lazily on the
 /// first fetch and reused afterwards.
 ///
+/// The chain lives as long as the plugin, so it is given an HTTPS client that
+/// verifies the server on every request ([`https_client_without_session_reuse`]).
+///
 /// Available only when the crate is built with the `secrets-aws` feature,
 /// which already carries `aws-config` for the AWS Secrets Manager backend.
 #[cfg(feature = "secrets-aws")]
 pub fn aws_default_chain_fetcher(region: &str) -> AwsCredentialFetcher {
     use aws_config::default_provider::credentials::DefaultCredentialsChain;
+    use aws_config::provider_config::ProviderConfig;
     use aws_sdk_secretsmanager::config::ProvideCredentials as _;
 
     let chain: Arc<tokio::sync::OnceCell<DefaultCredentialsChain>> =
@@ -469,6 +473,10 @@ pub fn aws_default_chain_fetcher(region: &str) -> AwsCredentialFetcher {
             let provider = chain
                 .get_or_init(|| async move {
                     DefaultCredentialsChain::builder()
+                        .configure(
+                            ProviderConfig::without_region()
+                                .with_http_client(https_client_without_session_reuse()),
+                        )
                         .region(aws_config::Region::new(region))
                         .build()
                         .await
@@ -491,5 +499,31 @@ pub fn aws_default_chain_fetcher(region: &str) -> AwsCredentialFetcher {
                 credentials.expiry(),
             ))
         })
+    })
+}
+
+/// The AWS SDK's default HTTPS client, except that every request gets its own
+/// connector and therefore its own TLS configuration.
+///
+/// A resumed handshake carries no certificate, so a client that kept its
+/// sessions could keep reaching a server whose certificate has expired. The SDK
+/// has no setting for session reuse. The chain contacts a server only when the
+/// credentials are due for renewal, so the lost connection reuse does not
+/// matter.
+#[cfg(feature = "secrets-aws")]
+fn https_client_without_session_reuse() -> aws_smithy_runtime_api::client::http::SharedHttpClient {
+    use aws_smithy_http_client::proxy::ProxyConfig;
+    use aws_smithy_http_client::{Connector, tls};
+    use aws_smithy_runtime_api::client::http::{SharedHttpConnector, http_client_fn};
+
+    http_client_fn(|settings, components| {
+        let mut connector = Connector::builder()
+            .connector_settings(settings.clone())
+            .proxy_config(ProxyConfig::from_env())
+            .tls_provider(tls::Provider::Rustls(
+                tls::rustls_provider::CryptoMode::AwsLc,
+            ));
+        connector.set_sleep_impl(components.sleep_impl());
+        SharedHttpConnector::new(connector.build())
     })
 }

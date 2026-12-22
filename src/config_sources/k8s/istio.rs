@@ -87,6 +87,8 @@ pub(super) fn translate(
         }
         "WorkloadEntry" => {
             acc.mesh.workloads.push(workload_entry(acc, object)?);
+            acc.workload_entry_sources
+                .push(super::K8sResourceKey::from_object(object));
             Ok(true)
         }
         "VirtualService" => {
@@ -1549,8 +1551,9 @@ fn sidecar(object: &K8sObject) -> Result<MeshSidecar, K8sTranslateError> {
 /// namespace and `workloadSelector`) and every block that could not be
 /// translated takes its most restrictive form:
 ///
-/// * a declared `egress` that does not translate becomes an explicit empty
-///   `egress: []` (block all) with `outboundTrafficPolicy` `REGISTRY_ONLY`;
+/// * a declared `egress` that does not translate, or names a host no data
+///   plane accepts, becomes an explicit empty `egress: []` (block all) with
+///   `outboundTrafficPolicy` `REGISTRY_ONLY`;
 /// * a declared `ingress` that does not translate becomes an explicit empty
 ///   `ingress: []`, which replaces the default inbound listeners with none.
 ///
@@ -1560,12 +1563,16 @@ fn sidecar(object: &K8sObject) -> Result<MeshSidecar, K8sTranslateError> {
 pub(crate) fn refused_sidecar(object: &K8sObject) -> MeshSidecar {
     let workload_selector = sidecar_workload_selector(object);
     let (egress_inherits_defaults, egress, outbound_traffic_policy) = match sidecar_egress(object) {
-        Ok((inherits, egress)) => (
-            inherits,
-            egress,
-            classify_sidecar_outbound_traffic_policy(&object.spec).policy,
-        ),
-        Err(_) => (
+        Ok((inherits, egress))
+            if crate::modes::mesh::config::sidecar_egress_hosts_are_valid(&egress) =>
+        {
+            (
+                inherits,
+                egress,
+                classify_sidecar_outbound_traffic_policy(&object.spec).policy,
+            )
+        }
+        Ok(_) | Err(_) => (
             false,
             Vec::new(),
             Some(crate::modes::mesh::config::OutboundTrafficPolicy::RegistryOnly),
@@ -4005,8 +4012,13 @@ fn workload_entry(acc: &K8sAccumulator, object: &K8sObject) -> Result<Workload, 
         ports: workload_ports(object)?,
         trust_domain: acc.options.trust_domain.clone(),
         namespace: object.metadata.namespace.clone(),
-        network: string_field(&object.spec, "network").map(ToOwned::to_owned),
-        cluster: string_field(&object.spec, "cluster").map(ToOwned::to_owned),
+        // An empty string is "unset", as for `locality` above.
+        network: string_field(&object.spec, "network")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned),
+        cluster: string_field(&object.spec, "cluster")
+            .filter(|s| !s.trim().is_empty())
+            .map(ToOwned::to_owned),
         weight,
         locality,
         service_account: service_account_raw.map(ToOwned::to_owned),
@@ -7704,9 +7716,9 @@ pub(crate) fn cors_policy_translatable(cors: &Value) -> bool {
     );
     // Exact `*`, opaque exact `null`, effectively universal prefixes and
     // probe-universal regexes are screened here (issue #4269). A credentialed
-    // regex that only fails the host-pinning proof is projected on purpose:
-    // fail-closed `cors` construction rejects the update, so the route never
-    // loses CORS ownership. Credentialed
+    // regex that only fails the host-pinning proof is projected on purpose: the
+    // object checks (`mesh_admission`) then refuse this VirtualService, so its
+    // route is never published without the CORS policy it declares. Credentialed
     // exact `*` stays deferred because projecting it would drop credentials;
     // credentialed opaque/universal matcher is refused at construction, so it
     // must be deferred here rather than failing plugin construction later.
@@ -14134,7 +14146,7 @@ extensionProviders:
                 serde_json::json!({
                     "jwtRules": [{
                         "issuer": "https://auth.example.com",
-                        "jwks": "{\"keys\":[{\"kty\":\"RSA\"}]}"
+                        "jwks": "{\"keys\":[]}"
                     }]
                 }),
             )],
@@ -14145,7 +14157,7 @@ extensionProviders:
         let mesh = result.config.mesh.expect("mesh config");
         let rule = &mesh.request_authentications[0].jwt_rules[0];
         assert!(rule.jwks_uri.is_none());
-        assert_eq!(rule.jwks.as_deref(), Some("{\"keys\":[{\"kty\":\"RSA\"}]}"));
+        assert_eq!(rule.jwks.as_deref(), Some("{\"keys\":[]}"));
     }
 
     #[test]

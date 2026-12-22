@@ -13,20 +13,35 @@
 //! One predicate serves every plugin that does this, so a body cannot be
 //! "JSON" to one policy and "not JSON" to another on the same route:
 //!
-//! - `ai_prompt_shield` (the ordinary scan modes),
+//! - `ai_prompt_shield` (every scan mode, `mcp_arguments` included),
+//! - `ai_rate_limiter`,
 //! - `ai_request_guard`,
 //! - `ai_semantic_firewall`,
-//! - `ai_tool_governor` (request-path shape sniff),
-//! - `ai_transcript_audit` (redaction withholding for unparseable JSON),
+//! - `ai_tool_governor`,
+//! - `ai_transcript_audit` (under a fail-closed policy, and for redaction
+//!   withholding of unparseable JSON),
+//! - `rate_limiting` (`mcp_tool_calls`),
 //! - [`super::mcp_jsonrpc::may_carry_tool_call`] (for bodies with NUL bytes),
 //!   which `rate_limiting`, `ai_prompt_shield` (`mcp_arguments`) and
 //!   `ai_transcript_audit` use.
 //!
 //! [`may_be_json_document`] is the predicate. [`sniffed_body_may_be_json`]
-//! adds the one exemption a sniffing plugin applies under an untranslated
-//! gRPC-Web label ([`is_opaque_grpc_web_framing`]). The sniff helpers are
-//! linear in the body and allocation-free; [`strict_framed_prefix_is_json_document`]
-//! performs a strict, bounded decode for native gRPC first-frame verification.
+//! adds what the label still decides: the exemption under an untranslated
+//! gRPC-Web label ([`is_opaque_grpc_web_framing`]), and a declared `charset`
+//! under which the bytes do not show whether the text opens a document. The
+//! sniff helpers are linear in the body and allocation-free;
+//! [`strict_framed_prefix_is_json_document`] performs a strict, bounded decode
+//! for native gRPC first-frame verification.
+//!
+//! # Which character encoding is read
+//!
+//! Every one of these policies reads JSON as UTF-8, and
+//! [`declares_unreadable_charset`] is the one answer to "may it?" for declared
+//! and sniffed JSON alike, on the arrival body and on the final one. Under any
+//! other declared `charset` the backend may decode the same bytes into another
+//! document (UTF-7 is plain ASCII and still parses as JSON), so what was read
+//! here proves nothing: an enforcing policy treats the body as uninspectable,
+//! and a cache does not key on it.
 
 use super::mcp_jsonrpc;
 use crate::plugins::grpc_web;
@@ -36,11 +51,71 @@ use crate::plugins::grpc_web;
 /// is not genuine gRPC-Web framing under an untranslated gRPC-Web label
 /// ([`is_opaque_grpc_web_framing`]).
 ///
+/// A declared `charset` can change what the bytes say. Under one that does not
+/// keep the opening of a document visible
+/// ([`mcp_jsonrpc::content_type_charset_keeps_openings_visible`]), only a body
+/// that opens with an ASCII letter or digit is told apart from a document: no
+/// such charset (UTF-7, the ISO-2022 family, EBCDIC) spells `{` or `[` that
+/// way. Under any other charset but UTF-8, characters outside ASCII ahead of an
+/// object or array may be whitespace to the decoder, so the body may be one.
+///
 /// A plugin that sniffs calls this and, when it holds, applies exactly the
-/// rules it applies to a declared JSON body, including its fail-closed
-/// disposition for a body the strict parser refuses.
+/// rules it applies to a declared JSON body: the charset rule
+/// ([`declares_unreadable_charset`]) and its fail-closed disposition for a body
+/// the strict parser refuses.
 pub fn sniffed_body_may_be_json(content_type: Option<&str>, body: &[u8]) -> bool {
-    may_be_json_document(body) && !is_opaque_grpc_web_framing(content_type, body)
+    if content_type
+        .is_some_and(|value| !mcp_jsonrpc::content_type_charset_keeps_openings_visible(value))
+    {
+        return trim_leading_ascii_whitespace(body)
+            .first()
+            .is_some_and(|byte| !byte.is_ascii_alphanumeric());
+    }
+    (may_be_json_document(body) && !is_opaque_grpc_web_framing(content_type, body))
+        || (declares_unreadable_charset(content_type) && opens_container_after_other_text(body))
+}
+
+/// `body` without its leading JSON5 ASCII whitespace (`\v` and `\f` included).
+fn trim_leading_ascii_whitespace(mut body: &[u8]) -> &[u8] {
+    while let [b' ' | b'\t' | b'\n' | b'\r' | 0x0B | 0x0C, rest @ ..] = body {
+        body = rest;
+    }
+    body
+}
+
+/// Whether `body`, read in some other superset of ASCII than UTF-8, opens a
+/// JSON object or array behind characters outside ASCII. Those may all be
+/// whitespace a lenient decoder strips (U+00A0 is one byte in ISO-8859-1 and
+/// four in GB18030, U+3000 two in Shift_JIS), and [`may_be_json_document`]
+/// recognizes such whitespace only as UTF-8 or UTF-16 / UTF-32 text spells it.
+/// Linear in the leading run and allocation-free.
+fn opens_container_after_other_text(mut body: &[u8]) -> bool {
+    loop {
+        body = match trim_leading_ascii_whitespace(body) {
+            // The trail bytes of those multi-byte spaces that are ASCII bytes.
+            [0x80..=0xFF, b'0'..=b'9' | b'@', rest @ ..] => rest,
+            [0x80..=0xFF, rest @ ..] => rest,
+            [b'{' | b'[', ..] => return true,
+            _ => return false,
+        };
+    }
+}
+
+/// Whether a request label declares a character encoding the inspecting
+/// plugins do not read: any `charset` other than UTF-8
+/// ([`mcp_jsonrpc::content_type_charset_is_utf8`]). A label without a
+/// `charset`, and a request without a label, are read as UTF-8.
+pub fn declares_unreadable_charset(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| !mcp_jsonrpc::content_type_charset_is_utf8(value))
+}
+
+/// Whether a request label carries the native gRPC media type. A body under
+/// one is length-prefixed frames the gRPC machinery owns, so the HTTP-only
+/// policies neither buffer nor sniff it.
+pub fn is_native_grpc_label(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|value| {
+        crate::proxy::backend_dispatch::is_native_grpc_content_type(value.as_bytes())
+    })
 }
 
 /// Whether `body` is left alone as gRPC-Web framing under an untranslated

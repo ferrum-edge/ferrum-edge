@@ -46,15 +46,43 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::plugins::RequestContext;
+use crate::proxy::headers::field_names_equivalent_for_backends;
+
+/// Remove every request header that is another spelling of a configured name.
+///
+/// CGI-style backends read `X_Tenant` and `X-Tenant` as one variable
+/// ([`field_names_equivalent_for_backends`]). A rule that removes, sets, or
+/// renames `x-tenant` has not settled what such a backend reads while the
+/// client's `x_tenant` stays in the map. `names` yields the configured names in
+/// rule order. The first one equivalent to a header decides: the header is kept
+/// if it is spelled exactly like that name, so rules that deliberately use both
+/// spellings still work. The values of removed headers are not used, because no
+/// earlier plugin saw them under the configured name.
+///
+/// One pass over the map; allocates nothing.
+pub(crate) fn remove_other_header_spellings<'a, I>(headers: &mut HashMap<String, String>, names: I)
+where
+    I: Iterator<Item = &'a str> + Clone,
+{
+    headers.retain(|header, _| {
+        names
+            .clone()
+            .find(|name| field_names_equivalent_for_backends(header, name))
+            .is_none_or(|name| name == header)
+    });
+}
 
 /// Apply the matched request route-header list exactly once and clear it from
 /// `ctx`. Proxy core calls this after the last eligible `request_transformer`
 /// static-rule pass so later same-type instances cannot undo route policy.
+/// Other spellings of a listed name are removed first
+/// ([`remove_other_header_spellings`]).
 pub fn finalize_route_override_request_headers(
     ctx: &mut RequestContext,
     headers: &mut HashMap<String, String>,
 ) {
     if let Some(route_rules) = ctx.route_override_request_transform.take() {
+        remove_other_header_spellings(headers, route_rules.iter().map(|rule| rule.key.as_str()));
         apply_route_header_transforms(route_rules.as_ref(), headers);
     }
 }

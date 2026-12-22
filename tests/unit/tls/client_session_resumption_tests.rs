@@ -545,6 +545,10 @@ const UNCONDITIONAL_REUSE: &[(&str, &str)] = &[
         "src/modes/mesh/app_probe.rs",
         "loopback probes of the local application",
     ),
+    (
+        "src/tls/acme.rs",
+        "one client per order step, with no gateway CRL to enforce",
+    ),
 ];
 
 /// Files whose verified reqwest clients keep reqwest's own TLS config, and why.
@@ -582,6 +586,23 @@ fn every_outbound_client_config_states_its_session_policy() {
         "build outbound rustls configs with `tls::client_sessions::OutboundClientConfigBuilder`: \
          a resumed handshake skips the server verifier, so the config must bound session reuse. \
          Raw configs in: {raw:?}"
+    );
+
+    // Calls that build a library's own config, or a connector around it.
+    let library = offenders(
+        &[
+            "with_provider_and_platform_verifier(",
+            "with_provider_and_native_roots(",
+            ".rustls_https_connector",
+            ".rustls_client_config(",
+        ],
+        &|_, code| code.contains("without_session_reuse(config.rustls_client_config()"),
+    );
+    assert!(
+        library.is_empty(),
+        "a config that a library builds reuses sessions without a bound: build it here, or pass \
+         it through `tls::client_sessions::without_session_reuse`. Library configs in: \
+         {library:?}"
     );
 
     let unconditional = offenders(&["SessionReuse::UntilChainExpires"], &|path, _| {

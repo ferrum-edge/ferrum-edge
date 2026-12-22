@@ -3,13 +3,14 @@
 //! Connectivity tests run against LocalStack (Secrets Manager) started in
 //! Docker via testcontainers, pointed at by `AWS_ENDPOINT_URL_SECRETS_MANAGER`.
 //! When LocalStack is unavailable they FAIL in CI (where Docker is required)
-//! and skip with a printed notice locally. The timeout test needs no Docker (it
-//! uses an in-process delaying endpoint).
+//! and skip with a printed notice locally. The timeout test and the credential
+//! chain test need no Docker (they use an in-process endpoint).
 
 use crate::common::containers::{
     LocalStackContainer, fail_in_ci_else_skip, start_localstack_for_aws_secretsmanager,
 };
 use crate::common::env::{EnvGuard, assert_resolved_var};
+use crate::session_ticket_server::{Exchange, SessionTicketServer};
 use ferrum_edge::secrets::resolve_all_env_secrets;
 use serial_test::serial;
 use std::time::Duration;
@@ -418,4 +419,118 @@ async fn aws_timeout_errors() {
         started.elapsed() < Duration::from_secs(4),
         "resolution should give up at ~1s, not hang"
     );
+}
+
+/// Set in a child process to the credential client it should use: `gateway` for
+/// the one plugins use, `sdk` for the SDK's default.
+const CREDENTIAL_CHAIN_CHILD: &str = "CREDENTIAL_CHAIN_TEST_CHILD";
+
+/// Plugins keep one credential chain for as long as they are loaded, and a
+/// resumed handshake carries no certificate, so a chain that reused sessions
+/// could keep reaching a credential service whose certificate has expired.
+///
+/// The SDK reads the trust store once per process, so each client runs in a
+/// child process that trusts this server and gets the environment it needs.
+#[tokio::test(flavor = "multi_thread")]
+#[serial]
+async fn aws_credential_chain_verifies_the_server_on_every_request() {
+    const TEST: &str = "aws_backend::aws_credential_chain_verifies_the_server_on_every_request";
+    if let Ok(client) = std::env::var(CREDENTIAL_CHAIN_CHILD) {
+        fetch_credentials_twice(&client).await;
+        return;
+    }
+
+    let server = SessionTicketServer::start(Exchange::Http {
+        content_type: "text/xml",
+        body: "<AssumeRoleWithWebIdentityResponse \
+               xmlns=\"https://sts.amazonaws.com/doc/2011-06-15/\">\
+               <AssumeRoleWithWebIdentityResult><Credentials>\
+               <AccessKeyId>test-access-key</AccessKeyId>\
+               <SecretAccessKey>test-secret-key</SecretAccessKey>\
+               <SessionToken>test-session-token</SessionToken>\
+               <Expiration>2099-01-01T00:00:00Z</Expiration>\
+               </Credentials></AssumeRoleWithWebIdentityResult>\
+               <ResponseMetadata><RequestId>test-request</RequestId></ResponseMetadata>\
+               </AssumeRoleWithWebIdentityResponse>"
+            .to_string(),
+    })
+    .await;
+    let dir = tempfile::tempdir().expect("tempdir");
+    let write = |name: &str, content: &str| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, content).expect("write fixture");
+        path
+    };
+    let root = write("root.pem", server.root_pem());
+    let identity_token = write("identity-token", "test-identity-token");
+    let empty_profile = write("profile", "");
+
+    let run_child = |client: &'static str| {
+        let mut child =
+            tokio::process::Command::new(std::env::current_exe().expect("test executable"));
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("AWS_") || upper.ends_with("_PROXY") {
+                child.env_remove(name);
+            }
+        }
+        child
+            .args(["--exact", TEST, "--nocapture"])
+            .env(CREDENTIAL_CHAIN_CHILD, client)
+            .env("SSL_CERT_FILE", &root)
+            .env_remove("SSL_CERT_DIR")
+            .env("AWS_CONFIG_FILE", &empty_profile)
+            .env("AWS_SHARED_CREDENTIALS_FILE", &empty_profile)
+            .env("AWS_EC2_METADATA_DISABLED", "true")
+            .env("AWS_ROLE_ARN", "arn:aws:iam::123456789012:role/test")
+            .env("AWS_WEB_IDENTITY_TOKEN_FILE", &identity_token)
+            .env(
+                "AWS_ENDPOINT_URL_STS",
+                format!("https://127.0.0.1:{}", server.port()),
+            );
+        async move {
+            let output = child.output().await.expect("run the child process");
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "the {client} client failed: {output:?}"
+            );
+        }
+    };
+
+    run_child("gateway").await;
+    assert_eq!(
+        server.resumed(),
+        [false, false],
+        "each request must verify the server in full"
+    );
+    // The same server does resume a session for the SDK's default client.
+    run_child("sdk").await;
+    assert_eq!(server.resumed(), [false, false, false, true]);
+}
+
+async fn fetch_credentials_twice(client: &str) {
+    use aws_config::default_provider::credentials::DefaultCredentialsChain;
+    use aws_sdk_secretsmanager::config::ProvideCredentials as _;
+
+    const REGION: &str = "us-east-1";
+    if client == "gateway" {
+        let fetch =
+            ferrum_edge::plugins::utils::aws_refreshing_credentials::aws_default_chain_fetcher(
+                REGION,
+            );
+        for _ in 0..2 {
+            let credentials = fetch().await.expect("credentials");
+            assert_eq!(credentials.access_key_id(), "test-access-key");
+        }
+    } else {
+        let chain = DefaultCredentialsChain::builder()
+            .region(aws_config::Region::new(REGION))
+            .build()
+            .await;
+        for _ in 0..2 {
+            let credentials = chain.provide_credentials().await.expect("credentials");
+            assert_eq!(credentials.access_key_id(), "test-access-key");
+        }
+    }
 }
