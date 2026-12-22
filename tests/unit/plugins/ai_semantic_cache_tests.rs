@@ -9844,3 +9844,297 @@ async fn staged_synthetic_stores_are_charged_against_the_byte_budget() {
         "publication must transfer, not duplicate, the reservation"
     );
 }
+
+// ── Exact lookup order in Redis mode: local map first ────────────────────────
+
+/// Counting single-endpoint RESP server: a byte keyspace, the connect screens,
+/// and every command the plugin sends.
+struct CountingRedis {
+    port: u16,
+    values: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    commands: Arc<AtomicUsize>,
+    /// Closed to park cache reads after they arrive.
+    read_gate: Arc<tokio::sync::Semaphore>,
+    read_arrived: Arc<tokio::sync::Notify>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for CountingRedis {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+impl CountingRedis {
+    async fn start() -> Self {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let values = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        let commands = Arc::new(AtomicUsize::new(0));
+        let read_gate = Arc::new(tokio::sync::Semaphore::new(1));
+        let read_arrived = Arc::new(tokio::sync::Notify::new());
+        let state = (
+            Arc::clone(&values),
+            Arc::clone(&commands),
+            Arc::clone(&read_gate),
+            Arc::clone(&read_arrived),
+        );
+        let task = tokio::spawn(async move {
+            let mut connections = tokio::task::JoinSet::new();
+            while let Ok((stream, _)) = listener.accept().await {
+                let (values, commands, gate, arrived) = state.clone();
+                connections.spawn(async move {
+                    serve_counting_redis(stream, values, commands, gate, arrived).await;
+                });
+            }
+        });
+        Self {
+            port,
+            values,
+            commands,
+            read_gate,
+            read_arrived,
+            task,
+        }
+    }
+
+    fn commands(&self) -> usize {
+        self.commands.load(Ordering::SeqCst)
+    }
+
+    fn plugin(&self, overrides: Value) -> AiSemanticCache {
+        let mut config = json!({
+            "sync_mode": "redis",
+            "redis_url": format!("redis://127.0.0.1:{}/0", self.port),
+            "redis_integrity_key": REDIS_INTEGRITY_KEY_FOR_TESTS,
+            // Command counts must not include background health probes.
+            "redis_health_check_interval_seconds": 3600,
+        });
+        for (key, value) in overrides.as_object().unwrap() {
+            config[key] = value.clone();
+        }
+        make_plugin(config)
+    }
+}
+
+async fn serve_counting_redis(
+    stream: tokio::net::TcpStream,
+    values: Arc<std::sync::Mutex<HashMap<String, Vec<u8>>>>,
+    commands: Arc<AtomicUsize>,
+    read_gate: Arc<tokio::sync::Semaphore>,
+    read_arrived: Arc<tokio::sync::Notify>,
+) {
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt};
+
+    async fn read_args(
+        reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+    ) -> std::io::Result<Vec<Vec<u8>>> {
+        async fn read_length(
+            reader: &mut (impl tokio::io::AsyncBufRead + Unpin),
+        ) -> std::io::Result<usize> {
+            let mut line = String::new();
+            if reader.read_line(&mut line).await? == 0 {
+                return Err(std::io::ErrorKind::UnexpectedEof.into());
+            }
+            Ok(line[1..].trim_end().parse().unwrap())
+        }
+        let count = read_length(reader).await?;
+        let mut args = Vec::with_capacity(count);
+        for _ in 0..count {
+            let length = read_length(reader).await?;
+            let mut value = vec![0; length + 2];
+            reader.read_exact(&mut value).await?;
+            value.truncate(length);
+            args.push(value);
+        }
+        Ok(args)
+    }
+
+    fn apply(values: &std::sync::Mutex<HashMap<String, Vec<u8>>>, args: &[Vec<u8>]) -> Vec<u8> {
+        fn bulk(value: &[u8]) -> Vec<u8> {
+            let mut reply = format!("${}\r\n", value.len()).into_bytes();
+            reply.extend_from_slice(value);
+            reply.extend_from_slice(b"\r\n");
+            reply
+        }
+        let text = |index: usize| String::from_utf8_lossy(&args[index]).into_owned();
+        let mut values = values.lock().unwrap();
+        match text(0).to_ascii_uppercase().as_str() {
+            "PING" => b"+PONG\r\n".to_vec(),
+            "INFO" => bulk(b"# Cluster\r\ncluster_enabled:0\r\n"),
+            "EXISTS" => format!(":{}\r\n", usize::from(values.contains_key(&text(1)))).into_bytes(),
+            "STRLEN" => format!(":{}\r\n", values.get(&text(1)).map_or(0, Vec::len)).into_bytes(),
+            // The cache always reads from offset 0 with an end past the value.
+            "GETRANGE" => bulk(values.get(&text(1)).map_or(&[][..], Vec::as_slice)),
+            "SET" => {
+                values.insert(text(1), args[2].clone());
+                b"+OK\r\n".to_vec()
+            }
+            "EXPIRE" => b":1\r\n".to_vec(),
+            _ => b"+OK\r\n".to_vec(),
+        }
+    }
+
+    let (read_half, mut write_half) = stream.into_split();
+    let mut reader = tokio::io::BufReader::new(read_half);
+    let mut queued: Option<Vec<Vec<Vec<u8>>>> = None;
+    while let Ok(args) = read_args(&mut reader).await {
+        commands.fetch_add(1, Ordering::SeqCst);
+        let command = String::from_utf8_lossy(&args[0]).to_ascii_uppercase();
+        if command == "EXISTS" {
+            read_arrived.notify_one();
+            drop(read_gate.acquire().await.unwrap());
+        }
+        let reply = match command.as_str() {
+            "MULTI" => {
+                queued = Some(Vec::new());
+                b"+OK\r\n".to_vec()
+            }
+            "EXEC" => {
+                let members = queued.take().unwrap_or_default();
+                let mut reply = format!("*{}\r\n", members.len()).into_bytes();
+                for member in &members {
+                    reply.extend_from_slice(&apply(&values, member));
+                }
+                reply
+            }
+            _ => match queued.as_mut() {
+                Some(members) => {
+                    members.push(args);
+                    b"+QUEUED\r\n".to_vec()
+                }
+                None => apply(&values, &args),
+            },
+        };
+        if write_half.write_all(&reply).await.is_err() {
+            return;
+        }
+    }
+}
+
+fn hit_body(result: &PluginResult) -> Option<&[u8]> {
+    match result {
+        PluginResult::RejectBinary {
+            status_code: 200,
+            body,
+            headers,
+        } => {
+            assert_eq!(
+                headers.get("x-ai-cache-status").map(String::as_str),
+                Some("HIT")
+            );
+            Some(body.as_ref())
+        }
+        _ => None,
+    }
+}
+
+const ORDER_REQUEST: &str =
+    r#"{"model":"gpt-4o","messages":[{"role":"user","content":"lookup order"}]}"#;
+const ORDER_RESPONSE: &[u8] = br#"{"answer":"stored"}"#;
+
+/// A fresh entry this process stored answers without a single Redis command. A
+/// lookup it cannot answer still reads Redis.
+#[tokio::test]
+async fn redis_mode_local_exact_hit_issues_no_redis_command() {
+    let redis = CountingRedis::start().await;
+    let plugin = redis.plugin(json!({}));
+    store_response(&plugin, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+    assert_eq!(
+        redis.values.lock().unwrap().len(),
+        1,
+        "the store must also reach Redis"
+    );
+
+    let before = redis.commands();
+    let (ctx, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(staged_status(&plugin, &ctx), Some("HIT"));
+    assert!(!has_staged_cache_key(&plugin, &ctx));
+    assert_eq!(redis.commands(), before, "a local hit must not touch Redis");
+
+    let other = ORDER_REQUEST.replace("lookup order", "another prompt");
+    let (_, result) = run_lookup(&plugin, &other, None).await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert!(redis.commands() > before, "a local miss must read Redis");
+}
+
+/// A local miss still finds an entry only a peer stored, and an exact Redis hit
+/// still precedes the embedding call and the semantic lookup.
+#[tokio::test]
+async fn redis_mode_local_miss_finds_a_peer_entry_before_semantic_lookup() {
+    let redis = CountingRedis::start().await;
+    let embeddings = MockServer::start().await;
+    mount_embedding_mock(&embeddings, 0).await;
+    let writer = redis.plugin(json!({}));
+    store_response(&writer, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+
+    let reader = redis.plugin(semantic_config(&embeddings));
+    let before = redis.commands();
+    let (ctx, result) = run_lookup(&reader, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert_eq!(staged_match(&reader, &ctx), None, "an exact hit");
+    assert!(redis.commands() > before);
+}
+
+/// An expired local entry is not served; the lookup falls through to Redis.
+#[tokio::test]
+async fn redis_mode_expired_local_entry_falls_through_to_redis() {
+    let redis = CountingRedis::start().await;
+    let plugin = redis.plugin(json!({}));
+    store_response(&plugin, ORDER_REQUEST, None, ORDER_RESPONSE).await;
+
+    ai_semantic_cache_expire_all_entries_for_test(&plugin);
+    let before = redis.commands();
+    let (_, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    assert!(redis.commands() > before);
+
+    ai_semantic_cache_expire_all_entries_for_test(&plugin);
+    redis.values.lock().unwrap().clear();
+    let (_, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert!(
+        matches!(result, PluginResult::Continue),
+        "an entry expired here and absent from Redis is a miss"
+    );
+}
+
+/// A lookup that missed locally and is waiting for Redis is still answered by
+/// an entry a concurrent request stores in the meantime, as it was when Redis
+/// was read before the local map.
+#[tokio::test]
+async fn redis_mode_store_during_the_redis_read_still_hits() {
+    let redis = CountingRedis::start().await;
+    let plugin = Arc::new(redis.plugin(json!({"redis_pool_size": 1})));
+
+    let (mut store_ctx, result) = run_lookup(&plugin, ORDER_REQUEST, None).await;
+    assert!(matches!(result, PluginResult::Continue));
+    redis.read_arrived.notified().await;
+
+    let gate = Arc::clone(&redis.read_gate).acquire_owned().await.unwrap();
+    let waiting_plugin = Arc::clone(&plugin);
+    let waiting =
+        tokio::spawn(async move { run_lookup(&waiting_plugin, ORDER_REQUEST, None).await });
+    redis.read_arrived.notified().await;
+
+    // The local store completes at once; its Redis write queues behind the
+    // parked read, which therefore reports the key as absent.
+    let storing_plugin = Arc::clone(&plugin);
+    let storing = tokio::spawn(async move {
+        storing_plugin
+            .on_final_response_body(&mut store_ctx, 200, &json_request_headers(), ORDER_RESPONSE)
+            .await
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while plugin.tracked_keys_count() != Some(1) {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the concurrent response must be stored locally");
+    drop(gate);
+
+    let (_, result) = waiting.await.unwrap();
+    assert_eq!(hit_body(&result), Some(ORDER_RESPONSE));
+    storing.await.unwrap();
+}
