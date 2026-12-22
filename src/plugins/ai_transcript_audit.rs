@@ -66,6 +66,12 @@
 //! which for a bridge call is the `tools/call` result `mcp_gateway` built in its
 //! normalize phase, never the raw REST body.
 //!
+//! The excerpt, the outcome, and `response_hash` describe the text a client reads,
+//! not its transport coding: a response under a `Content-Encoding` is decoded
+//! first ([`decode_response_body`]), within `limits.max_redaction_scan_bytes`. A
+//! body that cannot be decoded says so in the record instead of looking like an
+//! answer nobody could parse.
+//!
 //! This plugin is **not** a security boundary on its own — it observes and
 //! redacts, it does not enforce. Pair it with `ai_prompt_shield`,
 //! `ai_semantic_firewall`, `ai_response_guard`, and `ai_tool_governor` for
@@ -97,10 +103,12 @@ use serde_json::Value;
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
+use super::charged_decode::{ChargedDecodeError, decode_charged_content_coding_chain};
 use super::request_representation;
 use super::utils::ai_pii::{KeyedBodyHasher, PiiRedactor};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::byte_budget::{ByteBudget, ByteLease};
+use super::utils::content_encoding::{DecodeLimits, parse_content_codings_including_zstd};
 use super::utils::grpc_method::{canonical_grpc_method, resolve_grpc_method_path};
 use super::utils::mcp_jsonrpc;
 use super::utils::metadata_redaction::{
@@ -123,9 +131,10 @@ use super::{
     ResponseStreamAction, ResponseStreamHandoff, ResponseStreamInspector, TransactionSummary,
     allocate_response_stream_handoff_id,
 };
+use crate::proxy::response_buffer_budget::BudgetRef;
 use crate::proxy::{
-    REJECTION_RESPONSE_METADATA_KEY, REPLACEABLE_REJECTION_RESPONSE_METADATA_KEY,
-    SYNTHETIC_SHORT_CIRCUIT_METADATA_KEY,
+    ORIGIN_ENCODED_RESPONSE_METADATA_KEY, REJECTION_RESPONSE_METADATA_KEY,
+    REPLACEABLE_REJECTION_RESPONSE_METADATA_KEY, SYNTHETIC_SHORT_CIRCUIT_METADATA_KEY,
 };
 use crate::util::unknown_keys::reject_unknown_keys;
 
@@ -281,6 +290,13 @@ const SINK_SECRET_ENV_PREFIX: &str = "FERRUM_TRANSCRIPT_SINK_SECRET_";
 /// `mcp.calls_omitted`.
 pub const MAX_MCP_CALLS: usize = 32;
 
+/// `mcp.calls[].result` of a call whose answer arrived under a content coding
+/// that could not be decoded, so whether the call failed is unknown.
+const MCP_RESULT_UNDECODABLE: &str = "undecodable";
+
+/// Most content codings one response body is decoded through.
+const MAX_RESPONSE_CODINGS: usize = 4;
+
 /// Longest JSON-RPC id kept (privately, never exported) to match a batch
 /// response member with the call it answers.
 const MAX_MCP_CORRELATION_ID_BYTES: usize = 256;
@@ -423,13 +439,29 @@ const PARTIAL_STREAM_HASH_DOMAIN: &[u8] = b"\x00ferrum-transcript-partial-stream
 const HASH_SCOPE_FULL: &str = "full";
 /// `response_hash` covers only a bounded prefix (see `response_hash_bytes`).
 const HASH_SCOPE_PARTIAL: &str = "partial";
+/// The response could not be decoded, so `response_hash` covers its complete
+/// content-coded bytes. Not comparable with a digest of the text.
+const HASH_SCOPE_CODED: &str = "coded";
+/// [`HASH_SCOPE_CODED`] over a bounded prefix of the coded bytes.
+const HASH_SCOPE_CODED_PARTIAL: &str = "coded_partial";
 
 /// Body omitted because the raw payload exceeded `limits.max_redaction_scan_bytes`
 /// and a safe bounded redaction of it was not possible.
 const OMIT_REASON_REDACTION_SCAN_LIMIT: &str = "redaction_scan_limit";
 /// Body omitted because a cap-truncated redacted stream could have cut through
-/// an unmatched secret prefix.
+/// an unmatched secret prefix, or because the cap cut a content-coded stream
+/// that can then no longer be decoded.
 const OMIT_REASON_STREAM_TRUNCATION: &str = "stream_truncation_boundary";
+/// Response body omitted because its `Content-Encoding` names a coding this
+/// gateway does not decode, or more than [`MAX_RESPONSE_CODINGS`] of them, or
+/// because the coded bytes are malformed.
+const OMIT_REASON_UNDECODABLE_CONTENT: &str = "undecodable_content_encoding";
+/// Content-coded response body omitted because it decodes to more than
+/// `limits.max_redaction_scan_bytes`.
+const OMIT_REASON_DECODED_SIZE_LIMIT: &str = "decoded_size_limit";
+/// Content-coded response body omitted because the gateway's shared
+/// response-buffer budget had no room to decode it.
+const OMIT_REASON_DECODE_CAPACITY: &str = "decode_capacity";
 /// Body omitted because the instance's aggregate retained-byte budget could not
 /// admit the refreshed excerpt.
 const OMIT_REASON_RETAINED_BYTE_BUDGET: &str = "retained_byte_budget";
@@ -1019,7 +1051,8 @@ struct StreamCaptured {
     response_body_omitted_reason: Option<&'static str>,
     response_hash: String,
     /// `full` when the digest covered every streamed byte, `partial` when it
-    /// stopped at the configured stream-hash bound.
+    /// stopped at the configured stream-hash bound; `coded` / `coded_partial`
+    /// for the same two cases over a stream that could not be decoded.
     response_hash_scope: &'static str,
     /// Exact number of response bytes the digest covered.
     response_hash_bytes: u64,
@@ -1036,6 +1069,19 @@ struct StreamCaptureWork {
     hash_capped: bool,
     truncated: bool,
     redaction_scan_limited: bool,
+}
+
+impl StreamCaptureWork {
+    fn new(hasher: KeyedBodyHasher) -> Self {
+        Self {
+            accumulated: Vec::new(),
+            hasher,
+            hashed_bytes: 0,
+            hash_capped: false,
+            truncated: false,
+            redaction_scan_limited: false,
+        }
+    }
 }
 
 /// Ownership state shared by the stream task, terminal hook, and sweeper.
@@ -1392,7 +1438,9 @@ struct AuditRecord {
     #[serde(skip_serializing_if = "Option::is_none")]
     response_hash: Option<String>,
     /// `full` or `partial` — how much of the observed response the keyed
-    /// `response_hash` covers. Present whenever `response_hash` is.
+    /// `response_hash` covers — or `coded` / `coded_partial` when the response
+    /// could not be decoded and the digest covers its coded bytes instead.
+    /// Present whenever `response_hash` is.
     #[serde(skip_serializing_if = "Option::is_none")]
     response_hash_scope: Option<&'static str>,
     /// Exact byte count the keyed `response_hash` covers.
@@ -1470,8 +1518,9 @@ struct McpAuditCall {
     arguments_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     arguments_omitted_reason: Option<&'static str>,
-    /// `result`, `error`, or `no_response` (a batch answer without this
-    /// call's id). Absent when the response body was not observed.
+    /// `result`, `error`, `no_response` (a batch answer without this call's
+    /// id), or `undecodable` (an answer under a content coding that could not be
+    /// decoded). Absent when the response body was not observed.
     #[serde(skip_serializing_if = "Option::is_none")]
     result: Option<&'static str>,
     /// The tool result's `isError` (`false` when the result omits it).
@@ -1513,9 +1562,19 @@ impl McpCallResult {
         }
     }
 
-    /// A JSON-RPC error, or a tool result that reports `isError: true`.
+    /// The answer could not be decoded, so its outcome is unknown.
+    fn undecodable() -> Self {
+        Self {
+            result: Some(MCP_RESULT_UNDECODABLE),
+            ..Self::default()
+        }
+    }
+
+    /// A JSON-RPC error, a tool result that reports `isError: true`, or an
+    /// answer nobody could read: an unknown outcome is retained like a failure,
+    /// so a coding cannot make a failed call look like an ordinary one.
     fn failed(&self) -> bool {
-        self.result == Some("error") || self.is_error == Some(true)
+        matches!(self.result, Some("error" | MCP_RESULT_UNDECODABLE)) || self.is_error == Some(true)
     }
 }
 
@@ -4803,16 +4862,76 @@ impl AiTranscriptAudit {
     }
 
     /// The outcome of each call of a staged MCP candidate, read from the final
-    /// client-visible response body.
+    /// client-visible response `text` ([`decode_response_body`]).
     fn mcp_results_for(
         &self,
         staging: &AuditStaging,
-        body: &[u8],
+        text: Result<&[u8], &'static str>,
         headers: &HashMap<String, String>,
     ) -> Option<Vec<McpCallResult>> {
         let section = staging.mcp.as_ref()?;
         let max_bytes = self.limits.max_redaction_scan_bytes;
-        Some(mcp_call_results(section, body, headers, max_bytes))
+        Some(match text {
+            Ok(text) => mcp_call_results(section, text, headers, max_bytes),
+            Err(_) => vec![McpCallResult::undecodable(); section.calls.len()],
+        })
+    }
+
+    /// Hash and shape a complete buffered response.
+    ///
+    /// `text` is `body` as the client reads it, or why its content coding could
+    /// not be undone. The digest covers the text, so equal answers have equal
+    /// digests whatever coding carried them. An undecodable body is still hashed,
+    /// over the bytes that were sent, under a scope that says so.
+    fn capture_buffered_response(
+        &self,
+        ctx: &RequestContext,
+        response_headers: &HashMap<String, String>,
+        body: &[u8],
+        text: Result<&[u8], &'static str>,
+    ) -> ResponseCapture {
+        let (hashed, hash_scope) = match text {
+            Ok(text) => (text, HASH_SCOPE_FULL),
+            Err(_) => (body, HASH_SCOPE_CODED),
+        };
+        let shaped = match text {
+            Err(reason) => ShapedBody::undecoded(self.mode, reason),
+            Ok(text) if self.grpc_capture_applies(ctx) => self.shape_grpc_body(
+                ctx,
+                text,
+                grpc_message_encoding(response_headers),
+                GrpcBodyDirection::Response,
+            ),
+            Ok(text) => {
+                // A JSON-typed buffered response is one document; an event
+                // stream keeps its frame-by-frame redaction.
+                let representation = if response_headers
+                    .get("content-type")
+                    .is_some_and(|content_type| is_json_content_type(content_type))
+                {
+                    PayloadRepresentation::JsonDocument
+                } else {
+                    PayloadRepresentation::MaybeEventStream
+                };
+                self.shape_body(
+                    text,
+                    self.limits.max_response_bytes,
+                    representation,
+                    PreParsed::NotAttempted,
+                )
+            }
+        };
+        // A buffered body is complete by construction, so its digest always
+        // covers every observed byte.
+        ResponseCapture {
+            excerpt: shaped.excerpt,
+            truncated: shaped.truncated,
+            omitted_reason: shaped.omitted_reason,
+            hash: Some(self.redactor.keyed_hash_hex(hashed)),
+            hash_scope: Some(hash_scope),
+            hash_bytes: Some(hashed.len() as u64),
+            mcp_results: None,
+        }
     }
 
     /// Shared per-request buffered-capture predicate used by both
@@ -5660,21 +5779,52 @@ impl Plugin for AiTranscriptAudit {
             return;
         };
         let sample_hit = staging.sample_hit;
-        // The final client-visible body: for an OpenAPI bridge call, the
-        // `tools/call` result `mcp_gateway` built in its normalize phase.
-        let mcp_results = self.mcp_results_for(&staging, body, response_headers);
-        let mcp_failed = mcp_results
-            .as_deref()
-            .is_some_and(|results| results.iter().any(McpCallResult::failed));
+        let guardrail = guardrail_fired(&ctx.metadata);
         // A native gRPC call normally fails under HTTP 200, so the transport
         // status alone would drop an ordinary RPC failure whenever the sampling
-        // roll lost — exactly the case `always_capture_on_error` covers. A
-        // JSON-RPC error or an `isError` tool result rides HTTP 200 too.
-        let errored = response_status >= 400
-            || grpc_call_failed(&ctx.metadata, Some(response_headers))
-            || mcp_failed;
-        let (emit, reason) =
-            self.emit_decision(sample_hit, guardrail_fired(&ctx.metadata), errored);
+        // roll lost — exactly the case `always_capture_on_error` covers.
+        let errored =
+            response_status >= 400 || grpc_call_failed(&ctx.metadata, Some(response_headers));
+        let (mut emit, mut reason) = self.emit_decision(sample_hit, guardrail, errored);
+
+        // Decoding and parsing the body is worth its cost only for a record that
+        // ships, or for an MCP outcome that can still make one ship.
+        let captures_response_body = self.response_body_capture_allowed_for(ctx, response_headers);
+        let has_mcp_calls = staging
+            .mcp
+            .as_ref()
+            .is_some_and(|section| !section.calls.is_empty());
+        let reads_body = if emit {
+            captures_response_body || has_mcp_calls
+        } else {
+            has_mcp_calls && self.sampling.always_on_error
+        };
+        let decoded = (reads_body && !export_precluded(Some(&staging))).then(|| {
+            // Framed gRPC is compressed per message (`grpc-encoding`), which its
+            // own frame decoder undoes; `Content-Encoding` is not part of it.
+            let coding = response_headers
+                .get("content-encoding")
+                .filter(|_| !self.grpc_capture_applies(ctx));
+            decode_response_body(
+                coding.map(String::as_str),
+                body,
+                self.limits.max_redaction_scan_bytes,
+            )
+        });
+        let text = decoded
+            .as_ref()
+            .map(|decoded| decoded.as_deref().map_err(|reason| *reason));
+        // The final client-visible body: for an OpenAPI bridge call, the
+        // `tools/call` result `mcp_gateway` built in its normalize phase.
+        let mcp_results =
+            text.and_then(|text| self.mcp_results_for(&staging, text, response_headers));
+        // A JSON-RPC error or an `isError` tool result rides HTTP 200 too.
+        if mcp_results
+            .as_deref()
+            .is_some_and(|results| results.iter().any(McpCallResult::failed))
+        {
+            (emit, reason) = self.emit_decision(sample_hit, guardrail, true);
+        }
         ctx.metadata
             .insert(MD_SAMPLED.to_string(), bool_str(sample_hit));
 
@@ -5710,52 +5860,17 @@ impl Plugin for AiTranscriptAudit {
             return;
         }
 
-        let captures_response_body = self.response_body_capture_allowed_for(ctx, response_headers);
-        let response_hash = captures_response_body.then(|| self.redactor.keyed_hash_hex(body));
-        if let Some(response_hash) = response_hash.as_ref() {
+        let mut response = match text {
+            Some(text) if captures_response_body => {
+                self.capture_buffered_response(ctx, response_headers, body, text)
+            }
+            _ => ResponseCapture::default(),
+        };
+        response.mcp_results = mcp_results;
+        if let Some(response_hash) = response.hash.as_ref() {
             ctx.metadata
                 .insert(MD_RESPONSE_HASH.to_string(), response_hash.clone());
         }
-        let shaped = if captures_response_body {
-            if self.grpc_capture_applies(ctx) {
-                self.shape_grpc_body(
-                    ctx,
-                    body,
-                    grpc_message_encoding(response_headers),
-                    GrpcBodyDirection::Response,
-                )
-            } else {
-                // A JSON-typed buffered response is one document; an event
-                // stream keeps its frame-by-frame redaction.
-                let representation = if response_headers
-                    .get("content-type")
-                    .is_some_and(|content_type| is_json_content_type(content_type))
-                {
-                    PayloadRepresentation::JsonDocument
-                } else {
-                    PayloadRepresentation::MaybeEventStream
-                };
-                self.shape_body(
-                    body,
-                    self.limits.max_response_bytes,
-                    representation,
-                    PreParsed::NotAttempted,
-                )
-            }
-        } else {
-            ShapedBody::default()
-        };
-        // A buffered body is complete by construction, so its digest always
-        // covers every observed byte.
-        let response = ResponseCapture {
-            excerpt: shaped.excerpt,
-            truncated: shaped.truncated,
-            omitted_reason: shaped.omitted_reason,
-            hash_scope: response_hash.as_ref().map(|_| HASH_SCOPE_FULL),
-            hash_bytes: response_hash.as_ref().map(|_| body.len() as u64),
-            hash: response_hash,
-            mcp_results,
-        };
         let envelope = self.envelope_from_ctx(ctx, response_status);
         let record = self.build_record(
             &record_id,
@@ -5885,14 +6000,7 @@ impl Plugin for AiTranscriptAudit {
             .ok()?;
         let slot = Arc::new(StreamSlot {
             capture: Mutex::new(StreamCaptureLifecycle::Active(Box::new(
-                StreamCaptureWork {
-                    accumulated: Vec::new(),
-                    hasher: self.redactor.keyed_hasher(),
-                    hashed_bytes: 0,
-                    hash_capped: false,
-                    truncated: false,
-                    redaction_scan_limited: false,
-                },
+                StreamCaptureWork::new(self.redactor.keyed_hasher()),
             ))),
             sample_hit,
             record_lease: Mutex::new(record_lease),
@@ -5944,6 +6052,14 @@ impl Plugin for AiTranscriptAudit {
                 StreamHashScope::Capped => Some(self.limits.max_stream_capture_bytes),
                 StreamHashScope::Full => None,
             },
+            // The tee sees the backend's bytes, so their coding is the one the
+            // backend declared, whatever a header rule has made of the field.
+            // `set_input_normalized` clears it when a normalizer runs first.
+            content_coding: ctx
+                .metadata
+                .get(ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
+                .filter(|coding| applied_codings(coding).next().is_some())
+                .cloned(),
             request_handoff,
             stream_handoff_id: self.stream_handoff_id,
             reservation_deadline,
@@ -6220,6 +6336,8 @@ struct AuditStreamInspector {
     /// `Some(limit)` stops keyed hashing after `limit` bytes; `None` hashes the
     /// whole stream (explicit `capture.stream_hash: full` opt-in).
     hash_budget: Option<usize>,
+    /// `Content-Encoding` of the teed bytes, when one applies.
+    content_coding: Option<String>,
     request_handoff: ResponseStreamHandoff,
     stream_handoff_id: u64,
     reservation_deadline: Instant,
@@ -6244,6 +6362,133 @@ impl AuditStreamInspector {
             self.max_reservation,
         );
         true
+    }
+
+    /// Hash and retain `chunk` within the configured bounds.
+    fn capture_chunk(&self, work: &mut StreamCaptureWork, chunk: &[u8]) {
+        // Bound audit CPU, not just audit memory: once the keyed digest has
+        // covered its budget, further bytes are irrelevant to the record
+        // we can emit. A revoked slot never gets here, including
+        // `stream_hash: full`, so expiry stops all later HMAC work.
+        match self.hash_budget {
+            None => {
+                work.hasher.update(chunk);
+                work.hashed_bytes = work.hashed_bytes.saturating_add(chunk.len() as u64);
+            }
+            Some(limit) => {
+                let hashed = work.hashed_bytes as usize;
+                if hashed < limit {
+                    let take = (limit - hashed).min(chunk.len());
+                    work.hasher.update(&chunk[..take]);
+                    work.hashed_bytes = work.hashed_bytes.saturating_add(take as u64);
+                    if take < chunk.len() {
+                        work.hash_capped = true;
+                    }
+                } else if !chunk.is_empty() {
+                    work.hash_capped = true;
+                }
+            }
+        }
+
+        // Redacted streams must stop copying at the independent scan bound,
+        // even when max_stream_capture_bytes is larger. Hashing keeps its
+        // configured capped/full semantics until lifecycle revocation.
+        let accumulation_limit = if self.mode.redacts_body() {
+            self.max_bytes.min(self.max_scan_bytes)
+        } else {
+            self.max_bytes
+        };
+        if work.accumulated.len() < accumulation_limit {
+            let remaining = accumulation_limit - work.accumulated.len();
+            let take = remaining.min(chunk.len());
+            work.accumulated.extend_from_slice(&chunk[..take]);
+            if take < chunk.len() {
+                work.truncated = true;
+                if self.mode.redacts_body() && self.max_scan_bytes < self.max_bytes {
+                    work.redaction_scan_limited = true;
+                }
+            }
+        } else if !chunk.is_empty() {
+            work.truncated = true;
+            if self.mode.redacts_body() && self.max_scan_bytes < self.max_bytes {
+                work.redaction_scan_limited = true;
+            }
+        }
+    }
+
+    /// Finish the capture of a stream that ended normally.
+    ///
+    /// A content-coded stream is teed as it was sent and decoded here, once it is
+    /// complete. The decoded text then goes through [`Self::capture_chunk`] like
+    /// any uncoded stream, so the same answer has the same digest, scope, and
+    /// excerpt with or without a coding. A stream that cannot be decoded keeps
+    /// the digest of its coded bytes and exports no excerpt.
+    fn finish_capture(&self, work: StreamCaptureWork) -> StreamCaptured {
+        let Some(coding) = self.content_coding.as_deref() else {
+            return self.shape_capture(work, None);
+        };
+        if work.truncated {
+            let reason = if work.redaction_scan_limited {
+                OMIT_REASON_REDACTION_SCAN_LIMIT
+            } else {
+                OMIT_REASON_STREAM_TRUNCATION
+            };
+            return self.shape_capture(work, Some(reason));
+        }
+        let decoded = decode_response_body(Some(coding), &work.accumulated, self.max_scan_bytes)
+            .map(|text| {
+                let mut decoded = StreamCaptureWork::new(self.redactor.keyed_hasher());
+                self.capture_chunk(&mut decoded, &text);
+                decoded
+            });
+        match decoded {
+            Ok(decoded) => self.shape_capture(decoded, None),
+            Err(reason) => self.shape_capture(work, Some(reason)),
+        }
+    }
+
+    /// `undecoded` is why a content-coded stream could not be decoded; the
+    /// capture then holds its coded bytes.
+    fn shape_capture(
+        &self,
+        mut work: StreamCaptureWork,
+        undecoded: Option<&'static str>,
+    ) -> StreamCaptured {
+        if work.hash_capped {
+            work.hasher.update(PARTIAL_STREAM_HASH_DOMAIN);
+            work.hasher.update(&work.hashed_bytes.to_be_bytes());
+        }
+        let response_hash = work.hasher.finalize_hex();
+        let shaped = if let Some(reason) = undecoded {
+            ShapedBody::undecoded(self.mode, reason)
+        } else if work.redaction_scan_limited {
+            ShapedBody::omitted(OMIT_REASON_REDACTION_SCAN_LIMIT)
+        } else if work.truncated && self.mode.redacts_body() {
+            ShapedBody::omitted(OMIT_REASON_STREAM_TRUNCATION)
+        } else {
+            shape_bytes(
+                self.mode,
+                &self.redactor,
+                &work.accumulated,
+                self.max_bytes,
+                self.max_scan_bytes,
+                PayloadRepresentation::MaybeEventStream,
+                PreParsed::NotAttempted,
+            )
+        };
+        StreamCaptured {
+            response_excerpt: shaped.excerpt,
+            response_truncated: work.truncated || (undecoded.is_some() && shaped.truncated),
+            response_body_omitted_reason: shaped.omitted_reason,
+            response_hash,
+            response_hash_scope: match (undecoded.is_some(), work.hash_capped) {
+                (false, false) => HASH_SCOPE_FULL,
+                (false, true) => HASH_SCOPE_PARTIAL,
+                (true, false) => HASH_SCOPE_CODED,
+                (true, true) => HASH_SCOPE_CODED_PARTIAL,
+            },
+            response_hash_bytes: work.hashed_bytes,
+        }
     }
 
     fn notify_drop(&mut self) {
@@ -6279,54 +6524,7 @@ impl ResponseStreamInspector for AuditStreamInspector {
         }
         let mut capture = self.slot.lock_capture();
         if let StreamCaptureLifecycle::Active(work) = &mut *capture {
-            // Bound audit CPU, not just audit memory: once the keyed digest has
-            // covered its budget, further bytes are irrelevant to the record
-            // we can emit. A revoked slot never enters this branch, including
-            // `stream_hash: full`, so expiry stops all later HMAC work.
-            match self.hash_budget {
-                None => {
-                    work.hasher.update(chunk);
-                    work.hashed_bytes = work.hashed_bytes.saturating_add(chunk.len() as u64);
-                }
-                Some(limit) => {
-                    let hashed = work.hashed_bytes as usize;
-                    if hashed < limit {
-                        let take = (limit - hashed).min(chunk.len());
-                        work.hasher.update(&chunk[..take]);
-                        work.hashed_bytes = work.hashed_bytes.saturating_add(take as u64);
-                        if take < chunk.len() {
-                            work.hash_capped = true;
-                        }
-                    } else if !chunk.is_empty() {
-                        work.hash_capped = true;
-                    }
-                }
-            }
-
-            // Redacted streams must stop copying at the independent scan bound,
-            // even when max_stream_capture_bytes is larger. Hashing keeps its
-            // configured capped/full semantics until lifecycle revocation.
-            let accumulation_limit = if self.mode.redacts_body() {
-                self.max_bytes.min(self.max_scan_bytes)
-            } else {
-                self.max_bytes
-            };
-            if work.accumulated.len() < accumulation_limit {
-                let remaining = accumulation_limit - work.accumulated.len();
-                let take = remaining.min(chunk.len());
-                work.accumulated.extend_from_slice(&chunk[..take]);
-                if take < chunk.len() {
-                    work.truncated = true;
-                    if self.mode.redacts_body() && self.max_scan_bytes < self.max_bytes {
-                        work.redaction_scan_limited = true;
-                    }
-                }
-            } else if !chunk.is_empty() {
-                work.truncated = true;
-                if self.mode.redacts_body() && self.max_scan_bytes < self.max_bytes {
-                    work.redaction_scan_limited = true;
-                }
-            }
+            self.capture_chunk(work, chunk);
         }
         drop(capture);
         // Tee: forward the bytes exactly as received, never altering the stream.
@@ -6340,43 +6538,12 @@ impl ResponseStreamInspector for AuditStreamInspector {
         let mut capture = self.slot.lock_capture();
         let prior = std::mem::replace(&mut *capture, StreamCaptureLifecycle::Claimed);
         match prior {
-            StreamCaptureLifecycle::Active(mut work) => {
+            StreamCaptureLifecycle::Active(work) => {
                 // Finalization stays under the per-stream mutex. This is a
-                // bounded, one-shot redaction pass; holding the lock ensures
-                // the sweeper cannot release accounting while the Vec is
+                // bounded, one-shot decode and redaction pass; holding the lock
+                // ensures the sweeper cannot release accounting while the Vec is
                 // temporarily moved out for final shaping.
-                if work.hash_capped {
-                    work.hasher.update(PARTIAL_STREAM_HASH_DOMAIN);
-                    work.hasher.update(&work.hashed_bytes.to_be_bytes());
-                }
-                let response_hash = work.hasher.finalize_hex();
-                let shaped = if work.redaction_scan_limited {
-                    ShapedBody::omitted(OMIT_REASON_REDACTION_SCAN_LIMIT)
-                } else if work.truncated && self.mode.redacts_body() {
-                    ShapedBody::omitted(OMIT_REASON_STREAM_TRUNCATION)
-                } else {
-                    shape_bytes(
-                        self.mode,
-                        &self.redactor,
-                        &work.accumulated,
-                        self.max_bytes,
-                        self.max_scan_bytes,
-                        PayloadRepresentation::MaybeEventStream,
-                        PreParsed::NotAttempted,
-                    )
-                };
-                *capture = StreamCaptureLifecycle::Complete(Some(StreamCaptured {
-                    response_excerpt: shaped.excerpt,
-                    response_truncated: work.truncated,
-                    response_body_omitted_reason: shaped.omitted_reason,
-                    response_hash,
-                    response_hash_scope: if work.hash_capped {
-                        HASH_SCOPE_PARTIAL
-                    } else {
-                        HASH_SCOPE_FULL
-                    },
-                    response_hash_bytes: work.hashed_bytes,
-                }));
+                *capture = StreamCaptureLifecycle::Complete(Some(self.finish_capture(*work)));
             }
             other => *capture = other,
         }
@@ -6385,6 +6552,10 @@ impl ResponseStreamInspector for AuditStreamInspector {
 
     fn on_downstream_terminated(&mut self) {
         self.slot.mark_downstream_terminated();
+    }
+
+    fn set_input_normalized(&mut self) {
+        self.content_coding = None;
     }
 
     fn on_before_drop(&mut self) {
@@ -6749,7 +6920,8 @@ fn mcp_call_retained_bytes(call: &McpAuditCall) -> usize {
 }
 
 /// The JSON-RPC outcome of each recorded MCP call, aligned with
-/// `section.calls`, read from the final client-visible response body.
+/// `section.calls`, read from the final client-visible response body with any
+/// content coding already undone.
 ///
 /// A singleton call answered by a singleton response needs no id match; a
 /// batch member is matched by its id, and one whose id no response member
@@ -6895,6 +7067,66 @@ impl ShapedBody {
             excerpt: None,
             truncated: true,
             omitted_reason: Some(reason),
+        }
+    }
+
+    /// A response whose content coding could not be undone. A mode that exports
+    /// no body withholds nothing, so there the digest scope alone says so.
+    fn undecoded(mode: AuditMode, reason: &'static str) -> Self {
+        if mode.captures_body() {
+            Self::omitted(reason)
+        } else {
+            Self::default()
+        }
+    }
+}
+
+/// The members of a `Content-Encoding` value that change the body. `identity`
+/// and the empty list members a recipient has to accept (RFC 9110 §5.6.1) do not.
+fn applied_codings(header: &str) -> impl Iterator<Item = &str> {
+    header
+        .split(',')
+        .map(str::trim)
+        .filter(|member| !member.is_empty() && !member.eq_ignore_ascii_case("identity"))
+}
+
+/// The complete response `body` as its client reads it: with the codings
+/// `Content-Encoding` names undone, within `max_bytes` of decoded text.
+///
+/// Returns the body untouched when no coding applies, and otherwise the
+/// compiled-in reason it could not be decoded. The codecs are the shared strict
+/// ones, whose working set is reserved against the process-wide response-buffer
+/// budget before it is allocated. They include `zstd`, because the bytes may be
+/// what the gateway's own `compression` plugin produced.
+fn decode_response_body<'a>(
+    coding: Option<&str>,
+    body: &'a [u8],
+    max_bytes: usize,
+) -> Result<Cow<'a, [u8]>, &'static str> {
+    let codings: Vec<&str> = coding.into_iter().flat_map(applied_codings).collect();
+    // A bodyless answer keeps the field but has nothing to decode.
+    if codings.is_empty() || body.is_empty() {
+        return Ok(Cow::Borrowed(body));
+    }
+    let codings = parse_content_codings_including_zstd(&codings.join(","))
+        .map_err(|_| OMIT_REASON_UNDECODABLE_CONTENT)?;
+    if codings.len() > MAX_RESPONSE_CODINGS {
+        return Err(OMIT_REASON_UNDECODABLE_CONTENT);
+    }
+    let limits = DecodeLimits {
+        max_decoded_bytes: max_bytes,
+        max_cumulative_bytes: max_bytes.saturating_mul(2),
+        max_codings: MAX_RESPONSE_CODINGS,
+        // `max_bytes` already bounds the work, and a repetitive answer is
+        // legitimately very compressible.
+        max_amplification_ratio: 0,
+    };
+    match decode_charged_content_coding_chain(&codings, body, limits, BudgetRef::global()) {
+        Ok(text) => Ok(Cow::Owned(text)),
+        Err(ChargedDecodeError::TooLarge) => Err(OMIT_REASON_DECODED_SIZE_LIMIT),
+        Err(ChargedDecodeError::CapacityRefused) => Err(OMIT_REASON_DECODE_CAPACITY),
+        Err(ChargedDecodeError::Unsupported | ChargedDecodeError::Malformed) => {
+            Err(OMIT_REASON_UNDECODABLE_CONTENT)
         }
     }
 }

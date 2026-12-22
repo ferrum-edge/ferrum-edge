@@ -39254,7 +39254,7 @@ components:
             mcp_tool_calls:
               type: [boolean, "null"]
               default: true
-              description: "Treat MCP JSON-RPC tools/call requests (a singleton, or a batch with a tools/call member) as audit candidates for JSON-ish content types. Content-Type-less POSTs are buffered and captured when they carry a tools/call (a byte pre-scan skips parsing and staging for anything else); set capture.mcp_endpoint_path to limit this to one exact path; add an mcp section to records with the public tool name, keyed arguments_hash, optional excerpt, outcome, and bounded gateway metadata. At most 32 calls per record; later ones are counted in calls_omitted."
+              description: "Treat MCP JSON-RPC tools/call requests (a singleton, or a batch with a tools/call member) as audit candidates for JSON-ish content types. Content-Type-less POSTs are buffered and captured when they carry a tools/call (a byte pre-scan skips parsing and staging for anything else); set capture.mcp_endpoint_path to limit this to one exact path; add an mcp section to records with the public tool name, keyed arguments_hash, optional excerpt, outcome (result is result, error, no_response, or undecodable), and bounded gateway metadata. At most 32 calls per record; later ones are counted in calls_omitted."
             mcp_endpoint_path:
               type: [string, "null"]
               pattern: '^/[^?#\x00-\x1f\x7f-\x9f]*$'
@@ -39267,7 +39267,7 @@ components:
               type: [string, "null"]
               enum: [capped, full, null]
               default: capped
-              description: "How much of a streamed (SSE) response the exported keyed HMAC-SHA256 response_hash covers. capped (default) stops hashing at limits.max_stream_capture_bytes, so limits.max_stream_capture_bytes bounds audit CPU as well as retained bytes and an indefinitely long high-bandwidth stream cannot keep a keyed hash running for the life of the connection; the digest is then marked response_hash_scope=partial, carries the exact response_hash_bytes it covered, and is domain-separated so it can never collide with or be presented as a full-stream digest. full is the explicit opt-in for deployments whose evidence chain genuinely re-derives the provider's complete response, and accepts unbounded per-byte keyed-hashing cost. The response_hash is a tamper-evidence/correlation token over the captured transcript, not an integrity attestation of the client's byte stream — abnormally terminated and downstream-cut streams already omit it entirely. Buffered (non-streamed) responses are complete by construction and always hash full."
+              description: "How much of a streamed (SSE) response the exported keyed HMAC-SHA256 response_hash covers. capped (default) stops hashing at limits.max_stream_capture_bytes, so limits.max_stream_capture_bytes bounds audit CPU as well as retained bytes and an indefinitely long high-bandwidth stream cannot keep a keyed hash running for the life of the connection; the digest is then marked response_hash_scope=partial, carries the exact response_hash_bytes it covered, and is domain-separated so it can never collide with or be presented as a full-stream digest. full is the explicit opt-in for deployments whose evidence chain genuinely re-derives the provider's complete response, and accepts unbounded per-byte keyed-hashing cost. The response_hash is a tamper-evidence/correlation token over the captured transcript, not an integrity attestation of the client's byte stream — abnormally terminated and downstream-cut streams already omit it entirely. Buffered (non-streamed) responses are complete by construction and hash full. A response under a Content-Encoding (gzip, br, or zstd) is decoded first, so equal answers have equal digests; when it cannot be decoded the digest covers its coded bytes and response_hash_scope is coded, or coded_partial for a bounded stream prefix."
         sampling:
           type: [object, "null"]
           additionalProperties: false
@@ -39286,7 +39286,7 @@ components:
             always_capture_on_error:
               type: [boolean, "null"]
               default: true
-              description: "Override a losing sampling roll for a failed transaction. Fires on an HTTP status >= 400, on a streamed body that did not complete, and on the final client-visible gRPC application status: a native gRPC call normally fails under HTTP 200 with a non-zero grpc-status, and that status (from the terminal trailers, a Trailers-Only header block, or the UNKNOWN a gRPC transaction with no terminal status carries) is treated as an error at buffered commit, stream termination, and the transaction-log fallback alike. grpc-status 0 remains a success and stays subject to ordinary sampling."
+              description: "Override a losing sampling roll for a failed transaction. Fires on an HTTP status >= 400, on a streamed body that did not complete, on a buffered answer to a recorded MCP tools/call that is a JSON-RPC error, an isError tool result, or undecodable under its Content-Encoding, and on the final client-visible gRPC application status: a native gRPC call normally fails under HTTP 200 with a non-zero grpc-status, and that status (from the terminal trailers, a Trailers-Only header block, or the UNKNOWN a gRPC transaction with no terminal status carries) is treated as an error at buffered commit, stream termination, and the transaction-log fallback alike. grpc-status 0 remains a success and stays subject to ordinary sampling."
             max_records_per_minute:
               type: [integer, "null"]
               minimum: 0
@@ -39392,7 +39392,13 @@ components:
                 fragment. The keyed digest still follows capture.stream_hash
                 until reservation expiry revokes all audit work. mode=full_body
                 caps on a UTF-8 boundary first and never scans past the cap, so
-                it is unaffected.
+                it is unaffected. In every mode this also bounds the text
+                decoded from a response under a Content-Encoding. A response
+                that decodes to more records response_body_omitted_reason =
+                decoded_size_limit; one whose coding is unknown or whose coded
+                bytes are malformed records undecodable_content_encoding; one
+                the gateway-wide response-buffer budget has no room to decode
+                records decode_capacity.
             max_entry_bytes:
               type: [integer, "null"]
               minimum: 1

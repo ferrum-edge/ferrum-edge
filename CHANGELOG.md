@@ -351,6 +351,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
 
+- **`ai_transcript_audit` reads compressed responses.** The response excerpt,
+  the outcome of an MCP call and `response_hash` were taken from the response
+  as sent, so an answer under `Content-Encoding` had no usable excerpt, no MCP
+  outcome, and a digest that depended on the coding. Buffered and streamed
+  `gzip`, `br` and `zstd` responses are now decoded first, within
+  `limits.max_redaction_scan_bytes`, and only when a record will be emitted or
+  an MCP outcome can still cause one. An MCP error inside a compressed answer
+  now counts for `always_capture_on_error`. A response that cannot be decoded
+  names its reason (`undecodable_content_encoding`, `decoded_size_limit` or
+  `decode_capacity`), its MCP calls report `result: undecodable`, which counts
+  as an error, and its digest covers the coded bytes under
+  `response_hash_scope: coded` or `coded_partial`. See the upgrade guide.
+
 - **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
   same trailer frame (#8099).** The status was read from the final trailer
   frame, but a message recorded earlier could stay beside it. Both now come
