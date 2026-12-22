@@ -724,6 +724,77 @@ async fn a_completions_request_is_capped_by_max_tokens() {
     assert_eq!(error, "max_tokens exceeds limit");
 }
 
+/// A body with markers of two top-level families does not show which endpoint
+/// reads it, so it gets the cap field of each. A body of one family gets one.
+#[tokio::test]
+async fn a_body_of_two_families_gets_both_top_level_caps() {
+    let plugin = guard(json!({"default_max_tokens": 256}));
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let caps = |max_tokens: Value, max_output_tokens: Value| (max_tokens, max_output_tokens);
+    for (body, (max_tokens, max_output_tokens)) in [
+        (
+            json!({"messages": messages, "input": "x"}),
+            caps(json!(256), json!(256)),
+        ),
+        (
+            json!({"messages": messages, "instructions": "x"}),
+            caps(json!(256), json!(256)),
+        ),
+        (
+            json!({"prompt": "hi", "input": "x"}),
+            caps(json!(256), json!(256)),
+        ),
+        (
+            json!({"prompt": ["hi"], "previous_response_id": "r"}),
+            caps(json!(256), json!(256)),
+        ),
+        // A cap of the client stays, and stands for its own family only.
+        (
+            json!({"prompt": "hi", "input": "x", "max_output_tokens": 9}),
+            caps(json!(256), json!(9)),
+        ),
+        (
+            json!({"prompt": "hi", "input": "x", "max_tokens": 9}),
+            caps(json!(9), json!(256)),
+        ),
+        (
+            json!({"messages": messages, "input": "x", "max_completion_tokens": 9}),
+            caps(Value::Null, json!(256)),
+        ),
+        // One family.
+        (json!({"input": "x"}), caps(Value::Null, json!(256))),
+        (json!({"messages": messages}), caps(json!(256), Value::Null)),
+        (json!({"prompt": "hi"}), caps(json!(256), Value::Null)),
+        // The Responses API names a stored prompt with an object.
+        (
+            json!({"input": "x", "prompt": {"id": "p"}}),
+            caps(Value::Null, json!(256)),
+        ),
+    ] {
+        let forwarded = run_guard(&plugin, "/llm", &body).await.expect("admitted");
+        assert_eq!(forwarded["max_tokens"], max_tokens, "{body}");
+        assert_eq!(forwarded["max_output_tokens"], max_output_tokens, "{body}");
+    }
+
+    // The final pass requires both.
+    let mut ctx = post("/llm", &json!({"messages": messages, "input": "x"}));
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    let changed = json!({"messages": messages, "input": "x", "max_tokens": 256});
+    match plugin
+        .on_final_request_body_with_context(
+            &mut ctx,
+            &json_headers(),
+            changed.to_string().as_bytes(),
+        )
+        .await
+    {
+        PluginResult::Reject { body, .. } => {
+            assert!(body.contains("Missing output token cap"), "{body}");
+        }
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
 /// The temperature sits beside the cap in every provider container.
 #[tokio::test]
 async fn the_temperature_range_covers_every_provider_container() {

@@ -862,10 +862,11 @@ async fn default_max_tokens_model_less_inference_config_capped_in_auto_mode() {
 }
 
 #[tokio::test]
-async fn default_max_tokens_chat_body_with_responses_marker_uses_max_tokens() {
+async fn default_max_tokens_chat_body_with_responses_marker_gets_both_caps() {
     // #1950 round-4 P1: a Chat body (`messages`) that also carries a Responses
-    // marker (`input`) must be capped via `max_tokens` — the field the chat
-    // upstream reads — not `max_output_tokens`, which it ignores.
+    // marker (`input`) must be capped via `max_tokens`, the field the chat
+    // upstream reads. A Responses upstream may read the same body, so it gets
+    // `max_output_tokens` as well.
     let plugin = AiRequestGuard::new(&json!({"default_max_tokens": 256})).unwrap();
     let body = serde_json::to_vec(&json!({
         "model": "gpt-4",
@@ -879,9 +880,9 @@ async fn default_max_tokens_chat_body_with_responses_marker_uses_max_tokens() {
         modified["max_tokens"], 256,
         "chat body must be capped via max_tokens"
     );
-    assert!(
-        modified.get("max_output_tokens").is_none(),
-        "must not route the cap to max_output_tokens the chat upstream ignores"
+    assert_eq!(
+        modified["max_output_tokens"], 256,
+        "a Responses upstream must find its own cap"
     );
 }
 

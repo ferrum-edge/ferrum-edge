@@ -558,7 +558,10 @@ and the Vertex `predict` field `parameters.maxOutputTokens`.
 - `default_max_tokens`: Ollama requests now receive `options.num_predict`. A body
   that matches several provider shapes receives the default in the field of each.
   A completions request (one with a `prompt`) receives `max_tokens` also when it
-  sends `max_completion_tokens`, which only chat endpoints read.
+  sends `max_completion_tokens`, which only chat endpoints read. A body with
+  markers of the Responses API (`input`, `instructions`, `previous_response_id`)
+  beside `messages` or `prompt` receives both `max_tokens` and
+  `max_output_tokens`.
 - `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
   "no limit" there, so a request that would need it is refused.
 - `supported_schema: ollama`, and other requests known to go to Ollama (an

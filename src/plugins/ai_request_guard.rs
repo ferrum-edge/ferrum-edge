@@ -2037,54 +2037,44 @@ fn cap_backend(json: &Value, schema: SupportedSchema, route: &RequestRoute) -> C
     }
 }
 
-/// A Responses-shaped body uses `input` / `instructions` / `previous_response_id`
-/// and NO chat `messages` array. A body that carries `messages` is a Chat /
-/// Anthropic / Cohere request (it caps via top-level `max_tokens`) even if a
-/// client also adds a Responses marker — routing such a body to
-/// `max_output_tokens` would let `{messages, input}` divert `default_max_tokens`
-/// into a field the chat upstream ignores, leaving it uncapped.
-fn is_responses_shape(json: &Value) -> bool {
-    looks_like_responses(json) && json.get("messages").is_none()
-}
+/// The top-level cap fields the body needs: one list for each top-level-capped
+/// family whose markers it carries. Any field of a list is that family's cap,
+/// and the default goes into the first one.
+///
+/// The Responses API reads `max_output_tokens`; every other top-level-capped
+/// family (Chat Completions, legacy completions, Anthropic Messages, Cohere)
+/// reads `max_tokens`. An upstream may ignore members it does not know, so a
+/// body with markers of both does not show which endpoint reads it, and needs
+/// both fields. Provider-native families cap via their own container
+/// ([`NativeCap`]).
+///
+/// Only a family's own fields count. A stray alias of another provider that an
+/// OpenAI-family upstream ignores (a TGI `max_new_tokens`, a Gemini
+/// `maxOutputTokens`, or a Bedrock `maxTokens` at the top level of a chat body)
+/// must not be mistaken for the real cap. `max_completion_tokens` belongs to
+/// Chat Completions alone: a completions endpoint takes a `prompt` and reads
+/// only `max_tokens`.
+fn top_level_cap_families(json: &Value) -> impl Iterator<Item = &'static [&'static str]> {
+    let responses = looks_like_responses(json);
+    let chat = json.get("messages").is_some();
+    // The Responses API has a `prompt` too: an object that names a template.
+    let prompt = json
+        .get("prompt")
+        .is_some_and(|prompt| !(prompt.is_null() || (responses && prompt.is_object())));
+    let completions = prompt || json.get("message").is_some() || json.get("chat_history").is_some();
 
-/// The top-level output-cap field for the body's OpenAI-family schema. A
-/// Responses-shaped body (see [`is_responses_shape`]) caps output via
-/// `max_output_tokens`; every other top-level-capped family (Chat Completions,
-/// legacy completions, Anthropic Messages, Cohere) caps via `max_tokens`.
-/// Provider-native families cap via their own container ([`NativeCap`]), not
-/// this field.
-fn top_level_cap_field(json: &Value) -> &'static str {
-    if is_responses_shape(json) {
-        "max_output_tokens"
-    } else {
-        "max_tokens"
-    }
-}
-
-/// True when the body already declares the cap field its OWN top-level family
-/// reads. Checks only that family's field(s) — not every recognized token alias:
-/// a stray cross-provider alias an OpenAI-family upstream ignores (e.g. a TGI
-/// `max_new_tokens`, a Gemini `maxOutputTokens`, or a Bedrock `maxTokens` sitting
-/// at the top level of a Chat body) must NOT be mistaken for the real cap and
-/// suppress the fallback.
-fn top_level_cap_present(json: &Value) -> bool {
-    family_cap_fields(json)
-        .iter()
-        .any(|field| is_present_value(json.get(*field)))
-}
-
-/// The cap fields that the body's own top-level family reads.
-/// `max_completion_tokens` belongs to Chat Completions alone. A completions
-/// endpoint takes a `prompt` and reads only `max_tokens`, so a body with a
-/// `prompt` needs that one, whatever else it carries.
-fn family_cap_fields(json: &Value) -> &'static [&'static str] {
-    if is_responses_shape(json) {
-        &["max_output_tokens"]
-    } else if json.get("messages").is_some() && !is_present_value(json.get("prompt")) {
+    let chat_or_completions: &'static [&'static str] = if chat && !prompt {
         &["max_tokens", "max_completion_tokens"]
     } else {
         &["max_tokens"]
-    }
+    };
+    let responses_api: &'static [&'static str] = &["max_output_tokens"];
+    [
+        (chat || completions || !responses).then_some(chat_or_completions),
+        responses.then_some(responses_api),
+    ]
+    .into_iter()
+    .flatten()
 }
 
 /// True when the body carries a top-level prompt field that an OpenAI-compatible
@@ -2130,16 +2120,20 @@ fn inject_default_max_tokens(
     // in any field has to go, also when the plan does not name that field.
     let backend = cap_backend(json, schema, route);
     let mut modified = replace_no_limit(json, default, backend);
-    // Use the body's OWN family cap field (`max_output_tokens` for Responses, else
-    // `max_tokens`) both to test whether a real cap is present and as the field to
-    // inject — so a Responses body gets the cap the Responses API actually reads,
-    // and a stray cross-provider alias does not pass as an existing cap.
-    let cap_field = top_level_cap_field(json);
     // Never write a number that the backend reads as "no limit". The final pass
     // refuses the request then.
-    let needs_top_level = plan.top_level
-        && !top_level_cap_present(json)
-        && output_cap_field(None, cap_field).is_some_and(|cap| cap.can_express(default, backend));
+    let missing: Vec<&'static str> = top_level_cap_families(json)
+        .filter(|_| plan.top_level)
+        .filter(|fields| {
+            !fields
+                .iter()
+                .any(|field| is_present_value(json.get(*field)))
+        })
+        .filter_map(|fields| fields.first().copied())
+        .filter(|field| {
+            output_cap_field(None, field).is_some_and(|cap| cap.can_express(default, backend))
+        })
+        .collect();
     let uncapped: Vec<NativeCap> = plan
         .native
         .into_iter()
@@ -2148,8 +2142,8 @@ fn inject_default_max_tokens(
     let Some(request) = json.as_object_mut() else {
         return modified;
     };
-    if needs_top_level {
-        request.insert(cap_field.to_string(), Value::from(default));
+    for field in missing {
+        request.insert(field.to_string(), Value::from(default));
         modified = true;
     }
     // A malformed provider container skips the native insertion; the top-level
@@ -2169,7 +2163,7 @@ fn has_required_default_token_cap(
     route: &RequestRoute,
 ) -> bool {
     let plan = default_cap_plan(json, schema, route);
-    (!plan.top_level || top_level_numeric_cap_present(json))
+    (!plan.top_level || top_level_numeric_caps_present(json))
         && plan.native.iter().all(|cap| cap.is_capped(json))
         && !matches!(
             largest_output_cap(json, cap_backend(json, schema, route)),
@@ -2177,10 +2171,13 @@ fn has_required_default_token_cap(
         )
 }
 
-fn top_level_numeric_cap_present(json: &Value) -> bool {
-    family_cap_fields(json)
-        .iter()
-        .any(|field| is_valid_integer_control(json.get(*field)))
+/// Whether every top-level family the body matches has a number as its cap.
+fn top_level_numeric_caps_present(json: &Value) -> bool {
+    top_level_cap_families(json).all(|fields| {
+        fields
+            .iter()
+            .any(|field| is_valid_integer_control(json.get(*field)))
+    })
 }
 
 fn count_message_entries(json: &Value) -> u64 {

@@ -3011,7 +3011,7 @@ fn classify_cache_request_family(body: &Value) -> Option<CacheRequestFamily> {
         || object.contains_key("instructions")
         || object.contains_key("previous_response_id");
     // Responses markers only claim the Responses family when no chat `messages`
-    // array is present (mirroring `ai_request_guard::is_responses_shape`).
+    // array is present (such a body is a chat request).
     // A body that mixes `messages` with Responses markers is ambiguous and
     // bypasses rather than guessing Chat vs Responses.
     if has_messages && has_responses_markers {
