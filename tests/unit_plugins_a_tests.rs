@@ -69,6 +69,7 @@ mod unit {
         mod example_plugin_tests;
         mod fault_delay_tests;
         mod fault_injection_tests;
+        mod gateway_compression_inspection_tests;
         mod geo_restriction_tests;
         mod graphql_tests;
         mod grpc_deadline_tests;

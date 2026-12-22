@@ -699,6 +699,32 @@ impl QueryPair {
         }
     }
 
+    /// Whether this pair is named `name` under any decoding a backend may apply
+    /// ([`query_name_matches`]).
+    fn is_named(&self, name: &str) -> bool {
+        self.decoded_name == name || query_name_matches(&self.raw_name, name)
+    }
+
+    /// Whether a backend that also splits on `;` finds `name` inside this pair
+    /// beyond the pair's own name: `a=1;name=2`, `name=1;name=2`, `name;a=1`.
+    fn hides_after_semicolon(&self, name: &str) -> bool {
+        let value_hides = |value: &str| {
+            value.split(';').skip(1).any(|sub_pair| {
+                query_name_matches(
+                    sub_pair.split_once('=').map_or(sub_pair, |(name, _)| name),
+                    name,
+                )
+            })
+        };
+        // `name;a=1` has a raw `;` in the name, which `&`-only parsing keeps.
+        (self.raw_name.contains(';')
+            && self
+                .raw_name
+                .split(';')
+                .any(|sub_name| query_name_matches(sub_name, name)))
+            || self.raw_value.as_deref().is_some_and(value_hides)
+    }
+
     fn write_to(&self, out: &mut String) {
         out.push_str(&self.raw_name);
         if let Some(ref value) = self.raw_value {
@@ -786,19 +812,35 @@ impl OrderedQuery {
         true
     }
 
+    /// Drop every pair in which a backend that also splits on `;` would find
+    /// `name` although the pair does not carry it as its own name and value
+    /// (`a=1;name=2`). The whole `&` segment goes, as in
+    /// [`Self::remove_matching_names`]; a `%3B` is content and never splits.
+    pub fn remove_semicolon_hidden(&mut self, name: &str) -> bool {
+        let before = self.pairs.len();
+        self.pairs.retain(|pair| !pair.hides_after_semicolon(name));
+        self.pairs.len() != before
+    }
+
     /// `update`: replace the value of every pair whose decoded name matches.
     /// If none match, append one authored pair (HashMap `insert` create).
-    /// Always writes an `=` form (including empty values).
+    /// Always writes an `=` form (including empty values). Pairs that hide
+    /// `name` behind a `;` are dropped.
     pub fn update(&mut self, name: &str, value: &str) -> bool {
         let encoded_value = encode_query_component(value);
         let mut found = false;
         for pair in &mut self.pairs {
-            if pair.decoded_name == name {
+            if pair.is_named(name) {
+                if pair.decoded_name != name {
+                    pair.raw_name = encode_query_component(name);
+                    pair.decoded_name = name.to_string();
+                }
                 pair.raw_value = Some(encoded_value.clone());
                 pair.decoded_value = value.to_string();
                 found = true;
             }
         }
+        self.remove_semicolon_hidden(name);
         if found {
             return true;
         }
@@ -806,10 +848,12 @@ impl OrderedQuery {
         true
     }
 
-    /// `remove`: drop every pair whose decoded name matches.
+    /// `remove`: drop every pair whose decoded name matches or that hides
+    /// `name` behind a `;`.
     pub fn remove(&mut self, name: &str) -> bool {
         let before = self.pairs.len();
-        self.pairs.retain(|pair| pair.decoded_name != name);
+        self.pairs
+            .retain(|pair| !pair.is_named(name) && !pair.hides_after_semicolon(name));
         self.pairs.len() != before
     }
 
@@ -851,7 +895,8 @@ impl OrderedQuery {
     /// `rename`: rename every matching pair to `new_name`, preserving each
     /// pair's value encoding and key-without-equals shape. Existing pairs
     /// already named `new_name` are left in place (duplicates of `new_name`
-    /// may result). No-op when `name` is absent.
+    /// may result). No-op when `name` is absent. Callers drop pairs that hide
+    /// `name` behind a `;` first ([`Self::remove_semicolon_hidden`]).
     pub fn rename(&mut self, name: &str, new_name: &str) -> bool {
         if name == new_name {
             return false;
@@ -859,7 +904,7 @@ impl OrderedQuery {
         let encoded_new = encode_query_component(new_name);
         let mut changed = false;
         for pair in &mut self.pairs {
-            if pair.decoded_name == name {
+            if pair.is_named(name) {
                 pair.raw_name = encoded_new.clone();
                 pair.decoded_name = new_name.to_string();
                 changed = true;
