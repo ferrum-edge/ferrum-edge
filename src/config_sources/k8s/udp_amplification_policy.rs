@@ -16,6 +16,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::gateway_api::{self, parse_k8s_timestamp};
+use super::granted_references::GrantedReference;
 use super::{
     GatewayApiListenerParentKind, K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError,
 };
@@ -702,8 +703,11 @@ pub(crate) fn apply_to_generated_proxy(
     proxy: &mut Proxy,
     listen_port: u16,
 ) {
+    let mut granted = Vec::new();
     let (factor, posture, parent_refs) =
-        resolve_for_route(acc, object, &proxy.namespace, listen_port);
+        resolve_for_route(acc, object, &proxy.namespace, listen_port, &mut granted);
+    acc.granted_references
+        .record_udp_amplification(&proxy.namespace, &proxy.id, granted);
     // `None` out of the resolver is the dual-acknowledged `mode: Unlimited`
     // override. Encode it as the explicit `0` sentinel so
     // `Proxy::normalize_fields()` cannot later project the finite default over
@@ -721,15 +725,44 @@ pub(crate) fn apply_to_generated_proxy(
     }
 }
 
+/// The policy attached at `key`. When a `ReferenceGrant` let it attach from
+/// another namespace, that reference is added to `granted`.
+fn attached_policy<'a>(
+    acc: &'a K8sAccumulator,
+    key: &AttachmentKey,
+    granted: &mut Vec<GrantedReference>,
+) -> Option<&'a IndexedPolicy> {
+    let policy = acc.udp_amplification_policies.by_attachment.get(key)?;
+    let (to_kind, to_namespace, to_name) = match key {
+        AttachmentKey::Route { namespace, name } => ("UDPRoute", namespace, name),
+        AttachmentKey::Gateway {
+            namespace, name, ..
+        } => ("Gateway", namespace, name),
+    };
+    if policy.resource.namespace != *to_namespace {
+        granted.push(GrantedReference {
+            from_namespace: policy.resource.namespace.clone(),
+            from_group: UDP_AMPLIFICATION_POLICY_GROUP.to_string(),
+            from_kind: UDP_AMPLIFICATION_POLICY_KIND.to_string(),
+            to_namespace: to_namespace.clone(),
+            to_group: GATEWAY_API_GROUP.to_string(),
+            to_kind: to_kind.to_string(),
+            to_name: to_name.clone(),
+        });
+    }
+    Some(policy)
+}
+
 /// `proxy_namespace` is the Gateway namespace the generated proxy lives in: a
 /// cross-namespace UDPRoute materializes one proxy per parent Gateway
 /// namespace, and each represents only the claims on that namespace's
-/// listeners.
+/// listeners. `granted` collects the grants the applied policies depend on.
 fn resolve_for_route(
     acc: &K8sAccumulator,
     object: &K8sObject,
     proxy_namespace: &str,
     listen_port: u16,
+    granted: &mut Vec<GrantedReference>,
 ) -> (Option<f32>, UdpAmplificationPosture, Vec<String>) {
     let matching: Vec<_> = gateway_api::udp_route_surviving_listener_claims(object, acc)
         .into_iter()
@@ -754,14 +787,14 @@ fn resolve_for_route(
         namespace: object.metadata.namespace.clone(),
         name: object.metadata.name.clone(),
     };
-    if let Some(policy) = acc.udp_amplification_policies.by_attachment.get(&route_key) {
+    if let Some(policy) = attached_policy(acc, &route_key, granted) {
         let (factor, posture) = posture_from_body(&policy.body);
         return (factor, posture, parent_refs);
     }
 
     let resolutions: Vec<(Option<f32>, UdpAmplificationPosture)> = matching
         .iter()
-        .map(|claim| resolve_for_claim(acc, claim))
+        .map(|claim| resolve_for_claim(acc, claim, granted))
         .collect();
     let (factor, posture) = aggregate_shared_port_policies(&resolutions);
     (factor, posture, parent_refs)
@@ -770,6 +803,7 @@ fn resolve_for_route(
 fn resolve_for_claim(
     acc: &K8sAccumulator,
     claim: &gateway_api::UdpListenerClaim,
+    granted: &mut Vec<GrantedReference>,
 ) -> (Option<f32>, UdpAmplificationPosture) {
     let (gateway_ns, gateway_name) = match claim.listener.parent_kind {
         GatewayApiListenerParentKind::Gateway => (
@@ -803,11 +837,7 @@ fn resolve_for_claim(
             name: gateway_name.clone(),
             section: Some(claim.listener.listener.clone()),
         };
-        if let Some(policy) = acc
-            .udp_amplification_policies
-            .by_attachment
-            .get(&section_key)
-        {
+        if let Some(policy) = attached_policy(acc, &section_key, granted) {
             return posture_from_body(&policy.body);
         }
     }
@@ -816,11 +846,7 @@ fn resolve_for_claim(
         name: gateway_name.clone(),
         section: None,
     };
-    if let Some(policy) = acc
-        .udp_amplification_policies
-        .by_attachment
-        .get(&gateway_key)
-    {
+    if let Some(policy) = attached_policy(acc, &gateway_key, granted) {
         return posture_from_body(&policy.body);
     }
     if let Some(class_name) = acc
