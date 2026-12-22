@@ -37960,7 +37960,9 @@ components:
         circuit-breaker, or transport checks can still fail later. In
         `pre_proxy` mode the function response can inject request headers and
         metadata before the backend call. In `terminate` mode the function
-        response is returned directly to the client. Native gRPC terminate
+        response is returned directly to the client. The function is not called
+        for a WebSocket upgrade, so a route that carries the plugin refuses one
+        with 403. Native gRPC terminate
         requires a JSON contract with `grpc_status` plus optional
         `message_base64` (raw protobuf bytes), `grpc_message`,
         `status_details_base64`, and custom `trailers`; the gateway frames an
@@ -40760,7 +40762,8 @@ components:
       additionalProperties: false
       description: >-
         Plugin: ai_request_guard — Validates and constrains AI/LLM API
-        requests. All five numeric limits (`max_tokens_limit`,
+        requests. It does not read WebSocket messages, so a route that carries
+        it refuses a WebSocket upgrade with 403. All five numeric limits (`max_tokens_limit`,
         `default_max_tokens`, `max_choices`, `max_messages`,
         `max_prompt_characters`) are unsigned 64-bit integers: negative, fractional, and above-`uint64`
         values are rejected at plugin construction, and `0` is a valid,
