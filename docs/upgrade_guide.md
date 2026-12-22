@@ -692,6 +692,22 @@ has the whole rule.
 - Clients that retry on 14 do not retry on 12. That is intended: the same call
   cannot succeed against that backend.
 
+### WebSocket upgrades are refused on routes with a serverless function or AI request guard
+
+**Breaking for routes that serve WebSocket traffic beside one of these
+plugins (#8149).** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
+only. A WebSocket upgrade on their routes used to reach the backend without
+them. It is now refused before any plugin runs, with `403` and
+`{"error":"Request protocol not permitted on this route"}`, logged with
+`rejection_phase: "route_protocol_admission"`. This applies to every
+configuration of both plugins, and a global instance applies it to every
+HTTP-family route. HTTP and gRPC requests are unaffected.
+
+**What to do.** Serve WebSocket traffic from a separate route that does not
+carry these plugins, and attach a policy that supports WebSocket there (an
+authentication plugin, `opa`, `access_control`). Replace a global instance with
+proxy or proxy-group instances if some routes serve WebSocket.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body

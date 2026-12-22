@@ -460,6 +460,71 @@ async fn protocol_matrix_matches_parity_meta_and_runtime_protocols() {
     }
 }
 
+/// Built-ins that run on plain HTTP, skip native gRPC or WebSocket, and may leave
+/// that request to the backend. Each needs a reason why the route does not rely
+/// on it to admit a request.
+const UNGATED_PARTIAL_PROTOCOL_BUILTINS: &[(&str, &str)] = &[
+    ("a2a_gateway", "gates once it carries a deny policy"),
+    ("ai_federation", "routes the JSON POST it claims"),
+    ("ai_prompt_compressor", "rewrites prompts"),
+    ("ai_response_guard", "judges responses"),
+    ("ai_semantic_cache", "answers from a cache"),
+    ("ai_stream_router", "routes the JSON POST it claims"),
+    ("ai_token_metrics", "observes"),
+    ("ai_transcript_audit", "observes by default"),
+    ("body_validator", "judges bodies; an upgrade carries none"),
+    ("compression", "transcodes bodies"),
+    ("cors", "WebSocket origins have allowed_ws_origins"),
+    ("grpc_web", "translates gRPC-Web"),
+    ("load_testing", "starts only on its own header"),
+    ("request_deduplication", "gates with enforce_required"),
+    ("request_mirror", "copies traffic"),
+    (
+        "request_size_limiting",
+        "ws_message_size_limiting bounds frames",
+    ),
+    ("response_caching", "answers from a cache"),
+    (
+        "response_mock",
+        "leaves native gRPC to the backend by design",
+    ),
+    ("response_size_limiting", "judges responses"),
+    ("response_transformer", "rewrites responses"),
+    ("spec_expose", "answers only its own path"),
+];
+
+/// A client chooses the request flavor, so a built-in that skips one either
+/// makes the route refuse it (`gates_request_admission`) or is listed above.
+#[tokio::test]
+async fn every_partial_protocol_builtin_gates_admission_or_says_why_not() {
+    let _basic_auth_secret = super::plugin_utils::basic_auth_test_secret_guard();
+    let _registry = super::plugin_utils::log_schema_registry_guard();
+
+    for meta in BUILTIN_PLUGIN_PARITY_META {
+        if meta.classification == BuiltinPluginClassification::ConfigOnly {
+            continue;
+        }
+        let plugin = create_plugin(meta.name, &minimal_plugin_config(meta.name))
+            .unwrap_or_else(|e| panic!("create_plugin({}) failed: {e}", meta.name))
+            .unwrap_or_else(|| panic!("create_plugin({}) returned None", meta.name));
+        let protocols = plugin.supported_protocols();
+        let skips_a_flavor = protocols.contains(&ProxyProtocol::Http)
+            && !(protocols.contains(&ProxyProtocol::Grpc)
+                && protocols.contains(&ProxyProtocol::WebSocket));
+        assert!(
+            !skips_a_flavor
+                || plugin.gates_request_admission()
+                || UNGATED_PARTIAL_PROTOCOL_BUILTINS
+                    .iter()
+                    .any(|(name, _)| *name == meta.name),
+            "{} runs on HTTP but skips native gRPC or WebSocket: override \
+             gates_request_admission(), or list it with the reason it is not \
+             request-admission policy",
+            meta.name
+        );
+    }
+}
+
 #[test]
 fn special_inventory_classifications_are_documented() {
     let schema = BUILTIN_PLUGIN_PARITY_META
