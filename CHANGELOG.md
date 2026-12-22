@@ -39,6 +39,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **The mesh DNS proxy answers a Service's name only from the Service's own
+  namespace.** A ServiceEntry host such as `payments.bank.svc.cluster.local`
+  was added to the answers wherever the entry was visible, whatever namespace
+  declared it. It is now used only from a ServiceEntry in `bank` or in the mesh
+  root namespace, and otherwise the query goes to the upstream resolver. The
+  same holds for pod names, `clusterset.local` names, wildcards over them, and
+  the two-label form of an existing Service. An external host declared in
+  several namespaces is answered from one of them (the workload's own, then the
+  mesh root namespace, then the oldest entry) instead of from all of them. The
+  ServiceEntry's status lists hosts the DNS proxy does not answer. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the

@@ -3138,6 +3138,19 @@ my-service.default                   -> [10.0.1.5, 10.0.1.6]
 
 The cluster domain suffix is configurable via `FERRUM_MESH_CLUSTER_DOMAIN` (default `cluster.local`).
 
+### Who Answers for a Name
+
+One namespace answers for each name; addresses declared in different namespaces are never mixed.
+
+- **A name in the cluster domain belongs to the namespace it names.** A ServiceEntry answers `payments.bank.svc.cluster.local` (also `payments.bank.svc`, names below it such as `payments-0.payments.bank.svc.cluster.local`, pod names under `bank.pod.cluster.local`, the same names under `clusterset.local`, and wildcards over them) only when it is declared in `bank`. Declared elsewhere, the host is left out of the table and the query goes to the upstream resolver.
+- **A two-label host is a Service name when that Service exists.** The Kubernetes translator writes `payments.bank` out as `payments.bank.svc.<cluster-domain>` when a Service `payments` exists in `bank` and the ServiceEntry is in another namespace. Otherwise it is an external host like `example.com`.
+- **A wildcard over one label (`*.internal`) also covers `<service>.internal`.** Unless it is declared in the namespace of that name, it answers only for workloads in the ServiceEntry's own namespace.
+- **The mesh root namespace may answer for any name**, including cluster-domain names that belong to no namespace (`web.cluster.local`, `*.svc.cluster.local`).
+- **A Service in the data plane's own view answers with its own addresses.** Only a ServiceEntry in the Service's namespace can add to them.
+- **An external host declared in several namespaces** is answered from an entry in the workload's own namespace, then the mesh root namespace, then the oldest entry (`metadata.creationTimestamp`, then `namespace/name`; file and native configuration use the listed order). Entries of that same namespace are combined.
+
+A ServiceEntry with a host the DNS proxy does not answer stays accepted, and lists it in `status.ferrum.translation.deferred_fields` (see [Istio CRD Status](#istio-crd-status)). The host is still used everywhere else a ServiceEntry applies.
+
 ### Wildcard Support
 
 Wildcard hosts (`*.example.com`) match **exactly one DNS label** below the suffix: `api.example.com` is answered with the ServiceEntry address, but `a.b.example.com` and `example.com` are not. A deeper name gets no answer from the wildcard entry and is handled like any name the mesh registry does not hold (normally forwarded upstream). This is the same single-label rule as Sidecar egress hosts, and narrower than DestinationRule wildcard host matching, which names deeper hosts too. The DNS proxy buckets wildcard suffixes by their last label, so lookup is bounded rather than linear.
