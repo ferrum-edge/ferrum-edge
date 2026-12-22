@@ -527,7 +527,8 @@ fn a_refused_duplicate_id_holds_only_the_namespace_it_would_change() {
 fn only_record_timestamps_are_ignored_when_comparing_configuration() {
     let plugin = |updated_at: &str, templated: &str| -> PluginConfig {
         serde_json::from_value(json!({
-            "id": "istio-vs-ferrum-api-0-mock",
+            // An id the translator emits: the merge replaces such a plugin.
+            "id": format!("istio-vs-mrd-{FERRUM_ROUTE}"),
             "namespace": "ferrum",
             "plugin_name": "response_mock",
             "config": {
