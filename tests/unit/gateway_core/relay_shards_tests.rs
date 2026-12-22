@@ -17,7 +17,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
-fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
+pub(super) fn test_tls_configs() -> (Arc<rustls::ServerConfig>, Arc<rustls::ClientConfig>) {
     let ecdsa = &rcgen::PKCS_ECDSA_P256_SHA256;
     let key = rcgen::KeyPair::generate_for(ecdsa).expect("leaf key");
     let params = rcgen::CertificateParams::new(vec!["localhost".to_string()]).expect("params");

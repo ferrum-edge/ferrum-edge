@@ -150,6 +150,7 @@ pub mod stream_listener;
 pub mod stream_match;
 pub mod target_presence;
 pub mod tcp_proxy;
+pub mod tls_read_ahead;
 pub mod udp_batch;
 pub mod udp_placement_cleanup;
 pub mod udp_placement_migration;
@@ -23919,9 +23920,12 @@ pub type WsClientTransportSettle<'a> =
     std::pin::Pin<Box<dyn std::future::Future<Output = Option<WsRelayFailure>> + Send + 'a>>;
 
 #[cfg(not(feature = "bench-h1-profile"))]
-type TlsH1RawClientIo = h1_framing_guard::MaybeH1FramingGuardIo<
-    tokio_rustls::server::TlsStream<client_write_stall::ClientWriteStallIo<tokio::net::TcpStream>>,
->;
+type TlsClientTransport =
+    tls_read_ahead::TlsReadAheadIo<client_write_stall::ClientWriteStallIo<tokio::net::TcpStream>>;
+
+#[cfg(not(feature = "bench-h1-profile"))]
+type TlsH1RawClientIo =
+    h1_framing_guard::MaybeH1FramingGuardIo<tokio_rustls::server::TlsStream<TlsClientTransport>>;
 
 #[cfg(not(feature = "bench-h1-profile"))]
 type PlainH1RawClientIo = h1_framing_guard::H1FramingGuardIo<
@@ -24082,18 +24086,12 @@ impl tokio::io::AsyncWrite for RehomedWsBackendIo {
 #[cfg(not(feature = "bench-h1-profile"))]
 enum UndetachedH1WsClientIo {
     Tls(Box<relay_shards::PrefixedIo<TlsH1RawClientIo>>),
-    /// TLS stream whose `ClientWriteStallIo` became armed during
-    /// `take_tls_deferred_read_error` (e.g., a last-gasp alert write on a
-    /// corrupt record into a full socket buffer): stays on the main runtime
-    /// with both `read_buf` and `deferred_read_err` preserved intact.
-    RehomedTls(
-        Box<
-            relay_shards::RehomedTlsStream<
-                client_write_stall::ClientWriteStallIo<tokio::net::TcpStream>,
-                rustls::ServerConnection,
-            >,
-        >,
-    ),
+    /// TLS stream whose `ClientWriteStallIo` became armed, or whose read-ahead
+    /// took bytes, during `take_tls_deferred_read_error` (e.g., a last-gasp
+    /// alert write on a corrupt record into a full socket buffer): stays on the
+    /// main runtime with both `read_buf` and `deferred_read_err` preserved
+    /// intact.
+    RehomedTls(Box<relay_shards::RehomedTlsStream<TlsClientTransport, rustls::ServerConnection>>),
     Plain(Box<relay_shards::PrefixedIo<PlainH1RawClientIo>>),
 }
 
@@ -24301,7 +24299,8 @@ fn try_detach_ws_client(upgraded: hyper::upgrade::Upgraded) -> std::io::Result<W
                 Err(stall_io) => {
                     // `take_tls_deferred_read_error` may trigger a last-gasp
                     // alert write that arms `ClientWriteStallIo` if the client
-                    // socket buffer is full. Fall back to an undetached relay
+                    // socket buffer is full, and its read may leave ciphertext
+                    // in the read-ahead. Fall back to an undetached relay
                     // on the main runtime with both `read_buf` and
                     // `deferred_read_err` preserved intact.
                     return Ok(WsClientTakeover::Undetached(
@@ -28407,6 +28406,7 @@ async fn handle_tls_connection(
     #[cfg(feature = "bench-h1-profile")]
     let stream =
         crate::h1_profile::io::ObservedIo::new(stream, crate::h1_profile::io::Layer::TlsWireMixed);
+    let stream = tls_read_ahead::TlsReadAheadIo::new(stream);
     let acceptor = TlsAcceptor::from(tls_config);
     let tls_stream = crate::tls::accept_with_optional_timeout(
         &acceptor,

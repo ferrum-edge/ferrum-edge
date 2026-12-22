@@ -470,6 +470,7 @@ impl Http2PoolManager {
                 );
 
                 let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
+                let tcp = crate::proxy::tls_read_ahead::TlsReadAheadIo::new(tcp);
                 let tls_stream = connector.connect(server_name, tcp).await.map_err(|e| {
                     Http2PoolError::BackendUnavailable {
                         message: format!("TLS handshake failed: {}", e),
@@ -2193,6 +2194,7 @@ impl Http2PoolManager {
                 let sender = match tls_parts {
                     Some((connector, server_name)) => {
                         let tls_started = crate::plugins::otel_tracing::backend_attempt_clock();
+                        let tcp = crate::proxy::tls_read_ahead::TlsReadAheadIo::new(tcp);
                         let tls_stream =
                             connector.connect(server_name, tcp).await.map_err(|e| {
                                 Http2PoolError::BackendUnavailable {
