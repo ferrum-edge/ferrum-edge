@@ -1048,6 +1048,7 @@ impl EffectiveSqlBackend {
         options: sqlx::any::AnyPoolOptions,
         timeout_seconds: u64,
     ) -> Result<sqlx::AnyPool, sqlx::Error> {
+        crate::config::db_loader::ensure_sql_tls_crypto_provider(&self.db_type)?;
         sqlx::any::install_default_drivers();
         let snapshot = crate::config::db_loader::await_pool_connect_with_timeout(
             timeout_seconds,

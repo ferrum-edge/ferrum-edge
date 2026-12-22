@@ -158,7 +158,7 @@ fn record_min_owner(slot: &mut Option<ConflictOwner>, owner: ConflictOwner) {
 
 /// Strict dot-separated suffixes of `host` (for `"a.b.example.com"`:
 /// `"b.example.com"`, `"example.com"`, `"com"`).
-fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
+pub(super) fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
     let mut rest = host;
     std::iter::from_fn(move || {
         let dot = rest.find('.')?;
