@@ -11,6 +11,8 @@
 //! - an OVER-CEILING DATAGRAM capsule still resetting the tunnel, so the skip
 //!   above did not widen the bound on capsules the gateway materializes
 //! - a spoofed destination that the matched proxy is not configured to reach
+//! - a route with `upstream_subset`: only the targets of its subset tunnel, and
+//!   a SIGHUP reload that selects another subset ends the live tunnel
 //! - a mixed upstream where the client-requested member requires HBONE while a
 //!   sibling is directly dialable: the requested member is still refused.
 //!   Reserved `mesh.*` tags enter through trusted projection (the same
@@ -173,6 +175,44 @@ proxies:
     backend_host: "127.0.0.1"
     backend_port: {unused_port}
     upstream_id: "masque-pool"
+    strip_listen_path: false
+consumers: []
+plugin_configs: []
+"#
+    )
+}
+
+/// A MASQUE route pinned to one subset of an upstream that also has a target in
+/// the other one.
+fn masque_subset_config(public_port: u16, internal_port: u16, subset: &str) -> String {
+    format!(
+        r#"version: "1"
+upstreams:
+  - id: "masque-pool"
+    targets:
+      - host: "127.0.0.1"
+        port: {public_port}
+        tags:
+          tier: "public"
+      - host: "127.0.0.1"
+        port: {internal_port}
+        tags:
+          tier: "internal"
+    subsets:
+      - name: "public"
+        labels:
+          tier: "public"
+      - name: "internal"
+        labels:
+          tier: "internal"
+proxies:
+  - id: "masque"
+    listen_path: "{MASQUE_PREFIX}"
+    backend_scheme: http
+    backend_host: "127.0.0.1"
+    backend_port: {public_port}
+    upstream_id: "masque-pool"
+    upstream_subset: "{subset}"
     strip_listen_path: false
 consumers: []
 plugin_configs: []
@@ -811,6 +851,86 @@ async fn functional_h3_connect_udp_enforces_the_per_client_session_limit() {
     let third = third.expect("closing a tunnel must release its slot");
     assert_eq!(third.status.as_u16(), 200);
     third.close().await;
+
+    gateway.shutdown();
+}
+
+#[cfg(unix)]
+#[ignore]
+#[tokio::test]
+async fn functional_h3_connect_udp_stays_inside_the_routes_upstream_subset() {
+    let public = UdpEcho::spawn().await;
+    let internal = UdpEcho::spawn().await;
+    let (mut gateway, https_port) = start_masque_gateway(
+        masque_subset_config(public.port, internal.port, "public"),
+        &[("FERRUM_HTTP3_CONNECT_UDP_ENABLED", "true")],
+    )
+    .await;
+
+    let client = Http3Client::insecure().expect("H3 client");
+    let public_url = tunnel_url(https_port, "127.0.0.1", public.port);
+    let internal_url = tunnel_url(https_port, "127.0.0.1", internal.port);
+
+    let mut tunnel = open_tunnel(&client, &public_url).await;
+    assert_eq!(tunnel.status.as_u16(), 200);
+    tunnel.send_datagram(b"public").await.expect("send");
+    assert_eq!(
+        tunnel
+            .recv_datagram(Duration::from_secs(10))
+            .await
+            .expect("receive"),
+        b"public"
+    );
+
+    let mut refused = open_tunnel(&client, &internal_url).await;
+    assert_eq!(
+        refused.status.as_u16(),
+        403,
+        "a target of another subset is not a destination of this route"
+    );
+    let body = refused
+        .recv_body_text(Duration::from_secs(5))
+        .await
+        .expect("drain refusal body");
+    assert!(
+        body.contains("not an allowed destination"),
+        "unexpected refusal body: {body}"
+    );
+
+    // Select the other subset. The upstream and its targets stay as they are.
+    let config_path = gateway
+        .config_path
+        .as_ref()
+        .expect("file-mode harness must populate config_path");
+    std::fs::write(
+        config_path,
+        masque_subset_config(public.port, internal.port, "internal"),
+    )
+    .expect("rewrite config");
+    let pid = gateway.pid().expect("gateway still running");
+    let _ = std::process::Command::new("kill")
+        .args(["-HUP", &pid.to_string()])
+        .output();
+
+    tunnel
+        .expect_clean_stream_end(Duration::from_secs(20))
+        .await
+        .expect("a tunnel to a target outside the route's subset must end");
+
+    // The live tunnel ended because of the new generation, so it is published.
+    let mut reopened = open_tunnel(&client, &internal_url).await;
+    assert_eq!(reopened.status.as_u16(), 200);
+    reopened.send_datagram(b"internal").await.expect("send");
+    assert_eq!(
+        reopened
+            .recv_datagram(Duration::from_secs(10))
+            .await
+            .expect("receive"),
+        b"internal"
+    );
+    reopened.close().await;
+    let refused = open_tunnel(&client, &public_url).await;
+    assert_eq!(refused.status.as_u16(), 403);
 
     gateway.shutdown();
 }

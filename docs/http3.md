@@ -1465,6 +1465,14 @@ before a socket exists, so a CONNECT-UDP route can never reach further than the
 ordinary HTTP route on the same proxy. Operators express the allow-list simply
 by pointing the proxy's upstream at the destinations they intend to expose.
 
+The targets that count are those the route's ordinary requests are balanced over.
+With `upstream_subset`, only the targets of that subset are destinations of the
+route; a target of the same upstream that is only in another subset is refused as
+unconfigured. A `host:port` listed in several subsets is a destination of each of
+them. When the upstream has a `port_overrides` entry for the route's
+`backend_port`, ordinary requests go only to the targets of that port, and only
+those are destinations.
+
 "Not load balanced" is structural, not incidental: the HTTP/3 handler runs no
 upstream selection at all for a CONNECT-UDP request
 (`UpstreamSelection::unselected()`), so no member the client did not name can
@@ -1480,17 +1488,20 @@ boundary, without advancing a cursor. A client that names a standby-tier
 `host:port` while a lower-numbered tier still has a healthy member is refused
 with the same 403 as an unconfigured destination; the gateway-side reason
 token is `connect_udp_target_srv_tier_standby`. An upstream with no SRV
-priority tags is unaffected. If every member is unhealthy, the same
-all-unhealthy degraded fallback as selection applies (every tagged member is
-eligible).
+priority tags is unaffected. The tiers are compared among the targets of the
+route, so a healthy target of another subset does not turn a subset's own tier
+into a standby. If every member is unhealthy, the same all-unhealthy degraded
+fallback as selection applies (every tagged member is eligible). A subset has no
+such fallback: while none of its targets is healthy, the tunnel is refused, just
+as an ordinary request gets no target.
 
 Admission is bound to the exact requested member, which is what makes the
 transport screening sound: the matched target must be one a **direct UDP dial**
 may reach. A destination tagged for HBONE, sidecar mTLS, cross-cluster
 east-west, or Unix-socket dispatch is refused, even when another member of the
 same upstream is directly dialable, and even when the same `host:port` also
-appears untagged — the whole matching set is screened, so a duplicate cannot
-launder a transport-constrained sibling. All three refusal kinds —
+appears untagged — the whole matching set of the upstream is screened, in every
+subset, so a duplicate cannot launder a transport-constrained sibling. All three refusal kinds —
 unconfigured (`connect_udp_target_not_allowed`), standby SRV tier
 (`connect_udp_target_srv_tier_standby`), and transport-required
 (`connect_udp_target_transport_required`) — return the same 403 and the same
@@ -1500,11 +1511,14 @@ egress policy is likewise evaluated against the requested host and this
 route's effective `dns_override`, not against a selected backend.
 
 The live generation re-check re-runs configuration and transport screening, not
-the health-aware SRV gate. A reload that newly requires another transport for
-the destination withdraws the tunnel instead of letting it outlive the policy;
-a transient health flap, a recovered primary SRV tier, or a passive ejection
-does not, because CONNECT-UDP is admitted, never balanced, and a live tunnel
-must not self-terminate on health state.
+the health-aware SRV gate. A reload after which the destination is no longer one
+of the route's targets closes the tunnel, also when the target stays in the
+upstream but leaves the route's subset, or when the route selects another subset.
+A reload that newly requires another transport for the destination withdraws the
+tunnel instead of letting it outlive the policy; a transient health flap, a
+recovered primary SRV tier, or a passive ejection does not, because CONNECT-UDP is
+admitted, never balanced, and a live tunnel must not self-terminate on health
+state.
 
 Target resolution goes through the dial-time, policy-screened resolver, so the
 same backend IP policy that guards ordinary backend dialling guards the tunnel;

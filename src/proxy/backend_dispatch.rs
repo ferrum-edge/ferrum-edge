@@ -299,17 +299,8 @@ pub(crate) fn select_upstream_target<H: RequestHeaderLookup + ?Sized>(
     // Resolve the ejection cap with the SAME precedence the passive-health
     // thresholds use in `passive_health_for_target` (per-port > per-subset >
     // upstream) so the cap and the thresholds are always drawn from one tier.
-    let dispatch_port = initial_dispatch_port(
-        proxy,
-        LoadBalancerCache::initial_dispatch_port_override_from(
-            balancers,
-            &proxy.namespace,
-            upstream_id,
-        ),
-    );
-    let has_port_override =
-        has_effective_port_override(proxy, balancers, upstream_id, dispatch_port);
-    let port_scope = has_port_override.then_some(dispatch_port);
+    let (dispatch_port, port_scope) = initial_port_scope(proxy, balancers, upstream_id);
+    let has_port_override = port_scope.is_some();
     let health_ctx = health_context_for_selection(
         proxy,
         &state.health_checker,
@@ -562,6 +553,30 @@ pub(crate) fn initial_dispatch_port(proxy: &Proxy, upstream_port_override: u16) 
     }
 
     proxy.backend_port
+}
+
+/// The initial dispatch port of an HTTP-family route, and the per-port load
+/// balancing lane its requests are selected from when that port has one.
+///
+/// Together with `Proxy.upstream_subset`, the lane is the candidate pool of the
+/// route. A path that admits a target without selecting it must use the same pool.
+#[inline]
+pub(crate) fn initial_port_scope(
+    proxy: &Proxy,
+    balancers: &LoadBalancerCacheInner,
+    upstream_id: &str,
+) -> (u16, Option<u16>) {
+    let dispatch_port = initial_dispatch_port(
+        proxy,
+        LoadBalancerCache::initial_dispatch_port_override_from(
+            balancers,
+            &proxy.namespace,
+            upstream_id,
+        ),
+    );
+    let port_scope = has_effective_port_override(proxy, balancers, upstream_id, dispatch_port)
+        .then_some(dispatch_port);
+    (dispatch_port, port_scope)
 }
 
 #[inline]

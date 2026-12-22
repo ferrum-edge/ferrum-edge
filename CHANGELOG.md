@@ -1095,6 +1095,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
 
+- **CONNECT-UDP destinations follow the route's `upstream_subset`.** A tunnel is
+  admitted only to a target that the route's ordinary requests are balanced over:
+  one in its subset and, when the upstream has a `port_overrides` entry for the
+  route's `backend_port`, on that port. Any other target of the same upstream now
+  gets the same `403` as an unconfigured destination, and a reload that takes the
+  destination out of the route's subset closes the live tunnel. The SRV priority
+  check compares only the route's own targets. **Upgrade note:** a route that
+  should tunnel to every target of an upstream must not set `upstream_subset`.
+
 - **Client-side mesh metrics and the service graph name the destination
   workload (#7768).** After dispatching to a mesh peer, a client reported
   `destination_workload` and `destination_app` as the generated outbound route

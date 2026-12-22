@@ -94,17 +94,18 @@
 //! The tunnel destination is chosen by the client (RFC 9298 semantics), so it
 //! is *admitted*, not load balanced: the requested `target_host:target_port`
 //! must match a destination already configured for the matched proxy — its
-//! `backend_host:backend_port`, or one of the referenced upstream's targets.
-//! A request naming anything else is refused with 403 before any socket is
-//! created, so a CONNECT-UDP route can never reach further than the ordinary
-//! HTTP route on the same proxy. Because no HTTP backend is dialled, a claimed
+//! `backend_host:backend_port`, or one of the referenced upstream's targets that
+//! the route's ordinary requests are balanced over (its `upstream_subset` and
+//! per-port lane). A request naming anything else is refused with 403 before any
+//! socket is created, so a CONNECT-UDP route can never reach further than the
+//! ordinary HTTP route on the same proxy. Because no HTTP backend is dialled, a claimed
 //! half-open circuit-breaker probe slot is released immediately (the session
 //! is not a probe outcome), and no load-balancer connection is charged.
 //!
 //! Live sessions are re-checked against the published config generation. A
-//! reload that deletes the proxy or removes the destination from its upstream
-//! tears the session down; it is never grandfathered. So does a reload that
-//! moves the route's effective `dns_override`
+//! reload that deletes the proxy or removes the destination from its upstream, or
+//! from the subset the route selects, tears the session down; it is never
+//! grandfathered. So does a reload that moves the route's effective `dns_override`
 //! ([`dns_override_pin_unchanged`]): the tunnel owns one CONNECTED socket,
 //! fixed to the address admission resolved, so a route that now maps this
 //! destination somewhere else can only be honoured by ending the session — the
@@ -656,8 +657,11 @@ impl ConnectUdpDestinationRefusal {
 /// load-balancer snapshot of the request's epoch, so it cannot straddle two
 /// reload generations.
 ///
-/// Two properties are deliberate:
+/// Three properties are deliberate:
 ///
+/// * The set is the candidate pool of the route's ordinary requests: the targets
+///   of its `upstream_subset`, and of its per-port lane when it has one. A target
+///   of the same upstream outside that pool is not a destination of this route.
 /// * No load-balancer selection is performed and no selection cursor advances.
 ///   When `health` is `Some`, admission reuses the balancer's health-aware
 ///   RFC 2782 SRV priority boundary so a client cannot name a standby tier
@@ -665,10 +669,11 @@ impl ConnectUdpDestinationRefusal {
 ///   re-check passes `health: None` so that gate is not consulted: an
 ///   operator failover tier is an admission boundary, but a transient health
 ///   blip or a recovered primary must not kill an established tunnel.
-/// * The screening runs over EVERY matching target, not the first one. An
-///   upstream may legitimately list one `host:port` more than once (differing
-///   weights, localities, or subsets), and a direct duplicate must not launder a
-///   sibling that requires HBONE, mesh mTLS, cross-cluster, or Unix dispatch.
+/// * The transport screening runs over EVERY matching entry of the upstream, not
+///   the first one and not only those in the pool. An upstream may legitimately
+///   list one `host:port` more than once (differing weights, localities, or
+///   subsets), and a direct duplicate must not launder a sibling that requires
+///   HBONE, mesh mTLS, cross-cluster, or Unix dispatch.
 pub fn admit_connect_udp_destination(
     proxy: &Proxy,
     lb_snapshot: &crate::load_balancer::LoadBalancerCacheInner,
@@ -683,13 +688,19 @@ pub fn admit_connect_udp_destination(
             Err(ConnectUdpDestinationRefusal::NotConfigured)
         };
     };
-    let Some(upstream) =
-        LoadBalancerCache::get_upstream_from(lb_snapshot, &proxy.namespace, upstream_id)
-    else {
+    let (Some(upstream), Some(balancer)) = (
+        LoadBalancerCache::get_upstream_from(lb_snapshot, &proxy.namespace, upstream_id),
+        lb_snapshot.balancer(&proxy.namespace, upstream_id),
+    ) else {
+        return Err(ConnectUdpDestinationRefusal::NotConfigured);
+    };
+    let (_, port_scope) =
+        crate::proxy::backend_dispatch::initial_port_scope(proxy, lb_snapshot, upstream_id);
+    let subset = proxy.upstream_subset.as_deref();
+    let Some(admitted) = balancer.named_target(port_scope, subset, host, port) else {
         return Err(ConnectUdpDestinationRefusal::NotConfigured);
     };
 
-    let mut admitted: Option<&UpstreamTarget> = None;
     for target in &upstream.targets {
         if target.port != port || !target.host.eq_ignore_ascii_case(host) {
             continue;
@@ -707,39 +718,26 @@ pub fn admit_connect_udp_destination(
         {
             return Err(ConnectUdpDestinationRefusal::TransportRequired(reason));
         }
-        if admitted.is_none() {
-            admitted = Some(target);
-        }
     }
-    match admitted {
-        Some(target) => {
-            // SRV-tier eligibility is an admission-time gate. Passing
-            // `health: None` (the live re-check) skips it so a health flap
-            // cannot withdraw a tunnel that configuration still authorizes.
-            if health.is_some()
-                && !LoadBalancerCache::is_srv_priority_eligible_from(
-                    lb_snapshot,
-                    &proxy.namespace,
-                    upstream_id,
-                    host,
-                    port,
-                    health,
-                )
-            {
-                return Err(ConnectUdpDestinationRefusal::SrvPriorityTierNotActive);
-            }
-            Ok(AdmittedConnectUdpDestination::UpstreamTarget(Box::new(
-                target.clone(),
-            )))
-        }
-        None => Err(ConnectUdpDestinationRefusal::NotConfigured),
+
+    // SRV-tier eligibility is an admission-time gate. Passing `health: None`
+    // (the live re-check) skips it so a health flap cannot withdraw a tunnel
+    // that configuration still authorizes.
+    if health.is_some()
+        && !balancer.is_srv_priority_eligible(port_scope, subset, host, port, health)
+    {
+        return Err(ConnectUdpDestinationRefusal::SrvPriorityTierNotActive);
     }
+    Ok(AdmittedConnectUdpDestination::UpstreamTarget(Box::new(
+        (*admitted).clone(),
+    )))
 }
 
 /// Boolean projection of [`admit_connect_udp_destination`] for callers that only
 /// need "is this still an admissible destination" — notably the live
 /// generation re-check, which fails the tunnel closed on a configuration
-/// refusal (destination left the upstream, or now requires another transport).
+/// refusal (destination left the upstream or the route's subset, or now requires
+/// another transport).
 /// Pass `health: None` there so health and SRV-tier eligibility are not
 /// consulted.
 pub fn destination_is_configured(
@@ -1965,12 +1963,17 @@ pub(crate) async fn handle_h3_connect_udp(
     // socket is never tunnelled over a direct UDP dial.
     let upstream_id = proxy.upstream_id.as_deref();
     let health_ctx = upstream_id.map(|upstream_id| {
+        let (_, port_scope) = crate::proxy::backend_dispatch::initial_port_scope(
+            &proxy,
+            &epoch.load_balancer,
+            upstream_id,
+        );
         crate::proxy::backend_dispatch::health_context_for_selection(
             &proxy,
             &state.health_checker,
             &epoch.load_balancer,
             upstream_id,
-            None,
+            port_scope,
         )
     });
     let destination = admit_connect_udp_destination(
