@@ -10527,8 +10527,9 @@ where
                 buffered_initial_response_header_policy_state.as_deref(),
             );
             // Status of the reframed translated gRPC-Web trailer frame,
-            // recorded over the map-based refresh below (#7811).
-            let mut translated_frame_grpc_status: Option<u32> = None;
+            // recorded over the map-based refresh below (#7811, #8099).
+            let mut translated_frame_terminal: Option<crate::plugins::grpc_web::GrpcWebTerminal> =
+                None;
             // Body-framed gRPC-Web trailers must match reconciled wire trailers.
             if !terminal_metadata_is_body_framed
                 && crate::plugins::grpc_web::request_is_grpc_web_translated(ctx)
@@ -10558,14 +10559,14 @@ where
                 );
                 if let Some((synced_len, true)) = stored {
                     // The body's trailer frame now is exactly the one built
-                    // from these trailers: record its status, not the looser
-                    // map parse, so the log matches the client (#7811).
-                    translated_frame_grpc_status = Some(
-                        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                    // from these trailers: record its status and message, not
+                    // the looser map parse, so the log matches the client
+                    // (#7811, #8099).
+                    translated_frame_terminal =
+                        Some(crate::plugins::grpc_web::translated_trailer_frame_terminal(
                             &response_trailers,
                             http_status,
-                        ),
-                    );
+                        ));
                     plugin_response_headers
                         .insert("content-length".to_string(), synced_len.to_string());
                 } else if stored.is_none() {
@@ -10595,9 +10596,8 @@ where
                 &plugin_response_headers,
                 terminal_metadata_is_body_framed,
             );
-            if let Some(status) = translated_frame_grpc_status {
-                ctx.metadata
-                    .insert("grpc_status".to_string(), status.to_string());
+            if let Some(emitted) = translated_frame_terminal {
+                emitted.record(&mut ctx.metadata);
             }
             let mut response_headers = plugin_response_headers;
             let authoritative_terminal_metadata =
@@ -16614,6 +16614,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

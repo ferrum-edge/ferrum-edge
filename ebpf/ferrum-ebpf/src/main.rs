@@ -20,6 +20,7 @@
 #![no_std]
 #![no_main]
 
+mod capture_port;
 mod connect4;
 mod connect6;
 mod first_byte;

@@ -635,10 +635,28 @@ pub struct HboneInnerH1Checkout {
     /// when keep-alive reuse is off for this dispatch. Such a lease is used
     /// once and never enters the idle set.
     poolable: bool,
+    /// The SPIFFE ID verified for the outer HBONE connection this inner
+    /// connection is tunnelled through (issue #8094). It stays with the inner
+    /// connection across check-ins, so a reused lease reports its own peer.
+    peer_spiffe_id: Option<Arc<str>>,
     pub sender: HboneInnerH1Sender,
 }
 
 impl HboneInnerH1Checkout {
+    /// Record the verified peer of the tunnel this fresh lease runs through
+    /// (issue #8094).
+    pub fn with_verified_peer_spiffe_id(mut self, peer_spiffe_id: Option<Arc<str>>) -> Self {
+        self.peer_spiffe_id = peer_spiffe_id;
+        self
+    }
+
+    /// The SPIFFE ID verified for the outer HBONE connection that carries this
+    /// lease (issue #8094).
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.peer_spiffe_id.as_ref()
+    }
+
     /// Whether this lease came from the idle set.
     #[inline]
     pub fn reused(&self) -> bool {
@@ -717,6 +735,7 @@ struct IdleH1 {
     last_used_at: AtomicU64,
     idle_timeout_seconds: u64,
     credential_deadline: Option<tokio::time::Instant>,
+    peer_spiffe_id: Option<Arc<str>>,
 }
 
 /// Measured load of ONE nested HTTP/2 carrier, shared by the pooled entry and
@@ -1333,7 +1352,11 @@ impl HboneInnerConnectionPool {
     fn take_idle_h1(
         &self,
         key: &str,
-    ) -> Option<(HboneInnerH1Sender, Option<tokio::time::Instant>)> {
+    ) -> Option<(
+        HboneInnerH1Sender,
+        Option<tokio::time::Instant>,
+        Option<Arc<str>>,
+    )> {
         let now = unix_secs();
         let now_mono = tokio::time::Instant::now();
         let mut evicted = 0usize;
@@ -1352,7 +1375,11 @@ impl HboneInnerConnectionPool {
                         now_mono,
                     )
                 {
-                    taken = Some((entry.sender, entry.credential_deadline));
+                    taken = Some((
+                        entry.sender,
+                        entry.credential_deadline,
+                        entry.peer_spiffe_id,
+                    ));
                     break;
                 }
                 evicted = evicted.saturating_add(1);
@@ -1404,9 +1431,17 @@ impl HboneInnerConnectionPool {
         let generation = self.drain_generation();
         let taken = with_hbone_inner_pool_key(parts, |key, spans| {
             self.take_idle_h1(key)
-                .map(|(sender, pooled_deadline)| (key.to_string(), spans, sender, pooled_deadline))
+                .map(|(sender, pooled_deadline, peer_spiffe_id)| {
+                    (
+                        key.to_string(),
+                        spans,
+                        sender,
+                        pooled_deadline,
+                        peer_spiffe_id,
+                    )
+                })
         });
-        let (key, spans, sender, pooled_deadline) = taken?;
+        let (key, spans, sender, pooled_deadline, peer_spiffe_id) = taken?;
         self.record_hit(HboneInnerProtocol::Http1);
         Some(HboneInnerH1Checkout {
             key,
@@ -1417,6 +1452,7 @@ impl HboneInnerConnectionPool {
             credential_deadline: Self::earliest_deadline(pooled_deadline, credential_deadline),
             idle_timeout_seconds,
             poolable: true,
+            peer_spiffe_id,
             sender,
         })
     }
@@ -1442,6 +1478,7 @@ impl HboneInnerConnectionPool {
             credential_deadline: None,
             idle_timeout_seconds: MIN_INNER_IDLE_TIMEOUT_SECONDS,
             poolable: false,
+            peer_spiffe_id: None,
             sender,
         }
     }
@@ -1478,6 +1515,7 @@ impl HboneInnerConnectionPool {
             credential_deadline,
             idle_timeout_seconds: Self::idle_timeout_seconds(parts.pool_config),
             poolable: peer_advertises_fence && keep_alive,
+            peer_spiffe_id: None,
             sender,
         }
     }
@@ -1556,6 +1594,7 @@ impl HboneInnerConnectionPool {
             generation,
             credential_deadline,
             idle_timeout_seconds,
+            peer_spiffe_id,
             sender,
             ..
         } = checkout;
@@ -1585,6 +1624,7 @@ impl HboneInnerConnectionPool {
             last_used_at: AtomicU64::new(unix_secs()),
             idle_timeout_seconds,
             credential_deadline,
+            peer_spiffe_id,
         });
         // Fast path: a key that is already resident needs no second copy of the
         // key string, so a steady-state check-in allocates nothing. Only a

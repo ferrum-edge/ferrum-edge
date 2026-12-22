@@ -2001,6 +2001,16 @@ mod inner {
         /// The MongoDB `TlsOptions` builder uses a typed-state pattern where each
         /// method consumes the builder and returns a new type. This makes conditional
         /// chaining impossible, so we handle the 8 possible combinations explicitly.
+        ///
+        /// Driver limitation (issue #8098, checked in `mongodb` 3.10.2 and
+        /// 3.11.0): `TlsOptions` accepts no rustls `ClientConfig` or
+        /// `CryptoProvider`, and the driver calls its feature-selected
+        /// `default_provider()` without consulting
+        /// `CryptoProvider::get_default()`. MongoDB TLS therefore keeps rustls's
+        /// own key-exchange group order and ignores `FERRUM_TLS_AEAD_BACKEND`.
+        /// That provider is `ring` on an ordinary build and the AWS-LC FIPS
+        /// module on a `fips` build, where `FERRUM_FIPS_MODE=enforce` refuses
+        /// MongoDB config stores altogether. See `docs/database_tls.md`.
         fn build_tls_options(
             ca: Option<PathBuf>,
             cert_key: Option<PathBuf>,

@@ -1058,3 +1058,338 @@ fn an_inert_match_beside_a_match_that_lost_its_slot_cannot_take_the_path() {
         translation.config.proxies
     );
 }
+
+fn gateway(name: &str, listeners: Value) -> K8sObject {
+    let mut gateway = edge_gateway(listeners);
+    gateway.metadata.name = name.to_string();
+    gateway
+}
+
+fn http_listener(name: &str, port: u16, hostname: Option<&str>) -> Value {
+    let mut listener = json!({
+        "name": name,
+        "port": port,
+        "protocol": "HTTP",
+        "allowedRoutes": {"namespaces": {"from": "All"}}
+    });
+    if let Some(hostname) = hostname {
+        listener["hostname"] = json!(hostname);
+    }
+    listener
+}
+
+fn path_rule(path: &str, service: &str) -> Value {
+    json!({
+        "matches": [{"path": {"type": "PathPrefix", "value": path}}],
+        "backendRefs": [{"name": service, "port": 80}]
+    })
+}
+
+fn grpc_route(name: &str, created: &str, gateway: &str, section: Option<&str>) -> K8sObject {
+    let mut parent = json!({"name": gateway, "namespace": "infra"});
+    if let Some(section) = section {
+        parent["sectionName"] = json!(section);
+    }
+    object(
+        "GRPCRoute",
+        "team-b",
+        name,
+        created,
+        json!({
+            "parentRefs": [parent],
+            "rules": [{
+                "matches": [{"method": {"service": "demo.Echo", "method": "Call"}}],
+                "backendRefs": [{"name": "svc-grpc", "port": 80}]
+            }]
+        }),
+    )
+}
+
+/// `(status, message)` of one condition of a route with a single parentRef.
+fn route_condition(
+    objects: &[K8sObject],
+    kind: &str,
+    name: &str,
+    wanted: &str,
+) -> (String, String) {
+    let conflicts = gateway_api_route_conflicts(objects, &options());
+    let updates = plan_gateway_api_status_updates(objects, options(), &conflicts);
+    let update = updates
+        .iter()
+        .find(|update| update.kind == kind && update.name == name)
+        .unwrap_or_else(|| panic!("expected status for {kind} {name}: {updates:?}"));
+    let conditions = update.status["parents"][0]["conditions"]
+        .as_array()
+        .expect("parent conditions");
+    let found = condition(conditions, wanted);
+    (
+        found["status"].as_str().unwrap_or_default().to_string(),
+        found["message"].as_str().unwrap_or_default().to_string(),
+    )
+}
+
+/// Gateway A serves port 8095 without a hostname. Gateway B serves port 8096
+/// without one and `app.example.com` on port 8095, so both share one route
+/// table on 8095. `mid-hostless` reaches B's 8095 listener as
+/// `app.example.com` and loses `/hn` there to `old-catchall`.
+fn withdrawn_http_claim_objects() -> Vec<K8sObject> {
+    vec![
+        gateway_class(),
+        gateway("gw-a", json!([http_listener("all", 8095, None)])),
+        gateway(
+            "gw-b",
+            json!([
+                http_listener("all", 8096, None),
+                http_listener("app", 8095, Some("app.example.com"))
+            ]),
+        ),
+        on_gateway(
+            route(
+                "team-a",
+                "old-catchall",
+                "2026-01-02T00:00:00Z",
+                &[],
+                json!([path_rule("/hn", "svc-old")]),
+            ),
+            "gw-a",
+        ),
+        on_gateway(
+            route(
+                "team-a",
+                "mid-hostless",
+                "2026-01-03T00:00:00Z",
+                &[],
+                json!([path_rule("/hn", "svc-mid")]),
+            ),
+            "gw-b",
+        ),
+        grpc_route("new-grpc", "2026-01-04T00:00:00Z", "gw-b", Some("app")),
+    ]
+}
+
+/// Issue #8091: an HTTPRoute that lost its only claim on a listener to an older
+/// route on another Gateway serves nothing there, so it must not keep a
+/// GRPCRoute off that listener.
+#[test]
+fn a_route_withdrawn_from_a_listener_does_not_keep_the_other_kind_off_it() {
+    let objects = withdrawn_http_claim_objects();
+    let translation = translate_k8s_objects(&objects, options()).expect("translation");
+    assert_data_plane_accepts(&translation.config);
+    let on_shared_port: Vec<_> = translation
+        .config
+        .proxies
+        .iter()
+        .filter(|proxy| proxy.listen_port == Some(8095))
+        .map(|proxy| (proxy.hosts.clone(), proxy.listen_path.clone()))
+        .collect();
+    assert_eq!(on_shared_port.len(), 2, "{on_shared_port:?}");
+    assert!(
+        on_shared_port.contains(&(Vec::new(), Some("/hn".to_string()))),
+        "the oldest route keeps its path: {on_shared_port:?}"
+    );
+    assert!(
+        on_shared_port
+            .iter()
+            .any(|(hosts, _)| hosts == &["app.example.com".to_string()]),
+        "the GRPCRoute serves the listener nothing else serves: {on_shared_port:?}"
+    );
+
+    for (kind, name, conflicted) in [
+        ("HTTPRoute", "old-catchall", "False"),
+        // It still serves `/hn` on port 8096.
+        ("HTTPRoute", "mid-hostless", "True"),
+        ("GRPCRoute", "new-grpc", "False"),
+    ] {
+        assert_eq!(
+            route_condition(&objects, kind, name, "Conflicted").0,
+            conflicted,
+            "{name}"
+        );
+        assert_eq!(
+            route_condition(&objects, kind, name, "Programmed").0,
+            "True",
+            "{name}"
+        );
+    }
+}
+
+/// The claim that comes back is a full claim: it takes the listener from a
+/// newer HTTPRoute, which is the only route it beats there.
+#[test]
+fn a_route_that_keeps_its_listener_after_all_wins_it_from_newer_routes() {
+    let mut objects = withdrawn_http_claim_objects();
+    let mut late = on_gateway(
+        route(
+            "team-a",
+            "late",
+            "2026-01-05T00:00:00Z",
+            &[],
+            json!([path_rule("/late", "svc-late")]),
+        ),
+        "gw-b",
+    );
+    late.spec["parentRefs"][0]["sectionName"] = json!("app");
+    objects.push(late);
+
+    for reversed in [false, true] {
+        if reversed {
+            objects.reverse();
+        }
+        let translation = translate_k8s_objects(&objects, options()).expect("translation");
+        assert_data_plane_accepts(&translation.config);
+        let conflicts: Vec<(&str, &str)> = translation
+            .route_conflicts
+            .iter()
+            .map(|conflict| (conflict.loser.name.as_str(), conflict.winner.name.as_str()))
+            .collect();
+        assert_eq!(
+            conflicts,
+            vec![("late", "new-grpc"), ("mid-hostless", "old-catchall")]
+        );
+        assert!(
+            !translation
+                .config
+                .proxies
+                .iter()
+                .any(|proxy| proxy.listen_path.as_deref() == Some("/late")),
+            "{:?}",
+            translation.config.proxies
+        );
+    }
+}
+
+/// Two HTTPRoutes on one route-table slot from two listeners are both refused
+/// when they materialize, so neither keeps a GRPCRoute off its listener.
+#[test]
+fn a_claim_refused_for_listener_ambiguity_does_not_keep_the_other_kind_off_its_listener() {
+    let on_section = |name: &str, created: &str, section: &str| {
+        let mut route = route(
+            "team-a",
+            name,
+            created,
+            &["app.example.com"],
+            json!([path_rule("/shared", "svc-a")]),
+        );
+        route.spec["parentRefs"][0]["sectionName"] = json!(section);
+        route
+    };
+    let objects = vec![
+        gateway_class(),
+        edge_gateway(json!([
+            http_listener("wild", 80, Some("*.example.com")),
+            http_listener("app", 80, Some("app.example.com"))
+        ])),
+        on_section("on-wild", "2026-01-02T00:00:00Z", "wild"),
+        on_section("on-app", "2026-01-03T00:00:00Z", "app"),
+        grpc_route("new-grpc", "2026-01-04T00:00:00Z", "edge", Some("app")),
+    ];
+    let translation = translate_k8s_objects(&objects, options()).expect("translation");
+    assert_data_plane_accepts(&translation.config);
+    assert!(
+        !translation
+            .config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.listen_path.as_deref() == Some("/shared")),
+        "the ambiguous slot stays refused: {:?}",
+        translation.config.proxies
+    );
+    assert_eq!(
+        served_hosts(&translation.config),
+        vec![vec!["app.example.com".to_string()]],
+        "{:?}",
+        translation.config.proxies
+    );
+    assert_eq!(
+        route_condition(&objects, "GRPCRoute", "new-grpc", "Programmed").0,
+        "True"
+    );
+}
+
+/// Over many generated snapshots: every data plane accepts the result, it does
+/// not depend on object order, and a claim is only ever lost to a route that is
+/// served.
+#[test]
+fn every_withdrawn_claim_lost_to_a_route_that_is_served() {
+    let mut seed = 0x9e37_79b9u32;
+    let mut pick = move |choices: usize| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        (seed >> 16) as usize % choices
+    };
+    let mut lost_claims = 0usize;
+    for snapshot in 0..80 {
+        // No two listeners can claim one route-table slot here: on port 8095
+        // only `gw-b` serves `app.example.com`, and nothing else.
+        let mut objects = vec![
+            gateway_class(),
+            gateway("gw-a", json!([http_listener("all", 8095, None)])),
+            gateway(
+                "gw-b",
+                json!([
+                    http_listener("all", 8096, None),
+                    http_listener("app", 8095, Some("app.example.com"))
+                ]),
+            ),
+        ];
+        for index in 0..9 {
+            let name = format!("route-{index}");
+            let created = format!("2026-01-02T00:00:0{}Z", pick(6));
+            let parents = pick(3);
+            let hostnames: &[&str] = match (parents, pick(3)) {
+                (0, 1) => &["other.example.com"],
+                (0, 2) => &["*.other.example.com"],
+                (1, 1 | 2) => &["app.example.com"],
+                _ => &[],
+            };
+            let mut route = if pick(2) == 0 {
+                let first = ["/a", "/b"][pick(2)];
+                let second = ["/c", "/d"][pick(2)];
+                route(
+                    "team-a",
+                    &name,
+                    &created,
+                    hostnames,
+                    json!([path_rule(first, "svc-a"), path_rule(second, "svc-b")]),
+                )
+            } else {
+                let mut route = grpc_route(&name, &created, "gw-a", None);
+                if !hostnames.is_empty() {
+                    route.spec["hostnames"] = json!(hostnames);
+                }
+                route
+            };
+            route.spec["parentRefs"] = match parents {
+                0 => json!([{"name": "gw-a", "namespace": "infra"}]),
+                1 => json!([{"name": "gw-b", "namespace": "infra"}]),
+                _ => json!([
+                    {"name": "gw-a", "namespace": "infra"},
+                    {"name": "gw-b", "namespace": "infra"}
+                ]),
+            };
+            objects.push(route);
+        }
+
+        let translation = translate_k8s_objects(&objects, options()).expect("translation");
+        assert_data_plane_accepts(&translation.config);
+        for conflict in &translation.route_conflicts {
+            assert!(
+                translation
+                    .materialized_route_parents
+                    .iter()
+                    .any(|parent| parent.route == conflict.winner),
+                "snapshot {snapshot}: {:?} lost to a route that serves nothing: {conflict:?}",
+                conflict.loser
+            );
+        }
+        lost_claims += translation.route_conflicts.len();
+
+        objects.reverse();
+        let reversed = translate_k8s_objects(&objects, options()).expect("translation");
+        assert_data_plane_accepts(&reversed.config);
+        assert_eq!(
+            translation.route_conflicts, reversed.route_conflicts,
+            "snapshot {snapshot}"
+        );
+    }
+    assert!(lost_claims > 0, "the generated snapshots must conflict");
+}

@@ -841,13 +841,43 @@ impl Waf {
         );
     }
 
-    /// Layered decode, encoding specials, Luhn, and CIDR on one body-text view.
+    /// One body-text reading and, for requests, the text an XML parser joins
+    /// out of it ([`super::xml_text::joined_xml_text`]).
+    ///
+    /// The join is taken from the reading itself and from each of its decoded
+    /// variants, so a document carried inside an encoded field is covered too.
+    /// A text without a comment, processing instruction or CDATA section has no
+    /// join, and joins are never joined again, so the work stays a fixed
+    /// multiple of the plain reading.
     fn scan_body_text_view(
         &self,
         outcome: &mut ScanOutcome,
         text: &str,
         subject: ScanSubject<'_>,
         direction: BodyDirection,
+    ) {
+        let join = direction == BodyDirection::Request;
+        self.scan_decoded_body_text(outcome, text, subject, direction, join);
+        if join && let Some(joined) = super::xml_text::joined_xml_text(text) {
+            self.scan_bytes_set(
+                outcome,
+                self.compiled.body_bytes.as_ref(),
+                joined.as_bytes(),
+                subject,
+            );
+            self.scan_decoded_body_text(outcome, &joined, subject, direction, false);
+        }
+    }
+
+    /// Layered decode, encoding specials, Luhn, and CIDR on one body text.
+    /// `join_variants` also scans the XML text join of each decoded variant.
+    fn scan_decoded_body_text(
+        &self,
+        outcome: &mut ScanOutcome,
+        text: &str,
+        subject: ScanSubject<'_>,
+        direction: BodyDirection,
+        join_variants: bool,
     ) {
         let (bytes, luhn, cidr) = match direction {
             BodyDirection::Request => (
@@ -867,6 +897,11 @@ impl Waf {
             self.scan_bytes_set(outcome, bytes, variant.as_bytes(), subject);
             self.scan_luhn_rules(outcome, &variant, luhn, subject);
             self.scan_cidr_rules(outcome, &variant, cidr, subject);
+            if join_variants && let Some(joined) = super::xml_text::joined_xml_text(&variant) {
+                self.scan_bytes_set(outcome, bytes, joined.as_bytes(), subject);
+                self.scan_luhn_rules(outcome, &joined, luhn, subject);
+                self.scan_cidr_rules(outcome, &joined, cidr, subject);
+            }
         }
         self.scan_luhn_rules(outcome, text, luhn, subject);
         self.scan_cidr_rules(outcome, text, cidr, subject);
