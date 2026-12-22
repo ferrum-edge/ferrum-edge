@@ -536,6 +536,7 @@ impl PublishHarness {
             None,
             None,
         )
+        .config
         .expect("translation must publish cleanly")
     }
 

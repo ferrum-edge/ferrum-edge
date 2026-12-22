@@ -208,6 +208,7 @@ impl Harness {
             mesh_revision,
             Some(self.revision_tracker.as_ref()),
         )
+        .config
     }
 
     /// Demand-driven evidence refreshes this harness's publication boundary has

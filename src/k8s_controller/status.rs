@@ -2,7 +2,7 @@ use futures_util::StreamExt;
 use kube::Client;
 use kube::api::{Api, ApiResource, DynamicObject, Patch, PatchParams};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
@@ -474,6 +474,11 @@ pub struct GatewayApiStatusPlanOutcome {
 pub struct StatusTranslationReuse {
     pub translation: Arc<K8sTranslation>,
     pub errors: Arc<HashMap<K8sResourceKey, K8sTranslateError>>,
+    /// Namespaces whose part of `translation` the publication gate held back
+    /// (`publish_k8s_reconcile`). Data planes keep their last accepted
+    /// Kubernetes configuration there, so status must not report the current
+    /// one as programmed.
+    pub held_namespaces: BTreeSet<String>,
 }
 
 impl StatusTranslationReuse {
@@ -484,7 +489,14 @@ impl StatusTranslationReuse {
         Self {
             translation: Arc::new(translation),
             errors: Arc::new(errors),
+            held_namespaces: BTreeSet::new(),
         }
+    }
+
+    /// Record the namespaces the publication gate held back.
+    pub fn with_held_namespaces(mut self, held_namespaces: BTreeSet<String>) -> Self {
+        self.held_namespaces = held_namespaces;
+        self
     }
 
     /// Look up the primary translate outcome for a live object.
@@ -513,6 +525,59 @@ impl StatusTranslationReuse {
             }
         }
         Ok(self.translation.as_ref())
+    }
+}
+
+/// Condition reason for configuration the publication gate held back.
+pub(crate) const NAMESPACE_HELD_REASON: &str = "NamespaceHeld";
+
+/// Why a namespace does not serve its current Kubernetes configuration.
+///
+/// The failed check is left to the controller log: a shared Gateway namespace
+/// carries routes of many tenants, and the check can name another tenant's
+/// resource or quote its plugin configuration.
+pub(crate) fn namespace_held_detail(namespace: &str) -> String {
+    format!(
+        "namespace {namespace:?} keeps its last accepted Kubernetes configuration: the \
+         controller refused to publish the current one, and its log names the failed check"
+    )
+}
+
+/// Whether data planes serve what a Gateway or ListenerSet currently declares,
+/// and the `Programmed=False` reason when they do not.
+struct GatewayServingState {
+    ready: bool,
+    reason: &'static str,
+    detail: String,
+}
+
+impl GatewayServingState {
+    /// `namespace` is the one whose snapshot carries the listeners.
+    fn new(data_plane_ready: bool, held_namespaces: &BTreeSet<String>, namespace: &str) -> Self {
+        if !data_plane_ready {
+            Self {
+                ready: false,
+                reason: "DataPlaneNotReady",
+                detail: "the serving Ferrum data plane is not ready".to_string(),
+            }
+        } else if held_namespaces.contains(namespace) {
+            Self {
+                ready: false,
+                reason: NAMESPACE_HELD_REASON,
+                detail: namespace_held_detail(namespace),
+            }
+        } else {
+            Self {
+                ready: true,
+                reason: "Programmed",
+                detail: String::new(),
+            }
+        }
+    }
+
+    /// The `Programmed=False` message for an accepted `subject`.
+    fn not_ready_message(&self, subject: &str) -> String {
+        format!("Ferrum accepted this {subject}, but {}", self.detail)
     }
 }
 
@@ -1048,6 +1113,7 @@ pub fn plan_gateway_api_status_updates_budgeted(
                 indexes: &indexes,
                 status_context: &status_context,
                 translation_result,
+                held_namespaces: &reuse.held_namespaces,
                 route_conflicts: &object_conflicts,
                 route_keys: &route_keys,
                 managed_parent_refs: &managed_parent_refs,
@@ -1095,6 +1161,7 @@ struct DesiredStatusForObject<'a> {
     indexes: &'a GatewayApiStatusIndexes<'a>,
     status_context: &'a GatewayApiStatusContext,
     translation_result: Result<&'a K8sTranslation, &'a K8sTranslateError>,
+    held_namespaces: &'a BTreeSet<String>,
     route_conflicts: &'a [&'a GatewayApiRouteConflict],
     route_keys: &'a [GatewayApiRouteConflictKey],
     managed_parent_refs: &'a [&'a Value],
@@ -1112,11 +1179,13 @@ fn desired_status_for_object(object: &K8sObject, ctx: &DesiredStatusForObject<'_
             ctx.indexes,
             ctx.translation_result,
             ctx.status_context,
+            ctx.held_namespaces,
         ),
         "HTTPRoute" | "GRPCRoute" | "TCPRoute" | "TLSRoute" | "UDPRoute" => route_status(
             object,
             ctx.indexes,
             ctx.translation_result,
+            ctx.held_namespaces,
             ctx.managed_parent_refs,
             ctx.route_conflicts,
             ctx.route_keys,
@@ -1136,6 +1205,7 @@ fn desired_status_for_object(object: &K8sObject, ctx: &DesiredStatusForObject<'_
             ctx.indexes,
             ctx.translation_result,
             ctx.status_context,
+            ctx.held_namespaces,
         ),
         _ => Value::Object(Default::default()),
     }
@@ -1586,8 +1656,15 @@ fn gateway_status(
     indexes: &GatewayApiStatusIndexes<'_>,
     result: Result<&crate::config_sources::k8s::K8sTranslation, &K8sTranslateError>,
     status_context: &GatewayApiStatusContext,
+    held_namespaces: &BTreeSet<String>,
 ) -> Value {
     let references = gateway_reference_status(object, indexes);
+    let serving = GatewayServingState::new(
+        status_context.data_plane_ready,
+        held_namespaces,
+        &object.metadata.namespace,
+    );
+    let not_ready_message = serving.not_ready_message("Gateway");
     let (accepted, materialized, resolved_refs, programmed, message) = match result {
         Ok(translation) => {
             let materialized = gateway_programmed(object, translation);
@@ -1595,7 +1672,7 @@ fn gateway_status(
                 true,
                 materialized,
                 references.resolved,
-                materialized && status_context.data_plane_ready && references.resolved,
+                materialized && serving.ready && references.resolved,
                 "Ferrum accepted this Gateway".to_string(),
             )
         }
@@ -1644,7 +1721,7 @@ fn gateway_status(
             } else if accepted && materialized && !resolved_refs {
                 references.reason
             } else if accepted && materialized {
-                "DataPlaneNotReady"
+                serving.reason
             } else if accepted {
                 "NoListeners"
             } else {
@@ -1655,7 +1732,7 @@ fn gateway_status(
             } else if accepted && materialized && !resolved_refs {
                 references.message
             } else if accepted && materialized {
-                "Ferrum accepted this Gateway, but the serving Ferrum data plane is not ready"
+                &not_ready_message
             } else if accepted {
                 "Ferrum accepted this Gateway but found no materialized listeners"
             } else {
@@ -1691,7 +1768,7 @@ fn gateway_status(
             indexes,
             result.ok(),
             accepted,
-            status_context.data_plane_ready,
+            &serving,
         )),
     );
     let attached_listener_sets = result
@@ -1721,6 +1798,7 @@ fn listenerset_status(
     indexes: &GatewayApiStatusIndexes<'_>,
     result: Result<&crate::config_sources::k8s::K8sTranslation, &K8sTranslateError>,
     status_context: &GatewayApiStatusContext,
+    held_namespaces: &BTreeSet<String>,
 ) -> Value {
     let outcome = result.ok().and_then(|translation| {
         translation
@@ -1728,6 +1806,17 @@ fn listenerset_status(
             .iter()
             .find(|status| status.resource.matches_object(object))
     });
+    // ListenerSet listeners serve in their parent Gateway's namespace.
+    let serving = GatewayServingState::new(
+        status_context.data_plane_ready,
+        held_namespaces,
+        outcome
+            .and_then(|status| status.parent_gateway.as_ref())
+            .map_or(object.metadata.namespace.as_str(), |(namespace, _)| {
+                namespace.as_str()
+            }),
+    );
+    let not_ready_message = serving.not_ready_message("ListenerSet");
 
     let (
         accepted,
@@ -1755,14 +1844,11 @@ fn listenerset_status(
         ),
     };
 
-    let programmed = accepted && programmed_base && status_context.data_plane_ready;
+    let programmed = accepted && programmed_base && serving.ready;
     let (programmed_reason, programmed_message) = if programmed {
         ("Programmed", "Ferrum programmed this ListenerSet")
     } else if accepted && programmed_base {
-        (
-            "DataPlaneNotReady",
-            "Ferrum accepted this ListenerSet, but the serving Ferrum data plane is not ready",
-        )
+        (serving.reason, not_ready_message.as_str())
     } else if accepted {
         (programmed_reason, programmed_message)
     } else {
@@ -1796,7 +1882,7 @@ fn listenerset_status(
             object,
             indexes,
             accepted,
-            status_context.data_plane_ready,
+            &serving,
             result.ok(),
         )),
     );
@@ -1837,9 +1923,10 @@ fn listenerset_listener_statuses(
     listenerset: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
     listenerset_accepted: bool,
-    data_plane_ready: bool,
+    serving: &GatewayServingState,
     translation: Option<&crate::config_sources::k8s::K8sTranslation>,
 ) -> Vec<Value> {
+    let not_ready_message = serving.not_ready_message("listener");
     listenerset
         .spec
         .get("listeners")
@@ -1916,7 +2003,7 @@ fn listenerset_listener_statuses(
                             .any(|name| name == listener_name)
                     })
             });
-            let programmed = resolved_refs && materialized && data_plane_ready && !conflicted;
+            let programmed = resolved_refs && materialized && serving.ready && !conflicted;
             let unresolved_reason = if !route_kinds.route_kinds_valid {
                 "InvalidRouteKinds"
             } else {
@@ -2003,7 +2090,7 @@ fn listenerset_listener_statuses(
                     } else if accepted && !materialized {
                         "Pending"
                     } else if accepted {
-                        "DataPlaneNotReady"
+                        serving.reason
                     } else {
                         accepted_reason
                     },
@@ -2016,7 +2103,7 @@ fn listenerset_listener_statuses(
                     } else if accepted && !materialized {
                         "Ferrum accepted this listener but found no materialized listener"
                     } else if accepted {
-                        "Ferrum accepted this listener, but the serving Ferrum data plane is not ready"
+                        &not_ready_message
                     } else {
                         accepted_message
                     },
@@ -2159,8 +2246,9 @@ fn gateway_listener_statuses(
     indexes: &GatewayApiStatusIndexes<'_>,
     translation: Option<&crate::config_sources::k8s::K8sTranslation>,
     gateway_accepted: bool,
-    data_plane_ready: bool,
+    serving: &GatewayServingState,
 ) -> Vec<Value> {
+    let not_ready_message = serving.not_ready_message("listener");
     gateway
         .spec
         .get("listeners")
@@ -2229,7 +2317,7 @@ fn gateway_listener_statuses(
             });
             let programmed = resolved_refs
                 && materialized
-                && data_plane_ready
+                && serving.ready
                 && physical_conflict.is_none()
                 && hostname_conflict_winner.is_none();
             let unresolved_reason = if listener_validation_error.is_some() {
@@ -2334,7 +2422,7 @@ fn gateway_listener_statuses(
                     } else if accepted && !materialized {
                         "NoListeners"
                     } else if accepted {
-                        "DataPlaneNotReady"
+                        serving.reason
                     } else {
                         "UnsupportedProtocol"
                     },
@@ -2353,7 +2441,7 @@ fn gateway_listener_statuses(
                     } else if accepted && !materialized {
                         "Ferrum accepted this listener but found no materialized listener"
                     } else if accepted {
-                        "Ferrum accepted this listener, but the serving Ferrum data plane is not ready"
+                        &not_ready_message
                     } else {
                         "Ferrum did not program this listener"
                     },
@@ -2741,6 +2829,7 @@ fn route_status(
     object: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
     result: Result<&crate::config_sources::k8s::K8sTranslation, &K8sTranslateError>,
+    held_namespaces: &BTreeSet<String>,
     managed_parent_refs: &[&Value],
     route_conflicts: &[&GatewayApiRouteConflict],
     route_keys: &[GatewayApiRouteConflictKey],
@@ -2987,6 +3076,27 @@ fn route_status(
         } else {
             accepted_reason
         };
+        let materialized_for_parent = programmed
+            && parent_materialized
+            && !parent_programming_conflicted
+            && !not_allowed_by_listener
+            && !no_matching_parent
+            && !no_matching_listener_hostname;
+        // The translation carries this claim, but the publication gate held
+        // its namespace back, so data planes do not serve the claim as it is
+        // now. `Accepted` stays: the route itself is valid and attached, and
+        // consumers such as DNS controllers withdraw a route that loses it
+        // while its last accepted form still serves.
+        let held_detail = materialized_for_parent
+            .then(|| route_parent_serving_namespace(object, parent_ref, indexes))
+            .filter(|namespace| held_namespaces.contains(*namespace))
+            .map(namespace_held_detail);
+        let held_accepted_message = held_detail
+            .as_ref()
+            .map(|detail| format!("Ferrum accepted this route, but {detail}"));
+        let held_programmed_message = held_detail
+            .as_ref()
+            .map(|detail| format!("Ferrum did not program this route: {detail}"));
         let accepted_message = if conflict_rejects_acceptance {
             conflict_message.as_deref().unwrap_or(&message)
         } else if not_allowed_by_listener {
@@ -2998,16 +3108,13 @@ fn route_status(
         } else if udp_fully_shadowed {
             "Ferrum accepted this route attachment"
         } else {
-            &message
+            held_accepted_message.as_deref().unwrap_or(&message)
         };
-        let programmed_for_parent = programmed
-            && parent_materialized
-            && !parent_programming_conflicted
-            && !not_allowed_by_listener
-            && !no_matching_parent
-            && !no_matching_listener_hostname;
+        let programmed_for_parent = materialized_for_parent && held_detail.is_none();
         let programmed_reason = if programmed_for_parent {
             "Programmed"
+        } else if held_detail.is_some() {
+            NAMESPACE_HELD_REASON
         } else if parent_programming_conflicted {
             "Conflicted"
         } else if not_allowed_by_listener {
@@ -3027,6 +3134,8 @@ fn route_status(
         };
         let programmed_message = if programmed_for_parent {
             "Ferrum programmed this route"
+        } else if let Some(message) = held_programmed_message.as_deref() {
+            message
         } else if parent_programming_conflicted {
             conflict_message.as_deref().unwrap_or(&message)
         } else if not_allowed_by_listener {
@@ -3090,17 +3199,17 @@ fn route_status(
         if object.kind == "UDPRoute" {
             let route_key = K8sResourceKey::from_object(object);
             let posture = match result {
-                Ok(translation) => lookup_route_posture(
+                Ok(translation) if held_detail.is_none() => lookup_route_posture(
                     &translation.udp_amplification_route_postures,
                     &route_key,
                     &parent_ref_key,
                 ),
-                Err(_) => None,
+                _ => None,
             };
-            // Missing posture (translation failure, unmaterialized parent, or
-            // an unaccepted claim) is not FiniteDefault: no proxy was
-            // programmed. Always emit a replacement condition so merge cannot
-            // retain a stale True from a previous reconcile.
+            // Missing posture (translation failure, unmaterialized parent, an
+            // unaccepted claim, or a held namespace) is not FiniteDefault: no
+            // proxy was programmed. Always emit a replacement condition so
+            // merge cannot retain a stale True from a previous reconcile.
             let (protected, reason, message) = match posture {
                 Some(posture) => (
                     posture.condition_status(),
@@ -3144,7 +3253,12 @@ fn route_status(
             .filter(|parent_ref| parent_ref_is_service(parent_ref))
         {
             parents.push(gamma_service_parent_status(
-                object, parent_ref, result, &verdict, indexes,
+                object,
+                parent_ref,
+                result,
+                held_namespaces,
+                &verdict,
+                indexes,
             ));
         }
     }
@@ -3235,6 +3349,27 @@ fn route_slot_ambiguity_message(attachment: &GatewayApiRouteAttachment) -> Strin
         "Ferrum refused this route claim{scope}: another Gateway API listener claims the same \
          hosts, path, and listen port, so both claims fail closed"
     )
+}
+
+/// The namespace whose snapshot carries a route's claim on `parent_ref`: the
+/// parent Gateway's, which for a ListenerSet is the Gateway it extends.
+fn route_parent_serving_namespace<'a>(
+    route: &'a K8sObject,
+    parent_ref: &'a Value,
+    indexes: &'a GatewayApiStatusIndexes<'_>,
+) -> &'a str {
+    if let Some((namespace, name)) = parent_ref_listenerset_target(route, parent_ref) {
+        return indexes
+            .listenersets_by_ns_name
+            .get(&(namespace, name))
+            .and_then(|listenerset| listenerset.spec.pointer("/parentRef/namespace"))
+            .and_then(Value::as_str)
+            .unwrap_or(namespace);
+    }
+    parent_ref_gateway_target(route, parent_ref)
+        .map_or(route.metadata.namespace.as_str(), |(namespace, _)| {
+            namespace
+        })
 }
 
 fn materialized_route_parent_refs_for_route(
@@ -3789,6 +3924,7 @@ fn gamma_service_parent_status(
     object: &K8sObject,
     parent_ref: &Value,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    held_namespaces: &BTreeSet<String>,
     verdict: &GammaRouteVerdict<'_>,
     indexes: &GatewayApiStatusIndexes<'_>,
 ) -> Value {
@@ -3963,6 +4099,21 @@ fn gamma_service_parent_status(
             ),
         },
     };
+    // GAMMA routes serve in the route's own namespace. See `route_status` for
+    // why a held namespace leaves `Accepted` alone.
+    let (programmed, programmed_reason, programmed_message) =
+        if programmed && held_namespaces.contains(&object.metadata.namespace) {
+            (
+                false,
+                NAMESPACE_HELD_REASON.to_string(),
+                format!(
+                    "Ferrum did not program this route: {}",
+                    namespace_held_detail(&object.metadata.namespace)
+                ),
+            )
+        } else {
+            (programmed, programmed_reason, programmed_message)
+        };
     let resolved_refs_message = if resolved_refs {
         "All backendRefs accepted by Ferrum".to_string()
     } else if result.is_ok() {

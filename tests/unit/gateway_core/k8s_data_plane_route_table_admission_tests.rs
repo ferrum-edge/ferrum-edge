@@ -31,9 +31,10 @@
 use std::collections::HashMap;
 
 use ferrum_edge::_test_support::{
-    compare_route_table_admission_against_naive_for_test, with_route_table_admission_stats,
+    compare_route_table_admission_against_naive_for_test,
+    route_table_admission_unresolvable_warnings_for_test, with_route_table_admission_stats,
 };
-use ferrum_edge::config::types::{GatewayConfig, Proxy};
+use ferrum_edge::config::types::{BackendScheme, GatewayConfig, Proxy};
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
     K8sTranslationOptions, translate_k8s_objects, translate_k8s_objects_collecting_skips,
@@ -1440,9 +1441,10 @@ fn incremental_admission_matches_naive_oracle_across_mixed_conflict_shapes() {
             refused_map["VirtualService/team-a/unowned-clash"]
         );
         assert!(
-            refused_map["VirtualService/team-a/tri-c"]
-                .contains("conflict with older routes in that namespace"),
-            "3-way conflict uses fallback message: {}",
+            refused_map["VirtualService/team-a/tri-c"].contains(
+                "conflict on port 6443 with the combined stream routes of several older resources"
+            ),
+            "a conflict no single older resource causes says so: {}",
             refused_map["VirtualService/team-a/tri-c"]
         );
     }
@@ -1640,4 +1642,233 @@ fn two_thousand_distinct_virtual_services_plus_one_duplicate_stays_linear() {
         stats.single_proxy_field_validations <= 4 * total_owners,
         "single-proxy field validations must be O(N) for {total_owners} owners, got {stats:?}"
     );
+}
+
+/// One owner per `(name, proxies)` entry, oldest first.
+fn owned_stream_table(
+    owners: Vec<(String, Vec<Proxy>)>,
+) -> (Vec<(Proxy, Option<K8sResourceKey>)>, Vec<K8sObject>) {
+    let mut table = Vec::new();
+    let mut objects = Vec::new();
+    for (index, (name, proxies)) in owners.into_iter().enumerate() {
+        let object = virtual_service(
+            "team-a",
+            &name,
+            &format!(
+                "2026-01-01T{:02}:{:02}:{:02}Z",
+                index / 3_600,
+                (index / 60) % 60,
+                index % 60
+            ),
+            json!({}),
+        );
+        for proxy in proxies {
+            table.push((proxy, Some(K8sResourceKey::from_object(&object))));
+        }
+        objects.push(object);
+    }
+    (table, objects)
+}
+
+#[test]
+fn a_stream_conflict_names_its_owner_however_many_older_owners_share_the_port() {
+    // 70 older owners each match one source namespace, and the 71st is the
+    // port's catch-all. A second catch-all conflicts with that one alone.
+    let mut owners: Vec<(String, Vec<Proxy>)> = (0..70)
+        .map(|index| {
+            let source = format!("client-{index}");
+            (
+                format!("match-{index:02}"),
+                vec![raw_stream_proxy(
+                    &format!("p-match-{index:02}"),
+                    "team-a",
+                    Some(5432),
+                    false,
+                    &[],
+                    Some(&source),
+                    None,
+                )],
+            )
+        })
+        .collect();
+    for name in ["catch-all-old", "catch-all-new"] {
+        owners.push((
+            name.to_string(),
+            vec![raw_stream_proxy(
+                &format!("p-{name}"),
+                "team-a",
+                Some(5432),
+                false,
+                &[],
+                None,
+                None,
+            )],
+        ));
+    }
+    let (table, objects) = owned_stream_table(owners);
+
+    let report = compare_route_table_admission_against_naive_for_test(
+        &table,
+        &[],
+        &objects,
+        "cluster.local",
+    );
+    assert_eq!(report.incremental_refusals, report.naive_refusals);
+    assert_eq!(report.incremental_refusals.len(), 1, "{report:?}");
+    let (refused, message) = &report.incremental_refusals[0];
+    assert_eq!(refused, "VirtualService/team-a/catch-all-new");
+    assert!(
+        message.contains("the older VirtualService \"team-a\"/\"catch-all-old\""),
+        "refusal names the conflicting owner: {message}"
+    );
+}
+
+#[test]
+fn naming_a_stream_conflict_owner_does_not_scan_the_port() {
+    const DISTINCT: usize = 200;
+    const REFUSED: usize = 10;
+    let sni = |id: String, host: String| {
+        raw_stream_proxy(
+            &id,
+            "team-a",
+            Some(8443),
+            true,
+            &[host.as_str()],
+            None,
+            None,
+        )
+    };
+    let mut owners: Vec<(String, Vec<Proxy>)> = (0..DISTINCT)
+        .map(|index| {
+            (
+                format!("sni-{index:03}"),
+                vec![sni(
+                    format!("p-sni-{index:03}"),
+                    format!("s{index:03}.example.com"),
+                )],
+            )
+        })
+        .collect();
+    // Each duplicate conflicts with one of the youngest distinct owners.
+    for index in 0..REFUSED {
+        let taken = DISTINCT - 1 - index;
+        owners.push((
+            format!("dup-{index:03}"),
+            vec![sni(
+                format!("p-dup-{index:03}"),
+                format!("s{taken:03}.example.com"),
+            )],
+        ));
+    }
+    let (table, objects) = owned_stream_table(owners);
+
+    let (report, stats) = with_route_table_admission_stats(|| {
+        compare_route_table_admission_against_naive_for_test(&table, &[], &objects, "cluster.local")
+    });
+    assert_eq!(report.incremental_refusals, report.naive_refusals);
+    assert_eq!(report.incremental_refusals.len(), REFUSED, "{report:?}");
+    for (index, (_, message)) in report.incremental_refusals.iter().enumerate() {
+        let taken = DISTINCT - 1 - index;
+        assert!(
+            message.contains(&format!("\"sni-{taken:03}\"")),
+            "refusal {index} names its owner: {message}"
+        );
+    }
+    // Every owner on this port has one shape, so each refusal compares the
+    // oldest owner and the one its SNI host hits.
+    assert!(
+        stats.stream_port_conflict_owner_checks <= 2 * REFUSED,
+        "owner checks must not grow with the port: {stats:?}"
+    );
+}
+
+#[test]
+fn stream_admission_matches_the_naive_oracle_over_generated_ports() {
+    // Fixed-seed generator: every run judges the same tables.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let mut next = |bound: usize| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        ((state >> 33) as usize) % bound
+    };
+    const HOSTS: [&[&str]; 6] = [
+        &[],
+        &[],
+        &["a.example.com"],
+        &["b.example.com"],
+        &["*.example.com"],
+        &["*.sub.example.com", "c.example.com"],
+    ];
+    const SOURCES: [Option<&str>; 4] = [None, None, Some("client-a"), Some("client-b")];
+
+    let mut refused = 0usize;
+    for case in 0..400 {
+        // Most owners on a real port share one listener kind. Drawing each
+        // proxy from the port's main kind three times in four keeps enough
+        // tables admissible for conflicts between admitted owners to matter.
+        let main_kind = next(4);
+        let mut owners: Vec<(String, Vec<Proxy>)> = Vec::new();
+        for owner_index in 0..(3 + next(6)) {
+            let proxies = (0..(1 + next(5) / 4))
+                .map(|proxy_index| {
+                    let kind = if next(4) == 0 { next(4) } else { main_kind };
+                    let mut proxy = raw_stream_proxy(
+                        &format!("p-{case}-{owner_index}-{proxy_index}"),
+                        "team-a",
+                        Some(7000),
+                        kind == 0,
+                        HOSTS[next(HOSTS.len())],
+                        if kind == 0 {
+                            None
+                        } else {
+                            SOURCES[next(SOURCES.len())]
+                        },
+                        (next(8) == 0).then_some(true),
+                    );
+                    proxy.frontend_tls = kind == 2;
+                    if kind == 3 {
+                        proxy.backend_scheme = Some(BackendScheme::Tcps);
+                    }
+                    proxy
+                })
+                .collect();
+            owners.push((format!("owner-{owner_index}"), proxies));
+        }
+        let (mut table, objects) = owned_stream_table(owners);
+        if next(3) == 0 {
+            // A proxy no route object owns is judged before every owner.
+            table[0].1 = None;
+        }
+
+        let report = compare_route_table_admission_against_naive_for_test(
+            &table,
+            &[],
+            &objects,
+            "cluster.local",
+        );
+        assert_eq!(
+            report.incremental_refusals, report.naive_refusals,
+            "case {case} refuses the same owners for the same reasons"
+        );
+        assert_eq!(
+            report.incremental_unresolvable, report.naive_unresolvable,
+            "case {case} leaves the same namespaces unresolved"
+        );
+        refused += report.incremental_refusals.len();
+    }
+    assert!(refused > 100, "the generator must produce conflicts");
+}
+
+#[test]
+fn a_rejected_admitted_table_is_not_blamed_on_unowned_routes() {
+    let (unowned, rejected) = route_table_admission_unresolvable_warnings_for_test(
+        "team-a",
+        "Duplicate listen_port \"7000\"",
+    );
+    assert!(unowned.contains("that no route object owns"), "{unowned}");
+    assert!(!rejected.contains("no route object owns"), "{rejected}");
+    for detail in ["\"team-a\"", "Duplicate listen_port", "controller defect"] {
+        assert!(rejected.contains(detail), "{rejected}");
+    }
 }

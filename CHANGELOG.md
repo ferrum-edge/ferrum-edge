@@ -39,6 +39,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Kubernetes status and refusal messages say what the controller did not
+  apply (#8102).** When the controller keeps a namespace on its last accepted
+  Kubernetes configuration, the routes, Gateways, listeners and ListenerSets
+  served from it now report `Programmed=False` / `NamespaceHeld`, and
+  VirtualServices report `FerrumAccepted=False` / `NamespaceHeld`; they used
+  to report a change no data plane had applied as programmed. A route refused
+  over a shared stream port names the older resource it conflicts with however
+  many share that port, without rescanning them, and a conflict that only
+  several older resources cause together names the port. An internal mismatch
+  between route admission and the data plane's checks logs its own warning
+  instead of blaming routes no object owns. A change to a plugin `config`
+  field named `created_at`, `updated_at` or `loaded_at` is now published; it
+  was mistaken for record metadata and ignored. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
