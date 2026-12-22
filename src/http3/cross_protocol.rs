@@ -10993,6 +10993,12 @@ where
                     grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
                     GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
                 ),
+                // Raised only by a dispatch whose transport reads the client
+                // body itself; this bridge's reader does, and keeps its own
+                // record. Listed for exhaustiveness.
+                grpc_proxy::GrpcProxyError::ClientUploadFailed { disconnected } => {
+                    grpc_proxy::client_upload_failure_terminal(*disconnected)
+                }
                 grpc_proxy::GrpcProxyError::BackendTimeout { .. } => (
                     grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
                     "Backend deadline exceeded",
@@ -11977,6 +11983,11 @@ pub(crate) async fn dispatch_grpc_streaming(
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
                         GATEWAY_DEADLINE_EXCEEDED_MESSAGE,
                     ),
+                    // Raised only by a dispatch whose transport reads the
+                    // client body itself. Listed for exhaustiveness.
+                    grpc_proxy::GrpcProxyError::ClientUploadFailed { disconnected } => {
+                        grpc_proxy::client_upload_failure_terminal(*disconnected)
+                    }
                     grpc_proxy::GrpcProxyError::BackendTimeout { .. } => (
                         grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
                         "Backend deadline exceeded",

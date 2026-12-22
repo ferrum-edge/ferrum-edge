@@ -683,6 +683,9 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
         // head (GHSA-xcg4-wj3x-gjj2): never retried and backend-health neutral,
         // the same class the H1/H2 authorization placeholder carries.
         GrpcProxyError::AuthorizationExpired { .. } => ErrorClass::ClientDisconnect,
+        // The client's own request stream failed and hyper reset the backend
+        // stream because of it: never retried, and backend-health neutral.
+        GrpcProxyError::ClientUploadFailed { .. } => ErrorClass::ClientDisconnect,
         GrpcProxyError::BackendUnavailable {
             kind,
             message,
