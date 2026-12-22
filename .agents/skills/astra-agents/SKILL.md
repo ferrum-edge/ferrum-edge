@@ -70,6 +70,23 @@ worker in the orchestrator's checkout or another worker's worktree.
 Include the absolute worktree path, branch, base branch, and current head SHA in every prompt.
 Do not discard unexplained changes in an existing worktree; reconstruct and preserve valid work.
 
+### Keep worktree configuration out
+
+The launcher passes `--ignore-user-config` and `--ignore-rules`. Codex applies a trust decision
+saved for the main checkout to its linked worktrees too; without the saved decision, `.codex/`
+configuration, hooks, MCP servers and rules from the worktree stay off. The operator's `config.toml`
+is skipped as well, so workers get no custom provider or MCP server from it; sign-in still works.
+The bundled brief tells the worker which files to read, so keep that step in every prompt.
+
+The launcher also compares the worktree with the commit where it left `origin/main` and exits 2 when
+the worktree adds or changes a file an agent CLI can load at startup: anything under `.agent/`,
+`.agents/`, `.claude/` (except `.claude/rules/**/*.md`), `.codex/`, `.gemini/`, `.muse/` or
+`.opencode/`, or a root `.mcp.json`, `opencode.json` or `opencode.jsonc`. Fetch `origin` first so
+that the comparison is current, and run the launcher from your own checkout, never from the worker's
+worktree. When it refuses, read the listed files. Pass `--allow-agent-config-changes` only for a
+branch you wrote yourself or have fully reviewed, such as your own change to these skills. The flag
+skips only this comparison.
+
 ## Select effort deliberately
 
 - `low`: use for simple, mechanical work with minimal reasoning needs.
