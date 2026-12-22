@@ -590,10 +590,10 @@ pub(crate) const ROUTE_CONFIGURATION_REFUSED_REASON: &str = "RouteConfigurationR
 /// Why requests of a route are refused although it was translated. Like
 /// [`namespace_held_detail`], it leaves the failed check to the log: the
 /// configuration can combine rules of several routes.
-pub(crate) const ROUTE_CONFIGURATION_REFUSED_DETAIL: &str =
-    "requests for at least one of its hosts and paths are answered with 500, because the \
-     configuration generated for them, from this route and any other route that shares them, \
-     failed a data-plane check; the controller log names the check";
+pub(crate) const ROUTE_CONFIGURATION_REFUSED_DETAIL: &str = "requests for at least one of \
+     its hosts and paths are answered with 500, because the configuration generated for them, \
+     from this route and any other route that shares them, failed a data-plane check; the \
+     controller log names the check";
 
 /// Whether data planes serve what a Gateway or ListenerSet currently declares,
 /// and the `Programmed=False` reason when they do not.
