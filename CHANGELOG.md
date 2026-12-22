@@ -976,6 +976,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
   values keep their character limits. No limit changed.
 
+- **API spec import: a server URL is bounded after its variables are
+  substituted.** `x-ferrum-validate` and `x-ferrum-mcp` replaced each
+  `{variable}` of a server URL with its default without a length limit. A server
+  URL (or Swagger `basePath`) over 2,048 bytes, before or after substitution, is
+  now refused with `400 MalformedExtension`, and all server URLs of a document
+  count against the expansion limit `$ref` resolution uses. Import errors quote
+  at most 256 bytes of a document location.
 - **Mesh config re-applies no longer warn about Ferrum-generated proxies
   (#7770).** The generated plaintext mesh proxies (`__mesh-inbound-…`,
   `__mesh-outbound-…`, east-west passthrough and the HBONE/TCP/UDP relays) set
