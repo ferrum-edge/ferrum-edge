@@ -659,6 +659,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Node-agent logs name the pod and node again.** Pod UIDs, names, namespaces and IPs, the node name, and the NodeWaypoint ingress-redirect interface were all logged as `<redacted scalar>`, so audit events such as "Pod enrolled for eBPF capture" identified nothing. They are now logged as is when they have Kubernetes identifier shape (DNS-1123 subdomain, IP address, or a Linux interface name). Any other value, and every configuration value, path, port and provider error, stays withheld. (#7819)
 
+- **`a2a_gateway` decides gRPC method policy on the method the backend
+  executes.** The method is read from the last two path segments, so a listen
+  prefix no longer keeps a gRPC call out of `policy` or Agent Card rewriting,
+  and the policy is decided again on the backend path after stripping, route
+  rewrites and `backend_path`. See `docs/upgrade_guide.md`.
+
 - **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
   validation are refused instead of served without it.** Ferrum does not
   implement Gateway-level frontend client certificate validation. A Gateway
@@ -1285,6 +1291,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too: the SPIFFE peer verifier needs a root for every trust domain, so such
   a bundle froze X.509 trust updates.
 
+- **NodeWaypoint matches captured connections per network namespace only.** The
+  eBPF bridge that carries a captured connection's original destination and
+  source pod from its connect side to its accept side now uses the network
+  namespace in every lookup. It also kept a second key without the namespace, so
+  two pods on one node that used the same source port could be matched to each
+  other's record, and the connection was then refused or handled without its
+  recorded destination. Applies to IPv4 and IPv6. The accept side now also
+  ignores sockets that were not accepted on the outbound capture port. The docs
+  now state that the NodeWaypoint topology needs Linux 5.15 or later, which the
+  bridge already required. See `docs/node_agent.md`.
+
 - **A mesh DestinationRule `portLevelSettings` entry for a port the Service does
   not declare now logs the documented warning (#7763).** Every mesh outbound
   upstream is per port, so any `portLevelSettings` key other than an upstream's
@@ -1361,6 +1378,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (which admits no destination) are unchanged. See
   [ServiceWaypoint bindings without a class](docs/upgrade_guide.md#servicewaypoint-bindings-without-a-class-refuse-enforcing-gatewayclass-policies)
   for how to find and fix affected waypoints before upgrading.
+
+- **HBONE admission fence: tunnels that expire one by one no longer cost a full registry walk
+  and an `info` line each (#8090).** Every authenticated inbound HBONE tunnel has its own
+  deadline (the peer SVID's expiry or `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`), and
+  the fence woke at each exact deadline, walked all live tunnels twice and logged
+  `HBONE admission fence sweep revoked live tunnels` for each one. It now wakes on a 500 ms
+  tick, so all deadlines in one tick share a single walk: a tunnel ends at most 500 ms after its
+  deadline and never before it. A pass that only ended tunnels at their deadline logs at `debug`;
+  revocations caused by a policy, trust or configuration change keep their `info` line, and
+  `ferrum_mesh_hbone_tunnel_revocations_total` still counts every one by `reason`.
 
 - **Mesh: a Sidecar `ingress[]` listener now accepts mesh callers that name
   the Service port (#7813).** `ingress[].port.number` is the workload
@@ -1635,6 +1662,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   still skipped, and a host or port left with no usable
   endpoint is now skipped with a WARN naming the ServiceEntry.
 
+- **`waf` body rules match XML text as the parser joins it.** Request bodies
+  are also scanned with comments and processing instructions removed and CDATA
+  sections replaced by their content, so a rule matches a value that the
+  document writes in several pieces. A document that uses these constructs can
+  now hit rules it did not hit before. See "Decode / normalization" in
+  `docs/waf.md`.
+
 - **Keep HTTP/3 backend connections alive while a request waits** (#7856). Backend QUIC connections now send keep-alive PINGs every `min(FERRUM_HTTP3_IDLE_TIMEOUT / 3, 5 s)`, so a backend that takes longer than the QUIC idle timeout to send its response head, or a streamed body (SSE) that goes quiet that long, is bounded by `backend_read_timeout_ms` instead of failing with a 504 after 30 s. Unused pooled backend connections are now retired by `FERRUM_HTTP3_POOL_IDLE_TIMEOUT_SECONDS` rather than the QUIC idle timer.
 
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same
@@ -1714,6 +1748,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   decorators (such as CORS headers) for gRPC-Web clients and running
   `response_committed` observers (releasing pre-wire `request_deduplication`
   in-flight ownership on the two pre-wire refusals).
+
+- **A namespace held on its last accepted Kubernetes resources follows the
+  current `ReferenceGrant`s.** The control plane keeps a namespace's last
+  accepted resources while a data plane would refuse its new view. It now
+  checks the cross-namespace references in those resources against the current
+  grants, as it does for every new translation, and withdraws the ones no grant
+  permits any more. A withdrawn Gateway API or mesh-bound VirtualService
+  backend is not dialed, and an HTTP or gRPC request left without a backend
+  gets the same `500` as a `backendRef` without a grant. A TLS listener with a
+  withdrawn `certificateRef` does not serve its certificate set. A UDP response
+  amplification limit that a policy in another namespace raised returns to the
+  default. References a grant still permits keep serving.
 
 - **`mesh_route_dispatch` redirects omit a scheme-default port written into
   `authority` (#7735).** With neither `port` nor `derive_port` set, the
@@ -1905,6 +1951,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
+
+- **Concurrent xDS streams of one node no longer take over each other's
+  capabilities, identity, or acknowledgements (#8088).** The control plane kept
+  the capabilities, workload identity, waypoint name, cached snapshot, and
+  nonces of an ADS stream per node, so when an old and a new data plane shared a
+  `Node.id` during a rollout, or a reconnect overlapped its predecessor, the
+  stream that spoke last decided what both were served: one of them received a
+  slice for capabilities, or a workload or waypoint, it had not declared, and
+  its ACKs could be ignored as stale. All of this now belongs to the stream.
+  Streams of one node that declare the same metadata still share one cached
+  snapshot.
 
 - **Advertise the public HTTP/3 port in `Alt-Svc` (#7611).** The new
   `FERRUM_HTTP3_ADVERTISED_PORT` (default `0`, the QUIC bind port) sets the port

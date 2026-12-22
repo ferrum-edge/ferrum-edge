@@ -289,6 +289,15 @@ matching request and response bodies, the WAF also scans **decoded variants**:
   and after the round before it: the last round turns every `+` into a space,
   so a double-encoded `%252B` is scanned both as `+` (an application that
   decodes twice) and as a space
+- the text an XML parser joins, for request bodies: comments and processing
+  instructions are removed and each CDATA section is replaced by its content,
+  so a value written in several pieces is matched as the one value the
+  application receives. The join is taken from the body, from each UTF-16 /
+  UTF-32 reading and from each decoded variant, and is decoded in turn, so a
+  character reference next to a CDATA section is resolved too. Element tags stay
+  in place: text on either side of a child element is not joined. A body that
+  holds none of these constructs is not scanned again. The pass does not depend
+  on `Content-Type` and does not require the document to be well formed
 
 So a `<script>` written as `\u003cscript\u003e`, `&lt;script&gt;`,
 `%3Cscript%3E`, or `%u003cscript%u003e` in a body is still caught by the
