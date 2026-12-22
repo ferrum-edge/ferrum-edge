@@ -1091,8 +1091,9 @@ Route admission is strict and fail closed (required `spec.rules` and
 `rules[].backendRefs` arrays with at least one entry each, required numeric
 `backendRefs[].port` on every entry, core `Service` backends only,
 `ReferenceGrant` for cross-namespace backends, no cross-namespace `parentRefs`,
-at most one *supported* rule per `UDPRoute`, same-listener UDPRoute ownership
-by oldest `creationTimestamp` then `{namespace}/{name}`, and no listener at all
+at most one *supported* rule per `UDPRoute`, ownership of each listen port by
+the oldest UDPRoute (`creationTimestamp`, then `{namespace}/{name}`) whichever
+listener of the serving namespace declares it, and no listener at all
 for a declared Gateway parent that matches nothing or lost every claimed
 listener). Every `UDPRoute` requires a concrete attached Gateway UDP listener:
 a route with no `parentRefs`, or whose `parentRefs` name only non-Gateway
@@ -1105,7 +1106,7 @@ backend-port fallback remains only for genuinely parentless
 non-Gateway parent (including a GAMMA `Service` parent) also opens nothing:
 Ferrum implements no such L4 parent, and treating the declaration as absent
 would create the same unannounced listener.
-Same-listener ownership suppresses **effective traffic** only: both
+Port ownership suppresses **effective traffic** only: both
 otherwise-valid `UDPRoute`s stay `Accepted=True` (attached), the oldest alone
 is `Programmed`/effective, the shadowed newer route reports
 `Programmed=False` with conflict evidence, and listener `attachedRoutes`

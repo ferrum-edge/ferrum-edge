@@ -452,7 +452,8 @@ path in the same namespace: the older route (oldest `creationTimestamp`, then
 reported `Conflicted=True` for that claim only. A route that served a
 hostnamed port alone in 1.1.1 can therefore lose that path to an older
 hostless route on the same Gateway, and a GRPCRoute on such a listener can
-lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule), as
+long as that HTTPRoute still serves something on the listener (#8091). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
@@ -738,8 +739,12 @@ routes a data plane would refuse, instead of publishing them:
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
   port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
   TLSRoute on one port (a refused route reports `Accepted=False`).
-- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
-  but opens nothing there: `Programmed=False` / `Conflicted`.
+- Of two TCPRoutes on one listen port of a serving namespace, the newer one
+  stays attached but opens nothing there: `Programmed=False` / `Conflicted`.
+  This applies to one TCP Gateway listener and to listeners of two Gateways that
+  declare the same port, and the newer route's listeners on other ports keep
+  serving (#8085). Two UDPRoutes on one Gateway listener were already
+  arbitrated this way; two on one port of different Gateways now are too.
 - A TCPRoute with more than one rule on a Gateway listener is refused with
   `Accepted=False` / `UnsupportedValue`.
 
@@ -796,7 +801,11 @@ validation:
   refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
   GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
-  those ports.
+  those ports. A refused route no longer keeps other routes off a host and
+  path, so refusing one can uncover another. The controller follows that for
+  five rounds in one reconcile. In the fifth it decides everything that is
+  left: claims that conflicted with a route refused there stay withdrawn, with
+  `Conflicted=True`, until the refused route is fixed or removed.
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

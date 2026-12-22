@@ -49,6 +49,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   namespace rule. The chart's messages and docs no longer say `extraEnv` can set
   `FERRUM_NAMESPACE`; the chart has always refused that. See the
   [upgrade guide](docs/upgrade_guide.md).
+- **Gateway API route conflicts are settled together, and withdraw only what
+  collides (#8091, #8085, #8103).** An HTTPRoute that lost all of its claims on
+  a listener to an older route no longer keeps a GRPCRoute off that listener,
+  and the reverse: cross-kind, identical-match and host-overlap losses are now
+  resolved in one pass over the routes, oldest first, instead of one rule after
+  the other. Two TCPRoutes, or two UDPRoutes, on one listen port of a serving
+  namespace are arbitrated on that port even when different Gateways declare it,
+  so the newer route reports `Conflicted` for that port and keeps serving its
+  other listeners instead of being refused as a whole. When routes are refused
+  because their merged `mesh_route_dispatch` configuration exceeds 1 MiB, a
+  refusal that changes a sibling listener on the same port is now taken into
+  account before any newer route is refused, and these refusals add at most five
+  translations of the snapshot to one reconcile, however many routes there are.
+  Gateway API routes that cannot be translated at all are now collected in a
+  single pass. See the [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
