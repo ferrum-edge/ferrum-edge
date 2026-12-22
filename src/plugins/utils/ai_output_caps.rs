@@ -9,6 +9,11 @@
 //! the model stops when `num_predict` is zero or negative, and llama.cpp does so
 //! for a negative `n_predict`. Such a value is present, but it is not a cap:
 //! [`OutputCap::NoLimit`] is above every limit, and it reserves nothing.
+//!
+//! Ollama also serves OpenAI-compatible endpoints, which copy the OpenAI caps
+//! into `num_predict`. There a `max_tokens` of zero means "no limit" too, while
+//! other backends refuse it or generate nothing. So the reader has to say which
+//! [`CapBackend`] will get the request.
 
 use serde_json::{Map, Value};
 use std::fmt;
@@ -26,6 +31,17 @@ pub struct OutputCapField {
     label: &'static str,
     /// The highest number the backend reads as "no limit", if it has one.
     no_limit_up_to: Option<i32>,
+    /// The same for a backend that is known to be Ollama.
+    ollama_no_limit_up_to: Option<i32>,
+}
+
+/// What is known about the backend that will read a request's caps.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CapBackend {
+    /// Any backend that reads the field.
+    Any,
+    /// Ollama, on its native or its OpenAI-compatible API.
+    Ollama,
 }
 
 /// Every output-token cap of the supported request shapes. Only these exact
@@ -34,9 +50,9 @@ pub struct OutputCapField {
 /// of every field, so each Gemini path is listed in all four spellings.
 pub const OUTPUT_CAP_FIELDS: &[OutputCapField] = &[
     // OpenAI Chat Completions and legacy completions, Anthropic, Cohere, Mistral.
-    OutputCapField::top_level("max_tokens"),
-    OutputCapField::top_level("max_output_tokens"),
-    OutputCapField::top_level("max_completion_tokens"),
+    OutputCapField::top_level("max_tokens").ollama_no_limit_up_to(0),
+    OutputCapField::top_level("max_output_tokens").ollama_no_limit_up_to(0),
+    OutputCapField::top_level("max_completion_tokens").ollama_no_limit_up_to(0),
     // Text Generation Inference.
     OutputCapField::top_level("max_new_tokens"),
     // Anthropic text completions.
@@ -138,6 +154,7 @@ impl OutputCapField {
             field,
             label: field,
             no_limit_up_to: None,
+            ollama_no_limit_up_to: None,
         }
     }
 
@@ -147,6 +164,7 @@ impl OutputCapField {
             field,
             label,
             no_limit_up_to: None,
+            ollama_no_limit_up_to: None,
         }
     }
 
@@ -154,6 +172,21 @@ impl OutputCapField {
         Self {
             no_limit_up_to: Some(highest),
             ..self
+        }
+    }
+
+    const fn ollama_no_limit_up_to(self, highest: i32) -> Self {
+        Self {
+            ollama_no_limit_up_to: Some(highest),
+            ..self
+        }
+    }
+
+    /// The highest number that `backend` reads as "no limit" in this field.
+    fn highest_no_limit(&self, backend: CapBackend) -> Option<i32> {
+        match backend {
+            CapBackend::Any => self.no_limit_up_to,
+            CapBackend::Ollama => self.ollama_no_limit_up_to.or(self.no_limit_up_to),
         }
     }
 
@@ -167,17 +200,21 @@ impl OutputCapField {
 
     /// The cap `request` carries in this field. `Err` is the field's path when
     /// the value is neither a non-negative integer nor a "no limit" number.
-    pub fn read(&self, request: &Value) -> Result<OutputCap, &'static str> {
+    pub fn read(&self, request: &Value, backend: CapBackend) -> Result<OutputCap, &'static str> {
         let holder = match self.container {
             Some(container) => request.get(container),
             None => Some(request),
         };
-        self.parse(holder.and_then(|holder| holder.get(self.field)))
+        self.parse(holder.and_then(|holder| holder.get(self.field)), backend)
     }
 
     /// [`Self::read`] for a value that was already looked up.
-    pub fn parse(&self, value: Option<&Value>) -> Result<OutputCap, &'static str> {
-        if let Some(highest) = self.no_limit_up_to
+    pub fn parse(
+        &self,
+        value: Option<&Value>,
+        backend: CapBackend,
+    ) -> Result<OutputCap, &'static str> {
+        if let Some(highest) = self.highest_no_limit(backend)
             && value
                 .and_then(numeric_value)
                 .is_some_and(|number| number <= f64::from(highest))
@@ -191,10 +228,10 @@ impl OutputCapField {
         }
     }
 
-    /// Whether the backend reads `tokens` in this field as a cap, and not as
-    /// "no limit".
-    pub fn can_express(&self, tokens: u64) -> bool {
-        self.no_limit_up_to
+    /// Whether `backend` reads `tokens` in this field as a cap, and not as "no
+    /// limit".
+    pub fn can_express(&self, tokens: u64, backend: CapBackend) -> bool {
+        self.highest_no_limit(backend)
             .is_none_or(|highest| i128::from(tokens) > i128::from(highest))
     }
 
@@ -225,11 +262,11 @@ fn numeric_value(value: &Value) -> Option<f64> {
 
 /// The largest cap the request carries in any field. `Err` is the path of the
 /// first field whose value cannot be read as a cap.
-pub fn largest_output_cap(request: &Value) -> Result<OutputCap, &'static str> {
+pub fn largest_output_cap(request: &Value, backend: CapBackend) -> Result<OutputCap, &'static str> {
     OUTPUT_CAP_FIELDS
         .iter()
         .try_fold(OutputCap::Unset, |largest, field| {
-            field.read(request).map(|cap| largest.max(cap))
+            field.read(request, backend).map(|cap| largest.max(cap))
         })
 }
 
@@ -238,7 +275,7 @@ pub fn largest_output_cap(request: &Value) -> Result<OutputCap, &'static str> {
 pub fn requested_output_tokens(request: &Value) -> u64 {
     OUTPUT_CAP_FIELDS
         .iter()
-        .filter_map(|field| match field.read(request) {
+        .filter_map(|field| match field.read(request, CapBackend::Any) {
             Ok(OutputCap::Tokens(tokens)) => Some(tokens),
             _ => None,
         })
@@ -249,10 +286,11 @@ pub fn requested_output_tokens(request: &Value) -> u64 {
 /// Lower every cap above `limit` to it, "no limit" included. A field that
 /// cannot express `limit` keeps its value, so that a zero limit never turns
 /// into "no limit". Returns whether the request changed.
-pub fn clamp_output_caps(request: &mut Value, limit: u64) -> bool {
+pub fn clamp_output_caps(request: &mut Value, limit: u64, backend: CapBackend) -> bool {
     let mut modified = false;
     for field in OUTPUT_CAP_FIELDS {
-        if field.can_express(limit) && matches!(field.read(request), Ok(cap) if cap.exceeds(limit))
+        if field.can_express(limit, backend)
+            && matches!(field.read(request, backend), Ok(cap) if cap.exceeds(limit))
         {
             modified |= field.write(request, limit);
         }
@@ -262,10 +300,12 @@ pub fn clamp_output_caps(request: &mut Value, limit: u64) -> bool {
 
 /// Replace every "no limit" with `tokens` where the field can express it.
 /// Returns whether the request changed.
-pub fn replace_no_limit(request: &mut Value, tokens: u64) -> bool {
+pub fn replace_no_limit(request: &mut Value, tokens: u64, backend: CapBackend) -> bool {
     let mut modified = false;
     for field in OUTPUT_CAP_FIELDS {
-        if field.can_express(tokens) && field.read(request) == Ok(OutputCap::NoLimit) {
+        if field.can_express(tokens, backend)
+            && field.read(request, backend) == Ok(OutputCap::NoLimit)
+        {
             modified |= field.write(request, tokens);
         }
     }

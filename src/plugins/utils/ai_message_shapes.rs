@@ -14,6 +14,8 @@
 //!   or embedding request, whose parts are such blocks.
 //! * [`visit_rag_document`] and [`visit_cohere_tools`] — Cohere's `documents[]`
 //!   entries and v1 tool exchange.
+//! * [`visit_prompt_side_texts`] — the text a completion request carries beside
+//!   its `prompt`: around the insertion point, or as the prompt template.
 //!
 //! What a plugin does with the text stays with the plugin. Every reader has a
 //! rewriting twin (`rewrite_*`) that visits the same strings in the same order,
@@ -1203,6 +1205,137 @@ pub fn rewrite_rag_document(document: &mut Value, rewrite: &mut dyn FnMut(&mut S
     for (name, value) in object.iter_mut() {
         if !hidden.contains(name) {
             rewrite_json_strings(value, rewrite);
+        }
+    }
+}
+
+// ── Text beside the prompt ───────────────────────────────────────────────
+
+/// What a text beside the prompt is to the model.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PromptSideText {
+    /// Text around the insertion point of a completion.
+    Insertion,
+    /// A template that replaces the model's own, and with it the instructions
+    /// that the model's own one holds.
+    Template,
+}
+
+/// A request member that holds text beside the prompt.
+struct PromptSideMember {
+    name: &'static str,
+    kind: PromptSideText,
+    /// The name is an ordinary word in unrelated JSON. It counts only as a text
+    /// in a request that also names a `prompt` or a `model`. Every API that
+    /// reads the member requires one of the two.
+    ordinary_word: bool,
+}
+
+const PROMPT_SIDE_MEMBERS: &[PromptSideMember] = &[
+    // OpenAI legacy completions, Ollama `/api/generate`, Mistral
+    // fill-in-the-middle.
+    PromptSideMember {
+        name: "suffix",
+        kind: PromptSideText::Insertion,
+        ordinary_word: true,
+    },
+    // llama.cpp `/infill`, where the prompt is optional.
+    PromptSideMember {
+        name: "input_prefix",
+        kind: PromptSideText::Insertion,
+        ordinary_word: false,
+    },
+    PromptSideMember {
+        name: "input_suffix",
+        kind: PromptSideText::Insertion,
+        ordinary_word: false,
+    },
+    // `[{"filename", "text"}]`; the model reads both.
+    PromptSideMember {
+        name: "input_extra",
+        kind: PromptSideText::Insertion,
+        ordinary_word: false,
+    },
+    // Ollama `/api/generate`.
+    PromptSideMember {
+        name: "template",
+        kind: PromptSideText::Template,
+        ordinary_word: true,
+    },
+    // vLLM chat completions.
+    PromptSideMember {
+        name: "chat_template",
+        kind: PromptSideText::Template,
+        ordinary_word: false,
+    },
+];
+
+impl PromptSideMember {
+    /// The member's value, when it counts in `request`.
+    fn value<'a>(&self, request: &'a Value) -> Option<&'a Value> {
+        let value = request.get(self.name).filter(|value| !value.is_null())?;
+        let counts = !self.ordinary_word
+            || (value.as_str().is_some_and(|text| !text.trim().is_empty())
+                && (request.get("prompt").is_some() || request.get("model").is_some()));
+        counts.then_some(value)
+    }
+}
+
+/// Whether a request carries text beside its prompt. Some of these requests
+/// have no `prompt` member at all.
+pub fn has_prompt_side_text(request: &Value) -> bool {
+    PROMPT_SIDE_MEMBERS
+        .iter()
+        .any(|member| member.value(request).is_some())
+}
+
+/// Visit every string that a request carries beside its prompt.
+pub fn visit_prompt_side_texts<'a>(
+    request: &'a Value,
+    visit: &mut dyn FnMut(PromptSideText, &TextPath<'_>, &'a str),
+) {
+    let root = TextPath::ROOT;
+    for member in PROMPT_SIDE_MEMBERS {
+        if let Some(value) = member.value(request) {
+            visit_strings_with_path(value, &root.member(member.name), &mut |path, text| {
+                visit(member.kind, path, text);
+            });
+        }
+    }
+}
+
+fn visit_strings_with_path<'a>(
+    value: &'a Value,
+    path: &TextPath<'_>,
+    visit: &mut dyn FnMut(&TextPath<'_>, &'a str),
+) {
+    match value {
+        Value::String(text) => visit(path, text),
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                visit_strings_with_path(item, &path.index(index), visit);
+            }
+        }
+        Value::Object(object) => {
+            for (name, member) in object {
+                visit_strings_with_path(member, &path.member(name), visit);
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Rewriting twin of [`visit_prompt_side_texts`].
+pub fn rewrite_prompt_side_texts(
+    request: &mut Value,
+    rewrite: &mut dyn FnMut(PromptSideText, &mut String),
+) {
+    for member in PROMPT_SIDE_MEMBERS {
+        if member.value(request).is_none() {
+            continue;
+        }
+        if let Some(value) = request.get_mut(member.name) {
+            rewrite_json_strings(value, &mut |text| rewrite(member.kind, text));
         }
     }
 }

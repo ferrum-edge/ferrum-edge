@@ -40065,6 +40065,8 @@ components:
                   - "$.documents[*].text"
                   - "$.retrieved_context[*].content"
                   - "$.tool_results[*].content"
+                  - "$.suffix"
+                  - "$.template"
                   - "$.system"
                   - "$.contents[*].parts[*].text"
                   - "$.systemInstruction.parts[*].text"
@@ -40093,6 +40095,8 @@ components:
                 - "$.documents[*].text"
                 - "$.retrieved_context[*].content"
                 - "$.tool_results[*].content"
+                - "$.suffix"
+                - "$.template"
                 - "$.system"
                 - "$.contents[*].parts[*].text"
                 - "$.systemInstruction.parts[*].text"
@@ -40776,7 +40780,8 @@ components:
             (negative, fractional, boolean, unparseable string, ...) is rejected
             with HTTP 400 in both reject and clamp modes. A value the backend
             reads as "no limit" (zero or negative Ollama `options.num_predict`,
-            negative llama.cpp `n_predict`) is above every limit. Unsigned
+            negative llama.cpp `n_predict`, and a zero or negative OpenAI cap
+            in a request known to go to Ollama) is above every limit. Unsigned
             64-bit integer; `0` is accepted and refuses any request that asks
             for a positive number of tokens. When `default_max_tokens` is also set it
             must not exceed this value — a construction-time relationship JSON
@@ -40791,7 +40796,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). A body that matches several provider shapes receives the native cap of each. An Ollama request (an options object, or a path that ends in /api/chat or /api/generate) receives options.num_predict beside the top-level cap. A value the backend reads as "no limit" (zero or negative options.num_predict, negative n_predict) is replaced like an absent cap. With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens, and with ollama options.num_predict (created when absent), and no top-level cap
+          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). A body that matches several provider shapes receives the native cap of each. An Ollama request (an options object, or a path that ends in /api/chat or /api/generate) receives options.num_predict beside the top-level cap. A value the backend reads as "no limit" (zero or negative options.num_predict, negative n_predict, a zero or negative top-level cap in an Ollama request) is replaced like an absent cap. With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens (created when absent) and no top-level cap; with ollama every body receives options.num_predict and the top-level cap
         max_choices:
           type: integer
           format: uint64
@@ -40811,7 +40816,7 @@ components:
           type: string
           enum: [chat_completions, responses, provider_native, bedrock_converse, ollama, auto]
           default: auto
-          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent). ollama admits the bodies of Ollama's native /api/chat and /api/generate and binds the injection to options.num_predict in the same way
+          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent). ollama admits the chat and completion bodies of Ollama's native and OpenAI-compatible APIs, binds the injection to options.num_predict and the top-level cap, and reads a zero or negative cap in either field as "no limit"
         strict_schema:
           type: boolean
           default: false
@@ -40851,7 +40856,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content and guardContent text, tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response tool results, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
+          description: Maximum total prompt characters (Unicode scalar values; `0` is accepted and refuses any request carrying counted text) across prompt/input/system fields, the text beside a completion prompt (suffix, template, chat_template, input_prefix, input_suffix, input_extra[]), message text, text multimodal parts, Bedrock Converse messages[].content[].toolResult content and guardContent text, tools (including Bedrock Converse toolConfig.tools[]), tool arguments (including Bedrock Converse messages[].content[].toolUse.input) and Gemini contents[].parts[].functionResponse.response tool results, document/RAG fields (including Anthropic text document source.data and every eligible member value of a Cohere documents[] map, minus its id and _excludes-named members), Google Vertex legacy predict instances[].prompt, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation
         temperature_range:
           type: array
           items:
@@ -40863,7 +40868,7 @@ components:
         block_system_prompts:
           type: boolean
           default: false
-          description: Reject system/developer prompt fields and roles, including Responses instructions, provider-native top-level system fields, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation (a de-facto system instruction the backend applies)
+          description: Reject system/developer prompt fields and roles, including Responses instructions, provider-native top-level system fields, and Azure "On Your Data" data_sources[]/dataSources[].parameters.role_information/roleInformation (a de-facto system instruction the backend applies), and a prompt template that replaces the model's own (Ollama template, vLLM chat_template)
         system_prompt_aliases:
           type: array
           items:

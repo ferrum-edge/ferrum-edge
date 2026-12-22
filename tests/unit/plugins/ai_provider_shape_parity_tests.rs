@@ -27,7 +27,8 @@
 //! siblings followed. Attached documents, search results, structured tool
 //! results, replayed tool items, and batch envelopes are now described once in
 //! `plugins::utils::ai_message_shapes`, which all three read; their rows are in
-//! [`context_shapes`].
+//! [`context_shapes`]. So is the text a completion request carries beside its
+//! prompt.
 //!
 //! Out of scope here: `ai_tool_governor` (governs tool-call and tool-definition
 //! shapes, not prompt text — its provider parity is covered by its own tests
@@ -424,6 +425,51 @@ fn context_shapes() -> Vec<ProviderShape> {
                     "outcome": {"type": "exit", "exit_code": 0}
                 }]
             })),
+        ),
+        // Text beside the prompt of a completion.
+        read_by_all(
+            "completions suffix",
+            json!({"model": "m", "prompt": "hi", "suffix": MARKER}),
+        ),
+        read_by_all(
+            "completions suffix without a prompt",
+            json!({"model": "m", "suffix": MARKER}),
+        ),
+        read_by_all(
+            "ollama generate template",
+            json!({"model": "m", "prompt": "hi", "template": MARKER}),
+        ),
+        read_by_all(
+            "vllm chat_template",
+            json!({
+                "model": "m",
+                "messages": [{"role": "user", "content": "hi"}],
+                "chat_template": MARKER
+            }),
+        ),
+        read_by_all(
+            "llama.cpp infill input_prefix",
+            json!({"input_prefix": MARKER, "input_suffix": "b"}),
+        ),
+        read_by_all(
+            "llama.cpp infill input_suffix with token ids",
+            json!({"input_prefix": "a", "input_suffix": [12, MARKER, 34]}),
+        ),
+        read_by_all(
+            "llama.cpp infill input_extra[].text",
+            json!({
+                "input_prefix": "a",
+                "input_suffix": "b",
+                "input_extra": [{"filename": "a.rs", "text": MARKER}]
+            }),
+        ),
+        read_by_all(
+            "llama.cpp infill input_extra[].filename",
+            json!({
+                "input_prefix": "a",
+                "input_suffix": "b",
+                "input_extra": [{"filename": MARKER, "text": "c"}]
+            }),
         ),
         // Batch envelopes: the marker is only in the second request.
         read_by_all(
@@ -844,23 +890,85 @@ fn every_request_plugin_covers_every_shape_in_the_table() {
 async fn non_ai_body_is_not_enforced_by_any_plugin_in_the_table() {
     // Negative control for all three: an ordinary business JSON body carrying
     // the same text in a field no model reads must pass every plugin.
-    let body = json!({
-        "order_id": "A-1001",
-        "items": [{"sku": "widget", "quantity": 2}],
-        "internal_note": MARKER
-    });
-
-    for (plugin, result) in [
-        (
-            "ai_semantic_firewall",
-            semantic_firewall_result(&body).await,
-        ),
-        ("ai_prompt_shield", prompt_shield_result(&body).await),
-        ("ai_request_guard", request_guard_result(&body).await),
+    for body in [
+        json!({
+            "order_id": "A-1001",
+            "items": [{"sku": "widget", "quantity": 2}],
+            "internal_note": MARKER
+        }),
+        // `template` and `suffix` are ordinary words. They count only as
+        // strings, and only beside a `prompt` or a `model`.
+        json!({"template": MARKER, "recipient": "a@example.com"}),
+        json!({"first_name": "A", "suffix": MARKER}),
+        json!({"model": "T-100", "template": {"note": MARKER}}),
     ] {
-        assert!(
-            matches!(result, PluginResult::Continue),
-            "{plugin} must not enforce on a non-AI body, got {result:?}"
+        for (plugin, result) in [
+            (
+                "ai_semantic_firewall",
+                semantic_firewall_result(&body).await,
+            ),
+            ("ai_prompt_shield", prompt_shield_result(&body).await),
+            ("ai_request_guard", request_guard_result(&body).await),
+        ] {
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "{plugin} must not enforce on a non-AI body, got {result:?} for {body}"
+            );
+        }
+    }
+}
+
+/// A prompt template replaces the model's own one, and so its instructions. The
+/// plugins treat it like a system prompt.
+#[tokio::test]
+async fn a_prompt_template_is_a_system_prompt() {
+    let guard = AiRequestGuard::new(&json!({"block_system_prompts": true}))
+        .expect("ai_request_guard config is valid");
+    for (body, refused) in [
+        (
+            json!({"model": "m", "prompt": "hi", "template": "{{ .Prompt }}"}),
+            true,
+        ),
+        (
+            json!({"model": "m", "messages": [], "chat_template": "{{ messages }}"}),
+            true,
+        ),
+        // Ollama reads an empty template as an absent one.
+        (json!({"model": "m", "prompt": "hi", "template": ""}), false),
+        (
+            json!({"model": "m", "messages": [], "chat_template": null}),
+            false,
+        ),
+        (
+            json!({"model": "m", "prompt": "hi", "suffix": "bye"}),
+            false,
+        ),
+        (json!({"template": "welcome"}), false),
+    ] {
+        let mut ctx = post_ctx(&body);
+        let result = guard.before_proxy(&mut ctx, &mut post_headers()).await;
+        assert_eq!(
+            matches!(result, PluginResult::Reject { .. }),
+            refused,
+            "{body}: {result:?}"
+        );
+    }
+
+    let shield = AiPromptShield::new(&json!({
+        "patterns": [],
+        "custom_patterns": [{"name": "parity_marker", "regex": "ACCT-\\d{8}"}],
+        "exclude_roles": ["system"]
+    }))
+    .expect("ai_prompt_shield config is valid");
+    for (member, scanned) in [("template", false), ("suffix", true)] {
+        let mut body = json!({"model": "m", "prompt": "hi"});
+        body[member] = json!(MARKER);
+        let mut ctx = post_ctx(&body);
+        let result = shield.before_proxy(&mut ctx, &mut post_headers()).await;
+        assert_eq!(
+            matches!(result, PluginResult::Reject { .. }),
+            scanned,
+            "{member}: {result:?}"
         );
     }
 }

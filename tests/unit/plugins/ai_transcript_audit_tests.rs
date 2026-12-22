@@ -871,7 +871,7 @@ async fn ai_request_sets_candidate_metadata() {
 }
 
 #[tokio::test]
-async fn a_batch_of_ai_requests_is_a_candidate() {
+async fn batches_and_completions_without_a_prompt_are_candidates() {
     let plugin = AiTranscriptAudit::new(
         &config_with_sink("https://audit.example.com/x", json!({})),
         loopback_http_client(),
@@ -889,6 +889,12 @@ async fn a_batch_of_ai_requests_is_a_candidate() {
         ),
         // An unrelated list of the same name is not a batch.
         (json!({"requests": [{"id": 1}]}), "false"),
+        // A completion request may carry its text beside the prompt only.
+        (
+            json!({"input_prefix": "SSN 123-45-6789", "input_suffix": ""}),
+            "true",
+        ),
+        (json!({"suffix": "SSN 123-45-6789"}), "false"),
     ] {
         let mut ctx = make_ctx();
         plugin

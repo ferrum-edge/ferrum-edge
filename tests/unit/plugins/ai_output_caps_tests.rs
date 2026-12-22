@@ -5,8 +5,8 @@
 use ferrum_edge::plugins::ai_rate_limiter::AiRateLimiter;
 use ferrum_edge::plugins::ai_request_guard::AiRequestGuard;
 use ferrum_edge::plugins::utils::ai_output_caps::{
-    OUTPUT_CAP_FIELDS, OutputCap, clamp_output_caps, largest_output_cap, output_cap_field,
-    replace_no_limit, requested_output_tokens,
+    CapBackend, OUTPUT_CAP_FIELDS, OutputCap, clamp_output_caps, largest_output_cap,
+    output_cap_field, replace_no_limit, requested_output_tokens,
 };
 use ferrum_edge::plugins::{Plugin, PluginHttpClient, PluginResult, RequestContext};
 use serde_json::{Value, json};
@@ -259,7 +259,8 @@ async fn the_limiter_reserves_every_cap_field() {
 /// llama.cpp for a negative one. A quoted number is the same number.
 #[test]
 fn a_number_that_means_no_limit_is_not_a_cap() {
-    let ollama = |value: Value| largest_output_cap(&json!({"options": {"num_predict": value}}));
+    let any = |request: Value| largest_output_cap(&request, CapBackend::Any);
+    let ollama = |value: Value| any(json!({"options": {"num_predict": value}}));
     for value in [
         json!(0),
         json!(-1),
@@ -276,21 +277,40 @@ fn a_number_that_means_no_limit_is_not_a_cap() {
     assert_eq!(ollama(json!(0.5)), Err("options.num_predict"));
     assert_eq!(ollama(json!(true)), Err("options.num_predict"));
 
-    let llama_cpp = |value: Value| largest_output_cap(&json!({"n_predict": value}));
+    let llama_cpp = |value: Value| any(json!({"n_predict": value}));
     assert_eq!(llama_cpp(json!(-1)), Ok(OutputCap::NoLimit));
     assert_eq!(llama_cpp(json!(0)), Ok(OutputCap::Tokens(0)));
 
     // Everywhere else a negative number is not a cap the backend applies.
-    assert_eq!(
-        largest_output_cap(&json!({"max_tokens": -1})),
-        Err("max_tokens")
-    );
+    assert_eq!(any(json!({"max_tokens": -1})), Err("max_tokens"));
+
+    // Ollama's OpenAI-compatible API copies the OpenAI caps into `num_predict`.
+    for field in ["max_tokens", "max_completion_tokens", "max_output_tokens"] {
+        for (value, on_ollama) in [
+            (json!(0), Ok(OutputCap::NoLimit)),
+            (json!(-1), Ok(OutputCap::NoLimit)),
+            (json!("0"), Ok(OutputCap::NoLimit)),
+            (json!(1), Ok(OutputCap::Tokens(1))),
+            (json!(0.5), Err(field)),
+        ] {
+            let mut request = json!({});
+            request[field] = value;
+            assert_eq!(
+                largest_output_cap(&request, CapBackend::Ollama),
+                on_ollama,
+                "{request}"
+            );
+        }
+        let mut zero = json!({});
+        zero[field] = json!(0);
+        assert_eq!(any(zero), Ok(OutputCap::Tokens(0)), "{field}");
+    }
 
     assert!(OutputCap::NoLimit.exceeds(u64::MAX));
     assert!(!OutputCap::Unset.exceeds(0));
     // The largest field decides, wherever it sits.
     let mixed = json!({"max_tokens": 10, "options": {"num_predict": -1}});
-    assert_eq!(largest_output_cap(&mixed), Ok(OutputCap::NoLimit));
+    assert_eq!(any(mixed.clone()), Ok(OutputCap::NoLimit));
     assert_eq!(requested_output_tokens(&mixed), 10);
 }
 
@@ -299,24 +319,27 @@ fn a_number_that_means_no_limit_is_not_a_cap() {
 #[test]
 fn a_cap_is_only_written_where_the_backend_reads_it_as_one() {
     let mut request = json!({"n_predict": -1, "options": {"num_predict": 500}});
-    assert!(clamp_output_caps(&mut request, 0));
+    assert!(clamp_output_caps(&mut request, 0, CapBackend::Any));
     assert_eq!(
         request,
         json!({"n_predict": 0, "options": {"num_predict": 500}})
     );
 
     let mut request = json!({"n_predict": -1, "options": {"num_predict": 0}});
-    assert!(replace_no_limit(&mut request, 64));
+    assert!(replace_no_limit(&mut request, 64, CapBackend::Any));
     assert_eq!(
         request,
         json!({"n_predict": 64, "options": {"num_predict": 64}})
     );
-    assert!(!replace_no_limit(&mut request, 32));
-    assert!(!clamp_output_caps(&mut request, 64));
+    assert!(!replace_no_limit(&mut request, 32, CapBackend::Any));
+    assert!(!clamp_output_caps(&mut request, 64, CapBackend::Any));
 
     let num_predict = output_cap_field(Some("options"), "num_predict").expect("listed");
-    assert!(!num_predict.can_express(0));
-    assert!(num_predict.can_express(1));
+    assert!(!num_predict.can_express(0, CapBackend::Any));
+    assert!(num_predict.can_express(1, CapBackend::Any));
+    let max_tokens = output_cap_field(None, "max_tokens").expect("listed");
+    assert!(max_tokens.can_express(0, CapBackend::Any));
+    assert!(!max_tokens.can_express(0, CapBackend::Ollama));
     // The names only count at their own path.
     assert!(output_cap_field(None, "num_predict").is_none());
     assert!(output_cap_field(Some("options"), "max_tokens").is_none());
@@ -533,8 +556,9 @@ async fn an_ollama_request_without_the_required_cap_is_refused() {
     assert_eq!(error, "Missing output token cap after request transforms");
 }
 
-/// `supported_schema: ollama` names the backend, so only its own field is
-/// written, whatever the path and the body look like.
+/// `supported_schema: ollama` names the backend, so both fields it reads are
+/// written, whatever the path and the body look like: `options.num_predict` for
+/// its native API and the top-level cap for its OpenAI-compatible one.
 #[tokio::test]
 async fn the_ollama_dialect_needs_no_marker() {
     let plugin = guard(json!({
@@ -548,6 +572,7 @@ async fn the_ollama_dialect_needs_no_marker() {
     ] {
         let mut expected = body.clone();
         expected["options"] = json!({"num_predict": 256});
+        expected["max_tokens"] = json!(256);
         assert_eq!(run_guard(&plugin, "/llm", &body).await, Ok(expected));
     }
     let (error, _) = run_guard(&plugin, "/llm", &json!({"contents": []}))
@@ -562,6 +587,89 @@ async fn the_ollama_dialect_needs_no_marker() {
         run_guard(&native, "/llm", &generate).await.as_ref(),
         Ok(&generate)
     );
+}
+
+/// Ollama's OpenAI-compatible API reads a zero as "no limit". Every other
+/// backend reads it as zero, or refuses it.
+#[tokio::test]
+async fn a_zero_openai_cap_is_no_limit_only_in_front_of_ollama() {
+    let messages = json!([{"role": "user", "content": "hi"}]);
+    let request = |cap: i64| json!({"model": "m", "messages": messages, "max_tokens": cap});
+    let config = |schema: &str, mode: &str| {
+        guard(json!({
+            "max_tokens_limit": 1000,
+            "enforce_max_tokens": mode,
+            "supported_schema": schema
+        }))
+    };
+
+    // The operator, the path, or the body names Ollama.
+    let mut with_options = request(0);
+    with_options["options"] = json!({"num_ctx": 4096});
+    for (schema, path, body) in [
+        ("ollama", "/v1/chat/completions", request(0)),
+        ("ollama", "/v1/chat/completions", request(-1)),
+        (
+            "ollama",
+            "/v1/responses",
+            json!({"model": "m", "input": "hi", "max_output_tokens": 0}),
+        ),
+        ("auto", "/api/chat", request(0)),
+        ("auto", "/llm", with_options),
+    ] {
+        let (error, details) = run_guard(&config(schema, "reject"), path, &body)
+            .await
+            .expect_err("no limit is refused");
+        assert_eq!(error, "max_tokens exceeds limit", "{path} {body}");
+        assert!(details.contains("unlimited"), "{details}");
+
+        let mut clamped = body.clone();
+        for field in ["max_tokens", "max_output_tokens"] {
+            if clamped.get(field).is_some() {
+                clamped[field] = json!(1000);
+            }
+        }
+        assert_eq!(
+            run_guard(&config(schema, "clamp"), path, &body).await,
+            Ok(clamped),
+            "{path}"
+        );
+    }
+
+    // Any other backend, the Anthropic API included.
+    let anthropic = json!({
+        "model": "m",
+        "system": "s",
+        "messages": messages,
+        "max_tokens": 0
+    });
+    for (path, body) in [
+        ("/v1/chat/completions", request(0)),
+        ("/v1/messages", anthropic),
+    ] {
+        for mode in ["reject", "clamp"] {
+            assert_eq!(
+                run_guard(&config("auto", mode), path, &body).await.as_ref(),
+                Ok(&body),
+                "{path} {mode}"
+            );
+        }
+    }
+
+    // A default replaces the zero, and a zero default is never written.
+    let default = guard(json!({"default_max_tokens": 256, "supported_schema": "ollama"}));
+    let mut expected = request(256);
+    expected["options"] = json!({"num_predict": 256});
+    assert_eq!(
+        run_guard(&default, "/v1/chat/completions", &request(0)).await,
+        Ok(expected)
+    );
+    let zero = guard(json!({"default_max_tokens": 0, "supported_schema": "ollama"}));
+    let uncapped = json!({"model": "m", "messages": messages});
+    let (error, _) = run_guard(&zero, "/v1/chat/completions", &uncapped)
+        .await
+        .expect_err("a zero default cannot cap Ollama");
+    assert_eq!(error, "Missing output token cap after request transforms");
 }
 
 /// The temperature sits beside the cap in every provider container.

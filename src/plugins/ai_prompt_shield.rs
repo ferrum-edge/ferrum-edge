@@ -159,10 +159,11 @@ use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::proxy::backend_dispatch::is_native_grpc_content_type;
 
 use super::utils::ai_message_shapes::{
-    for_each_gemini_content, for_each_gemini_content_mut, for_each_request_document,
-    for_each_request_document_mut, one_or_many, one_or_many_mut, rewrite_cohere_tools,
-    rewrite_context_block, rewrite_json_strings, rewrite_rag_document, visit_cohere_tools,
-    visit_context_block, visit_context_block_parts, visit_json_strings, visit_rag_document,
+    PromptSideText, for_each_gemini_content, for_each_gemini_content_mut,
+    for_each_request_document, for_each_request_document_mut, one_or_many, one_or_many_mut,
+    rewrite_cohere_tools, rewrite_context_block, rewrite_json_strings, rewrite_prompt_side_texts,
+    rewrite_rag_document, visit_cohere_tools, visit_context_block, visit_context_block_parts,
+    visit_json_strings, visit_prompt_side_texts, visit_rag_document,
 };
 use super::utils::body_transform::{is_framed_grpc_content_type, is_json_content_type};
 use super::utils::json_sniff;
@@ -981,6 +982,13 @@ impl AiPromptShield {
                 collect_field_text(value, &self.exclude_roles, texts);
             }
         }
+        // A completion request also carries text beside its prompt: around the
+        // insertion point (`suffix`), or as the prompt template.
+        visit_prompt_side_texts(json, &mut |kind, _, text| {
+            if self.scans_prompt_side_text(kind) {
+                texts.push(text);
+            }
+        });
         // Google Gemini / Vertex carries no `messages` array at all:
         // turns live in `contents[].parts[].text` and the system prompt
         // in `systemInstruction.parts[].text`. Without this, Content
@@ -1005,6 +1013,13 @@ impl AiPromptShield {
         // `instances[].prompt`. See
         // `collect_vertex_instance_prompts`.
         collect_vertex_instance_prompts(json, &self.exclude_roles, texts);
+    }
+
+    /// Whether Content mode reads this kind of text beside the prompt. A
+    /// template is applied like a system prompt, so `exclude_roles: [system]`
+    /// leaves it out.
+    fn scans_prompt_side_text(&self, kind: PromptSideText) -> bool {
+        kind != PromptSideText::Template || !self.exclude_roles.contains("system")
     }
 
     /// Detect PII in the given text segments. Returns names of detected pattern types.
@@ -1939,6 +1954,12 @@ impl AiPromptShield {
                 });
             }
         }
+        // Same symmetry contract for the text beside the prompt.
+        rewrite_prompt_side_texts(json, &mut |kind, text| {
+            if self.scans_prompt_side_text(kind) {
+                redact_string_in_place(text, &|text| self.redact_text(text, budget));
+            }
+        });
         // Same symmetry contract for the Gemini turns and system instruction
         // scanned by `collect_gemini_prompt_text`.
         redact_gemini_prompt_text(json, &self.exclude_roles, &|text| {

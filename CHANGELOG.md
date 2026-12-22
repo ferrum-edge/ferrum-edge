@@ -531,9 +531,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (Ollama: zero or negative) is above every `max_tokens_limit`.
   `default_max_tokens` fills `options.num_predict` for Ollama requests, and the
   field of every provider whose shape the body matches. The new
-  `supported_schema: ollama` binds a route to Ollama's native API, and
-  `temperature_range` also covers the Ollama, TGI, and Titan settings. See the
-  upgrade guide.
+  `supported_schema: ollama` binds a route to Ollama, whose OpenAI-compatible API
+  reads a zero `max_tokens` as "no limit" too, and `temperature_range` also
+  covers the Ollama, TGI, and Titan settings. See the upgrade guide.
 
 - **File-mode validation no longer summarizes a host-only route overlap as
   duplicate listen paths (#7737).** Two host-only proxies whose hosts overlap
@@ -1213,6 +1213,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   26.8+ with `insert_query_params: {input_format_read_datetime_number_as_raw_value: "1"}`
   (see the plugin's JSONEachRow wire contract). Service Integration CI now also
   runs the ClickHouse round trip against 26.8.
+
+- **AI request plugins read the text beside a completion prompt.**
+  `ai_semantic_firewall`, `ai_prompt_shield`, and `ai_request_guard` read the
+  `prompt` of a completion request, but not the other text that the model gets
+  with it. They now also read `suffix`, llama.cpp's `input_prefix`,
+  `input_suffix`, and `input_extra[]`, and the prompt templates `template`
+  (Ollama) and `chat_template` (vLLM), which `block_system_prompts` treats as
+  system prompts. `ai_rate_limiter` and `ai_transcript_audit` recognize a request
+  by these members too. See the upgrade guide.
 
 - **Client-side mesh metrics and the service graph name the destination
   workload (#7768).** After dispatching to a mesh peer, a client reported

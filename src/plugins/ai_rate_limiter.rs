@@ -44,10 +44,11 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::utils::ai_message_shapes::{
-    RequestBatch, for_each_request_document, is_request_batch, one_or_many, request_batches,
+    RequestBatch, for_each_request_document, has_prompt_side_text, is_request_batch, one_or_many,
+    request_batches,
 };
 use super::utils::ai_output_caps::{
-    OutputCap, output_cap_container, output_cap_field, requested_output_tokens,
+    CapBackend, OutputCap, output_cap_container, output_cap_field, requested_output_tokens,
 };
 use super::utils::ai_providers::{AiProvider, AiTokenUsage, parse_ai_provider};
 use super::utils::ai_usage_stream::{
@@ -2528,8 +2529,9 @@ const VERTEX_PREDICT_INSTANCE_FIELDS: &[&str] = &["prompt", "messages", "content
 /// Embedding and predict surfaces of supported providers are recognized by
 /// their own shapes (`ai_rate_limiter-MUSE-5`): Gemini `embedContent`'s
 /// `content.parts`, Gemini `batchEmbedContents`' `requests[].content.parts`,
-/// and Vertex `predict`'s `instances[]` model-input fields. So is a batch
-/// envelope of complete requests (see [`is_request_batch`]).
+/// and Vertex `predict`'s `instances[]` model-input fields. So are a batch
+/// envelope of complete requests (see [`is_request_batch`]) and a completion
+/// request with text beside its prompt (see [`has_prompt_side_text`]).
 /// A JSON object matching none of these is treated as non-AI traffic and left
 /// out of the token-budget / unmetered-response path.
 fn json_looks_like_ai_request(json: &Value, cohere_native: bool) -> bool {
@@ -2552,7 +2554,8 @@ fn json_looks_like_ai_request(json: &Value, cohere_native: bool) -> bool {
     {
         return true;
     }
-    if is_gemini_content(obj.get("content")) || is_request_batch(json) {
+    if is_gemini_content(obj.get("content")) || is_request_batch(json) || has_prompt_side_text(json)
+    {
         return true;
     }
     if obj
@@ -2956,7 +2959,8 @@ fn is_excluded_token_cap_member(ctx: PromptWalkCtx, key: &str, value: &Value) ->
         _ => return false,
     };
     output_cap_field(container, key)
-        .is_some_and(|cap| matches!(cap.parse(Some(value)), Ok(OutputCap::Tokens(_))))
+        .and_then(|cap| cap.parse(Some(value), CapBackend::Any).ok())
+        .is_some_and(|cap| matches!(cap, OutputCap::Tokens(_)))
 }
 
 fn is_remote_fetch_url(value: &str) -> bool {

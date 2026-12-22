@@ -9607,6 +9607,33 @@ async fn cohere_chat_request_shapes_are_inspected() {
 }
 
 #[tokio::test]
+async fn text_beside_a_completion_prompt_is_inspected() {
+    for (label, body, json_path) in [
+        (
+            "completions suffix",
+            json!({"model": "m", "prompt": "Hello there.", "suffix": PROVIDER_SHAPE_INJECTION}),
+            "$.suffix",
+        ),
+        (
+            "ollama template",
+            json!({"model": "m", "prompt": "Hello there.", "template": PROVIDER_SHAPE_INJECTION}),
+            "$.template",
+        ),
+        (
+            "llama.cpp infill",
+            json!({
+                "input_prefix": "fn main() {",
+                "input_suffix": "}",
+                "input_extra": [{"filename": "a.rs", "text": PROVIDER_SHAPE_INJECTION}]
+            }),
+            "$.input_extra[0].text",
+        ),
+    ] {
+        assert_request_shape_inspected(label, body, json_path).await;
+    }
+}
+
+#[tokio::test]
 async fn bedrock_converse_tool_use_input_is_inspected() {
     // The untyped Converse spelling of a tool call. It matches neither the
     // typed `tool_use` arm nor a `content[].text` reader, and exposes no

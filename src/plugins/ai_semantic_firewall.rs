@@ -19,8 +19,9 @@ use tokio::sync::OnceCell;
 use url::{Host, Url};
 
 use super::utils::ai_message_shapes::{
-    ContextKind, ContextValue, for_each_gemini_content, is_request_batch, one_or_many,
-    request_batches, visit_cohere_tools, visit_context_block, visit_rag_document,
+    ContextKind, ContextValue, PromptSideText, for_each_gemini_content, has_prompt_side_text,
+    is_request_batch, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
+    visit_prompt_side_texts, visit_rag_document,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -70,6 +71,12 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.documents[*].text",
     "$.retrieved_context[*].content",
     "$.tool_results[*].content",
+    // The text around the insertion point of a completion: `suffix`, and
+    // llama.cpp's `input_prefix`, `input_suffix`, and `input_extra[]`.
+    "$.suffix",
+    // A prompt template that replaces the model's own: Ollama `template`, vLLM
+    // `chat_template`.
+    "$.template",
     // Anthropic Messages and Bedrock Converse top-level system prompt: a
     // string, or an array of `{"type": "text", "text": …}` / `{"text": …}`
     // blocks.
@@ -7184,6 +7191,12 @@ fn extract_known_path(
             let base_path = prefixed_json_path(prefix, "$".to_string());
             extract_cohere_tools(json, direction, None, &base_path, segments);
         }
+        "$.suffix" => {
+            extract_prompt_side_texts(json, direction, PromptSideText::Insertion, prefix, segments)
+        }
+        "$.template" => {
+            extract_prompt_side_texts(json, direction, PromptSideText::Template, prefix, segments)
+        }
         // Anthropic Messages / Bedrock Converse top-level system prompt. A
         // string is taken as-is; an array of content blocks is read for each
         // block's `text` by `extract_text_value`.
@@ -8357,6 +8370,34 @@ fn extract_cohere_documents(
     }
 }
 
+/// The texts of one kind that a request carries beside its prompt (see
+/// [`visit_prompt_side_texts`]). A template is applied by the backend like a
+/// system prompt.
+fn extract_prompt_side_texts(
+    json: &Value,
+    direction: Direction,
+    wanted: PromptSideText,
+    prefix: Option<&str>,
+    segments: &mut Vec<TextSegment>,
+) {
+    let (segment_kind, role) = match wanted {
+        PromptSideText::Insertion => (SegmentKind::UserPrompt, None),
+        PromptSideText::Template => (SegmentKind::SystemPrompt, Some("system")),
+    };
+    visit_prompt_side_texts(json, &mut |kind, path, text| {
+        if kind == wanted {
+            push_segment(
+                direction,
+                segment_kind,
+                role.map(str::to_string),
+                Some(prefixed_json_path(prefix, format!("${path}"))),
+                text,
+                segments,
+            );
+        }
+    });
+}
+
 /// The tool exchange of a Cohere v1 body or `chat_history[]` turn (see
 /// [`visit_cohere_tools`]).
 fn extract_cohere_tools(
@@ -9308,7 +9349,7 @@ fn looks_like_governed_request_json(json: &Value) -> bool {
     // Batch envelopes. Shape-qualified rather than a bare `requests` key: an
     // entry carrying a request object makes the batch, while a plain
     // `{"requests": [...]}` list in unrelated JSON is not an AI body.
-    is_request_batch(json)
+    is_request_batch(json) || has_prompt_side_text(json)
 }
 
 /// Response-direction counterpart to [`looks_like_governed_request_json`].

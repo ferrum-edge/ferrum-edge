@@ -3,10 +3,11 @@
 //! `ai_provider_shape_parity_tests`.
 
 use ferrum_edge::plugins::utils::ai_message_shapes::{
-    ContextKind, ContextValue, TextPath, for_each_gemini_content, for_each_gemini_content_mut,
-    for_each_request_document, for_each_request_document_mut, is_context_block, is_request_batch,
-    one_or_many, request_batches, rewrite_cohere_tools, rewrite_context_block,
-    rewrite_rag_document, visit_cohere_tools, visit_context_block, visit_context_block_parts,
+    ContextKind, ContextValue, PromptSideText, TextPath, for_each_gemini_content,
+    for_each_gemini_content_mut, for_each_request_document, for_each_request_document_mut,
+    has_prompt_side_text, is_context_block, is_request_batch, one_or_many, request_batches,
+    rewrite_cohere_tools, rewrite_context_block, rewrite_prompt_side_texts, rewrite_rag_document,
+    visit_cohere_tools, visit_context_block, visit_context_block_parts, visit_prompt_side_texts,
     visit_rag_document,
 };
 use serde_json::{Value, json};
@@ -556,6 +557,70 @@ fn rag_documents_are_read_and_rewritten_alike() {
             read,
             |document, rewrite| {
                 rewrite_rag_document(document, rewrite);
+            },
+        );
+    }
+}
+
+#[test]
+fn prompt_side_texts_are_read_and_rewritten_alike() {
+    use PromptSideText::{Insertion, Template};
+    for (request, expected) in [
+        (
+            json!({"model": "m", "suffix": "s", "template": "t"}),
+            vec![(Insertion, ".suffix", "s"), (Template, ".template", "t")],
+        ),
+        (
+            json!({"prompt": "p", "suffix": "s"}),
+            vec![(Insertion, ".suffix", "s")],
+        ),
+        (
+            json!({"messages": [], "chat_template": "c"}),
+            vec![(Template, ".chat_template", "c")],
+        ),
+        (
+            json!({
+                "input_prefix": "a",
+                "input_suffix": [1, "b", 2],
+                "input_extra": [{"filename": "f", "text": "t"}]
+            }),
+            vec![
+                (Insertion, ".input_prefix", "a"),
+                (Insertion, ".input_suffix[1]", "b"),
+                (Insertion, ".input_extra[0].filename", "f"),
+                (Insertion, ".input_extra[0].text", "t"),
+            ],
+        ),
+        // Ordinary words count only as strings of a completion request.
+        (json!({"suffix": "s", "template": "t"}), vec![]),
+        (
+            json!({"model": "m", "suffix": ["s"], "template": {"a": "t"}}),
+            vec![],
+        ),
+        (
+            json!({"model": "m", "suffix": "", "template": null}),
+            vec![],
+        ),
+        (json!(["suffix"]), vec![]),
+    ] {
+        let mut seen = Vec::new();
+        visit_prompt_side_texts(&request, &mut |kind, path, text| {
+            seen.push((kind, path.to_string(), text));
+        });
+        let expected: Vec<_> = expected
+            .into_iter()
+            .map(|(kind, path, text)| (kind, path.to_string(), text))
+            .collect();
+        assert_eq!(seen, expected, "{request}");
+        assert_eq!(has_prompt_side_text(&request), !expected.is_empty());
+        assert_twins(
+            &request.to_string(),
+            &request,
+            |request, strings| {
+                visit_prompt_side_texts(request, &mut |_, _, text| strings.push(text.to_string()));
+            },
+            |request, rewrite| {
+                rewrite_prompt_side_texts(request, &mut |_, text| rewrite(text));
             },
         );
     }

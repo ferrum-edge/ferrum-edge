@@ -119,13 +119,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error};
 
 use super::utils::ai_message_shapes::{
-    body_is_request_document, for_each_gemini_content, for_each_request_document_mut,
-    is_context_block, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
-    visit_rag_document,
+    PromptSideText, body_is_request_document, for_each_gemini_content,
+    for_each_request_document_mut, is_context_block, one_or_many, request_batches,
+    visit_cohere_tools, visit_context_block, visit_prompt_side_texts, visit_rag_document,
 };
 use super::utils::ai_output_caps::{
-    OUTPUT_CAP_FIELDS, OutputCap, OutputCapField, clamp_output_caps, largest_output_cap,
-    replace_no_limit, spelling_in_use,
+    CapBackend, OUTPUT_CAP_FIELDS, OutputCap, OutputCapField, clamp_output_caps,
+    largest_output_cap, output_cap_field, replace_no_limit, spelling_in_use,
 };
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::body_transform::is_json_content_type;
@@ -537,9 +537,11 @@ enum SupportedSchema {
     /// is Converse, so a body without `inferenceConfig` still receives
     /// `inferenceConfig.maxTokens` (and never an unsupported top-level cap).
     BedrockConverse,
-    /// Operator-bound Ollama native dialect (`/api/chat`, `/api/generate`).
-    /// Like `BedrockConverse` it tells default-cap injection which field the
-    /// backend reads, `options.num_predict`, whatever the request looks like.
+    /// Operator-bound Ollama dialect. Like `BedrockConverse` it tells the guard
+    /// which fields the backend reads, whatever the request looks like:
+    /// `options.num_predict` on the native API (`/api/chat`, `/api/generate`)
+    /// and the top-level cap on the OpenAI-compatible one. It also says that a
+    /// zero in either of them means "no limit".
     Ollama,
     Auto,
 }
@@ -905,7 +907,8 @@ impl AiRequestGuard {
         // requested". A number the backend reads as "no limit" is above every
         // limit. Over-limit clamping is handled in the transform pass.
         if self.max_tokens_limit.is_some() || self.default_max_tokens.is_some() {
-            let requested = largest_output_cap(json).map_err(|field| {
+            let backend = cap_backend(json, self.supported_schema, route);
+            let requested = largest_output_cap(json, backend).map_err(|field| {
                 PolicyRejection::new(
                     "invalid_max_tokens",
                     "Invalid max_tokens field",
@@ -1117,7 +1120,8 @@ impl AiRequestGuard {
     ) -> Result<(), PolicyRejection> {
         if self.enforce_max_tokens == MaxTokensAction::Clamp
             && let Some(limit) = self.max_tokens_limit
-            && let Ok(requested) = largest_output_cap(json)
+            && let Ok(requested) =
+                largest_output_cap(json, cap_backend(json, self.supported_schema, route))
             && requested.exceeds(limit)
         {
             return Err(PolicyRejection::new(
@@ -1148,7 +1152,8 @@ impl AiRequestGuard {
             if let Some(limit) = self.max_tokens_limit
                 && self.enforce_max_tokens == MaxTokensAction::Clamp
             {
-                mutation.clamped |= clamp_output_caps(request, limit);
+                let backend = cap_backend(request, self.supported_schema, route);
+                mutation.clamped |= clamp_output_caps(request, limit, backend);
             }
             if let Some(default) = self.default_max_tokens {
                 mutation.injected |=
@@ -1921,14 +1926,18 @@ impl NativeCap {
     /// it. Neither does JSON `null` or a number that means "no limit": both
     /// leave the output uncapped, so the default replaces them.
     fn is_supplied(self, json: &Value) -> bool {
-        self.fields()
-            .any(|cap| !matches!(cap.read(json), Ok(OutputCap::Unset | OutputCap::NoLimit)))
+        self.fields().any(|cap| {
+            !matches!(
+                cap.read(json, CapBackend::Any),
+                Ok(OutputCap::Unset | OutputCap::NoLimit)
+            )
+        })
     }
 
     /// Whether this provider's own field carries a number the backend applies.
     fn is_capped(self, json: &Value) -> bool {
         self.fields()
-            .any(|cap| matches!(cap.read(json), Ok(OutputCap::Tokens(_))))
+            .any(|cap| matches!(cap.read(json, CapBackend::Any), Ok(OutputCap::Tokens(_))))
     }
 
     /// Write `default` into this provider's field, creating the container when
@@ -1936,7 +1945,10 @@ impl NativeCap {
     /// `false` when the container is not an object, or when the backend would
     /// read `default` as "no limit".
     fn inject(self, request: &mut serde_json::Map<String, Value>, default: u64) -> bool {
-        if !self.fields().all(|cap| cap.can_express(default)) {
+        if !self
+            .fields()
+            .all(|cap| cap.can_express(default, CapBackend::Any))
+        {
             return false;
         }
         let (containers, fields) = self.location();
@@ -1975,8 +1987,11 @@ struct DefaultCapPlan {
 /// `contents`, TGI `inputs`) is left to its native cap only, so a strict
 /// provider backend is not handed an unsupported top-level field.
 ///
-/// A dialect the operator declared is authoritative: only its own field is
-/// filled, and there is no fallback.
+/// A dialect the operator declared is authoritative: the markers of the body
+/// decide nothing. For `bedrock_converse` only the native field is filled. For
+/// `ollama` the top-level field is filled as well, because Ollama reads
+/// `options.num_predict` on its native API and the top-level field on its
+/// OpenAI-compatible one, and ignores the other field on both.
 ///
 /// Bedrock Converse carries a top-level prompt marker (`messages`) as well, but
 /// the AWS Converse API rejects an unexpected top-level `max_tokens`. A
@@ -1991,7 +2006,7 @@ fn default_cap_plan(json: &Value, schema: SupportedSchema, route: &RequestRoute)
     if let Some(declared) = NativeCap::declared_by(schema) {
         return DefaultCapPlan {
             native: vec![declared],
-            top_level: false,
+            top_level: declared == NativeCap::Ollama,
         };
     }
     let native: Vec<NativeCap> = NativeCap::ALL
@@ -2003,6 +2018,22 @@ fn default_cap_plan(json: &Value, schema: SupportedSchema, route: &RequestRoute)
     DefaultCapPlan {
         top_level: native.is_empty() || (has_top_level_prompt_marker(json) && !bedrock_native),
         native,
+    }
+}
+
+/// Which backend will read the caps of `json`, as far as the operator's
+/// configuration, the path, or the body tells. An OpenAI-shaped request on any
+/// other route says nothing about it, so [`CapBackend::Any`] keeps a zero there
+/// as the plain number it is to most backends.
+fn cap_backend(json: &Value, schema: SupportedSchema, route: &RequestRoute) -> CapBackend {
+    let ollama = match NativeCap::declared_by(schema) {
+        Some(declared) => declared == NativeCap::Ollama,
+        None => NativeCap::Ollama.matches(json, route),
+    };
+    if ollama {
+        CapBackend::Ollama
+    } else {
+        CapBackend::Any
     }
 }
 
@@ -2087,13 +2118,18 @@ fn inject_default_max_tokens(
     let plan = default_cap_plan(json, schema, route);
     // Some backends prefer their own field to the family's one, so a "no limit"
     // in any field has to go, also when the plan does not name that field.
-    let mut modified = replace_no_limit(json, default);
+    let backend = cap_backend(json, schema, route);
+    let mut modified = replace_no_limit(json, default, backend);
     // Use the body's OWN family cap field (`max_output_tokens` for Responses, else
     // `max_tokens`) both to test whether a real cap is present and as the field to
     // inject — so a Responses body gets the cap the Responses API actually reads,
     // and a stray cross-provider alias does not pass as an existing cap.
     let cap_field = top_level_cap_field(json);
-    let needs_top_level = plan.top_level && !top_level_cap_present(json);
+    // Never write a number that the backend reads as "no limit". The final pass
+    // refuses the request then.
+    let needs_top_level = plan.top_level
+        && !top_level_cap_present(json)
+        && output_cap_field(None, cap_field).is_some_and(|cap| cap.can_express(default, backend));
     let uncapped: Vec<NativeCap> = plan
         .native
         .into_iter()
@@ -2125,7 +2161,10 @@ fn has_required_default_token_cap(
     let plan = default_cap_plan(json, schema, route);
     (!plan.top_level || top_level_numeric_cap_present(json))
         && plan.native.iter().all(|cap| cap.is_capped(json))
-        && !matches!(largest_output_cap(json), Ok(OutputCap::NoLimit))
+        && !matches!(
+            largest_output_cap(json, cap_backend(json, schema, route)),
+            Ok(OutputCap::NoLimit)
+        )
 }
 
 fn top_level_numeric_cap_present(json: &Value) -> bool {
@@ -2210,6 +2249,7 @@ fn count_prompt_characters(json: &Value) -> u64 {
     for field in TOP_LEVEL_PROMPT_FIELDS {
         count_text_value(json.get(field), &mut total);
     }
+    visit_prompt_side_texts(json, &mut |_, _, text| add_chars(&mut total, text));
 
     count_documents(json.get("documents"), &mut total);
 
@@ -2553,6 +2593,18 @@ fn contains_system_prompt(json: &Value, aliases: &HashSet<String>) -> bool {
         || value_has_system_role(json.get("contents"), aliases)
         || value_has_system_role(json.get("chat_history"), aliases)
         || data_sources_have_role_information(json)
+        || replaces_prompt_template(json)
+}
+
+/// Whether the request brings its own prompt template (Ollama `template`, vLLM
+/// `chat_template`). A template can hold any instructions, and it replaces those
+/// of the model's own one.
+fn replaces_prompt_template(json: &Value) -> bool {
+    let mut found = false;
+    visit_prompt_side_texts(json, &mut |kind, _, text| {
+        found |= kind == PromptSideText::Template && !text.trim().is_empty();
+    });
+    found
 }
 
 /// Azure OpenAI "On Your Data" requests carry a per-data-source instruction in

@@ -6107,6 +6107,29 @@ async fn non_llm_json_post_is_not_treated_as_ai_request() {
 }
 
 #[tokio::test]
+async fn completion_request_without_a_prompt_is_treated_as_ai() {
+    let plugin = AiRateLimiter::new(
+        &json!({"token_limit": 100_000, "window_seconds": 60, "limit_by": "ip"}),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    for (body, ai) in [
+        (json!({"input_prefix": "a", "input_suffix": "b"}), true),
+        (json!({"model": "m", "suffix": "b"}), true),
+        (json!({"suffix": "b", "template": "t"}), false),
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.headers
+            .insert("content-type".to_string(), "application/json".to_string());
+        ctx.metadata
+            .insert("request_body".to_string(), body.to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+        assert_eq!(has_scoped_meta(&ctx, "ai_ratelimit_request"), ai, "{body}");
+    }
+}
+
+#[tokio::test]
 async fn responses_request_without_input_is_treated_as_ai() {
     // Codex P2: an OpenAI Responses request can be driven by `instructions` or
     // `previous_response_id` with no `input` field — a shape `ai_request_guard`

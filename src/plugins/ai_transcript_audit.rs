@@ -98,7 +98,7 @@ use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore};
 use tracing::warn;
 
 use super::request_representation;
-use super::utils::ai_message_shapes::is_request_batch;
+use super::utils::ai_message_shapes::{has_prompt_side_text, is_request_batch};
 use super::utils::ai_pii::{KeyedBodyHasher, PiiRedactor};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::byte_budget::{ByteBudget, ByteLease};
@@ -8975,7 +8975,8 @@ fn cfg_streaming(obj: &Value, key: &str) -> Result<StreamingCapture, String> {
 /// `ai_rate_limiter::json_looks_like_ai_request`: a strong marker alone
 /// qualifies; a generic weak marker qualifies only alongside a top-level
 /// `model` field, so ordinary JSON on a shared proxy is not misclassified. A
-/// batch envelope of complete requests qualifies too.
+/// batch envelope of complete requests and a completion request with text beside
+/// its prompt qualify too.
 fn json_looks_like_ai_request(json: &Value) -> bool {
     const STRONG_MARKERS: &[&str] = &[
         "messages",
@@ -8999,6 +9000,7 @@ fn json_looks_like_ai_request(json: &Value) -> bool {
     }
     (object.contains_key("model") && WEAK_MARKERS.iter().any(|field| object.contains_key(*field)))
         || is_request_batch(json)
+        || has_prompt_side_text(json)
 }
 
 // ══════════════════════════════════════════════════════════════════════

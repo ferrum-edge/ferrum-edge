@@ -559,6 +559,10 @@ and the Vertex `predict` field `parameters.maxOutputTokens`.
   that matches several provider shapes receives the default in the field of each.
 - `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
   "no limit" there, so a request that would need it is refused.
+- `supported_schema: ollama`, and other requests known to go to Ollama (an
+  `options` object, or a path that ends in `/api/chat` or `/api/generate`): a
+  zero or negative `max_tokens`, `max_completion_tokens`, or `max_output_tokens`
+  is "no limit" as well, because Ollama's OpenAI-compatible API reads it so.
 - `temperature_range`: the range now also covers `options.temperature`,
   `parameters.temperature`, and `textGenerationConfig.temperature`.
 - `ai_rate_limiter`: these caps are reserved before the request is sent, so a
@@ -566,7 +570,8 @@ and the Vertex `predict` field `parameters.maxOutputTokens`.
 
 **What to do.** If the client path of an Ollama route does not end in `/api/chat`
 or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so that
-requests without an `options` object receive the default cap too. Raise
+requests without an `options` object receive the default cap too. That includes
+routes to Ollama's OpenAI-compatible API under `/v1`. Raise
 `max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
@@ -797,6 +802,29 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### AI request plugins read the text beside a completion prompt
+
+**Behavior change.** `ai_semantic_firewall`, `ai_prompt_shield`, and
+`ai_request_guard` now also read the text that a completion request carries
+beside its `prompt`: `suffix`, llama.cpp's `input_prefix`, `input_suffix`, and
+`input_extra[]`, and the prompt templates `template` (Ollama) and
+`chat_template` (vLLM). `ai_rate_limiter` and `ai_transcript_audit` treat a
+request with one of these texts as an AI request.
+
+**Who is affected.**
+
+- `ai_semantic_firewall` and `ai_prompt_shield`: code before and after the
+  insertion point of a completion request is now evaluated, and redacted under
+  `action: redact`.
+- `ai_request_guard`: these texts count toward `max_prompt_characters`, and
+  `block_system_prompts` refuses a request that brings its own prompt template.
+- An `extraction.request_json_paths` list in `ai_semantic_firewall` replaces the
+  defaults, so it does not gain the new paths by itself.
+
+**What to do.** Raise `max_prompt_characters` where completion clients send long
+suffixes. Add `$.suffix` and `$.template` to a configured
+`extraction.request_json_paths` list.
 
 ### Sidecar admin and probe listeners serve both address families
 
