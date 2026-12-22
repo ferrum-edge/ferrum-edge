@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
+  same trailer frame (#8099).** The status was read from the final trailer
+  frame, but a message recorded earlier could stay beside it. Both now come
+  from the frame the client receives, and an absent message clears the earlier
+  one. This also means the backend's `grpc-message` is now logged for a
+  buffered translated response. A gRPC-Web rejection whose trailer frame cannot
+  be read records `grpc_status_unreadable`, and one without a trailer frame
+  records no status; neither falls back to a `grpc-status` header the client
+  never sees.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the
