@@ -50,6 +50,7 @@ mod unit {
         mod basic_auth_tests;
         mod batching_logger_tests;
         mod body_transform_tests;
+        mod body_validator_declared_encoding_tests;
         mod body_validator_tests;
         mod bodyless_sse_refusal_tests;
         mod bot_detection_tests;
@@ -67,6 +68,7 @@ mod unit {
         mod example_plugin_tests;
         mod fault_delay_tests;
         mod fault_injection_tests;
+        mod gateway_compression_inspection_tests;
         mod geo_restriction_tests;
         mod graphql_tests;
         mod grpc_deadline_tests;

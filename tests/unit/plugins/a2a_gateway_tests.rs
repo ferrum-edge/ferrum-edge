@@ -5184,6 +5184,12 @@ async fn policy_covers_unrecognized_shapes_and_disabled_bindings() {
             ("POST", "/a2a", "application/json", "null"),
             ("POST", "/a2a", "application/json", "[]"),
             ("POST", "/a2a", "text/plain", "{}"),
+            (
+                "POST",
+                "/a2a",
+                "application/json; charset=utf-7",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t"}}"#,
+            ),
             ("GET", "/a2a", "application/json", "{}"),
             ("PATCH", "/a2a/tasks/task-1", "application/json", "{}"),
             ("POST", "/a2a/message:send/", "application/json", "{}"),
@@ -5253,6 +5259,57 @@ async fn policy_covers_unrecognized_shapes_and_disabled_bindings() {
         gateway.before_proxy(&mut ctx, &mut headers).await,
         PluginResult::Reject { .. }
     ));
+}
+
+/// The classifier reads UTF-8, so a method named in a body declared in another
+/// charset is unknown: the backend may decode a different one from the same
+/// bytes (UTF-7 is plain ASCII and still parses).
+#[tokio::test]
+async fn a_method_in_another_charset_is_unknown() {
+    let gateway = plugin(json!({
+        "policy": {"default_action": "deny", "methods": {"tasks/get": {"action": "allow"}}}
+    }));
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t+AC0-1"}}"#;
+    for (content_type, allowed) in [
+        ("application/json", true),
+        ("application/json; charset=utf-8", true),
+        ("application/json; charset=\"UTF-8\"", true),
+        ("application/json; charset=utf8", true),
+        ("application/json; charset=utf-7", false),
+        ("application/json; charset=\"utf-7\"", false),
+        ("application/json; charset*=utf-8''utf-7", false),
+        ("application/json; charset=utf-16", false),
+        ("application/json; charset=iso-8859-1", false),
+    ] {
+        let (mut ctx, _) = jsonrpc_ctx_with_raw_body(body.to_string());
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(gateway.should_buffer_request_body(&ctx), "{content_type}");
+        let mut headers = ctx.headers.clone();
+        let result = gateway.before_proxy(&mut ctx, &mut headers).await;
+        assert_eq!(
+            matches!(result, PluginResult::Continue),
+            allowed,
+            "{content_type}"
+        );
+        if allowed {
+            // A header rule that changes the charset afterwards leaves the
+            // admitted method unproven.
+            let relabelled = HashMap::from([(
+                "content-type".to_string(),
+                "application/json; charset=utf-7".to_string(),
+            )]);
+            assert!(
+                matches!(
+                    gateway
+                        .on_final_request_body_with_context(&mut ctx, &relabelled, body.as_bytes())
+                        .await,
+                    PluginResult::Reject { .. }
+                ),
+                "{content_type}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
@@ -6240,6 +6297,146 @@ async fn observability_only_configs_do_not_claim_the_final_request_representatio
     let out_of_scope =
         enforcing.enforces_final_request_body_policy(&other_scope, &other_headers, b"{}");
     assert!(!out_of_scope);
+}
+
+// ---------------------------------------------------------------------------
+// Route path rewrites: `ctx.path` is the backend path once dispatch starts.
+// ---------------------------------------------------------------------------
+
+/// Apply a route's path rewrite the way dispatch does, after `before_proxy`.
+fn rewrite_route_path(ctx: &mut RequestContext, backend_path: &str) {
+    ctx.route_override_path = Some(backend_path.to_string());
+    let client_path = ctx.path.clone();
+    let (path, _) =
+        ferrum_edge::_test_support::rebase_backend_path_for_test(ctx, client_path, &mut 0);
+    assert_eq!(path, backend_path);
+    assert_eq!(ctx.path, backend_path);
+}
+
+/// The final check governs the request the client sent to `endpoint.path`,
+/// whatever backend path a route selected for it.
+#[tokio::test]
+async fn final_request_body_policy_applies_after_a_route_path_rewrite() {
+    let gateway = deny_message_send_plugin();
+    let transformer = create_plugin(
+        "request_transformer",
+        &json!({"rules": [
+            {"operation": "rename", "target": "body", "key": "operation", "new_key": "method"}
+        ]}),
+    )
+    .expect("request_transformer config should be valid")
+    .expect("request_transformer should be registered");
+    let plugins = vec![Arc::clone(&gateway), transformer];
+
+    for (final_method, refused) in [("message/send", true), ("tasks/cancel", false)] {
+        for on_compatibility_clone in [true, false] {
+            let envelope = json!({
+                "jsonrpc": "2.0",
+                "id": "req-1",
+                "method": "tasks/get",
+                "operation": final_method
+            });
+            let (mut ctx, mut headers) = jsonrpc_ctx(envelope.clone());
+            assert!(matches!(
+                gateway.before_proxy(&mut ctx, &mut headers).await,
+                PluginResult::Continue
+            ));
+            // A deferred hook can publish a second rewrite; the first path stays
+            // the client's.
+            rewrite_route_path(&mut ctx, "/internal/agent");
+            rewrite_route_path(&mut ctx, "/internal/agent/v2");
+            assert!(gateway.should_buffer_request_body(&ctx));
+            assert!(gateway.enforces_final_request_body_policy(&ctx, &headers, b"{}"));
+
+            let body = envelope.to_string();
+            let (dispatched, result) = if on_compatibility_clone {
+                ferrum_edge::_test_support::run_buffered_request_body_hook_round_trip_for_test(
+                    &plugins,
+                    &mut ctx,
+                    &headers,
+                    body.into_bytes(),
+                )
+                .await
+            } else {
+                ferrum_edge::_test_support::run_request_body_stage_with_context_for_test(
+                    &plugins,
+                    &mut ctx,
+                    &headers,
+                    body.as_bytes(),
+                )
+                .await
+            };
+            let dispatched: Value =
+                serde_json::from_slice(&dispatched).expect("the final body is JSON");
+            assert_eq!(dispatched["method"], final_method);
+            match result {
+                PluginResult::Reject { body, .. } if refused => {
+                    let body: Value = serde_json::from_str(&body).expect("refusal is JSON");
+                    assert_eq!(body["id"], "req-1");
+                    assert_eq!(body["error"]["data"]["method"], final_method);
+                }
+                PluginResult::Continue if !refused => {}
+                other => panic!("{final_method}: unexpected final decision {other:?}"),
+            }
+        }
+    }
+}
+
+/// A route that rewrites onto `endpoint.path` stays checked there, and a request
+/// that touches the endpoint on neither path stays out of scope.
+#[tokio::test]
+async fn final_request_body_scope_covers_the_client_path_and_the_rewritten_path() {
+    let gateway = deny_message_send_plugin();
+    let envelope = json!({"jsonrpc": "2.0", "id": "req-1", "method": "message/send"});
+    for (client_path, backend_path, in_scope) in [
+        ("/public/agent", "/a2a", true),
+        ("/public/agent", "/internal/agent", false),
+    ] {
+        let (mut ctx, mut headers) = jsonrpc_ctx(envelope.clone());
+        ctx.path = client_path.to_string();
+        assert!(matches!(
+            gateway.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        rewrite_route_path(&mut ctx, backend_path);
+        assert_eq!(gateway.should_buffer_request_body(&ctx), in_scope);
+        let result = gateway
+            .on_final_request_body_with_context(&mut ctx, &headers, envelope.to_string().as_bytes())
+            .await;
+        assert_eq!(
+            matches!(result, PluginResult::Reject { .. }),
+            in_scope,
+            "{client_path} -> {backend_path}"
+        );
+    }
+}
+
+/// The public card URL names the path the client used, not the backend path a
+/// route rewrote it to.
+#[tokio::test]
+async fn agent_card_url_keeps_the_client_path_after_a_route_rewrite() {
+    let gateway = plugin(json!({}));
+    let (mut ctx, mut headers) = rest_ctx("GET", "/agents/planner/.well-known/agent-card.json");
+    assert!(matches!(
+        gateway.before_proxy(&mut ctx, &mut headers).await,
+        PluginResult::Continue
+    ));
+    rewrite_route_path(&mut ctx, "/internal/v2/.well-known/agent-card.json");
+    let card = json!({
+        "name": "planner",
+        "url": "https://planner.internal/a2a",
+        "agentCardUrl": "https://planner.internal/.well-known/agent-card.json",
+        "skills": []
+    })
+    .to_string();
+    let mut response_headers =
+        HashMap::from([("content-type".to_string(), "application/json".to_string())]);
+    let rewritten =
+        expect_http_card_rewrite(&gateway, &mut ctx, &mut response_headers, &card).await;
+    assert_eq!(
+        rewritten["agentCardUrl"],
+        "https://gateway.example.com/agents/planner/.well-known/agent-card.json"
+    );
 }
 
 // ─── A deferred cut ahead of the A2A inspector (#5826) ───────────────────

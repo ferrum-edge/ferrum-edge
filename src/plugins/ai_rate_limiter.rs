@@ -26,10 +26,21 @@
 //! gRPC-Web is likewise unsupported, but it rides the HTTP (and composed H3
 //! gRPC-Web) view, so this plugin can still observe it. Framed
 //! `application/grpc-web*` bodies — including the `+json` variants that
-//! `is_json_content_type` matches — are never buffered, never parsed as a
-//! bare JSON AI request, and never treated as a JSON usage document on the
-//! response side. They are classified as non-AI traffic and left untouched
-//! rather than being charged zero tokens against a budget.
+//! `is_json_content_type` matches — are never read as a bare JSON AI request,
+//! and never treated as a JSON usage document on the response side. They are
+//! classified as non-AI traffic and left untouched rather than being charged
+//! zero tokens against a budget. The label alone does not make a body framed:
+//! see "Which requests are AI calls".
+//!
+//! ## Which requests are AI calls
+//!
+//! The body decides, not its `Content-Type`. A `POST` that parses is judged by
+//! its LLM shape under any label. One that does not parse is an AI candidate
+//! this limiter cannot inspect when its label declares JSON, or when the shared
+//! sniff (`utils::json_sniff`) says some JSON decoder may read a document from
+//! it (UTF-16 and UTF-32 text, for example). A declared `charset` other than
+//! UTF-8 makes a readable body uninspectable as well. Forms, prose, uploads and
+//! gRPC-Web frames stay outside the budget.
 
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::plugins::utils::principal::{self, Principal};
@@ -56,6 +67,7 @@ use super::utils::ai_usage_stream::{
 };
 use super::utils::body_transform::is_json_content_type;
 use super::utils::content_encoding::{DecodeLimits, parse_content_codings};
+use super::utils::json_sniff;
 use super::utils::rate_limit::{
     AiRateLimitOp, AiTokenRateAlgorithm, ENFORCEMENT_UNAVAILABLE_BODY,
     ENFORCEMENT_UNAVAILABLE_STATUS, LocalStateSemantics, RATE_LIMIT_REDIS_CONFIG_KEYS,
@@ -1540,8 +1552,15 @@ impl AiRateLimiter {
     /// Used for the pre-`before_proxy` decompression path, where an
     /// unavailable or malformed view defers to the final request-body hook
     /// instead of deciding now.
-    fn classify_staged_json(&self, ctx: &RequestContext) -> Option<RequestClass> {
+    fn classify_staged_json(
+        &self,
+        ctx: &RequestContext,
+        content_type: Option<&str>,
+    ) -> Option<RequestClass> {
         let text = ctx.metadata.get("request_body")?;
+        if json_sniff::declares_unreadable_charset(content_type) {
+            return Some(self.classify_body_bytes(ctx, text.as_bytes(), content_type));
+        }
         let json = parse_request_json(text)?;
         Some(self.classify_json(ctx, &json))
     }
@@ -1557,12 +1576,12 @@ impl AiRateLimiter {
     /// JSON, so framed traffic stays out of scope.
     ///
     /// A `POST` whose body does NOT parse is an uninspectable AI candidate —
-    /// handled like a still-compressed body — when it is labelled JSON or
-    /// starts like a JSON object, under ANY label, gRPC-Web included: nesting
-    /// past the parser's depth limit or a document only a lenient upstream
-    /// accepts must not make a provider call free (`ai_rate_limiter-MUSE-2`,
-    /// `PR6847-SOL-1`). An empty body, prose, binary uploads, and genuine
-    /// frames stay non-AI.
+    /// handled like a still-compressed body — when it is labelled JSON or may
+    /// be a JSON document by the shared sniff, under ANY label, gRPC-Web
+    /// included (see [`Self::classify_body_bytes`]): nesting past the parser's
+    /// depth limit, or a document only a lenient upstream accepts, must not
+    /// make a provider call free (`ai_rate_limiter-MUSE-2`, `PR6847-SOL-1`). An
+    /// empty body, prose, binary uploads, and genuine frames stay non-AI.
     ///
     /// Only `POST` is in scope at all: a body-bearing `GET` (another plugin may
     /// stage one) never consults the budget (`PR6847-SOL-5`).
@@ -1570,42 +1589,65 @@ impl AiRateLimiter {
         &self,
         ctx: &RequestContext,
         is_post: bool,
-        json_label: bool,
+        content_type: Option<&str>,
     ) -> RequestClass {
         if !is_post {
             return RequestClass::NonAi;
         }
         let Some(text) = ctx.metadata.get("request_body") else {
             // No text view: an empty body, or bytes that are not UTF-8 (for
-            // example UTF-16 JSON, which lenient parsers accept). Only a JSON
-            // label on a non-empty body still suggests an AI call.
+            // example UTF-16 JSON, which lenient parsers accept). Under a JSON
+            // label a non-empty one is a candidate. Under any other label the
+            // bytes decide, and only the final request-body hook sees them: no
+            // digest is recorded here, so it classifies them.
             let non_empty = ctx
                 .metadata
                 .get("request_body_size_bytes")
                 .and_then(|size| size.parse::<u64>().ok())
                 .is_some_and(|size| size > 0);
-            return if json_label && non_empty {
+            return if declares_json_request(content_type) && non_empty {
                 RequestClass::Uninspectable
             } else {
                 RequestClass::NonAi
             };
         };
-        self.classify_body_bytes(ctx, text.as_bytes(), json_label)
+        self.classify_body_bytes(ctx, text.as_bytes(), content_type)
     }
 
-    /// Classify one candidate `POST` body from its bytes: a parsed document
-    /// by its LLM shape, an unparseable one by [`unparseable_body_class`].
-    /// Shared by `before_proxy` and the final request-body hook so the two
-    /// boundaries cannot disagree about a body (`PR6847-SOL-4`).
+    /// Classify one candidate `POST` body from its label and bytes: a parsed
+    /// document by its LLM shape, and one that cannot be read by whether it may
+    /// be a JSON document at all. Shared by `before_proxy` and the final
+    /// request-body hook so the two boundaries cannot disagree about a body
+    /// (`PR6847-SOL-4`).
+    ///
+    /// The body is read as UTF-8. Under a declared `charset` other than UTF-8
+    /// the provider may decode another document from the same bytes, so what
+    /// parses here is not evidence of anything: a JSON-labelled body, or one the
+    /// shared sniff says may be JSON, is then a candidate this limiter cannot
+    /// inspect. A native gRPC label (from a `grpc_web` translation) is not
+    /// sniffed: its length-prefixed frames begin with NUL bytes, as some JSON
+    /// encodings do.
     fn classify_body_bytes(
         &self,
         ctx: &RequestContext,
         body: &[u8],
-        json_label: bool,
+        content_type: Option<&str>,
     ) -> RequestClass {
-        match std::str::from_utf8(body).ok().and_then(parse_request_json) {
-            Some(json) => self.classify_json(ctx, &json),
-            None => unparseable_body_class(json_body_start(body), json_label),
+        if !json_sniff::declares_unreadable_charset(content_type)
+            && let Some(json) = std::str::from_utf8(body).ok().and_then(parse_request_json)
+        {
+            return self.classify_json(ctx, &json);
+        }
+        let may_be_json = if declares_json_request(content_type) {
+            !is_blank_body(body)
+        } else {
+            !json_sniff::is_native_grpc_label(content_type)
+                && json_sniff::sniffed_body_may_be_json(content_type, body)
+        };
+        if may_be_json {
+            RequestClass::Uninspectable
+        } else {
+            RequestClass::NonAi
         }
     }
 
@@ -1772,7 +1814,7 @@ impl AiRateLimiter {
         // `on_unmetered_response` policy. A JSON body that does not parse at
         // all is an uninspectable candidate (`ai_rate_limiter-MUSE-2`).
         let class = if inspectable {
-            self.classify_body_bytes(ctx, body, true)
+            self.classify_body_bytes(ctx, body, Some(content_type))
         } else {
             RequestClass::Uninspectable
         };
@@ -1856,9 +1898,16 @@ impl AiRateLimiter {
         headers: &HashMap<String, String>,
         body: &[u8],
     ) -> PluginResult {
-        if ctx.method != "POST" || has_non_identity_content_encoding(headers) || body.is_empty() {
+        // The representation gate stages the plaintext of a coded body this
+        // instance claimed (see `enforces_final_request_body_policy`). A coded
+        // body without one is either admitted already or not in scope.
+        let decoded_view = ctx.inspectable_final_request_body_owned();
+        let still_encoded = decoded_view.is_none() && has_non_identity_content_encoding(headers);
+        let body: &[u8] = decoded_view.as_deref().unwrap_or(body);
+        if ctx.method != "POST" || still_encoded || body.is_empty() {
             return PluginResult::Continue;
         }
+        let content_type = headers.get("content-type").map(String::as_str);
         let already_admitted = self.response_accounting_candidate(ctx);
         if already_admitted && self.model_limits.is_empty() {
             return PluginResult::Continue;
@@ -1867,18 +1916,19 @@ impl AiRateLimiter {
             .metadata
             .get(&self.keys.classified_body_digest)
             .and_then(|digest| digest.parse::<u64>().ok());
-        if classified_digest == Some(request_body_digest(body)) {
+        // Unchanged bytes keep their classification, unless a header rule may
+        // have changed the charset they are read in.
+        if classified_digest == Some(request_body_digest(body))
+            && !json_sniff::declares_unreadable_charset(content_type)
+        {
             return PluginResult::Continue;
         }
         if already_admitted {
-            return self.reattribute_final_model(ctx, body).await;
+            return self.reattribute_final_model(ctx, content_type, body).await;
         }
 
-        let content_type = headers.get("content-type").map(String::as_str);
-        let json_label = !content_type.is_some_and(is_framed_grpc_content_type)
-            && content_type.is_some_and(is_json_content_type);
         let (estimate, prompt_estimate, budget_model, batch, uninspectable) =
-            match self.classify_body_bytes(ctx, body, json_label) {
+            match self.classify_body_bytes(ctx, body, content_type) {
                 RequestClass::Ai {
                     estimate,
                     prompt_estimate,
@@ -1926,26 +1976,27 @@ impl AiRateLimiter {
     /// may now name any model, so it is refused like any other request whose
     /// model budget cannot be established (`PR6847-SOL-3`); the gateway
     /// rejection releases the admitted reservation.
-    async fn reattribute_final_model(&self, ctx: &mut RequestContext, body: &[u8]) -> PluginResult {
-        let Some(json) = std::str::from_utf8(body).ok().and_then(parse_request_json) else {
-            if json_body_start(body).is_some() {
-                return self.reject_unknown_model(false);
-            }
-            return PluginResult::Continue;
-        };
-        if !json_looks_like_ai_request(&json, self.cohere_native_request(ctx)) {
-            return PluginResult::Continue;
-        }
-        let Ok(final_model) = self.matched_budget_model(&json) else {
-            return self.reject_mixed_model_batch();
+    async fn reattribute_final_model(
+        &self,
+        ctx: &mut RequestContext,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> PluginResult {
+        let class = self.classify_body_bytes(ctx, body, content_type);
+        let (estimate, prompt_estimate, final_model) = match class {
+            RequestClass::Ai {
+                estimate,
+                prompt_estimate,
+                budget_model,
+                ..
+            } => (estimate, prompt_estimate, budget_model),
+            RequestClass::MixedModelBatch => return self.reject_mixed_model_batch(),
+            RequestClass::Uninspectable => return self.reject_unknown_model(false),
+            RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
         if final_model.as_deref() == self.budget_model(ctx) {
             return PluginResult::Continue;
         }
-        let estimate = self.estimate_request_tokens_from_json(&json);
-        let prompt_estimate = self.prompt_estimate(&json, estimate);
-        // Release the parsed document before the backend round trips.
-        drop(json);
 
         let reserved_tokens = self.reserved_tokens(ctx);
         if reserved_tokens > 0 {
@@ -2260,6 +2311,11 @@ impl AiRateLimiter {
 
     /// Bounded, budget-charged plaintext view of a buffered response body.
     ///
+    /// `coding` is what the bytes really carry
+    /// ([`super::response_representation::pre_transport_body_coding`]), not the
+    /// live header field: a co-located `compression` plugin has already announced
+    /// a coding it applies later.
+    ///
     /// Returns the body untouched when no content coding was applied, an owned
     /// plaintext buffer when one was, and a fixed unmetered reason when the
     /// representation cannot be reduced safely. A refusal never falls back to
@@ -2275,13 +2331,13 @@ impl AiRateLimiter {
     /// ordinary traffic on a shared proxy never pays for a decode.
     fn decoded_inspection_body<'a>(
         &self,
-        response_headers: &HashMap<String, String>,
+        coding: Option<&str>,
         body: &'a [u8],
     ) -> Result<std::borrow::Cow<'a, [u8]>, &'static str> {
-        let Some(header) = response_headers.get("content-encoding") else {
+        let Some(coding) = coding else {
             return Ok(std::borrow::Cow::Borrowed(body));
         };
-        let Ok(codings) = parse_content_codings(header) else {
+        let Ok(codings) = parse_content_codings(coding) else {
             return Err("undecodable_content_encoding");
         };
         if codings.iter().all(|coding| coding == "identity") {
@@ -2613,27 +2669,22 @@ fn parse_request_json(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(text).ok()
 }
 
-/// First significant byte of a request body (after a UTF-8 BOM and ASCII
-/// whitespace), or `None` for a blank body.
-fn json_body_start(body: &[u8]) -> Option<u8> {
-    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
-    body.iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
+/// Whether a request label declares a JSON document. A framed gRPC / gRPC-Web
+/// label never does: its `+json` suffix describes the messages inside the
+/// frames, so a body under it is sniffed like one under any other label.
+fn declares_json_request(content_type: Option<&str>) -> bool {
+    content_type.is_some_and(|content_type| {
+        is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
+    })
 }
 
-/// Scope of a `POST` body that does not parse, from its first significant
-/// byte: blank is non-AI; a body that begins like a JSON object — whatever its
-/// label — or any non-blank JSON-labelled body is an uninspectable AI
-/// candidate; anything else (prose, binary, a gRPC-Web frame's flag byte) is
-/// non-AI.
-fn unparseable_body_class(first: Option<u8>, json_label: bool) -> RequestClass {
-    match first {
-        None => RequestClass::NonAi,
-        Some(b'{') => RequestClass::Uninspectable,
-        Some(_) if json_label => RequestClass::Uninspectable,
-        Some(_) => RequestClass::NonAi,
-    }
+/// Whether a request body holds nothing but ASCII whitespace after an optional
+/// UTF-8 byte-order mark.
+fn is_blank_body(body: &[u8]) -> bool {
+    body.strip_prefix(b"\xEF\xBB\xBF")
+        .unwrap_or(body)
+        .iter()
+        .all(u8::is_ascii_whitespace)
 }
 
 /// Cheap in-process digest of a request body, used only to tell whether the
@@ -3413,14 +3464,15 @@ impl Plugin for AiRateLimiter {
     }
 
     fn should_buffer_request_body(&self, ctx: &RequestContext) -> bool {
-        // This plugin cannot decode a compressed body itself. Withdraw its own
-        // buffering vote: a co-located `compression` plugin that supports the
-        // coding requests the pre-`before_proxy` buffer, normalizes it, and
-        // refreshes the plaintext view this limiter then reserves from. Without
-        // such a decoder the body stays encoded and takes the reconcile-only,
-        // fail-closed candidate path. Avoid buffering bytes this plugin cannot
-        // interpret merely to discover that they are encoded.
-        if has_non_identity_content_encoding(&ctx.headers) {
+        let content_type = ctx.headers.get("content-type").map(String::as_str);
+        // A JSON-labelled coded body needs no buffer. A co-located
+        // `compression` plugin that supports the coding requests the
+        // pre-`before_proxy` buffer itself, normalizes the body, and refreshes
+        // the plaintext view this limiter then reserves from. Without such a
+        // decoder the label alone makes the request a reconcile-only,
+        // fail-closed candidate. Avoid buffering bytes merely to discover that
+        // they are encoded.
+        if has_non_identity_content_encoding(&ctx.headers) && declares_json_request(content_type) {
             return false;
         }
         // Every other `POST` is buffered, whatever its `Content-Type`: the label
@@ -3428,13 +3480,30 @@ impl Plugin for AiRateLimiter {
         // `text/plain`, with no label, or as `application/grpc-web+json` just
         // like `application/json` (`ai_rate_limiter-MUSE-3`). `before_proxy`
         // then classifies by the body itself; a genuine gRPC-Web frame never
-        // parses as JSON and stays out of scope. Native gRPC never reaches the
+        // parses as JSON and stays out of scope. A coded body among them is
+        // classified from the plaintext the representation gate decodes (see
+        // `enforces_final_request_body_policy`). Native gRPC never reaches the
         // HTTP view (see `supported_protocols`), and its streams are not
         // buffered here regardless.
+        ctx.method == "POST" && !json_sniff::is_native_grpc_label(content_type)
+    }
+
+    /// Claim a content-coded `POST` that `before_proxy` did not admit, so the
+    /// shared representation gate decodes it before the final hook classifies
+    /// it, or refuses it when it cannot. Under a JSON label the request is
+    /// already an admitted candidate and is not claimed. Under any other label
+    /// only the plaintext can tell an AI call from an ordinary upload.
+    fn enforces_final_request_body_policy(
+        &self,
+        ctx: &RequestContext,
+        headers: &HashMap<String, String>,
+        body: &[u8],
+    ) -> bool {
         ctx.method == "POST"
-            && !ctx.headers.get("content-type").is_some_and(|content_type| {
-                crate::proxy::backend_dispatch::is_native_grpc_content_type(content_type.as_bytes())
-            })
+            && !body.is_empty()
+            && has_non_identity_content_encoding(headers)
+            && !json_sniff::is_native_grpc_label(headers.get("content-type").map(String::as_str))
+            && !self.response_accounting_candidate(ctx)
     }
 
     fn needs_final_request_body_context(&self) -> bool {
@@ -3589,13 +3658,16 @@ impl Plugin for AiRateLimiter {
         //   Case B — the body stays compressed end to end (no co-located
         //     decompression, or an encoding `compression` does not support):
         //     `content-encoding` is still present and the body is never
-        //     inspectable, so fail closed — mark a POST JSON body as an AI
-        //     candidate so the unmetered policy still applies, leaving
-        //     GET/empty/non-JSON traffic exempt.
+        //     inspectable here, so fail closed — mark a POST JSON body as an
+        //     AI candidate so the unmetered policy still applies. A `POST` under
+        //     any other label may still be an AI call: the final request-body
+        //     hook classifies it from the plaintext the representation gate
+        //     decodes. A `GET` stays exempt.
         //   Case C — uncompressed: classify the staged body itself, whatever
         //     its label (see `classify_staged_body`): a parseable LLM-shaped
-        //     body is an AI call, an unparseable JSON-looking `POST` is an
-        //     uninspectable candidate, and everything else is out of scope.
+        //     body is an AI call, a `POST` that may be JSON but cannot be read
+        //     is an uninspectable candidate, and everything else is out of
+        //     scope.
         //
         // Read headers from the `headers` parameter, not `ctx.headers`: when no
         // plugin advertises `modifies_request_headers()` the handler `mem::take`s
@@ -3607,9 +3679,7 @@ impl Plugin for AiRateLimiter {
         // only if its staged body is in fact a bare LLM JSON document.
         let content_type = headers.get("content-type").map(String::as_str);
         let is_post = ctx.method == "POST";
-        let framed_label = content_type.is_some_and(is_framed_grpc_content_type);
-        let json_label = !framed_label && content_type.is_some_and(is_json_content_type);
-        let is_post_json = is_post && json_label;
+        let is_post_json = is_post && declares_json_request(content_type);
         let still_compressed = has_non_identity_content_encoding(headers);
         // Detect the decompressed-by-`compression` (Case A) path from the
         // compression-owned metadata, NOT a client-settable header. See
@@ -3619,7 +3689,8 @@ impl Plugin for AiRateLimiter {
                 .metadata
                 .contains_key(COMPRESSION_REQUEST_ENCODING_METADATA_KEY);
         let class = if still_compressed {
-            // Case B: uninspectable compressed body — fail closed for POST JSON.
+            // Case B: uninspectable compressed body — fail closed for POST
+            // JSON, and leave the rest to the final request-body hook.
             if is_post_json {
                 RequestClass::Uninspectable
             } else {
@@ -3628,11 +3699,11 @@ impl Plugin for AiRateLimiter {
         } else if decompressed_by_compression && is_post_json {
             // Case A: classify the refreshed plaintext, or defer the rare
             // fallback without a parseable text view to the final-body hook.
-            self.classify_staged_json(ctx)
+            self.classify_staged_json(ctx, content_type)
                 .unwrap_or(RequestClass::Deferred)
         } else {
             // Case C: uncompressed — classify the buffered inbound body.
-            self.classify_staged_body(ctx, is_post, json_label)
+            self.classify_staged_body(ctx, is_post, content_type)
         };
 
         // Out-of-scope traffic — a `GET`, a framed gRPC-Web call, a parsed
@@ -4313,7 +4384,9 @@ impl Plugin for AiRateLimiter {
             // working set is reserved against the shared retained-response
             // budget BEFORE it is allocated, so the fix cannot become an
             // uncharged decompression path.
-            let decoded = match self.decoded_inspection_body(response_headers, body) {
+            let coding =
+                super::response_representation::pre_transport_body_coding(ctx, response_headers);
+            let decoded = match self.decoded_inspection_body(coding, body) {
                 Ok(decoded) => decoded,
                 Err(detail) => {
                     unmetered_detail = detail;

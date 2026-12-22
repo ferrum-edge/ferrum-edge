@@ -86,6 +86,7 @@ use crate::dns::{DnsCache, DnsCacheResolver};
 use crate::retry::{ErrorClass, classify_reqwest_error};
 use crate::startup::{sanitize_startup_cause, sanitize_startup_scalar};
 use crate::tls::CrlList;
+use crate::tls::client_sessions::{AnyServerNameVerifier, SessionReuse};
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -379,7 +380,7 @@ impl std::fmt::Debug for PluginHttpClient {
 enum PluginTlsPosture {
     PlatformRoots,
     SkipVerification,
-    CustomCaBundle(Vec<reqwest::Certificate>),
+    CustomCaBundle(Arc<rustls::RootCertStore>),
     FailClosedCaBundle {
         source_id: String,
         reason: String,
@@ -558,26 +559,97 @@ fn generation_verifier(
     crate::tls::build_server_verifier_with_crls(roots.clone(), crls)
 }
 
-/// rustls config for [`PluginTlsPosture::CrlEnforced`]. Resumption is
-/// disabled so every new connection reaches the verifier's CRL checks,
-/// including each CRL's `nextUpdate`.
-fn crl_enforced_rustls_config(
-    verifier: &Arc<LiveCrlServerVerifier>,
+/// rustls config for a plugin client that verifies its server, installed with
+/// `use_preconfigured_tls`.
+///
+/// Every verified plugin client gets one: the config reqwest builds for itself
+/// keeps resuming sessions after the server's certificate has expired. `reuse`
+/// is [`SessionReuse::Never`] with gateway CRLs enforced, so every new
+/// connection reaches the verifier's CRL checks, including each CRL's
+/// `nextUpdate`.
+fn verified_rustls_config(
+    verifier: Arc<dyn rustls::client::danger::ServerCertVerifier>,
+    reuse: SessionReuse,
     alpn: PluginAlpn,
-) -> Result<rustls::ClientConfig, anyhow::Error> {
-    let startup_crls = Arc::clone(&verifier.current.load().crls);
-    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = verifier.clone();
-    let mut tls = crate::tls::backend_client_config_builder(None)?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier)
-        .with_no_client_auth();
+    client_auth: Option<&DedicatedClientAuth>,
+) -> Result<rustls::ClientConfig, String> {
+    let builder = crate::tls::auxiliary_client_config_builder()
+        .map_err(|_| "plugin TLS configuration failed".to_string())?
+        .with_server_verifier(verifier, reuse);
+    let mut tls = match client_auth {
+        Some((certs, key)) => builder
+            .with_client_auth_cert(certs.clone(), key.clone_key())
+            .map_err(|_| "plugin TLS client identity was refused".to_string())?,
+        None => builder.with_no_client_auth(),
+    };
     tls.alpn_protocols = alpn.protocols();
-    // The shared policy (a nonempty startup set is a precondition of this
-    // posture); then disabled outright, because a later live generation may
-    // differ and these configs are never rebuilt.
-    crate::tls::apply_crl_enforced_client_resumption(&mut tls, &startup_crls);
-    tls.resumption = rustls::client::Resumption::disabled();
     Ok(tls)
+}
+
+/// Server verifier for a plugin client with no gateway CRL to enforce: `roots`
+/// exclusively, or the platform's trust store without any.
+///
+/// The platform verifier is the one reqwest uses by default: the macOS keychain,
+/// the Windows certificate store, or the OS CA files on Linux. It fails when a
+/// Linux host has no CA files.
+fn unrevoked_server_verifier(
+    roots: Option<rustls::RootCertStore>,
+) -> Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String> {
+    let Some(roots) = roots else {
+        let provider = Arc::new(crate::fips::base_crypto_provider());
+        let verifier = rustls_platform_verifier::Verifier::new(provider)
+            .map_err(|_| "platform trust roots could not be loaded".to_string())?;
+        return Ok(Arc::new(verifier));
+    };
+    let verifier = crate::tls::build_server_verifier_with_crls(roots, &[])
+        .map_err(|_| "plugin CA bundle could not be applied".to_string())?;
+    Ok(verifier)
+}
+
+/// rustls config for a dedicated plugin client with no gateway CRL to enforce.
+/// It trusts `custom_ca_pem` exclusively, else the platform's trust store.
+/// Without `verify_hostname` the bundle is required.
+fn unrevoked_rustls_config(
+    custom_ca_pem: Option<&[u8]>,
+    verify_hostname: bool,
+    alpn: PluginAlpn,
+    client_auth: Option<&DedicatedClientAuth>,
+) -> Result<rustls::ClientConfig, String> {
+    let roots = custom_ca_pem.map(exclusive_root_store).transpose()?;
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = if verify_hostname {
+        unrevoked_server_verifier(roots)?
+    } else {
+        let roots = roots.ok_or_else(|| {
+            "verifying only the certificate chain requires a CA bundle".to_string()
+        })?;
+        Arc::new(AnyServerNameVerifier::new(roots))
+    };
+    verified_rustls_config(verifier, SessionReuse::UntilChainExpires, alpn, client_auth)
+}
+
+/// The rustls config of a dedicated plugin client that trusts `ca_pem`, for
+/// tests that drive its handshakes directly.
+#[doc(hidden)]
+pub(crate) fn dedicated_rustls_config_for_test(
+    ca_pem: &[u8],
+    verify_hostname: bool,
+) -> Result<rustls::ClientConfig, String> {
+    unrevoked_rustls_config(Some(ca_pem), verify_hostname, PluginAlpn::Http1Only, None)
+}
+
+/// The certificates of a PEM bundle as an exclusive trust store. Errors are
+/// fixed text: they reach logs.
+fn exclusive_root_store(pem: &[u8]) -> Result<rustls::RootCertStore, String> {
+    use rustls::pki_types::pem::PemObject;
+
+    let mut roots = rustls::RootCertStore::empty();
+    for certificate in rustls::pki_types::CertificateDer::pem_slice_iter(pem) {
+        let certificate = certificate.map_err(|_| "malformed PEM CA bundle".to_string())?;
+        roots
+            .add(certificate)
+            .map_err(|_| "CA bundle holds an unusable certificate".to_string())?;
+    }
+    Ok(roots)
 }
 
 /// The three shared clients built for one CRL generation.
@@ -645,9 +717,9 @@ impl CrlClientRotation {
     }
 }
 
-/// Builds a dedicated plugin `reqwest::Client`. Receives the gateway-CRL
-/// rustls config to install with `use_preconfigured_tls`, or `None` when no
-/// gateway CRL applies (the plugin keeps its own TLS settings).
+/// Builds a dedicated plugin `reqwest::Client`. Receives the rustls config to
+/// install with `use_preconfigured_tls`, or `None` when the client verifies no
+/// server (the plugin keeps its own TLS settings).
 type DedicatedClientBuild =
     dyn Fn(Option<rustls::ClientConfig>) -> Result<reqwest::Client, String> + Send + Sync;
 
@@ -679,35 +751,27 @@ pub(crate) type DedicatedClientAuth = (
     rustls::pki_types::PrivateKeyDer<'static>,
 );
 
-/// rustls config for a dedicated plugin client: the live-CRL verifier, the
-/// plugin's client identity, its ALPN, and resumption disabled so every new
-/// connection reaches the CRL checks.
-fn dedicated_tls_config(
-    verifier: &Arc<LiveCrlServerVerifier>,
-    alpn: PluginAlpn,
-    client_auth: Option<&DedicatedClientAuth>,
-) -> Result<rustls::ClientConfig, String> {
-    let startup_crls = Arc::clone(&verifier.current.load().crls);
-    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = verifier.clone();
-    let builder = crate::tls::backend_client_config_builder(None)
-        .map_err(|_| "plugin TLS configuration failed".to_string())?
-        .dangerous()
-        .with_custom_certificate_verifier(verifier);
-    let mut tls = match client_auth {
-        Some((certs, key)) => builder
-            .with_client_auth_cert(certs.clone(), key.clone_key())
-            .map_err(|_| "plugin TLS client identity was refused".to_string())?,
-        None => builder.with_no_client_auth(),
-    };
-    tls.alpn_protocols = alpn.protocols();
-    crate::tls::apply_crl_enforced_client_resumption(&mut tls, &startup_crls);
-    tls.resumption = rustls::client::Resumption::disabled();
-    Ok(tls)
+/// How a dedicated plugin client verifies its server.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DedicatedVerification {
+    /// The certificate chain and the server name, plus the gateway CRLs when
+    /// they are enforced.
+    Full,
+    /// The certificate chain only, against the plugin's own CA bundle: the
+    /// operator turned the hostname check off, and with it the gateway CRLs.
+    ChainOnly,
+    /// Nothing: the plugin disabled verification, or the client speaks no TLS.
+    Disabled,
 }
 
 impl DedicatedRotation {
     fn build_for(&self, crls: CrlList) -> Result<Arc<DedicatedGeneration>, String> {
-        let tls = dedicated_tls_config(&self.verifier, self.alpn, self.client_auth.as_ref())?;
+        let tls = verified_rustls_config(
+            self.verifier.clone(),
+            SessionReuse::Never,
+            self.alpn,
+            self.client_auth.as_ref(),
+        )?;
         let client = (self.build)(Some(tls))?;
         Ok(Arc::new(DedicatedGeneration {
             crls,
@@ -771,7 +835,7 @@ enum DedicatedPluginClientInner {
 }
 
 impl DedicatedPluginClient {
-    /// A client that applies no gateway CRL (verification disabled by the
+    /// A client that follows no gateway CRL (verification disabled by the
     /// plugin, or none configured).
     pub(crate) fn fixed(client: reqwest::Client) -> Self {
         Self {
@@ -840,16 +904,16 @@ impl PluginTlsPosture {
             }
         };
 
-        match reqwest::Certificate::from_pem_bundle(ca_material.bytes.expose_secret()) {
-            Ok(certs) if !certs.is_empty() => Self::CustomCaBundle(certs),
+        match exclusive_root_store(ca_material.bytes.expose_secret()) {
+            Ok(roots) if !roots.is_empty() => Self::CustomCaBundle(Arc::new(roots)),
             Ok(_) => Self::fail_closed(
                 ca_material.display_source_id,
                 "`FERRUM_TLS_CA_BUNDLE_PATH`: CA bundle did not contain any PEM certificates"
                     .to_string(),
             ),
-            Err(_) => Self::fail_closed(
+            Err(reason) => Self::fail_closed(
                 ca_material.display_source_id,
-                "`FERRUM_TLS_CA_BUNDLE_PATH`: malformed PEM CA bundle".to_string(),
+                format!("`FERRUM_TLS_CA_BUNDLE_PATH`: {reason}"),
             ),
         }
     }
@@ -990,9 +1054,19 @@ impl PluginTlsPosture {
 
     fn apply(&self, builder: reqwest::ClientBuilder, alpn: PluginAlpn) -> reqwest::ClientBuilder {
         match self {
-            Self::PlatformRoots => builder,
+            Self::PlatformRoots => Self::apply_verified(
+                builder,
+                unrevoked_server_verifier(None),
+                SessionReuse::UntilChainExpires,
+                alpn,
+            ),
             Self::SkipVerification => builder.danger_accept_invalid_certs(true),
-            Self::CustomCaBundle(certs) => builder.tls_certs_only(certs.clone()),
+            Self::CustomCaBundle(roots) => Self::apply_verified(
+                builder,
+                unrevoked_server_verifier(Some(roots.as_ref().clone())),
+                SessionReuse::UntilChainExpires,
+                alpn,
+            ),
             Self::FailClosedCaBundle { source_id, reason } => {
                 tracing::debug!(
                     ca_bundle = %sanitize_startup_scalar(source_id),
@@ -1001,19 +1075,34 @@ impl PluginTlsPosture {
                 );
                 Self::apply_fail_closed_empty_trust(builder)
             }
-            Self::CrlEnforced(verifier) => match crl_enforced_rustls_config(verifier, alpn) {
-                Ok(tls) => builder
-                    .use_preconfigured_tls(tls)
-                    .tls_danger_accept_invalid_certs(false),
-                Err(error) => {
-                    tracing::error!(
-                        error = %sanitize_startup_cause(&error, &[]),
-                        "Failed to build the CRL-enforcing plugin HTTP TLS config; \
-                         applying an empty trust store"
-                    );
-                    Self::apply_fail_closed_empty_trust(builder)
-                }
-            },
+            // Disabled outright rather than for the CRLs of the moment: a later
+            // live generation may differ and these configs are never rebuilt.
+            Self::CrlEnforced(verifier) => {
+                Self::apply_verified(builder, Ok(verifier.clone()), SessionReuse::Never, alpn)
+            }
+        }
+    }
+
+    /// Install the rustls config for `verifier`, or an empty trust store when it
+    /// or the config could not be built.
+    fn apply_verified(
+        builder: reqwest::ClientBuilder,
+        verifier: Result<Arc<dyn rustls::client::danger::ServerCertVerifier>, String>,
+        reuse: SessionReuse,
+        alpn: PluginAlpn,
+    ) -> reqwest::ClientBuilder {
+        let tls = verifier.and_then(|verifier| verified_rustls_config(verifier, reuse, alpn, None));
+        match tls {
+            Ok(tls) => builder
+                .use_preconfigured_tls(tls)
+                .tls_danger_accept_invalid_certs(false),
+            Err(error) => {
+                tracing::error!(
+                    error = %sanitize_startup_cause(&error, &[]),
+                    "Failed to build the plugin HTTP TLS config; applying an empty trust store"
+                );
+                Self::apply_fail_closed_empty_trust(builder)
+            }
         }
     }
 }
@@ -1092,17 +1181,7 @@ fn try_build_plugin_client(
 fn fail_closed_rustls_client_config(
     http2_prior_knowledge: bool,
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(crate::fips::base_crypto_provider());
-    let builder = match rustls::ClientConfig::builder_with_provider(provider.clone())
-        .with_safe_default_protocol_versions()
-    {
-        Ok(builder) => builder,
-        Err(_) => rustls::ClientConfig::builder_with_provider(provider)
-            .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])?,
-    };
-    let mut tls = builder
-        .with_root_certificates(rustls::RootCertStore::empty())
-        .with_no_client_auth();
+    let mut tls = crate::tls::auxiliary_client_config_builder()?.trusting_no_server();
     tls.alpn_protocols = if http2_prior_knowledge {
         vec![b"h2".to_vec()]
     } else {
@@ -1290,7 +1369,7 @@ fn build_configured_plugin_client(
     //   - tls_no_verify=true   -> skip verification entirely
     //   - custom CA configured -> trust ONLY that parsed bundle
     //   - invalid custom CA    -> empty trust store (fail closed)
-    //   - no CA configured     -> reqwest 0.13 defaults
+    //   - no CA configured     -> the platform trust store (reqwest's default)
     //   - non-approved crypto provider under enforced FIPS -> inert (replaces
     //     the configured posture outright; see `apply_inert_crypto_posture`)
     if let Err(error) = &crypto_provider {
@@ -1816,9 +1895,9 @@ impl PluginHttpClient {
     /// when one is being followed, instead of freezing the startup snapshot
     /// [`Self::tls_crls`] into the sink's connector (#6651 item 4). Without a
     /// live verifier this is exactly the static snapshot verifier the sinks
-    /// built before. Resumption must stay disabled whenever
-    /// [`Self::enforces_gateway_crls`] holds so a resumed handshake cannot
-    /// skip the current generation's `nextUpdate` check.
+    /// built before. Build the sink's config with
+    /// `SessionReuse::for_revocation(self.enforces_gateway_crls())` so a resumed
+    /// handshake cannot skip the current generation's `nextUpdate` check.
     pub fn crl_server_verifier(
         &self,
         roots: rustls::RootCertStore,
@@ -1965,18 +2044,22 @@ impl PluginHttpClient {
     /// Build a plugin-owned `reqwest::Client` that applies the gateway CRLs
     /// when they are enforced (issue #6651).
     ///
-    /// `build` makes the client from the plugin's own builder settings. It is
-    /// called with `None` when no gateway CRL applies (no CRL configured at
-    /// startup, gateway `FERRUM_TLS_NO_VERIFY`, or `verify` false because the
-    /// plugin disabled verification), and the plugin keeps its own trust
-    /// settings. Otherwise it receives a rustls config to install with
-    /// `use_preconfigured_tls`: a verifier that follows the live CRL list over
-    /// `custom_ca_pem` (exclusively), else the gateway CA bundle, else the
-    /// bundled webpki roots, with `client_auth` presented when given. After a
-    /// CRL refresh the client is rebuilt on next use.
+    /// `build` makes the client from the plugin's own builder settings. With
+    /// [`DedicatedVerification::Disabled`] it is called with `None` and the
+    /// plugin keeps its own TLS settings. Otherwise it receives a rustls config
+    /// to install with `use_preconfigured_tls`, with `client_auth` presented
+    /// when given:
+    ///
+    /// - With no gateway CRL to apply (none configured at startup, gateway
+    ///   `FERRUM_TLS_NO_VERIFY`, or [`DedicatedVerification::ChainOnly`]) the
+    ///   client trusts `custom_ca_pem` exclusively, else the platform's trust
+    ///   store.
+    /// - Otherwise its verifier follows the live CRL list over `custom_ca_pem`
+    ///   (exclusively), else the gateway CA bundle, else the bundled webpki
+    ///   roots. After a CRL refresh the client is rebuilt on next use.
     pub(crate) fn dedicated_client(
         &self,
-        verify: bool,
+        verification: DedicatedVerification,
         custom_ca_pem: Option<&[u8]>,
         client_auth: Option<DedicatedClientAuth>,
         alpn: DedicatedClientAlpn,
@@ -1985,8 +2068,21 @@ impl PluginHttpClient {
         + Sync
         + 'static,
     ) -> Result<DedicatedPluginClient, String> {
-        if !verify || !self.crl_enforcement_configured {
-            return build(None).map(DedicatedPluginClient::fixed);
+        let alpn = match alpn {
+            DedicatedClientAlpn::Negotiated => PluginAlpn::Negotiated,
+            DedicatedClientAlpn::Http1Only => PluginAlpn::Http1Only,
+        };
+        let verify_hostname = match verification {
+            DedicatedVerification::Disabled => {
+                return build(None).map(DedicatedPluginClient::fixed);
+            }
+            DedicatedVerification::ChainOnly => false,
+            DedicatedVerification::Full => true,
+        };
+        if !verify_hostname || !self.crl_enforcement_configured {
+            let client_auth = client_auth.as_ref();
+            let tls = unrevoked_rustls_config(custom_ca_pem, verify_hostname, alpn, client_auth)?;
+            return build(Some(tls)).map(DedicatedPluginClient::fixed);
         }
         // CRLs are configured and verification is on, but the shared CRL
         // posture could not be built (its trust store or verifier failed):
@@ -2014,13 +2110,10 @@ impl PluginHttpClient {
             }
             None => Arc::clone(shared_verifier),
         };
-        let alpn = match alpn {
-            DedicatedClientAlpn::Negotiated => PluginAlpn::Negotiated,
-            DedicatedClientAlpn::Http1Only => PluginAlpn::Http1Only,
-        };
         let crls = verifier.live_generation();
-        let first = build(Some(dedicated_tls_config(
-            &verifier,
+        let first = build(Some(verified_rustls_config(
+            verifier.clone(),
+            SessionReuse::Never,
             alpn,
             client_auth.as_ref(),
         )?))?;

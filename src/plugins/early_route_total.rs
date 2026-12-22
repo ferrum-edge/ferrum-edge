@@ -47,9 +47,13 @@ pub struct EarlyHeaderChanges {
 }
 
 impl EarlyHeaderChanges {
-    /// Whether the header `name` may still change.
+    /// Whether the header `name` may still change. A plugin that strips or
+    /// installs a header also removes the other spellings a backend reads as
+    /// it (`x_api_key` for `x-api-key`), so names are compared that way.
     pub fn may_change(&self, name: &str) -> bool {
-        let named = |known: &String| known.eq_ignore_ascii_case(name);
+        let named = |known: &String| {
+            crate::proxy::headers::field_names_equivalent_for_backends(known, name)
+        };
         self.any || self.names.iter().any(named)
     }
 

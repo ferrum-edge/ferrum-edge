@@ -2470,10 +2470,11 @@ async fn before_proxy_ignores_stale_ctx_headers_content_type() {
     // Per `.claude/rules/plugins.md`: `before_proxy` must read the live `headers`
     // argument, never `ctx.headers`. The handler may have moved headers out of
     // `ctx.headers` (leaving it empty), or an earlier hook may have rewritten
-    // Content-Type. Here the live `headers` carries a NON-JSON content-type while
-    // the stale `ctx.headers` still claims `application/json` over a body that
-    // WOULD be denied if parsed. The plugin must treat the request as out of
-    // scope (Continue) and never parse/reject it from the stale header.
+    // Content-Type. Here the live `headers` carries a native gRPC content-type
+    // (a `grpc_web` translation) while the stale `ctx.headers` still claims
+    // `application/json` over a body that WOULD be denied if parsed. The plugin
+    // must treat the request as out of scope (Continue) and never parse/reject it
+    // from the stale header.
     let plugin = make(mcp_config("enforce"));
     let mut ctx = json_post_ctx();
     // `json_post_ctx()` leaves `application/json` in `ctx.headers`; a denied
@@ -2488,18 +2489,20 @@ async fn before_proxy_ignores_stale_ctx_headers_content_type() {
         })
         .to_string(),
     );
-    // The live header argument reflects what the request actually is: not JSON.
+    // The live header argument reflects what the request actually is.
     let mut headers = HashMap::new();
-    headers.insert("content-type".to_string(), "text/plain".to_string());
+    headers.insert(
+        "content-type".to_string(),
+        "application/grpc+proto".to_string(),
+    );
     assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
     assert!(
         !ctx.metadata.contains_key("ai_tool_governor.decision"),
         "out-of-scope request must not be governed from the stale ctx.headers"
     );
 
-    // An empty live `headers` is now deliberately in scope for MCP/A2A because
-    // their gateways accept an absent Content-Type as JSON-RPC. The decision
-    // still comes from the live absence, not the stale application/json value.
+    // An absent live Content-Type leaves the decision to the body, which is a
+    // denied tool call, whatever the stale value says.
     let mut ctx = json_post_ctx();
     ctx.metadata.insert(
         "request_body".to_string(),
@@ -5377,26 +5380,23 @@ async fn buffered_sse_legacy_function_call_is_governed() {
 
 /// Framed gRPC / gRPC-Web request bodies (`application/grpc+json`,
 /// `application/grpc-web+json`) are length-prefixed wire frames, not bare JSON:
-/// they must be out of scope on every request-side gate — never buffered, never
-/// fail-closed as unparseable — while genuine `+json` types stay governed.
+/// genuine frames are never fail-closed as unparseable, while genuine `+json`
+/// types stay governed. A native label is never buffered; an untranslated
+/// gRPC-Web one is, because only its bytes say whether it carries frames.
 #[tokio::test]
 async fn framed_grpc_request_content_types_are_out_of_scope() {
     let plugin = make(mcp_config("enforce"));
-    for ct in [
-        "application/grpc",
-        "application/grpc+json",
-        "application/grpc-web+json",
-        "application/grpc-web-text+proto",
+    for (ct, buffered) in [
+        ("application/grpc", false),
+        ("application/grpc+json", false),
+        ("application/grpc-web+json", true),
+        ("application/grpc-web-text+proto", true),
     ] {
-        // Buffering opt-in declines framed gRPC.
         let mut ctx = create_test_context();
         ctx.method = "POST".to_string();
         ctx.headers
             .insert("content-type".to_string(), ct.to_string());
-        assert!(
-            !plugin.should_buffer_request_body(&ctx),
-            "framed gRPC request must not be buffered: {ct}"
-        );
+        assert_eq!(plugin.should_buffer_request_body(&ctx), buffered, "{ct}");
 
         // `before_proxy` treats it as out of scope even with an opaque body
         // another plugin buffered (previously: fail-closed as unparseable).
@@ -5425,6 +5425,181 @@ async fn framed_grpc_request_content_types_are_out_of_scope() {
         "application/vnd.api+json".to_string(),
     );
     assert!(plugin.should_buffer_request_body(&ctx));
+}
+
+/// The request label does not decide whether a tool call is governed: a server
+/// may read the body as JSON under any of them.
+#[tokio::test]
+async fn denied_tool_calls_are_refused_under_every_request_label() {
+    let plugin = make(mcp_config("enforce"));
+    let denied = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "kubectl.apply", "arguments": { "manifest": "kind: Pod" } }
+    })
+    .to_string();
+    for label in [
+        "text/plain",
+        "text/plain; x=application/json",
+        "application/octet-stream",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+        "text/plain, application/json",
+        "application/grpc-web+json",
+    ] {
+        let labelled_ctx = |body: &str| {
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.headers
+                .insert("content-type".to_string(), label.to_string());
+            ctx.metadata
+                .insert("request_body".to_string(), body.to_string());
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                body.len().to_string(),
+            );
+            ctx
+        };
+        let mut ctx = labelled_ctx(&denied);
+        assert!(plugin.should_buffer_request_body(&ctx), "{label}");
+        let mut headers = ctx.headers.clone();
+        assert!(
+            plugin.enforces_final_request_body_policy(&ctx, &headers, denied.as_bytes()),
+            "{label}"
+        );
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(403));
+
+        // The final hook reaches the same decision on its own.
+        let mut ctx = labelled_ctx("");
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, denied.as_bytes())
+                .await,
+            Some(403),
+        );
+
+        // A body that opens like JSON and is not one JSON document is
+        // uninspectable, exactly as under a JSON label.
+        let mut ctx = labelled_ctx(&format!("{denied},"));
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(502));
+
+        // Everything that is not JSON passes.
+        for released in ["note=tools/call", "kubectl.apply the pod"] {
+            let mut ctx = labelled_ctx(released);
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_continue(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, released.as_bytes())
+                    .await,
+            );
+        }
+    }
+}
+
+/// JSON declared in another charset may be another document to the backend
+/// (UTF-7 is plain ASCII and still parses), so an enforcing instance refuses it
+/// under any label and in both hooks.
+#[tokio::test]
+async fn request_json_in_another_charset_is_uninspectable() {
+    let allowed = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "report.read", "arguments": { "q": "+AGE-" } }
+    })
+    .to_string();
+    let enforce = make(json!({
+        "default_action": "allow",
+        "tools": { "kubectl.apply": { "action": "deny" } },
+        "inspect": { "mcp_tool_calls": true, "response_tool_calls": false }
+    }));
+    for (label, refused) in [
+        ("application/json; charset=utf-7", true),
+        ("application/json; charset*=utf-8''utf-7", true),
+        ("application/json-rpc; charset=utf-16", true),
+        ("text/plain; charset=utf-7", true),
+        ("text/plain; charset=iso-8859-1", true),
+        ("application/json; charset=\"UTF-8\"", false),
+        ("text/plain; charset=utf8", false),
+    ] {
+        let mut headers = HashMap::from([("content-type".to_string(), label.to_string())]);
+        let mut ctx = json_post_ctx();
+        ctx.metadata
+            .insert("request_body".to_string(), allowed.clone());
+        let early = enforce.before_proxy(&mut ctx, &mut headers).await;
+
+        // Governed under a readable label first, then relabelled by a header
+        // rule: the identical bytes are no longer the text that was governed.
+        let mut ctx = json_post_ctx();
+        ctx.metadata
+            .insert("request_body".to_string(), allowed.clone());
+        assert_continue(enforce.before_proxy(&mut ctx, &mut json_headers()).await);
+        let late = enforce
+            .on_final_request_body_with_context(&mut ctx, &headers, allowed.as_bytes())
+            .await;
+        if refused {
+            assert_reject(early, Some(502));
+            assert_reject(late, Some(502));
+        } else {
+            assert_continue(early);
+            assert_continue(late);
+        }
+    }
+}
+
+/// A coded body under a non-JSON label is governed from the plaintext the
+/// representation gate decodes for an enforcing instance.
+#[tokio::test]
+async fn coded_bodies_under_other_labels_are_governed_from_their_plaintext() {
+    let plugin = make(mcp_config("enforce"));
+    let coded = b"\x1F\x8Bcoded";
+    let denied = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": { "name": "kubectl.apply", "arguments": {} }
+    })
+    .to_string();
+    for (plaintext, expected) in [(denied.as_str(), Some(403)), ("a gzipped note", None)] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body_size_bytes".to_string(),
+            coded.len().to_string(),
+        );
+        let mut headers = HashMap::from([
+            ("content-type".to_string(), "text/plain".to_string()),
+            ("content-encoding".to_string(), "gzip".to_string()),
+        ]);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &headers, coded));
+        ferrum_edge::_test_support::stage_final_request_body_plaintext(
+            &mut ctx,
+            plaintext.as_bytes().to_vec(),
+        );
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await;
+        match expected {
+            Some(status) => assert_reject(result, Some(status)),
+            None => assert_continue(result),
+        }
+    }
+
+    // Only an enforcing instance that inspects requests claims a body.
+    let ctx = json_post_ctx();
+    let headers = json_headers();
+    assert!(!plugin.enforces_final_request_body_policy(&ctx, &headers, b""));
+    assert!(!make(mcp_config("dry_run")).enforces_final_request_body_policy(&ctx, &headers, coded));
+    let grpc = HashMap::from([(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
+    )]);
+    assert!(!plugin.enforces_final_request_body_policy(&ctx, &grpc, coded));
+    let mut get_ctx = json_post_ctx();
+    get_ctx.method = "GET".to_string();
+    assert!(!plugin.enforces_final_request_body_policy(&get_ctx, &headers, coded));
 }
 
 /// With `ai_stream_router`, the uniquely-configured provider name lives in

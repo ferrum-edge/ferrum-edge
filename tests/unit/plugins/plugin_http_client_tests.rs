@@ -139,8 +139,8 @@ async fn invalid_ca_der_constructor_logs_keep_fixed_failure_reason() {
     let _env = crate::unit::env_lock::EnvGuard::new(&[]);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("'HTTP_CA_DER_FILENAME_MARKER.pem");
-    // Valid PEM framing reaches the actual reqwest builder; these bytes are
-    // the supplied scalar 927451, not an X.509 trust anchor.
+    // Valid PEM framing reaches trust-store construction; these bytes are the
+    // supplied scalar 927451, not an X.509 trust anchor.
     std::fs::write(
         &path,
         "-----BEGIN CERTIFICATE-----\nOTI3NDUx\n-----END CERTIFICATE-----\n",
@@ -164,9 +164,9 @@ async fn invalid_ca_der_constructor_logs_keep_fixed_failure_reason() {
     drop(guard);
     let captured = logs.contents();
     for expected in [
-        "Failed to build fully-configured plugin HTTP client",
-        "Failed to build minimal DNS-cached fallback plugin client",
-        "error=plugin HTTP client construction failed",
+        "Failed to load configured plugin HTTP CA bundle",
+        "Applying empty trust store for invalid plugin HTTP CA bundle",
+        "`FERRUM_TLS_CA_BUNDLE_PATH`: CA bundle holds an unusable certificate",
     ] {
         assert!(
             captured.contains(expected),
@@ -1163,12 +1163,13 @@ fn plugin_http_client_terminal_fallback_is_fail_closed_no_proxy_no_redirect() {
         "terminal reconstruction must use an explicit empty rustls root store"
     );
     assert!(
-        uncommented_terminal.contains("RootCertStore::empty()"),
+        uncommented_terminal.contains(".trusting_no_server()"),
         "preconfigured reconstruction must install an empty trust store"
     );
     assert!(
-        uncommented_terminal.contains("builder_with_provider"),
-        "preconfigured reconstruction must not panic via rustls ClientConfig::builder()"
+        uncommented_terminal.contains("auxiliary_client_config_builder()"),
+        "preconfigured reconstruction must name its provider: rustls ClientConfig::builder() \
+         panics without a process default"
     );
     assert!(
         !uncommented_terminal.contains("ClientConfig::builder()"),
@@ -1674,16 +1675,16 @@ mod plugin_egress_crls {
     use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    const HOST: &str = "plugin-crl.invalid";
+    pub(super) const HOST: &str = "plugin-crl.invalid";
     const REVOKED_SERIAL: u64 = 0x6621;
     const OTHER_SERIAL: u64 = 0x6622;
 
-    struct TestCa {
-        cert_pem: String,
-        issuer: Issuer<'static, KeyPair>,
+    pub(super) struct TestCa {
+        pub(super) cert_pem: String,
+        pub(super) issuer: Issuer<'static, KeyPair>,
     }
 
-    fn test_ca() -> TestCa {
+    pub(super) fn test_ca() -> TestCa {
         let key_pair = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("CA key");
         let mut params = CertificateParams::new(Vec::<String>::new()).expect("CA params");
         params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
@@ -1786,8 +1787,8 @@ mod plugin_egress_crls {
         port
     }
 
-    fn plugin_client(
-        ca_path: &str,
+    pub(super) fn plugin_client(
+        ca_path: Option<&str>,
         crls: Vec<CertificateRevocationListDer<'static>>,
     ) -> PluginHttpClient {
         let dns_cache = DnsCache::new(DnsConfig {
@@ -1804,7 +1805,7 @@ mod plugin_egress_crls {
             0,
             100,
             false,
-            Some(ca_path),
+            ca_path,
             Arc::new(crls),
             "default",
             BackendEgressPolicy::unrestricted(),
@@ -1813,7 +1814,7 @@ mod plugin_egress_crls {
         )
     }
 
-    async fn fetch(client: &reqwest::Client, port: u16) -> Result<u16, reqwest::Error> {
+    pub(super) async fn fetch(client: &reqwest::Client, port: u16) -> Result<u16, reqwest::Error> {
         client
             .get(format!("https://{HOST}:{port}/.well-known/jwks.json"))
             .send()
@@ -1821,7 +1822,7 @@ mod plugin_egress_crls {
             .map(|response| response.status().as_u16())
     }
 
-    fn write_ca(ca: &TestCa) -> tempfile::NamedTempFile {
+    pub(super) fn write_ca(ca: &TestCa) -> tempfile::NamedTempFile {
         let mut ca_file = tempfile::NamedTempFile::new().expect("CA temp file");
         ca_file
             .write_all(ca.cert_pem.as_bytes())
@@ -1838,7 +1839,7 @@ mod plugin_egress_crls {
         let port = spawn_https_origin(&cert_pem, &key_pem).await;
 
         // Baseline: the CA-signed certificate is trusted without a CRL.
-        let no_crl = plugin_client(&ca_path, Vec::new());
+        let no_crl = plugin_client(Some(&ca_path), Vec::new());
         assert_eq!(
             fetch(&no_crl.get().expect("shared client"), port)
                 .await
@@ -1848,7 +1849,7 @@ mod plugin_egress_crls {
 
         // A CRL for the same issuer that does not list this serial still
         // admits it: the CRL posture keeps the configured trust anchors.
-        let other_crl = plugin_client(&ca_path, vec![crl_revoking(&ca, OTHER_SERIAL)]);
+        let other_crl = plugin_client(Some(&ca_path), vec![crl_revoking(&ca, OTHER_SERIAL)]);
         for client in [
             other_crl.get().expect("shared client"),
             other_crl.get_http1().expect("HTTP/1.1 companion"),
@@ -1864,7 +1865,7 @@ mod plugin_egress_crls {
         // The CRL revoking this serial refuses the handshake on the shared
         // client and the HTTP/1.1 companion. (The HTTP/2 companion shares the
         // same posture; this HTTP/1.1-only origin cannot prove it separately.)
-        let revoked = plugin_client(&ca_path, vec![crl_revoking(&ca, REVOKED_SERIAL)]);
+        let revoked = plugin_client(Some(&ca_path), vec![crl_revoking(&ca, REVOKED_SERIAL)]);
         for (shape, client) in [
             ("shared", revoked.get().expect("shared client")),
             ("http1", revoked.get_http1().expect("HTTP/1.1 companion")),
@@ -1889,7 +1890,7 @@ mod plugin_egress_crls {
 
         let startup = vec![crl_revoking(&ca, OTHER_SERIAL)];
         let live = ferrum_edge::tls::shared_crl_list(Arc::new(startup.clone()));
-        let client = plugin_client(&ca_path, startup).with_live_crls(Arc::clone(&live));
+        let client = plugin_client(Some(&ca_path), startup).with_live_crls(Arc::clone(&live));
         let shared = || client.get().expect("shared client");
         assert_eq!(
             fetch(&shared(), port).await.expect("startup generation"),
@@ -1984,7 +1985,7 @@ mod plugin_egress_crls {
 
         let startup = vec![crl_revoking(&ca, OTHER_SERIAL)];
         let live = ferrum_edge::tls::shared_crl_list(Arc::new(startup.clone()));
-        let client = plugin_client(&ca_path, startup).with_live_crls(Arc::clone(&live));
+        let client = plugin_client(Some(&ca_path), startup).with_live_crls(Arc::clone(&live));
         let shared = || client.get().expect("shared client");
 
         assert_eq!(fetch(&shared(), port).await.expect("first fetch"), 200);
@@ -2002,11 +2003,40 @@ mod plugin_egress_crls {
         );
     }
 
+    pub(super) fn spec_expose(
+        spec_url: &str,
+        client: PluginHttpClient,
+    ) -> ferrum_edge::plugins::spec_expose::SpecExpose {
+        ferrum_edge::plugins::spec_expose::SpecExpose::new(
+            &serde_json::json!({ "spec_url": spec_url, "cache_ttl_seconds": 0 }),
+            client,
+        )
+        .expect("spec_expose constructs")
+    }
+
+    /// The status `plugin` answers `/specz` with after fetching its spec.
+    pub(super) async fn fetch_spec(plugin: &ferrum_edge::plugins::spec_expose::SpecExpose) -> u16 {
+        use ferrum_edge::plugins::Plugin;
+
+        let mut ctx = ferrum_edge::plugins::RequestContext::new(
+            "127.0.0.1".to_string(),
+            "GET".to_string(),
+            "/specz".to_string(),
+        );
+        let mut proxy = super::super::plugin_utils::create_test_proxy();
+        proxy.listen_path = Some("/".to_string());
+        ctx.matched_proxy = Some(Arc::new(proxy));
+        match plugin.on_request_received(&mut ctx).await {
+            // A served spec is RejectBinary; a fetch failure is Reject.
+            ferrum_edge::plugins::PluginResult::Reject { status_code, .. }
+            | ferrum_edge::plugins::PluginResult::RejectBinary { status_code, .. } => status_code,
+            other => panic!("spec_expose must answer /specz itself, got {other:?}"),
+        }
+    }
+
     /// A dedicated plugin client (spec_expose) applies the gateway CRLs.
     #[tokio::test]
     async fn spec_expose_applies_the_gateway_crl() {
-        use ferrum_edge::plugins::Plugin;
-
         let ca = test_ca();
         let ca_file = write_ca(&ca);
         let ca_path = ca_file.path().to_str().expect("CA path").to_string();
@@ -2015,31 +2045,8 @@ mod plugin_egress_crls {
         let spec_url = format!("https://{HOST}:{port}/openapi.json");
 
         let fetch_status = |crls: Vec<CertificateRevocationListDer<'static>>| {
-            let spec_url = spec_url.clone();
-            let ca_path = ca_path.clone();
-            async move {
-                let plugin = ferrum_edge::plugins::spec_expose::SpecExpose::new(
-                    &serde_json::json!({ "spec_url": spec_url, "cache_ttl_seconds": 0 }),
-                    plugin_client(&ca_path, crls),
-                )
-                .expect("spec_expose constructs");
-                let mut ctx = ferrum_edge::plugins::RequestContext::new(
-                    "127.0.0.1".to_string(),
-                    "GET".to_string(),
-                    "/specz".to_string(),
-                );
-                let mut proxy = super::super::plugin_utils::create_test_proxy();
-                proxy.listen_path = Some("/".to_string());
-                ctx.matched_proxy = Some(Arc::new(proxy));
-                match plugin.on_request_received(&mut ctx).await {
-                    // A served spec is RejectBinary; a fetch failure is Reject.
-                    ferrum_edge::plugins::PluginResult::Reject { status_code, .. }
-                    | ferrum_edge::plugins::PluginResult::RejectBinary { status_code, .. } => {
-                        status_code
-                    }
-                    other => panic!("spec_expose must answer /specz itself, got {other:?}"),
-                }
-            }
+            let plugin = spec_expose(&spec_url, plugin_client(Some(&ca_path), crls));
+            async move { fetch_spec(&plugin).await }
         };
 
         assert_eq!(
@@ -2052,5 +2059,157 @@ mod plugin_egress_crls {
             502,
             "a revoked spec origin must not be trusted"
         );
+    }
+}
+
+// ── Session reuse on plugin egress ─────────────────────────────────────────
+
+mod plugin_egress_sessions {
+    use super::plugin_egress_crls::{
+        HOST, TestCa, fetch, fetch_spec, plugin_client, spec_expose, test_ca, write_ca,
+    };
+    use rcgen::{CertificateParams, KeyPair};
+    use rustls::HandshakeKind;
+    use rustls::pki_types::{PrivatePkcs8KeyDer, UnixTime};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    fn unix_now() -> u64 {
+        UnixTime::now().as_secs()
+    }
+
+    /// HTTPS origin whose certificate expires at `expires`. It answers one
+    /// request per connection and records how each connection was handshaken.
+    async fn spawn_origin(ca: &TestCa, expires: u64) -> (u16, Arc<Mutex<Vec<HandshakeKind>>>) {
+        let key = KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("leaf key");
+        let mut params = CertificateParams::new(vec![HOST.to_string()]).expect("leaf params");
+        params.not_before = time::OffsetDateTime::now_utc() - time::Duration::hours(1);
+        params.not_after =
+            time::OffsetDateTime::from_unix_timestamp(expires as i64).expect("expiration date");
+        let cert = params.signed_by(&key, &ca.issuer).expect("sign leaf");
+        let provider = Arc::new(ferrum_edge::fips::base_crypto_provider());
+        let config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("server protocol versions")
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![cert.der().clone()],
+                PrivatePkcs8KeyDer::from(key.serialize_der()).into(),
+            )
+            .expect("server config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTPS origin");
+        let port = listener.local_addr().expect("origin address").port();
+        let handshakes = Arc::new(Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&handshakes);
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let acceptor = acceptor.clone();
+                let recorded = Arc::clone(&recorded);
+                tokio::spawn(async move {
+                    let Ok(mut tls) = acceptor.accept(stream).await else {
+                        return;
+                    };
+                    if let Some(kind) = tls.get_ref().1.handshake_kind() {
+                        recorded.lock().expect("handshake record").push(kind);
+                    }
+                    let mut request = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+                        match tls.read(&mut buf).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(read) => request.extend_from_slice(&buf[..read]),
+                        }
+                    }
+                    let _ = tls
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                              content-length: 2\r\nconnection: close\r\n\r\n{}",
+                        )
+                        .await;
+                    let _ = tls.shutdown().await;
+                });
+            }
+        });
+        (port, handshakes)
+    }
+
+    /// Clients that trust `ca_path`: through the gateway CA bundle and, where
+    /// the platform trust store can be pointed at a file, without one.
+    fn shared_clients(ca_path: &str) -> Vec<(&'static str, reqwest::Client)> {
+        let bundle = plugin_client(Some(ca_path), Vec::new());
+        let mut clients = vec![
+            ("shared", bundle.get().expect("shared client")),
+            ("http1", bundle.get_http1().expect("HTTP/1.1 companion")),
+        ];
+        if cfg!(target_os = "linux") {
+            let env = crate::unit::env_lock::EnvGuard::new(&["SSL_CERT_FILE", "SSL_CERT_DIR"]);
+            env.set("SSL_CERT_FILE", ca_path);
+            env.unset("SSL_CERT_DIR");
+            let platform = plugin_client(None, Vec::new());
+            clients.push(("platform roots", platform.get().expect("shared client")));
+        }
+        clients
+    }
+
+    /// Real wall-clock expiry: reqwest keeps its TLS config private, so only a
+    /// connection after the expiration shows that the client the plugin uses
+    /// carries the session bound.
+    #[tokio::test]
+    async fn plugin_clients_verify_again_once_the_server_certificate_expires() {
+        let ca = test_ca();
+        let ca_file = write_ca(&ca);
+        let ca_path = ca_file.path().to_str().expect("CA path").to_string();
+        let clients = shared_clients(&ca_path);
+
+        // A runner too slow for the first certificate gets a longer-lived one.
+        for lifetime in [5, 20, 60] {
+            let expires = unix_now() + lifetime;
+            let (port, handshakes) = spawn_origin(&ca, expires).await;
+            let spec = spec_expose(
+                &format!("https://{HOST}:{port}/openapi.json"),
+                plugin_client(Some(&ca_path), Vec::new()),
+            );
+
+            let mut statuses = Vec::new();
+            for (_, client) in &clients {
+                for _ in 0..2 {
+                    statuses.push(fetch(client, port).await.ok());
+                }
+            }
+            for _ in 0..2 {
+                statuses.push(Some(fetch_spec(&spec).await));
+            }
+            if unix_now() > expires {
+                continue;
+            }
+            assert_eq!(statuses, vec![Some(200); 2 * (clients.len() + 1)]);
+            let recorded = handshakes.lock().expect("handshake record").clone();
+            assert_eq!(
+                recorded,
+                [HandshakeKind::Full, HandshakeKind::Resumed].repeat(clients.len() + 1),
+                "each client resumes its session while the certificate is valid"
+            );
+
+            while unix_now() <= expires {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+            for (label, client) in &clients {
+                assert!(
+                    fetch(client, port).await.is_err(),
+                    "{label}: an expired certificate must be refused on a new connection"
+                );
+            }
+            assert_eq!(
+                fetch_spec(&spec).await,
+                502,
+                "an expired spec origin must not be trusted"
+            );
+            return;
+        }
+        panic!("the runner could not complete the first requests within a minute");
     }
 }
