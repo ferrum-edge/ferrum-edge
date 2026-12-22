@@ -386,6 +386,19 @@ set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
 
+### `mcp_gateway` resource denies cover every spelling of a resource
+
+In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
+covers every spelling of the resource it names. A `resources/read` is refused
+with `-32001` when its upstream URI names a denied resource after
+percent-decoding, dot-segment resolution, or lowercasing of the scheme and
+authority. Before, only the literal upstream URI was compared.
+
+If two resources of one server differ only in one of these ways and just one of
+them is denied, both are now refused. Add an `allow` entry for the exact public
+URI of the one that must stay readable. A deny key with more than 8 levels of
+nested percent-encoding is rejected at load.
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in
