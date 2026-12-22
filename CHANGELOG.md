@@ -929,6 +929,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `PUT /api-specs/{id}`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
+- **The default egress baseline covers the metadata hosts of more clouds.**
+  Outside link-local it listed only the AWS IPv6 and Alibaba Cloud hosts. It now
+  also refuses `fd20:ce::254` (Google Cloud), `fd00:c1::a9fe:a9fe` (Oracle
+  Cloud), `fd00:42::42` (Scaleway), `fd00:a9fe:a9fe::1` (Akamai), `fd00:ec2::23`
+  (EKS Pod Identity Agent) and `168.63.129.16` (Azure WireServer). The
+  Kubernetes endpoint checks use the same list, and the WAF rules
+  `FE-SSRF-001` and `FE-SSRF-001-Q` name the same hosts. See the upgrade guide.
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
   `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
