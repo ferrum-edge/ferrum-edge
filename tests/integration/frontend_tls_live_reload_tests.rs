@@ -33,6 +33,12 @@ use tokio_rustls::TlsConnector;
 
 use crate::scaffolding::ports::reserve_port;
 
+// Reconnecting to every kind of running TLS listener after the client
+// certificate expired. A submodule so the existing
+// `frontend_tls_live_reload_tests` shard filter runs it.
+#[path = "frontend_tls_sessions/client_certificate_expiry_tests.rs"]
+mod client_certificate_expiry;
+
 fn ensure_crypto_provider() {
     let _ = crate::ring_provider::provider().install_default();
 }

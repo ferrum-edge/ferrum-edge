@@ -8,7 +8,6 @@ use std::time::{Duration, Instant};
 use ferrum_edge::config::types::{GatewayConfig, PluginConfig, PluginScope};
 use ferrum_edge::plugin_cache::PluginCache;
 use ferrum_edge::plugins::udp_logging::{UDP_LOGGING_CONFIG_KEYS, UdpLogging};
-use ferrum_edge::plugins::utils::sink_loss::{SinkLossReason, dropped_total};
 use ferrum_edge::plugins::{ALL_PROTOCOLS, Plugin, PluginHttpClient, validate_plugin_config};
 use rcgen::{
     CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256, PKCS_RSA_SHA256,
@@ -1540,19 +1539,18 @@ async fn expect_no_more_datagrams(listener: &UdpSocket, buffer: &mut [u8], label
     assert!(extra.is_err(), "{label}");
 }
 
-/// GHSA-cr65-wcww-rr49 reproduction shape with DTLS disabled: nine ordinary
-/// records co-batched with one oversized record. Before the fix no size gate
-/// ran on plain UDP, the whole batch failed with `Message too long`, and all
-/// nine innocent clients' records were destroyed.
+/// Nine ordinary records co-batched with one that no UDP datagram carries,
+/// although `max_entry_bytes` admits it: the long record is shortened to what
+/// the transport delivers, and none of the ten is lost.
 #[tokio::test]
-async fn test_udp_logging_plain_udp_oversized_record_spares_cobatched_siblings() {
+async fn test_udp_logging_plain_udp_shortens_a_record_over_the_datagram_maximum() {
     let listener = UdpSocket::bind("127.0.0.1:0")
         .await
         .expect("bind collector");
     let addr = listener.local_addr().expect("collector addr");
 
     // `flush_interval_ms` is set far out so only `batch_size` triggers the
-    // flush and all ten records are co-batched, as in the advisory reproduction.
+    // flush and all ten records are co-batched.
     let plugin = UdpLogging::new(
         &json!({
             "host": "127.0.0.1",
@@ -1569,49 +1567,37 @@ async fn test_udp_logging_plain_udp_oversized_record_spares_cobatched_siblings()
     plugin.start_background_tasks().expect("live start");
     plugin.commit_background_tasks();
 
-    let drops_before = ferrum_edge::_test_support::udp_logging_local_record_drops_for_test();
-    let sink_loss_before = dropped_total("udp_logging", SinkLossReason::SinkError);
-
     let ordinary = create_test_transaction_summary();
-    let mut attacker = create_test_transaction_summary();
-    // Admitted by `max_entry_bytes`, far past any UDP datagram maximum.
-    attacker.request_user_agent = Some("x".repeat(200_000));
+    let mut long = create_test_transaction_summary();
+    long.request_user_agent = Some("x".repeat(200_000));
 
     for _ in 0..9 {
         plugin.log(&ordinary).await;
     }
-    plugin.log(&attacker).await;
+    plugin.log(&long).await;
 
     let mut buffer = vec![0u8; 262_144];
-    let mut delivered = 0usize;
-    while delivered < 9 {
-        let len = recv_datagram(&listener, &mut buffer, "co-batched siblings").await;
+    let mut delivered = Vec::new();
+    while delivered.len() < 10 {
+        let len = recv_datagram(&listener, &mut buffer, "co-batched records").await;
         assert!(
             len <= 65_507,
             "no assembled datagram may exceed the IPv4 UDP payload maximum (got {len})"
         );
         let records: Vec<Value> =
             serde_json::from_slice(&buffer[..len]).expect("each datagram is a JSON array");
-        delivered += records.len();
+        delivered.extend(records);
     }
-    assert_eq!(delivered, 9, "exactly the nine ordinary records survive");
-
-    expect_no_more_datagrams(
-        &listener,
-        &mut buffer,
-        "the oversized record must be rejected locally, never put on the wire",
-    )
-    .await;
-    let drops_after = ferrum_edge::_test_support::udp_logging_local_record_drops_for_test();
-    assert!(
-        drops_after > drops_before,
-        "the record rejected alone must be counted as a local drop"
+    assert_eq!(delivered.len(), 10);
+    let (shortened, whole): (Vec<&Value>, Vec<&Value>) = delivered
+        .iter()
+        .partition(|record| record.get("truncated_fields").is_some());
+    assert_eq!(whole.len(), 9, "ordinary records are unchanged");
+    assert_eq!(
+        shortened[0]["truncated_fields"],
+        json!(["request_user_agent"])
     );
-    let sink_loss_after = dropped_total("udp_logging", SinkLossReason::SinkError);
-    assert!(
-        sink_loss_after > sink_loss_before,
-        "the rejected record must be published as a per-plugin sink loss"
-    );
+    assert_eq!(shortened[0]["response_status_code"], 200);
 }
 
 /// Control for the gate: a batch that already fits stays one datagram.

@@ -508,7 +508,7 @@ fbfef3a451a977938f9c5a2b865963bd9fba8dfeebf2b9d4a578dca2e38dea29  vendor/sqlx-co
 7fce598dbab8fa712d260447d66a68d7a19fa17d30d35f94be08dc1080dd641d  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/socket/mod.rs
 ca752ed2ac88eeeb27313194a4248a636cb3857aad1d612f24e4073ddc4d62c6  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/tls/mod.rs
 e87edff294c4322311b662fb78bb3a56d9095e6353ac4c0485cfabc8ef2d9757  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/tls/tls_native_tls.rs
-fe5b16e54370812c4311ccd9b5554183765a7e3a4f0cdcd80cf779caa6afa049  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/tls/tls_rustls.rs
+092d7ce403d3e697c2ba22d3a239683d57ed2add0f8c63f1bd3608e719c9673a  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/tls/tls_rustls.rs
 0165e75a20f0e2f8052244bbf97fe21bd4fb288ce1fe5564fc116238a8369001  vendor/sqlx-core-0.9.1-ferrum-patched/src/net/tls/util.rs
 94269a532ef60aaa31321e43af17cba2424f919a36501d862328ed05958a08de  vendor/sqlx-core-0.9.1-ferrum-patched/src/pool/connection.rs
 dbd98cd32d60361c515ae1311d461f5e09fd41d0033f37a65ae1417484c1d4be  vendor/sqlx-core-0.9.1-ferrum-patched/src/pool/executor.rs

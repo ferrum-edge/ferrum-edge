@@ -59,6 +59,7 @@ use ferrum_edge::time_compat::UtcTimestamp;
 const PASSTHROUGH_NAMESPACE: &str = "t5b-stream-tests-passthrough";
 const TCP_DENY_NAMESPACE: &str = "t5b-stream-tests-tcp-deny";
 const UDP_DENY_NAMESPACE: &str = "t5b-stream-tests-udp-deny";
+const UDP_DENY_LOG_NAMESPACE: &str = "t5b-stream-tests-udp-deny-log";
 const PROXY_ID: &str = "t5b-stream-proxy";
 const TEST_TIMEOUT: Duration = Duration::from_secs(5);
 const PER_ATTEMPT_STARTED_TIMEOUT: Duration = Duration::from_secs(2);
@@ -800,6 +801,91 @@ async fn udp_unadmitted_destination_is_silently_dropped() {
         admit_after - admit_before,
         0,
         "udp admit counter must NOT increment for rejected dest"
+    );
+
+    shutdown_tx.send(true).expect("shutdown");
+    let _ = tokio::time::timeout(TEST_TIMEOUT, join).await;
+}
+
+/// Collects what the test's log subscriber writes.
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().expect("log buffer").extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every refused datagram is counted, while the listener writes at most one
+/// warning per second about them.
+#[tokio::test]
+async fn udp_unadmitted_datagrams_share_one_warning_per_second() {
+    const CLIENTS: u64 = 40;
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    // The test runtime has one thread, so this covers the listener's tasks too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let (listen_port, shutdown_tx, join) = spawn_udp_listener_with_retry(9, |frontend_port| {
+        make_enforcement(
+            UDP_DENY_LOG_NAMESPACE,
+            &["redis.allowed.io:6379"],
+            vec![frontend_port],
+        )
+    })
+    .await;
+    let gateway_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), listen_port);
+
+    let since = std::time::Instant::now();
+    for _ in 0..CLIENTS {
+        let client = UdpSocket::bind_test("127.0.0.1:0")
+            .await
+            .expect("client bind");
+        client.send_to(b"ping", gateway_addr).await.expect("send");
+    }
+    let counted = tokio::time::timeout(TEST_TIMEOUT, async {
+        while stream_deny_count(UDP_DENY_LOG_NAMESPACE, "udp") < CLIENTS {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    assert!(
+        counted.is_ok(),
+        "every refused datagram must be counted; got {} of {CLIENTS}",
+        stream_deny_count(UDP_DENY_LOG_NAMESPACE, "udp")
+    );
+
+    let captured = String::from_utf8_lossy(&logs.0.lock().expect("log buffer")).into_owned();
+    let records: Vec<&str> = captured
+        .lines()
+        .filter(|line| {
+            line.contains("Mesh REGISTRY_ONLY: dropping UDP datagram to unadmitted destination")
+        })
+        .collect();
+    let first = records.first().expect("the first drop must be reported");
+    assert!(
+        first.contains("drops=1 suppressed=0"),
+        "the first record must count one drop and withhold none: {first}"
+    );
+    // One record for each second that began, and one for the partial second before it.
+    let limit = since.elapsed().as_secs() as usize + 2;
+    assert!(
+        records.len() <= limit,
+        "expected at most {limit} records, got {}: {records:#?}",
+        records.len()
     );
 
     shutdown_tx.send(true).expect("shutdown");

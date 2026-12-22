@@ -80,7 +80,9 @@ pub enum ErrorClass {
     RequestHeaderTooLarge,
     /// Could not acquire or create an HTTP client from the connection pool.
     /// Also the reqwest/H1 mapping of hyper `is_canceled` (the request was
-    /// never dispatched; issue #3578 / #4406).
+    /// never dispatched; issue #3578 / #4406), and a request that an HTTP/3
+    /// backend refused without processing it (`H3_REQUEST_REJECTED`, RFC 9114
+    /// §4.1.1).
     ConnectionPoolError,
     /// All ephemeral ports are exhausted — the OS returned EADDRNOTAVAIL.
     PortExhaustion,
@@ -94,6 +96,10 @@ pub enum ErrorClass {
     /// next request stays on H3 — `H3_NO_ERROR` is the peer's
     /// spec-legal teardown signal (RFC 9114 §8.1), not a transport-level
     /// capability failure. See [`crate::http3::client::is_h3_graceful_close`].
+    ///
+    /// Also a backend that ended only this request's stream before the response
+    /// head with `H3_NO_ERROR`, or with a code HTTP/3 does not define, which RFC
+    /// 9114 §8 makes equivalent.
     GracefulRemoteClose,
     /// Terminal gateway policy refused dispatch or response-transform output.
     ///

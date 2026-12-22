@@ -27,7 +27,9 @@
 //! final-loss path; multi-entry batches over it are split per entry so one
 //! oversized record cannot silently discard its co-batched neighbors. The
 //! ceiling is evaluated from the predicted serialized length, so an
-//! undeliverable contiguous payload is never assembled.
+//! undeliverable contiguous payload is never assembled. Admission already
+//! shortens a record to what one datagram of the transport carries, so a single
+//! record over the ceiling is the exception.
 
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -630,6 +632,21 @@ fn optional_non_empty_string(config: &Value, key: &str) -> Result<Option<String>
     }
 }
 
+impl UdpLogging {
+    /// Per-record limit: `max_entry_bytes`, or less when one datagram of this
+    /// transport carries less, so that a long record is shortened on admission
+    /// rather than refused when it is sent.
+    ///
+    /// Read per record: the DTLS ceiling is installed after plugin
+    /// construction may already have run. The collector's address family is
+    /// not known here, so plain UDP uses the smaller (IPv4) bound.
+    fn entry_limit_bytes(&self) -> usize {
+        let datagram_bytes = effective_datagram_limit(self.flush_config.dtls_enabled, None);
+        self.max_entry_bytes
+            .min(max_deliverable_entry_bytes(datagram_bytes))
+    }
+}
+
 /// Pure DNS/lifecycle predicate shared with deterministic tests.
 pub(crate) fn should_replace_sender_on_resolve(
     elapsed: Duration,
@@ -683,7 +700,7 @@ impl Plugin for UdpLogging {
         admit_stream_summary(
             &self.logger,
             &self.byte_budget,
-            self.max_entry_bytes,
+            self.entry_limit_bytes(),
             summary,
             self.schema.as_deref(),
         );
@@ -704,7 +721,7 @@ impl Plugin for UdpLogging {
         admit_http_summary(
             &self.logger,
             &self.byte_budget,
-            self.max_entry_bytes,
+            self.entry_limit_bytes(),
             summary,
             self.schema.as_deref(),
         );
@@ -757,14 +774,6 @@ impl UdpDeliveryError {
     fn requires_sender_reset(&self) -> bool {
         self.reset_sender
     }
-}
-
-/// Snapshot of the process-wide local record-drop counter.
-///
-/// Lets external tests prove that an undeliverable record was rejected on its
-/// own rather than silently taking its co-batched siblings with it.
-pub(crate) fn local_record_drops_for_test() -> u64 {
-    LOCAL_RECORD_DROPS.load(Ordering::Relaxed)
 }
 
 fn record_local_record_drop(error: &UdpDeliveryError) {
@@ -1099,9 +1108,8 @@ fn serialize_batch_payload(batch: &[QueuedSummaryPayload]) -> Vec<u8> {
 
 /// Largest `max_entry_bytes` whose own single-entry datagram still fits `limit`.
 ///
-/// Documentation helper: a record above this cannot be carried by that
-/// transport at all and is dropped alone rather than with its siblings.
-#[allow(dead_code)] // used via library `_test_support`
+/// Admission shortens a record to this ([`UdpLogging::entry_limit_bytes`]); a
+/// record above it cannot be carried by that transport at all.
 pub(crate) const fn max_deliverable_entry_bytes(max_datagram_bytes: usize) -> usize {
     max_datagram_bytes.saturating_sub(JSON_ARRAY_FRAMING_BYTES)
 }
