@@ -25,6 +25,11 @@
 //! `Accepted=False` on a Gateway API route. A newer object never displaces an
 //! older one's routes.
 //!
+//! The ids the translator generates embed object names, so they are part of
+//! those checks: a proxy, upstream or plugin config id no data plane accepts
+//! refuses the object that owns it. The translator keeps every id within its
+//! limit (`digest_bound_resource_id`), so this only fires on a translator bug.
+//!
 //! Performance: every namespace is normalized and validated once up front.
 //! Healthy namespaces finish in that single pass. Failing namespaces compute
 //! per-proxy, node-independent field validity once per proxy, arbitrate owners
@@ -37,7 +42,9 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
-use crate::config::types::{BackendScheme, DispatchKind, GatewayConfig, Proxy};
+use crate::config::types::{
+    BackendScheme, DispatchKind, GatewayConfig, Proxy, validate_resource_id,
+};
 use crate::modes::mesh::config::{
     MeshConfig, MeshVirtualServiceHttpRoutes, export_to_is_namespace_private,
     gamma_binding_service_key, is_gamma_http_route_proxy_id,
@@ -158,7 +165,7 @@ fn record_min_owner(slot: &mut Option<ConflictOwner>, owner: ConflictOwner) {
 
 /// Strict dot-separated suffixes of `host` (for `"a.b.example.com"`:
 /// `"b.example.com"`, `"example.com"`, `"com"`).
-fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
+pub(super) fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
     let mut rest = host;
     std::iter::from_fn(move || {
         let dot = rest.find('.')?;
@@ -1067,6 +1074,14 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
     acc: &mut K8sAccumulator,
     objects: &[&K8sObject],
 ) -> Vec<K8sTranslateError> {
+    let invalid_ids = invalid_upstream_and_plugin_id_owners(acc, objects);
+    if !invalid_ids.is_empty() {
+        return invalid_ids
+            .into_iter()
+            .map(|(object, message)| invalid_resource(object, message))
+            .collect();
+    }
+
     let cluster_domain = acc.options.cluster_domain.clone();
     let proxies_with_owners: Vec<(&Proxy, Option<K8sResourceKey>)> = acc
         .config
@@ -1098,6 +1113,60 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
         ));
     }
     outcome.refusals
+}
+
+/// The objects that own an upstream or plugin config whose id no data plane
+/// accepts, with the reason. The namespace views of the route-table checks hold
+/// proxies only, so these ids are judged on their own. A route's plugin configs
+/// belong to the object that owns their proxy.
+fn invalid_upstream_and_plugin_id_owners<'a>(
+    acc: &K8sAccumulator,
+    objects: &[&'a K8sObject],
+) -> Vec<(&'a K8sObject, String)> {
+    let mut invalid: HashMap<&K8sResourceKey, String> = HashMap::new();
+    for upstream in &acc.config.upstreams {
+        let Err(error) = validate_resource_id(&upstream.id) else {
+            continue;
+        };
+        let key = namespaced_resource_key(&upstream.namespace, &upstream.id);
+        if let Some(owner) = key.and_then(|key| {
+            acc.istio_virtual_service_upstream_owners
+                .get(&key)
+                .or_else(|| acc.gateway_api_route_upstream_owners.get(&key))
+        }) {
+            invalid.entry(owner).or_insert_with(|| {
+                format!("an upstream generated from this route has an invalid id: {error}")
+            });
+        }
+    }
+    for plugin in &acc.config.plugin_configs {
+        let Err(error) = validate_resource_id(&plugin.id) else {
+            continue;
+        };
+        let key = plugin
+            .proxy_id
+            .as_deref()
+            .and_then(|proxy_id| namespaced_resource_key(&plugin.namespace, proxy_id));
+        if let Some(owner) = key.and_then(|key| {
+            acc.istio_virtual_service_proxy_owners
+                .get(&key)
+                .or_else(|| acc.gateway_api_route_proxy_owners.get(&key))
+        }) {
+            invalid.entry(owner).or_insert_with(|| {
+                format!("a plugin config generated from this route has an invalid id: {error}")
+            });
+        }
+    }
+    if invalid.is_empty() {
+        return Vec::new();
+    }
+    objects
+        .iter()
+        .filter_map(|object| {
+            let message = invalid.remove(&K8sResourceKey::from_object(object))?;
+            Some((*object, message))
+        })
+        .collect()
 }
 
 fn run_incremental_admission(
@@ -1392,8 +1461,8 @@ fn build_normalized_namespace_view(
 /// The errors a data plane would refuse this already-normalized namespace view
 /// for, judged by the data plane's own snapshot checks in its order
 /// (`grpc::dp_client`): node-independent field validation, hosts, unique
-/// resource IDs, regex and encoded listen paths, listen-path uniqueness, and
-/// stream ports.
+/// resource IDs, regex and encoded listen paths, resource ID syntax,
+/// listen-path uniqueness, and stream ports.
 fn validate_normalized_namespace_view(view: &GatewayConfig, cluster_domain: &str) -> Vec<String> {
     record_full_namespace_validation();
     record_single_proxy_field_validations(view.proxies.len());
@@ -1411,6 +1480,9 @@ fn validate_normalized_namespace_view(view: &GatewayConfig, cluster_domain: &str
         errors.extend(found);
     }
     if let Err(found) = view.validate_listen_path_encodings() {
+        errors.extend(found);
+    }
+    if let Err(found) = view.validate_resource_ids() {
         errors.extend(found);
     }
     if let Err(found) = view.validate_unique_listen_paths_with_cluster_domain(cluster_domain) {
@@ -1536,6 +1608,9 @@ fn run_naive_reference_admission(
             errors.extend(found);
         }
         if let Err(found) = view.validate_listen_path_encodings() {
+            errors.extend(found);
+        }
+        if let Err(found) = view.validate_resource_ids() {
             errors.extend(found);
         }
         if let Err(found) = view.validate_unique_listen_paths_with_cluster_domain(cluster_domain) {

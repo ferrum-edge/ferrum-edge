@@ -116,6 +116,11 @@ of moving it in, then ends the stream in `end_hbone_connect_stream`:
   `HboneUdpRelayEnd::resets_stream` decides. The relay's `from_app` pump no
   longer half-closes the tunnel on its way out: every one of its endings is
   an error, and a half-close would queue `END_STREAM` ahead of the reset.
+- **Datagram relay through a NodeWaypoint** (`relay_hbone_udp_via_node_waypoint`,
+  #8087): the same rule over a second tunnel instead of a socket. It also keeps
+  the clean end for `node_waypoint_closed`, and resets for
+  `node_waypoint_read_error`, `node_waypoint_write_error` and
+  `node_waypoint_write_stalled`.
 
 Every other ending (a peer close, an idle expiry) drops the stream and keeps
 the clean `END_STREAM` it had before.

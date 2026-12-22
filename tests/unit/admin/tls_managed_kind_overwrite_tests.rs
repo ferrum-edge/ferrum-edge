@@ -622,7 +622,9 @@ async fn referenced_same_kind_replacement_succeeds_while_cross_kind_and_delete_c
         dtls_client_ca_cert_path: Some(ca_uri.clone()),
         ..Default::default()
     };
-    ferrum_edge::modes::startup_security::validate_dtls_material(&dtls_env)
+    let dtls_policy =
+        ferrum_edge::tls::TlsPolicy::from_env_config(&dtls_env).expect("default TLS policy");
+    ferrum_edge::modes::startup_security::validate_dtls_material(&dtls_env, &dtls_policy)
         .expect("DTLS client CA expiry check accepts a fragmentless managed CA");
 
     let wrong_kind = ferrum_edge::tls::check_cert_expiry_for_kind(

@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -642,6 +642,48 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
     add_identity_only_workloads(acc, &service_backed_pod_keys)?;
 
     Ok(())
+}
+
+/// Write a two-label ServiceEntry host that is a Service of another namespace
+/// (`payments.bank`) out as the Service's full name.
+///
+/// The short form looks like an external host such as `example.com`, and a data
+/// plane sees only the Services its own slice carries, so it could not tell the
+/// two apart. The Service inventory is complete here. Afterwards the host
+/// follows the rules for Service names: the mesh DNS proxy answers it only from
+/// the Service's namespace (`service_entry_dns_audience`). An entry in the mesh
+/// root namespace may answer for any name and keeps its hosts.
+pub(super) fn qualify_foreign_service_hosts(acc: &mut K8sAccumulator) {
+    let cluster_domain = acc.options.cluster_domain.trim().trim_matches('.');
+    let suffix = if cluster_domain.is_empty() {
+        ".svc".to_string()
+    } else {
+        format!(".svc.{}", cluster_domain.to_ascii_lowercase())
+    };
+    let mut entries = std::mem::take(&mut acc.mesh.service_entries);
+    for entry in &mut entries {
+        if entry.namespace == acc.mesh.istio_root_namespace {
+            continue;
+        }
+        let mut qualified = false;
+        for host in &mut entry.hosts {
+            let name = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let Some((service, namespace)) = name.split_once('.') else {
+                continue;
+            };
+            if namespace != entry.namespace && acc.service_exists(namespace, service) {
+                *host = format!("{name}{suffix}");
+                qualified = true;
+            }
+        }
+        if qualified {
+            let mut listed = HashSet::new();
+            entry
+                .hosts
+                .retain(|host| listed.insert(host.to_ascii_lowercase()));
+        }
+    }
+    acc.mesh.service_entries = entries;
 }
 
 /// Resolve every `ServiceEntry` carrying a `workload_selector` into concrete
@@ -1985,17 +2027,13 @@ fn embedded_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::new(a, b, c, d))
 }
 
-/// Alibaba Cloud's instance metadata service.
-const ALIBABA_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
-/// Azure's WireServer (instance configuration and health).
-const AZURE_WIRESERVER_IPV4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
-/// AWS's IPv6 instance metadata service.
-const AWS_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
-
 /// Addresses that are never a Service backend, whoever claims them: loopback
 /// reaches the gateway itself, link-local and the cloud metadata addresses
 /// reach node and instance services, and the rest are not unicast hosts.
 fn ip_is_never_a_backend(ip: IpAddr) -> bool {
+    if crate::config::is_cloud_metadata_host(&ip) {
+        return true;
+    }
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback()
@@ -2003,15 +2041,12 @@ fn ip_is_never_a_backend(ip: IpAddr) -> bool {
                 || ip.is_link_local()
                 || ip.is_multicast()
                 || ip.is_broadcast()
-                || ip == ALIBABA_METADATA_IPV4
-                || ip == AZURE_WIRESERVER_IPV4
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()
                 || ip.is_multicast()
-                || ip == AWS_METADATA_IPV6
         }
     }
 }

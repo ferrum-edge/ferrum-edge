@@ -689,9 +689,9 @@ pub mod _test_support {
         )
     }
 
-    /// The cached rustls config a CRL-enforcing plugin/notification client
-    /// builds from the gateway TLS inputs (`tcp_logging`, `ws_logging`,
-    /// `ldap_auth`, and SMTP `email`, which always verifies).
+    /// The cached rustls config a CRL-enforcing client outside the backend
+    /// builder makes from the gateway TLS inputs (`tcp_logging`, `ws_logging`,
+    /// `ldap_auth`, SMTP `email`, which always verifies, and the health probes).
     pub fn crl_enforcing_outbound_client_config_for_test(
         surface: &str,
         no_verify: bool,
@@ -715,9 +715,43 @@ pub mod _test_support {
                     email::build_client_config(ca.map(str::to_string), crls.to_vec(), None);
                 config.map_err(|error| format!("{error:?}"))?
             }
+            "health_probe" => {
+                let build = crate::health_check::build_probe_rustls_config_for_test;
+                Arc::new(build(no_verify, ca, crls)?)
+            }
             other => return Err(format!("unsupported CRL-enforcing surface {other:?}")),
         };
         Ok((*config).clone())
+    }
+
+    /// The rustls config of a dedicated plugin HTTP client that trusts `ca_pem`
+    /// with no gateway CRL to enforce. `verify_hostname: false` is the posture
+    /// of a sink whose operator turned off only the hostname check.
+    pub fn dedicated_plugin_client_config_for_test(
+        ca_pem: &[u8],
+        verify_hostname: bool,
+    ) -> Result<rustls::ClientConfig, String> {
+        crate::plugins::utils::http_client::dedicated_rustls_config_for_test(
+            ca_pem,
+            verify_hostname,
+        )
+    }
+
+    /// When a chain accepted at `now` stops allowing session reuse, in Unix
+    /// seconds (`tls::client_sessions`).
+    pub fn outbound_chain_not_after_for_test(
+        end_entity: &[u8],
+        intermediates: &[&[u8]],
+        now: u64,
+    ) -> u64 {
+        use rustls::pki_types::CertificateDer;
+
+        let intermediates: Vec<_> = intermediates
+            .iter()
+            .map(|der| CertificateDer::from(*der))
+            .collect();
+        let end_entity = CertificateDer::from(end_entity);
+        crate::tls::client_sessions::chain_not_after(&end_entity, &intermediates, now)
     }
 
     /// The control plane's filtered configuration for one mesh subscription:
@@ -1233,20 +1267,6 @@ pub mod _test_support {
         config: &crate::config::types::GatewayConfig,
     ) -> Result<(), Vec<String>> {
         crate::proxy::validate_mesh_route_dispatch_upstream_references(config)
-    }
-
-    /// Release an xDS node permit through the production last-stream cleanup
-    /// fence. The closure runs while same-key registration is excluded, which
-    /// lets external tests prove a departing generation cannot delete its
-    /// successor's node-scoped state.
-    pub fn release_xds_node_with_cleanup_for_test<F>(
-        permit: &mut crate::xds::admission::XdsStreamPermit,
-        cleanup: F,
-    ) -> bool
-    where
-        F: FnOnce(),
-    {
-        permit.release_node_with_cleanup(cleanup)
     }
 
     pub type TestSemaphorePermit = tokio::sync::OwnedSemaphorePermit;
@@ -2633,6 +2653,17 @@ pub mod _test_support {
         ctx: &mut crate::plugins::RequestContext,
         tags: std::collections::HashMap<String, String>,
     ) {
+        annotate_gateway_mesh_dispatch_with_peer_for_test(ctx, tags, None);
+    }
+
+    /// `annotate_gateway_mesh_dispatch_for_test` for an attempt carried
+    /// by a connection whose handshake verified `verified_peer_spiffe_id`
+    /// (issue #8094).
+    pub fn annotate_gateway_mesh_dispatch_with_peer_for_test(
+        ctx: &mut crate::plugins::RequestContext,
+        tags: std::collections::HashMap<String, String>,
+        verified_peer_spiffe_id: Option<Arc<str>>,
+    ) {
         let target = crate::config::types::UpstreamTarget {
             host: "10.0.0.8".to_string(),
             port: 8443,
@@ -2642,7 +2673,17 @@ pub mod _test_support {
             locality: None,
             path: None,
         };
-        crate::proxy::annotate_gateway_mesh_metadata(ctx, Some(&target), Some("mtls"), None);
+        let undeclared_principal = crate::proxy::hbone_pool::undeclared_destination_principal(
+            &target,
+            verified_peer_spiffe_id.as_ref(),
+        );
+        crate::proxy::annotate_gateway_mesh_metadata(
+            ctx,
+            Some(&target),
+            Some("mtls"),
+            None,
+            undeclared_principal.as_ref(),
+        );
     }
 
     /// Prepend a plugin onto one proxy's resolved list for external tests.
@@ -9429,10 +9470,31 @@ pub mod _test_support {
         reconciled_trailers: &HashMap<String, String>,
         http_status: Option<u16>,
     ) -> u32 {
-        crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+        translated_trailer_frame_terminal(reconciled_trailers, http_status).0
+    }
+
+    /// The status and message a buffered translated gRPC-Web response records
+    /// once its body trailer frame was synced from `reconciled_trailers`
+    /// (#8099).
+    pub fn translated_trailer_frame_terminal(
+        reconciled_trailers: &HashMap<String, String>,
+        http_status: Option<u16>,
+    ) -> (u32, Option<String>) {
+        let emitted = crate::plugins::grpc_web::translated_trailer_frame_terminal(
             reconciled_trailers,
             http_status,
-        )
+        );
+        (emitted.status, emitted.message)
+    }
+
+    /// Directly exercise [`crate::proxy::record_final_rejection_grpc_status`]
+    /// on a caller-supplied metadata map, headers, and rejection body (#8099).
+    pub fn record_final_rejection_grpc_status_for_test<MS: std::hash::BuildHasher>(
+        metadata: &mut HashMap<String, String, MS>,
+        response_headers: &HashMap<String, String>,
+        body: &[u8],
+    ) {
+        crate::proxy::record_final_rejection_grpc_status(metadata, response_headers, body);
     }
 
     pub fn sync_translated_body_trailer_frame_from_trailers(
@@ -15962,6 +16024,15 @@ pub mod _test_support {
         }
     }
 
+    /// The error class of a native-H3 request whose stream the backend ended
+    /// with `code` before the response head, and whether that class is evidence
+    /// against the backend's cached HTTP/3 capability.
+    pub fn h3_stream_termination_for_test(code: u64) -> (crate::retry::ErrorClass, bool) {
+        let class =
+            crate::http3::client::h3_stream_termination_error_class(h3::error::Code::from(code));
+        (class, crate::proxy::is_h3_transport_error_class(class))
+    }
+
     /// The slice size each buffered native-H3 `send_data` write is bounded at
     /// (issue #4055).
     pub fn h3_buffered_send_chunk_bytes() -> usize {
@@ -17111,11 +17182,6 @@ pub mod _test_support {
         crate::plugins::udp_logging::max_deliverable_entry_bytes(max_datagram_bytes)
     }
 
-    /// Process-wide count of records rejected alone by the datagram gate.
-    pub fn udp_logging_local_record_drops_for_test() -> u64 {
-        crate::plugins::udp_logging::local_record_drops_for_test()
-    }
-
     /// Lost-record total for injected split-batch retry sequences.
     ///
     /// Each inner slice is one attempt. Labels: `"reject"` (deterministic
@@ -17216,6 +17282,12 @@ pub mod _test_support {
 
     pub fn dtls_packet_error_is_droppable_for_test(error: &dimpl::Error) -> bool {
         crate::dtls::dtls_packet_error_is_droppable_for_test(error)
+    }
+
+    /// The per-session DTLS output buffer for one pair of
+    /// `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` / `FERRUM_DTLS_RECORD_OVERHEAD_BYTES`.
+    pub fn dtls_output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+        crate::dtls::output_buf_size_for_test(max_plaintext, record_overhead)
     }
 
     /// External regression coverage for issue #2959 (DTLS demux identity-aware
@@ -17450,6 +17522,15 @@ pub mod _test_support {
             attempts_from_one_source,
         )
         .await
+    }
+
+    /// External coverage for the frontend DTLS opening-packet diagnostic: every
+    /// failure is counted while the warning is rate-limited. See
+    /// [`crate::dtls::dtls_unusable_client_hello_failures_for_test`].
+    pub async fn dtls_unusable_client_hello_failures_for_test(
+        sessions: u16,
+    ) -> Result<u64, String> {
+        crate::dtls::dtls_unusable_client_hello_failures_for_test(sessions).await
     }
 
     /// Observe Ferrum-managed DTLS loader key DER after zeroization and before
@@ -19698,7 +19779,7 @@ pub mod _test_support {
             eager.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager, name);
         }
         if let Some(u) = username {
             eager.insert("x-consumer-username".to_string(), u.to_string());
@@ -19815,7 +19896,7 @@ pub mod _test_support {
             eager_map.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager_map.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager_map, name);
         }
         if let Some(u) = username {
             eager_map.insert("x-consumer-username".to_string(), u.to_string());

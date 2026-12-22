@@ -1924,6 +1924,80 @@ fn udp_route_partial_listener_conflict_keeps_the_non_colliding_listener() {
     );
 }
 
+/// Two Gateways of one namespace declare a UDP listener on port 15353: the data
+/// plane binds it once, so the newer route loses that port and keeps its other
+/// one.
+#[test]
+fn udp_routes_on_one_port_of_two_gateways_arbitrate_that_port_only() {
+    let listener = |name: &str, port: u16| {
+        json!({
+            "name": name,
+            "port": port,
+            "protocol": "UDP",
+            "allowedRoutes": {"kinds": [{"kind": "UDPRoute"}]}
+        })
+    };
+    let objects = [
+        gateway_class(),
+        udp_gateway("first", "dns", 15353),
+        gateway_object(
+            "second",
+            json!({
+                "gatewayClassName": "ferrum",
+                "listeners": [listener("dns", 15353), listener("metrics", 15354)]
+            }),
+        ),
+        udp_route_at(
+            "dns-old",
+            "2024-01-01T00:00:00Z",
+            attached_rule("first", "dns", "coredns-a", 5353),
+        ),
+        udp_route_at(
+            "dns-new",
+            "2024-01-02T00:00:00Z",
+            json!({
+                "parentRefs": [{"name": "second"}],
+                "rules": [{"backendRefs": [{"name": "coredns-b", "port": 5354}]}]
+            }),
+        ),
+    ];
+
+    let result = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+    let mut owners: Vec<(Option<u16>, bool)> = result
+        .config
+        .proxies
+        .iter()
+        .map(|proxy| (proxy.listen_port, proxy.id.contains("dns-new")))
+        .collect();
+    owners.sort();
+    assert_eq!(
+        owners,
+        vec![(Some(15353), false), (Some(15354), true)],
+        "{:?}",
+        result.config.proxies
+    );
+    assert_eq!(result.config.validate_stream_proxies(), Ok(()));
+
+    let updates = plan_gateway_api_status_updates(&objects, options(), &result.route_conflicts);
+    for (name, conflicted) in [("dns-old", "False"), ("dns-new", "True")] {
+        assert_eq!(
+            route_condition(&updates, name, "Accepted").as_deref(),
+            Some("True"),
+            "{name}"
+        );
+        assert_eq!(
+            route_condition(&updates, name, "Programmed").as_deref(),
+            Some("True"),
+            "{name}"
+        );
+        assert_eq!(
+            route_condition(&updates, name, "Conflicted").as_deref(),
+            Some(conflicted),
+            "{name}"
+        );
+    }
+}
+
 #[test]
 fn udp_route_conflict_loser_promotes_after_winner_delete() {
     let gateway = udp_gateway("edge", "dns", 15353);

@@ -9,6 +9,7 @@ pub(crate) mod backend_tls_policy;
 mod core;
 mod gateway_api;
 mod gateway_class;
+mod granted_references;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
@@ -29,6 +30,9 @@ pub(crate) use gateway_api::{
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
 };
+pub use granted_references::K8sGrantedReferences;
+pub(crate) use granted_references::withdraw_revoked_references;
+use granted_references::{GrantedReferenceRecorder, ReferenceGrantPermission};
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
 pub(crate) use gateway_api::gamma::{
@@ -110,6 +114,7 @@ pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_w
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use crate::time_compat::UtcTimestamp;
 use serde::{Deserialize, Serialize};
@@ -1093,6 +1098,18 @@ pub(crate) struct GatewayApiRouteSlot {
     pub listen_port: Option<u16>,
 }
 
+/// One route proxy the backstop overlap check withdrew
+/// ([`gateway_api::refuse_overlapping_route_table_proxies`]).
+#[derive(Debug)]
+pub(crate) struct GatewayApiOverlapRefusal {
+    pub namespace: String,
+    pub listen_port: Option<u16>,
+    /// Routes behind the kept proxies it overlaps: its claims can be served
+    /// once one of those is gone.
+    pub kept_routes: HashSet<K8sResourceKey>,
+    pub withdrawn_routes: HashSet<K8sResourceKey>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub(crate) enum GatewayApiAllowedRoutesNamespaces {
     #[default]
@@ -1158,6 +1175,9 @@ pub(crate) struct K8sAccumulator {
     pub mesh: MeshConfig,
     pub warnings: Vec<String>,
     reference_grants: HashSet<ReferenceGrantPermission>,
+    /// Granted cross-namespace references found so far, for the record
+    /// `finish()` puts on the translation.
+    granted_references: GrantedReferenceRecorder,
     /// Ownership / precedence map keyed by Ferrum `(namespace, id)`.
     /// Bare IDs are only unique within a namespace, and generated K8s IDs are
     /// lossy across dashed namespace/name components, so a multi-namespace
@@ -1234,6 +1254,10 @@ pub(crate) struct K8sAccumulator {
     /// keep separate `listen_port` identities and must not collapse across
     /// kinds even when they share hosts+path.
     pub(crate) gateway_api_route_proxy_kinds: HashMap<NamespacedResourceId, String>,
+    /// The route whose default backend a merged HTTP/gRPC route proxy serves,
+    /// where that is not the route the proxy id belongs to.
+    pub(crate) gateway_api_route_proxy_default_owners:
+        HashMap<NamespacedResourceId, K8sResourceKey>,
     /// The exact Gateway API listener each materialized route proxy was
     /// admitted on. `None` is reserved for the deliberately parentless legacy
     /// shape (a port-agnostic claim). Declared Gateway parents that resolve no
@@ -1246,9 +1270,13 @@ pub(crate) struct K8sAccumulator {
     pub(crate) gateway_api_route_proxy_listeners:
         HashMap<NamespacedResourceId, Option<GatewayApiListenerKey>>,
     /// Route-table slots refused because two different listener identities
-    /// claimed them. Fail closed on both sides and stay refused for every later
-    /// claim in the same pass, so the outcome does not depend on object order.
-    pub(crate) gateway_api_refused_route_slots: HashSet<GatewayApiRouteSlot>,
+    /// claimed them, with the routes claiming each slot per listener. Fail
+    /// closed on both sides and stay refused for every later claim in the same
+    /// pass, so the outcome does not depend on object order.
+    pub(crate) gateway_api_refused_route_slot_claims: HashMap<
+        GatewayApiRouteSlot,
+        HashMap<Option<GatewayApiListenerKey>, HashSet<K8sResourceKey>>,
+    >,
     /// The `(route, parentRef, listener)` claims each route proxy materializes,
     /// recorded where the proxy is built. Forward-derived provenance: proxy ids
     /// are operational names and must never be parsed back into their source
@@ -1278,17 +1306,22 @@ pub(crate) struct K8sAccumulator {
     /// Claims refused for same-slot listener ambiguity. Resolved against the
     /// credit map above in [`K8sAccumulator::resolve_refused_route_attachments`].
     pub(crate) gateway_api_refused_route_attachments: HashSet<GatewayApiRouteAttachment>,
-    /// Route-specific slot-ambiguity and backstop host-overlap slots keyed by
-    /// the route whose removal could unblock a competing claim on that slot.
-    pub(crate) gateway_api_refused_route_slots_by_route:
-        HashMap<K8sResourceKey, Vec<GatewayApiRouteSlot>>,
+    /// Route proxies withdrawn by the backstop host-overlap check.
+    pub(crate) gateway_api_overlap_refusals: Vec<GatewayApiOverlapRefusal>,
     /// Claims refused because their backend transport differs from the
     /// same-slot claim they would merge into. Resolved alongside the
     /// listener-ambiguity refusals above.
     pub(crate) gateway_api_transport_refused_route_attachments: HashSet<GatewayApiRouteAttachment>,
-    /// Materialized proxies against which a sibling route claim was refused
-    /// for backend transport incompatibility.
-    pub(crate) gateway_api_transport_refusal_targets: HashSet<NamespacedResourceId>,
+    /// Materialized proxy -> the routes whose claim could not merge into it
+    /// because they dial their backend over another transport.
+    pub(crate) gateway_api_transport_refused_claims:
+        HashMap<NamespacedResourceId, HashSet<K8sResourceKey>>,
+    /// The proxy that serves each HTTPRoute/GRPCRoute claim, by the proxy id
+    /// the claim derives: that proxy itself, or the sibling it merged into.
+    pub(crate) gateway_api_route_proxy_served_by:
+        HashMap<NamespacedResourceId, NamespacedResourceId>,
+    /// Verdicts an earlier pass of this translation settled for good.
+    pub(crate) settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
     /// Per-route `mesh_route_dispatch` contributions on each materialized
     /// Gateway API HTTP/gRPC route proxy, used for conflict-ordered size
     /// admission against `MAX_PLUGIN_CONFIG_SIZE`.
@@ -1383,6 +1416,7 @@ impl K8sAccumulator {
             mesh,
             warnings: Vec::new(),
             reference_grants: HashSet::new(),
+            granted_references: GrantedReferenceRecorder::default(),
             proxy_sources: HashMap::new(),
             known_namespaces: HashSet::new(),
             service_port_names: HashMap::new(),
@@ -1406,8 +1440,9 @@ impl K8sAccumulator {
             explicit_service_entries: HashSet::new(),
             gateway_api_conflict_losers: HashMap::new(),
             gateway_api_route_proxy_kinds: HashMap::new(),
+            gateway_api_route_proxy_default_owners: HashMap::new(),
             gateway_api_route_proxy_listeners: HashMap::new(),
-            gateway_api_refused_route_slots: HashSet::new(),
+            gateway_api_refused_route_slot_claims: HashMap::new(),
             gateway_api_route_proxy_attachments: HashMap::new(),
             gateway_api_route_proxy_owners: HashMap::new(),
             gateway_api_route_upstream_owners: HashMap::new(),
@@ -1415,9 +1450,11 @@ impl K8sAccumulator {
             istio_virtual_service_upstream_owners: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
-            gateway_api_refused_route_slots_by_route: HashMap::new(),
+            gateway_api_overlap_refusals: Vec::new(),
             gateway_api_transport_refused_route_attachments: HashSet::new(),
-            gateway_api_transport_refusal_targets: HashSet::new(),
+            gateway_api_transport_refused_claims: HashMap::new(),
+            gateway_api_route_proxy_served_by: HashMap::new(),
+            settled_route_arbitration: None,
             gateway_api_dispatch_proxy_contributions: HashMap::new(),
             gateway_api_listener_policies: HashMap::new(),
             gateway_api_frontend_tls_listeners: Vec::new(),
@@ -1748,16 +1785,15 @@ impl K8sAccumulator {
         to_name: Option<&str>,
     ) -> bool {
         self.reference_grants.iter().any(|grant| {
-            grant.from_namespace == from_namespace
-                && grant.from_group == from_group
-                && grant.from_kind == from_kind
-                && grant.to_namespace == to_namespace
-                && grant.to_group == to_group
-                && grant.to_kind == to_kind
-                && grant
-                    .to_name
-                    .as_deref()
-                    .is_none_or(|name| Some(name) == to_name)
+            grant.permits(
+                from_namespace,
+                from_group,
+                from_kind,
+                to_namespace,
+                to_group,
+                to_kind,
+                to_name,
+            )
         })
     }
 
@@ -1828,9 +1864,10 @@ impl K8sAccumulator {
         if let Some(key) = namespaced_resource_key(namespace, id) {
             self.proxy_sources.remove(&key);
             self.gateway_api_route_proxy_kinds.remove(&key);
+            self.gateway_api_route_proxy_default_owners.remove(&key);
             self.gateway_api_route_proxy_listeners.remove(&key);
             self.gateway_api_dispatch_proxy_contributions.remove(&key);
-            self.gateway_api_transport_refusal_targets.remove(&key);
+            self.gateway_api_transport_refused_claims.remove(&key);
             // Uncredit every claim this proxy was serving, including claims
             // merged into it. The build-time attachment record itself is
             // provenance and is retained: the caller still needs it to report
@@ -2020,6 +2057,25 @@ impl K8sAccumulator {
             .collect()
     }
 
+    /// Every route with a claim on one route proxy: those it serves, and those
+    /// refused there because of their backend transport.
+    pub(crate) fn routes_claiming_route_proxy(
+        &self,
+        proxy_key: &NamespacedResourceId,
+    ) -> HashSet<K8sResourceKey> {
+        let served = self
+            .gateway_api_dispatch_proxy_contributions
+            .get(proxy_key)
+            .into_iter()
+            .flat_map(|by_route| by_route.keys());
+        let refused = self
+            .gateway_api_transport_refused_claims
+            .get(proxy_key)
+            .into_iter()
+            .flatten();
+        served.chain(refused).cloned().collect()
+    }
+
     /// Credit `proxy_key` as a live materialization of `attachments`.
     pub(crate) fn record_gateway_api_materialized_route_attachments(
         &mut self,
@@ -2122,7 +2178,10 @@ impl K8sAccumulator {
                     .to_string();
             }
         }
-        gateway_api::finalize_dispatch_plugin_precedence(&mut self.config.plugin_configs);
+        gateway_api::sort_dispatch_plugins(&mut self.config.plugin_configs);
+        // Rules have their final order here and still name their source route.
+        self.config.k8s_granted_references = self.take_granted_references();
+        gateway_api::strip_dispatch_plugin_precedence(&mut self.config.plugin_configs);
         debug_assert!(
             !gateway_api::dispatch_rule_internal_metadata_present(&self.config.plugin_configs),
             "internal Gateway API dispatch precedence metadata must be stripped before translation output"
@@ -2225,17 +2284,6 @@ fn parse_udp_amplification_parameters_ref(spec: &Value) -> Option<(String, Strin
         return None;
     }
     Some((namespace.to_string(), name.to_string()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ReferenceGrantPermission {
-    from_namespace: String,
-    from_group: String,
-    from_kind: String,
-    to_namespace: String,
-    to_group: String,
-    to_kind: String,
-    to_name: Option<String>,
 }
 
 pub fn translate_k8s_objects(
@@ -2387,18 +2435,32 @@ pub(crate) fn translate_k8s_objects_with_filter<F>(
 where
     F: Fn(&K8sObject) -> bool,
 {
-    translate_k8s_objects_pass(objects, options, include, &mut Vec::new())
+    translate_k8s_objects_pass(objects, options, include, &mut TranslationPasses::default())
 }
 
-/// One translation pass. When the route-table admission pass refuses several
-/// route objects, the first is returned as the error and the rest land in
-/// `further_refusals`, so the skip-collecting loop can exclude them all before
-/// it retranslates (issue #8052) instead of retranslating once per refusal.
+/// What the passes of one skip-collecting translation hand to each other
+/// ([`translate_k8s_objects_collecting_skips`]). Never kept beyond it, so the
+/// outcome depends on the snapshot only.
+#[derive(Default)]
+struct TranslationPasses {
+    /// Objects the last pass refused besides the one its error names, so that
+    /// the next pass can leave them all out (issue #8052) instead of one pass
+    /// running per refusal.
+    further_refusals: Vec<K8sTranslateError>,
+    /// Passes so far that ended in a `mesh_route_dispatch` size refusal.
+    dispatch_refusal_rounds: usize,
+    /// Set by the last of those rounds that may leave anything undecided.
+    settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
+}
+
+/// One translation pass. When a pass refuses several route objects, the first
+/// is returned as the error and the rest land in
+/// [`TranslationPasses::further_refusals`].
 fn translate_k8s_objects_pass<F>(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
     include: F,
-    further_refusals: &mut Vec<K8sTranslateError>,
+    passes: &mut TranslationPasses,
 ) -> Result<K8sTranslation, K8sTranslateError>
 where
     F: Fn(&K8sObject) -> bool,
@@ -2583,8 +2645,21 @@ where
     udp_amplification_policy::collect_all(&mut acc, &included_objects)?;
     udp_amplification_policy::finalize_conflicts(&mut acc);
 
-    let gateway_api_route_conflicts =
-        gateway_api::route_conflicts(included_objects.iter().copied(), &acc.options, Some(&acc));
+    acc.settled_route_arbitration = passes.settled_route_arbitration.clone();
+    let gateway_api_route_conflicts = match acc.settled_route_arbitration.as_deref() {
+        Some(settled) => settled.conflicts_among(&included_objects),
+        None => {
+            gateway_api::route_conflicts(included_objects.iter().copied(), &acc.options, Some(&acc))
+        }
+    };
+    if acc.settled_route_arbitration.is_some() {
+        acc.warnings.push(
+            "Gateway API routes were refused for the size of their merged mesh_route_dispatch \
+             configuration; claims that conflicted with a refused route stay withdrawn until \
+             that route is fixed or removed"
+                .to_string(),
+        );
+    }
     for conflict in &gateway_api_route_conflicts {
         // GRPCRoute method / header predicates now carry their own conflict
         // signature (see `gateway_api::grpc_route_match_signature`), so two
@@ -2596,8 +2671,8 @@ where
         // rejected on the shared listener. Port-aware representation confines
         // that loss to the overlapping `(parentRef, listener)` claim so sibling
         // listeners retain their healthy materialization.
-        let skipped_reason = if conflict.loser.kind == "UDPRoute" {
-            "the conflicted UDP listener was not materialized"
+        let skipped_reason = if matches!(conflict.loser.kind.as_str(), "UDPRoute" | "TCPRoute") {
+            "the conflicted listener was not materialized for this route"
         } else if conflict.loser.kind == conflict.winner.kind {
             "the conflicting match was skipped"
         } else {
@@ -2625,8 +2700,17 @@ where
     }
     acc.gateway_api_route_conflicts = gateway_api_route_conflicts;
 
+    // Gateway API routes this pass refused so far. Translating one route never
+    // depends on another one, so they are all collected before the snapshot is
+    // translated again without them.
+    let mut refused_routes: Vec<K8sTranslateError> = Vec::new();
     for object in &included_objects {
         if object.kind == "Namespace" || object.kind == "GatewayClass" {
+            continue;
+        }
+        // The result of this pass is already discarded: only look for further
+        // routes to refuse.
+        if !refused_routes.is_empty() && !is_gateway_api_route_kind(&object.kind) {
             continue;
         }
         if !includes_object_namespace(&acc.options, object) {
@@ -2666,7 +2750,16 @@ where
             continue;
         }
 
-        if istio::translate(&mut acc, object)? || gateway_api::translate(&mut acc, object)? {
+        if is_gateway_api_route_kind(&object.kind) {
+            match gateway_api::translate(&mut acc, object) {
+                Ok(true) => continue,
+                Ok(false) => {}
+                Err(error) => {
+                    refused_routes.push(error);
+                    continue;
+                }
+            }
+        } else if istio::translate(&mut acc, object)? || gateway_api::translate(&mut acc, object)? {
             continue;
         }
 
@@ -2674,6 +2767,11 @@ where
             "Ignoring unsupported Kubernetes resource kind {:?} in {:?}/{:?}",
             object.kind, object.metadata.namespace, object.metadata.name
         ));
+    }
+    let mut refused_routes = refused_routes.into_iter();
+    if let Some(first) = refused_routes.next() {
+        passes.further_refusals.extend(refused_routes);
+        return Err(first);
     }
 
     // GAMMA precedence (issue #7538) needs the complete snapshot: every
@@ -2694,28 +2792,32 @@ where
         route_table_admission::refuse_data_plane_rejected_route_owners(&mut acc, &included_objects)
             .into_iter();
     if let Some(first) = refusals.next() {
-        further_refusals.extend(refusals);
+        passes.further_refusals.extend(refusals);
         return Err(first);
     }
 
     // Refuse Gateway API route(s) whose contribution pushes a merged
-    // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`.
-    // Because merged dispatch contributions are purely additive per route,
-    // overflowing routes are batched into `further_refusals` in a single pass
-    // even when unrelated slot/overlap refusals exist elsewhere or when a
-    // refused route won a same-kind duplicate-match conflict on the same proxy
-    // (freezing that proxy's admitted lower bound so only routes guaranteed to
-    // overflow are refused). Only overflowing proxies where removing a refused
-    // route could unblock a cross-kind, host-overlap, slot-ambiguity,
-    // backstop-overlap, or transport-incompatible sibling that withdraws later
-    // routes from that proxy are deferred to the next pass.
+    // `mesh_route_dispatch` plugin config over `MAX_PLUGIN_CONFIG_SIZE`. Every
+    // route that is refused whatever happens to the others is refused in this
+    // pass; the rest waits for the next one, for a bounded number of rounds.
+    // The final round decides everything, and the later passes keep its
+    // verdicts (see `gateway_api::dispatch_budget`).
+    let round = gateway_api::DispatchRefusalRound::after(passes.dispatch_refusal_rounds);
     let mut dispatch_refusals =
-        gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects)
+        gateway_api::refuse_oversized_mesh_route_dispatch_owners(&acc, &included_objects, round)
             .into_iter();
     if let Some(first) = dispatch_refusals.next() {
-        further_refusals.extend(dispatch_refusals);
+        passes.further_refusals.extend(dispatch_refusals);
+        passes.dispatch_refusal_rounds = passes.dispatch_refusal_rounds.saturating_add(1);
+        if round == gateway_api::DispatchRefusalRound::Final {
+            passes.settled_route_arbitration =
+                Some(Arc::new(gateway_api::SettledRouteArbitration::capture(acc)));
+        }
         return Err(first);
     }
+
+    // Every ServiceEntry is translated: list them in precedence order.
+    istio::order_service_entries_by_age(&mut acc, &included_objects);
 
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
@@ -2724,6 +2826,10 @@ where
     // (`acc.mesh.workloads`); when pod discovery is off it still selects from
     // `WorkloadEntry`s.
     core::resolve_service_entry_workload_selectors(&mut acc);
+
+    // Every Service is collected: settle which two-label ServiceEntry hosts
+    // are Service names.
+    core::qualify_foreign_service_hosts(&mut acc);
 
     if acc.options.pod_discovery_enabled {
         core::finalize(&mut acc)?;
@@ -2881,20 +2987,20 @@ pub fn translate_k8s_objects_collecting_skips_with_pass_count(
     // Identity membership for the include filter — O(1) average, never
     // `skipped.keys().any(matches_object)` which is O(objects × errors) (#2397).
     let mut skipped_identities = SkippedObjectIdentities::new();
-    let mut passes: usize = 0;
+    let mut pass_count: usize = 0;
+    let mut passes = TranslationPasses::default();
 
     loop {
-        passes = passes.saturating_add(1);
-        let mut further_refusals = Vec::new();
+        pass_count = pass_count.saturating_add(1);
         let translation = translate_k8s_objects_pass(
             objects,
             options.clone(),
             |object| !skipped_identities.contains_object(object),
-            &mut further_refusals,
+            &mut passes,
         );
         // Route objects refused together with the returned error (issue
         // #8052). Each names an included object, so its key is new.
-        for refusal in further_refusals {
+        for refusal in std::mem::take(&mut passes.further_refusals) {
             let key = skipped_object_key(objects, &skipped_identities, &refusal);
             skipped_identities.insert_key(&key);
             skipped.entry(key).or_insert(refusal);
@@ -2903,7 +3009,7 @@ pub fn translate_k8s_objects_collecting_skips_with_pass_count(
         match translation {
             Ok(mut translation) => {
                 carry_refused_security_resources(&mut translation, objects, &options, &skipped);
-                return Some((translation, skipped, passes));
+                return Some((translation, skipped, pass_count));
             }
             Err(error) => {
                 let key = skipped_object_key(objects, &skipped_identities, &error);
@@ -4470,9 +4576,9 @@ pub(crate) struct DispatchProxyContribution {
     /// Whether this route contributed a path-only default route, which keeps
     /// `reject_unmatched: false` on the proxy's dispatch plugin.
     pub(crate) has_default: bool,
-    /// Whether this route dials a backend on the proxy (false for pure
-    /// redirect / fault / zero-weight blackhole contributions).
-    pub(crate) dials_backend: bool,
+    /// The backend scheme the proxy would take if this route were the first one
+    /// translated into it.
+    pub(crate) backend_scheme: Option<BackendScheme>,
 }
 
 struct JsonByteCounter(usize);

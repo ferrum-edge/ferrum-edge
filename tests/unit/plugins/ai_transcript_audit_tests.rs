@@ -8,6 +8,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 use ferrum_edge::_test_support::{
     clone_log_metadata, set_response_presentation_policy_digest_for_test,
+    stamp_original_response_metadata_for_test,
 };
 use ferrum_edge::config::types::DEFAULT_NAMESPACE;
 use ferrum_edge::config::{BackendAllowIps, BackendEgressPolicy, PoolConfig};
@@ -28,8 +29,8 @@ use ferrum_edge::plugins::utils::sink_loss::{SinkLossReason, dropped_total};
 use ferrum_edge::plugins::{
     HTTP_GRPC_PROTOCOLS, HTTP_ONLY_PROTOCOLS, Plugin, PluginFailurePolicy, PluginHttpClient,
     PluginResult, ProxyProtocol, RequestContext, ResponseStreamAction, ResponseStreamInspector,
-    chain_response_stream_inspectors, create_response_stream_inspector, plugin_failure_policy,
-    priority, validate_plugin_config,
+    ResponseStreamInspectorStage, chain_response_stream_inspectors,
+    create_response_stream_inspector, plugin_failure_policy, priority, validate_plugin_config,
 };
 use ferrum_edge::proxy::deferred_log::{BodyOutcome, run_response_stream_termination_hooks};
 use serde_json::{Value, json};
@@ -14424,9 +14425,13 @@ fn fail_closed_audit_claims_the_final_representation_of_candidate_posts_only() {
     let mut get = make_ctx();
     get.method = "GET".to_string();
     assert!(!fail_closed.enforces_final_request_body_policy(&get, &headers, b"coded"));
+    assert!(!fail_closed.enforces_final_request_body_policy(&ctx, &headers, b""));
+    // Only the plaintext says whether a body under another label is an AI
+    // request, so that one is claimed too.
     let mut text_headers = headers.clone();
     text_headers.insert("content-type".to_string(), "text/plain".to_string());
-    assert!(!fail_closed.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
+    assert!(fail_closed.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
+    assert!(!fail_open.enforces_final_request_body_policy(&ctx, &text_headers, b"coded"));
     let grpc = grpc_ctx("/test.Greeter/SayHello");
     assert!(!fail_closed.enforces_final_request_body_policy(&grpc, &headers, b"coded"));
 }
@@ -14558,6 +14563,156 @@ async fn fail_closed_audit_stages_json_documents_no_parser_can_read() {
         "{record}"
     );
     assert!(record["request_hash"].is_string(), "{record}");
+}
+
+/// Under a fail-closed policy the request `Content-Type` does not decide what is
+/// audited: an AI request is captured whatever its label says, and ordinary
+/// uploads are not staged. A fail-open instance keeps reading only what its
+/// label declares.
+#[tokio::test]
+async fn fail_closed_audit_captures_ai_requests_under_every_label() {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let fail_closed = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, json!({ "sink": fail_closed_sink(&endpoint) })),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    fail_closed.start_background_tasks().expect("live start");
+    fail_closed.commit_background_tasks();
+    let fail_open = AiTranscriptAudit::new(
+        &config_with_sink("http://127.0.0.1:1/ingest", json!({})),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    fail_open.start_background_tasks().expect("live start");
+    fail_open.commit_background_tasks();
+    let is_candidate = |ctx: &RequestContext| {
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .is_some_and(|value| value == "true")
+    };
+    let text = std::str::from_utf8(ai_request_body()).expect("utf-8 fixture");
+    let utf16: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+
+    for label in [
+        Some("text/plain"),
+        Some("application/octet-stream"),
+        Some("application/x-www-form-urlencoded"),
+        None,
+    ] {
+        let labelled_ctx = || {
+            let mut ctx = make_ctx();
+            ctx.headers.remove("content-type");
+            if let Some(label) = label {
+                ctx.headers
+                    .insert("content-type".to_string(), label.to_string());
+            }
+            ctx
+        };
+        let mut headers = labelled_ctx().headers.clone();
+
+        let mut ctx = labelled_ctx();
+        assert!(fail_closed.should_buffer_request_body(&ctx), "{label:?}");
+        ctx.metadata
+            .insert("request_body".to_string(), text.to_string());
+        assert!(matches!(
+            fail_closed.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        assert!(is_candidate(&ctx), "before_proxy under {label:?}");
+
+        for body in [ai_request_body(), utf16.as_slice()] {
+            let mut ctx = labelled_ctx();
+            assert!(matches!(
+                fail_closed
+                    .on_final_request_body_with_context(&mut ctx, &headers, body)
+                    .await,
+                PluginResult::Continue
+            ));
+            assert!(is_candidate(&ctx), "final hook under {label:?}");
+        }
+
+        for upload in [
+            &b"please call me back"[..],
+            &b"model=gpt-4o&prompt=hi"[..],
+            &b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR"[..],
+            &br#"{"order_id":42}"#[..],
+        ] {
+            let mut ctx = labelled_ctx();
+            assert!(matches!(
+                fail_closed
+                    .on_final_request_body_with_context(&mut ctx, &headers, upload)
+                    .await,
+                PluginResult::Continue
+            ));
+            assert!(!is_candidate(&ctx), "{upload:?} under {label:?}");
+        }
+
+        if label.is_some() {
+            let mut ctx = labelled_ctx();
+            assert!(!fail_open.should_buffer_request_body(&ctx), "{label:?}");
+            fail_open
+                .on_final_request_body_with_context(&mut ctx, &headers, ai_request_body())
+                .await;
+            assert!(!is_candidate(&ctx), "fail-open under {label:?}");
+        }
+    }
+}
+
+/// A body declared in another charset may be another document to the provider,
+/// so a fail-closed policy audits it as unreadable instead of trusting what it
+/// parses as.
+#[tokio::test]
+async fn fail_closed_audit_treats_another_charset_as_unreadable() {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, json!({ "sink": fail_closed_sink(&endpoint) })),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+
+    // Not an AI request as UTF-8: the member names are spelled in UTF-7.
+    let body = br#"{"+AG0-odel":"m","+AG0-essages":[]}"#;
+    let mut ctx = make_ctx();
+    plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), body)
+        .await;
+    assert_ne!(
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .map(String::as_str),
+        Some("true"),
+        "the same bytes read as UTF-8 are ordinary JSON"
+    );
+
+    let headers = content_type_headers("application/json; charset=utf-7");
+    let mut ctx = make_ctx();
+    let result = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, body)
+        .await;
+    assert!(matches!(result, PluginResult::Continue));
+    assert_eq!(
+        ctx.metadata
+            .get("ai_transcript_audit.candidate")
+            .map(String::as_str),
+        Some("true")
+    );
+    let mut summary = create_test_transaction_summary();
+    summary.response_status_code = 200;
+    summary.metadata = ctx.metadata.clone();
+    plugin.log(&summary).await;
+    let records = wait_for_records(&server).await;
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert!(records[0].get("request_body").is_none(), "{}", records[0]);
+    assert_eq!(
+        records[0]["request_body_omitted_reason"], "unparseable_document",
+        "{}",
+        records[0]
+    );
 }
 
 /// A fail-closed (`on_sink_error: reject`), request-only audit whose collector
@@ -14962,4 +15117,550 @@ async fn grpc_boundary_staging_uses_the_live_before_proxy_framing_witness() {
         request_body.contains("live-witness-subject"),
         "the inflated excerpt must carry the decoded field: {request_body}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Content-coded responses
+// ---------------------------------------------------------------------------
+
+fn br_bytes(data: &[u8]) -> Vec<u8> {
+    use std::io::Write;
+    let mut coded = Vec::new();
+    {
+        let mut encoder = brotli::CompressorWriter::new(&mut coded, 4096, 5, 22);
+        encoder.write_all(data).expect("brotli write");
+    }
+    coded
+}
+
+fn zstd_bytes(data: &[u8]) -> Vec<u8> {
+    zstd::stream::encode_all(data, 3).expect("zstd encode")
+}
+
+fn coded_headers(content_type: &str, coding: Option<&str>) -> HashMap<String, String> {
+    let mut headers = content_type_headers(content_type);
+    if let Some(coding) = coding {
+        headers.insert("content-encoding".to_string(), coding.to_string());
+    }
+    headers
+}
+
+/// The record of one buffered AI exchange answered with `body` under `coding`.
+async fn buffered_response_record(overrides: &Value, coding: Option<&str>, body: &[u8]) -> Value {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, overrides.clone()),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+    let mut ctx = make_ctx();
+    plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), ai_request_body())
+        .await;
+    let headers = coded_headers("application/json", coding);
+    plugin
+        .capture_final_response_body(&mut ctx, 200, &headers, body)
+        .await;
+    let records = wait_for_records(&server).await;
+    assert_eq!(records.len(), 1, "{coding:?}: {records:?}");
+    assert_eq!(
+        audit_meta(&ctx, "ai_transcript_audit.response_hash").as_deref(),
+        records[0]["response_hash"].as_str(),
+        "{coding:?}: the transaction log carries the record's digest"
+    );
+    records[0].clone()
+}
+
+/// A provider adapter: it decodes the backend's stream itself and releases
+/// `text` in its place when the stream ends.
+struct DecodingAdapter {
+    text: Bytes,
+}
+
+#[async_trait]
+impl ResponseStreamInspector for DecodingAdapter {
+    fn stage(&self) -> ResponseStreamInspectorStage {
+        ResponseStreamInspectorStage::Normalize
+    }
+
+    async fn on_chunk(&mut self, _chunk: &Bytes) -> ResponseStreamAction {
+        ResponseStreamAction::Forward(Bytes::new())
+    }
+
+    async fn on_end(&mut self) -> ResponseStreamAction {
+        ResponseStreamAction::Forward(std::mem::take(&mut self.text))
+    }
+}
+
+/// The record of one streamed AI exchange whose backend sent `body` under
+/// `coding`, in small transport chunks. The audit tee is the only inspector.
+async fn streamed_response_record(overrides: &Value, coding: Option<&str>, body: &[u8]) -> Value {
+    chained_stream_record(overrides, coding, body, None).await
+}
+
+/// [`streamed_response_record`] with an optional adapter ahead of the tee.
+async fn chained_stream_record(
+    overrides: &Value,
+    coding: Option<&str>,
+    body: &[u8],
+    adapter: Option<DecodingAdapter>,
+) -> Value {
+    let server = mock_sink().await;
+    let endpoint = format!("{}/ingest", server.uri());
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink(&endpoint, overrides.clone()),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    let plugin = Arc::new(plugin);
+    plugin.start_background_tasks().expect("live start");
+    plugin.commit_background_tasks();
+    let mut ctx = make_ctx();
+    plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), ai_request_body())
+        .await;
+    let headers = coded_headers("text/event-stream", coding);
+    stamp_original_response_metadata_for_test(&mut ctx, 200, &headers);
+    let mut inspector = audit_stream_inspector(&plugin, &mut ctx, 200, Some("text/event-stream"))
+        .expect("inspector");
+    let forwards_chunks = adapter.is_none();
+    if let Some(adapter) = adapter {
+        // Listed after the tee, as a plugin of a later priority would be.
+        inspector = chain_response_stream_inspectors(vec![inspector, Box::new(adapter)])
+            .expect("chained inspectors");
+    }
+    for chunk in body.chunks(61) {
+        match inspector.on_chunk(&Bytes::copy_from_slice(chunk)).await {
+            ResponseStreamAction::Forward(forwarded) if forwards_chunks => {
+                assert_eq!(forwarded.as_ref(), chunk);
+            }
+            ResponseStreamAction::Forward(_) => {}
+            action => panic!("the tee must forward the stream unchanged: {action:?}"),
+        }
+    }
+    let _ = inspector.on_end().await;
+    drop(inspector);
+    plugin
+        .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::success(body.len() as u64))
+        .await;
+    let records = wait_for_records(&server).await;
+    assert_eq!(records.len(), 1, "{coding:?}: {records:?}");
+    records[0].clone()
+}
+
+/// Everything a record says about the response body.
+fn response_evidence(record: &Value) -> Vec<(&'static str, Option<Value>)> {
+    [
+        "response_body",
+        "response_body_truncated",
+        "response_body_omitted_reason",
+        "response_hash",
+        "response_hash_scope",
+        "response_hash_bytes",
+    ]
+    .into_iter()
+    .map(|field| (field, record.get(field).cloned()))
+    .collect()
+}
+
+/// `count` OpenAI stream frames, each delivering `content`.
+fn openai_stream(content: &str, count: usize) -> String {
+    let frame = json!({
+        "id": "c1",
+        "object": "chat.completion.chunk",
+        "choices": [{ "index": 0, "delta": { "content": content } }]
+    });
+    format!("data: {frame}\n\n").repeat(count)
+}
+
+/// A content coding is transport detail: the excerpt, its redaction, and the
+/// digest describe the answer the client reads.
+#[tokio::test]
+async fn a_coded_response_is_captured_like_the_same_text_sent_uncoded() {
+    let text: &[u8] =
+        br#"{"choices":[{"message":{"role":"assistant","content":"your ssn is 123-45-6789"}}]}"#;
+    let gzip = gzip_bytes(text);
+    for overrides in [
+        json!({}),
+        json!({ "mode": "full_body", "allow_full_body": true }),
+        json!({ "mode": "hash_only" }),
+    ] {
+        let plain = buffered_response_record(&overrides, None, text).await;
+        assert_eq!(plain["response_hash_scope"], "full", "{plain}");
+        assert_eq!(plain["response_hash_bytes"], json!(text.len()), "{plain}");
+        assert!(plain.get("response_body_omitted_reason").is_none());
+        for (coding, body) in [
+            ("gzip", gzip.clone()),
+            ("X-GZip", gzip.clone()),
+            ("br", br_bytes(text)),
+            ("zstd", zstd_bytes(text)),
+            // Codings are listed in the order they were applied.
+            ("gzip, br", br_bytes(&gzip)),
+            // `identity` and empty list members name no coding.
+            ("identity, gzip,", gzip.clone()),
+            ("identity", text.to_vec()),
+        ] {
+            let coded = buffered_response_record(&overrides, Some(coding), &body).await;
+            assert_eq!(
+                response_evidence(&coded),
+                response_evidence(&plain),
+                "{coding} under {overrides}"
+            );
+        }
+    }
+
+    let redacted = buffered_response_record(&json!({}), Some("br"), &br_bytes(text)).await;
+    let excerpt = redacted["response_body"].as_str().expect("excerpt");
+    assert!(excerpt.contains("your ssn is [REDACTED:ssn:"), "{excerpt}");
+    assert!(!excerpt.contains("123-45-6789"), "{excerpt}");
+}
+
+/// A body that cannot be decoded is not an unparseable answer: it has reasons of
+/// its own, and its digest is labelled as covering the coded bytes.
+#[tokio::test]
+async fn a_response_that_cannot_be_decoded_names_its_reason_and_hashes_the_coded_bytes() {
+    let text = format!(r#"{{"choices":[],"note":"{}"}}"#, "n".repeat(8_192)).into_bytes();
+    let gzip = gzip_bytes(&text);
+    let cut = gzip[..gzip.len() - 4].to_vec();
+    let bounded = json!({ "limits": { "max_redaction_scan_bytes": 4096 } });
+    for (label, overrides, coding, body, reason) in [
+        (
+            "a coding the gateway does not decode",
+            json!({}),
+            "compress",
+            text.clone(),
+            "undecodable_content_encoding",
+        ),
+        (
+            "bytes that are not in the named coding",
+            json!({}),
+            "gzip",
+            text.clone(),
+            "undecodable_content_encoding",
+        ),
+        (
+            "a coded body that ends early",
+            json!({ "mode": "full_body", "allow_full_body": true }),
+            "gzip",
+            cut,
+            "undecodable_content_encoding",
+        ),
+        (
+            "more codings than are undone",
+            json!({}),
+            "gzip, gzip, gzip, gzip, gzip",
+            gzip.clone(),
+            "undecodable_content_encoding",
+        ),
+        (
+            "text over the scan bound",
+            bounded,
+            "gzip",
+            gzip.clone(),
+            "decoded_size_limit",
+        ),
+    ] {
+        let record = buffered_response_record(&overrides, Some(coding), &body).await;
+        assert!(record.get("response_body").is_none(), "{label}: {record}");
+        assert_eq!(record["response_body_omitted_reason"], reason, "{label}");
+        assert_eq!(record["response_body_truncated"], true, "{label}");
+        assert_eq!(record["response_hash_scope"], "coded", "{label}");
+        assert_eq!(record["response_hash_bytes"], json!(body.len()), "{label}");
+        // The keyed digest of exactly the bytes that were sent.
+        let sent = buffered_response_record(&json!({}), None, &body).await;
+        assert_eq!(record["response_hash"], sent["response_hash"], "{label}");
+    }
+
+    // A mode without excerpts withholds none; the scope alone tells.
+    let hash_only = json!({ "mode": "hash_only" });
+    let record = buffered_response_record(&hash_only, Some("compress"), &text).await;
+    assert_eq!(record["response_hash_scope"], "coded", "{record}");
+    assert_eq!(record["response_body_truncated"], false, "{record}");
+    assert!(record.get("response_body_omitted_reason").is_none());
+}
+
+/// An empty body under a coding header has nothing to decode.
+#[tokio::test]
+async fn an_empty_response_under_a_coding_is_an_empty_response() {
+    let plain = buffered_response_record(&json!({}), None, b"").await;
+    let coded = buffered_response_record(&json!({}), Some("gzip"), b"").await;
+    assert_eq!(response_evidence(&coded), response_evidence(&plain));
+    assert_eq!(coded["response_hash_scope"], "full", "{coded}");
+}
+
+/// A failed MCP call rides HTTP 200, so only its decoded answer can override a
+/// lost sampling roll. An answer nobody could read is retained as an error too.
+#[tokio::test]
+async fn a_coded_mcp_failure_overrides_a_lost_sampling_roll() {
+    const JSON: &str = "application/json";
+    let request = mcp_call_value(json!(31), "pets.deletePet", json!({"petId": "7"}));
+    let request_body = request.to_string();
+    let overrides = json!({
+        "sampling": { "rate": 0.0, "always_capture_on_error": true },
+        "limits": { "max_redaction_scan_bytes": 4096 }
+    });
+    let refusal = json!({
+        "jsonrpc": "2.0", "id": 31, "error": { "code": -32001, "message": "x" }
+    })
+    .to_string();
+    let tool_error = json!({
+        "jsonrpc": "2.0", "id": 31, "result": { "isError": true }
+    })
+    .to_string();
+    let oversized = json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "result": { "content": [{ "type": "text", "text": "n".repeat(8_192) }] }
+    })
+    .to_string();
+    let refusal_event = format!("event: message\ndata: {refusal}\n\n");
+    let broken = br_bytes(refusal.as_bytes())[..12].to_vec();
+    let undecodable = json!({ "result": "undecodable" });
+    for (label, content_type, coding, body, outcome) in [
+        (
+            "a refusal under gzip",
+            JSON,
+            "gzip",
+            gzip_bytes(refusal.as_bytes()),
+            json!({ "result": "error", "error_code": -32001 }),
+        ),
+        (
+            "a refusal in an event stream under br",
+            "text/event-stream",
+            "br",
+            br_bytes(refusal_event.as_bytes()),
+            json!({ "result": "error", "error_code": -32001 }),
+        ),
+        (
+            "a tool error under br",
+            JSON,
+            "br",
+            br_bytes(tool_error.as_bytes()),
+            json!({ "result": "result", "is_error": true }),
+        ),
+        (
+            "a coding the gateway does not decode",
+            JSON,
+            "compress",
+            refusal.clone().into_bytes(),
+            undecodable.clone(),
+        ),
+        (
+            "a coded body that ends early",
+            JSON,
+            "br",
+            broken,
+            undecodable.clone(),
+        ),
+        (
+            "text over the scan bound",
+            JSON,
+            "gzip",
+            gzip_bytes(oversized.as_bytes()),
+            undecodable.clone(),
+        ),
+    ] {
+        let mut ctx = mcp_ctx(&request);
+        let records = mcp_roundtrip_raw(
+            overrides.clone(),
+            &mut ctx,
+            request_body.as_bytes(),
+            &body,
+            &coded_headers(content_type, Some(coding)),
+        )
+        .await;
+        assert_eq!(records.len(), 1, "{label}: {records:?}");
+        assert_eq!(records[0]["capture_reason"], "error", "{label}");
+        assert_eq!(records[0]["sampled"], false, "{label}");
+        let call = &records[0]["mcp"]["calls"][0];
+        for field in ["result", "is_error", "error_code"] {
+            assert_eq!(call.get(field), outcome.get(field), "{label}: {call}");
+        }
+    }
+
+    // A coded answer that succeeded stays subject to the sampling roll.
+    let success = json!({ "jsonrpc": "2.0", "id": 31, "result": { "isError": false } });
+    let mut ctx = mcp_ctx(&request);
+    let records = mcp_roundtrip_raw(
+        overrides,
+        &mut ctx,
+        request_body.as_bytes(),
+        &gzip_bytes(success.to_string().as_bytes()),
+        &coded_headers(JSON, Some("gzip")),
+    )
+    .await;
+    assert!(records.is_empty(), "{records:?}");
+    assert_eq!(audit_meta(&ctx, SINK_KEY).as_deref(), Some("skipped"));
+}
+
+/// Only an MCP call has an outcome to lose: an ordinary completion that lost the
+/// sampling roll is not made an error by a coding the gateway cannot undo.
+#[tokio::test]
+async fn an_undecodable_completion_stays_subject_to_the_sampling_roll() {
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink(
+            "https://audit.example.com/x",
+            json!({ "sampling": { "rate": 0.0, "always_capture_on_error": true } }),
+        ),
+        loopback_http_client(),
+    )
+    .expect("valid config");
+    let mut ctx = make_ctx();
+    plugin
+        .on_final_request_body_with_context(&mut ctx, &json_headers(), ai_request_body())
+        .await;
+    plugin
+        .capture_final_response_body(
+            &mut ctx,
+            200,
+            &coded_headers("application/json", Some("compress")),
+            br#"{"choices":[]}"#,
+        )
+        .await;
+    assert_eq!(audit_meta(&ctx, SINK_KEY).as_deref(), Some("skipped"));
+    assert_eq!(audit_meta(&ctx, "ai_transcript_audit.response_hash"), None);
+}
+
+/// The stream tee sees the backend's coded bytes; the record still describes the
+/// event stream they carry, under the same capture and hash bounds.
+#[tokio::test]
+async fn a_coded_stream_is_captured_like_the_same_stream_sent_uncoded() {
+    let capture = json!({ "streaming_response": true });
+    let small = json!({
+        "max_request_bytes": 1024,
+        "max_response_bytes": 1024,
+        "max_stream_capture_bytes": 1024
+    });
+    for (label, overrides, stream, scope) in [
+        (
+            "a complete stream",
+            json!({ "capture": capture }),
+            openai_stream("your ssn is 123-45-6789 ", 1),
+            "full",
+        ),
+        (
+            "text over the capture bound",
+            json!({ "capture": capture, "limits": small }),
+            openai_stream("word ", 60),
+            "partial",
+        ),
+        (
+            "text over the capture bound, whole-stream digest",
+            json!({
+                "capture": { "streaming_response": true, "stream_hash": "full" },
+                "limits": small
+            }),
+            openai_stream("word ", 60),
+            "full",
+        ),
+    ] {
+        let text = stream.as_bytes();
+        let plain = streamed_response_record(&overrides, None, text).await;
+        assert_eq!(plain["response_hash_scope"], scope, "{label}: {plain}");
+        for (coding, body) in [
+            ("gzip", gzip_bytes(text)),
+            ("br", br_bytes(text)),
+            ("zstd", zstd_bytes(text)),
+        ] {
+            let coded = streamed_response_record(&overrides, Some(coding), &body).await;
+            assert_eq!(
+                response_evidence(&coded),
+                response_evidence(&plain),
+                "{label} under {coding}"
+            );
+        }
+    }
+
+    let stream = openai_stream("your ssn is 123-45-6789 ", 1);
+    let overrides = json!({ "capture": capture });
+    let coded = gzip_bytes(stream.as_bytes());
+    let record = streamed_response_record(&overrides, Some("gzip"), &coded).await;
+    let excerpt = record["response_body"].as_str().expect("excerpt");
+    assert!(excerpt.contains("sse_reassembled"), "{excerpt}");
+    assert!(excerpt.contains("your ssn is [REDACTED:ssn:"), "{excerpt}");
+}
+
+/// A provider adapter ahead of the tee has already decoded the stream, so the
+/// coding the backend declared no longer applies to what the tee sees.
+#[tokio::test]
+async fn a_stream_an_adapter_already_decoded_is_not_decoded_again() {
+    let overrides = json!({ "capture": { "streaming_response": true } });
+    let stream = openai_stream("your ssn is 123-45-6789 ", 1);
+    let text = stream.as_bytes();
+    let plain = streamed_response_record(&overrides, None, text).await;
+    let adapter = DecodingAdapter {
+        text: Bytes::copy_from_slice(text),
+    };
+    let coded = gzip_bytes(text);
+    let adapted = chained_stream_record(&overrides, Some("gzip"), &coded, Some(adapter)).await;
+    assert_eq!(response_evidence(&adapted), response_evidence(&plain));
+    assert_eq!(adapted["response_hash_scope"], "full", "{adapted}");
+}
+
+#[tokio::test]
+async fn a_stream_that_cannot_be_decoded_names_its_reason_and_hashes_the_coded_bytes() {
+    let capture = json!({ "streaming_response": true });
+    let stream = openai_stream("word ", 60).into_bytes();
+    // Hex digits that hardly compress, so the coded stream itself is long.
+    let mut state = 0x9e37_79b9_7f4a_7c15_u64;
+    let noise: String = (0..256)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            format!("{state:016x}")
+        })
+        .collect();
+    let long = gzip_bytes(openai_stream(&noise, 1).as_bytes());
+    assert!(long.len() > 1024, "{}", long.len());
+    let cut_limits = json!({
+        "max_request_bytes": 1024,
+        "max_response_bytes": 1024,
+        "max_stream_capture_bytes": 1024
+    });
+    let compressed = gzip_bytes(&stream);
+    for (label, overrides, coding, body, reason, scope, hashed) in [
+        (
+            "a coding the gateway does not decode",
+            json!({ "capture": capture }),
+            "compress",
+            stream.clone(),
+            "undecodable_content_encoding",
+            "coded",
+            stream.len(),
+        ),
+        (
+            "text over the scan bound",
+            json!({ "capture": capture, "limits": { "max_redaction_scan_bytes": 4096 } }),
+            "gzip",
+            compressed.clone(),
+            "decoded_size_limit",
+            "coded",
+            compressed.len(),
+        ),
+        (
+            "a coded stream cut at the capture bound",
+            json!({
+                "mode": "full_body",
+                "allow_full_body": true,
+                "capture": capture,
+                "limits": cut_limits
+            }),
+            "gzip",
+            long,
+            "stream_truncation_boundary",
+            "coded_partial",
+            1024,
+        ),
+    ] {
+        let record = streamed_response_record(&overrides, Some(coding), &body).await;
+        assert!(record.get("response_body").is_none(), "{label}: {record}");
+        assert_eq!(record["response_body_omitted_reason"], reason, "{label}");
+        assert_eq!(record["response_body_truncated"], true, "{label}");
+        assert_eq!(record["response_hash_scope"], scope, "{label}");
+        assert_eq!(record["response_hash_bytes"], json!(hashed), "{label}");
+    }
 }

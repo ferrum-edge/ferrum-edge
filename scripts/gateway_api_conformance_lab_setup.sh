@@ -69,6 +69,10 @@ kind_config_path() {
   printf '%s/kind-gateway-api.yaml' "${RUNNER_TEMP:-/tmp}"
 }
 
+# Ports 80 and 443 are published on 127.0.0.1 only. Every probe dials that
+# address (GATEWAY_API_STATUS_ADDRESS), and a bind on all addresses fails on
+# hosted runners where another process already listens on 127.0.0.2:443
+# (actions/runner-images issue 15496).
 create_kind_cluster() {
   cat > "$(kind_config_path)" <<YAML
 kind: Cluster
@@ -78,9 +82,11 @@ nodes:
     extraPortMappings:
       - containerPort: 30080
         hostPort: 80
+        listenAddress: "127.0.0.1"
         protocol: TCP
       - containerPort: 30443
         hostPort: 443
+        listenAddress: "127.0.0.1"
         protocol: TCP
       - containerPort: ${TCP_BLACKBOX_NODEPORT_MAIN}
         hostPort: ${TCP_BLACKBOX_PORT_MAIN}

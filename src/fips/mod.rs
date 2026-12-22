@@ -16,8 +16,8 @@
 //!    provide it, and
 //! 3. the single seam — [`base_crypto_provider`], [`backend`],
 //!    [`any_supported_signing_key`], [`ticketer`], [`cipher_suite`],
-//!    [`kx_group`] — through which every Ferrum-owned cryptographic
-//!    construction now resolves its implementation.
+//!    [`kx_group`], [`selectable_kx_group`] — through which every Ferrum-owned
+//!    cryptographic construction now resolves its implementation.
 //!
 //! # Build profiles
 //!
@@ -69,6 +69,7 @@ pub mod approved;
 pub mod inventory;
 pub mod keys;
 pub mod policy;
+pub mod sql_client_auth;
 
 use std::sync::{Arc, OnceLock};
 
@@ -349,6 +350,11 @@ pub fn base_crypto_provider() -> CryptoProvider {
 /// configuration offers; this order governs every configuration built straight
 /// from [`base_crypto_provider`] and the provider bootstrap installs as the
 /// process default.
+///
+/// The list is also the whole set, on purpose. rustls offers and accepts every
+/// group its provider carries, so a group added here would be offered by each
+/// of those configurations without anyone selecting it. The post-quantum hybrid
+/// is therefore reachable only through [`selectable_kx_group`].
 pub const ORDINARY_PROFILE_KX_GROUP_ORDER: &[rustls::NamedGroup] = &[
     rustls::NamedGroup::X25519,
     rustls::NamedGroup::secp256r1,
@@ -402,8 +408,8 @@ pub fn order_kx_groups(
 /// protection on `ring`) were taken against it. rustls offers no other
 /// constructor for a `ring` provider (its random source and key provider are
 /// private), so the deprecation is allowed here and nowhere else in `src/`.
-/// Offering a post-quantum hybrid group on the ordinary profile is a separate
-/// change.
+/// The post-quantum hybrid an operator can select comes from AWS-LC instead;
+/// see [`selectable_kx_group`].
 ///
 /// Also compiled for the crate's inline tests on the `fips` profile, where the
 /// dev-dependency on `rustls/ring` makes `ring` available to test fixtures only.
@@ -660,6 +666,59 @@ pub fn kx_group(name: rustls::NamedGroup) -> Option<&'static dyn rustls::crypto:
         .kx_groups
         .into_iter()
         .find(|group| group.name() == name)
+}
+
+/// Find a key-exchange group the operator named in
+/// `FERRUM_TLS_KEY_EXCHANGE_GROUPS`: one `provider` carries, or one of this
+/// build's opt-in groups.
+///
+/// This is the only way to reach an opt-in group. The lookups behind the
+/// defaults read the provider alone, so an opt-in group is never offered unless
+/// the operator's own list names it.
+pub fn selectable_kx_group(
+    provider: &CryptoProvider,
+    name: rustls::NamedGroup,
+) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    provider
+        .kx_groups
+        .iter()
+        .find(|group| group.name() == name)
+        .copied()
+        .or_else(|| opt_in_kx_group(name))
+}
+
+/// Groups the ordinary build implements but its base provider does not carry.
+///
+/// `X25519MLKEM768` runs entirely in AWS-LC, both the ML-KEM-768 half and the
+/// X25519 half: `ring` has no ML-KEM, and rustls's hybrid pairs the two halves
+/// of one library. AWS-LC is already linked here for the record layer (see
+/// [`aead_backend`]), so this adds no dependency. Classical groups stay
+/// `ring`'s.
+///
+/// Kept out of [`base_crypto_provider`] because many configurations are built
+/// straight from it, or from the process default it installs: SPIFFE mesh mTLS,
+/// log sinks, health probes, Kubernetes, ACME, CP/DP gRPC clients and
+/// third-party clients. Each would offer the hybrid, and each server among them
+/// would accept it, with `FERRUM_TLS_KEY_EXCHANGE_GROUPS` unset.
+#[cfg(all(feature = "crypto-ring", not(feature = "fips")))]
+fn opt_in_kx_group(
+    name: rustls::NamedGroup,
+) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    match name {
+        rustls::NamedGroup::X25519MLKEM768 => {
+            Some(rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768)
+        }
+        _ => None,
+    }
+}
+
+/// The `fips` build has no opt-in group: the module's provider already carries
+/// `X25519MLKEM768`, last ([`FIPS_PROFILE_KX_GROUP_ORDER`]).
+#[cfg(feature = "fips")]
+fn opt_in_kx_group(
+    _name: rustls::NamedGroup,
+) -> Option<&'static dyn rustls::crypto::SupportedKxGroup> {
+    None
 }
 
 /// Bootstrap error, rendered verbatim to the operator.

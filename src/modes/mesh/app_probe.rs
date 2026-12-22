@@ -58,6 +58,7 @@ use tracing::{debug, info, warn};
 
 use crate::config::conf_file::resolve_ferrum_var;
 use crate::plugins::prometheus_metrics::escape_label_value;
+use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
 use crate::util::conn_limit::{ConnLimiter, ConnPermit, ConnRejectReason};
 
 /// Default sidecar port kubelet probes after the rewrite. Matches Istio's
@@ -929,8 +930,10 @@ impl AppProbeServer {
 ///
 /// Kubelet dials `podIP:<port>`, so a loopback bind would never be reachable.
 /// The dual-stack `[::]` bind (with `IPV6_V6ONLY` explicitly disabled) matches
-/// the mesh capture listeners, and downgrades to the IPv4 wildcard only when
-/// IPv6 is unavailable on the host.
+/// the mesh capture listeners. Inbound capture excludes this port in both
+/// address families, so the listener must own both: it downgrades to the IPv4
+/// wildcard only when IPv6 is unavailable on the host, and any other failure,
+/// such as another socket holding the port in one family, is returned.
 pub fn bind_app_probe_listener(port: u16) -> Result<TcpListener, anyhow::Error> {
     let bind = crate::proxy::ProxyListenerBind {
         transparent: false,
@@ -939,11 +942,15 @@ pub fn bind_app_probe_listener(port: u16) -> Result<TcpListener, anyhow::Error> 
     let v6 = SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
     match crate::proxy::create_proxy_socket(v6, PROBE_LISTEN_BACKLOG, None, bind) {
         Ok(listener) => Ok(listener),
-        Err(v6_error) => {
+        Err(v6_error)
+            if v6_error
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(crate::socket_opts::is_ipv6_unavailable_io_error) =>
+        {
             debug!(
                 error = %v6_error,
-                "Mesh app-probe listener could not bind the dual-stack wildcard; \
-                 retrying on the IPv4 wildcard"
+                "IPv6 is unavailable on this host; binding the mesh app-probe listener on the \
+                 IPv4 wildcard"
             );
             let v4 = SocketAddr::new(IpAddr::V4(Ipv4Addr::UNSPECIFIED), port);
             crate::proxy::create_proxy_socket(
@@ -956,6 +963,7 @@ pub fn bind_app_probe_listener(port: u16) -> Result<TcpListener, anyhow::Error> 
                 },
             )
         }
+        Err(v6_error) => Err(v6_error),
     }
 }
 
@@ -1321,12 +1329,9 @@ fn loopback_tls_connector() -> Option<&'static tokio_rustls::TlsConnector> {
         .get_or_init(|| {
             let provider = rustls::crypto::CryptoProvider::get_default()?.clone();
             let verifier = LoopbackNoVerifier::for_provider(&provider);
-            let builder = rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .ok()?;
-            let config = builder
-                .dangerous()
-                .with_custom_certificate_verifier(Arc::new(verifier))
+            let config = OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
+                .ok()?
+                .with_server_verifier(Arc::new(verifier), SessionReuse::UntilChainExpires)
                 .with_no_client_auth();
             Some(tokio_rustls::TlsConnector::from(Arc::new(config)))
         })

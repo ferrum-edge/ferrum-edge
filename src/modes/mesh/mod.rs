@@ -2275,9 +2275,10 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Vec::new(),
         };
         // A NodeWaypoint-enrolled backing pod is reachable only through its
-        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
-        // to it over HBONE instead of dialing the pod (issue #7780). Built from
-        // the same backing set as the relay inventory; never admits anything.
+        // node's NodeWaypoint, so the ServiceWaypoint relays (byte stream, issue
+        // #7780; datagram, issue #8087) tunnel to it over HBONE instead of
+        // dialing the pod. Built from the same backing set as the relay
+        // inventory; never admits anything.
         let inbound_relay_node_waypoint_hops =
             crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
                 service_waypoint_backing.iter().copied(),
@@ -9090,8 +9091,16 @@ fn weighted_split_dispatch_plugin_id(proxy_id: &str) -> String {
 
 /// The residual upstream holding external host `index` of a leg-dispatched
 /// split (issue #7387). A clash with any existing id refuses the split.
+///
+/// A split id can already use up the resource id limit; its residuals then get
+/// a digest-bound id, which starts like the split's own.
 fn weighted_split_external_upstream_id(split_id: &str, index: usize) -> String {
-    format!("{split_id}-external-{index}")
+    let id = format!("{split_id}-external-{index}");
+    if id.len() <= crate::config::types::MAX_ID_LENGTH {
+        return id;
+    }
+    let identity = format!("{}|{split_id}|external|{index}", split_id.len());
+    crate::config::types::digest_bound_resource_id(id, &identity, 0)
 }
 
 /// The legs of a weighted split dispatched leg by leg (issue #7387): each
@@ -23618,6 +23627,7 @@ async fn arm_mesh_runtime_startup(
         startup_signals: admin_startup_signals,
     } = start_mesh_admin_listeners(
         env_config,
+        runtime.topology,
         &shutdown_tx,
         proxy_state.clone(),
         mesh_state.clone(),
@@ -24089,7 +24099,7 @@ async fn arm_mesh_runtime_startup(
     // binds and then fails every handshake. Absent material is not an error: a
     // mesh proxy with no DTLS ports never needs it, and one that has them keeps
     // the visible `FrontendDtlsDeferred` readiness entry.
-    startup_security::validate_dtls_material(env_config)?;
+    startup_security::validate_dtls_material(env_config, &tls_policy)?;
     if let (Some(cert_path), Some(key_path)) = (
         env_config.dtls_cert_path.as_ref(),
         env_config.dtls_key_path.as_ref(),
@@ -24286,8 +24296,10 @@ async fn arm_mesh_runtime_startup(
         local_source_recovery,
     ));
 
+    let listeners =
+        without_unavailable_ipv6_loopback(runtime.listener_plan(), ipv6_loopback_available);
     info!(
-        listeners = runtime.listener_plan().len(),
+        listeners = listeners.len(),
         inbound_mtls_mode = %sanitize_startup_scalar(format!("{inbound_mtls_mode:?}")),
         "Mesh listener plan prepared"
     );
@@ -24297,7 +24309,7 @@ async fn arm_mesh_runtime_startup(
     // admin bind cannot be hidden by the unconditional readiness store below.
     let mut startup_signals = admin_startup_signals;
     let mesh_topology = runtime.topology;
-    for listener in runtime.listener_plan() {
+    for listener in listeners {
         // Termination listeners resolve their `ServerConfig` per connection
         // from the live PeerAuthentication policy. Every other planned kind is
         // a plaintext capture listener and terminates no TLS: the captured
@@ -24458,9 +24470,49 @@ struct MeshServingSignals {
     listener_failures: Arc<crate::startup::ServingListenerFailures>,
 }
 
+/// Accept backlog of a mesh admin listener bound here, the value
+/// `tokio::net::TcpListener::bind` uses.
+const MESH_ADMIN_LISTEN_BACKLOG: i32 = 1024;
+
+/// Bind one mesh admin listener and signal `started_tx` once it is bound.
+///
+/// A Sidecar shares its network namespace with the application containers, and
+/// an opted-in metrics scrape leaves the admin port out of inbound capture
+/// (issue #8057), so the sidecar has to own that port in every address family
+/// its wildcard bind stands for. A `::` bind therefore turns `IPV6_V6ONLY` off
+/// explicitly: inheriting `net.ipv6.bindv6only=1` would leave the IPv4 half of
+/// the port unowned. A conflict in either family fails the bind; it never
+/// degrades to one family. Every other address and topology keeps the ordinary
+/// bind.
+pub async fn bind_mesh_admin_listener(
+    addr: SocketAddr,
+    topology: MeshTopology,
+    started_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<tokio::net::TcpListener, anyhow::Error> {
+    let listener = if topology == MeshTopology::Sidecar
+        && addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    {
+        proxy::create_proxy_socket(
+            addr,
+            MESH_ADMIN_LISTEN_BACKLOG,
+            None,
+            proxy::ProxyListenerBind {
+                transparent: false,
+                dual_stack: true,
+            },
+        )?
+    } else {
+        tokio::net::TcpListener::bind(addr).await?
+    };
+    info!("Admin API listener started on {}", addr);
+    let _ = started_tx.send(());
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_mesh_admin_listeners(
     env_config: &EnvConfig,
+    topology: MeshTopology,
     shutdown_tx: &crate::overload::ShutdownSender,
     proxy_state: ProxyState,
     mesh_state: MeshRuntimeState,
@@ -24600,16 +24652,20 @@ fn start_mesh_admin_listeners(
                     &admin_http_addr.to_string()
                 ))
             );
-            if let Err(err) = admin::start_admin_listener_with_tls_and_signal(
-                admin_http_addr,
-                admin_state,
-                shutdown,
-                None,
-                Some(started_tx),
-                admin_http_limiter,
-            )
-            .await
-            {
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_http_addr, topology, started_tx).await?;
+                admin::serve_admin_on_listener(
+                    listener,
+                    admin_state,
+                    shutdown,
+                    None,
+                    admin_http_limiter,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
                     &admin_serving_degraded,
@@ -24650,27 +24706,30 @@ fn start_mesh_admin_listeners(
                     &admin_https_addr.to_string()
                 ))
             );
-            let result = if let Some(slot) = admin_tls_slot {
-                admin::start_admin_listener_with_dynamic_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    slot,
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            } else {
-                admin::start_admin_listener_with_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    Some(admin_tls_config),
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            };
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_https_addr, topology, started_tx).await?;
+                if let Some(slot) = admin_tls_slot {
+                    admin::serve_admin_on_listener_with_dynamic_tls(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        slot,
+                        admin_https_limiter,
+                    )
+                    .await
+                } else {
+                    admin::serve_admin_on_listener(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        Some(admin_tls_config),
+                        admin_https_limiter,
+                    )
+                    .await
+                }
+            }
+            .await;
             if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
@@ -29396,6 +29455,9 @@ pub mod initial_config_wait_test_seams {
 /// Port `0` (ephemeral, used by in-process tests and to disable a listener)
 /// keeps the configured address alone: two ephemeral binds would land on two
 /// unrelated ports, which no redirect rule can name.
+///
+/// A pod without IPv6 cannot bind the `[::1]` half; the serving path drops it
+/// there, see [`without_unavailable_ipv6_loopback`].
 fn sidecar_capture_listener_addrs(
     configured: SocketAddr,
     ipv6_capture: bool,
@@ -29430,9 +29492,63 @@ fn sidecar_capture_listener_addrs(
          configured capture address \"{configured}\" is a specific {} literal, so captured IPv6 \
          connections would be refused with ECONNREFUSED. Use a wildcard (0.0.0.0 / ::) or a \
          loopback address, or disable the IPv6 rule producer with \
-         FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs)",
+         FERRUM_MESH_IP6TABLES_ENABLED=false",
         if ip.is_ipv4() { "IPv4" } else { "IPv6" }
     ))
+}
+
+/// Drop the `[::1]` half of a loopback capture pair in a network namespace that
+/// has no IPv6 loopback address.
+///
+/// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
+/// downgrade. IPv6 capture is planned for every iptables-captured pod, and an
+/// IPv4-only pod must still start. Only a `[::1]` listener whose `127.0.0.1`
+/// twin is planned on the same port is dropped, so an address the operator set
+/// to `[::1]` alone still fails startup when it cannot be bound. No traffic
+/// escapes capture through the missing listener: without `::1` a redirected
+/// IPv6 connection cannot be delivered, so it fails instead of leaving the pod.
+///
+/// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
+pub fn without_unavailable_ipv6_loopback(
+    mut listeners: Vec<MeshListener>,
+    ipv6_loopback_available: impl FnOnce() -> bool,
+) -> Vec<MeshListener> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let ipv4_loopback: Vec<(MeshTrafficDirection, MeshListenerKind, u16)> = listeners
+        .iter()
+        .filter(|listener| listener.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .map(|listener| (listener.direction, listener.kind, listener.addr.port()))
+        .collect();
+    let is_paired_ipv6_loopback = |listener: &MeshListener| {
+        listener.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            && ipv4_loopback.contains(&(listener.direction, listener.kind, listener.addr.port()))
+    };
+    if !listeners.iter().any(is_paired_ipv6_loopback) || ipv6_loopback_available() {
+        return listeners;
+    }
+    listeners.retain(|listener| {
+        if !is_paired_ipv6_loopback(listener) {
+            return true;
+        }
+        warn!(
+            direction = ?listener.direction,
+            addr = %sanitize_startup_scalar(listener.addr),
+            "This network namespace has no IPv6 loopback address; mesh capture listens on the \
+             IPv4 loopback address alone"
+        );
+        false
+    });
+    listeners
+}
+
+/// Whether `::1` can be bound here. Only "this namespace has no IPv6" counts as
+/// unavailable; any other error is left for the listener's own bind to report.
+fn ipv6_loopback_available() -> bool {
+    match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(e) => !crate::socket_opts::is_ipv6_unavailable_io_error(&e),
+    }
 }
 
 fn parse_socket_addr(key: &str, raw: &str) -> Result<SocketAddr, String> {

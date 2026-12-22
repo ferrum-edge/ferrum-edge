@@ -631,3 +631,104 @@ async fn double_encoded_plus_is_scanned_as_plus_and_as_space() {
     let (_, cookie) = scan_cookie(&plugin, benign).await;
     assert!(!hit(&cookie, "C-PLUS"), "hits={:?}", hits(&cookie));
 }
+
+/// Every XML parser joins the text around a comment or a processing
+/// instruction and the content of a CDATA section into one value, so body rules
+/// read that value too.
+#[tokio::test]
+async fn xml_text_is_scanned_as_the_parser_joins_it() {
+    let plugin = monitor_waf();
+    let union = "FE-SQLI-001-B";
+    let script = "FE-XSS-001-B";
+    let file = "FE-LFI-001-B";
+    for (body, rule_id) in [
+        ("<o><id>1 UNI<![CDATA[ON SEL]]>ECT a FROM b</id></o>", union),
+        ("<o><id>1 UNI<!-- x -->ON SEL<!---->ECT a</id></o>", union),
+        ("<o><id>1 UNI<?x?>ON SEL<?y z?>ECT a</id></o>", union),
+        // A CDATA section holds a comment's delimiters as plain characters.
+        (
+            "<o><id>1 UNI<![CDATA[ON /*<!--*/]]> SELECT a</id></o>",
+            union,
+        ),
+        // Character references are resolved after the join.
+        (
+            "<o><id>&lt;scr<![CDATA[ipt>a()</scr]]>ipt></id></o>",
+            script,
+        ),
+        ("<o><id>1 &#x55;NI<!-- -->ON SELECT a</id></o>", union),
+        ("<o><id>/etc/pas<!---->swd</id></o>", file),
+        // Delimiters inside a document type literal, and an apostrophe inside a
+        // comment there, do not move the text that follows.
+        (
+            "<?xml version=\"1.0\"?><!-- c --><!DOCTYPE o [<!-- it's -->\
+             <!NOTATION n SYSTEM \"<!--\"><?p '?>]><o><id>1 UNI<!-- -->ON SELECT a</id></o>",
+            union,
+        ),
+        // A construct that never closes does not stop the ones after it.
+        ("<o><id>1 <!-- UNI<?x?>ON SELECT a</id></o>", union),
+        ("<!DOCTYPE o [<o><id>1 UNI<?x?>ON SELECT a</id></o>", union),
+    ] {
+        for content_type in ["application/xml", "text/xml", "application/soap+xml"] {
+            let request = scan_body(&plugin, content_type, body.as_bytes()).await;
+            assert!(
+                hit(&request, rule_id),
+                "{content_type} {body}: hits={:?}",
+                hits(&request)
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn xml_text_is_joined_in_wide_and_encoded_carriers() {
+    let plugin = monitor_waf();
+    let document = "<o><id>1 UNI<!-- -->ON SELECT a</id></o>";
+    let utf16: Vec<u8> = document
+        .encode_utf16()
+        .flat_map(|unit| unit.to_le_bytes())
+        .collect();
+    let request = scan_body(&plugin, "application/xml; charset=utf-16le", &utf16).await;
+    assert!(hit(&request, "FE-SQLI-001-B"), "hits={:?}", hits(&request));
+
+    let form = "doc=%3Co%3E1+UNI%3C%21--+--%3EON+SELECT+a%3C%2Fo%3E";
+    let request = scan_body(
+        &plugin,
+        "application/x-www-form-urlencoded",
+        form.as_bytes(),
+    )
+    .await;
+    assert!(hit(&request, "FE-SQLI-001-B"), "hits={:?}", hits(&request));
+}
+
+/// The join never crosses an element boundary, and ordinary comments,
+/// instructions and CDATA sections add no hit.
+#[tokio::test]
+async fn ordinary_xml_with_comments_and_cdata_stays_clean() {
+    let plugin = monitor_waf();
+    for body in [
+        "<?xml version=\"1.0\"?><!-- order --><o><a>credit union</a><b>select</b></o>",
+        "<o><note><![CDATA[a < b & c > d]]></note><!-- 1 --><id>7</id><?render fast?></o>",
+        "<o><a>uni</a><!-- --><b>on select</b></o>",
+    ] {
+        let request = scan_body(&plugin, "application/xml", body.as_bytes()).await;
+        assert!(
+            hits(&request).is_none(),
+            "{body}: hits={:?}",
+            hits(&request)
+        );
+    }
+}
+
+/// A long run of openings that never close neither hides the text after it nor
+/// repeats the search for a close that is not there.
+#[tokio::test]
+async fn unterminated_xml_constructs_do_not_hide_later_text() {
+    let plugin = monitor_waf();
+    let mut body = String::from("<o>");
+    for open in ["<![CDATA[", "<?", "<!DOCTYPE [\""] {
+        body.push_str(&open.repeat(20_000));
+    }
+    body.push_str("1 UNI<!-- -->ON SELECT a</o>");
+    let request = scan_body(&plugin, "application/xml", body.as_bytes()).await;
+    assert!(hit(&request, "FE-SQLI-001-B"), "hits={:?}", hits(&request));
+}

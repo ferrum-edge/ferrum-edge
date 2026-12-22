@@ -68,7 +68,9 @@ use super::utils::{
 use super::{Plugin, StreamTransactionSummary, TransactionSummary, WsDisconnectContext};
 use crate::dns::DnsCacheResolver;
 use crate::observability_delivery::DeliveryWorkerControl;
-use crate::plugins::utils::http_client::{DedicatedClientAlpn, DedicatedPluginClient};
+use crate::plugins::utils::http_client::{
+    DedicatedClientAlpn, DedicatedPluginClient, DedicatedVerification,
+};
 use crate::plugins::utils::log_schema::view::status_class;
 use crate::plugins::utils::log_schema::{
     DerivedKind, EmittedKeys, FieldSpec, MetadataPolicy, SchemaCapabilities, SchemaSerializable,
@@ -5594,10 +5596,10 @@ fn validate_config(config: &ApiChargebackSinkConfig) -> Result<(), String> {
         ));
     }
     validate_query_params(&config.clickhouse.insert_query_params)?;
-    // reqwest's rustls backend disables hostname verification only together
-    // with a pinned CA bundle (`tls_certs_only`) or with certificate
-    // verification off; anything else fails when the client is built, so the
-    // sink could never activate. Refuse it at admission instead.
+    // The sink skips hostname verification only together with a pinned CA
+    // bundle or with certificate verification off; anything else fails when the
+    // client is built, so the sink could never activate. Refuse it at admission
+    // instead.
     if !config.clickhouse.tls.verify_hostname
         && !config.clickhouse.tls.insecure_skip_verify
         && config.clickhouse.tls.ca_file.is_none()
@@ -6120,12 +6122,16 @@ fn build_clickhouse_http_client(
         ),
         None => None,
     };
-    let ca_certs = match ca_pem.as_ref() {
-        Some(pem) => Some(reqwest::Certificate::from_pem_bundle(pem).map_err(|_| {
+    if let Some(pem) = ca_pem.as_ref() {
+        let certificates = reqwest::Certificate::from_pem_bundle(pem).map_err(|_| {
             format!("{PLUGIN_NAME}: failed to parse `clickhouse.tls.ca_file`: invalid PEM bundle")
-        })?),
-        None => None,
-    };
+        })?;
+        if certificates.is_empty() && !cfg.tls.insecure_skip_verify {
+            return Err(format!(
+                "{PLUGIN_NAME}: `clickhouse.tls.ca_file` contains no certificates"
+            ));
+        }
+    }
     let identity_pem = match (&cfg.tls.client_cert_file, &cfg.tls.client_key_file) {
         (Some(cert), Some(key)) => {
             let cert_pem = fs::read(cert).map_err(|_| {
@@ -6161,10 +6167,16 @@ fn build_clickhouse_http_client(
     // Gateway CRLs apply only while this client verifies the server fully
     // (issue #6651); with verification or hostname checks disabled the
     // operator has opted out of server authentication for this sink.
-    let verify = !cfg.tls.insecure_skip_verify && cfg.tls.verify_hostname;
+    let verification = if cfg.tls.insecure_skip_verify {
+        DedicatedVerification::Disabled
+    } else if cfg.tls.verify_hostname {
+        DedicatedVerification::Full
+    } else {
+        DedicatedVerification::ChainOnly
+    };
     use rustls::pki_types::pem::PemObject;
-    let crl_client_auth = match identity_pem.as_ref() {
-        Some((cert_pem, key_pem)) if verify && shared.enforces_gateway_crls() => {
+    let client_auth = match identity_pem.as_ref() {
+        Some((cert_pem, key_pem)) if verification != DedicatedVerification::Disabled => {
             let certs = rustls::pki_types::CertificateDer::pem_slice_iter(cert_pem)
                 .collect::<Result<Vec<_>, _>>()
                 .map_err(|_| identity_error())?;
@@ -6185,14 +6197,13 @@ fn build_clickhouse_http_client(
     let dns_cache = shared.dns_cache().cloned();
     let timeout = Duration::from_millis(cfg.timeout_ms);
     let insecure_skip_verify = cfg.tls.insecure_skip_verify;
-    let verify_hostname = cfg.tls.verify_hostname;
     shared
         .dedicated_client(
-            verify,
+            verification,
             ca_pem.as_deref(),
-            crl_client_auth,
+            client_auth,
             DedicatedClientAlpn::Negotiated,
-            move |crl_tls| {
+            move |verified_tls| {
                 // Ignore ambient `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` /
                 // `NO_PROXY` process state (matches the shared PluginHttpClient
                 // builders). With a proxy selected, the connector dials and
@@ -6212,33 +6223,24 @@ fn build_clickhouse_http_client(
                 if let Some(dns_cache) = dns_cache.clone() {
                     builder = builder.dns_resolver(Arc::new(DnsCacheResolver::new(dns_cache)));
                 }
-                match crl_tls {
-                    // CA, client identity and the live CRL verifier are all in
+                match verified_tls {
+                    // CA, client identity and the server verifier are all in
                     // the preconfigured rustls config.
                     Some(tls) => builder = builder.use_preconfigured_tls(tls),
                     None => {
-                        if insecure_skip_verify {
-                            builder = builder.danger_accept_invalid_certs(true);
-                        }
-                        if !verify_hostname {
-                            builder = builder.tls_danger_accept_invalid_hostnames(true);
-                        }
-                        if let Some(certs) = ca_certs.clone() {
-                            builder = builder.tls_certs_only(certs);
-                        }
+                        builder = builder.danger_accept_invalid_certs(insecure_skip_verify);
                         if let Some(identity) = reqwest_identity.clone() {
                             builder = builder.identity(identity);
                         }
                     }
                 }
                 builder.build().map_err(|_| {
-                    format!(
-                        "{PLUGIN_NAME}: failed to build ClickHouse HTTP client for `clickhouse.tls`"
-                    )
+                    "failed to build ClickHouse HTTP client for `clickhouse.tls`".to_string()
                 })
             },
         )
         .map(ClickHouseHttpClient::Dedicated)
+        .map_err(|error| format!("{PLUGIN_NAME}: {error}"))
 }
 
 #[derive(Default, Debug, Clone, Copy, PartialEq, Eq)]

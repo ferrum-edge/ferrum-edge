@@ -132,7 +132,7 @@ impl Client {
         config: std::sync::Arc<Config>,
         certificate: DtlsCertificateChain,
         now: Instant,
-    ) -> Result<Client, Error> {
+    ) -> Client {
         assert!(
             certificate
                 .certificates()
@@ -165,7 +165,7 @@ impl Client {
         // Advance epoch-0 record sequence past the hybrid CH record.
         engine.advance_epoch_0_sequence();
 
-        let mut client = Client {
+        Client {
             state: State::AwaitHelloVerifyRequest,
             engine,
             random: Some(hybrid.random),
@@ -182,9 +182,7 @@ impl Client {
             last_now: now,
             local_events: VecDeque::new(),
             queued_data: Vec::new(),
-        };
-        client.handle_timeout(now)?;
-        Ok(client)
+        }
     }
 
     pub fn into_server(self) -> Server {
@@ -195,7 +193,15 @@ impl Client {
         self.state.name()
     }
 
+    /// The states that send our random rely on it being set.
+    fn ensure_random(&mut self) {
+        if self.random.is_none() {
+            self.random = Some(Random::new_with_time(self.last_now, &mut self.engine.rng));
+        }
+    }
+
     pub fn handle_packet(&mut self, packet: &[u8]) -> Result<(), Error> {
+        self.ensure_random();
         self.engine.parse_packet(packet)?;
         self.make_progress()?;
         Ok(())
@@ -211,9 +217,7 @@ impl Client {
     /// Explicitly start the handshake process by sending a ClientHello
     pub fn handle_timeout(&mut self, now: Instant) -> Result<(), Error> {
         self.last_now = now;
-        if self.random.is_none() {
-            self.random = Some(Random::new_with_time(now, &mut self.engine.rng));
-        }
+        self.ensure_random();
         self.engine.handle_timeout(now)?;
         self.make_progress()?;
         Ok(())
@@ -347,7 +351,7 @@ impl State {
     fn send_client_hello(self, client: &mut Client) -> Result<Self, Error> {
         let session_id = client.session_id.unwrap_or_else(SessionId::empty);
         let cookie = client.cookie.unwrap_or_else(Cookie::empty);
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         let random = client.random.unwrap();
 
         // Determine flight number: 1 for initial CH, 3 for retransmit with cookie
@@ -527,7 +531,7 @@ impl State {
                         );
                     }
                 } else {
-                    warn!("Failed to parse UseSrtp extension");
+                    debug!("Failed to parse UseSrtp extension");
                 }
             }
 
@@ -992,7 +996,7 @@ impl State {
         let mut server_random_buf_b = Buf::new();
 
         // Serialize the random values to raw bytes
-        // unwrap: is ok because we set the random in handle_timeout
+        // unwrap: is ok because ensure_random() runs before the state machine
         client.random.unwrap().serialize(&mut client_random_buf_b);
         server_random.serialize(&mut server_random_buf_b);
         let client_random_buf = client_random_buf_b;
@@ -1060,6 +1064,12 @@ impl State {
     }
 
     fn await_change_cipher_spec(self, client: &mut Client) -> Result<Self, Error> {
+        // An earlier call can enable peer encryption and then report a queued record
+        // that does not decrypt. The ChangeCipherSpec is consumed by then.
+        if client.engine.is_peer_encryption_enabled() {
+            return Ok(Self::AwaitNewSessionTicket);
+        }
+
         let maybe = client.engine.next_record(ContentType::ChangeCipherSpec);
 
         let Some(_) = maybe else {

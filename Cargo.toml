@@ -134,6 +134,10 @@ aws-lc-rs = { version = "1.16", default-features = false, features = ["alloc", "
 rustls = { version = "0.23", default-features = false, features = ["std", "tls12", "logging"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["logging", "tls12"] }
 webpki-roots = "1.0"
+# The verifier reqwest already installs when no CA bundle is configured. Plugin
+# HTTP clients build it themselves so the rustls config around it can bound
+# session reuse by the server certificate (`tls::client_sessions`).
+rustls-platform-verifier = "0.7"
 zeroize = "1"
 
 # Serialization
@@ -224,7 +228,11 @@ futures-util = "0.3"
 # default features (`log`, `platform-verifier`, `runtime-tokio`, `bloom`) are
 # re-enabled explicitly; the provider arm comes from `crypto-ring` / `fips`.
 quinn = { version = "0.11.9", default-features = false, features = ["log", "platform-verifier", "runtime-tokio", "bloom"] }
-h3 = "0.0.9"
+# The feature only makes more of the same h3 code public. The backend pool needs
+# `ConnectionState::is_closing`, the one way to learn that a peer sent GOAWAY
+# before a request is tried on the connection. h3 is vendored, so the feature's
+# API is pinned with it.
+h3 = { version = "0.0.9", features = ["i-implement-a-third-party-backend-and-opt-into-breaking-changes"] }
 h3-quinn = "0.0.12"
 
 # Time/date (timestamps use `time` through `src/time_compat.rs`; issue #7419)
@@ -723,6 +731,8 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # off: non-WebRTC DTLS servers reject or drop an unsolicited `use_srtp` offer
 # (issue #7646). See
 # `docs/upstream-dimpl-patches/002-optional-use-srtp-offer/README.md`.
+# Patch 003 drops records the engine cannot use and keeps the session going. See
+# `docs/upstream-dimpl-patches/003-record-handling/README.md`.
 #
 # We also carry a vendored copy of h3-quinn 0.0.12 whose `RecvStream` owns its
 # `quinn::RecvStream` inline instead of moving it into a `ReusableBoxFuture` for
@@ -744,24 +754,33 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # `tests/performance/mesh/Cargo.toml`), update the three lockfiles, then drop
 # `vendor/h3-quinn-0.0.12-ferrum-patched/`. See `docs/upstream-h3-quinn-patches/`.
 #
-# We also carry a vendored copy of sqlx-core 0.9.1 whose rustls connector
-# treats a configured root CA as EXCLUSIVE and builds the verify-ca verifier
-# with the provider it already selected. Upstream unions the configured CA with
-# the ~150 bundled WebPKI roots, so a `verify-ca` connection — which
-# deliberately waives the hostname check — would accept any publicly-trusted
-# certificate for any name. The provider-less verifier builder upstream uses
-# panics when both `ring` and `aws-lc-rs` are compiled in and no process
-# default was installed. A gateway-side TLS option cannot reach SQLx Any's
-# internal verifier. (The rustls context-bearing hostname-error waiver and the
-# Any typed-NULL float fix this vendor carried on 0.8.6 are upstream in 0.9.1.)
+# We also carry a vendored copy of sqlx-core 0.9.1 with two TLS patches:
+# - Patch 001: treats a configured root CA as EXCLUSIVE and builds the verify-ca
+#   verifier with the provider it already selected. Upstream unions the
+#   configured CA with the ~150 bundled WebPKI roots, so a `verify-ca`
+#   connection — which deliberately waives the hostname check — would accept any
+#   publicly-trusted certificate for any name. The provider-less verifier
+#   builder upstream uses panics when both `ring` and `aws-lc-rs` are compiled
+#   in and no process default was installed. A gateway-side TLS option cannot
+#   reach SQLx Any's internal verifier. (The rustls context-bearing
+#   hostname-error waiver and the Any typed-NULL float fix this vendor carried
+#   on 0.8.6 are upstream in 0.9.1.)
+# - Patch 003: prefers `rustls::crypto::CryptoProvider::get_default()` in
+#   `tls_rustls::connector()` (falling back to the feature-selected provider
+#   only when unset, and failing closed if a non-FIPS process default is
+#   installed on a FIPS rustls build), so PostgreSQL and MySQL TLS inherit
+#   Ferrum's pinned key-exchange group order and record-layer suites (#8098).
 #
-# Retirement plan: when a compatible SQLx release treats a configured root CA
-# as exclusive and builds the verify-ca verifier with the selected provider
-# while keeping chain, validity, and signature verification, remove the
+# Retirement plan: SQLx will not read the process default itself; it adds
+# explicit provider options instead (transact-rs/sqlx#4553, merged but not in a
+# release yet), and the same change makes a configured root CA exclusive. When a
+# compatible SQLx release ships it and Ferrum passes its own `ClientConfig`
+# through `AnyConnectOptions::rustls_config`, remove the
 # `[patch.crates-io]` line (here, in `fuzz/Cargo.toml` and in
 # `tests/performance/mesh/Cargo.toml`), update the three lockfiles, then drop
 # `vendor/sqlx-core-0.9.1-ferrum-patched/` and update the drift manifest. See
-# `docs/upstream-sqlx-patches/001-verify-ca-name-context/README.md`.
+# `docs/upstream-sqlx-patches/001-verify-ca-name-context/README.md` and
+# `docs/upstream-sqlx-patches/003-process-default-crypto-provider/README.md`.
 #
 # We also carry a vendored copy of hyper-util 0.1.21 whose legacy client stops
 # holding an HTTP/1 connection's only request sender once that connection's
