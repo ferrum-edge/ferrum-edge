@@ -94,6 +94,15 @@ currently keep rustls 0-RTT disabled until per-request early-data state is
 available, so the method allowlist does not enable a TCP TLS early-data byte cap
 either.
 
+On HTTP/1.1 and HTTP/2 the allowlist gates requests that an upstream proxy or CDN
+terminated in 0-RTT and marked with the `Early-Data` field. The presence of the
+field decides. RFC 8470 section 5.1 defines one valid value, `1`, and has a
+server read several instances, or an invalid one, as that value, so `0`, an
+empty value, a joined list, repeated lines and the spelling `early_data` all
+count as early data. A request whose method is not listed gets
+`425 Too Early`; an admitted one is forwarded with exactly one `Early-Data: 1`.
+The upstream must omit the field on requests that did not arrive in early data.
+
 0-RTT and frontend mTLS are mutually exclusive on the HTTP/3 listener. When
 `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` is set, the H3 listener sets QUIC
 rustls `max_early_data_size` to `0` and never takes quinn's 0.5-RTT accept path.

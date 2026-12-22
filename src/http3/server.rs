@@ -3837,6 +3837,9 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
+    // Keep one spelling of the fields that describe the request body, as the
+    // HTTP/1.1 and HTTP/2 frontend does.
+    crate::proxy::headers::drop_request_representation_header_aliases(&mut raw_headers);
     // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
     crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
