@@ -72285,7 +72285,8 @@ fn build_http3_backend_headers(
     }
 
     if let Some(content_length) = ctx.content_length
-        && let Ok(content_length) = content_length.parse()
+        && let Ok(content_length) =
+            crate::util::http_headers::header_value_from_text(content_length)
     {
         http3_headers.push((hyper::header::CONTENT_LENGTH, content_length));
     }
@@ -72304,12 +72305,10 @@ fn build_http3_backend_headers(
     } else {
         "http"
     };
-    if let Ok(v) = proto.parse() {
-        http3_headers.push((
-            hyper::header::HeaderName::from_static("x-forwarded-proto"),
-            v,
-        ));
-    }
+    http3_headers.push((
+        hyper::header::HeaderName::from_static("x-forwarded-proto"),
+        hyper::header::HeaderValue::from_static(proto),
+    ));
     if let Some(host) = original_host_header
         && let Ok(v) = crate::util::http_headers::header_value_from_text(host)
     {

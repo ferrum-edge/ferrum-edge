@@ -171,7 +171,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   through one helper over `HeaderValue::from_bytes`, or passes bytes to the
   request builder. A value the gateway accepted before the upgrade is still
   accepted and forwarded byte for byte, and control characters (NUL, CR, LF,
-  DEL) are still refused. Ferrum now builds against http 1.6.0.
+  DEL) are still refused. Ferrum now builds against http 1.6.0, which also
+  tightens `HeaderName` validation (rejecting `"` in `from_lowercase` /
+  `from_static` and validating long header names), parses `http` and `https`
+  URI schemes case-insensitively, and omits asterisk-form (`*`) paths when
+  formatting URIs with a scheme and authority.
 - **A request-path HTTP/3 failure no longer moves a target onto a TCP path
   that has stopped answering.** The capability refresh carries a target's
   HTTP/2-over-TLS verdict forward when the HTTP/2 probe gets no answer, and
@@ -1785,8 +1789,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   keeps a same-kind claim off it. A `RequestRedirect` with no `port` and no
   `scheme` now keeps the port of the listener each proxy serves, a ListenerSet
   listener no longer derives the same proxy id as a same-named Gateway
-  listener, and a route proxy id that would pass 254 characters falls back to
-  the bounded digest form instead of making data planes refuse the snapshot.
+  listener, and a route proxy id that would pass 234 characters (leaving 20
+  characters for derived plugin ids within the 254-character limit) falls back
+  to the bounded digest form instead of making data planes refuse the snapshot.
   **Upgrade note:** a hostless route on a Gateway that mixes hostname-less and
   hostnamed listeners now also claims the hostnamed listeners, so it can win or
   lose arbitration against routes already serving them.
