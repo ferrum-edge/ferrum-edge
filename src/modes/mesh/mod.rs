@@ -9091,8 +9091,16 @@ fn weighted_split_dispatch_plugin_id(proxy_id: &str) -> String {
 
 /// The residual upstream holding external host `index` of a leg-dispatched
 /// split (issue #7387). A clash with any existing id refuses the split.
+///
+/// A split id can already use up the resource id limit; its residuals then get
+/// a digest-bound id, which starts like the split's own.
 fn weighted_split_external_upstream_id(split_id: &str, index: usize) -> String {
-    format!("{split_id}-external-{index}")
+    let id = format!("{split_id}-external-{index}");
+    if id.len() <= crate::config::types::MAX_ID_LENGTH {
+        return id;
+    }
+    let identity = format!("{}|{split_id}|external|{index}", split_id.len());
+    crate::config::types::digest_bound_resource_id(id, &identity, 0)
 }
 
 /// The legs of a weighted split dispatched leg by leg (issue #7387): each
