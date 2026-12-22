@@ -485,8 +485,8 @@ status as before. What changes is how the failure is recorded:
 whose `backend_scheme` or upstream does not serve the protocol its clients use,
 add `backend_protocol_mismatch`. If you relied on the circuit breaker to stop such
 a route, fix the route instead: the breaker no longer opens for it. Exhaustive
-`error_class` lists in log pipelines need the new value. A backend that refuses,
-drops or times out connections is accounted for as before.
+`error_class` lists in log pipelines need the new value. A backend that refuses
+connections or lets them time out is accounted for as before.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 

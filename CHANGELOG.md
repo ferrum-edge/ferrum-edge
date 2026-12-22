@@ -1414,8 +1414,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reported with the new `error_class: backend_protocol_mismatch` and leaves the
   circuit breaker, passive health, load-balancer penalties and adaptive
   concurrency alone, for HTTP/1.1, HTTP/2 and HTTP/3 clients. The class needs
-  evidence that the backend answered; a refused, dropped or timed-out
-  connection still counts. A gRPC attempt may still move to another target
+  evidence that the backend answered; a refused or timed-out connection, or one
+  dropped by a target that has not served the other version, still counts. A gRPC attempt may still move to another target
   under `retry_on_connect_failure`. Attempts replaced by a retry, and failed
   WebSocket upgrades, now follow the same class-based accounting as every
   other failure, so a class with no backend-health signal no longer counts
