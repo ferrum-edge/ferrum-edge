@@ -632,6 +632,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Node-agent logs name the pod and node again.** Pod UIDs, names, namespaces and IPs, the node name, and the NodeWaypoint ingress-redirect interface were all logged as `<redacted scalar>`, so audit events such as "Pod enrolled for eBPF capture" identified nothing. They are now logged as is when they have Kubernetes identifier shape (DNS-1123 subdomain, IP address, or a Linux interface name). Any other value, and every configuration value, path, port and provider error, stays withheld. (#7819)
 
+- **`a2a_gateway` decides gRPC method policy on the method the backend
+  executes.** The method is read from the last two path segments, so a listen
+  prefix no longer keeps a gRPC call out of `policy` or Agent Card rewriting,
+  and the policy is decided again on the backend path after stripping, route
+  rewrites and `backend_path`. See `docs/upgrade_guide.md`.
+
 - **Breaking: Gateway API HTTPS listeners under `spec.tls.frontend` client certificate
   validation are refused instead of served without it.** Ferrum does not
   implement Gateway-level frontend client certificate validation. A Gateway
@@ -923,6 +929,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `PUT /api-specs/{id}`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
+- **The default egress baseline covers the metadata hosts of more clouds.**
+  Outside link-local it listed only the AWS IPv6 and Alibaba Cloud hosts. It now
+  also refuses `fd20:ce::254` (Google Cloud), `fd00:c1::a9fe:a9fe` (Oracle
+  Cloud), `fd00:42::42` (Scaleway), `fd00:a9fe:a9fe::1` (Akamai), `fd00:ec2::23`
+  (EKS Pod Identity Agent) and `168.63.129.16` (Azure WireServer). The
+  Kubernetes endpoint checks use the same list, and the WAF rules
+  `FE-SSRF-001` and `FE-SSRF-001-Q` name the same hosts. See the upgrade guide.
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
   `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
@@ -970,6 +983,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
   values keep their character limits. No limit changed.
 
+- **API spec import: a server URL is bounded after its variables are
+  substituted.** `x-ferrum-validate` and `x-ferrum-mcp` replaced each
+  `{variable}` of a server URL with its default without a length limit. A server
+  URL (or Swagger `basePath`) over 2,048 bytes, before or after substitution, is
+  now refused with `400 MalformedExtension`, and all server URLs of a document
+  count against the expansion limit `$ref` resolution uses. Import errors quote
+  at most 256 bytes of a document location.
 - **Mesh config re-applies no longer warn about Ferrum-generated proxies
   (#7770).** The generated plaintext mesh proxies (`__mesh-inbound-…`,
   `__mesh-outbound-…`, east-west passthrough and the HBONE/TCP/UDP relays) set
@@ -1237,6 +1257,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too: the SPIFFE peer verifier needs a root for every trust domain, so such
   a bundle froze X.509 trust updates.
 
+- **NodeWaypoint matches captured connections per network namespace only.** The
+  eBPF bridge that carries a captured connection's original destination and
+  source pod from its connect side to its accept side now uses the network
+  namespace in every lookup. It also kept a second key without the namespace, so
+  two pods on one node that used the same source port could be matched to each
+  other's record, and the connection was then refused or handled without its
+  recorded destination. Applies to IPv4 and IPv6. The accept side now also
+  ignores sockets that were not accepted on the outbound capture port. The docs
+  now state that the NodeWaypoint topology needs Linux 5.15 or later, which the
+  bridge already required. See `docs/node_agent.md`.
+
 - **A mesh DestinationRule `portLevelSettings` entry for a port the Service does
   not declare now logs the documented warning (#7763).** Every mesh outbound
   upstream is per port, so any `portLevelSettings` key other than an upstream's
@@ -1414,6 +1445,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- **Listeners that verify client certificates no longer resume TLS sessions.** A
+  resumed session restores the client certificate without running the
+  certificate checks, so they now run on every new connection and a client
+  whose certificate has expired is refused when it reconnects. This already
+  applied to listeners with a CRL, frontend live reload or a SPIFFE verifier; it
+  now also covers frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3, admin
+  HTTPS, control-plane gRPC and mesh inbound with an operator CA in their
+  default configuration. Each new mTLS connection is a full handshake.
+  Listeners without client certificates keep resuming. See the
+  [upgrade guide](docs/upgrade_guide.md#mtls-listeners-do-a-full-handshake-on-every-connection).
 - Kubernetes mesh: a VirtualService `http[]` route that names a
   DestinationRule subset (`route[].destination.subset`) is now reported in
   `status.ferrum.translation.deferred_fields` and logged at translation.
