@@ -1093,8 +1093,8 @@ See [docs/http3.md](http3.md) for the full HTTP/3 dispatch model, cross-protocol
 | `FERRUM_DTLS_KEY_SOURCE` | No | — | Source override for `FERRUM_DTLS_KEY_PATH`; accepts path, `file://`, inline PEM, or provider URI |
 | `FERRUM_DTLS_CLIENT_CA_CERT_PATH` | No | — | PEM CA certificate for verifying DTLS client certs (frontend mTLS) |
 | `FERRUM_DTLS_CLIENT_CA_CERT_SOURCE` | No | — | Source override for `FERRUM_DTLS_CLIENT_CA_CERT_PATH`; accepts path, `file://`, inline PEM, or provider URI |
-| `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` | No | `16384` | Maximum plaintext payload bytes per DTLS record |
-| `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` | No | `64` | DTLS record overhead budget for per-session output buffers |
+| `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` | No | `16384` | Maximum plaintext payload bytes per DTLS record. Larger datagrams are dropped, and so are records from a peer that do not fit the per-session output buffer |
+| `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` | No | `64` | DTLS record overhead budget for per-session output buffers. The buffer is this value plus `FERRUM_DTLS_MAX_PLAINTEXT_BYTES`, and at least 2,048 bytes |
 
 See also: `FERRUM_FRONTEND_TLS_HANDSHAKE_TIMEOUT_SECONDS` under [Proxy Listener](#proxy-listener), the shared frontend TCP+TLS and UDP+DTLS handshake timeout.
 
