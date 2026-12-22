@@ -8,6 +8,8 @@
 //! [`CapsuleDecoder`], and frames target datagrams with
 //! [`encode_udp_datagram_capsule`].
 
+use std::collections::BTreeSet;
+
 use ferrum_edge::_test_support::{
     H3AuthorizedHeadersWrite, await_authorized_headers_write_for_test,
     await_deadline_first_for_test, request_received_at_for_test,
@@ -610,6 +612,72 @@ fn subset_proxy(upstream_id: &str, subset: &str) -> Proxy {
     proxy
 }
 
+/// A route on `upstream` with its port overrides resolved the way config
+/// loading resolves them.
+fn resolved_proxy(upstream: &Upstream, backend_port: u16, subset: Option<&str>) -> Proxy {
+    let mut proxy = upstream_proxy(&upstream.id);
+    proxy.backend_port = backend_port;
+    proxy.upstream_subset = subset.map(str::to_string);
+    let mut config = GatewayConfig {
+        proxies: vec![proxy],
+        upstreams: vec![upstream.clone()],
+        ..GatewayConfig::default()
+    };
+    config.resolve_dispatch_port_overrides();
+    config.proxies.remove(0)
+}
+
+/// Every endpoint the balancer returns for `proxy`, through the selector
+/// `select_upstream_target` calls for that combination of port lane and subset.
+fn selected_endpoints(
+    proxy: &Proxy,
+    lb: &LoadBalancerCacheInner,
+    port_lane: Option<u16>,
+    health: &HealthContext<'_>,
+) -> BTreeSet<(String, u16)> {
+    let namespace = proxy.namespace.as_str();
+    let upstream_id = proxy.upstream_id.as_deref().expect("upstream route");
+    let health = Some(health);
+    (0..300)
+        .filter_map(|i| {
+            let key = format!("client-{i}");
+            match (proxy.upstream_subset.as_deref(), port_lane) {
+                (Some(subset), Some(port)) => {
+                    LoadBalancerCache::select_target_for_port_subset_from(
+                        lb,
+                        namespace,
+                        upstream_id,
+                        &key,
+                        port,
+                        subset,
+                        health,
+                    )
+                }
+                (Some(subset), None) => LoadBalancerCache::select_target_subset_from(
+                    lb,
+                    namespace,
+                    upstream_id,
+                    &key,
+                    subset,
+                    health,
+                ),
+                (None, Some(port)) => LoadBalancerCache::select_target_for_port_from(
+                    lb,
+                    namespace,
+                    upstream_id,
+                    &key,
+                    port,
+                    health,
+                ),
+                (None, None) => {
+                    LoadBalancerCache::select_target_from(lb, namespace, upstream_id, &key, health)
+                }
+            }
+        })
+        .map(|selection| (selection.target.host.clone(), selection.target.port))
+        .collect()
+}
+
 /// Assert that admission (with health) and the live re-check (without) agree on
 /// whether `proxy` may reach `host:port`, and that a refusal is the ordinary
 /// "not a configured destination" one.
@@ -923,35 +991,87 @@ fn a_per_port_override_lane_confines_the_named_target_too() {
         "subsets": [{ "name": "public", "labels": { "tier": "public" } }],
         "port_overrides": { "5353": { "connect_timeout_ms": 1000 } }
     }));
-    let resolve = |backend_port: u16, subset: Option<&str>| -> Proxy {
-        let mut proxy = upstream_proxy("port-pool");
-        proxy.backend_port = backend_port;
-        proxy.upstream_subset = subset.map(str::to_string);
-        let mut config = GatewayConfig {
-            proxies: vec![proxy],
-            upstreams: vec![upstream.clone()],
-            ..GatewayConfig::default()
-        };
-        config.resolve_dispatch_port_overrides();
-        config.proxies.remove(0)
-    };
     let cache = lb_cache(vec![upstream.clone()]);
     let lb = cache.load();
 
-    let lane = resolve(5353, None);
+    let lane = resolved_proxy(&upstream, 5353, None);
     assert_reach(&lane, &lb, "relay-a.internal", 5353, true);
     assert_reach(&lane, &lb, "relay-b.internal", 5353, true);
     assert_reach(&lane, &lb, "relay-a.internal", 9000, false);
 
-    let lane_and_subset = resolve(5353, Some("public"));
+    let lane_and_subset = resolved_proxy(&upstream, 5353, Some("public"));
     assert_reach(&lane_and_subset, &lb, "relay-a.internal", 5353, true);
     assert_reach(&lane_and_subset, &lb, "relay-b.internal", 5353, false);
     assert_reach(&lane_and_subset, &lb, "relay-a.internal", 9000, false);
 
     // A route outside the override's port is balanced over every target.
-    let no_lane = resolve(1, None);
+    let no_lane = resolved_proxy(&upstream, 1, None);
     assert_reach(&no_lane, &lb, "relay-a.internal", 5353, true);
     assert_reach(&no_lane, &lb, "relay-a.internal", 9000, true);
+}
+
+#[test]
+fn admission_reaches_exactly_the_endpoints_ordinary_selection_returns() {
+    // Default round robin and equal weights, so a few hundred picks return
+    // every member of a pool. `shared.internal` is listed in both subsets.
+    let upstream = upstream_from_json(serde_json::json!({
+        "id": "parity-pool",
+        "targets": [
+            { "host": "relay-a.internal", "port": 5353, "tags": { "tier": "public" } },
+            { "host": "relay-b.internal", "port": 5353, "tags": { "tier": "internal" } },
+            { "host": "shared.internal", "port": 5353, "tags": { "tier": "internal" } },
+            { "host": "shared.internal", "port": 5353, "tags": { "tier": "public" } },
+            { "host": "relay-a.internal", "port": 9000, "tags": { "tier": "public" } },
+            { "host": "relay-c.internal", "port": 9000, "tags": { "tier": "internal" } }
+        ],
+        "subsets": [
+            { "name": "public", "labels": { "tier": "public" } },
+            { "name": "internal", "labels": { "tier": "internal" } },
+            { "name": "empty", "labels": { "tier": "retired" } }
+        ],
+        "port_overrides": { "5353": { "connect_timeout_ms": 1000 } }
+    }));
+    let configured: BTreeSet<(String, u16)> = upstream
+        .targets
+        .iter()
+        .map(|target| (target.host.clone(), target.port))
+        .collect();
+    let cache = lb_cache(vec![upstream.clone()]);
+    let lb = cache.load();
+    let active = ActiveUnhealthyTargets::new();
+    let health = all_healthy(&active);
+
+    // (backend_port, port lane it selects, subset, endpoints in the pool). The
+    // count keeps a case from passing because both sides came back empty.
+    for (backend_port, port_lane, subset, pool_size) in [
+        (1, None, None, 5),
+        (1, None, Some("public"), 3),
+        (1, None, Some("internal"), 3),
+        (1, None, Some("empty"), 0),
+        (1, None, Some("no-such-subset"), 0),
+        (5353, Some(5353), None, 3),
+        (5353, Some(5353), Some("public"), 2),
+        (5353, Some(5353), Some("internal"), 2),
+        (5353, Some(5353), Some("empty"), 0),
+        (5353, Some(5353), Some("no-such-subset"), 0),
+    ] {
+        let case = format!("port lane {port_lane:?}, subset {subset:?}");
+        let proxy = resolved_proxy(&upstream, backend_port, subset);
+        let selected = selected_endpoints(&proxy, &lb, port_lane, &health);
+        assert_eq!(selected.len(), pool_size, "{case}: selected {selected:?}");
+
+        let reached = |health: Option<&HealthContext<'_>>| -> BTreeSet<(String, u16)> {
+            configured
+                .iter()
+                .filter(|(host, port)| {
+                    admit_connect_udp_destination(&proxy, &lb, host, *port, health).is_ok()
+                })
+                .cloned()
+                .collect()
+        };
+        assert_eq!(reached(Some(&health)), selected, "{case}: admission");
+        assert_eq!(reached(None), selected, "{case}: live re-check");
+    }
 }
 
 #[test]

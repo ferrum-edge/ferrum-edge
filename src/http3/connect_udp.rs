@@ -107,10 +107,10 @@
 //! reload that deletes the proxy, removes the destination from its upstream or
 //! from the route's subset, or pins the route to another subset tears the
 //! session down; it is never grandfathered. So does a reload that moves the
-//! route's effective `dns_override` ([`dns_override_pin_unchanged`]): the tunnel owns one CONNECTED socket,
-//! fixed to the address admission resolved, so a route that now maps this
-//! destination somewhere else can only be honoured by ending the session — the
-//! established pin is never silently kept.
+//! route's effective `dns_override` ([`dns_override_pin_unchanged`]): the
+//! tunnel owns one CONNECTED socket, fixed to the address admission resolved,
+//! so a route that now maps this destination somewhere else can only be
+//! honoured by ending the session — the established pin is never silently kept.
 //!
 //! # Authorization lifetime (issue #3860)
 //!
@@ -3068,10 +3068,11 @@ async fn relay(
                     // pins the route to another one, or newly requires HBONE
                     // / mesh mTLS / cross-cluster / Unix dispatch for it
                     // withdraws the live direct-UDP tunnel instead of letting
-                    // it outlive the policy that would now refuse it. Health is deliberately
-                    // not consulted: CONNECT-UDP is admitted, never balanced,
-                    // and a transient health flap or a recovered primary SRV
-                    // tier must not tear down an already-established tunnel.
+                    // it outlive the policy that would now refuse it. Health is
+                    // deliberately not consulted: CONNECT-UDP is admitted,
+                    // never balanced, and a transient health flap or a
+                    // recovered primary SRV tier must not tear down an
+                    // already-established tunnel.
                     if !destination_is_configured(
                         live,
                         &current.load_balancer,
