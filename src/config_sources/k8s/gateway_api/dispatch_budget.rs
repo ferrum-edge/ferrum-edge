@@ -23,16 +23,14 @@
 //! # Bound
 //!
 //! Every exact round refuses at least one route, but a snapshot can be shaped
-//! so that it refuses only one. At most [`MAX_EXACT_DISPATCH_REFUSAL_ROUNDS`]
-//! rounds are exact. The next one is [`DispatchRefusalRound::Final`]: it admits
-//! routes oldest first and refuses every newer route that does not fit, without
-//! leaving anything open. The verdicts of that pass are then kept
+//! so that it refuses only one. A translation bounds its passes over every kind
+//! of refusal together ([`crate::config_sources::k8s::refusals`]), and the pass
+//! that settles route arbitration runs a [`DispatchRefusalRound::Final`] round:
+//! it admits routes oldest first and refuses every newer route that does not
+//! fit, without leaving anything open. The verdicts of that pass are then kept
 //! ([`SettledRouteArbitration`]): the claims that the refused routes had beaten
 //! stay withdrawn, so no later pass publishes a claim the final round did not
-//! count, every merged configuration fits, and the next pass completes. Size
-//! admission therefore adds at most `MAX_EXACT_DISPATCH_REFUSAL_ROUNDS + 1`
-//! passes to a translation, whatever the number of routes. Nothing is carried
-//! into the next translation, so the outcome depends on the snapshot only.
+//! count, and every merged configuration fits.
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -45,17 +43,13 @@ use super::{
 };
 use crate::config::db_backend::NamespacedResourceId;
 use crate::config::types::{BackendScheme, MAX_PLUGIN_CONFIG_SIZE};
+use crate::config_sources::k8s::refusals::ObjectRefusal;
 use crate::config_sources::k8s::{
     DispatchProxyContribution, GatewayApiListenerKey, GatewayApiRouteAttachment,
-    GatewayApiRouteConflict, K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError,
-    UNSUPPORTED_SHAPE_MARKER, invalid_resource, is_gateway_api_route_kind,
-    mesh_route_dispatch_envelope_bytes, mesh_route_dispatch_published_config_bytes,
-    namespaced_resource_key,
+    GatewayApiRouteConflict, K8sAccumulator, K8sObject, K8sResourceKey, UNSUPPORTED_SHAPE_MARKER,
+    invalid_resource, is_gateway_api_route_kind, mesh_route_dispatch_envelope_bytes,
+    mesh_route_dispatch_published_config_bytes, namespaced_resource_key,
 };
-
-/// Dispatch-refusal rounds of one translation that may leave a proxy to the
-/// next pass. Snapshots settle in one or two; see the module documentation.
-const MAX_EXACT_DISPATCH_REFUSAL_ROUNDS: usize = 4;
 
 /// How far one round of dispatch refusals may go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,23 +61,13 @@ pub(crate) enum DispatchRefusalRound {
     Final,
 }
 
-impl DispatchRefusalRound {
-    /// The round that follows `completed` earlier rounds of one translation.
-    pub(crate) fn after(completed: usize) -> Self {
-        if completed < MAX_EXACT_DISPATCH_REFUSAL_ROUNDS {
-            Self::Exact
-        } else {
-            Self::Final
-        }
-    }
-}
-
-/// The arbitration outcome of the pass that ended in a
-/// [`DispatchRefusalRound::Final`] round, kept for the rest of the translation.
+/// The arbitration outcome of a pass that refused objects, kept for the rest of
+/// the translation.
 ///
 /// A later pass translates a subset of the same objects. With these verdicts it
-/// publishes a subset of the same claims, so it can neither overflow a proxy
-/// the final round admitted nor uncover another claim to refuse.
+/// publishes a subset of the same claims, so it can neither overflow a proxy a
+/// [`DispatchRefusalRound::Final`] round admitted nor uncover another claim to
+/// refuse.
 #[derive(Debug)]
 pub(crate) struct SettledRouteArbitration {
     conflicts: Vec<GatewayApiRouteConflict>,
@@ -221,7 +205,7 @@ pub(crate) fn refuse_oversized_mesh_route_dispatch_owners(
     acc: &K8sAccumulator,
     objects: &[&K8sObject],
     round: DispatchRefusalRound,
-) -> Vec<K8sTranslateError> {
+) -> Vec<ObjectRefusal> {
     let overflowing = overflowing_dispatch_proxies(acc);
     if overflowing.is_empty() {
         return Vec::new();
@@ -297,7 +281,7 @@ pub(crate) fn refuse_oversized_mesh_route_dispatch_owners(
                 (projected > MAX_PLUGIN_CONFIG_SIZE).then_some((proxy, projected))
             });
         if let Some((proxy, projected)) = overflow {
-            refusals.push(invalid_resource(
+            let error = invalid_resource(
                 route.object,
                 format!(
                     "{} merged mesh_route_dispatch configuration in namespace {:?} \
@@ -306,7 +290,8 @@ pub(crate) fn refuse_oversized_mesh_route_dispatch_owners(
                      limit",
                     route.object.kind, proxy.namespace
                 ),
-            ));
+            );
+            refusals.push(ObjectRefusal::new(route.object, error));
             if let Some(effects) = effects.as_mut() {
                 effects.record_refusal(position);
             }

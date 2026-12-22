@@ -531,18 +531,26 @@ async fn maybe_intercept_after_live_get(attempt: usize) {
 }
 
 /// Plan a batch of [`IstioStatusUpdate`]s for the supported Istio CRDs in
-/// `objects`.
+/// `objects`, translating them once.
 ///
-/// Reuses one shared translation/materialization (or the primary reconcile
-/// reuse bundle) instead of retranslating a filtered snapshot once per CRD
-/// (#2397). Fail-closed accept/reject parity is preserved via the skip-error
-/// map collected while producing that translation.
+/// The reconciler already holds the translation it published, so it calls
+/// [`plan_istio_status_updates_budgeted`] with that instead.
 pub fn plan_istio_status_updates(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
 ) -> Vec<IstioStatusUpdate> {
-    plan_istio_status_updates_budgeted(objects, options, None, StatusPlanBudget::unlimited(0))
-        .updates
+    let Some((translation, errors)) =
+        translate_k8s_objects_collecting_skips(objects, options.clone())
+    else {
+        return Vec::new();
+    };
+    plan_istio_status_updates_budgeted(
+        objects,
+        options,
+        &StatusTranslationReuse::from_owned(translation, errors),
+        StatusPlanBudget::unlimited(0),
+    )
+    .updates
 }
 
 /// Outcome of a budgeted Istio status planning pass.
@@ -554,33 +562,16 @@ pub struct IstioStatusPlanOutcome {
     pub planned_candidates: usize,
 }
 
-/// Plan Istio status updates with translation reuse and an optional fair work
-/// budget applied before expensive per-object status construction.
+/// Plan Istio status updates from the published translation of `objects`, with
+/// an optional fair work budget applied before expensive per-object status
+/// construction. Accept/reject comes from the refusals collected while
+/// producing that translation (#2397).
 pub fn plan_istio_status_updates_budgeted(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
-    translation_reuse: Option<&StatusTranslationReuse>,
+    reuse: &StatusTranslationReuse,
     budget: StatusPlanBudget,
 ) -> IstioStatusPlanOutcome {
-    let owned_reuse;
-    let reuse = match translation_reuse {
-        Some(reuse) => reuse,
-        None => {
-            let Some((translation, errors)) =
-                translate_k8s_objects_collecting_skips(objects, options.clone())
-            else {
-                return IstioStatusPlanOutcome {
-                    updates: Vec::new(),
-                    next_cursor: budget.cursor,
-                    eligible_candidates: 0,
-                    planned_candidates: 0,
-                };
-            };
-            owned_reuse = StatusTranslationReuse::from_owned(translation, errors);
-            &owned_reuse
-        }
-    };
-
     let mut eligible: Vec<&K8sObject> = objects
         .iter()
         .filter(|object| is_supported_istio_kind(&object.kind) && !object.metadata.uid.is_empty())

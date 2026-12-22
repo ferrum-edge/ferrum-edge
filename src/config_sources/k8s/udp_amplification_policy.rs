@@ -16,9 +16,7 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 
 use super::gateway_api::{self, parse_k8s_timestamp};
-use super::{
-    GatewayApiListenerParentKind, K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError,
-};
+use super::{GatewayApiListenerParentKind, K8sAccumulator, K8sObject, K8sResourceKey};
 use crate::config::types::Proxy;
 use crate::udp_amplification::{
     DEFAULT_UDP_AMPLIFICATION_FACTOR, MAX_UDP_AMPLIFICATION_FACTOR, UDP_AMPLIFICATION_POLICY_GROUP,
@@ -183,10 +181,7 @@ fn policy_is_preferred(candidate: &IndexedPolicy, existing: &IndexedPolicy) -> b
 
 /// Collect every in-scope `UDPResponseAmplificationPolicy`. Invalid objects
 /// record status and never occupy an attachment slot.
-pub(crate) fn collect_all(
-    acc: &mut K8sAccumulator,
-    objects: &[&K8sObject],
-) -> Result<(), K8sTranslateError> {
+pub(crate) fn collect_all(acc: &mut K8sAccumulator, objects: &[&K8sObject]) {
     let observed_udproutes: HashSet<(String, String)> = objects
         .iter()
         .filter(|object| object.kind == "UDPRoute")
@@ -210,7 +205,6 @@ pub(crate) fn collect_all(
             &observed_gateway_listeners,
         );
     }
-    Ok(())
 }
 
 fn authored_gateway_listeners(

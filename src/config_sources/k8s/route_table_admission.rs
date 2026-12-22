@@ -25,6 +25,14 @@
 //! `Accepted=False` on a Gateway API route. A newer object never displaces an
 //! older one's routes.
 //!
+//! Several Gateway API routes can merge into one proxy, which carries the id of
+//! only one of them. It is judged for every route it serves, at the place of
+//! the oldest one, so a proxy that has to go takes all of its routes with it in
+//! one pass instead of passing to the next route in each one. A proxy that is
+//! invalid in itself is different: its fields come from one route, so only that
+//! route is refused, together with the merged routes whose own proxy would have
+//! been invalid too.
+//!
 //! Performance: every namespace is normalized and validated once up front.
 //! Healthy namespaces finish in that single pass. Failing namespaces compute
 //! per-proxy, node-independent field validity once per proxy, arbitrate owners
@@ -37,6 +45,7 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
+use crate::config::db_backend::NamespacedResourceId;
 use crate::config::types::{BackendScheme, DispatchKind, GatewayConfig, Proxy};
 use crate::modes::mesh::config::{
     MeshConfig, MeshVirtualServiceHttpRoutes, export_to_is_namespace_private,
@@ -46,8 +55,9 @@ use crate::modes::mesh::service_waypoint_l7::is_service_waypoint_l7_route_id;
 use crate::time_compat::UtcTimestamp;
 
 use super::gateway_api::{compare_creation_timestamps, parse_k8s_timestamp};
+use super::refusals::ObjectRefusal;
 use super::{
-    K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError, invalid_resource,
+    DispatchProxyContribution, K8sAccumulator, K8sObject, K8sResourceKey, invalid_resource,
     namespaced_resource_key,
 };
 
@@ -168,12 +178,20 @@ pub(super) fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
     })
 }
 
-/// One route-owning object and the indices of the normalized proxies it
-/// materialized in each failing namespace.
+/// What every route contributes to each Gateway API route proxy that serves it,
+/// the route the proxy's id belongs to included.
+type MergedRoutes =
+    HashMap<NamespacedResourceId, HashMap<K8sResourceKey, DispatchProxyContribution>>;
+
+/// One route-owning object and the indices of the normalized proxies that
+/// serve it in each failing namespace.
 struct OwnedRoutes<'a> {
     object: &'a K8sObject,
     created: Option<UtcTimestamp>,
     proxies: BTreeMap<&'a str, Vec<usize>>,
+    /// Why a claim that merged into one of `proxies` is invalid in itself, where
+    /// that proxy is invalid as well.
+    merged_claim_error: Option<&'a str>,
 }
 
 impl OwnedRoutes<'_> {
@@ -1043,8 +1061,19 @@ struct FailingNamespace {
     index: NamespaceAdmissionIndex,
 }
 
+impl FailingNamespace {
+    /// The proxies among `indices` that no older route already keeps.
+    fn undecided(&self, indices: &[usize]) -> Vec<usize> {
+        indices
+            .iter()
+            .copied()
+            .filter(|&idx| !self.admitted_mask[idx])
+            .collect()
+    }
+}
+
 struct AdmissionOutcome {
-    refusals: Vec<K8sTranslateError>,
+    refusals: Vec<ObjectRefusal>,
     unresolvable_namespaces: Vec<String>,
 }
 
@@ -1066,7 +1095,7 @@ struct AdmissionOutcome {
 pub(super) fn refuse_data_plane_rejected_route_owners(
     acc: &mut K8sAccumulator,
     objects: &[&K8sObject],
-) -> Vec<K8sTranslateError> {
+) -> Vec<ObjectRefusal> {
     let cluster_domain = acc.options.cluster_domain.clone();
     let proxies_with_owners: Vec<(&Proxy, Option<K8sResourceKey>)> = acc
         .config
@@ -1085,6 +1114,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
 
     let outcome = run_incremental_admission(
         &proxies_with_owners,
+        &acc.gateway_api_dispatch_proxy_contributions,
         &acc.mesh.virtual_service_http_routes,
         objects,
         &cluster_domain,
@@ -1102,6 +1132,7 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
 
 fn run_incremental_admission(
     proxies_with_owners: &[(&Proxy, Option<K8sResourceKey>)],
+    merged_routes: &MergedRoutes,
     mesh_routes: &[MeshVirtualServiceHttpRoutes],
     objects: &[&K8sObject],
     cluster_domain: &str,
@@ -1152,11 +1183,34 @@ fn run_incremental_admission(
         });
 
         let mut unowned_indices: Vec<usize> = Vec::new();
-        let mut owned_entries: Vec<(&K8sObject, usize)> = Vec::new();
-        for (proxy_idx, (_, owner_key)) in entries.iter().enumerate() {
-            match owner_key.and_then(|key| objects_by_key.get(key).copied()) {
-                Some(object) => owned_entries.push((object, proxy_idx)),
-                None => unowned_indices.push(proxy_idx),
+        // `(object, proxy, error of the claim that merged into the proxy)`.
+        let mut owned_entries: Vec<(&K8sObject, usize, Option<&str>)> = Vec::new();
+        for (proxy_idx, (proxy, owner_key)) in entries.iter().enumerate() {
+            let owner = owner_key.and_then(|key| Some((key, *objects_by_key.get(key)?)));
+            let Some((owner_key, object)) = owner else {
+                unowned_indices.push(proxy_idx);
+                continue;
+            };
+            owned_entries.push((object, proxy_idx, None));
+            let merged = namespaced_resource_key(&proxy.namespace, &proxy.id)
+                .and_then(|key| merged_routes.get(&key));
+            for (route, contribution) in merged.into_iter().flatten() {
+                if route == owner_key {
+                    continue;
+                }
+                let claim_error = contribution.field_error.as_deref();
+                // An invalid proxy has that from the claims that are invalid in
+                // themselves; the other routes keep their place on it.
+                if single_errors[proxy_idx].is_some() && claim_error.is_none() {
+                    continue;
+                }
+                if let Some(&object) = objects_by_key.get(route) {
+                    owned_entries.push((
+                        object,
+                        proxy_idx,
+                        claim_error.filter(|_| single_errors[proxy_idx].is_some()),
+                    ));
+                }
             }
         }
 
@@ -1176,8 +1230,8 @@ fn run_incremental_admission(
         }
         index.admit_batch(&unowned_indices, &view.proxies, ConflictOwner::Unowned);
 
-        for (object, proxy_idx) in owned_entries {
-            owners
+        for (object, proxy_idx, merged_claim_error) in owned_entries {
+            let owned = owners
                 .entry(K8sResourceKey::from_object(object))
                 .or_insert_with(|| OwnedRoutes {
                     object,
@@ -1187,11 +1241,10 @@ fn run_incremental_admission(
                         .as_deref()
                         .and_then(parse_k8s_timestamp),
                     proxies: BTreeMap::new(),
-                })
-                .proxies
-                .entry(namespace)
-                .or_default()
-                .push(proxy_idx);
+                    merged_claim_error: None,
+                });
+            owned.proxies.entry(namespace).or_default().push(proxy_idx);
+            owned.merged_claim_error = owned.merged_claim_error.or(merged_claim_error);
         }
 
         failing.insert(
@@ -1213,27 +1266,29 @@ fn run_incremental_admission(
     // Every check is read-only until all of the candidate's namespaces pass, so
     // a cross-namespace candidate that loses in one namespace leaves no state
     // behind in any other.
-    let mut refusals: Vec<K8sTranslateError> = Vec::new();
+    let mut refusals: Vec<ObjectRefusal> = Vec::new();
     for (owner_idx, candidate) in owners.iter().enumerate() {
         let failed = candidate
             .proxies
             .iter()
             .find_map(|(namespace, proxy_indices)| {
                 let state = failing.get(namespace)?;
+                let proxy_indices = state.undecided(proxy_indices);
                 state
                     .index
-                    .check_batch(proxy_indices, &state.proxies, &state.single_errors)
+                    .check_batch(&proxy_indices, &state.proxies, &state.single_errors)
                     .err()
-                    .map(|rejection| (*namespace, proxy_indices.as_slice(), state, rejection))
+                    .map(|rejection| (*namespace, proxy_indices, state, rejection))
             });
         let Some((namespace, proxy_indices, state, rejection)) = failed else {
             for (namespace, proxy_indices) in &candidate.proxies {
                 if let Some(state) = failing.get_mut(namespace) {
-                    for &idx in proxy_indices {
+                    let proxy_indices = state.undecided(proxy_indices);
+                    for &idx in &proxy_indices {
                         state.admitted_mask[idx] = true;
                     }
                     state.index.admit_batch(
-                        proxy_indices,
+                        &proxy_indices,
                         &state.proxies,
                         ConflictOwner::Owner(owner_idx),
                     );
@@ -1243,13 +1298,16 @@ fn run_incremental_admission(
         };
 
         let reason = match rejection {
-            NamespaceRejection::OwnFailure => own_failure_reason(
-                proxy_indices,
-                &state.proxies,
-                &state.single_errors,
-                &state.mesh,
-                cluster_domain,
-            ),
+            NamespaceRejection::OwnFailure => match candidate.merged_claim_error {
+                Some(error) => format!("its routes fail the data plane's checks ({error})"),
+                None => own_failure_reason(
+                    &proxy_indices,
+                    &state.proxies,
+                    &state.single_errors,
+                    &state.mesh,
+                    cluster_domain,
+                ),
+            },
             NamespaceRejection::Conflict(Some(ConflictOwner::Unowned)) => {
                 "its routes conflict with routes the controller generates for that namespace"
                     .to_string()
@@ -1264,7 +1322,7 @@ fn run_incremental_admission(
                 "its routes conflict with older routes in that namespace".to_string()
             }
         };
-        refusals.push(invalid_resource(
+        let error = invalid_resource(
             candidate.object,
             format!(
                 "{} routes are refused in namespace {:?}: {reason}. A data plane refuses the \
@@ -1272,7 +1330,8 @@ fn run_incremental_admission(
                  keeps its routes",
                 candidate.object.kind, namespace
             ),
-        ));
+        );
+        refusals.push(ObjectRefusal::new(candidate.object, error));
     }
 
     // Verify each failing namespace's final admitted table once with the full
@@ -1449,13 +1508,21 @@ pub fn compare_route_table_admission_against_naive_for_test(
         .collect();
     let object_refs: Vec<&K8sObject> = objects.iter().collect();
 
-    let incremental = run_incremental_admission(&refs, mesh_routes, &object_refs, cluster_domain);
+    let incremental = run_incremental_admission(
+        &refs,
+        &MergedRoutes::new(),
+        mesh_routes,
+        &object_refs,
+        cluster_domain,
+    );
     let naive = run_naive_reference_admission(&refs, mesh_routes, &object_refs, cluster_domain);
 
-    let format_refusals = |errors: Vec<K8sTranslateError>| -> Vec<(String, String)> {
-        errors
+    use super::K8sTranslateError;
+
+    let format_refusals = |refusals: Vec<ObjectRefusal>| -> Vec<(String, String)> {
+        refusals
             .into_iter()
-            .map(|err| match err {
+            .map(|refusal| match refusal.error {
                 K8sTranslateError::InvalidResource {
                     kind,
                     namespace,
@@ -1609,7 +1676,7 @@ fn run_naive_reference_admission(
         .map(|(namespace, view)| (*namespace, view.unowned.clone()))
         .collect();
     let mut admitted_owners: Vec<&NaiveOwnedRoutes<'_>> = Vec::new();
-    let mut refusals: Vec<K8sTranslateError> = Vec::new();
+    let mut refusals: Vec<ObjectRefusal> = Vec::new();
     for candidate in &owners {
         let failed = candidate.proxies.iter().find_map(|(namespace, proxies)| {
             let view = failing.get(namespace)?;
@@ -1659,7 +1726,7 @@ fn run_naive_reference_admission(
                     })
             }
         };
-        refusals.push(invalid_resource(
+        let error = invalid_resource(
             candidate.object,
             format!(
                 "{} routes are refused in namespace {:?}: {reason}. A data plane refuses the \
@@ -1667,7 +1734,8 @@ fn run_naive_reference_admission(
                  keeps its routes",
                 candidate.object.kind, namespace
             ),
-        ));
+        );
+        refusals.push(ObjectRefusal::new(candidate.object, error));
     }
 
     AdmissionOutcome {

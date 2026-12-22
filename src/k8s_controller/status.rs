@@ -465,11 +465,14 @@ pub struct GatewayApiStatusPlanOutcome {
     pub planned_candidates: usize,
 }
 
-/// Optional primary-translate reuse for status planning (#2397).
+/// The translation a reconcile published, as the status planners read it
+/// (#2397).
 ///
-/// When present, planners avoid a second full materialization and map
-/// per-object accept/reject from the skip errors collected while producing
-/// the primary translation.
+/// Status reports what was published, so the budgeted planners take this
+/// instead of translating the snapshot again: that would cost every pass of
+/// the translation a second time, and could disagree with the published result.
+/// Per-object accept/reject comes from the refusals collected while producing
+/// the translation.
 #[derive(Debug, Clone)]
 pub struct StatusTranslationReuse {
     pub translation: Arc<K8sTranslation>,
@@ -490,9 +493,8 @@ impl StatusTranslationReuse {
     /// Look up the primary translate outcome for a live object.
     ///
     /// Exact `(api_version, kind, namespace, name)` hits first. When the skip
-    /// map still carries a versionless key from [`K8sResourceKey::from_error`],
-    /// a second O(1) get preserves that fallback. Never linearly scans the
-    /// error map (#2397).
+    /// map carries a versionless key, a second O(1) get finds it. Never linearly
+    /// scans the error map (#2397).
     pub fn result_for<'a>(
         &'a self,
         object: &K8sObject,
@@ -930,25 +932,31 @@ pub fn plan_gateway_api_status_updates_with_context(
     route_conflicts: &[GatewayApiRouteConflict],
     status_context: GatewayApiStatusContext,
 ) -> Vec<GatewayApiStatusUpdate> {
+    let Some((translation, errors)) =
+        translate_k8s_objects_collecting_skips(objects, options.clone())
+    else {
+        return Vec::new();
+    };
     plan_gateway_api_status_updates_budgeted(
         objects,
         options,
         route_conflicts,
         status_context,
-        None,
+        &StatusTranslationReuse::from_owned(translation, errors),
         StatusPlanBudget::unlimited(0),
     )
     .updates
 }
 
-/// Plan Gateway API status updates with shared indexes, translation reuse, and
-/// a fair work budget applied *before* expensive per-object computation.
+/// Plan Gateway API status updates from the published translation of `objects`,
+/// with shared indexes and a fair work budget applied *before* expensive
+/// per-object computation.
 pub fn plan_gateway_api_status_updates_budgeted(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
     route_conflicts: &[GatewayApiRouteConflict],
     status_context: GatewayApiStatusContext,
-    translation_reuse: Option<&StatusTranslationReuse>,
+    reuse: &StatusTranslationReuse,
     budget: StatusPlanBudget,
 ) -> GatewayApiStatusPlanOutcome {
     let plan_started = std::time::Instant::now();
@@ -956,27 +964,6 @@ pub fn plan_gateway_api_status_updates_budgeted(
     let backend_lb_conflict_losers = backend_lb_policy_conflict_losers(objects, &options);
 
     let conflict_elapsed = plan_started.elapsed();
-    let translation_started = std::time::Instant::now();
-    let owned_reuse;
-    let reuse = match translation_reuse {
-        Some(reuse) => reuse,
-        None => {
-            let Some((translation, errors)) =
-                translate_k8s_objects_collecting_skips(objects, options.clone())
-            else {
-                return GatewayApiStatusPlanOutcome {
-                    updates: Vec::new(),
-                    next_cursor: budget.cursor,
-                    eligible_candidates: 0,
-                    planned_candidates: 0,
-                };
-            };
-            owned_reuse = StatusTranslationReuse::from_owned(translation, errors);
-            &owned_reuse
-        }
-    };
-
-    let translation_elapsed = translation_started.elapsed();
     let indexing_started = std::time::Instant::now();
 
     // Built after translation: policy-status scoping needs the materialized
@@ -1071,9 +1058,7 @@ pub fn plan_gateway_api_status_updates_budgeted(
 
     tracing::debug!(
         objects = objects.len(),
-        reused_translation = translation_reuse.is_some(),
         conflict_us = conflict_elapsed.as_micros() as u64,
-        translation_us = translation_elapsed.as_micros() as u64,
         indexing_us = indexing_elapsed.as_micros() as u64,
         window_us = window_started.elapsed().as_micros() as u64,
         total_us = plan_started.elapsed().as_micros() as u64,
