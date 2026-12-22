@@ -727,6 +727,8 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 # off: non-WebRTC DTLS servers reject or drop an unsolicited `use_srtp` offer
 # (issue #7646). See
 # `docs/upstream-dimpl-patches/002-optional-use-srtp-offer/README.md`.
+# Patch 003 drops records the engine cannot use and keeps the session going. See
+# `docs/upstream-dimpl-patches/003-record-handling/README.md`.
 #
 # We also carry a vendored copy of h3-quinn 0.0.12 whose `RecvStream` owns its
 # `quinn::RecvStream` inline instead of moving it into a `ReusableBoxFuture` for

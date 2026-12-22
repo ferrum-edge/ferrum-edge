@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **DTLS sessions keep going when a record cannot be used.** A record that is
+  malformed, repeated, plaintext after the handshake, or larger than the session's
+  output buffer is now dropped, and only decrypted application data is relayed.
+  Extension lists that are over-full, malformed or repeated are refused with an
+  error, and a client that offers key shares for more than two of the supported
+  groups can connect. With `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` and
+  `FERRUM_DTLS_RECORD_OVERHEAD_BYTES` set very low, the output buffer is now at
+  least 2,048 bytes, so that handshake datagrams fit. The changes are patch 003 of
+  the vendored `dimpl` copy.
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the
