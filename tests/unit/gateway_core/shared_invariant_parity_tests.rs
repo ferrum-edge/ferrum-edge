@@ -5016,20 +5016,26 @@ fn every_functional_gateway_spawner_launches_the_harness_selected_binary() {
 // The scan covers the files inside the two suite directories only. Both suites
 // also compile the shared `tests/scaffolding` helpers through `#[path]`, and
 // those legitimately re-execute the test executable for their child fixtures;
-// they stay out of the scan. No file inside either suite directory has that
-// reason, so one that reads the test executable's path is that spelling again.
-// The match is textual and deliberately broad (a comment trips it too): if a
-// suite-local test ever needs to re-execute itself, exempt that file here by
-// name rather than loosening the rule for the gateway locator.
+// they stay out of the scan. Inside the suite directories only the files named
+// in `FEATURE_SUITE_SELF_REEXEC` have that reason, so any other file that reads
+// the test executable's path is that spelling again. The match is textual and
+// deliberately broad (a comment trips it too): if another suite-local test needs
+// to re-execute itself, exempt that file by name rather than loosening the rule
+// for the gateway locator.
 
 const FEATURE_SUITE_SOURCES: [&str; 2] = ["tests/secrets_functional", "tests/service_integration"];
+/// Suite-local tests that run themselves in a child process: the AWS SDK reads
+/// its trust store once per process, so each client needs a process of its own.
+const FEATURE_SUITE_SELF_REEXEC: [&str; 1] = ["tests/secrets_functional/aws_backend.rs"];
 const SECRETS_STARTUP_SMOKE: &str = "tests/secrets_functional/startup_smoke.rs";
 
 #[test]
 fn feature_suite_gateway_spawners_use_the_binary_cargo_built_for_them() {
     let offenders: Vec<String> = rust_sources_under(&FEATURE_SUITE_SOURCES)
         .into_iter()
-        .filter(|(_, text)| text.contains("current_exe("))
+        .filter(|(path, text)| {
+            text.contains("current_exe(") && !FEATURE_SUITE_SELF_REEXEC.contains(&path.as_str())
+        })
         .map(|(path, _)| path)
         .collect();
     assert!(
@@ -6213,6 +6219,50 @@ fn every_streamed_upload_header_bound_consults_the_client_stall_evidence() {
     );
 }
 
+/// A client that breaks its own upload fails the gateway's request body, and
+/// the transport then reports a failed send, or a failed read of a response the
+/// backend had already started. Every dispatcher that streams a client upload
+/// must ask the upload whose failure it was before it charges the backend.
+#[test]
+fn every_streamed_upload_dispatcher_attributes_a_client_upload_failure() {
+    let proxy = source("src/proxy/mod.rs");
+    for &(signature, _, _) in CLIENT_UPLOAD_STALL_DISPATCHERS {
+        let body = item_body(&proxy, signature, "\n}\n");
+        assert!(
+            body.contains("send_error_ended_by_gateway_upload(")
+                && (body.contains("gateway_ended_upload_response(")
+                    || body.contains("attribute_gateway_ended_upload(")),
+            "{signature}: a send its own upload ended must be attributed from the upload's evidence"
+        );
+        assert!(
+            body.contains("client_upload_ended_response_read(")
+                || body.contains("reattribute_failed_response_read("),
+            "{signature}: a buffered response cut by the client's upload must not be charged to the backend"
+        );
+    }
+
+    // The unpumped bodies record why the client failed them.
+    let body_rs = source("src/proxy/body.rs");
+    for adapter in [
+        "impl http_body::Body for SizeLimitedIncoming {",
+        "impl http_body::Body for CountingIncoming {",
+        "impl http_body::Body for DirectH2RequestBody {",
+    ] {
+        let adapter_body = item_body(&body_rs, adapter, "\n}\n");
+        assert!(
+            adapter_body.contains(".record_client_failure(")
+                && adapter_body.contains(".record_client_truncation()"),
+            "{adapter}: the unpumped adapter must record why the client body failed"
+        );
+    }
+    let grpc = source("src/proxy/grpc_proxy.rs");
+    assert!(
+        item_body(&grpc, "async fn proxy_grpc_streaming_dispatch(", "\n}\n")
+            .contains("settle_client_ended_upload("),
+        "native gRPC must attribute a streaming send its own upload ended"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // An unpumped upload is released when its dispatcher leaves the backend
 // attempt before the backend answered (issue #8062).
@@ -6360,6 +6410,19 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             flat.matches("wait.record_end();").count(),
             2,
             "{adapter}: the clean end is recorded on the last frame and on Ready(None)"
+        );
+        // A release can also land between the check and the poll. The error the
+        // poll then returns is the gateway's own, so the release is read again
+        // before a client failure is recorded.
+        let release_reread = flat
+            .find("wait.client_body_released()")
+            .unwrap_or_else(|| panic!("{adapter}: must tell its own release from a client fault"));
+        let recorded = flat
+            .find("wait.record_client_failure(")
+            .unwrap_or_else(|| panic!("{adapter}: records a client failure"));
+        assert!(
+            polled < release_reread && release_reread < recorded,
+            "{adapter}: a released upload must not be recorded as a client failure"
         );
     }
     // The transport task registers BEFORE the release is read, so a release

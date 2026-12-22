@@ -5045,6 +5045,74 @@ async fn test_ambiguous_query_fails_before_external_egress() {
     assert!(server.received_requests().await.unwrap().is_empty());
 }
 
+/// A function that decides on a header before the backend call must see every
+/// spelling the backend may read as that header, so a second one is refused.
+#[tokio::test]
+#[parallel(serverless_env)]
+async fn pre_proxy_refuses_another_spelling_of_a_forwarded_header() {
+    use wiremock::matchers::method;
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .respond_with(ResponseTemplate::new(200).set_body_bytes(b"{}".to_vec()))
+        .mount(&server)
+        .await;
+    let plugin = |mode: &str, forward_headers: Value| {
+        ServerlessFunction::new(
+            &json!({
+                "provider": "azure_functions",
+                "function_url": format!("{}/func", server.uri()),
+                "mode": mode,
+                "forward_headers": forward_headers,
+                "on_error": "continue"
+            }),
+            default_client(),
+        )
+        .unwrap()
+    };
+
+    let governed = plugin("pre_proxy", json!(["x-tenant"]));
+    for names in [vec!["x_tenant"], vec!["x-tenant", "x_tenant"]] {
+        let mut headers: HashMap<String, String> = names
+            .iter()
+            .map(|name| (name.to_string(), "a".to_string()))
+            .collect();
+        match governed
+            .finalized_egress(&mut create_test_context(), &mut headers)
+            .await
+        {
+            PluginResult::Reject { body, .. } => {
+                assert!(body.contains("ambiguous_header_spelling"), "{body}")
+            }
+            other => panic!("{names:?} must be refused, got {other:?}"),
+        }
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    // Unrelated underscore names, a function that forwards both spellings, and
+    // a terminate-mode function (no backend reads the request) still run.
+    for (plugin, name) in [
+        (&governed, "x_other"),
+        (
+            &plugin("pre_proxy", json!(["x-tenant", "x_tenant"])),
+            "x_tenant",
+        ),
+        (&plugin("terminate", json!(["x-tenant"])), "x_tenant"),
+    ] {
+        let before = server.received_requests().await.unwrap().len();
+        let mut headers = HashMap::from([(name.to_string(), "a".to_string())]);
+        let _ = plugin
+            .finalized_egress(&mut create_test_context(), &mut headers)
+            .await;
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            before + 1,
+            "{name}"
+        );
+    }
+}
+
 #[tokio::test]
 #[parallel(serverless_env)]
 async fn test_unambiguous_query_is_decoded_once_for_function_payload() {

@@ -25,6 +25,7 @@ use tracing::{debug, info, trace, warn};
 use crate::config::types::Proxy;
 use crate::proxy::datagram_client_address::DatagramMetadataError;
 use crate::proxy::udp_port_handoff::UdpPortHold;
+use crate::proxy::udp_proxy::UdpWarningLog;
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 
 /// Default DTLS record overhead: 13-byte header + up to 16-byte auth tag (AES-GCM) +
@@ -2226,9 +2227,9 @@ pub struct DtlsServer {
     /// suppressed. Reported on every warning so the withheld volume stays
     /// visible without one record per peer.
     handshake_timeouts: Arc<AtomicU64>,
-    /// Counts and rate-limits this listener's warnings about handshakes that
-    /// failed, shared with every spawned session driver.
-    handshake_failures: Arc<DtlsHandshakeFailureLogs>,
+    /// Counts and rate-limits this listener's warnings about failed handshakes and
+    /// oversized datagrams, shared with every spawned session driver.
+    warnings: Arc<DtlsListenerWarnings>,
     /// The owning stream listener's claim on this server's UDP port in the
     /// in-process UDP port ledger (issue #5843). Every session driver keeps a
     /// clone next to its clone of `socket`, so the claim is released only once
@@ -2424,46 +2425,35 @@ fn record_dtls_handshake_timeout(
     Some(suppressed)
 }
 
-/// The ways a frontend handshake can fail before the session is accepted. Each has
-/// its own [`DtlsHandshakeFailureLog`], so that many failures of one kind do not
-/// hide the first one of another.
+/// Conditions one listener can meet once per session or once per datagram, each with
+/// its own [`UdpWarningLog`], so that many events of one kind do not hide the first one
+/// of another.
 #[derive(Default)]
-struct DtlsHandshakeFailureLogs {
+struct DtlsListenerWarnings {
     /// The engine could not use the datagram that opened the session.
-    opening_packet: DtlsHandshakeFailureLog,
+    opening_packet: UdpWarningLog,
     /// The server's first flight could not be sent.
-    opening_flight: DtlsHandshakeFailureLog,
+    opening_flight: UdpWarningLog,
     /// The client sent no certificate, or one that does not verify.
-    client_certificate: DtlsHandshakeFailureLog,
+    client_certificate: UdpWarningLog,
+    /// A datagram for the client was larger than a DTLS record may carry here.
+    oversized_datagram: UdpWarningLog,
 }
 
-/// How often one kind of handshake failure happened, and the limiter for its warning.
-///
-/// The session ends with the failure and frees its slots right away, so neither the
-/// session limit nor the per-source limit bounds how often a client can cause one.
-/// The warning is therefore emitted at most once per limiter window, with the
-/// listener's running total and the number of records withheld since the last one.
-/// The peer address rides only on the records that are emitted.
-#[derive(Default)]
-struct DtlsHandshakeFailureLog {
-    limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
-    failures: AtomicU64,
-}
-
-impl DtlsHandshakeFailureLog {
-    /// Count one failure and warn about it unless the limiter withholds the record.
-    /// `what` is only formatted for a record that is emitted.
-    fn record(&self, peer_addr: SocketAddr, what: std::fmt::Arguments<'_>) {
-        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
-        let now_ms = crate::proxy::udp_proxy::coarse_epoch_millis();
-        if let Some(suppressed) = self.limiter.on_event(now_ms) {
-            warn!(
-                client = %crate::util::client_identity::canonical_socket_addr(peer_addr),
-                failures = failures,
-                suppressed = suppressed,
-                "{what}"
-            );
-        }
+/// Count one failed handshake and warn about it unless the limiter withholds the
+/// record. `what` is only formatted for a record that is emitted.
+fn record_dtls_handshake_failure(
+    log: &UdpWarningLog,
+    peer_addr: SocketAddr,
+    what: std::fmt::Arguments<'_>,
+) {
+    if let Some(due) = log.on_event() {
+        warn!(
+            client = %crate::util::client_identity::canonical_socket_addr(peer_addr),
+            failures = due.total,
+            suppressed = due.suppressed,
+            "{what}"
+        );
     }
 }
 
@@ -2752,9 +2742,9 @@ pub(crate) async fn dtls_unusable_client_hello_failures_for_test(
     }
 
     Ok(server
-        .handshake_failures
+        .warnings
         .opening_packet
-        .failures
+        .events
         .load(Ordering::Relaxed))
 }
 
@@ -3101,7 +3091,7 @@ impl DtlsServer {
                 crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter::new(),
             ),
             handshake_timeouts: Arc::new(AtomicU64::new(0)),
-            handshake_failures: Arc::new(DtlsHandshakeFailureLogs::default()),
+            warnings: Arc::new(DtlsListenerWarnings::default()),
             udp_port_hold: None,
         }
     }
@@ -3683,7 +3673,7 @@ impl DtlsServer {
             .map(|timeout| tokio::time::Instant::now() + timeout);
         let handshake_timeout_warn = self.handshake_timeout_warn.clone();
         let handshake_timeouts = self.handshake_timeouts.clone();
-        let handshake_failures = self.handshake_failures.clone();
+        let warnings = self.warnings.clone();
         let udp_port_hold = self.udp_port_hold.clone();
         let server_shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -3749,9 +3739,11 @@ impl DtlsServer {
 
             // Process the initial ClientHello packet
             if let Err(e) = dtls.handle_packet(&initial_packet) {
-                handshake_failures
-                    .opening_packet
-                    .record(peer_addr, format_args!("DTLS initial packet error: {e}"));
+                record_dtls_handshake_failure(
+                    &warnings.opening_packet,
+                    peer_addr,
+                    format_args!("DTLS initial packet error: {e}"),
+                );
                 return;
             }
 
@@ -3768,9 +3760,11 @@ impl DtlsServer {
             {
                 Ok(_) => {}
                 Err(e) => {
-                    handshake_failures
-                        .opening_flight
-                        .record(peer_addr, format_args!("DTLS initial drain error: {e}"));
+                    record_dtls_handshake_failure(
+                        &warnings.opening_flight,
+                        peer_addr,
+                        format_args!("DTLS initial drain error: {e}"),
+                    );
                     return;
                 }
             }
@@ -3895,12 +3889,16 @@ impl DtlsServer {
                             }
                             FrontendAppSendAdmit::Proceed => {
                                 if data.len() > dtls_buf_config().max_plaintext {
-                                    warn!(
-                                        client = %peer_addr,
-                                        "DTLS dropping oversized datagram ({} bytes, max {})",
-                                        data.len(),
-                                        dtls_buf_config().max_plaintext,
-                                    );
+                                    if let Some(due) = warnings.oversized_datagram.on_event() {
+                                        warn!(
+                                            client = %crate::util::client_identity::canonical_socket_addr(peer_addr),
+                                            drops = due.total,
+                                            suppressed = due.suppressed,
+                                            "DTLS dropping oversized datagram ({} bytes, max {})",
+                                            data.len(),
+                                            dtls_buf_config().max_plaintext,
+                                        );
+                                    }
                                     let _ = completion.send(Err(format!(
                                         "DTLS plaintext exceeds max_plaintext ({} bytes, got {})",
                                         dtls_buf_config().max_plaintext,
@@ -4076,9 +4074,12 @@ impl DtlsServer {
                                 // with `tls_client_cert_der = None`, bypassing DTLS
                                 // frontend mTLS. Refuse to deliver such a session.
                                 if client_cert_verifier.is_some() && !verified_peer_cert {
-                                    handshake_failures.client_certificate.record(
+                                    record_dtls_handshake_failure(
+                                        &warnings.client_certificate,
                                         peer_addr,
-                                        format_args!("DTLS frontend mTLS required but client presented no verified certificate; dropping session"),
+                                        format_args!(
+                                            "DTLS frontend mTLS required but client presented no verified certificate; dropping session"
+                                        ),
                                     );
                                     refuse_dtls_handshake(
                                         &mut dtls,
@@ -4179,7 +4180,8 @@ impl DtlsServer {
                             Output::PeerCertChain(chain) => {
                                 if let Some(verifier) = client_cert_verifier.as_deref() {
                                     if let Err(e) = validate_client_cert(&chain, verifier) {
-                                        handshake_failures.client_certificate.record(
+                                        record_dtls_handshake_failure(
+                                            &warnings.client_certificate,
                                             peer_addr,
                                             format_args!("Client cert validation failed: {e}"),
                                         );

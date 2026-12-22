@@ -4754,6 +4754,262 @@ async fn query_template_never_copies_a_raw_spelling_marked_credential() {
     }
 }
 
+// === Field spellings a backend reads as one name ===
+
+fn header_map(entries: &[(&str, &str)]) -> HashMap<String, String> {
+    entries
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect()
+}
+
+async fn headers_after_rules(
+    rules: serde_json::Value,
+    headers: &[(&str, &str)],
+) -> HashMap<String, String> {
+    let plugin = RequestTransformer::new(&json!({ "rules": rules })).unwrap();
+    let mut headers = header_map(headers);
+    let mut ctx = make_ctx();
+    plugin.before_proxy(&mut ctx, &mut headers).await;
+    headers
+}
+
+async fn query_after_rules(rules: serde_json::Value, query: &str) -> String {
+    let plugin = RequestTransformer::new(&json!({ "rules": rules })).unwrap();
+    let mut ctx = make_ctx();
+    ctx.set_raw_query_string(query.to_string());
+    plugin.before_proxy(&mut ctx, &mut HashMap::new()).await;
+    ctx.outbound_query_string().unwrap_or(query).to_string()
+}
+
+#[tokio::test]
+async fn header_rules_cover_every_backend_equivalent_spelling() {
+    let rule = |operation: &str| match operation {
+        "remove" => json!([{"operation": "remove", "target": "header", "key": "X-Tenant"}]),
+        "rename" => json!([
+            {"operation": "rename", "target": "header", "key": "X-Tenant", "new_key": "X-Original"}
+        ]),
+        operation => json!([
+            {"operation": operation, "target": "header", "key": "X-Tenant", "value": "public"}
+        ]),
+    };
+    let underscore: &[(&str, &str)] = &[("x_tenant", "a"), ("x-other_name", "kept")];
+    let both: &[(&str, &str)] = &[
+        ("x-tenant", "b"),
+        ("x_tenant", "a"),
+        ("x-other_name", "kept"),
+    ];
+    for (operation, headers, expected) in [
+        ("remove", underscore, None),
+        ("remove", both, None),
+        ("update", underscore, Some(("x-tenant", "public"))),
+        ("update", both, Some(("x-tenant", "public"))),
+        ("add", underscore, Some(("x-tenant", "public"))),
+        ("add", both, Some(("x-tenant", "b"))),
+        ("rename", underscore, None),
+        ("rename", both, Some(("x-original", "b"))),
+    ] {
+        let mut wanted = header_map(&[("x-other_name", "kept")]);
+        wanted.extend(expected.map(|(name, value)| (name.to_string(), value.to_string())));
+        assert_eq!(
+            headers_after_rules(rule(operation), headers).await,
+            wanted,
+            "{operation} {headers:?}"
+        );
+    }
+}
+
+/// A rename must leave one value under its destination, too.
+#[tokio::test]
+async fn header_rename_removes_other_spellings_of_the_destination() {
+    assert_eq!(
+        headers_after_rules(
+            json!([
+                {"operation": "rename", "target": "header", "key": "X-Old", "new_key": "X-New-Name"}
+            ]),
+            &[("x-old", "1"), ("x_new_name", "2"), ("x-new-name", "3")],
+        )
+        .await,
+        header_map(&[("x-new-name", "1")])
+    );
+}
+
+/// Rules that name both spellings keep doing what each of them says.
+#[tokio::test]
+async fn header_rules_may_name_both_spellings() {
+    assert_eq!(
+        headers_after_rules(
+            json!([
+                {"operation": "update", "target": "header", "key": "X-Tenant", "value": "1"},
+                {"operation": "update", "target": "header", "key": "X_Tenant", "value": "2"}
+            ]),
+            &[("x-tenant", "a"), ("x_tenant", "b")],
+        )
+        .await,
+        header_map(&[("x-tenant", "1"), ("x_tenant", "2")])
+    );
+    assert_eq!(
+        headers_after_rules(
+            json!([
+                {"operation": "update", "target": "header", "key": "X_Tenant", "value": "2"},
+                {"operation": "remove", "target": "header", "key": "X-Tenant"}
+            ]),
+            &[("x-tenant", "a"), ("x_tenant", "b")],
+        )
+        .await,
+        header_map(&[("x_tenant", "2")])
+    );
+    // The first rule decides, so the client's copy does not count as present.
+    assert_eq!(
+        headers_after_rules(
+            json!([
+                {"operation": "remove", "target": "header", "key": "X-Admin"},
+                {"operation": "add", "target": "header", "key": "X_Admin", "value": "0"}
+            ]),
+            &[("x_admin", "1")],
+        )
+        .await,
+        header_map(&[("x_admin", "0")])
+    );
+}
+
+#[test]
+fn route_request_transforms_cover_every_backend_equivalent_spelling() {
+    let raw: Vec<RawRouteHeaderTransformRule> = serde_json::from_value(json!([
+        {"operation": "update", "key": "X-Tenant", "value": "public"},
+        {"operation": "remove", "key": "X-Admin"},
+        {"operation": "add", "key": "X-Tag", "value": "gateway"}
+    ]))
+    .unwrap();
+    let mut ctx = make_ctx();
+    ctx.route_override_request_transform = Some(Arc::new(
+        parse_route_header_transforms(&raw, "rule").unwrap(),
+    ));
+    let mut headers = header_map(&[
+        ("x_tenant", "a"),
+        ("x_admin", "1"),
+        ("x-tag", "client"),
+        ("x_tag", "client-2"),
+        ("x_unrelated", "kept"),
+    ]);
+    finalize_route_override_request_headers(&mut ctx, &mut headers);
+    assert_eq!(
+        headers,
+        header_map(&[
+            ("x-tenant", "public"),
+            ("x-tag", "client,gateway"),
+            ("x_unrelated", "kept"),
+        ])
+    );
+}
+
+#[test]
+fn egress_header_overlay_replaces_every_backend_equivalent_spelling() {
+    let client = header_map(&[("x_admin", "1"), ("x-admin", "2"), ("x_unrelated", "kept")]);
+    // The overlay step also asserts gateway-owned headers, so compare by name.
+    let check = |headers: &HashMap<String, String>| {
+        assert_eq!(headers.get("x-admin").map(String::as_str), Some("0"));
+        assert_eq!(headers.get("x_unrelated").map(String::as_str), Some("kept"));
+        assert!(!headers.contains_key("x_admin"), "{headers:?}");
+    };
+    let overlay = header_map(&[("x-admin", "0")]);
+
+    let mut ctx = make_ctx();
+    ctx.headers = client.clone();
+    let mut owned = None;
+    ferrum_edge::_test_support::apply_finalized_request_egress_header_overlay(
+        &[],
+        &mut ctx,
+        &mut owned,
+        overlay.clone(),
+        &[],
+    );
+    check(&owned.expect("the overlay materializes a map"));
+
+    let mut in_map = client;
+    ferrum_edge::_test_support::apply_finalized_request_egress_header_overlay_in_map(
+        &[],
+        &make_ctx(),
+        &mut in_map,
+        overlay,
+        &[],
+    );
+    check(&in_map);
+}
+
+#[tokio::test]
+async fn query_rules_cover_semicolon_separated_and_form_encoded_names() {
+    let remove = json!([{"operation": "remove", "target": "query", "key": "is_admin"}]);
+    for (query, expected) in [
+        ("a=1;is_admin=1&b=2", "b=2"),
+        ("is_admin=1;a=2&b=2", "b=2"),
+        ("a=;%69s_admin=1&b=2", "b=2"),
+        ("a;is_admin=1&b=2", "b=2"),
+        ("a=1;is_admin&b=2", "b=2"),
+        ("is_admin;a=1&b=2", "b=2"),
+        // An encoded `;` is content, and other names are untouched.
+        ("a=1%3Bis_admin=1&b=2", "a=1%3Bis_admin=1&b=2"),
+        ("a=1;is_admins=1&b=2", "a=1;is_admins=1&b=2"),
+        ("a=is_admin&b=2", "a=is_admin&b=2"),
+    ] {
+        assert_eq!(
+            query_after_rules(remove.clone(), query).await,
+            expected,
+            "{query}"
+        );
+    }
+
+    let update = json!([
+        {"operation": "update", "target": "query", "key": "tenant", "value": "public"}
+    ]);
+    for (query, expected) in [
+        ("a=1;tenant=x", "tenant=public"),
+        ("tenant=1;tenant=x&b=2", "tenant=public&b=2"),
+        ("tenant=1&a=1;tenant=x", "tenant=public"),
+    ] {
+        assert_eq!(
+            query_after_rules(update.clone(), query).await,
+            expected,
+            "{query}"
+        );
+    }
+
+    let rename = json!([
+        {"operation": "rename", "target": "query", "key": "old", "new_key": "new"}
+    ]);
+    for (query, expected) in [
+        ("old=1&a=1;old=2", "new=1"),
+        ("old=1;old=2&b=2", "b=2"),
+        ("old=1;c=3&b=2", "new=1;c=3&b=2"),
+    ] {
+        assert_eq!(
+            query_after_rules(rename.clone(), query).await,
+            expected,
+            "{query}"
+        );
+    }
+
+    // A form-decoding backend reads `+` in a name as a space.
+    assert_eq!(
+        query_after_rules(
+            json!([{"operation": "remove", "target": "query", "key": "is admin"}]),
+            "is+admin=1&is%20admin=2&is%2Badmin=3",
+        )
+        .await,
+        "is%2Badmin=3"
+    );
+    assert_eq!(
+        query_after_rules(
+            json!([
+                {"operation": "update", "target": "query", "key": "is admin", "value": "0"}
+            ]),
+            "is+admin=1",
+        )
+        .await,
+        "is%20admin=0"
+    );
+}
+
 /// The older JSON labels take every request-side path `application/json` takes:
 /// buffering, the rewrite, the refusal, and integrity-field retirement.
 #[tokio::test]

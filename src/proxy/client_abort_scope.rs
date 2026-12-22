@@ -466,8 +466,8 @@ fn termination_cause(
         }
         _ => {}
     }
-    // A mesh, HBONE, or Unix-socket dispatcher already proved the client
-    // abandoned its upload (issue #6776): that is the client's cancellation.
+    // A dispatcher already proved the client abandoned its upload (issue
+    // #6776): that is the client's cancellation.
     if ctx.proven_client_upload_abort() {
         return TerminationCause::PeerCancelled;
     }

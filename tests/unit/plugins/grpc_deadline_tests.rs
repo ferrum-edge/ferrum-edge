@@ -8147,10 +8147,11 @@ fn every_grpc_response_phase_lets_the_client_deadline_own_late_failures() {
     let direct = source_fn_body(proxy, "async fn proxy_to_backend_http2(");
     let direct_late = bounded(direct, "let bounded = match bounded {", "match bounded {");
     assert!(
-        direct_late.contains("Ok(Ok(Err(_)))")
+        direct_late.contains("Ok(Ok(Err(ref err)))")
             && direct_late.contains("tokio::time::Instant::now() >= deadline")
             && direct_late.contains("body_size_exceeded")
             && direct_late.contains("Http2BodyWriteTimeout::expired")
+            && direct_late.contains("hyper_send_error_ended_by_gateway_upload(")
             && direct_late.contains("Ok(Err(()))"),
         "a late direct-H2 send failure must take the timer arm after the gateway terminals"
     );
