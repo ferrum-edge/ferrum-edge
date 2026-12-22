@@ -489,7 +489,7 @@ impl UnpumpedUploadWait {
     /// Called where the body that reads the client directly sees its error, and
     /// never for an upload the gateway released or bounded itself.
     pub(crate) fn record_client_failure(&self, error: &(dyn std::error::Error + 'static)) {
-        self.client_fault.record_failure(error);
+        self.client_fault.record_error(error);
     }
 
     /// The client's own body reported an end the client did not send
@@ -665,7 +665,7 @@ impl ClientUploadFaultLatch {
     /// upload reaches it.
     #[cold]
     #[inline(never)]
-    pub(crate) fn record_failure(&self, error: &(dyn std::error::Error + 'static)) {
+    pub(crate) fn record_error(&self, error: &(dyn std::error::Error + 'static)) {
         self.record(client_upload_error_fault(error));
     }
 

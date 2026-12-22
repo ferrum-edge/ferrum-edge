@@ -815,7 +815,7 @@ impl http_body::Body for GrpcBody {
                             accounting.publish(*bytes_seen as u64);
                         }
                         if let Some(evidence) = client_wait.as_deref() {
-                            evidence.client_fault.record_failure(e.as_ref());
+                            evidence.client_fault.record_error(e.as_ref());
                         }
                         Poll::Ready(Some(Err(e)))
                     }
