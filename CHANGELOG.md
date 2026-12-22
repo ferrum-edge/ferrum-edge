@@ -53,6 +53,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **WebSocket, HTTP/3 and native gRPC callers name the mesh destination
+  (#8114).** For a WebSocket upgrade, a request received over HTTP/3 (gRPC
+  included), and native gRPC over HBONE, the caller's mesh metrics recorded
+  `destination_principal="unknown"` and
+  `connection_security_policy="none"`, whichever mesh target served the call.
+  They now carry the selected target's labels, or the SPIFFE ID the peer proved
+  when the target declares none, as every other call does. A failed dial still
+  names nobody, and a retried call names only the attempt that was served. See
+  the upgrade guide.
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the
