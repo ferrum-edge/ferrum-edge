@@ -1921,10 +1921,11 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 ///
 /// A wildcard `spec.hosts[]` element on a stream-family port is reported the
 /// same way (issue #4535): the stream materialization branch refuses a wildcard
-/// host unless the entry declares `resolution: STATIC` with a non-empty
-/// `endpoints[]`, because a raw stream has no request authority from which to
-/// concretize the dial target. HTTP-family `DNS`/`NONE` ports are exempt —
-/// dispatch replaces the wildcard target with the matching request authority. That detection
+/// host unless the entry declares `resolution: STATIC` or `DNS` with a
+/// non-empty `endpoints[]`, because a raw stream has no request authority from
+/// which to concretize the dial target. HTTP-family ports with no `endpoints[]`
+/// under `DNS`/`NONE` are exempt — dispatch replaces the wildcard target with
+/// the matching request authority. That detection
 /// routes through the SHARED `service_entry_spec_has_unresolvable_stream_wildcard_host`
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
@@ -2027,7 +2028,7 @@ fn service_entry_status(
 
     // A wildcard `spec.hosts[]` element is only materializable on the
     // stream-family branch when the operator declared concrete `endpoints[]`
-    // under `resolution: STATIC` — a raw stream has no request authority from
+    // under `resolution: STATIC` or `DNS` — a raw stream has no request authority from
     // which to concretize the dial target, so the materializer skips the host.
     // Report that through the SAME shared predicate, keeping
     // `FerrumAccepted=True` (the resource IS translated, just inert for that
@@ -2041,7 +2042,7 @@ fn service_entry_status(
         deferred.push(
             "spec.hosts[]: wildcard host on a stream-family port — egress materialization \
              deferred (a stream-family wildcard host is only materializable with \
-             resolution: STATIC and a non-empty endpoints[]; a raw stream has no request \
+             resolution: STATIC or DNS and a non-empty endpoints[]; a raw stream has no request \
              authority from which to concretize the dial target)",
         );
     }
@@ -2072,8 +2073,8 @@ fn service_entry_status(
     if static_http_wildcard_refused {
         deferred.push(
             "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
-             and no usable endpoint — not materialized (STATIC never falls back to the \
-             route host or request authority)",
+             (or DNS with endpoints[]) and no usable endpoint — not materialized (declared \
+             endpoints never fall back to the route host or request authority)",
         );
     }
 

@@ -837,17 +837,71 @@ pub async fn try_default_kube_client() -> Result<kube::Client, String> {
 pub fn build_kube_client_from_config(config: kube::Config) -> Result<kube::Client, String> {
     crate::fips::ensure_internal_client_crypto_provider()
         .map_err(|error| format!("failed to build Kubernetes client: {error}"))?;
-    let builder = kube::client::ClientBuilder::try_from(with_ferrum_client_defaults(config))
-        .map_err(|error| {
-            format!(
-                "failed to build Kubernetes client: {}",
-                redacted_kube_config_error(&error)
-            )
-        })?;
+    assemble_kube_client(&with_ferrum_client_defaults(config)).map_err(|error| {
+        format!(
+            "failed to build Kubernetes client: {}",
+            redacted_kube_config_error(&*error)
+        )
+    })
+}
+
+/// Text of the error for a cluster that is only reachable through a proxy.
+/// kube-client's own error would print the proxy URL, userinfo included.
+const KUBE_CLUSTER_PROXY_UNSUPPORTED: &str = "the kubeconfig `proxy-url` or HTTPS_PROXY names a \
+     proxy for the cluster, which Ferrum's Kubernetes client does not support";
+
+/// kube-client's default service stack for `config`, except that its TLS
+/// sessions are never reused.
+///
+/// kube-client's own builder accepts no TLS configuration, so the stack is
+/// assembled here from the layers `ConfigExt` provides. kube-client replaces
+/// the server verifier while the client runs (the in-cluster CA file is re-read),
+/// and a resumed handshake does not call it, so every new connection must verify
+/// the API server in full. Clients keep their connections open, so this costs
+/// one full handshake where a resumed one was possible.
+///
+/// What differs from kube-client besides that: there is no retry layer
+/// ([`with_ferrum_client_defaults`] turns it off), a failed request is logged by
+/// tower-http's default tracing layer, and no expiration of an exec-plugin
+/// certificate is recorded on the client, because nothing reads it.
+fn assemble_kube_client(config: &kube::Config) -> Result<kube::Client, tower::BoxError> {
+    use kube::client::ConfigExt as _;
+
+    if config.proxy_url.is_some() {
+        return Err(KUBE_CLUSTER_PROXY_UNSUPPORTED.into());
+    }
+    let auth_layer = config.auth_layer()?;
+
+    let tls = crate::tls::client_sessions::without_session_reuse(config.rustls_client_config()?);
+    let mut https = hyper_rustls::HttpsConnectorBuilder::new()
+        .with_tls_config(tls)
+        .https_or_http();
+    if let Some(name) = &config.tls_server_name {
+        let name = rustls::pki_types::ServerName::try_from(name.clone())?;
+        https = https.with_server_name_resolver(hyper_rustls::FixedServerNameResolver::new(name));
+    }
+    let mut tcp = hyper_util::client::legacy::connect::HttpConnector::new();
+    tcp.enforce_http(false);
+    let mut connector =
+        hyper_timeout::TimeoutConnector::new(https.enable_http1().wrap_connector(tcp));
+    connector.set_connect_timeout(config.connect_timeout);
+    connector.set_read_timeout(config.read_timeout);
+    connector.set_write_timeout(config.write_timeout);
+    connector.set_reset_reader_on_write(config.reset_reader_on_write);
+    let http: hyper_util::client::legacy::Client<_, kube::client::Body> =
+        hyper_util::client::legacy::Client::builder(hyper_util::rt::TokioExecutor::new())
+            .build(connector);
+
     let redact: fn(tower::BoxError) -> tower::BoxError = redact_kube_auth_error;
-    Ok(builder
-        .with_layer(&tower::util::MapErrLayer::new(redact))
-        .build())
+    let service = tower::ServiceBuilder::new()
+        .map_err(redact)
+        .layer(config.base_uri_layer())
+        .option_layer(auth_layer)
+        .layer(config.extra_headers_layer()?)
+        .layer(tower_http::trace::TraceLayer::new_for_http())
+        .map_err(tower::BoxError::from)
+        .service(http);
+    Ok(kube::client::ClientBuilder::new(service, config.default_namespace.clone()).build())
 }
 
 /// Fixed text that replaces a kubeconfig YAML parse error.

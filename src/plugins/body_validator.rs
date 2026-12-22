@@ -5050,11 +5050,11 @@ impl Plugin for BodyValidator {
         }
 
         // `log_only` mode never claims the representation gate, so an
-        // origin-encoded body it did not get decoded is not observable here.
+        // origin-encoded body it did not get decoded is not observable here. A
+        // coding the gateway has only announced is applied after this phase.
         if self.enforcement_mode == EnforcementMode::LogOnly
-            && response_headers
-                .get("content-encoding")
-                .is_some_and(|value| super::request_representation::requires_decode_judgment(value))
+            && super::response_representation::pre_transport_body_coding(ctx, response_headers)
+                .is_some_and(super::request_representation::requires_decode_judgment)
         {
             record_outcome(ctx, Direction::Response, OUTCOME_UNINSPECTED, None, None);
             return PluginResult::Continue;

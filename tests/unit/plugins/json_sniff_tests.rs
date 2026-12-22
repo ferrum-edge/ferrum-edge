@@ -1,11 +1,12 @@
 //! Tests for the shared request-body JSON sniff (`plugins::utils::json_sniff`)
-//! used by `ai_prompt_shield`, `ai_request_guard`, `ai_semantic_firewall` and
-//! `mcp_jsonrpc::may_carry_tool_call`.
+//! used by every plugin that reads a JSON request body its `Content-Type` does
+//! not declare, and by `mcp_jsonrpc::may_carry_tool_call`.
 
 use ferrum_edge::plugins::utils::json_sniff::{
-    NATIVE_GRPC_FRAME_HEADER_LEN, NativeGrpcStreamFrameValidator, is_opaque_grpc_web_framing,
-    may_be_json_document, may_be_nul_tolerant_json_container, parse_native_grpc_frame_header,
-    sniffed_body_may_be_json, strict_framed_prefix_is_json_document,
+    NATIVE_GRPC_FRAME_HEADER_LEN, NativeGrpcStreamFrameValidator, declares_unreadable_charset,
+    is_native_grpc_label, is_opaque_grpc_web_framing, may_be_json_document,
+    may_be_nul_tolerant_json_container, parse_native_grpc_frame_header, sniffed_body_may_be_json,
+    strict_framed_prefix_is_json_document,
 };
 
 const DOCUMENT: &str = r#"{"model":"o3","messages":[{"role":"user","content":"hi"}]}"#;
@@ -241,6 +242,140 @@ fn protobuf_frame_opening_as_an_array_of_a_bare_word_is_exempt() {
         assert!(may_be_nul_tolerant_json_container(body), "{body:?}");
     }
     assert!(!may_be_nul_tolerant_json_container(b"\x00[YHello, 2]"));
+}
+
+/// Every inspecting plugin reads JSON as UTF-8, so a label that declares
+/// another charset is one they cannot read, whatever its spelling.
+#[test]
+fn only_a_utf8_label_is_readable() {
+    for readable in [
+        None,
+        Some("application/json"),
+        Some("application/json; charset=utf-8"),
+        Some("text/plain; charset=\"UTF-8\""),
+        Some("application/json; charset=utf8; profile=x"),
+    ] {
+        assert!(!declares_unreadable_charset(readable), "{readable:?}");
+    }
+    for unreadable in [
+        "application/json; charset=utf-7",
+        "application/json; charset=utf-16",
+        "application/json; charset=iso-8859-1",
+        "application/json; charset=us-ascii",
+        "text/plain; charset=",
+        "application/json; charset*=utf-8''utf-7",
+        "application/json; charset=utf-8; charset=utf-7",
+    ] {
+        assert!(
+            declares_unreadable_charset(Some(unreadable)),
+            "{unreadable}"
+        );
+    }
+}
+
+/// Under a charset that can spell `{` in other bytes, the sniff releases only a
+/// body that opens with a letter or digit. Under one where ASCII bytes stand
+/// for themselves it reads the opening as usual.
+#[test]
+fn a_charset_that_hides_the_opening_releases_only_plain_words() {
+    // UTF-7 for `{"model":"o3"}`: nothing in it opens a JSON document.
+    let utf7: &[u8] = b"+AHsAIg-model+ACIAOgAi-o3+ACIAfQ-";
+    assert!(!may_be_json_document(utf7));
+    for hidden in [
+        "text/plain; charset=utf-7",
+        "text/plain; charset=IBM037",
+        "text/plain; charset=iso-2022-jp",
+        "text/plain; charset=not-a-charset",
+        "text/plain; charset*=utf-8''utf-7",
+        "text/plain; charset=\"utf-7\"",
+    ] {
+        assert!(sniffed_body_may_be_json(Some(hidden), utf7), "{hidden}");
+        // `{` in EBCDIC, behind an EBCDIC space.
+        assert!(
+            sniffed_body_may_be_json(Some(hidden), b"\x40\xC0\x7F"),
+            "{hidden}"
+        );
+        assert!(
+            sniffed_body_may_be_json(Some(hidden), DOCUMENT.as_bytes()),
+            "{hidden}"
+        );
+        for released in [
+            &b""[..],
+            &b" \r\n"[..],
+            &b"plain notes"[..],
+            &b" name=value&x=+AHs-"[..],
+        ] {
+            assert!(
+                !sniffed_body_may_be_json(Some(hidden), released),
+                "{hidden} {released:?}"
+            );
+        }
+    }
+    for visible in [
+        "text/plain",
+        "text/plain; charset=utf-8",
+        "application/x-www-form-urlencoded; charset=ISO-8859-1",
+        "text/plain; charset=windows-1252",
+        "text/plain; charset=shift_jis",
+        "text/plain; charset=gb18030",
+        "text/plain; charset=us-ascii",
+        "application/octet-stream; charset=binary",
+    ] {
+        assert!(
+            !sniffed_body_may_be_json(Some(visible), b"name=value&x=1"),
+            "{visible}"
+        );
+        assert!(
+            sniffed_body_may_be_json(Some(visible), DOCUMENT.as_bytes()),
+            "{visible}"
+        );
+    }
+}
+
+/// Whitespace outside ASCII ahead of a document is spelled in the declared
+/// charset, not in UTF-8.
+#[test]
+fn whitespace_in_a_declared_legacy_charset_does_not_hide_a_document() {
+    for (label, space) in [
+        ("text/plain; charset=iso-8859-1", &b"\xA0"[..]),
+        ("text/plain; charset=iso-8859-1", &b"\x85 "[..]),
+        ("text/plain; charset=koi8-r", &b"\x9A"[..]),
+        ("text/plain; charset=shift_jis", &b"\x81\x40"[..]),
+        ("text/plain; charset=gb18030", &b"\x810\x840"[..]),
+        ("text/plain; charset=euc-jp", &b"\xA1\xA1"[..]),
+    ] {
+        let mut body = space.to_vec();
+        body.extend_from_slice(DOCUMENT.as_bytes());
+        assert!(
+            sniffed_body_may_be_json(Some(label), &body),
+            "{label} {space:?}"
+        );
+    }
+    assert!(!sniffed_body_may_be_json(
+        Some("text/plain; charset=iso-8859-1"),
+        b"\xC9t\xE9 {braces}"
+    ));
+    assert!(!sniffed_body_may_be_json(Some("text/plain"), b"\xA0\xFF"));
+}
+
+#[test]
+fn native_grpc_labels_are_told_from_grpc_web_and_lookalikes() {
+    for native in [
+        "application/grpc",
+        "application/grpc+proto",
+        "application/grpc+json; charset=utf-8",
+    ] {
+        assert!(is_native_grpc_label(Some(native)), "{native}");
+    }
+    for other in [
+        "application/grpc-web",
+        "application/grpc-web+json",
+        "application/grpc-webhook+json",
+        "application/json",
+    ] {
+        assert!(!is_native_grpc_label(Some(other)), "{other}");
+    }
+    assert!(!is_native_grpc_label(None));
 }
 
 /// Build a native gRPC DATA frame with the given flag and payload.
