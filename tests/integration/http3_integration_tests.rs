@@ -189,6 +189,12 @@ mod backend_header_section_too_large;
 #[path = "http3_backend_client/grpc_relay_tests.rs"]
 mod backend_grpc_relay;
 
+// The opt-in post-quantum hybrid group on the HTTPS and HTTP/3 listeners
+// (issue #8097). A submodule so the existing `http3_integration_tests` shard
+// filter runs it.
+#[path = "http3_frontend/hybrid_key_exchange_tests.rs"]
+mod frontend_hybrid_key_exchange;
+
 /// Create a test environment configuration for HTTP/3
 fn create_http3_test_env_config() -> EnvConfig {
     EnvConfig {
