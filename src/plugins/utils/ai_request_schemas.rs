@@ -281,6 +281,65 @@ fn nested_tool(name: &str, value: &Value) -> Option<NestedTool> {
         .map(|(_, nested)| *nested)
 }
 
+/// A tool of the provider that an entry of Gemini's `tools` turns on with a
+/// member of its own (`{"googleSearch": {}}`) in place of a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct BuiltInTool {
+    /// The member as the API documentation writes it.
+    pub name: &'static str,
+    /// The other spelling that ProtoJSON reads.
+    pub snake_case: &'static str,
+}
+
+/// The members of the `Tool` message in the Gemini API and in Vertex AI, besides
+/// `functionDeclarations`.
+const BUILT_IN_TOOLS: &[BuiltInTool] = &[
+    BuiltInTool::new("googleSearch", "google_search"),
+    BuiltInTool::new("googleSearchRetrieval", "google_search_retrieval"),
+    BuiltInTool::new("googleMaps", "google_maps"),
+    BuiltInTool::new("codeExecution", "code_execution"),
+    BuiltInTool::new("urlContext", "url_context"),
+    BuiltInTool::new("fileSearch", "file_search"),
+    BuiltInTool::new("computerUse", "computer_use"),
+    BuiltInTool::new("mcpServers", "mcp_servers"),
+    BuiltInTool::new("retrieval", "retrieval"),
+    BuiltInTool::new("enterpriseWebSearch", "enterprise_web_search"),
+    BuiltInTool::new("parallelAiSearch", "parallel_ai_search"),
+    BuiltInTool::new("exaAiSearch", "exa_ai_search"),
+];
+
+impl BuiltInTool {
+    const fn new(name: &'static str, snake_case: &'static str) -> Self {
+        Self { name, snake_case }
+    }
+}
+
+/// The [`BuiltInTool`] members that an entry of a tool list has, in either
+/// spelling. A member that is `null` is not there.
+pub fn built_in_tools(entry: &Value) -> impl Iterator<Item = BuiltInTool> {
+    BUILT_IN_TOOLS.iter().copied().filter(move |tool| {
+        [tool.name, tool.snake_case]
+            .iter()
+            .any(|member| entry.get(member).is_some_and(|value| !value.is_null()))
+    })
+}
+
+/// The member of a Bedrock Converse entry that names a tool of the provider:
+/// `{"systemTool": {"name": …}}`.
+pub const SYSTEM_TOOL: &str = "systemTool";
+
+/// Whether an entry is a Bedrock Converse `cachePoint`, which marks a position in
+/// the prompt and defines no tool. The API takes one member for each entry, so an
+/// entry with another member is not a cache point alone.
+pub fn is_cache_point(entry: &Value) -> bool {
+    let mut members = entry
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(_, value)| !value.is_null());
+    members.next().is_some_and(|(name, _)| name == "cachePoint") && members.next().is_none()
+}
+
 /// The provider shape of a visited definition.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolShape {

@@ -3,10 +3,10 @@
 //! covered by `ai_provider_shape_parity_tests`.
 
 use ferrum_edge::plugins::utils::ai_request_schemas::{
-    REPLACED_REQUEST_MEMBER, ReplayedTools, StructuredKind, ToolPart, ToolShape,
-    replaces_request_members, replayed_tool_lists, request_conflict, rewrite_structured_texts,
-    rewrite_tool_texts, structured_members, visit_structured_texts, visit_tool_definitions,
-    visit_tool_texts,
+    REPLACED_REQUEST_MEMBER, ReplayedTools, StructuredKind, ToolPart, ToolShape, built_in_tools,
+    is_cache_point, replaces_request_members, replayed_tool_lists, request_conflict,
+    rewrite_structured_texts, rewrite_tool_texts, structured_members, visit_structured_texts,
+    visit_tool_definitions, visit_tool_texts,
 };
 use ferrum_edge::plugins::utils::json_member_case::REQUEST_MEMBER_CASE;
 use serde_json::{Value, json};
@@ -264,6 +264,45 @@ fn a_replayed_tool_list_has_the_kind_of_its_item() {
     );
     for request in [json!({"input": "x"}), json!({}), json!([])] {
         assert_eq!(replayed_tool_lists(&request).count(), 0, "{request}");
+    }
+}
+
+#[test]
+fn a_built_in_tool_has_one_name_in_both_spellings() {
+    let names = |entry: Value| -> Vec<_> { built_in_tools(&entry).map(|tool| tool.name).collect() };
+    for entry in [
+        json!({"urlContext": {}, "functionDeclarations": [], "googleSearch": {}}),
+        json!({"url_context": {}, "function_declarations": [], "google_search": {}}),
+        json!({"url_context": {}, "urlContext": {}, "googleSearch": {}, "retrieval": null}),
+    ] {
+        assert_eq!(names(entry), ["googleSearch", "urlContext"]);
+    }
+    for entry in [
+        json!({"type": "google_search"}),
+        json!({"googlesearch": {}}),
+        json!("googleSearch"),
+        json!(["googleSearch"]),
+    ] {
+        assert!(names(entry.clone()).is_empty(), "{entry}");
+    }
+}
+
+#[test]
+fn a_cache_point_is_an_entry_with_nothing_else() {
+    for (entry, expected) in [
+        (json!({"cachePoint": {"type": "default"}}), true),
+        (
+            json!({"toolSpec": null, "cachePoint": {"type": "default"}}),
+            true,
+        ),
+        (json!({"cachePoint": null}), false),
+        (json!({"cachePoint": {}, "name": "a"}), false),
+        (json!({"toolSpec": {}, "cachePoint": {}}), false),
+        (json!({"name": "cachePoint"}), false),
+        (json!({}), false),
+        (json!("cachePoint"), false),
+    ] {
+        assert_eq!(is_cache_point(&entry), expected, "{entry}");
     }
 }
 

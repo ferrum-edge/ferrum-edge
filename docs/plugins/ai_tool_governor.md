@@ -43,7 +43,7 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 
 | Surface | Default | What it governs |
 | --- | --- | --- |
-| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name`; Bedrock `toolConfig.tools[].toolSpec.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
+| `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every shape listed under [Tool definitions](../plugins.md#tool-definitions): OpenAI `tools[].function.name`, `tools[].custom.name`, and legacy `functions[].name`; OpenAI Responses `tools[].name`, namespaces with the tools in them, and the tools that an `mcp_list_tools` or `tool_search_output` input item replays; Anthropic `tools[].name`; Google `tools[].functionDeclarations[].name` and built-in tools such as `tools[].googleSearch`; Bedrock `toolConfig.tools[].toolSpec.name` and `systemTool.name`. An entry with several shapes is checked under the name of each. The definitions of every request in a batch envelope (Anthropic `requests[].params`, Gemini `batch.input_config.requests.requests[].request`) are read the same way. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`, and a `type` beside a name is checked as well unless the name belongs to it. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. See [Names in tool definitions](#names-in-tool-definitions). |
 | `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 `message.tool_calls[]`, Bedrock Converse `output.message.content[].toolUse`. |
 | `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
@@ -430,6 +430,14 @@ webhook. A request tool *definition* outside the caller's scope is refused like
 a denied tool. Example: `kubectl.apply: {action: require_approval,
 allowed_groups: [sre]}` sends SRE calls to approval and denies everyone else.
 
+A per-tool **`dry_run`** action is purely observational: it forwards the call
+and records `ai_tool_governor.decision=dry_run` for concrete calls and exposed
+request definitions. It is evaluated **before** the argument checks above, so
+it never rejects — even for oversized args, a failing schema, or a blocked
+pattern. Use it to measure what a stricter action *would* do before enforcing.
+(This differs from global `mode: dry_run`, which makes every action
+observational.)
+
 ### Names in tool definitions
 
 With `inspect.request_tool_definitions`, every name that a request offers to the
@@ -440,10 +448,33 @@ then the globs, then `default_action`.
 | --- | --- |
 | A function or custom tool, in any API | Its name. An entry with several shapes, such as a `function` object beside a `name`, is checked under each name. |
 | A provider built-in without a name, such as `{"type": "code_interpreter"}` | Its `type`. |
-| An entry with a name and a type of its own, such as Anthropic `{"type": "web_search_20250305", "name": "web_search"}` | Its name. An exact key for the `type` applies as well. |
+| An entry with a name and a `type` of its own, such as `{"type": "mcp_server", "name": "weather"}` in the Gemini Interactions API | Its name and its `type`. |
+| The same where the name belongs to the type, such as Anthropic `{"type": "web_search_20250305", "name": "web_search"}` | Its name. An exact key for the `type` applies as well. |
+| A Gemini or Vertex AI entry with built-in tools, such as `{"googleSearch": {}}` | The member of each built-in tool, also beside `functionDeclarations` or a name. |
+| A Bedrock Converse `systemTool` | Its name. A `cachePoint` entry is no tool and is ignored. |
 | A Responses API namespace | The name of the namespace and the name of every tool in it, at any depth. A tool in a namespace has the key that its calls have: `list_orders`, not `crm.list_orders`. |
 | An `mcp_list_tools` input item | The name of every tool in the list. |
 | A `tool_search_output` input item | The same names as in the request's own `tools`. |
+
+**A `type` beside a name has to pass too.** With `default_action: deny`, the
+`mcp_server` entry in the table needs the keys `weather` and `mcp_server`. The
+name alone is enough for:
+
+- `function` and `custom`, the ordinary types of a client's own tools;
+- `namespace`, a group of tools that are checked under their own names;
+- types whose name the provider fixes: those that end in a date (`_YYYYMMDD`), as
+  Anthropic's do, and `builtin_function`.
+
+A type that ends in another form of date, such as `web_search_2025_08_26`, is a
+type like any other. A glob key such as `web_search*` admits its versions.
+
+**A built-in tool of Gemini has one key.** These are `googleSearch`,
+`googleSearchRetrieval`, `googleMaps`, `codeExecution`, `urlContext`,
+`fileSearch`, `computerUse`, `mcpServers`, `retrieval`, `enterpriseWebSearch`,
+`parallelAiSearch`, and `exaAiSearch`. A key in this spelling or in snake_case
+(`google_search`) governs the member in both. With a key in each spelling, the
+stricter one applies. A refusal and `ai_tool_governor.tool_names` always have the
+spelling above.
 
 **Custom tools and MCP tools can be governed by their type.** The key `custom`
 stands for every Chat Completions custom tool (`tools[].custom`), and the key
@@ -459,6 +490,12 @@ So with `default_action: deny`, the key `run_sql: allow` is enough for a custom
 tool of that name, and `mcp: allow` admits every tool that a server lists, except
 one that a key denies.
 
+These keys are for definitions. A call of a Chat Completions custom tool has no
+`function` in its `tool_calls` entry, so `mode: enforce` refuses the response as
+one whose call [cannot be inspected](#fail-closed-handling-of-uninspectable-bodies).
+While `response_tool_calls` or `streaming_response_tool_calls` is on, allowing
+the definition of such a tool is therefore not enough to use it.
+
 **A replayed list is checked on every turn.** A client that keeps the
 conversation itself sends the `mcp_list_tools` item again with each request, and
 the provider then offers the model the tools in that item without asking the
@@ -468,14 +505,6 @@ client sends, so that the provider leaves the other tools out of the list. In a
 conversation that already has such a list, remove the tool from the item, or
 remove the item, and the provider asks the server again. To see which
 conversations a key would refuse, give it `action: dry_run` first.
-
-A per-tool **`dry_run`** action is purely observational: it forwards the call
-and records `ai_tool_governor.decision=dry_run` for concrete calls and exposed
-request definitions. It is evaluated **before** the argument checks above, so
-it never rejects — even for oversized args, a failing schema, or a blocked
-pattern. Use it to measure what a stricter action *would* do before enforcing.
-(This differs from global `mode: dry_run`, which makes every action
-observational.)
 
 ## Configuration reference
 

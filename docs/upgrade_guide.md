@@ -1177,8 +1177,17 @@ examples. Add `$.tools[*].input_schema`, `$.tools[*].functionDeclarations[*]`,
   namespace;
 - the names in `mcp_list_tools` and `tool_search_output` input items, which a
   client replays on later turns;
-- every name of an entry that has more than one, and an exact key for the `type`
-  of an entry that has a name.
+- every name of an entry that has more than one;
+- the `type` of an entry that also has a name, unless the name belongs to the type
+  as with Anthropic's `web_search_20250305`. An exact key applies to such a type
+  as well;
+- the built-in tools of Gemini and Vertex AI (`googleSearch`, `codeExecution`, and
+  others) beside other definitions in the same entry.
+
+Entries that were refused in `mode: enforce` because they have no name now pass
+under the policy: a Gemini built-in tool is governed under its member name, and a
+Bedrock Converse `systemTool` under its `name`. A Bedrock `cachePoint` is no tool
+and is ignored.
 
 `ai_transcript_audit` records the names from the same places as `tool_names`.
 See
@@ -1188,6 +1197,12 @@ See
 
 - Policies with `default_action: deny` whose clients use namespaces: each tool in
   a namespace needs a key, as its calls already do.
+- Policies with `default_action: deny` whose clients send a name beside a provider
+  type, such as `{"type": "mcp_server", "name": "weather"}` in the Gemini
+  Interactions API: the type needs a key too.
+- Policies with `default_action: deny` whose clients combine
+  `functionDeclarations` with a Gemini built-in tool: the built-in tool needs a
+  key.
 - Policies with a `custom` or `mcp` key: the key still governs every tool of that
   type that has no key of its own. A key that denies the name of a tool now
   applies to it too, and `ai_tool_governor.tool_names` has the name of the tool
@@ -1198,7 +1213,8 @@ See
   of 64 names, and its record then has `tool_names_truncated`.
 
 **What to do.** Run the policy with `mode: dry_run` first and read
-`ai_tool_governor.tool_names`. Add keys or globs for the tools in namespaces. Let
+`ai_tool_governor.tool_names`. Add keys or globs for the tools in namespaces, for
+the provider types, and for the built-in tools that your clients may use. Let
 clients set `allowed_tools` on their `mcp` entries, so that a server's list has
 only the tools that the policy admits.
 

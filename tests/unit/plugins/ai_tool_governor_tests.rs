@@ -11945,6 +11945,12 @@ async fn a_definition_without_a_checkable_name_is_ungovernable_in_every_shape() 
         json!({ "input": [{ "type": "mcp_list_tools", "tools": [{ "description": "mystery tool" }] }] }),
         json!({ "input": [{ "type": "mcp_list_tools", "tools": "all" }] }),
         json!({ "input": [{ "type": "tool_search_output", "tools": [{ "type": "function" }] }] }),
+        json!({ "tools": [{ "mysterySearch": {} }] }),
+        json!({ "tools": [{ "googleSearch": null }] }),
+        json!({ "toolConfig": { "tools": [{ "systemTool": {} }] } }),
+        json!({ "toolConfig": { "tools": [{ "systemTool": "get_weather" }] } }),
+        json!({ "toolConfig": { "tools": [{ "cachePoint": null }] } }),
+        json!({ "toolConfig": { "tools": [{ "cachePoint": {}, "mysterySearch": {} }] } }),
     ] {
         let (refused, _) = govern_definitions_in_both_passes(&enforce, &body).await;
         assert_eq!(refused.map(|(status, _)| status), Some(502), "{body}");
@@ -12074,40 +12080,407 @@ async fn a_replayed_mcp_listing_passes_under_the_policy_of_its_request() {
     assert_eq!(refused, None);
 }
 
-/// The type of an entry that has a name is governed by a key that spells it, and
-/// by nothing else: a policy lists `web_search`, not `web_search_20250305`.
+/// The type of an entry that has a name says which kind of tool it is, so a
+/// policy has to permit it like a name.
 #[tokio::test]
-async fn the_type_of_a_named_entry_is_checked_against_exact_keys() {
-    let named = json!({ "tools": [{ "type": "code_interpreter", "name": "get_weather" }] });
-    let wrapped =
-        json!({ "tools": [{ "type": "code_interpreter", "function": { "name": "get_weather" } }] });
-    let server_tool =
-        json!({ "tools": [{ "type": "get_weather_20250305", "name": "get_weather" }] });
+async fn the_type_of_a_named_entry_is_checked_like_a_name() {
+    let allow = json!({ "action": "allow" });
+    let deny = json!({ "action": "deny" });
+    for tool_type in [
+        "code_interpreter",
+        "mcp_server",
+        // A date in this form does not fix the name.
+        "web_search_2025_08_26",
+        "web_search_preview_2025_03_11",
+        "web_search_250305",
+        "20250305",
+    ] {
+        let glob = format!("{}*", &tool_type[..5]);
+        let glob = glob.as_str();
+        for body in [
+            json!({ "tools": [{ "type": tool_type, "name": "get_weather" }] }),
+            json!({ "tools": [{ "type": tool_type, "function": { "name": "get_weather" } }] }),
+        ] {
+            for (default_action, tools, permitted) in [
+                ("deny", json!({ "get_weather": allow }), false),
+                (
+                    "deny",
+                    json!({ "get_weather": allow, tool_type: allow }),
+                    true,
+                ),
+                ("deny", json!({ "get_weather": allow, glob: allow }), true),
+                ("allow", json!({ "other": deny }), true),
+                ("allow", json!({ tool_type: deny }), false),
+                ("allow", json!({ glob: deny }), false),
+            ] {
+                let plugin = definition_governor("enforce", default_action, tools.clone());
+                let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
+                assert_eq!(
+                    refused.is_none(),
+                    permitted,
+                    "{default_action} {tools} {body}"
+                );
+                if let Some((status, message)) = refused {
+                    assert_eq!(status, 403, "{body}");
+                    assert!(
+                        message.contains(&format!(r#""tools":["{tool_type}"]"#)),
+                        "{message}"
+                    );
+                }
+            }
+        }
+    }
 
-    let plugin = make(definition_config());
-    let (refused, _) = govern_definitions_in_both_passes(&plugin, &server_tool).await;
-    assert_eq!(refused, None);
+    // Such a type without a name is what the entry is governed under.
+    let plugin = definition_governor("enforce", "deny", json!({ "web_search*": allow }));
+    for tool_type in ["web_search_2025_08_26", "web_search_preview_2025_03_11"] {
+        let body = json!({ "tools": [{ "type": tool_type }] });
+        let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
+        assert_eq!(refused, None, "{body}");
+    }
+}
 
+/// The provider fixes the name that goes with some types. The name is then what
+/// a policy lists, and an exact key for the type applies as well.
+#[tokio::test]
+async fn a_type_whose_name_is_fixed_needs_no_key() {
+    for (tool_type, name) in [
+        ("web_search_20250305", "web_search"),
+        ("web_fetch_20260318", "web_fetch"),
+        ("code_execution_20260521", "code_execution"),
+        ("advisor_20260301", "advisor"),
+        ("tool_search_tool_regex_20251119", "tool_search_tool_regex"),
+        ("tool_search_tool_bm25", "tool_search_tool_bm25"),
+        ("memory_20250818", "memory"),
+        ("bash_20250124", "bash"),
+        ("text_editor_20250728", "str_replace_based_edit_tool"),
+        ("computer_20251124", "computer"),
+        ("wait_20261101", "wait"),
+        ("builtin_function", "$web_search"),
+        ("namespace", "crm"),
+    ] {
+        for body in [
+            json!({ "tools": [{ "type": tool_type, "name": name }] }),
+            json!({ "tools": [{ "type": tool_type, "function": { "name": name } }] }),
+        ] {
+            let plugin =
+                definition_governor("enforce", "deny", json!({ name: { "action": "allow" } }));
+            let (refused, metadata) = govern_definitions_in_both_passes(&plugin, &body).await;
+            assert_eq!(refused, None, "{body}");
+            assert!(
+                !metadata.contains_key("ai_tool_governor.decision"),
+                "{body}"
+            );
+
+            let plugin = definition_governor(
+                "enforce",
+                "allow",
+                json!({ tool_type: { "action": "deny" } }),
+            );
+            let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
+            assert!(
+                refused.is_some_and(
+                    |(_, message)| message.contains(&format!(r#""tools":["{tool_type}"]"#))
+                ),
+                "{body}"
+            );
+        }
+    }
+}
+
+/// Only a name that belongs to the type spares the type a key.
+#[tokio::test]
+async fn a_type_without_a_name_of_its_own_is_governed_under_the_type() {
     let plugin = definition_governor(
         "enforce",
-        "allow",
-        json!({ "code_interpreter": { "action": "deny" } }),
+        "deny",
+        json!({ "get_weather": { "action": "allow" }, "googleSearch": { "action": "allow" } }),
     );
-    for body in [named, wrapped] {
+    for (tool_type, other_shape) in [
+        (
+            "code_interpreter",
+            json!({ "custom": { "name": "get_weather" } }),
+        ),
+        (
+            "web_search_20250305",
+            json!({ "custom": { "name": "get_weather" } }),
+        ),
+        (
+            "web_search_20250305",
+            json!({ "toolSpec": { "name": "get_weather" } }),
+        ),
+        ("web_search_20250305", json!({ "functionDeclarations": [] })),
+        ("web_search_20250305", json!({ "googleSearch": {} })),
+        ("custom", json!({ "googleSearch": {} })),
+        ("namespace", json!({ "tools": [{ "name": "get_weather" }] })),
+    ] {
+        let mut entry = other_shape;
+        entry["type"] = json!(tool_type);
+        let body = json!({ "tools": [entry] });
         let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
         assert!(
-            refused.is_some_and(|(_, message)| message.contains(r#"["code_interpreter"]"#)),
+            refused.is_some_and(
+                |(_, message)| message.contains(&format!(r#""tools":["{tool_type}"]"#))
+            ),
             "{body}"
         );
     }
+}
 
-    // A wrapper of another type gives the entry no name of its own.
+/// The members under which Gemini and Vertex AI offer tools of their own, in the
+/// spelling of their documentation and in the other one that ProtoJSON has.
+const GEMINI_BUILT_INS: [(&str, &str); 12] = [
+    ("googleSearch", "google_search"),
+    ("googleSearchRetrieval", "google_search_retrieval"),
+    ("googleMaps", "google_maps"),
+    ("codeExecution", "code_execution"),
+    ("urlContext", "url_context"),
+    ("fileSearch", "file_search"),
+    ("computerUse", "computer_use"),
+    ("mcpServers", "mcp_servers"),
+    ("retrieval", "retrieval"),
+    ("enterpriseWebSearch", "enterprise_web_search"),
+    ("parallelAiSearch", "parallel_ai_search"),
+    ("exaAiSearch", "exa_ai_search"),
+];
+
+/// A key in either spelling governs the member in both, and what the governor
+/// reports always has the same spelling.
+#[tokio::test]
+async fn a_gemini_built_in_is_governed_under_its_member_name() {
+    let allow = json!({ "action": "allow" });
+    let deny = json!({ "action": "deny" });
+    for (name, other_spelling) in GEMINI_BUILT_INS {
+        for key in [name, other_spelling] {
+            let glob = format!("{}*", &key[..key.len() - 1]);
+            let glob = glob.as_str();
+            for (default_action, tools, permitted) in [
+                ("deny", json!({ key: allow }), true),
+                ("deny", json!({ key: allow, "*": deny }), true),
+                ("deny", json!({ glob: allow, "*": deny }), true),
+                ("deny", json!({ "get_weather": allow }), false),
+                ("allow", json!({ "get_weather": deny }), true),
+                ("allow", json!({ key: deny, "*": allow }), false),
+                ("allow", json!({ glob: deny }), false),
+            ] {
+                let plugin = definition_governor("enforce", default_action, tools.clone());
+                for member in [name, other_spelling] {
+                    let body = json!({ "tools": [{ member: {} }] });
+                    let (refused, metadata) =
+                        govern_definitions_in_both_passes(&plugin, &body).await;
+                    let context = format!("{default_action} {tools} {body}");
+                    if permitted {
+                        assert_eq!(refused, None, "{context}");
+                        assert!(
+                            !metadata.contains_key("ai_tool_governor.decision"),
+                            "{context}"
+                        );
+                        continue;
+                    }
+                    let (status, message) = refused.unwrap_or_else(|| panic!("{context}"));
+                    assert_eq!(status, 403, "{context}");
+                    assert!(
+                        message.contains(&format!(r#""tools":["{name}"]"#)),
+                        "{context}: {message}"
+                    );
+                    assert_eq!(metadata["ai_tool_governor.tool_names"], name, "{context}");
+                }
+            }
+        }
+    }
+
+    // Two keys for one member: the stricter one applies.
+    let plugin = definition_governor(
+        "enforce",
+        "allow",
+        json!({ "googleSearch": allow, "google_search": deny }),
+    );
+    for member in ["googleSearch", "google_search"] {
+        let body = json!({ "tools": [{ member: {} }] });
+        let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
+        assert_eq!(refused.map(|(status, _)| status), Some(403), "{body}");
+    }
+}
+
+/// One entry can offer built-in tools beside other definitions, and each of them
+/// has to pass.
+#[tokio::test]
+async fn a_built_in_beside_another_definition_is_checked_as_well() {
+    let allow = json!({ "action": "allow" });
+    let by_default = make(definition_config());
+    let by_name = definition_governor(
+        "enforce",
+        "allow",
+        json!({ "codeExecution": { "action": "deny" } }),
+    );
+    let permitting = definition_governor(
+        "enforce",
+        "deny",
+        json!({ "get_weather": allow, "codeExecution": allow }),
+    );
+    for definition in [
+        json!({ "functionDeclarations": [{ "name": "get_weather" }] }),
+        json!({ "function_declarations": [{ "name": "get_weather" }] }),
+        json!({ "functionDeclarations": [] }),
+        json!({ "functionDeclarations": null, "googleSearch": null }),
+        json!({ "name": "get_weather" }),
+        json!({ "type": "function", "function": { "name": "get_weather" } }),
+        json!({ "toolSpec": { "name": "get_weather" } }),
+        json!({ "systemTool": { "name": "get_weather" } }),
+        json!({ "cachePoint": { "type": "default" } }),
+    ] {
+        for member in ["codeExecution", "code_execution"] {
+            let mut entry = definition.clone();
+            entry[member] = json!({});
+            let body = json!({ "tools": [entry] });
+            for plugin in [&by_default, &by_name] {
+                let (refused, _) = govern_definitions_in_both_passes(plugin, &body).await;
+                assert!(
+                    refused.is_some_and(
+                        |(_, message)| message.contains(r#""tools":["codeExecution"]"#)
+                    ),
+                    "{body}"
+                );
+            }
+            let (refused, _) = govern_definitions_in_both_passes(&permitting, &body).await;
+            assert_eq!(refused, None, "{body}");
+        }
+    }
+
+    let body = json!({ "tools": [{ "urlContext": {}, "googleSearch": {} }] });
+    let (refused, _) = govern_definitions_in_both_passes(&by_default, &body).await;
+    assert!(
+        refused.is_some_and(
+            |(_, message)| message.contains(r#""tools":["googleSearch","urlContext"]"#)
+        )
+    );
+}
+
+/// An entry of a Converse request's `toolConfig.tools` is a `toolSpec`, a
+/// `systemTool`, or a `cachePoint`.
+#[tokio::test]
+async fn a_converse_system_tool_is_governed_under_its_name() {
+    let system_tool = json!({ "systemTool": { "name": "nova_grounding" } });
+    let spec = json!({ "toolSpec": { "name": "get_weather" } });
+    let mut both = spec.clone();
+    both["systemTool"] = system_tool["systemTool"].clone();
+    let allow = json!({ "action": "allow" });
+    let deny = json!({ "action": "deny" });
+    for (default_action, tools, permitted) in [
+        ("deny", json!({ "get_weather": allow }), false),
+        (
+            "deny",
+            json!({ "get_weather": allow, "nova_grounding": allow }),
+            true,
+        ),
+        ("allow", json!({ "nova_*": deny }), false),
+        ("allow", json!({ "nova_grounding": deny }), false),
+    ] {
+        let plugin = definition_governor("enforce", default_action, tools.clone());
+        for entries in [json!([spec, system_tool]), json!([both])] {
+            let body = json!({ "toolConfig": { "tools": entries } });
+            let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
+            assert_eq!(
+                refused.is_none(),
+                permitted,
+                "{default_action} {tools} {body}"
+            );
+            if let Some((status, message)) = refused {
+                assert_eq!(status, 403, "{body}");
+                assert!(
+                    message.contains(r#""tools":["nova_grounding"]"#),
+                    "{message}"
+                );
+            }
+        }
+    }
+}
+
+/// A `cachePoint` marks a position in the prompt and defines nothing.
+#[tokio::test]
+async fn a_converse_cache_point_is_no_tool() {
     let plugin = make(definition_config());
-    let body = json!({ "tools": [
-        { "type": "code_interpreter", "custom": { "name": "get_weather" } }
-    ] });
-    let (refused, _) = govern_definitions_in_both_passes(&plugin, &body).await;
-    assert!(refused.is_some_and(|(_, message)| message.contains(r#"["code_interpreter"]"#)));
+    for cache_point in [
+        json!({ "cachePoint": { "type": "default" } }),
+        json!({ "cachePoint": { "type": "default", "ttl": "1h" } }),
+        json!({ "cachePoint": { "type": "default" }, "toolSpec": null, "systemTool": null }),
+    ] {
+        let body = json!({ "toolConfig": { "tools": [
+            { "toolSpec": { "name": "get_weather" } }, cache_point
+        ] } });
+        let (refused, metadata) = govern_definitions_in_both_passes(&plugin, &body).await;
+        assert_eq!(refused, None, "{body}");
+        for key in [
+            "ai_tool_governor.decision",
+            "ai_tool_governor.uninspectable_reason",
+        ] {
+            assert!(!metadata.contains_key(key), "{key} {body}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn dry_run_records_provider_tools_and_types() {
+    for (name, entry) in [
+        ("googleSearch", json!({ "google_search": {} })),
+        (
+            "googleSearch",
+            json!({ "functionDeclarations": [{ "name": "get_weather" }], "googleSearch": {} }),
+        ),
+        (
+            "nova_grounding",
+            json!({ "systemTool": { "name": "nova_grounding" } }),
+        ),
+        (
+            "mcp_server",
+            json!({ "type": "mcp_server", "name": "get_weather" }),
+        ),
+    ] {
+        let body = json!({ "tools": [entry] });
+        let policy = |action: &str| json!({ name: { "action": action, "risk": "high" } });
+        for (plugin, decision) in [
+            (
+                definition_governor("dry_run", "allow", policy("deny")),
+                "deny",
+            ),
+            (
+                definition_governor("enforce", "allow", policy("dry_run")),
+                "dry_run",
+            ),
+        ] {
+            let (refused, metadata) = govern_definitions_in_both_passes(&plugin, &body).await;
+            assert_eq!(refused, None, "{body}");
+            assert_eq!(metadata["ai_tool_governor.decision"], decision, "{body}");
+            assert_eq!(metadata["ai_tool_governor.tool_names"], name, "{body}");
+            assert_eq!(metadata["ai_tool_governor.risk"], "high", "{body}");
+        }
+    }
+}
+
+/// One name can come from places that different policies govern.
+#[tokio::test]
+async fn a_refusal_lists_each_name_once() {
+    let plugin = make(definition_config());
+    let body = json!({
+        "tools": [
+            { "type": "function", "name": "run_sql" },
+            { "type": "custom", "custom": { "name": "run_sql" } },
+            { "type": "custom", "custom": { "name": "drop_table" } }
+        ],
+        "input": [
+            { "type": "mcp_list_tools", "tools": [{ "name": "drop_table" }, { "name": "run_sql" }] }
+        ]
+    });
+    let (refused, metadata) = govern_definitions_in_both_passes(&plugin, &body).await;
+    let (_, message) = refused.expect("refused");
+    assert!(
+        message.contains(r#""tools":["run_sql","drop_table"]"#),
+        "{message}"
+    );
+    assert_eq!(
+        metadata["ai_tool_governor.tool_names"],
+        "run_sql,drop_table"
+    );
 }
 
 // ---------------------------------------------------------------------------

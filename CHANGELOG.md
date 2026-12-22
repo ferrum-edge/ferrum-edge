@@ -493,9 +493,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   of the tools in a Responses API namespace, and of the tools that
   `mcp_list_tools` and `tool_search_output` input items replay are checked
   against the `tools` policy, and an entry with several names is checked under
-  each. The keys `custom` and `mcp` govern the tools of their type that have no
-  key of their own. `ai_transcript_audit` records the names from the same places
-  as `tool_names`. See the upgrade guide.
+  each. A `type` beside a name is checked as well, unless the name belongs to it.
+  The keys `custom` and `mcp` govern the tools of their type that have no key of
+  their own. Gemini and Vertex AI built-in tools (`googleSearch`,
+  `codeExecution`, and others) are governed under their member name, and a
+  Bedrock Converse `systemTool` under its `name`; `mode: enforce` refused both
+  before, and refused a `cachePoint`, which is now ignored (#8197).
+  `ai_transcript_audit` records the names of definitions from the same places as
+  `tool_names`. See the upgrade guide.
 
 - **A remote cluster that stays ineligible for endpoint discovery is warned
   about once (#7769).** Remote-discovery reconciles run on every discovery

@@ -17,10 +17,11 @@
 //!   the model — OpenAI `tools[].function.name`, `tools[].custom.name` and
 //!   `functions[].name`, OpenAI Responses and Anthropic `tools[].name`, the tools
 //!   of a namespace and of a replayed listing, Google
-//!   `tools[].functionDeclarations[].name`, and Bedrock
-//!   `toolConfig.tools[].toolSpec.name` (reject/dry-run disallowed tools). An
-//!   entry with several shapes is checked under the name of each. A definition
-//!   entry no known shape can name is ungovernable.
+//!   `tools[].functionDeclarations[].name` and the members of its built-in tools
+//!   (`tools[].googleSearch`), and Bedrock `toolConfig.tools[].toolSpec.name` and
+//!   `systemTool.name` (reject/dry-run disallowed tools). An entry with several
+//!   shapes is checked under the name of each. A definition entry no known shape
+//!   can name is ungovernable.
 //! - **buffered response tool calls**: OpenAI `choices[].message.tool_calls[]`
 //!   and the legacy `choices[].message.function_call`, OpenAI Responses
 //!   `output[]` `function_call` items, Anthropic `content[]` `tool_use` blocks,
@@ -138,8 +139,8 @@ use crate::util::unknown_keys::reject_unknown_keys;
 use super::utils::ai_message_shapes::for_each_request_document;
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
 use super::utils::ai_request_schemas::{
-    NestedTool, ReplayedTools, ToolList, nested_tools, replaces_request_members,
-    replayed_tool_lists, tool_lists,
+    NestedTool, ReplayedTools, SYSTEM_TOOL, ToolList, built_in_tools, is_cache_point, nested_tools,
+    replaces_request_members, replayed_tool_lists, tool_lists,
 };
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -822,16 +823,34 @@ const CUSTOM_TOOL_TYPE: &str = "custom";
 /// provider calls.
 const MCP_TOOL_TYPE: &str = "mcp";
 
+/// Whether the name of a tool of this type says what the tool is, so that a
+/// policy lists the name and not the type.
+///
+/// A namespace is a group of tools with names of their own. For the other types
+/// the provider fixes the name: those that end in a date
+/// (`{"type": "web_search_20250305", "name": "web_search"}`), and
+/// `builtin_function`, whose names start with `$`.
+fn is_type_of_fixed_name(tool_type: &str) -> bool {
+    matches!(tool_type, "namespace" | "builtin_function")
+        || tool_type.rsplit_once('_').is_some_and(|(_, date)| {
+            date.len() == "YYYYMMDD".len() && date.bytes().all(|byte| byte.is_ascii_digit())
+        })
+}
+
 /// Which policies govern one name in a request's tool definitions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum DefinedAs {
-    /// A tool, or a provider built-in that has a type and no name.
+    /// A tool, or the type of an entry whose name does not say what it is.
     Tool,
     /// A tool whose type can have a policy as well: [`CUSTOM_TOOL_TYPE`] or
     /// [`MCP_TOOL_TYPE`].
     ToolOfType(&'static str),
-    /// The type of an entry that also has a name.
+    /// The type of an entry whose name says what it is
+    /// ([`is_type_of_fixed_name`]).
     TypeOfNamedTool,
+    /// A built-in tool that a member turns on, with the snake_case spelling of
+    /// that member.
+    BuiltIn(&'static str),
 }
 
 /// One name that a request's tool definitions expose to the model.
@@ -1149,10 +1168,17 @@ impl GovernorEngine {
         if let Some((key, policy)) = self.tools.get_key_value(name) {
             return Some((key.as_str(), policy));
         }
-        self.tool_globs
-            .iter()
-            .find(|glob| tool_glob_matches(&glob.pattern, name))
+        self.glob_policy_for(&[name])
             .map(|glob| (glob.pattern.as_str(), &glob.policy))
+    }
+
+    /// The most specific glob key that matches one of the spellings of a name.
+    fn glob_policy_for(&self, spellings: &[&str]) -> Option<&ToolGlob> {
+        self.tool_globs.iter().find(|glob| {
+            spellings
+                .iter()
+                .any(|name| tool_glob_matches(&glob.pattern, name))
+        })
     }
 
     /// Deterministic evaluation of one tool call. Returns the outcome, the key
@@ -1372,8 +1398,11 @@ impl GovernorEngine {
     /// of its tools. A tool that no key names falls to the policy of its type
     /// before `default_action`, so that allowing a type allows its tools.
     ///
-    /// The type of an entry that has a name is governed only by a key that spells
+    /// The type that goes with a fixed name is governed only by a key that spells
     /// it: such a type (`web_search_20250305`) is not what a policy lists.
+    ///
+    /// A built-in tool has two spellings and one name, so a key in either of them
+    /// governs both.
     fn definition_outcome(
         &self,
         defined: DefinedName<'_>,
@@ -1394,6 +1423,16 @@ impl GovernorEngine {
                 Some(policy) => outcome(Some(policy)),
                 None => DefinitionOutcome::Allow,
             },
+            DefinedAs::BuiltIn(snake_case) => {
+                let spellings = [defined.name, snake_case];
+                match spellings.map(|name| self.tools.get(name)) {
+                    [Some(one), Some(other)] => outcome(Some(one)).stricter(outcome(Some(other))),
+                    [Some(policy), None] | [None, Some(policy)] => outcome(Some(policy)),
+                    [None, None] => {
+                        outcome(self.glob_policy_for(&spellings).map(|glob| &glob.policy))
+                    }
+                }
+            }
         }
     }
 
@@ -2937,12 +2976,16 @@ impl AiToolGovernor {
             if !denied.is_empty() {
                 self.write_definition_metadata(ctx, "deny", &denied);
                 if self.engine.mode == Mode::Enforce {
+                    // A name can be refused in several roles, as a tool and as a
+                    // tool of an MCP server for instance.
+                    let mut listed = HashSet::new();
                     return PluginResult::Reject {
                         status_code: self.engine.response.deny_status_code,
                         body: format!(
                             r#"{{"error":"ai_tool_governor: request exposes disallowed tool definitions","decision":"deny","tools":[{}]}}"#,
                             denied
                                 .iter()
+                                .filter(|(name, _)| listed.insert(*name))
                                 .map(|(name, _)| format!("\"{}\"", escape_json_string(name)))
                                 .collect::<Vec<_>>()
                                 .join(","),
@@ -7990,16 +8033,19 @@ impl<'a> RequestToolDefinitionExtract<'a> {
 /// - **Anthropic** — `tools[].name` (alongside `input_schema`), including the
 ///   server-tool entries that carry both `type` and `name`.
 /// - **Google Gemini** — `tools[].functionDeclarations[].name` (the
-///   `function_declarations` spelling is accepted too).
-/// - **Amazon Bedrock Converse** — `toolConfig.tools[].toolSpec.name`, and a
-///   bare `tools[].toolSpec.name`.
+///   `function_declarations` spelling is accepted too), and the built-in tools
+///   that a member turns on (`tools[].googleSearch`), under the member's name.
+/// - **Amazon Bedrock Converse** — `toolConfig.tools[].toolSpec.name` and
+///   `systemTool.name`, and the same in a bare `tools[]`. A `cachePoint` is no
+///   tool.
 ///
 /// A provider BUILT-IN entry that carries a `type` but no name of its own
 /// (OpenAI Responses `{"type": "code_interpreter"}` and friends) is governed
 /// under its `type` rather than treated as unreadable: those are real
 /// capabilities an operator wants in the `tools` policy map, and refusing them
-/// outright would reject legitimate traffic. Only an entry that yields no name
-/// under ANY of these rules is ungovernable.
+/// outright would reject legitimate traffic. The type is governed beside a name
+/// as well, unless the name says what the tool is ([`is_type_of_fixed_name`]).
+/// Only an entry that yields no name under ANY of these rules is ungovernable.
 ///
 /// A batch envelope (Anthropic Message Batches, Gemini `batchGenerateContent`)
 /// carries many complete requests, so the definitions of every entry are read.
@@ -8071,19 +8117,26 @@ fn collect_tool_definition_names<'a>(
         .get("type")
         .and_then(Value::as_str)
         .filter(|tool_type| !tool_type.is_empty() && *tool_type != "function");
+    // Whether the entry has a name where an entry with a `type` keeps it, and
+    // whether anything in it says what it defines.
     let mut named = false;
+    let mut known = is_cache_point(tool);
     for (nested, value) in nested_tools(tool).filter(|(_, value)| !value.is_null()) {
         match nested {
             // OpenAI / Mistral / Cohere: `{"type": "function", "function":
-            // {"name": …}}`. Bedrock Converse: `{"toolSpec": {"name": …,
-            // "inputSchema": …}}`.
-            NestedTool::Function | NestedTool::ToolSpec => {
+            // {"name": …}}`.
+            NestedTool::Function => {
                 named = true;
+                extract.push_named(value.get("name"), defined_as);
+            }
+            // Bedrock Converse: `{"toolSpec": {"name": …, "inputSchema": …}}`.
+            NestedTool::ToolSpec => {
+                known = true;
                 extract.push_named(value.get("name"), defined_as);
             }
             // Google Gemini: `{"functionDeclarations": [{"name": …}, …]}`.
             NestedTool::Declarations => {
-                named = true;
+                known = true;
                 for declaration in tool_list_entries(value, extract) {
                     extract.push_named(declaration.get("name"), defined_as);
                 }
@@ -8104,20 +8157,33 @@ fn collect_tool_definition_names<'a>(
             }
         }
     }
+    // Google Gemini: `{"googleSearch": {}}`, also beside `functionDeclarations`.
+    for built_in in built_in_tools(tool) {
+        known = true;
+        extract.push(built_in.name, DefinedAs::BuiltIn(built_in.snake_case));
+    }
+    // Bedrock Converse: `{"systemTool": {"name": …}}`.
+    if let Some(system_tool) = tool.get(SYSTEM_TOOL).filter(|value| !value.is_null()) {
+        known = true;
+        extract.push_named(system_tool.get("name"), defined_as);
+    }
     // OpenAI Responses, Anthropic client tools and server tools: a bare `name`.
     if let Some(name) = tool.get("name").filter(|name| !name.is_null()) {
         named = true;
         extract.push_named(Some(name), defined_as);
     }
     match tool_type {
-        // Provider built-in with no name of its own: govern it under its `type`.
-        Some(tool_type) if !named => extract.push(tool_type, DefinedAs::Tool),
         // The ordinary type of a named client tool.
-        Some(CUSTOM_TOOL_TYPE) => {}
-        Some(tool_type) => extract.push(tool_type, DefinedAs::TypeOfNamedTool),
+        Some(CUSTOM_TOOL_TYPE) if named => {}
+        Some(tool_type) if named && is_type_of_fixed_name(tool_type) => {
+            extract.push(tool_type, DefinedAs::TypeOfNamedTool);
+        }
+        // Provider built-in: govern it under its `type`. The client can choose a
+        // name that stands beside it.
+        Some(tool_type) => extract.push(tool_type, DefinedAs::Tool),
         // `type: "function"` counts as no type here: that shape MUST carry a
         // name.
-        None => extract.ungovernable |= !named,
+        None => extract.ungovernable |= !named && !known,
     }
 }
 
