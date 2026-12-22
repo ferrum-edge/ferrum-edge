@@ -1045,6 +1045,7 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
         return validate_backup_export(backup_path, &env_config);
     }
 
+    let mut file_config = None;
     if env_config.mode == OperatingMode::File {
         let config_path = env_config
             .file_config_path
@@ -1119,6 +1120,7 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
             },
             args.allow_empty_namespace,
         )?;
+        file_config = Some(config);
     }
 
     // Check the configured fallback document without connecting to a database.
@@ -1155,12 +1157,26 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
     // free (no binds, no servers, no store mutation, no random JWT mint).
     let security_scope = StartupSecurityScope::for_mode(&env_config.mode);
     if !security_scope.is_empty() {
-        load_startup_security(&env_config).map_err(|e| {
+        let materials = load_startup_security(&env_config).map_err(|e| {
             format!(
                 "Startup security validation failed: {}",
                 render_startup_error(e, &[])
             )
         })?;
+        // `run` refuses to bind a listener whose DTLS backend the TLS policy
+        // cannot serve. That needs both the spec and the policy. The renderer
+        // withholds the quoted proxy id, so the position names the proxy.
+        if let (Some(config), Some(policy)) = (&file_config, &materials.tls_policy) {
+            for (index, proxy) in config.proxies.iter().enumerate() {
+                crate::dtls::check_backend_dtls_policy(proxy, policy).map_err(|e| {
+                    format!(
+                        "Startup security validation failed: proxies[#{}]: {}",
+                        index + 1,
+                        render_startup_error(e, &[])
+                    )
+                })?;
+            }
+        }
         println!("Startup security (env TLS/CIDRs/metrics): OK");
     }
 

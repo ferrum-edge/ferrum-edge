@@ -6268,11 +6268,33 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             && h2.contains("latch.upload_wait().record_end();"),
         "a passthrough body that is already ended must never be released"
     );
+    // A request queued for a backend stream is never polled, so its body has to
+    // stay where the guard can drop it until the first poll (issue #8096).
+    assert!(
+        h2.contains("latch.upload_wait().hold_client_body(body);"),
+        "a live passthrough body must wait in the release guard's custody"
+    );
 
     // The adapters honour the release before touching the client body, wake
     // through the task that last polled them, and record a clean end so a
     // finished upload is never released.
     let body_rs = source("src/proxy/body.rs");
+    assert_eq!(
+        body_rs
+            .matches("self.inner.hold_for_release(&wait);")
+            .count(),
+        2,
+        "both unpumped adapters must keep the client body in the release guard's custody"
+    );
+    assert!(
+        stripped(item_body(
+            &body_rs,
+            "impl http_body::Body for DirectH2RequestBody {",
+            "\n}\n"
+        ))
+        .contains("ifinner.is_none(){*inner=latch.upload_wait().take_client_body();}"),
+        "the passthrough arm must take the body out on its first poll, not lock per frame"
+    );
     for adapter in [
         "impl http_body::Body for SizeLimitedIncoming {",
         "impl http_body::Body for CountingIncoming {",

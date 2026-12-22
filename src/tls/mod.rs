@@ -750,6 +750,7 @@ impl TlsPolicy {
         } else {
             default_kx_groups(&base_provider)?
         };
+        check_kx_groups_usable(&kx_groups, &cipher_suites, &versions)?;
 
         // This event bypasses startup error rendering. Omit supplied selections
         // and scalars, including normalized aliases the secret sink cannot match.
@@ -974,6 +975,10 @@ fn parse_cipher_suites(
 }
 
 /// Parse comma-separated curve/key-exchange group names.
+///
+/// Resolution goes through [`crate::fips::selectable_kx_group`], so a list may
+/// name the post-quantum hybrid the base provider does not carry on the
+/// ordinary build. The defaults never do ([`default_kx_groups`]).
 fn parse_kx_groups(
     input: &str,
     provider: &CryptoProvider,
@@ -984,14 +989,15 @@ fn parse_kx_groups(
             "x25519" => rustls::NamedGroup::X25519,
             "secp256r1" | "p-256" | "p256" => rustls::NamedGroup::secp256r1,
             "secp384r1" | "p-384" | "p384" => rustls::NamedGroup::secp384r1,
+            "x25519mlkem768" => rustls::NamedGroup::X25519MLKEM768,
             unknown => {
                 return Err(anyhow::anyhow!(
-                    "`FERRUM_TLS_KEY_EXCHANGE_GROUPS`: Unknown curve/group {:?}. Supported: `X25519`, `secp256r1` (`P-256`), `secp384r1` (`P-384`)",
+                    "`FERRUM_TLS_KEY_EXCHANGE_GROUPS`: Unknown curve/group {:?}. Supported: `X25519`, `secp256r1` (`P-256`), `secp384r1` (`P-384`), `X25519MLKEM768`",
                     unknown
                 ));
             }
         };
-        let group = lookup_kx_group(provider, group_name).ok_or_else(|| {
+        let group = crate::fips::selectable_kx_group(provider, group_name).ok_or_else(|| {
             anyhow::anyhow!(
                 "`FERRUM_TLS_KEY_EXCHANGE_GROUPS`: Curve/group {:?} is not implemented by the crypto provider in this build. See \
                  `docs/fips.md` for the groups available in a FIPS build.",
@@ -1006,6 +1012,39 @@ fn parse_kx_groups(
         ));
     }
     Ok(groups)
+}
+
+/// Refuse a policy none of whose groups works at any TLS version it can negotiate.
+///
+/// The post-quantum hybrid is defined for TLS 1.3 only. rustls accepts such a
+/// configuration (it checks key-exchange families, not versions) and then fails
+/// every handshake, so the mistake has to be caught here. A version counts only
+/// if a configured suite belongs to it, because rustls negotiates no other. A
+/// policy with no such version is not this check's to judge.
+fn check_kx_groups_usable(
+    groups: &[&'static dyn rustls::crypto::SupportedKxGroup],
+    suites: &[rustls::SupportedCipherSuite],
+    versions: &[&'static rustls::SupportedProtocolVersion],
+) -> Result<(), anyhow::Error> {
+    let negotiable: Vec<rustls::ProtocolVersion> = versions
+        .iter()
+        .map(|version| version.version)
+        .filter(|version| suites.iter().any(|s| s.version().version == *version))
+        .collect();
+    let usable = negotiable.iter().any(|version| {
+        groups
+            .iter()
+            .any(|group| group.usable_for_version(*version))
+    });
+    if usable || negotiable.is_empty() {
+        return Ok(());
+    }
+    Err(anyhow::anyhow!(
+        "`FERRUM_TLS_KEY_EXCHANGE_GROUPS`: every configured group requires TLS 1.3 \
+         (`X25519MLKEM768` does not exist in TLS 1.2), but `FERRUM_TLS_MAX_VERSION` and \
+         `FERRUM_TLS_CIPHER_SUITES` leave only TLS 1.2, so no handshake could complete. Add \
+         `X25519`, `secp256r1`, or `secp384r1`, or allow TLS 1.3"
+    ))
 }
 
 /// Load TLS server configuration with optional client certificate verification
