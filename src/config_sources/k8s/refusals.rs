@@ -33,6 +33,7 @@
 use std::sync::Arc;
 
 use super::gateway_api::{DispatchRefusalRound, SettledRouteArbitration};
+use super::route_resource_admission::AdmittedPluginConfigs;
 use super::{K8sAccumulator, K8sObject, K8sResourceKey, K8sTranslateError};
 
 /// Refusing passes of one translation that may give the claims of a refused
@@ -116,6 +117,8 @@ pub(super) struct TranslationPasses {
     /// Passes so far that refused an object.
     refusing: usize,
     settled_route_arbitration: Option<Arc<SettledRouteArbitration>>,
+    /// Generated plugin configs that passed their checks in an earlier pass.
+    admitted_plugin_configs: Arc<AdmittedPluginConfigs>,
 }
 
 impl TranslationPasses {
@@ -127,6 +130,10 @@ impl TranslationPasses {
 
     pub(super) fn settled_route_arbitration(&self) -> Option<Arc<SettledRouteArbitration>> {
         self.settled_route_arbitration.clone()
+    }
+
+    pub(super) fn admitted_plugin_configs(&self) -> Arc<AdmittedPluginConfigs> {
+        Arc::clone(&self.admitted_plugin_configs)
     }
 
     /// How far the current pass goes in refusing merged dispatch

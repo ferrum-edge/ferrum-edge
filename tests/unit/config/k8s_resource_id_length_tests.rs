@@ -535,8 +535,7 @@ fn an_invalid_generated_id_refuses_only_the_object_that_owns_it() {
         ),
         (
             cors,
-            "the routes derived from this VirtualService are not valid: \
-             ID \"istio-vs-team-a-bad name-0\" is invalid",
+            "proxy_id ID \"istio-vs-team-a-bad name-0\" is invalid",
         ),
         (
             l4_route("TCPRoute", "team-a", BAD, "tcp"),

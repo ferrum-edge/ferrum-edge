@@ -20579,6 +20579,8 @@ pub mod _test_support {
     // ── CP overlay / poll isolation (#2982–#2984) ───────────────────────────
 
     #[cfg(feature = "test-support")]
+    pub use crate::config_sources::k8s::route_resource_admission::count_generated_plugin_checks;
+    #[cfg(feature = "test-support")]
     pub use crate::config_sources::k8s::route_table_admission::{
         RouteTableAdmissionEquivalenceReport, RouteTableAdmissionStats,
         compare_route_table_admission_against_naive_for_test,

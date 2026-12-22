@@ -1457,6 +1457,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   runs when a `forward_headers` name also arrives in another spelling; the
   request is rejected with `ambiguous_header_spelling`.
 
+- **Mesh data planes keep their stream when only a VirtualService route
+  changes.** A mesh data plane accepts one content per Kubernetes config
+  revision. The control plane bound mesh resources and TCP/TLS routes to it but
+  not the HTTP routes that sidecars and waypoints serve, so a route edit that
+  arrived before the revision advanced was refused as `divergent_content`, and
+  the data plane kept reconnecting until the next relist (up to 300 s by
+  default). Mesh slices now keep the content the revision was published with,
+  the control plane asks for a newer revision, and the edit follows with it.
+  The time of a translation no longer counts as content, so an unrelated
+  reconcile or a switch to another control plane replica no longer looks like a
+  change. `ConfigSync` data planes get every change at once.
+- **A namespace held on its last accepted Kubernetes resources follows the
+  current `allowedRoutes`, and never holds back another one.** A Gateway API
+  route that its Gateway or ListenerSet no longer admits is withdrawn from the
+  held resources: its HTTP and gRPC requests get a `500` instead of reaching
+  another route, and a TCP, TLS or UDP route connects to nothing. A duplicate
+  resource id now holds only the namespace it is in; it used to stop the whole
+  Kubernetes publication.
+
 - **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
   logged with the status the client received (#7824).** When the HTTP/3 to
   gRPC bridge answered a refused, timed-out or deadline-expired backend call
@@ -2291,6 +2310,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
 
+- **Kubernetes: a route whose generated plugin configuration cannot be loaded
+  is refused on its own.** The controller accepted some route values that the
+  plugin generated from them refuses (a `RequestRedirect` path with whitespace
+  or non-ASCII characters, a header filter naming `X-Ferrum-Hops`), and the
+  namespace that serves the route then stopped updating. The translators now
+  apply the generated plugin's own rules, and every configuration generated
+  from an `HTTPRoute`, `GRPCRoute`, Service-attached route or VirtualService is
+  checked before it is published: only that route is refused, with a status
+  that says why. If a generated configuration still fails at publication, only
+  its route proxy answers `500` (reason `RouteConfigurationRefused`) and the
+  rest of the namespace is published, also right after a control plane restart.
+  See the [upgrade guide](docs/upgrade_guide.md#kubernetes-routes-with-values-the-data-plane-refuses-are-refused-one-by-one).
 - **Mesh: the EgressGateway materializes a STATIC ServiceEntry whose port is
   named and whose endpoints have no `ports` map (#7849, #7844).** The usual
   Istio shape (`ports: [{number: 443, name: https}]`,

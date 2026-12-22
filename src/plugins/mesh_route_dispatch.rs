@@ -569,14 +569,9 @@ fn validate_and_normalize_rewrite(
             ));
         }
         reject_crlf(rule_idx, "rewrite.uri", uri)?;
-        if !uri.starts_with('/') || uri.contains(['?', '#']) {
+        if let Some(reason) = rewrite_uri_operand_error(uri) {
             return Err(format!(
-                "`mesh_route_dispatch.rules[{rule_idx}].rewrite.uri` must be an absolute path without a query or fragment"
-            ));
-        }
-        if let Some(reason) = crate::policy_path::non_canonical_policy_path_reason(uri) {
-            return Err(format!(
-                "`mesh_route_dispatch.rules[{rule_idx}].rewrite.uri` is not canonical: {reason}"
+                "`mesh_route_dispatch.rules[{rule_idx}].rewrite.uri` {reason}"
             ));
         }
     }
@@ -669,7 +664,7 @@ fn validate_and_normalize_redirect(
     }
     if let Some(scheme) = redirect.scheme.as_mut() {
         *scheme = scheme.to_ascii_lowercase();
-        if scheme != "http" && scheme != "https" {
+        if !is_redirect_scheme(scheme) {
             return Err(format!(
                 "`mesh_route_dispatch.rules[{rule_idx}].redirect.scheme` must be `http` or `https`"
             ));
@@ -745,6 +740,68 @@ pub(crate) fn route_authority_operand_error(authority: &str) -> Option<&'static 
     None
 }
 
+/// Whether a `redirect.scheme` operand is one a redirect `Location` may carry.
+/// ASCII case-insensitive; the plugin lowercases what it stores.
+pub(crate) fn is_redirect_scheme(scheme: &str) -> bool {
+    scheme.eq_ignore_ascii_case("http") || scheme.eq_ignore_ascii_case("https")
+}
+
+/// Grammar check for a `rewrite.uri` operand, which replaces the path of the
+/// forwarded request.
+///
+/// It must be an absolute path without a query, a fragment, or a CR/LF, and
+/// already canonical. Returns the refusal reason; `None` means the operand is
+/// admissible. The Kubernetes translators apply the same check, so a route
+/// they accept never carries a rewrite the plugin refuses.
+pub(crate) fn rewrite_uri_operand_error(uri: &str) -> Option<String> {
+    if !uri.starts_with('/') || uri.contains(['?', '#', '\r', '\n']) {
+        return Some("must be an absolute path without a query or fragment".to_string());
+    }
+    crate::policy_path::non_canonical_policy_path_reason(uri)
+        .map(|reason| format!("is not canonical: {reason}"))
+}
+
+/// A request header the gateway owns, so no route header transform may target
+/// it. See [`gateway_owned_request_transform_header`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GatewayOwnedRequestHeader {
+    /// The `X-Ferrum-Hops` loop-guard count.
+    ProxyHops,
+    /// The `x-consumer-*` consumer assertion namespace.
+    ConsumerAssertion,
+    /// The `x-path-param-*` route-capture namespace.
+    PathParameter,
+}
+
+/// Classify `name` as a request header that a route `request_transform` may
+/// not target, or `None` when the route may use it.
+///
+/// `removes` is true for a removal. The hop count is refused for every
+/// operation, removal included: resetting it would let a request loop run past
+/// `FERRUM_MAX_PROXY_HOPS`. The assertion namespaces are refused only as a
+/// destination that is written.
+///
+/// The plugin and both Kubernetes route translators call this one function, so
+/// a header filter the translators accept is one the generated plugin accepts.
+pub(crate) fn gateway_owned_request_transform_header(
+    name: &str,
+    removes: bool,
+) -> Option<GatewayOwnedRequestHeader> {
+    if crate::proxy::hop_limit::is_proxy_hops_header(name) {
+        return Some(GatewayOwnedRequestHeader::ProxyHops);
+    }
+    if removes {
+        return None;
+    }
+    if crate::proxy::headers::is_consumer_assertion_header(name) {
+        return Some(GatewayOwnedRequestHeader::ConsumerAssertion);
+    }
+    if crate::proxy::headers::is_path_param_assertion_header(name) {
+        return Some(GatewayOwnedRequestHeader::PathParameter);
+    }
+    None
+}
+
 /// Grammar check for a `redirect.uri` operand, which becomes the path (and
 /// optional query) of the redirect `Location`.
 ///
@@ -805,41 +862,38 @@ fn compile_transform_field(
     let parsed = parse_route_header_transforms(raw, &context)?;
     // Request route overrides may not write the gateway-owned `x-consumer-*`
     // consumer assertion namespace, matching `request_transformer` admission.
+    // The router's trusted path captures are not re-asserted after the
+    // route-header finalizer, so a route list must not overwrite or mint one
+    // either.
     if field == "request_transform" {
         for (idx, rule) in parsed.iter().enumerate() {
-            // The gateway's `X-Ferrum-Hops` loop-guard count is refused for
-            // every operation, removal included: resetting it would let a
-            // request loop run past `FERRUM_MAX_PROXY_HOPS`.
-            if crate::proxy::hop_limit::is_proxy_hops_header(&rule.key) {
-                return Err(format!(
-                    "`{context}[{idx}].key` is the gateway-owned `x-ferrum-hops` proxy hop \
-                     count and cannot be a `request_transform` target"
-                ));
-            }
-            match rule.operation {
-                crate::plugins::utils::route_header_transform::RouteHeaderTransformOp::Remove => {}
-                crate::plugins::utils::route_header_transform::RouteHeaderTransformOp::Add
-                | crate::plugins::utils::route_header_transform::RouteHeaderTransformOp::Update => {
-                    if crate::proxy::headers::is_consumer_assertion_header(&rule.key) {
-                        return Err(format!(
-                            "`{context}[{idx}].key` {:?} is in the gateway-owned `x-consumer-*` \
-                             consumer assertion namespace and cannot be a `request_transform` \
-                             destination",
-                            rule.key
-                        ));
-                    }
-                    // The router's trusted path captures are not re-asserted
-                    // after the route-header finalizer, so a route list must
-                    // not overwrite or mint one either (same admission as
-                    // `request_transformer` static destinations).
-                    if crate::proxy::headers::is_path_param_assertion_header(&rule.key) {
-                        return Err(format!(
-                            "`{context}[{idx}].key` {:?} is in the gateway-owned `x-path-param-*` \
-                             route-capture namespace and cannot be a `request_transform` \
-                             destination",
-                            rule.key
-                        ));
-                    }
+            let removes = matches!(
+                rule.operation,
+                crate::plugins::utils::route_header_transform::RouteHeaderTransformOp::Remove
+            );
+            match gateway_owned_request_transform_header(&rule.key, removes) {
+                None => {}
+                Some(GatewayOwnedRequestHeader::ProxyHops) => {
+                    return Err(format!(
+                        "`{context}[{idx}].key` is the gateway-owned `x-ferrum-hops` proxy hop \
+                         count and cannot be a `request_transform` target"
+                    ));
+                }
+                Some(GatewayOwnedRequestHeader::ConsumerAssertion) => {
+                    return Err(format!(
+                        "`{context}[{idx}].key` {:?} is in the gateway-owned `x-consumer-*` \
+                         consumer assertion namespace and cannot be a `request_transform` \
+                         destination",
+                        rule.key
+                    ));
+                }
+                Some(GatewayOwnedRequestHeader::PathParameter) => {
+                    return Err(format!(
+                        "`{context}[{idx}].key` {:?} is in the gateway-owned `x-path-param-*` \
+                         route-capture namespace and cannot be a `request_transform` \
+                         destination",
+                        rule.key
+                    ));
                 }
             }
         }
@@ -2720,6 +2774,12 @@ fn normalize_header_match_keys(
     Ok(())
 }
 
+/// Whether a literal method operand is an HTTP method token (RFC 9110 §9.1).
+/// Shared with the VirtualService translator's predicate classification.
+pub(crate) fn is_method_token(value: &str) -> bool {
+    Method::from_bytes(value.as_bytes()).is_ok()
+}
+
 /// Reject a literal method predicate no well-formed request can satisfy.
 ///
 /// RFC 9110 §9.1 defines the request method as a `token`, and the hot path
@@ -2741,7 +2801,7 @@ fn validate_method_token(
     operator: &str,
     value: &str,
 ) -> Result<(), String> {
-    if Method::from_bytes(value.as_bytes()).is_err() {
+    if !is_method_token(value) {
         return Err(format!(
             "`mesh_route_dispatch.rules[{rule_idx}].match.methods[{op_idx}].{operator}` must be \
              a non-empty HTTP method token (RFC 9110 §9.1); a value containing a space or any \

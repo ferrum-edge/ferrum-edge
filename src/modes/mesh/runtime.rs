@@ -885,12 +885,13 @@ impl Drop for MeshSliceEvaluation {
 ///
 /// Reuses the canonical CP-side digest
 /// ([`crate::grpc::mesh_slice_drift::slice_content_digest`]): it clears the
-/// observability-only `version` and the ordering-only `revision`, then
-/// canonicalizes the JSON (recursively sorting object keys while preserving
-/// array order), so two slices that are semantically identical always produce
-/// the same identity regardless of map iteration order or which control plane
-/// serialized them. That is what makes a reconnect replay from a DIFFERENT CP
-/// replica still count as identical content at an equal revision.
+/// observability-only `version`, the ordering-only `revision`, and the
+/// timestamps of carried route records, then canonicalizes the JSON
+/// (recursively sorting object keys while preserving array order), so two slices
+/// that are semantically identical always produce the same identity regardless
+/// of map iteration order or which control plane serialized them. That is what
+/// makes a reconnect replay from a DIFFERENT CP replica still count as identical
+/// content at an equal revision.
 ///
 /// Both installers — the native `MeshSubscribe` client and the xDS ADS client —
 /// reach the gate through [`MeshRuntimeState::install_slice`], so both bind the

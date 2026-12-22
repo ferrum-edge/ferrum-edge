@@ -1180,6 +1180,7 @@ impl MultiNsFullLoadAcc {
         // Preserve non-namespaced mesh overlay ownership: mesh comes from the
         // K8s overlay re-merge at publication time, not from DB full loads.
         config.mesh = None;
+        config.k8s_mesh_slice_source = None;
         // Canonical ordering so two CP replicas that loaded the same store
         // produce byte-identical snapshots (issue #3727).
         config.sort_gateway_trust_bundles();
@@ -1383,6 +1384,7 @@ async fn load_full_config_multi_with_sequence(
     let mut outcome = if load_namespaces.is_empty() {
         let mut config = previous.clone();
         config.mesh = None;
+        config.k8s_mesh_slice_source = None;
         FullLoadMultiOutcome {
             config,
             rejected_namespaces: Vec::new(),

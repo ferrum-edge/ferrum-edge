@@ -134,6 +134,32 @@ pub(crate) fn collect_rejecting_plugin_config_errors(
     collect_plugin_config_errors(config, false, http_client, pattern_budgets)
 }
 
+/// [`collect_rejecting_plugin_config_errors`] for plugin configs the Kubernetes
+/// translator generated, checked apart from the rest of the configuration: per
+/// route while it translates, and per generated config when the publication gate
+/// looks for the routes behind a rejected namespace.
+///
+/// Those checks run per route object, so they share one construction client for
+/// the life of the process; building it costs milliseconds. Its inputs are
+/// process configuration and do not change. A process whose compression policy
+/// does not parse has no such client: nothing is reported here, and the full
+/// contract ([`collect_rejecting_runtime_config_errors`]) refuses every
+/// namespace with that error.
+pub(crate) fn collect_rejecting_generated_plugin_config_errors(
+    config: &GatewayConfig,
+) -> Vec<RejectedPluginConfig> {
+    static CLIENT: std::sync::OnceLock<crate::plugins::PluginHttpClient> =
+        std::sync::OnceLock::new();
+    let client = match CLIENT.get() {
+        Some(client) => client,
+        None => match crate::config::CompressionAdmissionPolicy::from_process_env() {
+            Ok(policy) => CLIENT.get_or_init(|| validation_http_client(policy)),
+            Err(_) => return Vec::new(),
+        },
+    };
+    collect_rejecting_plugin_config_errors(config, client)
+}
+
 /// The one plugin-construction client a validation sweep uses.
 ///
 /// Backend egress policy is node-local environment configuration. An

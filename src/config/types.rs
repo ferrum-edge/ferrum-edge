@@ -4170,6 +4170,23 @@ pub struct GatewayConfig {
     /// namespace, or sent to a data plane.
     #[serde(skip)]
     pub k8s_granted_references: crate::config_sources::k8s::K8sGrantedReferences,
+    /// What mesh slices carry instead of this configuration's own mesh block
+    /// and VirtualService and Service-attached routes.
+    ///
+    /// A mesh data plane accepts one content per [`Self::mesh_revision`]. While
+    /// Kubernetes has not confirmed a newer revision, changed content cannot be
+    /// sent to it, so the control plane keeps the content it last published
+    /// here and every slice is built from that. The rest of the snapshot stays
+    /// one consistent translation, and data planes that are not part of the
+    /// mesh receive it without waiting.
+    ///
+    /// Only `mesh`, `k8s_mesh_overlay`, `proxies`, `upstreams` and
+    /// `plugin_configs` of the held configuration are used. `None` when slices
+    /// carry the current content, which is always the case outside a control
+    /// plane with the Kubernetes controller. Never filtered to a namespace as
+    /// it is, persisted, or sent to a data plane.
+    #[serde(skip)]
+    pub k8s_mesh_slice_source: Option<Arc<GatewayConfig>>,
     /// Process-local MMDB validation generation ID committed for this candidate
     /// config, if any. Lets rejection / no-op / topology-fence cleanup discard
     /// only *this* candidate's unclaimed handoff without disturbing a newer

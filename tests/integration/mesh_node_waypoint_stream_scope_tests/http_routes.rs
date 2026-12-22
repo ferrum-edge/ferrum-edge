@@ -44,7 +44,7 @@ use super::super::mesh_test_support::{
 const TRUSTED: &str = "spiffe://cluster.local/ns/default/sa/trusted";
 const UNTRUSTED: &str = "spiffe://cluster.local/ns/default/sa/untrusted";
 
-fn virtual_service(name: &str, spec: serde_json::Value) -> K8sObject {
+pub(super) fn virtual_service(name: &str, spec: serde_json::Value) -> K8sObject {
     K8sObject {
         api_version: "networking.istio.io/v1".to_string(),
         kind: "VirtualService".to_string(),
@@ -109,7 +109,7 @@ fn guarded_split_spec() -> serde_json::Value {
 
 /// Translate `objects`, then add the mesh inventory the routes reach and a
 /// destination policy that admits only `TRUSTED` to `app=reviews`.
-fn translated_config(objects: &[K8sObject]) -> GatewayConfig {
+pub(super) fn translated_config(objects: &[K8sObject]) -> GatewayConfig {
     let translated = translate_k8s_objects(
         objects,
         K8sTranslationOptions::new(
@@ -160,7 +160,7 @@ fn translated_config(objects: &[K8sObject]) -> GatewayConfig {
     config
 }
 
-fn node_waypoint_runtime() -> MeshRuntimeConfig {
+pub(super) fn node_waypoint_runtime() -> MeshRuntimeConfig {
     runtime_for_topology(MeshTopology::NodeWaypoint)
 }
 

@@ -38,8 +38,9 @@ use super::{
 // writer; status owned by other controllers must not influence translation or
 // session-persistence projection.
 use super::backend_tls_policy::MAX_POLICY_ANCESTORS;
+use super::route_resource_admission::admit_route_resources;
 use crate::config::db_backend::NamespacedResourceId;
-use crate::config::types::{HashOnCookieConfig, PluginConfig, Proxy};
+use crate::config::types::{HashOnCookieConfig, PluginConfig, Proxy, Upstream};
 
 // Gateway API GAMMA: HTTPRoute / GRPCRoute with `Service` parentRefs (issue
 // #7538). A child module so it reuses this translator's private rule, filter
@@ -386,7 +387,14 @@ pub(super) fn translate(
                     return Ok(true);
                 }
             }
+            let upstreams_before = acc.config.upstreams.len();
             let (proxies, plugins) = http_route_resources(object, acc)?;
+            admit_route_resources(
+                acc,
+                object,
+                &plugins,
+                upstreams_since(acc, upstreams_before),
+            )?;
             upsert_http_route_resources(acc, object, proxies, plugins, &object.kind);
             Ok(true)
         }
@@ -5890,6 +5898,16 @@ struct L4ListenerBinding {
     port: u16,
     hosts: Vec<String>,
     terminate_tls: bool,
+    /// The listeners the route is attached to on `port`.
+    listeners: Vec<GatewayApiListenerKey>,
+}
+
+/// The hosts and listeners of one [`L4ListenerBinding`] while they are
+/// collected.
+#[derive(Default)]
+struct L4ListenerClaims {
+    hosts: Vec<String>,
+    listeners: BTreeSet<GatewayApiListenerKey>,
 }
 
 fn l4_route_listener_bindings_for_namespace(
@@ -5906,7 +5924,7 @@ fn l4_route_listener_bindings_for_namespace(
     // (TCPRoute listen-port arbitration in `route_conflicts`): it opens
     // nothing there.
     let lost_listeners = l4_route_lost_listeners(object, acc);
-    let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
+    let mut bindings: BTreeMap<(u16, bool), L4ListenerClaims> = BTreeMap::new();
     for parent_ref in object
         .spec
         .get("parentRefs")
@@ -5931,19 +5949,23 @@ fn l4_route_listener_bindings_for_namespace(
                 && let Some(port) = policy.port.and_then(|port| u16::try_from(port).ok())
             {
                 let terminate_tls = object.kind == "TLSRoute" && policy.requires_frontend_tls;
-                let hosts = bindings.entry((port, terminate_tls)).or_default();
+                let claims = bindings.entry((port, terminate_tls)).or_default();
+                claims.listeners.insert(key.clone());
                 if object.kind == "TLSRoute" {
                     let listener_hostname = policy.hostname.as_deref().unwrap_or("*");
-                    hosts.extend(route_hostnames.iter().filter_map(|route_hostname| {
-                        intersect_hostnames(route_hostname, listener_hostname)
-                    }));
+                    claims
+                        .hosts
+                        .extend(route_hostnames.iter().filter_map(|route_hostname| {
+                            intersect_hostnames(route_hostname, listener_hostname)
+                        }));
                 }
             }
         }
     }
     bindings
         .into_iter()
-        .filter_map(|((port, terminate_tls), mut hosts)| {
+        .filter_map(|((port, terminate_tls), claims)| {
+            let mut hosts = claims.hosts;
             hosts.sort();
             hosts.dedup();
             if object.kind == "TLSRoute" {
@@ -5961,6 +5983,7 @@ fn l4_route_listener_bindings_for_namespace(
                 port,
                 hosts,
                 terminate_tls,
+                listeners: claims.listeners.into_iter().collect(),
             })
         })
         .collect()
@@ -7357,16 +7380,14 @@ pub(crate) fn parse_gateway_api_duration_ms(value: &str) -> Option<u64> {
 /// punch a hole in the proxy boundary; the route is refused rather than
 /// silently dropping that one entry.
 ///
-/// Request-side `set` / `add` refuse the gateway-owned `x-consumer-*` consumer
-/// assertion namespace ([`crate::proxy::headers::is_consumer_assertion_header`],
-/// which also treats `_` as `-`). `mesh_route_dispatch` refuses the same
-/// destination when it is constructed, so admitting it here would emit a
-/// plugin config that fails the whole plugin-cache build instead of refusing
-/// this one route. `remove` stays allowed: the client value is already gone.
-/// The router's `x-path-param-*` route-capture namespace
-/// ([`crate::proxy::headers::is_path_param_assertion_header`], same folding)
-/// is refused for the same reason: `mesh_route_dispatch` refuses it at
-/// construction too.
+/// Request-side entries refuse the header names the gateway owns, with `_`
+/// treated as `-`: `set` / `add` of the `x-consumer-*` consumer assertion
+/// namespace and of the router's `x-path-param-*` route-capture namespace, and
+/// `set` / `add` / `remove` of the `x-ferrum-hops` hop count. The generated
+/// `mesh_route_dispatch` plugin refuses the same names when it is constructed,
+/// so both use one classification (see
+/// [`ensure_not_gateway_owned_request_header`]). `remove` of an assertion name
+/// stays allowed: the client value is already gone.
 ///
 /// Response-side `set` / `add` / `remove` also refuse the gRPC terminal status
 /// fields ([`GRPC_TERMINAL_STATUS_FIELDS`]). In a Trailers-Only response —
@@ -7424,24 +7445,15 @@ fn ensure_header_modifier_filter(
                     ),
                 ));
             }
-            if !response_side && crate::proxy::headers::is_consumer_assertion_header(name) {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{where_}.name {UNSUPPORTED_SHAPE_MARKER}: the `x-consumer-*` request-header namespace is gateway-owned consumer assertion metadata and cannot be set by a route filter"
-                    ),
-                ));
-            }
-            if !response_side && crate::proxy::headers::is_path_param_assertion_header(name) {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{where_}.name {UNSUPPORTED_SHAPE_MARKER}: the `x-path-param-*` request-header namespace carries the router's path captures and cannot be set by a route filter"
-                    ),
-                ));
-            }
             if response_side {
                 ensure_not_grpc_terminal_status_field(object, &format!("{where_}.name"), name)?;
+            } else {
+                ensure_not_gateway_owned_request_header(
+                    object,
+                    &format!("{where_}.name"),
+                    name,
+                    false,
+                )?;
             }
         }
     }
@@ -7465,9 +7477,45 @@ fn ensure_header_modifier_filter(
         ensure_valid_header_name(object, &where_, name)?;
         if response_side {
             ensure_not_grpc_terminal_status_field(object, &where_, name)?;
+        } else {
+            ensure_not_gateway_owned_request_header(object, &where_, name, true)?;
         }
     }
     Ok(())
+}
+
+/// Refuse a request-side header filter entry that names a header the gateway
+/// owns. The classification is the generated `mesh_route_dispatch` plugin's
+/// own ([`gateway_owned_request_transform_header`]), so the two cannot
+/// disagree about which names a route may use.
+///
+/// [`gateway_owned_request_transform_header`]: crate::plugins::mesh_route_dispatch::gateway_owned_request_transform_header
+fn ensure_not_gateway_owned_request_header(
+    object: &K8sObject,
+    where_: &str,
+    name: &str,
+    removes: bool,
+) -> Result<(), K8sTranslateError> {
+    use crate::plugins::mesh_route_dispatch::{
+        GatewayOwnedRequestHeader, gateway_owned_request_transform_header,
+    };
+
+    let reason = match gateway_owned_request_transform_header(name, removes) {
+        None => return Ok(()),
+        Some(GatewayOwnedRequestHeader::ProxyHops) => {
+            "the `x-ferrum-hops` request header is the gateway-owned proxy hop count and cannot be set or removed by a route filter"
+        }
+        Some(GatewayOwnedRequestHeader::ConsumerAssertion) => {
+            "the `x-consumer-*` request-header namespace is gateway-owned consumer assertion metadata and cannot be set by a route filter"
+        }
+        Some(GatewayOwnedRequestHeader::PathParameter) => {
+            "the `x-path-param-*` request-header namespace carries the router's path captures and cannot be set by a route filter"
+        }
+    };
+    Err(invalid_resource(
+        object,
+        format!("{where_} {UNSUPPORTED_SHAPE_MARKER}: {reason}"),
+    ))
 }
 
 /// gRPC terminal status fields a response-side route filter may not touch.
@@ -7737,13 +7785,14 @@ fn ensure_path_modifier(
     Ok(())
 }
 
-/// Reject a rewrite or redirect replacement Ferrum cannot emit verbatim. For
-/// `URLRewrite` the dispatch plugin applies the same absolute/canonical/CRLF
-/// rules at construction, so catching them here turns a plugin-build failure
-/// into a route-scoped `Accepted=False` with a field-specific message. For
-/// `RequestRedirect` this is the only gate: a relative or dot-segment
-/// replacement would otherwise compose a corrupted `Location` (or a `400` on
-/// every matching request).
+/// Reject a rewrite or redirect replacement Ferrum cannot emit verbatim.
+///
+/// The checks are the generated `mesh_route_dispatch` plugin's own operand
+/// checks, so catching a bad value here turns a plugin-build failure into a
+/// route-scoped `Accepted=False` with a field-specific message. Both filters
+/// need an absolute, canonical path without a query or fragment. A
+/// `RequestRedirect` replacement also becomes the `Location` header value, so
+/// it may carry printable ASCII only.
 fn ensure_rewrite_replacement_path(
     object: &K8sObject,
     location: &str,
@@ -7751,22 +7800,21 @@ fn ensure_rewrite_replacement_path(
     field: &str,
     replacement: &str,
 ) -> Result<(), K8sTranslateError> {
-    let payload = modifier.payload();
-    if !replacement.starts_with('/')
-        || replacement.contains(['?', '#'])
-        || replacement.contains(['\r', '\n'])
-    {
+    use crate::plugins::mesh_route_dispatch::{
+        redirect_uri_operand_error, rewrite_uri_operand_error,
+    };
+
+    let reason = rewrite_uri_operand_error(replacement).or_else(|| match modifier {
+        PathModifierFilter::UrlRewrite => None,
+        PathModifierFilter::RequestRedirect => {
+            redirect_uri_operand_error(replacement, field == "replacePrefixMatch")
+        }
+    });
+    if let Some(reason) = reason {
+        let payload = modifier.payload();
         return Err(invalid_resource(
             object,
-            format!(
-                "{location}.{payload}.path.{field} must be an absolute path without a query or fragment"
-            ),
-        ));
-    }
-    if let Some(reason) = crate::policy_path::non_canonical_policy_path_reason(replacement) {
-        return Err(invalid_resource(
-            object,
-            format!("{location}.{payload}.path.{field} is not canonical: {reason}"),
+            format!("{location}.{payload}.path.{field} {reason}"),
         ));
     }
     Ok(())
@@ -9436,6 +9484,11 @@ pub(super) fn backend_ref_not_permitted_fault() -> Value {
     backend_ref_fault_value_with_percentage(BackendRefFaultReason::RefNotPermitted, 100.0)
 }
 
+/// The action of a rule whose route no Gateway listener admits any more.
+pub(super) fn route_not_admitted_fault() -> Value {
+    refused_request_fault("Gateway API route is not admitted by the Gateway", 100.0)
+}
+
 fn backend_ref_fault_value_with_percentage(
     reason: BackendRefFaultReason,
     percentage: f64,
@@ -9460,11 +9513,15 @@ fn backend_ref_fault_value_with_percentage(
             "Gateway API BackendTLSPolicy for backend Service is invalid or conflicting"
         }
     };
+    refused_request_fault(body, percentage)
+}
+
+fn refused_request_fault(error: &str, percentage: f64) -> Value {
     serde_json::json!({
         "abort": {
             "status_code": 500,
             "percentage": percentage,
-            "body": serde_json::json!({"error": body}).to_string(),
+            "body": serde_json::json!({"error": error}).to_string(),
         }
     })
 }
@@ -9953,6 +10010,7 @@ fn l4_route_proxies(
     } else {
         route_materialization_namespaces(object, acc)
     };
+    let upstreams_before = acc.config.upstreams.len();
     let mut proxies = Vec::new();
     for config_namespace in &config_namespaces {
         if !scheme.is_udp()
@@ -9973,7 +10031,13 @@ fn l4_route_proxies(
             namespace_suffix.as_deref(),
         )?);
     }
+    admit_route_resources(acc, object, &[], upstreams_since(acc, upstreams_before))?;
     Ok(proxies)
+}
+
+/// The upstreams added to the translation since it held `count` of them.
+fn upstreams_since(acc: &K8sAccumulator, count: usize) -> &[Upstream] {
+    acc.config.upstreams.get(count..).unwrap_or_default()
 }
 
 fn l4_route_proxies_for_namespace(
@@ -9991,19 +10055,7 @@ fn l4_route_proxies_for_namespace(
     // `TCPRoute`/`TLSRoute` keep the shared binding resolver, which is where
     // TLS SNI is bounded by the listener hostname.
     let (materialized_listener_bindings, materialized_parent_refs) = if scheme.is_udp() {
-        let (ports, parent_refs) =
-            udp_route_surviving_materialization(object, acc, config_namespace);
-        (
-            ports
-                .into_iter()
-                .map(|port| L4ListenerBinding {
-                    port,
-                    hosts: Vec::new(),
-                    terminate_tls: false,
-                })
-                .collect::<Vec<L4ListenerBinding>>(),
-            parent_refs,
-        )
+        udp_route_surviving_materialization(object, acc, config_namespace)
     } else if object.kind == "TLSRoute" {
         tls_route_surviving_materialization(object, acc, config_namespace)
     } else {
@@ -10103,6 +10155,7 @@ fn l4_route_proxies_for_namespace(
                 port: resolved.fallback_listen_port,
                 hosts: fallback_hosts.clone(),
                 terminate_tls: false,
+                listeners: Vec::new(),
             }]
         } else {
             materialized_listener_bindings.clone()
@@ -10201,6 +10254,8 @@ fn l4_route_proxies_for_namespace(
                 );
                 continue;
             }
+            acc.stream_routes
+                .record(config_namespace, &id, object, &binding.listeners);
             proxies.push({
                 let mut proxy = proxy_for_route(RouteProxySpec {
                     id,
@@ -10346,7 +10401,7 @@ fn udp_route_materialization_namespaces(object: &K8sObject, acc: &K8sAccumulator
     namespaces
 }
 
-/// UDP listener ports and parentRefs in `config_namespace` that survive
+/// UDP listener bindings and parentRefs in `config_namespace` that survive
 /// listen-port conflict loss.
 ///
 /// ParentRefs that retain at least one surviving listener are recorded as
@@ -10357,18 +10412,31 @@ fn udp_route_surviving_materialization(
     object: &K8sObject,
     acc: &K8sAccumulator,
     config_namespace: &str,
-) -> (Vec<u16>, Vec<String>) {
-    let claims: Vec<UdpListenerClaim> = udp_route_surviving_listener_claims(object, acc)
+) -> (Vec<L4ListenerBinding>, Vec<String>) {
+    let claims = udp_route_surviving_listener_claims(object, acc)
         .into_iter()
-        .filter(|claim| claim.serving_namespace == config_namespace)
-        .collect();
-    let mut ports: Vec<u16> = claims.iter().map(|claim| claim.port).collect();
-    let mut parent_refs: Vec<String> = claims.into_iter().map(|claim| claim.parent_ref).collect();
-    ports.sort();
-    ports.dedup();
+        .filter(|claim| claim.serving_namespace == config_namespace);
+    let mut listeners_by_port: BTreeMap<u16, BTreeSet<GatewayApiListenerKey>> = BTreeMap::new();
+    let mut parent_refs = Vec::new();
+    for claim in claims {
+        listeners_by_port
+            .entry(claim.port)
+            .or_default()
+            .insert(claim.listener);
+        parent_refs.push(claim.parent_ref);
+    }
     parent_refs.sort();
     parent_refs.dedup();
-    (ports, parent_refs)
+    let listen_bindings = listeners_by_port
+        .into_iter()
+        .map(|(port, listeners)| L4ListenerBinding {
+            port,
+            hosts: Vec::new(),
+            terminate_tls: false,
+            listeners: listeners.into_iter().collect(),
+        })
+        .collect();
+    (listen_bindings, parent_refs)
 }
 
 fn tls_route_surviving_listener_claims(
@@ -10413,18 +10481,20 @@ fn tls_route_surviving_materialization(
         .into_iter()
         .filter(|claim| claim.serving_namespace == config_namespace)
         .collect();
-    let mut bindings: BTreeMap<(u16, bool), Vec<String>> = BTreeMap::new();
+    let mut bindings: BTreeMap<(u16, bool), L4ListenerClaims> = BTreeMap::new();
     let mut parent_refs = Vec::new();
     for claim in claims {
-        bindings
+        let binding = bindings
             .entry((claim.port, claim.terminate_tls))
-            .or_default()
-            .push(claim.hostname);
+            .or_default();
+        binding.hosts.push(claim.hostname);
+        binding.listeners.insert(claim.listener);
         parent_refs.push(claim.parent_ref);
     }
     let listen_bindings = bindings
         .into_iter()
-        .filter_map(|((port, terminate_tls), mut hosts)| {
+        .filter_map(|((port, terminate_tls), claims)| {
+            let mut hosts = claims.hosts;
             hosts.sort();
             hosts.dedup();
             if hosts.is_empty() {
@@ -10437,6 +10507,7 @@ fn tls_route_surviving_materialization(
                 port,
                 hosts,
                 terminate_tls,
+                listeners: claims.listeners.into_iter().collect(),
             })
         })
         .collect();

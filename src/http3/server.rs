@@ -23982,6 +23982,7 @@ mod build_h3_backend_headers_tests {
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
             k8s_granted_references: Default::default(),
+            k8s_mesh_slice_source: None,
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),

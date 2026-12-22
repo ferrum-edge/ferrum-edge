@@ -995,6 +995,7 @@ impl CpGrpcServer {
             node_waypoint_udp_destination_routes,
             k8s_mesh_overlay,
             k8s_granted_references: _,
+            k8s_mesh_slice_source: _,
             validated_country_mmdb_generation: _,
             plugin_configs_before_local_injection: _,
         } = config;
@@ -1061,6 +1062,10 @@ impl CpGrpcServer {
             k8s_mesh_overlay: k8s_mesh_overlay.clone(),
             // The grants of every namespace stay on the control plane.
             k8s_granted_references: Default::default(),
+            // ConfigSync sends the snapshot's own content. A mesh subscriber's
+            // view takes the slice content over before it is filtered; see
+            // `filter_config_to_mesh_request_for_scope_and_bearer`.
+            k8s_mesh_slice_source: None,
             // Process-local MMDB handoff bookkeeping never leaves this node.
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
@@ -1175,16 +1180,25 @@ impl CpGrpcServer {
         bearer_namespaces: Option<&HashSet<String>>,
     ) -> GatewayConfig {
         let mut filtered = Self::clone_non_mesh_config_for_namespace(config, &request.namespace);
+        // A slice carries the content its revision was published with, which can
+        // be older than the rest of this snapshot.
+        let slice_source = match config.k8s_mesh_slice_source.as_deref() {
+            Some(published) => {
+                Self::take_over_slice_source(&mut filtered, published, &request.namespace);
+                published
+            }
+            None => config,
+        };
         if request.service_waypoint_http_routes {
             Self::retain_service_waypoint_route_resources(
-                config,
+                slice_source,
                 &mut filtered,
                 request,
                 Some(scope),
             );
         } else if request.sidecar_http_routes || request.node_waypoint_capture_scoping {
             Self::retain_cross_namespace_gamma_producer_route_resources(
-                config,
+                slice_source,
                 &mut filtered,
                 request,
                 Some(scope),
@@ -1209,6 +1223,54 @@ impl CpGrpcServer {
         }
         Self::apply_trust_projection(&mut filtered, &projection);
         filtered
+    }
+
+    /// Replace everything `filtered` holds that a slice is built from with the
+    /// content of `published` for `namespace`
+    /// ([`GatewayConfig::k8s_mesh_slice_source`]). `filtered` still has the
+    /// whole mesh block at this point; the caller filters it afterwards.
+    fn take_over_slice_source(
+        filtered: &mut GatewayConfig,
+        published: &GatewayConfig,
+        namespace: &str,
+    ) {
+        use crate::modes::mesh::slice::{is_slice_route_proxy_id, is_slice_route_upstream_id};
+
+        filtered.mesh = published.mesh.clone();
+        filtered.k8s_mesh_overlay = published.k8s_mesh_overlay.clone();
+        filtered
+            .proxies
+            .retain(|proxy| !is_slice_route_proxy_id(&proxy.id));
+        filtered.proxies.extend(
+            published
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.namespace == namespace)
+                .cloned(),
+        );
+        filtered
+            .upstreams
+            .retain(|upstream| !is_slice_route_upstream_id(&upstream.id));
+        filtered.upstreams.extend(
+            published
+                .upstreams
+                .iter()
+                .filter(|upstream| upstream.namespace == namespace)
+                .cloned(),
+        );
+        filtered.plugin_configs.retain(|plugin| {
+            !plugin
+                .proxy_id
+                .as_deref()
+                .is_some_and(is_slice_route_proxy_id)
+        });
+        filtered.plugin_configs.extend(
+            published
+                .plugin_configs
+                .iter()
+                .filter(|plugin| plugin.namespace == namespace)
+                .cloned(),
+        );
     }
 
     /// Keep the translator-owned VirtualService HTTP route resources a
