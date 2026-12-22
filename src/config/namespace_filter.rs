@@ -169,6 +169,9 @@ pub fn retain_namespace(
         // however carry the pre-overlay mesh layer, so it moves with `mesh`
         // rather than independently of it.
         k8s_mesh_overlay,
+        // Describes a whole Kubernetes translation, other namespaces' grants
+        // included, and only the control plane's publication gate reads it.
+        k8s_granted_references: _,
         // Process-local MMDB validation generation ID (`#[serde(skip)]`); not
         // tenant data. Preserve it across namespace projection so rejection
         // cleanup can still release this exact candidate's handoff.
@@ -257,6 +260,7 @@ pub fn retain_namespace(
         node_waypoint_udp_steer_destinations,
         node_waypoint_udp_destination_routes,
         k8s_mesh_overlay,
+        k8s_granted_references: Default::default(),
         validated_country_mmdb_generation,
         plugin_configs_before_local_injection: None,
     };

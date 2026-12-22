@@ -542,6 +542,21 @@ pub(crate) fn pooled_credential_not_after(
     credential_not_after
 }
 
+/// The SPIFFE ID in the leaf certificate a mesh peer presented (issue #8094).
+///
+/// Call only on the peer chain of a completed mesh handshake: the SPIFFE
+/// verifier has then already checked the chain, the trust domain, and any
+/// pinned identity, so this value is proven, not claimed. Runs once per
+/// connection; the shared string lives on the connection's
+/// [`MeshTransportGate`], so requests copy it without allocating.
+pub(crate) fn verified_peer_spiffe_id(
+    peer_chain: Option<&[rustls::pki_types::CertificateDer<'_>]>,
+) -> Option<Arc<str>> {
+    let leaf = peer_chain?.first()?;
+    let id = crate::identity::spiffe::extract_spiffe_id_from_cert(leaf.as_ref()).ok()?;
+    Some(Arc::from(id.as_str()))
+}
+
 /// `notAfter` of a DER leaf as wall-clock Unix seconds, `0` when the leaf
 /// cannot be parsed (so a credential whose expiry cannot be read is never
 /// pooled) and when it predates the epoch.
@@ -2962,6 +2977,14 @@ impl H2ConnectTunnel {
     pub fn peer_advertises_inner_reuse(&self) -> bool {
         self.reuse_advertised
     }
+
+    /// The SPIFFE ID the peer proved in the handshake of the HTTP/2 connection
+    /// this tunnel rides (issue #8094). `None` when that connection has no
+    /// verified peer certificate (a Unix h2c carrier).
+    #[inline]
+    pub fn verified_peer_spiffe_id(&self) -> Option<&Arc<str>> {
+        self.gate.verified_peer_spiffe_id()
+    }
 }
 
 impl AsyncRead for H2ConnectTunnel {
@@ -3304,12 +3327,14 @@ pub(crate) async fn dial_h2_connect_sender(
             // The verified peer leaf's `notAfter`, folded with the gateway's
             // own and the peer chain's CRLs: past it the pools never hand this
             // connection out again.
+            let peer_certs = tls_stream.get_ref().1.peer_certificates();
             let credential_not_after = pooled_credential_not_after(
-                tls_stream.get_ref().1.peer_certificates(),
+                peer_certs,
                 gateway_not_after,
                 &crl_index,
                 dial_started_unix_secs,
             );
+            let peer_spiffe_id = verified_peer_spiffe_id(peer_certs);
 
             let (stream_window_size, connection_window_size) = h2_window_sizes(pool_config);
             let mut builder = h2::client::Builder::new();
@@ -3360,7 +3385,7 @@ pub(crate) async fn dial_h2_connect_sender(
             // BEFORE the driver is spawned and before the sender can be pooled
             // or served, so an old-generation connection can neither escape
             // retirement nor repopulate the pool.
-            let gate = MeshTransportGate::new();
+            let gate = MeshTransportGate::with_verified_peer(peer_spiffe_id);
             if pool_config.enable_http2
                 && let Some(ping_pong) = connection.ping_pong()
             {
@@ -4596,6 +4621,27 @@ pub fn target_expected_peer_spiffe(
                 message: e.to_string(),
             }),
     }
+}
+
+/// The destination principal to report for a mesh target that declares none:
+/// the peer verified on the connection that carried the traffic (issue #8094).
+///
+/// Cross-cluster targets drop `mesh.spiffe_id` because the remote east-west
+/// gateway picks the workload behind its SNI passthrough, so only the finished
+/// handshake knows which one answered. `None` for a target that names its
+/// destination (`mesh.spiffe_id`, stamped from the target itself) or its relay
+/// ([`HBONE_PEER_SPIFFE_ID_TAG`]): a relay's identity is not the destination's.
+/// Observability only; nothing may authorize on it.
+pub(crate) fn undeclared_destination_principal(
+    target: &UpstreamTarget,
+    verified_peer: Option<&Arc<str>>,
+) -> Option<Arc<str>> {
+    if target.tags.contains_key(MESH_SPIFFE_ID_TAG)
+        || target.tags.contains_key(HBONE_PEER_SPIFFE_ID_TAG)
+    {
+        return None;
+    }
+    verified_peer.cloned()
 }
 
 /// Whether an HBONE target is a CROSS-CLUSTER east-west target (carries the

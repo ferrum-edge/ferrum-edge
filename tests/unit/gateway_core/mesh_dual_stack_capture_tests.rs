@@ -1,8 +1,9 @@
 //! Dual-stack Sidecar TCP capture contracts (issues #4271 and #4276).
 //!
 //! Sidecar capture is netfilter REDIRECT, and the injector emits the redirect
-//! rules PER ADDRESS FAMILY against the SAME ports. Three properties make that
-//! model safe, and each is a silent black hole or a hairpin loop if lost:
+//! rules PER ADDRESS FAMILY against the SAME ports. Four properties make that
+//! model safe, and each is a silent black hole, a hairpin loop or an uncaptured
+//! port if lost:
 //!
 //! * the listener plan covers every family whose rules exist, or a captured
 //!   connection lands on a port with no listener and is refused;
@@ -11,7 +12,9 @@
 //!   disambiguation plus pre-handshake `portLevelMtls` selection are lost;
 //! * the outbound chain returns locally destined traffic BEFORE any REDIRECT,
 //!   or every intra-pod `127.0.0.1` connection is hairpinned into the mesh
-//!   outbound proxy.
+//!   outbound proxy;
+//! * a sidecar port left out of inbound capture is left out only in the address
+//!   families the sidecar owns that port in.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
@@ -524,4 +527,149 @@ fn host_netns_tcp_outbound_chain_omits_the_local_return() {
             .any(|cmd| cmd.contains("--dst-type LOCAL -j RETURN")),
         "host-netns rendering must not emit the pod-netns LOCAL RETURN: {plan:#?}"
     );
+}
+
+#[test]
+fn sidecar_port_exclusions_stay_in_their_own_address_family() {
+    let mut config = iptables_config();
+    config.udp_capture_enabled = true;
+    config.exclude_inbound_tcp_ports_v4 = vec![9000];
+    config.exclude_inbound_tcp_ports_v6 = vec![9001];
+
+    let plan = IptablesPlan::for_config(&config).unwrap();
+    for (commands, own, other) in [
+        (&plan.v4_commands, 9000, 9001),
+        (&plan.v6_commands, 9001, 9000),
+    ] {
+        let position = |needle: &str| commands.iter().position(|cmd| cmd.contains(needle));
+        let exclusion = position(&format!(
+            "FERRUM_MESH_INBOUND -p tcp --dport {own} -j RETURN"
+        ))
+        .unwrap_or_else(|| panic!("no exclusion for {own}: {commands:#?}"));
+        let redirect = position("FERRUM_MESH_INBOUND -p tcp -j REDIRECT --to-ports 15006")
+            .unwrap_or_else(|| panic!("no inbound redirect: {commands:#?}"));
+        assert!(exclusion < redirect, "{commands:#?}");
+        assert_eq!(
+            position(&format!("--dport {other} ")),
+            None,
+            "{commands:#?}"
+        );
+        assert_eq!(
+            position(&format!("-p udp --dport {own} ")),
+            None,
+            "the exclusion is TCP-only: {commands:#?}"
+        );
+    }
+}
+
+/// An `AF_INET6` wildcard listener that leaves the IPv4 half of its port free,
+/// or `None` where the host has no IPv6.
+#[cfg(target_os = "linux")]
+fn ipv6_only_wildcard_listener(port: u16) -> std::io::Result<Option<socket2::Socket>> {
+    let bind = || -> std::io::Result<socket2::Socket> {
+        let socket = socket2::Socket::new(
+            socket2::Domain::IPV6,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )?;
+        socket.set_only_v6(true)?;
+        socket.bind(&SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port).into())?;
+        socket.listen(1)?;
+        Ok(socket)
+    };
+    match bind() {
+        Ok(socket) => Ok(Some(socket)),
+        Err(err) if is_ipv6_unavailable_io_error(&err) => {
+            eprintln!("skipping: this host has no IPv6 ({err})");
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn bound_port(socket: &socket2::Socket) -> u16 {
+    socket
+        .local_addr()
+        .expect("local address")
+        .as_socket()
+        .expect("IP socket")
+        .port()
+}
+
+#[cfg(target_os = "linux")]
+fn assert_address_in_use(error: &anyhow::Error) {
+    assert_eq!(
+        error
+            .downcast_ref::<std::io::Error>()
+            .map(std::io::Error::kind),
+        Some(std::io::ErrorKind::AddrInUse),
+        "{error:#}"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn a_sidecar_admin_wildcard_bind_owns_the_port_in_both_families() {
+    use ferrum_edge::modes::mesh::{MeshTopology, bind_mesh_admin_listener};
+
+    let Some(probe) = ipv6_only_wildcard_listener(0).expect("probe IPv6 support") else {
+        return;
+    };
+    drop(probe);
+
+    let wildcard = |port| SocketAddr::new(IpAddr::V6(Ipv6Addr::UNSPECIFIED), port);
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let listener = bind_mesh_admin_listener(wildcard(0), MeshTopology::Sidecar, started_tx)
+        .await
+        .expect("dual-stack admin bind");
+    started_rx.await.expect("the bind signals readiness");
+    assert!(
+        !socket2::SockRef::from(&listener)
+            .only_v6()
+            .expect("read IPV6_V6ONLY"),
+        "the bind must not inherit net.ipv6.bindv6only"
+    );
+
+    // Neither half of the port can be taken by another socket.
+    let port = listener.local_addr().expect("local address").port();
+    for error in [
+        std::net::TcpListener::bind((Ipv4Addr::UNSPECIFIED, port))
+            .expect_err("the IPv4 half is owned"),
+        ipv6_only_wildcard_listener(port).expect_err("the IPv6 half is owned"),
+    ] {
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse, "{error}");
+    }
+    drop(listener);
+
+    // A port already held in one family is a conflict, not a one-family bind.
+    let holder = ipv6_only_wildcard_listener(0)
+        .expect("bind the IPv6 half")
+        .expect("IPv6 is available");
+    let (started_tx, started_rx) = tokio::sync::oneshot::channel();
+    let error = bind_mesh_admin_listener(
+        wildcard(bound_port(&holder)),
+        MeshTopology::Sidecar,
+        started_tx,
+    )
+    .await
+    .expect_err("the IPv6 half is taken");
+    assert_address_in_use(&error);
+    started_rx
+        .await
+        .expect_err("a failed bind must not signal readiness");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn the_app_probe_listener_never_settles_for_one_address_family() {
+    use ferrum_edge::modes::mesh::app_probe::bind_app_probe_listener;
+
+    // Inbound capture excludes the probe port in both families, so with the
+    // IPv6 half taken an IPv4-only listener would leave that half unowned.
+    let Some(holder) = ipv6_only_wildcard_listener(0).expect("bind the IPv6 half") else {
+        return;
+    };
+    let error = bind_app_probe_listener(bound_port(&holder)).expect_err("the IPv6 half is taken");
+    assert_address_in_use(&error);
 }
