@@ -4975,7 +4975,7 @@ fn virtual_service_l4_upstream_id(
     block_index: usize,
 ) -> String {
     // Two different `(namespace, name)` pairs must never derive one id.
-    // `exportTo` copies the projected upstream into the CONSUMER namespace, so
+    // A named gateway copies the upstream into the GATEWAY's namespace, so
     // a collision there lets one tenant's VirtualService silently REPLACE
     // another tenant's L4 destination. `resource_id`'s `-` join is lossy in
     // exactly that way: namespace `team-a` + name `db` and namespace `team` +
@@ -5241,12 +5241,24 @@ fn expand_istio_sni_hosts(
     Ok(expanded)
 }
 
-fn l4_export_namespaces(
-    object: &K8sObject,
-    acc: &K8sAccumulator,
-) -> Result<(BTreeSet<String>, bool), K8sTranslateError> {
+/// The namespaces `spec.exportTo` makes a VirtualService's L4 routes visible in.
+enum L4Visibility {
+    Public,
+    Namespaces(BTreeSet<String>),
+}
+
+impl L4Visibility {
+    fn includes(&self, namespace: &str) -> bool {
+        match self {
+            Self::Public => true,
+            Self::Namespaces(namespaces) => namespaces.contains(namespace),
+        }
+    }
+}
+
+fn l4_visibility(object: &K8sObject) -> Result<L4Visibility, K8sTranslateError> {
     let Some(value) = object.spec.get("exportTo") else {
-        return Ok((acc.known_namespaces.iter().cloned().collect(), true));
+        return Ok(L4Visibility::Public);
     };
     let Some(entries) = value.as_array() else {
         return Err(invalid_resource(
@@ -5257,7 +5269,7 @@ fn l4_export_namespaces(
     // Istio treats an omitted/empty exportTo as public. Keep that distinction
     // from the mesh model's native empty-list convention at this boundary.
     if entries.is_empty() {
-        return Ok((acc.known_namespaces.iter().cloned().collect(), true));
+        return Ok(L4Visibility::Public);
     }
     if entries.len() > crate::proxy::stream_match::MAX_STREAM_MATCH_GATEWAYS {
         return Err(invalid_resource(
@@ -5278,10 +5290,7 @@ fn l4_export_namespaces(
             ));
         };
         match namespace {
-            "*" => {
-                public = true;
-                namespaces.extend(acc.known_namespaces.iter().cloned());
-            }
+            "*" => public = true,
             "." => {
                 namespaces.insert(object.metadata.namespace.clone());
             }
@@ -5296,66 +5305,75 @@ fn l4_export_namespaces(
             }
         }
     }
-    Ok((namespaces, public))
+    Ok(if public {
+        L4Visibility::Public
+    } else {
+        L4Visibility::Namespaces(namespaces)
+    })
+}
+
+/// The namespaces one L4 route is projected into: the VirtualService's own
+/// namespace for the `mesh` gateway, and the namespace of each named gateway.
+/// `visibility` narrows that set and never adds to it.
+///
+/// A route listener takes a port on every data plane that carries it. Only
+/// data planes in the VirtualService's own namespace, and the gateways it
+/// names, may be asked for one.
+fn l4_target_namespaces(
+    own_namespace: &str,
+    gateways: &[String],
+    visibility: &L4Visibility,
+) -> BTreeSet<String> {
+    gateways
+        .iter()
+        .filter_map(|gateway| {
+            if gateway == crate::proxy::stream_match::MESH_GATEWAY_TOKEN {
+                Some(own_namespace)
+            } else {
+                gateway.split_once('/').map(|(namespace, _)| namespace)
+            }
+        })
+        .filter(|namespace| visibility.includes(namespace))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Upper bound on how many L4 stream-proxy *candidates* one VirtualService may
-/// materialize from its `tcp[]` / `tls[]` routes **before** `exportTo`
-/// namespace projection.
+/// materialize from its `tcp[]` / `tls[]` routes **before** namespace
+/// projection.
 ///
-/// This is the CRD-controlled fan-out: a hostile VirtualService author governs
-/// how many match ports / TLS matches a single resource expands into. The
-/// namespace count that projection later multiplies by is environmental
-/// (omitted/empty/`*` `exportTo` resolves to `known_namespaces`) rather than
-/// attacker-set. Kept at 64 as a conservative per-VS candidate ceiling,
-/// independently tunable from
-/// [`crate::proxy::stream_match::MAX_STREAM_MATCH_ARMS`] (per-proxy arm
-/// criteria) and from [`MAX_PROJECTED_L4_PROXIES`] (post-projection product).
+/// This bounds how many match ports / TLS matches a single resource expands
+/// into. Kept at 64 as a conservative per-VS candidate ceiling, independently
+/// tunable from [`crate::proxy::stream_match::MAX_STREAM_MATCH_ARMS`] (per-proxy
+/// arm criteria) and from [`MAX_PROJECTED_L4_PROXIES`] (after projection).
 pub const MAX_L4_CANDIDATE_PROXIES: usize = 64;
 
 /// Upper bound on how many stream proxies one VirtualService may materialize
-/// after L4 `exportTo` namespace projection (`candidates × export namespaces`).
+/// after namespace projection.
 ///
-/// Public or wildcard visibility expands each L4 candidate across every known
-/// export namespace. That namespace factor is environmental — omitted or empty
-/// `exportTo` (Istio's default) resolves to `known_namespaces`, which grows
-/// with every watched namespaced object — not a quantity a single CRD author
-/// directly sets. Without a product backstop, translation still owes
-/// O(candidates × namespaces) clones through validation and reload. 1024 is a
-/// conservative cluster-scale ceiling that still admits large but realistic
-/// multi-namespace meshes for ordinary single-route VirtualServices while
-/// remaining independently tunable from [`MAX_L4_CANDIDATE_PROXIES`].
+/// Each candidate is projected into the VirtualService's own namespace and into
+/// the namespace of every gateway it names, so the total follows from the
+/// resource alone and does not grow with the cluster. A route may name up to
+/// [`crate::proxy::stream_match::MAX_STREAM_MATCH_GATEWAYS`] (64) gateways, each
+/// in another namespace, so both limits together would still allow 4096
+/// proxies. 1024 admits a VirtualService with every candidate served by 16
+/// gateway namespaces, or 16 candidates served by 64.
 pub const MAX_PROJECTED_L4_PROXIES: usize = 1024;
 
 /// Project each L4 candidate (a stream proxy and the one match arm it was
-/// built from) into every namespace the VirtualService is visible to.
+/// built from) into the namespaces of [`l4_target_namespaces`].
 fn project_l4_proxy_visibility(
     object: &K8sObject,
-    acc: &K8sAccumulator,
+    acc: &mut K8sAccumulator,
     proxies: Vec<(Proxy, crate::proxy::stream_match::StreamMatchArm)>,
     upstream_templates: Vec<crate::config::types::Upstream>,
 ) -> Result<(Vec<Proxy>, Vec<crate::config::types::Upstream>), K8sTranslateError> {
-    let (mut export_namespaces, public) = l4_export_namespaces(object, acc)?;
-    if public {
-        export_namespaces.insert(object.metadata.namespace.clone());
-        // A public VirtualService must reach a named gateway even when no
-        // other watched object happened to make that gateway namespace part of
-        // `known_namespaces` yet.
-        for gateway in proxies
-            .iter()
-            .flat_map(|(_, arm)| arm.gateways.iter())
-            .filter(|gateway| gateway.as_str() != crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
-        {
-            if let Some((namespace, _)) = gateway.split_once('/') {
-                export_namespaces.insert(namespace.to_string());
-            }
-        }
-    }
+    let own_namespace = object.metadata.namespace.as_str();
+    let visibility = l4_visibility(object)?;
 
-    // Bound the CRD-controlled candidate fan-out before multiplying by the
-    // environmental namespace set. `virtual_service_l4_candidate_count` already
-    // enforces the same ceiling pre-materialization; this is the projection-
-    // site fail-closed backstop on `proxies.len()`.
+    // `virtual_service_l4_candidate_count` already enforces the same ceiling
+    // pre-materialization; this is the projection-site fail-closed backstop on
+    // `proxies.len()`.
     if proxies.len() > MAX_L4_CANDIDATE_PROXIES {
         return Err(invalid_resource(
             object,
@@ -5366,10 +5384,11 @@ fn project_l4_proxy_visibility(
         ));
     }
 
-    let projected_proxy_count = proxies
-        .len()
-        .checked_mul(export_namespaces.len())
-        .ok_or_else(|| invalid_resource(object, "VirtualService L4 projection count overflow"))?;
+    let targets: Vec<BTreeSet<String>> = proxies
+        .iter()
+        .map(|(_, arm)| l4_target_namespaces(own_namespace, &arm.gateways, &visibility))
+        .collect();
+    let projected_proxy_count: usize = targets.iter().map(BTreeSet::len).sum();
     if projected_proxy_count > MAX_PROJECTED_L4_PROXIES {
         return Err(invalid_resource(
             object,
@@ -5379,21 +5398,31 @@ fn project_l4_proxy_visibility(
             ),
         ));
     }
+    let unused = targets.iter().filter(|targets| targets.is_empty()).count();
+    if unused > 0 {
+        acc.push_warning_once(format!(
+            "VirtualService {own_namespace:?}/{:?}: {unused} tcp[]/tls[] match(es) apply in no \
+             namespace, because exportTo leaves out the one they are for: the VirtualService's own \
+             for the mesh gateway, the gateway's own for a named gateway",
+            object.metadata.name
+        ));
+    }
 
     let mut projected = Vec::with_capacity(projected_proxy_count);
     let mut projected_upstreams = Vec::new();
     let mut emitted_upstream_keys = HashSet::new();
-    for (proxy, arm) in proxies {
-        for namespace in &export_namespaces {
+    for ((proxy, arm), namespaces) in proxies.into_iter().zip(&targets) {
+        for namespace in namespaces {
             let mut criteria = crate::proxy::stream_match::StreamMatchCriteria {
                 arms: vec![arm.clone()],
             };
             let mut projected_arms = Vec::with_capacity(criteria.arms.len().saturating_mul(2));
             for arm in criteria.arms.drain(..) {
-                if arm
-                    .gateways
-                    .iter()
-                    .any(|gateway| gateway == crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
+                if namespace == own_namespace
+                    && arm
+                        .gateways
+                        .iter()
+                        .any(|gateway| gateway == crate::proxy::stream_match::MESH_GATEWAY_TOKEN)
                 {
                     let mut mesh_arm = arm.clone();
                     mesh_arm.gateways =
@@ -15634,35 +15663,81 @@ extensionProviders:
         );
     }
 
+    /// A `mesh` route opens its port only on data planes of the
+    /// VirtualService's own namespace, and a named-gateway route only on that
+    /// gateway's. `exportTo` narrows both and widens neither.
     #[test]
     fn virtual_service_l4_export_to_projects_runtime_namespace() {
-        let translated = translate_k8s_objects(
-            &[object(
-                "VirtualService",
-                serde_json::json!({
-                    "hosts": ["db.example.com"],
-                    "exportTo": ["consumer"],
-                    "tcp": [{
-                        "match": [{"port": 3306, "gateways": ["mesh"]}],
-                        "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
-                    }]
-                }),
-            )],
-            options(),
-        )
-        .expect("explicit exportTo recipient receives the L4 proxy");
-        let proxies: Vec<&Proxy> = translated
-            .config
-            .proxies
-            .iter()
-            .filter(|proxy| proxy.listen_port == Some(3306))
-            .collect();
-        assert_eq!(proxies.len(), 1);
-        assert_eq!(proxies[0].namespace, "consumer");
-        assert_eq!(
-            proxies[0].backend_host, "mysql.default.svc.cluster.local",
-            "short destinations remain relative to the VirtualService namespace"
-        );
+        for (gateways, export_to, expected) in [
+            (vec!["mesh"], None, vec!["default"]),
+            (vec!["mesh"], Some(vec!["*"]), vec!["default"]),
+            (vec!["mesh"], Some(vec!["."]), vec!["default"]),
+            (
+                vec!["mesh"],
+                Some(vec!["default", "consumer"]),
+                vec!["default"],
+            ),
+            (vec!["mesh"], Some(vec!["consumer"]), vec![]),
+            (vec!["edge/ingress"], Some(vec!["*"]), vec!["edge"]),
+            (vec!["edge/ingress"], Some(vec!["consumer"]), vec![]),
+            (
+                vec!["mesh", "edge/ingress"],
+                Some(vec!["*"]),
+                vec!["default", "edge"],
+            ),
+            (
+                vec!["mesh", "edge/ingress"],
+                Some(vec!["."]),
+                vec!["default"],
+            ),
+        ] {
+            let case = format!("gateways {gateways:?}, exportTo {export_to:?}");
+            let mut spec = serde_json::json!({
+                "hosts": ["db.example.com"],
+                "tcp": [{
+                    "match": [{"port": 3306, "gateways": gateways}],
+                    "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
+                }]
+            });
+            if let Some(export_to) = export_to {
+                spec["exportTo"] = serde_json::json!(export_to);
+            }
+            // A second namespace the control plane knows, which a public
+            // VirtualService must not reach by being visible there.
+            let mut observed = object("ConfigMap", serde_json::json!({}));
+            observed.metadata.namespace = "consumer".to_string();
+            let translated = translate_k8s_objects(
+                &[object("VirtualService", spec), observed],
+                options().with_source_namespaces(Vec::new()),
+            )
+            .expect("the L4 VirtualService translates");
+            let proxies: Vec<&Proxy> = translated
+                .config
+                .proxies
+                .iter()
+                .filter(|proxy| proxy.listen_port == Some(3306))
+                .collect();
+            let namespaces: Vec<&str> = proxies
+                .iter()
+                .map(|proxy| proxy.namespace.as_str())
+                .collect();
+            assert_eq!(namespaces, expected, "{case}");
+            for proxy in &proxies {
+                assert_eq!(
+                    proxy.backend_host, "mysql.default.svc.cluster.local",
+                    "{case}: short destinations remain relative to the VirtualService namespace"
+                );
+            }
+            assert_eq!(
+                translated
+                    .warnings
+                    .iter()
+                    .any(|warning| warning.contains("apply in no namespace")),
+                expected.is_empty(),
+                "{case}: {:?}",
+                translated.warnings
+            );
+        }
     }
 
     #[test]

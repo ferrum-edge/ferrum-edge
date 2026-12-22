@@ -110,8 +110,9 @@ fn http_virtual_service(name: &str, created: &str, hosts: &[&str], backend: &str
 }
 
 /// A VirtualService with one matchless `tcp` route: it listens on the
-/// destination port 3306. `export_to` `None` keeps Istio's public default,
-/// which projects the route into every observed namespace.
+/// destination port 3306. `export_to` `None` keeps Istio's public default.
+/// Without [`through_gateway`] the route is for `mesh`, so it is projected into
+/// its own namespace only.
 fn tcp_virtual_service(
     namespace: &str,
     name: &str,
@@ -155,6 +156,13 @@ fn tls_virtual_service(
 }
 
 const LOCAL: Option<&[&str]> = Some(&["."]);
+
+/// Serve a VirtualService in its own namespace and through a named gateway, so
+/// its L4 routes are also projected into that gateway's namespace.
+fn through_gateway(mut virtual_service: K8sObject, gateway: &str) -> K8sObject {
+    virtual_service.spec["gateways"] = json!(["mesh", gateway]);
+    virtual_service
+}
 
 fn backends_on_port(config: &GatewayConfig, namespace: &str, port: u16) -> Vec<String> {
     let mut hosts: Vec<String> = config
@@ -539,10 +547,32 @@ fn conflicting_virtual_service_l4_routes_in_different_namespaces_both_publish() 
 }
 
 #[test]
-fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches() {
-    // A VirtualService without `exportTo` projects its L4 route into every
-    // namespace, so it can conflict with a route of another namespace there.
+fn a_public_mesh_l4_route_does_not_compete_with_another_namespace() {
+    // Visibility everywhere is not presence everywhere: a `mesh` route is
+    // served by its own namespace, so routes of two namespaces share a port.
     let public = tcp_virtual_service("team-a", "db-a", "2026-01-01T00:00:00Z", "mysql-a", None);
+    let newer = tls_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-b", LOCAL);
+    let (translation, skipped) = translate(&[newer, public]);
+    assert!(skipped.is_empty(), "nothing is refused: {skipped:?}");
+    for (namespace, backend) in [("team-a", "mysql-a"), ("team-b", "mysql-b")] {
+        let served = backends_on_port(&translation.config, namespace, 3306);
+        assert!(!served.is_empty(), "{namespace} serves its own route");
+        assert!(
+            served.iter().all(|host| host.starts_with(backend)),
+            "{namespace}: {served:?}"
+        );
+    }
+    assert_data_plane_accepts(&translation.config);
+}
+
+#[test]
+fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches() {
+    // A VirtualService that names a gateway of another namespace projects its
+    // L4 route there, so it can conflict with a route of that namespace.
+    let public = through_gateway(
+        tcp_virtual_service("team-a", "db-a", "2026-01-01T00:00:00Z", "mysql-a", None),
+        "team-b/edge",
+    );
     let newer = tls_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-b", LOCAL);
     let (translation, skipped) = translate(&[newer, public]);
     assert!(
@@ -550,8 +580,8 @@ fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches
         "the newer VirtualService is refused: {skipped:?}"
     );
     assert!(!skipped.contains_key("VirtualService/team-a/db-a"));
-    // The refused object was the only one in `team-b`; the namespace stays
-    // known, so the older public route still reaches it.
+    // The refused object was the only one in `team-b`; the older route still
+    // reaches the gateway there.
     let in_team_b = backends_on_port(&translation.config, "team-b", 3306);
     assert!(!in_team_b.is_empty(), "the winner still serves team-b");
     assert!(
@@ -564,12 +594,15 @@ fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches
 #[test]
 fn a_projected_virtual_service_is_judged_in_one_order_across_namespaces() {
     // `team-b/db-old` is the oldest, the public `team-a/edge` (projected into
-    // `team-b` too) is next, and `team-a/db-new` is the newest. `edge` loses
+    // `team-b` through its gateway) is next, and `team-a/db-new` is the newest. `edge` loses
     // to `db-old` in `team-b`, so it is refused; `db-new` then conflicts with
     // nothing and must not be refused because `edge` was considered in
     // `team-a` first.
     let oldest = tcp_virtual_service("team-b", "db-old", "2026-01-01T00:00:00Z", "mysql-a", LOCAL);
-    let public = tls_virtual_service("team-a", "edge", "2026-02-01T00:00:00Z", "mysql-b", None);
+    let public = through_gateway(
+        tls_virtual_service("team-a", "edge", "2026-02-01T00:00:00Z", "mysql-b", None),
+        "team-b/ingress",
+    );
     let newest = tcp_virtual_service("team-a", "db-new", "2026-03-01T00:00:00Z", "mysql-c", LOCAL);
     for objects in [
         vec![oldest.clone(), public.clone(), newest.clone()],
@@ -1529,13 +1562,16 @@ fn mixed_conflict_shapes_end_to_end_translation_refuses_exact_set() {
             4306,
             LOCAL,
         ),
-        tls_vs_on_port(
-            "team-a",
-            "proj-pub",
-            "2026-01-02T00:00:00Z",
-            "mysql-pub",
-            4306,
-            None,
+        through_gateway(
+            tls_vs_on_port(
+                "team-a",
+                "proj-pub",
+                "2026-01-02T00:00:00Z",
+                "mysql-pub",
+                4306,
+                None,
+            ),
+            "team-b/edge",
         ),
         tcp_vs_on_port(
             "team-a",

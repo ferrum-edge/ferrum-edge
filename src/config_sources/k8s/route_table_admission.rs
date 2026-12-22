@@ -1059,8 +1059,8 @@ struct AdmissionOutcome {
 /// the namespace on its last accepted Kubernetes resources.
 ///
 /// Owners are admitted in ONE global conflict order across every failing
-/// namespace, not namespace by namespace. A public VirtualService projects its
-/// L4 routes into several namespaces; judging namespaces one at a time could
+/// namespace, not namespace by namespace. A VirtualService projects its L4
+/// routes into the namespace of every gateway it names; judging namespaces one at a time could
 /// refuse a newer route in one namespace because of a VirtualService that a
 /// later pass then refuses in another.
 pub(super) fn refuse_data_plane_rejected_route_owners(

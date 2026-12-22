@@ -688,7 +688,7 @@ fn virtual_service_tcp_weighted_export_projects_upstream_into_consumer_namespace
                 "hosts": ["db.example.com"],
                 "exportTo": ["consumer"],
                 "tcp": [{
-                    "match": [{"port": 3306, "gateways": ["mesh"]}],
+                    "match": [{"port": 3306, "gateways": ["consumer/edge"]}],
                     "route": [
                         {"destination": {"host": "mysql-v1", "port": {"number": 3306}}, "weight": 50},
                         {"destination": {"host": "mysql-v2", "port": {"number": 3306}}, "weight": 50}
@@ -720,7 +720,7 @@ fn virtual_service_tcp_weighted_export_projects_upstream_into_consumer_namespace
 
 /// Namespace `team-a` + name `db` and namespace `team` + name `a-db` join to
 /// the same `namespace-name` string, so a `-`-delimited generated id derives
-/// ONE upstream id for two unrelated VirtualServices. Both export into
+/// ONE upstream id for two unrelated VirtualServices. Both name a gateway in
 /// `consumer`, where projected upstreams are keyed by (namespace, id) — a
 /// collision therefore lets one tenant's VirtualService silently REPLACE the
 /// other tenant's L4 destination.
@@ -734,7 +734,7 @@ fn virtual_service_l4_exported_upstream_ids_preserve_source_boundaries() {
             "hosts": [host],
             "exportTo": ["consumer"],
             "tcp": [{
-                "match": [{"port": port, "gateways": ["mesh"]}],
+                "match": [{"port": port, "gateways": ["consumer/edge"]}],
                 "route": [
                     {"destination": {"host": backend, "port": {"number": port}}, "weight": 50},
                     {"destination": {"host": format!("backup-{backend}"), "port": {"number": port}}, "weight": 50}

@@ -2812,14 +2812,29 @@ fn mesh_tier3_l4_virtual_service_source_labels_materialize_stream_match() {
     );
 }
 
+/// A public VirtualService with `ports` L4 matches, each served by the gateways
+/// of `gateway_namespaces` other namespaces, in a cluster where the control
+/// plane also observes `observed_namespaces` unrelated namespaces.
 fn public_l4_visibility_fixture(
     export_to: Option<Value>,
-    extra_namespaces: usize,
+    ports: usize,
+    gateway_namespaces: usize,
+    observed_namespaces: usize,
 ) -> (Vec<K8sObject>, K8sTranslationOptions) {
+    let mut gateways: Vec<String> = (0..gateway_namespaces)
+        .map(|index| format!("gateway-{index}/edge"))
+        .collect();
+    if gateways.is_empty() {
+        gateways.push("mesh".to_string());
+    }
+    let matches: Vec<Value> = (0..ports)
+        .map(|index| serde_json::json!({"port": 10000 + index}))
+        .collect();
     let mut spec = serde_json::json!({
         "hosts": ["db.example.com"],
+        "gateways": gateways,
         "tcp": [{
-            "match": [{"port": 3306}],
+            "match": matches,
             "route": [{"destination": {
                 "host": "mysql.default.svc.cluster.local",
                 "port": {"number": 3306}
@@ -2831,7 +2846,7 @@ fn public_l4_visibility_fixture(
     }
 
     let mut objects = vec![object("VirtualService", spec)];
-    for index in 0..extra_namespaces {
+    for index in 0..observed_namespaces {
         let mut observed = object("ConfigMap", serde_json::json!({}));
         observed.metadata.name = format!("observed-{index}");
         observed.metadata.namespace = format!("namespace-{index}");
@@ -2843,41 +2858,40 @@ fn public_l4_visibility_fixture(
     (objects, options().with_source_namespaces(Vec::new()))
 }
 
+fn virtual_service_l4_proxies(config: &GatewayConfig) -> Vec<&Proxy> {
+    config
+        .proxies
+        .iter()
+        .filter(|proxy| proxy.id.starts_with("istio-vs-l4_"))
+        .collect()
+}
+
 #[test]
 fn mesh_l4_virtual_service_public_visibility_caps_projected_proxies() {
     use ferrum_edge::config_sources::k8s::MAX_PROJECTED_L4_PROXIES;
+    const GATEWAY_NAMESPACES: usize = 64;
+    const PORTS_AT_CAP: usize = MAX_PROJECTED_L4_PROXIES / GATEWAY_NAMESPACES;
 
     for export_to in [
         None,
         Some(serde_json::json!([])),
         Some(serde_json::json!(["*"])),
     ] {
-        // Boundary: VS namespace (`default`) plus MAX-1 observed namespaces
-        // yields exactly MAX projected proxies and must succeed.
         let (objects, opts) =
-            public_l4_visibility_fixture(export_to.clone(), MAX_PROJECTED_L4_PROXIES - 1);
+            public_l4_visibility_fixture(export_to.clone(), PORTS_AT_CAP, GATEWAY_NAMESPACES, 0);
         let translated = translate_k8s_objects(&objects, opts)
-            .expect("public L4 visibility at the projected proxy cap must translate");
-        let projected = translated
-            .config
-            .proxies
-            .iter()
-            .filter(|proxy| proxy.listen_port == Some(3306))
-            .count();
+            .expect("L4 visibility at the projected proxy cap must translate");
         assert_eq!(
-            projected, MAX_PROJECTED_L4_PROXIES,
-            "at-cap public projection must materialize exactly {MAX_PROJECTED_L4_PROXIES} proxies"
-        );
-        assert_eq!(
-            translated.config.known_namespaces.len(),
+            virtual_service_l4_proxies(&translated.config).len(),
             MAX_PROJECTED_L4_PROXIES,
-            "fixture must observe exactly {MAX_PROJECTED_L4_PROXIES} namespaces or the cap is vacuous"
+            "at-cap projection must materialize exactly {MAX_PROJECTED_L4_PROXIES} proxies"
         );
 
-        // Breach: one more observed namespace pushes projection over the cap.
-        let (objects, opts) = public_l4_visibility_fixture(export_to, MAX_PROJECTED_L4_PROXIES);
+        // Breach: one more match, in every gateway namespace.
+        let (objects, opts) =
+            public_l4_visibility_fixture(export_to, PORTS_AT_CAP + 1, GATEWAY_NAMESPACES, 0);
         let error = translate_k8s_objects(&objects, opts)
-            .expect_err("public L4 visibility must not exceed the projected proxy cap");
+            .expect_err("L4 visibility must not exceed the projected proxy cap");
         let message = format!("{error}");
         assert!(
             message.contains("may project at most"),
@@ -2890,14 +2904,37 @@ fn mesh_l4_virtual_service_public_visibility_caps_projected_proxies() {
     }
 }
 
+/// A public `mesh` route stays in its own namespace, so the number of
+/// namespaces in the cluster does not multiply it.
+#[test]
+fn mesh_l4_virtual_service_projection_does_not_grow_with_the_cluster() {
+    use ferrum_edge::config_sources::k8s::{MAX_L4_CANDIDATE_PROXIES, MAX_PROJECTED_L4_PROXIES};
+
+    let (objects, opts) = public_l4_visibility_fixture(
+        Some(serde_json::json!(["*"])),
+        MAX_L4_CANDIDATE_PROXIES,
+        0,
+        MAX_PROJECTED_L4_PROXIES,
+    );
+    let translated = translate_k8s_objects(&objects, opts)
+        .expect("a public mesh route translates in a cluster of any size");
+    assert!(
+        translated.config.known_namespaces.len() > MAX_PROJECTED_L4_PROXIES,
+        "the fixture must observe more namespaces than the cap allows proxies"
+    );
+    let routes = virtual_service_l4_proxies(&translated.config);
+    assert_eq!(routes.len(), MAX_L4_CANDIDATE_PROXIES);
+    assert!(routes.iter().all(|proxy| proxy.namespace == "default"));
+}
+
 /// Per-VS L4 candidate fan-out (`tcp[]`/`tls[]` matches → stream proxies) is
-/// capped independently of the environmental namespace projection product.
+/// capped independently of the namespace projection.
 #[test]
 fn mesh_l4_virtual_service_caps_candidate_proxies_before_projection() {
     use ferrum_edge::config_sources::k8s::{MAX_L4_CANDIDATE_PROXIES, MAX_PROJECTED_L4_PROXIES};
 
-    // Namespace-local export keeps the projection product equal to the
-    // candidate count so this test cannot accidentally trip the product cap.
+    // A `mesh` route lands in one namespace, which keeps the projected count
+    // equal to the candidate count, so this test cannot trip the other cap.
     // Both operands are constants, so this is a compile-time assertion; a
     // plain runtime `assert!` trips `clippy::assertions_on_constants`.
     const {
