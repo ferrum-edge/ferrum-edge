@@ -19,8 +19,8 @@ use tokio::sync::OnceCell;
 use url::{Host, Url};
 
 use super::utils::ai_message_shapes::{
-    ContextKind, ContextValue, for_each_gemini_content, is_context_block, is_request_batch,
-    one_or_many, request_batches, visit_cohere_tools, visit_context_block, visit_rag_document,
+    ContextKind, ContextValue, for_each_gemini_content, is_request_batch, one_or_many,
+    request_batches, visit_cohere_tools, visit_context_block, visit_rag_document,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -7675,10 +7675,8 @@ fn extract_gemini_prompt_parts(
 ) {
     extract_parts_text(parts, direction, kind, role, base_path, segments);
     for (part_index, part) in one_or_many(parts).iter().enumerate() {
-        if is_context_block(part) {
-            let part_path = format!("{base_path}[{part_index}]");
-            extract_context_block(part, direction, role, Some(&part_path), segments);
-        }
+        let part_path = format!("{base_path}[{part_index}]");
+        extract_context_block(part, direction, role, Some(&part_path), segments);
         for key in ["functionCall", "function_call"] {
             let Some(call) = part.get(key) else {
                 continue;

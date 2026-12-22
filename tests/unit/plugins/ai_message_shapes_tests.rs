@@ -201,6 +201,62 @@ fn tool_json_is_one_text_with_member_names_and_no_escapes() {
     );
 }
 
+/// Bedrock Converse and Gemini blocks carry no `type`, and a server may ignore
+/// one it does not know. The member is read, and the caller still has to read
+/// the rest of the block.
+#[test]
+fn an_unknown_type_does_not_hide_a_union_member() {
+    for (block, kind, path) in [
+        (
+            json!({"type": "note", "toolResult": {"content": [{"text": "found"}]}}),
+            ContextKind::ToolResult,
+            ".toolResult.content[0]",
+        ),
+        (
+            json!({"type": "text", "text": "hi", "document": {"source": {"text": "found"}}}),
+            ContextKind::Document,
+            ".document.source.text",
+        ),
+        (
+            json!({"type": "note", "functionResponse": {"response": "found"}}),
+            ContextKind::ToolResult,
+            ".functionResponse.response",
+        ),
+    ] {
+        assert!(!is_context_block(&block), "{block}");
+        assert_eq!(
+            context_texts(&block),
+            [seen(kind, path, "found")],
+            "{block}"
+        );
+        let mut rewritten = block.clone();
+        assert!(!rewrite_context_block(&mut rewritten, &mut |text| {
+            assert_eq!(text, "found");
+            *text = "masked".to_string();
+        }));
+        assert_eq!(
+            rewritten.to_string(),
+            block.to_string().replace("found", "masked")
+        );
+    }
+
+    let block = json!({"type": "note", "toolResult": {"content": [{"text": "a"}, {"text": "b"}]}});
+    let mut runs = Vec::new();
+    assert!(!visit_context_block_parts(&block, &mut |parts| runs.push(parts.len())));
+    assert_eq!(runs, [2]);
+
+    // Inside a tool result such an object is data: its other members are read.
+    let block = json!({"type": "tool_result", "content": [
+        {"type": "note", "document": {"name": "n"}, "title": "t"}
+    ]});
+    let mut texts = Vec::new();
+    assert!(visit_context_block(&block, &mut |_, _, value| {
+        value.each_string(&mut |text| texts.push(text));
+    }));
+    texts.sort_unstable();
+    assert_eq!(texts, ["n", "t"]);
+}
+
 #[test]
 fn encoded_content_and_references_are_not_text() {
     for block in [
@@ -466,6 +522,10 @@ fn rag_documents_are_read_and_rewritten_alike() {
         ),
         // A flat map may have a member called `type`.
         (json!({"type": "memo"}), vec!["memo"]),
+        (
+            json!({"document": {"k": "v"}, "snippet": "s", "type": "memo"}),
+            vec!["v", "s", "memo"],
+        ),
         // Cohere v2 keeps the map under `data`.
         (
             json!({"id": "1", "data": {"snippet": "s", "tags": ["x"]}}),

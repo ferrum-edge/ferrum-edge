@@ -386,24 +386,38 @@ const RESPONSES_INPUT_MEMBERS: &[&str] = &[
 /// Members that hold what the tool returned.
 const RESPONSES_OUTPUT_MEMBERS: &[&str] = &["output", "outputs", "results", "result", "error"];
 
+/// The shape an object declares: by its `type`, or by its union member when it
+/// has none.
 fn block_shape(object: &Map<String, Value>) -> Option<BlockShape> {
-    if let Some(block_type) = object.get("type").and_then(Value::as_str) {
-        return match block_type {
-            "document" if object_member(object, "document").is_some() => {
-                Some(BlockShape::WrappedDocument)
-            }
-            "document" => Some(BlockShape::Document),
-            "search_result" => Some(BlockShape::SearchResult),
-            _ if block_type.ends_with("tool_result") => Some(BlockShape::ToolResult),
-            _ if block_type.ends_with("_call")
-                || block_type.ends_with("_call_output")
-                || RESPONSES_TOOL_ITEMS.contains(&block_type) =>
-            {
-                Some(BlockShape::ResponsesItem)
-            }
-            _ => None,
-        };
+    let Some(block_type) = object.get("type").and_then(Value::as_str) else {
+        return union_shape(object);
+    };
+    match block_type {
+        "document" if object_member(object, "document").is_some() => {
+            Some(BlockShape::WrappedDocument)
+        }
+        "document" => Some(BlockShape::Document),
+        "search_result" => Some(BlockShape::SearchResult),
+        _ if block_type.ends_with("tool_result") => Some(BlockShape::ToolResult),
+        _ if block_type.ends_with("_call")
+            || block_type.ends_with("_call_output")
+            || RESPONSES_TOOL_ITEMS.contains(&block_type) =>
+        {
+            Some(BlockShape::ResponsesItem)
+        }
+        _ => None,
     }
+}
+
+/// The shape to read a block of a message by. Bedrock Converse and Gemini
+/// blocks have no `type`, so an unknown one beside their union member must not
+/// hide what the member holds. Inside a tool result or a document map the same
+/// object is data and is read member by member instead (see [`block_shape`]).
+fn message_block_shape(object: &Map<String, Value>) -> Option<BlockShape> {
+    block_shape(object).or_else(|| union_shape(object))
+}
+
+fn union_shape(object: &Map<String, Value>) -> Option<BlockShape> {
     if object_member(object, "document").is_some() {
         return Some(BlockShape::WrappedDocument);
     }
@@ -428,7 +442,7 @@ fn object_member<'a>(object: &'a Map<String, Value>, name: &str) -> Option<&'a M
     object.get(name).and_then(Value::as_object)
 }
 
-/// Whether [`visit_context_block`] reads `block`.
+/// Whether `block` is one of the shapes [`visit_context_block`] reads.
 pub fn is_context_block(block: &Value) -> bool {
     block.as_object().and_then(block_shape).is_some()
 }
@@ -438,6 +452,10 @@ pub fn is_context_block(block: &Value) -> bool {
 /// is one of those shapes; a `true` with no visited text is a block that holds
 /// only binary content or a reference.
 ///
+/// A union member (`toolResult`, `document`, ...) beside a `type` that names no
+/// such shape is visited too, but the result is `false`: the caller still has
+/// to read the block as what its `type` says.
+///
 /// A block's own prose (`text`), and the tool-call inputs that each plugin
 /// attributes in its own way (`tool_use`, `toolUse`, `functionCall`), are not
 /// visited.
@@ -445,9 +463,17 @@ pub fn visit_context_block<'a>(
     block: &'a Value,
     visit: &mut dyn FnMut(ContextKind, &TextPath<'_>, ContextValue<'a>),
 ) -> bool {
-    visit_block(block, &TextPath::ROOT, visit)
+    let Some(object) = block.as_object() else {
+        return false;
+    };
+    let Some(shape) = message_block_shape(object) else {
+        return false;
+    };
+    visit_shape(object, shape, &TextPath::ROOT, visit);
+    block_shape(object).is_some()
 }
 
+/// [`visit_context_block`] for an object inside a tool result or a document map.
 fn visit_block<'a>(block: &'a Value, path: &TextPath<'_>, visit: Visit<'_, 'a>) -> bool {
     let Some(object) = block.as_object() else {
         return false;
@@ -455,6 +481,16 @@ fn visit_block<'a>(block: &'a Value, path: &TextPath<'_>, visit: Visit<'_, 'a>) 
     let Some(shape) = block_shape(object) else {
         return false;
     };
+    visit_shape(object, shape, path, visit);
+    true
+}
+
+fn visit_shape<'a>(
+    object: &'a Map<String, Value>,
+    shape: BlockShape,
+    path: &TextPath<'_>,
+    visit: Visit<'_, 'a>,
+) {
     match shape {
         BlockShape::Document => visit_document(object, path, visit),
         BlockShape::WrappedDocument => {
@@ -495,7 +531,6 @@ fn visit_block<'a>(block: &'a Value, path: &TextPath<'_>, visit: Visit<'_, 'a>) 
             }
         }
     }
-    true
 }
 
 /// One member of a Responses API tool item, except the image an
@@ -707,9 +742,27 @@ pub fn rewrite_context_block(block: &mut Value, rewrite: &mut dyn FnMut(&mut Str
     let Some(object) = block.as_object_mut() else {
         return false;
     };
+    let Some(shape) = message_block_shape(object) else {
+        return false;
+    };
+    let is_context_block = block_shape(object).is_some();
+    rewrite_shape(object, shape, rewrite);
+    is_context_block
+}
+
+/// Rewriting twin of [`visit_block`].
+fn rewrite_block(block: &mut Value, rewrite: Rewrite<'_>) -> bool {
+    let Some(object) = block.as_object_mut() else {
+        return false;
+    };
     let Some(shape) = block_shape(object) else {
         return false;
     };
+    rewrite_shape(object, shape, rewrite);
+    true
+}
+
+fn rewrite_shape(object: &mut Map<String, Value>, shape: BlockShape, rewrite: Rewrite<'_>) {
     match shape {
         BlockShape::Document => rewrite_document(object, rewrite),
         BlockShape::WrappedDocument => {
@@ -757,7 +810,6 @@ pub fn rewrite_context_block(block: &mut Value, rewrite: &mut dyn FnMut(&mut Str
             }
         }
     }
-    true
 }
 
 fn rewrite_text(value: Option<&mut Value>, rewrite: Rewrite<'_>) {
@@ -811,7 +863,7 @@ fn rewrite_text_blocks(content: Option<&mut Value>, rewrite: Rewrite<'_>) {
 }
 
 fn rewrite_tool_result(value: &mut Value, rewrite: Rewrite<'_>) {
-    if rewrite_context_block(value, rewrite) {
+    if rewrite_block(value, rewrite) {
         return;
     }
     match value {
@@ -873,12 +925,12 @@ fn rewrite_gemini_part(part: &mut Map<String, Value>, rewrite: Rewrite<'_>) {
 
 /// Visit the values inside a context block whose adjacent text parts the
 /// provider joins into one text, so a caller can look for a value that is split
-/// across two parts. Returns whether `block` is a context block.
+/// across two parts. Returns what [`visit_context_block`] returns.
 pub fn visit_context_block_parts<'a>(block: &'a Value, visit: &mut dyn FnMut(&'a [Value])) -> bool {
     let Some(object) = block.as_object() else {
         return false;
     };
-    let Some(shape) = block_shape(object) else {
+    let Some(shape) = message_block_shape(object) else {
         return false;
     };
     let source_content = |document: Option<&'a Value>| {
@@ -906,7 +958,7 @@ pub fn visit_context_block_parts<'a>(block: &'a Value, visit: &mut dyn FnMut(&'a
             visit_context_block_parts(part, visit);
         }
     }
-    true
+    block_shape(object).is_some()
 }
 
 // ── Gemini contents ──────────────────────────────────────────────────────
@@ -1138,7 +1190,7 @@ pub fn rewrite_rag_document(document: &mut Value, rewrite: &mut dyn FnMut(&mut S
         return;
     };
     let media = is_media_object(object);
-    if is_typed_part(object) && (rewrite_context_block(document, rewrite) || media) {
+    if is_typed_part(object) && (rewrite_block(document, rewrite) || media) {
         return;
     }
     let Some(object) = document.as_object_mut() else {

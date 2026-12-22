@@ -2318,17 +2318,18 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
             }
         }
         Value::Object(obj) => {
+            // Documents, search results, and tool results re-fed to the model
+            // are often the largest text in the turn. They keep it below the
+            // block, so they are counted before the arms that return on the
+            // block's own `type`.
+            // Binary document sources and media parts are not counted.
+            if count_context_block(value, total) {
+                return;
+            }
             if let Some(part_type) = obj.get("type").and_then(Value::as_str)
                 && is_text_content_part_type(part_type)
             {
                 count_text_value(obj.get("text").or_else(|| obj.get("content")), total);
-                return;
-            }
-            // Documents, search results, and tool results re-fed to the model
-            // are often the largest text in the turn. They keep it below the
-            // block, so they are counted before the typed non-text bailout.
-            // Binary document sources and media parts are not counted.
-            if count_context_block(value, total) {
                 return;
             }
             if is_typed_non_text_content_part(obj) {

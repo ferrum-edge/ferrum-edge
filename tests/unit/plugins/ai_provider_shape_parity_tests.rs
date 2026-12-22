@@ -111,6 +111,28 @@ fn context_shapes() -> Vec<ProviderShape> {
                 "toolResult": {"toolUseId": "tooluse_1", "content": [{"text": MARKER}]}
             })),
         ),
+        // Nor does a `type` the provider does not define.
+        read_by_all(
+            "bedrock toolResult beside a text type",
+            user_block(json!({
+                "type": "text",
+                "text": "see below",
+                "toolResult": {"toolUseId": "tooluse_1", "content": [{"text": MARKER}]}
+            })),
+        ),
+        read_by_all(
+            "a message beside a union member",
+            json!({"input": [
+                {"type": "message", "role": "user", "content": MARKER, "document": {}}
+            ]}),
+        ),
+        read_by_all(
+            "bedrock toolResult beside an unknown type",
+            user_block(json!({
+                "type": "note",
+                "toolResult": {"toolUseId": "tooluse_1", "content": [{"text": MARKER}]}
+            })),
+        ),
         read_by_all(
             "gemini functionResponse beside a text",
             json!({"contents": [{"role": "user", "parts": [{
