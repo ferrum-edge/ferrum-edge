@@ -5,11 +5,13 @@
 //! A data plane reads each `k8s://<namespace>/<secret>` listener reference
 //! with its own ServiceAccount and withdraws the listener when the read is
 //! forbidden. The grant is opt-in, data-plane-only, `get`-only, namespaced,
-//! and never for the shared `default` ServiceAccount. Hosted CI renders the
-//! chart with `helm`; these tests pin the chart source without a local `helm`
-//! binary.
+//! limited to named Secrets unless an entry opts out (issue #8095), and never
+//! for the shared `default` ServiceAccount. Most tests pin the chart source and
+//! need no `helm` binary; the `renders_*` and `refuses_*` ones render the chart
+//! (helm is preinstalled on the CI runners, and they fail on CI without it).
 
 use std::path::PathBuf;
+use std::process::Command;
 
 fn chart_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("charts/ferrum-gateway")
@@ -29,6 +31,50 @@ fn define_body<'a>(helpers: &'a str, name: &str) -> &'a str {
         .unwrap_or_else(|| panic!("_helpers.tpl must define {name}"))
 }
 
+fn helm_available() -> bool {
+    let found = Command::new("helm")
+        .arg("version")
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if !found {
+        assert!(
+            std::env::var_os("CI").is_none(),
+            "helm must be available on CI to render the ferrum-gateway chart"
+        );
+        eprintln!("skipping: no helm binary on PATH");
+    }
+    found
+}
+
+/// `helm template` of the data-plane example with the Secret reader enabled,
+/// plus `sets`: the rendered manifests, or helm's error text.
+fn render(sets: &[&str]) -> Result<String, String> {
+    let chart = chart_root();
+    let mut cmd = Command::new("helm");
+    cmd.args(["template", "ferrum-dp"])
+        .arg(&chart)
+        .args(["--namespace", "edge", "-f"])
+        .arg(chart.join("examples/dp-values.yaml"))
+        .args(["--set", "gatewayApi.secretReaderRbac.enabled=true"]);
+    for set in sets {
+        cmd.args(["--set", set]);
+    }
+    let out = cmd.output().expect("run helm");
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).into_owned())
+    }
+}
+
+/// The rendered Roles, in document order.
+fn roles(rendered: &str) -> Vec<&str> {
+    rendered
+        .split("\n---")
+        .filter(|document| document.contains("\nkind: Role\n"))
+        .collect()
+}
+
 #[test]
 fn values_default_the_secret_reader_off() {
     let values = read("values.yaml");
@@ -37,13 +83,15 @@ fn values_default_the_secret_reader_off() {
         .expect("gatewayApi.secretReaderRbac.enabled must default to false");
     let block = &values[idx..values.len().min(idx + 200)];
     assert!(
-        block.contains("- namespace: \"\"") && block.contains("resourceNames: []"),
-        "the default entry names the served namespace and no Secrets"
+        block.contains("- namespace: \"\"")
+            && block.contains("resourceNames: []")
+            && block.contains("allowAllSecrets: false"),
+        "the default entry names the served namespace and no Secrets, without the opt-in"
     );
     assert!(
         values.contains("ferrum_frontend_tls_withdrawn_listeners")
             && values.contains("EVERY Secret in the"),
-        "values.yaml must say what a missing grant does and what an empty resourceNames grants"
+        "values.yaml must say what a missing grant does and what allowAllSecrets grants"
     );
 }
 
@@ -136,7 +184,7 @@ fn an_empty_namespace_is_ferrum_namespace_and_never_a_guess() {
         body.contains("{{- $grant.namespace | default .root.Values.ferrumNamespace -}}"),
         "an entry without a namespace falls back to ferrumNamespace only"
     );
-    // The chart cannot see a FERRUM_NAMESPACE a ferrum.conf or extraEnv sets,
+    // The chart cannot see a FERRUM_NAMESPACE a ferrum.conf sets,
     // so guessing the binary's `ferrum` default could grant the wrong
     // namespace: validation refuses the entry instead.
     assert!(
@@ -149,6 +197,9 @@ fn an_empty_namespace_is_ferrum_namespace_and_never_a_guess() {
             && validate.contains("has an entry without a namespace while ferrumNamespace is unset"),
         "an entry that resolves to no namespace must fail render"
     );
+    // FERRUM_NAMESPACE is reserved in extraEnv, so ferrum.conf is the only
+    // source the message may name.
+    assert!(!validate.contains("extraEnv"));
 }
 
 #[test]
@@ -177,6 +228,18 @@ fn validation_refuses_unsafe_or_meaningless_grants() {
             "shared \\\"default\\\" ServiceAccount",
             "the grant must never reach every pod running as `default`",
         ),
+        (
+            "has no resourceNames for namespace",
+            "a forgotten list must not grant every Secret",
+        ),
+        (
+            "sets both resourceNames and allowAllSecrets=true",
+            "a contradictory entry must not pick one meaning silently",
+        ),
+        (
+            "is not a Kubernetes namespace name",
+            "an inherited ferrumNamespace may not be a Kubernetes name",
+        ),
     ] {
         assert!(body.contains(needle), "{why}: missing {needle:?}");
     }
@@ -200,6 +263,125 @@ fn schema_rejects_unknown_keys_and_bad_names() {
     assert_eq!(entry["additionalProperties"], false);
     assert!(entry["properties"]["namespace"]["pattern"].is_string());
     assert!(entry["properties"]["resourceNames"]["items"]["pattern"].is_string());
+    assert_eq!(entry["properties"]["allowAllSecrets"]["type"], "boolean");
+}
+
+/// `ferrumNamespace` follows the binary's namespace rule, not the Kubernetes
+/// one: a database-mode namespace such as `Prod_A` is valid.
+#[test]
+fn schema_checks_ferrum_namespace_like_the_binary() {
+    let schema: serde_json::Value =
+        serde_json::from_str(&read("values.schema.json")).expect("values.schema.json parses");
+    let namespace = &schema["properties"]["ferrumNamespace"];
+    let max = ferrum_edge::config::types::MAX_NAMESPACE_LENGTH;
+    assert_eq!(namespace["maxLength"], max);
+    let pattern = regex::Regex::new(namespace["pattern"].as_str().expect("a pattern"))
+        .expect("a valid pattern");
+    assert!(pattern.is_match(""), "empty means the binary default");
+    for name in [
+        "ferrum",
+        "team-a",
+        "Prod_A",
+        "a.b",
+        "0",
+        "-a",
+        ".a",
+        "_a",
+        "a b",
+        "a/b",
+        "a\n",
+        "caf\u{e9}",
+    ] {
+        assert_eq!(
+            pattern.is_match(name),
+            ferrum_edge::config::types::validate_namespace(name).is_ok(),
+            "{name:?}"
+        );
+    }
+}
+
+#[test]
+fn renders_only_the_named_secrets() {
+    if !helm_available() {
+        return;
+    }
+    let rendered = render(&[
+        "ferrumNamespace=shop",
+        "gatewayApi.secretReaderRbac.secrets[0].resourceNames={shop-tls,shop-ecdsa-tls}",
+        "gatewayApi.secretReaderRbac.secrets[1].namespace=certs",
+        "gatewayApi.secretReaderRbac.secrets[1].resourceNames={wildcard-tls}",
+    ])
+    .expect("a grant that names its Secrets renders");
+    let roles = roles(&rendered);
+    assert_eq!(roles.len(), 2, "one Role per entry:\n{rendered}");
+    for (role, namespace, secrets) in [
+        (roles[0], "shop", &["shop-tls", "shop-ecdsa-tls"][..]),
+        (roles[1], "certs", &["wildcard-tls"][..]),
+    ] {
+        assert!(
+            role.contains(&format!("namespace: \"{namespace}\"")),
+            "{role}"
+        );
+        assert!(role.contains("resourceNames:"), "{role}");
+        for secret in secrets {
+            assert!(role.contains(&format!("- {secret}\n")), "{role}");
+        }
+    }
+}
+
+#[test]
+fn renders_a_namespace_wide_grant_only_with_the_opt_in() {
+    if !helm_available() {
+        return;
+    }
+    let rendered = render(&[
+        "ferrumNamespace=shop",
+        "gatewayApi.secretReaderRbac.secrets[0].allowAllSecrets=true",
+    ])
+    .expect("the explicit opt-in renders");
+    let roles = roles(&rendered);
+    assert_eq!(roles.len(), 1, "{rendered}");
+    assert!(!roles[0].contains("resourceNames"), "{}", roles[0]);
+}
+
+#[test]
+fn refuses_unnamed_contradictory_and_misplaced_grants() {
+    if !helm_available() {
+        return;
+    }
+    const NAMES: &str = "gatewayApi.secretReaderRbac.secrets[0].resourceNames={shop-tls}";
+    let cases: [(&[&str], &str); 6] = [
+        (
+            &["ferrumNamespace=shop"],
+            "has no resourceNames for namespace \"shop\"",
+        ),
+        (
+            &[
+                "ferrumNamespace=shop",
+                NAMES,
+                "gatewayApi.secretReaderRbac.secrets[1].namespace=certs",
+            ],
+            "has no resourceNames for namespace \"certs\"",
+        ),
+        (
+            &[
+                "ferrumNamespace=shop",
+                NAMES,
+                "gatewayApi.secretReaderRbac.secrets[0].allowAllSecrets=true",
+            ],
+            "sets both resourceNames and allowAllSecrets=true",
+        ),
+        (
+            &["ferrumNamespace=Prod_A", NAMES],
+            "resolves to namespace \"Prod_A\", which is not a Kubernetes namespace name",
+        ),
+        (&[NAMES], "while ferrumNamespace is unset"),
+        (&["ferrumNamespace=-shop", NAMES], "ferrumNamespace"),
+    ];
+    for (sets, message) in cases {
+        let error = render(sets).expect_err("the chart must refuse this grant");
+        assert!(error.contains(message), "{sets:?}: {error}");
+    }
 }
 
 #[test]
@@ -217,8 +399,8 @@ fn notes_tell_dp_operators_what_was_granted_or_that_nothing_was() {
 fn docs_describe_the_chart_grant() {
     let readme = read("README.md");
     assert!(
-        readme.contains("gatewayApi.secretReaderRbac"),
-        "chart README must document gatewayApi.secretReaderRbac"
+        readme.contains("gatewayApi.secretReaderRbac") && readme.contains("allowAllSecrets: true"),
+        "chart README must document gatewayApi.secretReaderRbac and its opt-in"
     );
     let docs = std::fs::read_to_string(
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("docs/frontend_tls.md"),
@@ -226,6 +408,7 @@ fn docs_describe_the_chart_grant() {
     .expect("read docs/frontend_tls.md");
     assert!(
         docs.contains("gatewayApi.secretReaderRbac")
+            && docs.contains("allowAllSecrets")
             && !docs.contains("The `ferrum-gateway` chart does not render this RBAC."),
         "frontend_tls.md must point at the chart grant"
     );
