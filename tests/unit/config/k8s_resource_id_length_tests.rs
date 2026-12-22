@@ -618,7 +618,7 @@ impl Controller {
             None,
         );
         assert!(
-            published.is_some(),
+            published.config.is_some(),
             "the reconcile changes the configuration"
         );
         refused

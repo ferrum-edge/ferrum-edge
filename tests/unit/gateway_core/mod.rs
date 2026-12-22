@@ -152,6 +152,7 @@ mod k8s_http_route_redirect_filters_tests;
 mod k8s_http_route_retry_tests;
 mod k8s_http_route_timeouts_tests;
 mod k8s_listenerset_translation_tests;
+mod k8s_one_pass_refusal_tests;
 mod k8s_resource_store_snapshot_tests;
 mod k8s_route_admission_size_limits_tests;
 mod k8s_route_host_overlap_arbitration_tests;

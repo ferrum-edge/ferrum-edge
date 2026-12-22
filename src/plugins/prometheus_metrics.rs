@@ -4180,6 +4180,16 @@ impl MetricsRegistry {
             "",
         );
         output.push_str(
+            "# HELP ferrum_k8s_controller_translations_abandoned_total Kubernetes reconciles that published nothing because translating the snapshot reached its pass limit or did not finish; the last published configuration stays in place.\n",
+        );
+        output.push_str("# TYPE ferrum_k8s_controller_translations_abandoned_total counter\n");
+        render_process_counter(
+            output,
+            "ferrum_k8s_controller_translations_abandoned_total",
+            snapshot.translations_abandoned,
+            "",
+        );
+        output.push_str(
             "# HELP ferrum_k8s_controller_full_syncs_total Periodic Kubernetes controller full-sync reconcile passes.\n",
         );
         output.push_str("# TYPE ferrum_k8s_controller_full_syncs_total counter\n");

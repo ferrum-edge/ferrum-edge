@@ -20406,15 +20406,16 @@ pub mod _test_support {
         )
     }
 
-    /// Test-only view of the crate-private reconcile status dispatch: plans
-    /// and patches both writers' batches exactly as a reconcile does (no route
-    /// conflicts, no translation reuse, default Gateway API status context).
+    /// Test-only view of the crate-private reconcile status dispatch:
+    /// translates the generation once, then plans and patches both writers'
+    /// batches from that translation exactly as a reconcile does (default
+    /// Gateway API status context).
     pub async fn run_status_patchers_for_test(
         gateway_writer: Option<crate::k8s_controller::status::GatewayApiStatusWriter>,
         istio_writer: Option<crate::k8s_controller::istio_status::IstioStatusWriter>,
         objects: Vec<crate::config_sources::k8s::K8sObject>,
         options: crate::config_sources::k8s::K8sTranslationOptions,
-        metrics: &crate::k8s_controller::metrics::ControllerMetrics,
+        metrics: &std::sync::Arc<crate::k8s_controller::metrics::ControllerMetrics>,
     ) {
         crate::k8s_controller::reconciler::run_status_patchers_for_test(
             gateway_writer,

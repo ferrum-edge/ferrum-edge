@@ -4197,7 +4197,17 @@ fn dispatch_proxy_contribution(
         rule_json_bytes,
         has_default,
         backend_scheme,
+        field_error: None,
     }
+}
+
+/// The first error a data plane would refuse `proxy` for. It merged into another
+/// proxy, so nothing else checks it: its fields may be dropped by the merge, or
+/// replace those of the proxy it merged into. Its listen path was admitted when
+/// the claim was translated.
+fn merged_claim_field_error(mut proxy: Proxy) -> Option<String> {
+    proxy.normalize_fields();
+    proxy.first_field_or_host_error().map(|(_, error)| error)
 }
 
 fn record_dispatch_proxy_contribution(
@@ -4223,6 +4233,9 @@ fn record_dispatch_proxy_contribution(
                 .rule_json_bytes
                 .extend(contribution.rule_json_bytes);
             recorded.has_default |= contribution.has_default;
+            if recorded.field_error.is_none() {
+                recorded.field_error = contribution.field_error;
+            }
         }
     }
 }
@@ -4256,7 +4269,7 @@ fn upsert_http_route_resources(
         let route_plugins = namespaced_resource_key(&proxy.namespace, &proxy.id)
             .and_then(|key| plugins_by_proxy.remove(&key))
             .unwrap_or_default();
-        let contribution = dispatch_proxy_contribution(&route_plugins, proxy.backend_scheme);
+        let mut contribution = dispatch_proxy_contribution(&route_plugins, proxy.backend_scheme);
         let proxy_key = namespaced_resource_key(&proxy.namespace, &proxy.id);
         // The exact `(route, parentRef, listener)` claims this proxy carries.
         // Both the refusal and the materialization branches below report
@@ -4265,17 +4278,17 @@ fn upsert_http_route_resources(
             .as_ref()
             .map(|key| acc.gateway_api_route_proxy_attachments_of(key))
             .unwrap_or_default();
-        // Size admission closed this translation's arbitration: a claim it did
-        // not serve then stays withdrawn, although the route that kept it off
-        // may be refused since ([`SettledRouteArbitration`]).
+        // This translation settled its arbitration: a claim it did not serve
+        // then stays withdrawn, although the route that kept it off may be
+        // refused since ([`SettledRouteArbitration`]).
         if let Some(settled) = settled.as_deref()
             && let Some(key) = proxy_key.as_ref()
             && !settled.serves(key, &route_key)
         {
             acc.warnings.push(format!(
                 "Gateway API route proxy {:?}/{:?} stays withdrawn: its host+path claim conflicted \
-                 with other routes, some of which were then refused for the size of their merged \
-                 mesh_route_dispatch configuration; it is re-evaluated when the routes change",
+                 with other routes, some of which were then refused; it is re-evaluated when the \
+                 routes change",
                 proxy.namespace, proxy.id
             ));
             acc.gateway_api_route_proxy_listeners.remove(key);
@@ -4341,6 +4354,7 @@ fn upsert_http_route_resources(
             // The claim materializes through the proxy it collapsed into, so
             // credit that proxy: withdrawing the survivor must take the merged
             // claim's status down with it.
+            contribution.field_error = merged_claim_field_error(proxy);
             record_dispatch_proxy_contribution(acc, &merged_into, &route_key, contribution);
             acc.record_gateway_api_materialized_route_attachments(&merged_into, &attachments);
             if let Some(key) = proxy_key {

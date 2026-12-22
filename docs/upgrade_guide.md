@@ -1556,9 +1556,11 @@ validation:
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
   those ports. A refused route no longer keeps other routes off a host and
   path, so refusing one can uncover another. The controller follows that for
-  five rounds in one reconcile. In the fifth it decides everything that is
-  left: claims that conflicted with a route refused there stay withdrawn, with
-  `Conflicted=True`, until the refused route is fixed or removed.
+  five rounds in one reconcile, whatever the routes are refused for. In the
+  fifth it decides everything that is left: claims that conflicted with a route
+  refused there stay withdrawn, with `Conflicted=True`, until the refused route
+  is fixed or removed. See
+  [Refused objects and translation passes](mesh.md#refused-objects-and-translation-passes).
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

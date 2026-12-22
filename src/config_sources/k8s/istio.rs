@@ -213,18 +213,21 @@ pub(super) fn translate(
 /// of having its route silently shadowed, or its upstream overwrite the
 /// owner's backends, while reporting accepted. The error is returned before
 /// anything is upserted, and the reconciler retranslates without the refused
-/// object, so the refusal is atomic.
+/// object, so the refusal is atomic. Every id is checked before the first one
+/// is claimed: a refused VirtualService owns none, so a third one that shares an
+/// id with it is not refused in the same pass.
 fn claim_virtual_service_ids(
     acc: &mut K8sAccumulator,
     virtual_service: &K8sObject,
     proxies: &[Proxy],
     upstreams: &[crate::config::types::Upstream],
 ) -> Result<(), K8sTranslateError> {
+    let mut proxy_keys = Vec::with_capacity(proxies.len());
     for proxy in proxies {
         let Some(key) = namespaced_resource_key(&proxy.namespace, &proxy.id) else {
             continue;
         };
-        if let Some(owner) = acc.claim_istio_virtual_service_proxy(&key, virtual_service) {
+        if let Some(owner) = acc.istio_virtual_service_proxy_conflict(&key, virtual_service) {
             return Err(invalid_resource(
                 virtual_service,
                 format!(
@@ -234,12 +237,14 @@ fn claim_virtual_service_ids(
                 ),
             ));
         }
+        proxy_keys.push(key);
     }
+    let mut upstream_keys = Vec::with_capacity(upstreams.len());
     for upstream in upstreams {
         let Some(key) = namespaced_resource_key(&upstream.namespace, &upstream.id) else {
             continue;
         };
-        if let Some(owner) = acc.claim_istio_virtual_service_upstream(&key, virtual_service) {
+        if let Some(owner) = acc.istio_virtual_service_upstream_conflict(&key, virtual_service) {
             return Err(invalid_resource(
                 virtual_service,
                 format!(
@@ -250,7 +255,9 @@ fn claim_virtual_service_ids(
                 ),
             ));
         }
+        upstream_keys.push(key);
     }
+    acc.claim_istio_virtual_service_ids(virtual_service, proxy_keys, upstream_keys);
     Ok(())
 }
 
