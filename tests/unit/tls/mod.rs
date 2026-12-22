@@ -9,6 +9,7 @@ mod client_trust_retirement_bounds_tests;
 mod client_trust_stream_setup_tests;
 mod client_trust_tests;
 mod crl_policy_tests;
+mod fips_hybrid_key_exchange_tests;
 mod fips_key_admission_tests;
 mod fips_kx_group_order_tests;
 mod fips_policy_tests;

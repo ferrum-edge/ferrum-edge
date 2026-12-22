@@ -1797,7 +1797,7 @@ pub async fn run(
     if let (Some(cert_path), Some(key_path)) =
         (&env_config.dtls_cert_path, &env_config.dtls_key_path)
     {
-        if let Err(e) = startup_security::validate_dtls_material(&env_config) {
+        if let Err(e) = startup_security::validate_dtls_material(&env_config, &tls_policy) {
             if let Err(listener_err) = shutdown_database_runtime_tasks(
                 &shutdown_tx,
                 &proxy_state,
