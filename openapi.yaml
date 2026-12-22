@@ -35736,8 +35736,9 @@ components:
         configs) is buffered and validated, including GET, HEAD, OPTIONS,
         DELETE, PUT, PATCH, and non-standard methods. Once a configured rule
         applies, an empty, absent, or non-UTF-8 representation fails closed
-        (400 request, 502 response) instead of being skipped, and native gRPC
-        always runs frame validation. The only exemptions are protocol-defined:
+        (400 request, 502 response) instead of being skipped, as does one whose
+        Content-Type charset or XML declaration names an encoding that does not
+        read the same as UTF-8, and native gRPC always runs frame validation. The only exemptions are protocol-defined:
         empty terminal gRPC error replies (a single valid non-zero grpc-status),
         and responses that carry no content by status/method semantics (1xx,
         204, 205, 304, and responses to HEAD). Early before_proxy inspection
@@ -36159,6 +36160,9 @@ components:
         Scalar elements contain text without structural members; namespace
         declarations remain valid. A present empty wrapped array becomes [];
         array containers reject unmodeled attributes, text, and wrapper children.
+        A declared encoding (Content-Type charset, XML declaration, multipart
+        part, or `_charset_` form field) must be UTF-8, or ASCII-compatible with
+        ASCII-only text; any other is a validation error.
         UTF-8 binary bodies receive full string-schema validation. Non-UTF-8
         binary bodies support boolean schemas, optional string-compatible type,
         byte-count minLength/maxLength, format: binary, and the annotations
