@@ -706,6 +706,54 @@ match `+` in a name as a space.
 `_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
 A header the function returns replaces every such spelling.
 
+### AI response plugins read hosted-tool results of the Responses API
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- what a tool the provider ran returned: the `output` and `error` of an MCP or
+  shell call, the `outputs` of a code interpreter call, and the `results` of a
+  file search;
+- the `action` or `actions` of a shell, computer, or web search call, the
+  `operation` of a patch call, and the `queries` of a file search.
+
+Both read them in a buffered response and in every event of a stream that
+carries them whole. In a stream, `ai_semantic_firewall` also evaluates a finished
+copy of a text that differs from the fragments it was streamed in; a copy that
+repeats them is not sent to the embedding provider again.
+
+**What to do.** Nothing if your rules should apply to this text. A response with
+long tool results sends more text to the embedding provider. To see what your
+rules match first, run `ai_semantic_firewall` with `mode: dry_run` and
+`ai_response_guard` with `action: warn`. To leave the results out of
+`ai_semantic_firewall`, list `extraction.response_json_paths` without
+`$.output[*].output`. A configuration that already sets `response_json_paths`
+keeps exactly the paths it lists, so add `$.output[*].output` there if you want
+the results evaluated.
+
+### AI response plugins read the texts beside a Responses API answer
+
+**Behavior change.** `ai_semantic_firewall` and `ai_response_guard` now also read:
+
+- the `title` and `filename` of each source in a content part's `annotations[]`;
+- the `revised_prompt` of an image generation;
+- the `pending_safety_checks` of a computer call;
+- the `error.message` of a failed response.
+
+`ai_semantic_firewall` also reads an output item's `content` or `summary` that is
+one string instead of a list of parts, and `ai_response_guard` the `description`
+and `title` of each tool that an `mcp_list_tools` or `tool_search_output` item
+lists. All of them are read in a buffered response and in a stream.
+`max_completion_length` counts none of the texts that `ai_response_guard` now
+reads.
+
+**What to do.** Nothing if your rules should apply to this text. With
+`action: redact`, a match is replaced in the title, file name, or description that
+the client receives. To see what your rules match first, run
+`ai_semantic_firewall` with `mode: dry_run` and `ai_response_guard` with
+`action: warn`. A configuration that sets `extraction.response_json_paths` reads
+the sources, image prompts, and safety checks through `$.output[*].output`, and
+the error message through `$.output_text`.
+
 ### A TLS policy that DTLS cannot use stops startup (#8097)
 
 **Breaking.** The DTLS stack signs with ECDSA certificates only and has no

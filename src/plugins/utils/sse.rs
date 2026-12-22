@@ -28,6 +28,7 @@
 //! covers the request-side case.
 use super::super::RequestContext;
 use super::ai_response_shapes::{MessageSideText, visit_message_side_texts};
+use super::responses_finished::KnownTexts;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -662,6 +663,11 @@ pub enum SseTextKind {
     /// (`response.function_call_arguments.delta` events; extended shapes add
     /// the other tool kinds, see [`is_responses_tool_input_delta`]).
     ResponsesArguments,
+    /// What a tool the provider ran returned (`$.output[*].output`), the sources
+    /// an answer cites included. No event streams it in fragments, so only
+    /// [`visit_finished_texts`](super::responses_finished::visit_finished_texts)
+    /// produces it.
+    ResponsesToolResult,
     /// Responses-API tool name, announced by `response.output_item.*`
     /// (`$.output[*].name`). Extended shapes only.
     ResponsesToolName,
@@ -1028,6 +1034,9 @@ pub struct SseReassembler {
     side_text_positions: HashMap<SideTextKey, usize>,
     /// The newest prose went to `side_texts` rather than to the answer.
     side_text_is_newest: bool,
+    /// Texts of a Responses-API stream that were read already. Extended shapes
+    /// only.
+    known_texts: KnownTexts,
 }
 
 /// Which text one [`SseReassembler`] side accumulator holds.
@@ -1386,6 +1395,17 @@ impl SseReassembler {
     /// content it never scanned. Sticky once set.
     pub fn provider_stream_uninspectable(&self) -> bool {
         self.provider_uninspectable
+    }
+
+    /// The texts of a Responses-API stream that were read already, so that a
+    /// caller can tell a finished copy that only repeats one of them.
+    pub fn known_texts(&self) -> &KnownTexts {
+        &self.known_texts
+    }
+
+    /// See [`known_texts`](Self::known_texts).
+    pub fn known_texts_mut(&mut self) -> &mut KnownTexts {
+        &mut self.known_texts
     }
 
     /// Whether this is a Gemini stream with independently rendered candidates.
@@ -2416,11 +2436,13 @@ impl SseReassembler {
             let output = index_field(frame, "output_index").unwrap_or(0);
             let content = index_field(frame, "content_index").unwrap_or(0);
             self.responses_text_mut(output, content).push_str(delta);
+            self.note_responses_fragment(SseTextKind::ResponsesText, output, content, delta);
         } else if event_type.ends_with("function_call_arguments.delta")
             || (self.extended_provider_shapes && is_responses_tool_input_delta(event_type))
         {
             let output = index_field(frame, "output_index").unwrap_or(0);
             self.responses_call_mut(output).arguments.push_str(delta);
+            self.note_responses_fragment(SseTextKind::ResponsesArguments, output, 0, delta);
         } else if self.extended_provider_shapes
             && let Some((kind, location)) = responses_side_text_delta(event_type)
         {
@@ -2429,6 +2451,21 @@ impl SseReassembler {
                 .or_else(|| index_field(frame, "summary_index"))
                 .unwrap_or(0);
             self.push_side_text(kind, location, (output, part), delta);
+            self.note_responses_fragment(kind, output, part, delta);
+        }
+    }
+
+    /// Remember one fragment of a Responses-API text, which the stream repeats
+    /// when it is finished.
+    fn note_responses_fragment(
+        &mut self,
+        kind: SseTextKind,
+        output: usize,
+        part: usize,
+        fragment: &str,
+    ) {
+        if self.extended_provider_shapes {
+            self.known_texts.push_fragment(kind, output, part, fragment);
         }
     }
 
@@ -2449,6 +2486,12 @@ impl SseReassembler {
             let call = self.responses_call_mut(output);
             if !call.name.ends_with(name) {
                 call.name.push_str(name);
+                // A windowed caller drops the name once it was read, so the
+                // `done` event puts it back.
+                let kind = SseTextKind::ResponsesToolName;
+                if !self.known_texts.contains(kind, name) {
+                    self.known_texts.push_fragment(kind, output, 0, name);
+                }
             }
         }
     }

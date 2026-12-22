@@ -103,6 +103,143 @@ fn responses_output_with(item: Value) -> Value {
     })
 }
 
+/// Output items of the tools a Responses API provider runs, with the marker in
+/// what the tool returned.
+fn hosted_tool_results() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "openai responses mcp call output[].output",
+            json!({
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "server_label": "crm",
+                "name": "lookup_account",
+                "arguments": "{}",
+                "output": json!({"note": MARKER}).to_string()
+            }),
+        ),
+        (
+            "openai responses mcp call output[].error",
+            json!({
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "server_label": "crm",
+                "name": "lookup_account",
+                "arguments": "{}",
+                "output": null,
+                "error": {
+                    "type": "mcp_tool_execution_error",
+                    "content": [{"type": "text", "text": MARKER}]
+                }
+            }),
+        ),
+        (
+            "openai responses code interpreter output[].outputs[].logs",
+            json!({
+                "type": "code_interpreter_call",
+                "id": "ci_1",
+                "code": "print(note)",
+                "outputs": [{"type": "logs", "logs": MARKER}]
+            }),
+        ),
+        (
+            "openai responses file search output[].results[].text",
+            json!({
+                "type": "file_search_call",
+                "id": "fs_1",
+                "queries": ["account"],
+                "results": [
+                    {"file_id": "file_1", "filename": "a.txt", "score": 0.9, "text": MARKER}
+                ]
+            }),
+        ),
+        (
+            "openai responses shell output[].output[].stdout",
+            json!({
+                "type": "shell_call_output",
+                "id": "sho_1",
+                "call_id": "call_1",
+                "output": [{
+                    "stdout": MARKER,
+                    "stderr": "",
+                    "outcome": {"type": "exit", "exit_code": 0}
+                }]
+            }),
+        ),
+    ]
+}
+
+/// Other output items of a Responses API response, with the marker in a text
+/// that a client shows beside the answer or in place of it.
+fn output_items_with_text() -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "openai responses message output[].content as one text",
+            json!({"type": "message", "role": "assistant", "content": MARKER}),
+        ),
+        (
+            "openai responses reasoning output[].summary as one text",
+            json!({"type": "reasoning", "id": "rs_1", "summary": MARKER}),
+        ),
+        (
+            "openai responses output[].content[].annotations[].title",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": ANSWER,
+                "annotations": [{
+                    "type": "url_citation",
+                    "url": "https://example.com",
+                    "title": MARKER,
+                    "start_index": 0,
+                    "end_index": 4
+                }]
+            }]}),
+        ),
+        (
+            "openai responses output[].content[].annotations[].filename",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": ANSWER,
+                "annotations": [
+                    {"type": "file_citation", "file_id": "file_1", "filename": MARKER, "index": 4}
+                ]
+            }]}),
+        ),
+        (
+            "openai responses image generation output[].revised_prompt",
+            json!({
+                "type": "image_generation_call",
+                "id": "ig_1",
+                "status": "completed",
+                "result": "aGk=",
+                "revised_prompt": MARKER
+            }),
+        ),
+        (
+            "openai responses computer call output[].pending_safety_checks[].message",
+            json!({
+                "type": "computer_call",
+                "id": "cu_1",
+                "call_id": "call_1",
+                "action": {"type": "wait"},
+                "pending_safety_checks": [
+                    {"id": "sc_1", "code": "malicious_instructions", "message": MARKER}
+                ]
+            }),
+        ),
+    ]
+}
+
+/// A Responses API response that failed, with the marker in the reason.
+fn failed_response() -> Value {
+    json!({
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": MARKER},
+        "output": []
+    })
+}
+
 /// A Bedrock Converse response with an unremarkable answer and `block` beside
 /// it.
 fn converse_content_with(block: Value) -> Value {
@@ -248,6 +385,41 @@ fn response_shapes_beside_the_answer() -> Vec<ResponseShape> {
             })),
         ),
         read_by_both(
+            "openai responses local shell output[].action",
+            responses_output_with(json!({
+                "type": "local_shell_call",
+                "id": "lsh_1",
+                "call_id": "call_1",
+                "action": {"type": "exec", "command": ["echo", MARKER], "env": {}}
+            })),
+        ),
+        read_by_both(
+            "openai responses apply patch output[].operation",
+            responses_output_with(json!({
+                "type": "apply_patch_call",
+                "id": "apc_1",
+                "call_id": "call_1",
+                "operation": {"type": "update_file", "path": "a.txt", "diff": MARKER}
+            })),
+        ),
+        read_by_both(
+            "openai responses web search output[].action",
+            responses_output_with(json!({
+                "type": "web_search_call",
+                "id": "ws_1",
+                "action": {"type": "search", "query": MARKER}
+            })),
+        ),
+        read_by_both(
+            "openai responses file search output[].queries",
+            responses_output_with(json!({
+                "type": "file_search_call",
+                "id": "fs_1",
+                "queries": [MARKER],
+                "results": null
+            })),
+        ),
+        read_by_both(
             "anthropic content[] tool_use name",
             json!({
                 "type": "message",
@@ -351,6 +523,16 @@ fn response_shapes_beside_the_answer() -> Vec<ResponseShape> {
 
 fn response_shapes() -> Vec<ResponseShape> {
     let mut shapes = response_shapes_beside_the_answer();
+    shapes.extend(
+        hosted_tool_results()
+            .into_iter()
+            .chain(output_items_with_text())
+            .map(|(name, item)| read_by_both(name, responses_output_with(item))),
+    );
+    shapes.push(read_by_both(
+        "openai responses error.message",
+        failed_response(),
+    ));
     shapes.extend([
         ResponseShape {
             name: "openai chat choices[].message.content",
@@ -910,6 +1092,132 @@ fn stream_shapes_beside_the_answer() -> Vec<StreamShape> {
     ]
 }
 
+/// The marker whole in one event of a Responses API stream, beside a streamed
+/// answer: what a hosted tool returned and the other texts that no event delivers
+/// in fragments, and finished copies that say something else than their
+/// fragments.
+fn responses_streams_with_finished_output() -> Vec<(String, String)> {
+    let answer = |text: &str| {
+        json!({
+            "type": "response.output_text.delta",
+            "output_index": 0,
+            "content_index": 0,
+            "delta": text
+        })
+    };
+    let completed = |output: Value| {
+        json!({
+            "type": "response.completed",
+            "response": {"object": "response", "status": "completed", "output": output}
+        })
+    };
+    let item_done = |index: usize, item: &Value| json!({"type": "response.output_item.done", "output_index": index, "item": item});
+    let message = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": MARKER}]
+    });
+
+    let mut streams = Vec::new();
+    for (name, item) in hosted_tool_results()
+        .into_iter()
+        .chain(output_items_with_text())
+    {
+        streams.push((
+            format!("{name} in response.output_item.done"),
+            vec![item_done(1, &item)],
+        ));
+        streams.push((
+            format!("{name} in response.completed"),
+            vec![completed(json!([item]))],
+        ));
+    }
+    let annotation = json!({"type": "url_citation", "url": "https://example.com", "title": MARKER});
+    streams.extend([
+        (
+            "response.output_text.annotation.added".to_string(),
+            vec![json!({
+                "type": "response.output_text.annotation.added",
+                "output_index": 0,
+                "content_index": 0,
+                "annotation_index": 0,
+                "annotation": annotation
+            })],
+        ),
+        (
+            "an annotation in response.content_part.done".to_string(),
+            vec![json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": ANSWER, "annotations": [annotation]}
+            })],
+        ),
+        (
+            "response.failed".to_string(),
+            vec![json!({"type": "response.failed", "response": failed_response()})],
+        ),
+        (
+            "response.output_text.done".to_string(),
+            vec![json!({
+                "type": "response.output_text.done",
+                "output_index": 0,
+                "content_index": 0,
+                "text": MARKER
+            })],
+        ),
+        (
+            "response.content_part.done".to_string(),
+            vec![json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": MARKER}
+            })],
+        ),
+        (
+            "response.output_item.done".to_string(),
+            vec![item_done(0, &message)],
+        ),
+        (
+            "response.completed".to_string(),
+            vec![completed(json!([message]))],
+        ),
+        (
+            "response.refusal.done".to_string(),
+            vec![json!({
+                "type": "response.refusal.done",
+                "output_index": 0,
+                "content_index": 1,
+                "refusal": MARKER
+            })],
+        ),
+        (
+            "response.function_call_arguments.done".to_string(),
+            vec![
+                json!({
+                    "type": "response.function_call_arguments.delta",
+                    "output_index": 1,
+                    "delta": "{}"
+                }),
+                json!({
+                    "type": "response.function_call_arguments.done",
+                    "output_index": 1,
+                    "arguments": json!({"note": MARKER}).to_string()
+                }),
+            ],
+        ),
+    ]);
+    streams
+        .into_iter()
+        .map(|(name, events)| {
+            let mut frames = vec![answer("Here is "), answer("what I found.")];
+            frames.extend(events);
+            (name, sse(&frames))
+        })
+        .collect()
+}
+
 fn stream_shapes() -> Vec<StreamShape> {
     let arguments = json!({"amount": 5}).to_string();
     let ollama_done =
@@ -1213,6 +1521,37 @@ async fn every_response_plugin_reads_every_provider_stream() {
                 "ai_tool_governor `{name}` text under {inspect_key}: {result:?}"
             );
         }
+    }
+}
+
+/// A Responses API stream hands some output over whole: every hosted-tool result,
+/// the sources an answer cites, the reason of a failure, and a copy of each text
+/// when it is finished. Both plugins read it there.
+#[tokio::test]
+async fn both_response_plugins_read_output_a_stream_hands_over_whole() {
+    for (name, body) in responses_streams_with_finished_output() {
+        let (result, ctx) = semantic_firewall_on_stream(SSE, &body).await;
+        assert!(
+            rejected(&result),
+            "ai_semantic_firewall `{name}`: {result:?}"
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("ai_semantic_firewall.rule_ids")
+                .map(String::as_str),
+            Some("response_leakage"),
+            "ai_semantic_firewall `{name}`"
+        );
+
+        let (result, ctx) = response_guard_on_stream(SSE, &body).await;
+        assert!(rejected(&result), "ai_response_guard `{name}`: {result:?}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_rejected")
+                .map(String::as_str),
+            Some("pii:parity_marker"),
+            "ai_response_guard `{name}`"
+        );
     }
 }
 

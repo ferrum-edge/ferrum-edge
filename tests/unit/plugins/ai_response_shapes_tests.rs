@@ -2,11 +2,16 @@
 //! the AI response plugins.
 
 use ferrum_edge::plugins::utils::ai_response_shapes::{
-    MessageField, MessageSideText, RecordField, RecordTextAssembler, carries_unread_text,
-    is_json_record_stream, is_json_records_media_type, looks_like_json, parse_json_records,
-    stream_frame_array, visit_message_fields, visit_message_fields_mut, visit_message_side_texts,
+    MessageField, MessageSideText, OutputItemField, RecordField, RecordTextAssembler,
+    annotation_lines, carries_unread_text, is_json_record_stream, is_json_records_media_type,
+    looks_like_json, parse_json_records, response_error_message, response_error_message_mut,
+    stream_frame_array, visit_annotation_texts, visit_annotation_texts_mut, visit_message_fields,
+    visit_message_fields_mut, visit_message_side_texts, visit_output_item_fields,
+    visit_output_item_fields_mut, visit_tool_descriptions, visit_tool_descriptions_mut,
+    visit_tool_result_strings, visit_tool_result_strings_mut,
 };
 use serde_json::{Value, json};
+use std::borrow::Cow;
 
 #[test]
 fn record_stream_media_types_ignore_case_and_parameters() {
@@ -172,6 +177,189 @@ fn the_reading_and_rewriting_walks_visit_the_same_fields() {
     });
     assert_eq!(read, rewritten);
     assert_eq!(read.len(), 16);
+}
+
+/// The same for one item of the Responses API `output[]`, and for the strings of
+/// a hosted-tool result in it.
+#[test]
+fn the_walks_over_an_output_item_visit_the_same_fields() {
+    let mut item = json!({
+        "type": "some_call",
+        "id": "id",
+        "name": "1",
+        "arguments": "2",
+        "input": "3",
+        "code": "4",
+        "action": {"command": ["5"]},
+        "actions": [{"type": "type", "text": "6"}],
+        "operation": {"diff": "7"},
+        "queries": ["8"],
+        "output": "9",
+        "outputs": [{"type": "logs", "logs": "10"}],
+        "results": [{"file_id": "f", "text": "11"}],
+        "result": "12",
+        "error": {"message": "13"},
+        "content": [{"type": "output_text", "text": "14"}],
+        "summary": [{"type": "summary_text", "text": "15"}],
+        "revised_prompt": "16",
+        "pending_safety_checks": [{"id": "id", "message": "17"}],
+        "tools": [{"name": "a", "description": "18"}]
+    });
+    let mut read: Vec<(OutputItemField, &str, Value)> = Vec::new();
+    visit_output_item_fields(&item, &mut |field, name, value| {
+        read.push((field, name, value.clone()));
+    });
+    let mut rewritten: Vec<(OutputItemField, &str, Value)> = Vec::new();
+    visit_output_item_fields_mut(&mut item, &mut |field, name, value| {
+        rewritten.push((field, name, value.take()));
+    });
+    assert_eq!(read, rewritten);
+    assert_eq!(read.len(), 18);
+
+    let mut image = json!({"type": "image_generation_call", "result": "aGk="});
+    visit_output_item_fields(&image, &mut |_, name, _| panic!("read {name}"));
+    visit_output_item_fields_mut(&mut image, &mut |_, name, _| panic!("rewrote {name}"));
+}
+
+#[test]
+fn a_tool_result_is_read_and_rewritten_string_by_string() {
+    let mut result = json!([
+        {"type": "text", "text": "a", "id": "x", "score": 0.5},
+        {"type": "input_image", "image_url": "x", "file_id": "x"},
+        {"type": "input_file", "file_data": "x", "text": "b"},
+        {"stdout": "c", "nested": {"note": ["d", null, true]}, "encrypted_content": "x"},
+        "e"
+    ]);
+    let mut read: Vec<String> = Vec::new();
+    visit_tool_result_strings(&result, &mut |text| read.push(text.to_string()));
+    read.sort_unstable();
+    assert_eq!(read, ["a", "b", "c", "d", "e"]);
+
+    let text = OutputItemField::ToolResult
+        .text(&result)
+        .map(Cow::into_owned);
+    let mut lines: Vec<String> = text
+        .iter()
+        .flat_map(|text| text.lines())
+        .map(str::to_string)
+        .collect();
+    lines.sort_unstable();
+    assert_eq!(lines, read);
+
+    let mut rewritten: Vec<String> = Vec::new();
+    visit_tool_result_strings_mut(&mut result, &mut |value| {
+        rewritten.extend(value.take().as_str().map(str::to_string));
+    });
+    rewritten.sort_unstable();
+    assert_eq!(rewritten, read);
+}
+
+/// Only the texts that explain a tool are read. The rest of a definition is
+/// names and accepted values.
+#[test]
+fn the_walks_over_tool_definitions_visit_the_same_descriptions() {
+    let mut tools = json!([
+        {
+            "name": "x",
+            "description": "a",
+            "annotations": {"title": "b", "readOnlyHint": true},
+            "input_schema": {
+                "type": "object",
+                "properties": {
+                    "description": {"type": "string", "description": "c", "enum": ["x"]},
+                    "title": {"items": {"description": "d"}, "default": "x"}
+                }
+            }
+        },
+        {"type": "namespace", "name": "x", "description": null, "tools": [
+            {"type": "function", "name": "x", "description": "e"}
+        ]}
+    ]);
+    let mut read: Vec<String> = Vec::new();
+    visit_tool_descriptions(&tools, &mut |text| read.push(text.to_string()));
+    let mut rewritten: Vec<String> = Vec::new();
+    visit_tool_descriptions_mut(&mut tools, &mut |value| {
+        rewritten.extend(value.take().as_str().map(str::to_string));
+    });
+    assert_eq!(rewritten, read);
+    read.sort_unstable();
+    assert_eq!(read, ["a", "b", "c", "d", "e"]);
+}
+
+#[test]
+fn an_annotation_names_its_source() {
+    let mut annotation = json!({
+        "type": "url_citation", "url": "x", "file_id": "x", "title": "a", "filename": "b"
+    });
+    let mut read: Vec<(&str, String)> = Vec::new();
+    visit_annotation_texts(&annotation, &mut |name, text| {
+        read.push((name, text.to_string()));
+    });
+    assert_eq!(
+        read,
+        [("title", "a".to_string()), ("filename", "b".to_string())]
+    );
+    let mut rewritten: Vec<Value> = Vec::new();
+    visit_annotation_texts_mut(&mut annotation, &mut |value| rewritten.push(value.take()));
+    assert_eq!(rewritten, [json!("a"), json!("b")]);
+
+    // A source that is cited again is no second text.
+    let part = json!({"type": "output_text", "text": "x", "annotations": [
+        {"title": "a"}, {"title": "b"}, {"title": "a"}, {"title": 1}, "x"
+    ]});
+    assert_eq!(annotation_lines(&part), "a\nb");
+    for none in [
+        json!({"text": "x"}),
+        json!({"annotations": null}),
+        json!("x"),
+    ] {
+        assert_eq!(annotation_lines(&none), "", "{none}");
+    }
+}
+
+/// Only a Responses API document has a message in place of an answer. An error
+/// body is no answer.
+#[test]
+fn a_failed_response_says_why() {
+    for (mut document, expected) in [
+        (
+            json!({"object": "response", "error": {"message": "a"}}),
+            Some(json!("a")),
+        ),
+        (
+            json!({"output": [], "error": {"code": "x", "message": "a"}}),
+            Some(json!("a")),
+        ),
+        (
+            json!({"object": "response", "error": null, "output": []}),
+            None,
+        ),
+        (json!({"object": "response", "output": []}), None),
+        (json!({"error": {"message": "a"}}), None),
+        (json!({"output": "x", "error": {"message": "a"}}), None),
+    ] {
+        assert_eq!(response_error_message(&document), expected.as_ref());
+        let rewritten = response_error_message_mut(&mut document).map(Value::take);
+        assert_eq!(rewritten, expected);
+    }
+}
+
+/// What a tool is run with is evaluated as one text, whichever way it arrives.
+#[test]
+fn tool_input_is_a_string_or_a_serialized_document() {
+    for (value, expected) in [
+        (json!("ls -l"), Some("ls -l")),
+        (json!({"command": ["ls"]}), Some(r#"{"command":["ls"]}"#)),
+        (json!(["q"]), Some(r#"["q"]"#)),
+        (json!(null), None),
+        (json!(1), None),
+    ] {
+        assert_eq!(
+            OutputItemField::ToolInput.text(&value).as_deref(),
+            expected,
+            "{value}"
+        );
+    }
 }
 
 #[test]

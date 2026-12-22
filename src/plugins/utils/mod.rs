@@ -59,6 +59,7 @@ pub mod replay_authority;
 pub mod replay_partition;
 pub(crate) mod resource_uri;
 pub mod response_body;
+pub mod responses_finished;
 pub mod route_header_transform;
 pub mod runtime_bool_gate;
 pub mod scope_role_check;

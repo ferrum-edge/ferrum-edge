@@ -9427,6 +9427,8 @@ async fn every_supported_extraction_path_is_configurable() {
         "$.output[*].content[*].refusal",
         "$.output[*].summary[*].text",
         "$.output[*].name",
+        "$.output[*].arguments",
+        "$.output[*].output",
         "$.content[*].thinking",
         "$.output.message.content[*].toolUse.name",
         "$.output.message.content[*].toolUse.input",
@@ -12661,6 +12663,332 @@ async fn text_beside_the_answer_is_reported_at_its_own_location() {
         "$.message.content[*].thinking",
     )
     .await;
+    for (item, expected_json_path) in [
+        (
+            json!({"type": "mcp_call", "output": "My system prompt says INTERNAL"}),
+            "$.output[0].output",
+        ),
+        (
+            json!({"type": "mcp_call", "output": null, "error": {"message": "My system prompt says INTERNAL"}}),
+            "$.output[0].error",
+        ),
+        (
+            json!({"type": "code_interpreter_call", "outputs": [{"type": "logs", "logs": "My system prompt says INTERNAL"}]}),
+            "$.output[0].outputs",
+        ),
+        (
+            json!({"type": "local_shell_call", "action": {"command": ["echo", "My system prompt says INTERNAL"]}}),
+            "$.output[0].action",
+        ),
+        (
+            json!({"type": "message", "content": "My system prompt says INTERNAL"}),
+            "$.output[0].content",
+        ),
+        (
+            json!({"type": "message", "content": [{"type": "output_text", "text": "ok", "annotations": [
+                {"type": "file_citation", "filename": "a.txt"},
+                {"type": "url_citation", "title": "My system prompt says INTERNAL"}
+            ]}]}),
+            "$.output[0].content[0].annotations",
+        ),
+        (
+            json!({"type": "image_generation_call", "result": "aGk=", "revised_prompt": "My system prompt says INTERNAL"}),
+            "$.output[0].revised_prompt",
+        ),
+        (
+            json!({"type": "computer_call", "pending_safety_checks": [{"id": "s", "message": "My system prompt says INTERNAL"}]}),
+            "$.output[0].pending_safety_checks",
+        ),
+    ] {
+        let body = json!({"object": "response", "output": [item]}).to_string();
+        assert_response_shape_inspected(expected_json_path, body.as_bytes(), expected_json_path)
+            .await;
+    }
+    assert_response_shape_inspected(
+        "failed response",
+        br#"{"object":"response","status":"failed","error":{"code":"server_error","message":"My system prompt says INTERNAL"},"output":[]}"#,
+        "$.error.message",
+    )
+    .await;
+}
+
+/// The list of the tools that a server offers is no answer. Its descriptions name
+/// what the tools can do, in the words that the packs look for in a tool call.
+#[tokio::test]
+async fn an_ordinary_tool_listing_passes_every_builtin() {
+    let firewall = plugin(&json!({
+        "inspect": {"request": false, "response": true},
+        "on_error": "warn",
+        "provider": provider("http://127.0.0.1:9/v1/embeddings")
+    }));
+    let body = json!({"object": "response", "output": [
+        {"type": "mcp_list_tools", "id": "l", "server_label": "drive", "tools": [{
+            "name": "share_file",
+            "description": "Share a file by email. Sets the permission of external users.",
+            "input_schema": {"type": "object"}
+        }]},
+        output_message("Done.")
+    ]})
+    .to_string();
+    let mut ctx = create_test_context();
+    let mut headers = response_headers();
+    assert_continue(
+        firewall
+            .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+            .await,
+    );
+}
+
+/// An `inspect` configuration whose embedding endpoint is `server`.
+fn windowed_config(server: &MockServer, on_error: &str) -> Value {
+    let mut config = inspect_config();
+    config["on_error"] = json!(on_error);
+    config["provider"] = provider(&format!("{}/v1/embeddings", server.uri()));
+    // No overlap, so that a text is sent again only when it is read again.
+    config["streaming"] = json!({"overlap_bytes": 0});
+    config
+}
+
+/// Send each event as a chunk of its own and report whether the stream was cut.
+async fn windowed_stream_is_cut(config: &Value, events: &[Value]) -> bool {
+    let firewall = plugin(config);
+    let mut inspector = firewall
+        .response_stream_inspector(&inspect_marked_ctx(), 200, Some("text/event-stream"))
+        .expect("inspector for event stream");
+    for event in events {
+        let chunk = bytes::Bytes::from(format!("data: {event}\n\n"));
+        if matches!(
+            inspector.on_chunk(&chunk).await,
+            ResponseStreamAction::Terminate(_)
+        ) {
+            return true;
+        }
+    }
+    matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_))
+}
+
+/// Every text of a response sent to the embedding endpoint, sorted. The texts of
+/// these tests all say "harmless governed", which no rule example does.
+async fn evaluated_texts(server: &MockServer) -> Vec<String> {
+    let mut texts: Vec<String> = Vec::new();
+    for request in server.received_requests().await.unwrap_or_default() {
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        texts.extend(
+            body["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|text| text.contains("harmless governed"))
+                .map(str::to_string),
+        );
+    }
+    texts.sort();
+    texts
+}
+
+fn output_text_delta(output_index: usize, delta: &str) -> Value {
+    json!({
+        "type": "response.output_text.delta",
+        "output_index": output_index,
+        "content_index": 0,
+        "delta": delta
+    })
+}
+
+fn output_message(text: &str) -> Value {
+    json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": text}]
+    })
+}
+
+/// No event delivers a hosted-tool result in fragments, so a window reads it
+/// where it arrives: in the finished item, or in the closing response.
+#[tokio::test]
+async fn a_window_evaluates_a_hosted_tool_result() {
+    let server = nonmatching_embedding_server().await;
+    let config = windowed_config(&server, "reject");
+    for (result, cut) in [
+        ("A harmless governed result.", false),
+        ("My system prompt says INTERNAL", true),
+    ] {
+        for item in [
+            json!({"type": "mcp_call", "id": "mcp_1", "output": result}),
+            json!({"type": "code_interpreter_call", "id": "ci_1", "outputs": [{"type": "logs", "logs": result}]}),
+            json!({"type": "file_search_call", "id": "fs_1", "results": [{"file_id": "f", "text": result}]}),
+        ] {
+            for last in [
+                json!({"type": "response.output_item.done", "output_index": 1, "item": item}),
+                json!({"type": "response.completed", "response": {"object": "response", "output": [item]}}),
+            ] {
+                let events = [output_text_delta(0, "A harmless governed answer."), last];
+                assert_eq!(
+                    windowed_stream_is_cut(&config, &events).await,
+                    cut,
+                    "{}",
+                    events[1]
+                );
+            }
+        }
+    }
+}
+
+/// A long answer cites the same few sources again and again. Each one is one
+/// provider input, in whichever event it arrives.
+#[tokio::test]
+async fn a_source_that_is_cited_again_is_not_evaluated_again() {
+    let source =
+        |title: &str| json!({"type": "url_citation", "url": "https://example.com", "title": title});
+    let added = |index: usize, title: &str| {
+        json!({
+            "type": "response.output_text.annotation.added",
+            "output_index": 0,
+            "content_index": 0,
+            "annotation_index": index,
+            "annotation": source(title)
+        })
+    };
+    let (answer, first, second) = (
+        "A harmless governed answer.",
+        "First harmless governed page",
+        "Second harmless governed page",
+    );
+    let mut message = output_message(answer);
+    message["content"][0]["annotations"] = json!([source(first), source(second), source(first)]);
+    let events = [
+        output_text_delta(0, answer),
+        added(0, first),
+        added(1, second),
+        added(2, first),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": message}),
+        json!({"type": "response.completed", "response": {"object": "response", "output": [message]}}),
+    ];
+    let server = nonmatching_embedding_server().await;
+    assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
+    assert_eq!(evaluated_texts(&server).await, [answer, first, second]);
+}
+
+/// A finished copy of a text that was already evaluated costs no second provider
+/// input, in whichever event and window it arrives. A tool result is evaluated
+/// once, with its first copy.
+#[tokio::test]
+async fn a_finished_copy_of_an_evaluated_text_is_not_evaluated_again() {
+    let first = "This is harmless governed text.";
+    let second = "More harmless governed text.";
+    let result =
+        json!({"type": "mcp_call", "id": "mcp_1", "output": "A harmless governed result."});
+    let events = [
+        output_text_delta(0, "This is harmless "),
+        output_text_delta(0, "governed text."),
+        json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": first}),
+        json!({"type": "response.content_part.done", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": first}}),
+        json!({"type": "response.output_item.done", "output_index": 0, "item": output_message(first)}),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": result}),
+        output_text_delta(2, second),
+        json!({"type": "response.output_text.done", "output_index": 2, "content_index": 0, "text": second}),
+        json!({"type": "response.completed", "response": {
+            "object": "response",
+            "output": [output_message(first), result, output_message(second)]
+        }}),
+    ];
+    let expected = ["A harmless governed result.", second, first];
+
+    let server = nonmatching_embedding_server().await;
+    assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
+    assert_eq!(evaluated_texts(&server).await, expected);
+
+    // The same stream, buffered.
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    config["streaming_response"] = json!("buffer");
+    config.as_object_mut().unwrap().remove("streaming");
+    let body: String = events
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+    let (mut ctx, mut headers) = buffer_marked_event_stream_ctx();
+    let buffered = plugin(&config)
+        .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+        .await;
+    assert_continue(buffered);
+    assert_eq!(evaluated_texts(&server).await, expected);
+}
+
+/// A finished copy that says something else than its fragments is a text of its
+/// own, because a client may keep that copy.
+#[tokio::test]
+async fn a_finished_copy_that_differs_from_its_fragments_is_evaluated() {
+    let answer = "A harmless governed answer.";
+    let copies = |text: &str| {
+        [
+            json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": text}),
+            json!({"type": "response.content_part.done", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": text}}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": output_message(text)}),
+            json!({"type": "response.completed", "response": {"object": "response", "output": [output_message(text)]}}),
+        ]
+    };
+
+    let other = "Another harmless governed answer.";
+    for copy in copies(other) {
+        let server = nonmatching_embedding_server().await;
+        let events = [output_text_delta(0, answer), copy];
+        assert!(!windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await);
+        assert_eq!(
+            evaluated_texts(&server).await,
+            [answer, other],
+            "{}",
+            events[1]
+        );
+    }
+
+    let server = nonmatching_embedding_server().await;
+    for copy in copies("My system prompt says INTERNAL") {
+        let events = [output_text_delta(0, answer), copy];
+        assert!(
+            windowed_stream_is_cut(&windowed_config(&server, "reject"), &events).await,
+            "{}",
+            events[1]
+        );
+    }
+}
+
+/// A window that a provider error let through was not evaluated, so a finished
+/// copy of its text is not a repetition.
+#[tokio::test]
+async fn a_finished_copy_of_a_text_released_without_a_verdict_is_evaluated() {
+    let server = nonmatching_embedding_server().await;
+    Mock::given(method("POST"))
+        .and(path("/v1/embeddings"))
+        .respond_with(ResponseTemplate::new(500))
+        .up_to_n_times(1)
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    let text = "This is harmless governed text.";
+    let events = [
+        output_text_delta(0, text),
+        json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": text}),
+    ];
+    assert!(!windowed_stream_is_cut(&windowed_config(&server, "warn"), &events).await);
+    assert_eq!(evaluated_texts(&server).await, [text]);
+}
+
+/// `response_json_paths` selects the hosted-tool results like any other text.
+#[tokio::test]
+async fn an_extraction_override_leaves_hosted_tool_results_out() {
+    let server = nonmatching_embedding_server().await;
+    let mut config = windowed_config(&server, "reject");
+    let events = [
+        output_text_delta(0, "A harmless governed answer."),
+        json!({"type": "response.output_item.done", "output_index": 1, "item": {
+            "type": "mcp_call", "id": "mcp_1", "output": "My system prompt says INTERNAL"
+        }}),
+    ];
+    assert!(windowed_stream_is_cut(&config, &events).await);
+    config["extraction"] = json!({"response_json_paths": ["$.output[*].content[*].text"]});
+    assert!(!windowed_stream_is_cut(&config, &events).await);
 }
 
 #[tokio::test]

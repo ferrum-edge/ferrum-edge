@@ -12,14 +12,17 @@
 //! - **Fields.** [`visit_message_fields`] names every model-authored field of an
 //!   assistant message, and [`visit_message_fields_mut`] visits the same fields
 //!   for rewriting, so detection and redaction cannot drift apart.
+//!   [`visit_output_item_fields`] and its twin do the same for one item of the
+//!   Responses API `output[]`.
 //!   [`RecordTextAssembler`] concatenates the fields a record stream delivers in
 //!   fragments.
 //!
 //! Every function works on a body the caller already bounded; nothing here
 //! retains more than the text of the body it was given.
 
-use serde_json::Value;
-use std::collections::BTreeMap;
+use serde_json::{Map, Value};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet};
 
 use super::sse::is_gemini_stream_frame;
 
@@ -212,7 +215,8 @@ pub fn embedded_response_document_mut(frame: &mut Value) -> Option<&mut Value> {
     frame.get_mut("response")
 }
 
-fn is_responses_event(frame: &Value) -> bool {
+/// Whether a frame names itself an event of an OpenAI Responses API stream.
+pub fn is_responses_event(frame: &Value) -> bool {
     frame
         .get("type")
         .and_then(Value::as_str)
@@ -224,18 +228,337 @@ fn is_responses_event(frame: &Value) -> bool {
 pub enum ResponsesEventField {
     /// A whole string: text, a refusal, a transcript, or a function name.
     Text,
-    /// What a tool call is run with (see [`RESPONSES_TOOL_INPUT_MEMBERS`]).
+    /// What a tool call is run with.
     Arguments,
     /// One content or summary part.
     Part,
     /// One output item, the element type of the buffered `output[]`.
     Item,
+    /// One annotation of a content part (see [`visit_annotation_texts`]).
+    Annotation,
 }
 
-/// Members of a Responses API output item that hold what the tool is run with:
-/// the serialized `arguments` of a function or MCP call, the free-text `input`
-/// of a custom tool call, and the `code` of a code interpreter call.
-pub const RESPONSES_TOOL_INPUT_MEMBERS: &[&str] = &["arguments", "input", "code"];
+/// What one member of an OpenAI Responses API output item holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutputItemField {
+    /// The name of a tool.
+    ToolName,
+    /// What a tool call is run with: a string, or a JSON document.
+    ToolInput,
+    /// What a tool the provider ran returned: a string, or a JSON document (see
+    /// [`visit_tool_result_strings`]).
+    ToolResult,
+    /// The definitions of the tools that a server or a search offers (see
+    /// [`visit_tool_descriptions`]).
+    ToolDefinitions,
+    /// Content or summary parts: an array of them, or one text.
+    Parts,
+}
+
+/// The members of a Responses API output item that carry text.
+///
+/// Tool input: the serialized `arguments` of a function or MCP call, the
+/// free-text `input` of a custom tool call, the `code` of a code interpreter
+/// call, the `action` of a shell, computer, or web search call (`actions` when
+/// it is a batch), the `operation` of a patch call, and the `queries` of a file
+/// search. Tool results: the `output` and `error` of an MCP call, the `outputs`
+/// of a code interpreter call, the `results` of a file search, the
+/// `revised_prompt` of an image generation, and the `pending_safety_checks` that
+/// a computer call asks the user to confirm.
+const OUTPUT_ITEM_FIELDS: &[(&str, OutputItemField)] = &[
+    ("name", OutputItemField::ToolName),
+    ("arguments", OutputItemField::ToolInput),
+    ("input", OutputItemField::ToolInput),
+    ("code", OutputItemField::ToolInput),
+    ("action", OutputItemField::ToolInput),
+    ("actions", OutputItemField::ToolInput),
+    ("operation", OutputItemField::ToolInput),
+    ("queries", OutputItemField::ToolInput),
+    ("output", OutputItemField::ToolResult),
+    ("outputs", OutputItemField::ToolResult),
+    ("results", OutputItemField::ToolResult),
+    ("result", OutputItemField::ToolResult),
+    ("error", OutputItemField::ToolResult),
+    ("revised_prompt", OutputItemField::ToolResult),
+    ("pending_safety_checks", OutputItemField::ToolResult),
+    ("tools", OutputItemField::ToolDefinitions),
+    ("content", OutputItemField::Parts),
+    ("summary", OutputItemField::Parts),
+];
+
+/// Whether an output item holds the encoded bytes of an image in `result`.
+fn is_image_generation(item: &Value) -> bool {
+    item.get("type").and_then(Value::as_str) == Some("image_generation_call")
+}
+
+/// Visit every text-bearing member of one Responses API output item, with its
+/// name.
+pub fn visit_output_item_fields<'a>(
+    item: &'a Value,
+    visit: &mut impl FnMut(OutputItemField, &'static str, &'a Value),
+) {
+    let image = is_image_generation(item);
+    for &(name, field) in OUTPUT_ITEM_FIELDS {
+        if image && name == "result" {
+            continue;
+        }
+        if let Some(value) = item.get(name) {
+            visit(field, name, value);
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_output_item_fields`].
+pub fn visit_output_item_fields_mut(
+    item: &mut Value,
+    visit: &mut impl FnMut(OutputItemField, &'static str, &mut Value),
+) {
+    let image = is_image_generation(item);
+    for &(name, field) in OUTPUT_ITEM_FIELDS {
+        if image && name == "result" {
+            continue;
+        }
+        if let Some(value) = item.get_mut(name) {
+            visit(field, name, value);
+        }
+    }
+}
+
+/// Whether an object in a tool result is an image, audio, or file part, whose
+/// payload is encoded bytes or a reference. Such a part may still have a `text`.
+fn is_encoded_media(object: &Map<String, Value>) -> bool {
+    matches!(
+        object.get("type").and_then(Value::as_str),
+        Some(
+            "image"
+                | "input_image"
+                | "output_image"
+                | "computer_screenshot"
+                | "audio"
+                | "input_audio"
+                | "output_audio"
+                | "input_file"
+        )
+    )
+}
+
+/// Whether a member of a tool result is read as text: identifiers,
+/// discriminators, ciphertext, and the payload of a `media` part are not.
+fn is_result_text_member(name: &str, media: bool) -> bool {
+    if media {
+        return name == "text";
+    }
+    !matches!(name, "type" | "id" | "call_id" | "file_id") && !name.starts_with("encrypted_")
+}
+
+/// Visit every string of a tool result a client shows or hands on. Member names
+/// and numbers are left out, because a caller that rewrites cannot change them.
+pub fn visit_tool_result_strings<'a>(value: &'a Value, visit: &mut impl FnMut(&'a str)) {
+    match value {
+        Value::String(text) => visit(text),
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_result_strings(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            let media = is_encoded_media(members);
+            for (name, member) in members {
+                if is_result_text_member(name, media) {
+                    visit_tool_result_strings(member, visit);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Rewriting twin of [`visit_tool_result_strings`]: every value it hands over is
+/// a string.
+pub fn visit_tool_result_strings_mut(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    match value {
+        Value::String(_) => visit(value),
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_result_strings_mut(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            let media = is_encoded_media(members);
+            for (name, member) in members.iter_mut() {
+                if is_result_text_member(name, media) {
+                    visit_tool_result_strings_mut(member, visit);
+                }
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+}
+
+/// Visit the texts that describe the tools in a list of definitions: every
+/// `description` and `title`, those inside a schema included. The other strings
+/// of a definition are names and accepted values, which a caller that rewrites
+/// must leave alone.
+pub fn visit_tool_descriptions<'a>(value: &'a Value, visit: &mut impl FnMut(&'a str)) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_descriptions(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members {
+                match member {
+                    Value::String(text) if is_description_member(name) => visit(text),
+                    _ => visit_tool_descriptions(member, visit),
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Rewriting twin of [`visit_tool_descriptions`]: every value it hands over is a
+/// string.
+pub fn visit_tool_descriptions_mut(value: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    match value {
+        Value::Array(items) => {
+            for item in items {
+                visit_tool_descriptions_mut(item, visit);
+            }
+        }
+        Value::Object(members) => {
+            for (name, member) in members.iter_mut() {
+                if member.is_string() && is_description_member(name) {
+                    visit(member);
+                } else {
+                    visit_tool_descriptions_mut(member, visit);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_description_member(name: &str) -> bool {
+    matches!(name, "description" | "title")
+}
+
+/// Members of an annotation that a client shows as the source of an answer: the
+/// title of a web page, or the name of a file.
+const ANNOTATION_TEXT_MEMBERS: &[&str] = &["title", "filename"];
+
+/// The annotations of one content part.
+pub fn part_annotations(part: &Value) -> &[Value] {
+    part.get("annotations")
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+/// Visit every text of one annotation, with the name of its member.
+pub fn visit_annotation_texts<'a>(
+    annotation: &'a Value,
+    visit: &mut impl FnMut(&'static str, &'a str),
+) {
+    for &name in ANNOTATION_TEXT_MEMBERS {
+        if let Some(text) = annotation.get(name).and_then(Value::as_str) {
+            visit(name, text);
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_annotation_texts`]: every value it hands over is a
+/// string.
+pub fn visit_annotation_texts_mut(annotation: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    for &name in ANNOTATION_TEXT_MEMBERS {
+        if let Some(text) = annotation.get_mut(name).filter(|text| text.is_string()) {
+            visit(text);
+        }
+    }
+}
+
+/// The texts of all annotations of one content part, each different one on a
+/// line of its own: a long answer cites the same few sources again and again.
+pub fn annotation_lines(part: &Value) -> String {
+    let mut seen = HashSet::new();
+    let mut lines = String::new();
+    for annotation in part_annotations(part) {
+        visit_annotation_texts(annotation, &mut |_, text| {
+            if seen.insert(text) {
+                if !lines.is_empty() {
+                    lines.push('\n');
+                }
+                lines.push_str(text);
+            }
+        });
+    }
+    lines
+}
+
+/// Whether a JSON document is a Responses API response, rather than an error
+/// body or another API's document.
+fn is_responses_document(document: &Value) -> bool {
+    document.get("object").and_then(Value::as_str) == Some("response")
+        || document.get("output").is_some_and(Value::is_array)
+}
+
+/// Why a Responses API response failed: its `error.message`, which a client
+/// shows in place of an answer.
+pub fn response_error_message(document: &Value) -> Option<&Value> {
+    if !is_responses_document(document) {
+        return None;
+    }
+    document.get("error")?.get("message")
+}
+
+/// Rewriting twin of [`response_error_message`].
+pub fn response_error_message_mut(document: &mut Value) -> Option<&mut Value> {
+    response_error_message(document)?;
+    document.get_mut("error")?.get_mut("message")
+}
+
+impl OutputItemField {
+    /// The value of such a member as one text. `None` for [`Self::Parts`] and
+    /// [`Self::ToolDefinitions`], which hold many texts, and for a value that is
+    /// no text.
+    ///
+    /// A string is read as it is. Of a JSON document, tool input is serialized
+    /// compactly, and a tool result is reduced to its strings.
+    pub fn text(self, value: &Value) -> Option<Cow<'_, str>> {
+        match self {
+            Self::ToolName => value.as_str().map(Cow::Borrowed),
+            Self::ToolInput => tool_input_text(value),
+            Self::ToolResult => Some(tool_result_text(value)),
+            Self::ToolDefinitions | Self::Parts => None,
+        }
+    }
+}
+
+/// A tool result as one text: a string as it is, a document as its strings, one
+/// per line.
+fn tool_result_text(value: &Value) -> Cow<'_, str> {
+    if let Value::String(text) = value {
+        return Cow::Borrowed(text);
+    }
+    let mut lines = String::new();
+    visit_tool_result_strings(value, &mut |text| {
+        if !lines.is_empty() {
+            lines.push('\n');
+        }
+        lines.push_str(text);
+    });
+    Cow::Owned(lines)
+}
+
+/// What a tool call is run with as one text: a string as it is, a document
+/// serialized compactly. `None` for a scalar, which is not tool input.
+fn tool_input_text(value: &Value) -> Option<Cow<'_, str>> {
+    match value {
+        Value::String(text) => Some(Cow::Borrowed(text)),
+        Value::Array(_) | Value::Object(_) => Some(Cow::Owned(value.to_string())),
+        Value::Null | Value::Bool(_) | Value::Number(_) => None,
+    }
+}
 
 /// Members of a content or summary part that hold text a client shows, one per
 /// part: `text`, a `refusal`, or the `transcript` of an audio part.
@@ -245,8 +568,8 @@ pub const CONTENT_PART_TEXT_MEMBERS: &[&str] = &["text", "refusal", "transcript"
 /// piece of output whose fragments the `*.delta` events already streamed:
 /// `*.done` (`text`, `refusal`, `transcript`, `name`, and a tool's `arguments`,
 /// `input`, or `code`), `response.content_part.*` and
-/// `response.reasoning_summary_part.*` (`part`), and `response.output_item.*`
-/// (`item`).
+/// `response.reasoning_summary_part.*` (`part`), `response.output_item.*`
+/// (`item`), and `response.output_text.annotation.added` (`annotation`).
 const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("text", ResponsesEventField::Text),
     ("refusal", ResponsesEventField::Text),
@@ -257,20 +580,21 @@ const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
     ("code", ResponsesEventField::Arguments),
     ("part", ResponsesEventField::Part),
     ("item", ResponsesEventField::Item),
+    ("annotation", ResponsesEventField::Annotation),
 ];
 
 /// Visit every finished piece of output an OpenAI Responses API stream event
-/// carries. A frame of another dialect has none.
+/// carries, with the name of its member. A frame of another dialect has none.
 pub fn visit_responses_event_fields<'a>(
     frame: &'a Value,
-    visit: &mut impl FnMut(ResponsesEventField, &'a Value),
+    visit: &mut impl FnMut(ResponsesEventField, &'static str, &'a Value),
 ) {
     if !is_responses_event(frame) {
         return;
     }
-    for (name, field) in RESPONSES_EVENT_FIELDS {
-        if let Some(value) = frame.get(*name) {
-            visit(*field, value);
+    for &(name, field) in RESPONSES_EVENT_FIELDS {
+        if let Some(value) = frame.get(name) {
+            visit(field, name, value);
         }
     }
 }
@@ -278,14 +602,14 @@ pub fn visit_responses_event_fields<'a>(
 /// Rewriting twin of [`visit_responses_event_fields`].
 pub fn visit_responses_event_fields_mut(
     frame: &mut Value,
-    visit: &mut impl FnMut(ResponsesEventField, &mut Value),
+    visit: &mut impl FnMut(ResponsesEventField, &'static str, &mut Value),
 ) {
     if !is_responses_event(frame) {
         return;
     }
-    for (name, field) in RESPONSES_EVENT_FIELDS {
-        if let Some(value) = frame.get_mut(*name) {
-            visit(*field, value);
+    for &(name, field) in RESPONSES_EVENT_FIELDS {
+        if let Some(value) = frame.get_mut(name) {
+            visit(field, name, value);
         }
     }
 }

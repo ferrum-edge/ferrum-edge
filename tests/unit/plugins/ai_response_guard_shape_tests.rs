@@ -515,6 +515,268 @@ async fn output_repeated_whole_by_an_event_is_redacted_with_its_fragments() {
     }
 }
 
+/// Output items of a Responses API response, with `secret` where a tool call,
+/// what the tool returned, or another text beside the answer carries it.
+fn output_items(secret: &str) -> Vec<(&'static str, Value)> {
+    vec![
+        (
+            "mcp output, a JSON document in a string",
+            json!({"type": "mcp_call", "id": "m", "name": "lookup", "arguments": "{}", "output": json!({"note": secret}).to_string()}),
+        ),
+        (
+            "mcp output, plain text",
+            json!({"type": "mcp_call", "id": "m", "name": "lookup", "arguments": "{}", "output": secret}),
+        ),
+        (
+            "mcp error",
+            json!({"type": "mcp_call", "id": "m", "name": "lookup", "arguments": "{}", "output": null, "error": {
+                "type": "mcp_tool_execution_error",
+                "content": [{"type": "text", "text": secret}]
+            }}),
+        ),
+        (
+            "code interpreter logs",
+            json!({"type": "code_interpreter_call", "id": "c", "code": "print(1)", "outputs": [{"type": "logs", "logs": secret}]}),
+        ),
+        (
+            "file search result",
+            json!({"type": "file_search_call", "id": "f", "queries": ["q"], "results": [{"file_id": "f1", "text": secret, "score": 0.5}]}),
+        ),
+        (
+            "shell output",
+            json!({"type": "shell_call_output", "call_id": "s", "output": [{"stdout": secret, "stderr": ""}]}),
+        ),
+        (
+            "local shell action",
+            json!({"type": "local_shell_call", "call_id": "s", "action": {"type": "exec", "command": ["echo", secret]}}),
+        ),
+        (
+            "patch operation",
+            json!({"type": "apply_patch_call", "call_id": "p", "operation": {"type": "update_file", "path": "a", "diff": secret}}),
+        ),
+        (
+            "file search query",
+            json!({"type": "file_search_call", "id": "f", "queries": [secret], "results": null}),
+        ),
+        (
+            "image prompt",
+            json!({"type": "image_generation_call", "id": "i", "result": "aGk=", "revised_prompt": secret}),
+        ),
+        (
+            "safety check",
+            json!({"type": "computer_call", "call_id": "c", "action": {"type": "wait"}, "pending_safety_checks": [
+                {"id": "sc", "code": "malicious_instructions", "message": secret}
+            ]}),
+        ),
+        (
+            "tools of an mcp server",
+            json!({"type": "mcp_list_tools", "id": "l", "server_label": "crm", "tools": [{
+                "name": "lookup",
+                "description": secret,
+                "annotations": {"title": secret, "readOnlyHint": true},
+                "input_schema": {"type": "object", "properties": {
+                    "description": {"type": "string", "description": secret}
+                }}
+            }]}),
+        ),
+        (
+            "tools that a search found",
+            json!({"type": "tool_search_output", "call_id": "t", "tools": [{
+                "type": "namespace",
+                "name": "crm",
+                "description": secret,
+                "tools": [{"type": "function", "name": "lookup", "description": secret}]
+            }]}),
+        ),
+        (
+            "cited sources",
+            json!({"type": "message", "role": "assistant", "content": [{
+                "type": "output_text",
+                "text": "ok",
+                "annotations": [
+                    {"type": "url_citation", "url": "https://example.com", "title": secret},
+                    {"type": "file_citation", "file_id": "f", "filename": secret, "index": 0}
+                ]
+            }]}),
+        ),
+        (
+            "one text in place of the parts",
+            json!({"type": "message", "role": "assistant", "content": secret}),
+        ),
+    ]
+}
+
+/// `body` is refused under `action: reject`, and delivered with every occurrence
+/// of the value replaced under `action: redact`.
+async fn assert_every_occurrence_is_governed(label: &str, content_type: &str, body: &str) {
+    assert_eq!(
+        deliver(guard("reject"), content_type, body).await,
+        Err("pii:ssn".to_string()),
+        "{label}: {body}"
+    );
+    let delivered = deliver(guard("redact"), content_type, body)
+        .await
+        .unwrap_or_else(|reason| panic!("{label}: refused with {reason}: {body}"));
+    assert!(!delivered.contains(SSN), "{label}: {delivered}");
+    assert_eq!(
+        delivered.matches("[REDACTED:pii:ssn]").count(),
+        body.matches(SSN).count(),
+        "{label}: {delivered}"
+    );
+}
+
+/// A tool the provider runs returns its result in no fragments: it is in the
+/// document, in the event that finishes the item, and in the closing event. So
+/// are the other texts of an item beside the answer.
+#[tokio::test]
+async fn texts_of_an_output_item_are_redacted_wherever_they_arrive() {
+    let answer = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "ok"}]
+    });
+    for (label, item) in output_items(&format!("ssn {SSN}")) {
+        let document = json!({"object": "response", "output": [item, answer]});
+        let item_done =
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item});
+        let completed = json!({"type": "response.completed", "response": document});
+        for (content_type, body) in [
+            (JSON, document.to_string()),
+            (SSE, sse(std::slice::from_ref(&item_done))),
+            (SSE, sse(std::slice::from_ref(&completed))),
+            (SSE, sse(&[item_done, completed])),
+        ] {
+            assert_every_occurrence_is_governed(label, content_type, &body).await;
+        }
+    }
+}
+
+/// The source of a citation also has an event of its own, and a failed response
+/// has a message in place of an answer.
+#[tokio::test]
+async fn cited_sources_and_the_reason_of_a_failure_are_redacted() {
+    let secret = format!("ssn {SSN}");
+    let annotation = json!({"type": "url_citation", "url": "https://example.com", "title": secret});
+    let failed = json!({
+        "object": "response",
+        "status": "failed",
+        "error": {"code": "server_error", "message": secret},
+        "output": []
+    });
+    for (label, content_type, body) in [
+        ("failed response", JSON, failed.to_string()),
+        (
+            "response.failed",
+            SSE,
+            sse(&[json!({"type": "response.failed", "response": failed})]),
+        ),
+        (
+            "response.output_text.annotation.added",
+            SSE,
+            sse(&[json!({
+                "type": "response.output_text.annotation.added",
+                "output_index": 0,
+                "content_index": 0,
+                "annotation_index": 0,
+                "annotation": annotation
+            })]),
+        ),
+        (
+            "response.content_part.done",
+            SSE,
+            sse(&[json!({
+                "type": "response.content_part.done",
+                "output_index": 0,
+                "content_index": 0,
+                "part": {"type": "output_text", "text": "ok", "annotations": [annotation]}
+            })]),
+        ),
+    ] {
+        assert_every_occurrence_is_governed(label, content_type, &body).await;
+    }
+}
+
+/// Nothing runs a tool result, so a match in one of its numbers is rewritten
+/// like any other text. Tool input keeps its rule: it is refused, because the
+/// rewritten document could not be run.
+#[tokio::test]
+async fn a_number_in_a_tool_result_is_redacted_and_one_in_tool_input_is_refused() {
+    let config = json!({
+        "custom_pii_patterns": [{"name": "account", "regex": "\\b\\d{10}\\b"}],
+        "action": "redact"
+    });
+    let document = |arguments: &str, output: &str| {
+        json!({"object": "response", "output": [{
+            "type": "mcp_call", "id": "m", "name": "lookup", "arguments": arguments, "output": output
+        }]})
+        .to_string()
+    };
+
+    let number = json!({"account": 4_015_550_123_u64}).to_string();
+    let delivered = deliver(config.clone(), JSON, &document("{}", &number))
+        .await
+        .expect("a tool result is redacted");
+    assert!(!delivered.contains("4015550123"), "{delivered}");
+    assert!(delivered.contains("[REDACTED:pii:account]"), "{delivered}");
+
+    assert!(
+        deliver(config, JSON, &document(&number, "ok"))
+            .await
+            .is_err()
+    );
+}
+
+/// Identifiers and encoded media in a tool result are not text: a match there
+/// would refuse or damage a response that shows a client nothing.
+#[tokio::test]
+async fn identifiers_and_encoded_media_in_a_tool_result_are_left_alone() {
+    let body = json!({"object": "response", "output": [
+        {"type": "image_generation_call", "id": "i", "status": "completed", "result": SSN},
+        {"type": "computer_call_output", "call_id": SSN, "output": {
+            "type": "computer_screenshot", "file_id": SSN, "image_url": SSN
+        }},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "ok", "annotations": [
+            {"type": "file_citation", "file_id": SSN, "filename": "a.txt", "index": 0}
+        ]}]}
+    ]})
+    .to_string();
+    for action in ["reject", "redact"] {
+        assert_eq!(
+            deliver(guard(action), JSON, &body).await,
+            Ok(body.clone()),
+            "{action}"
+        );
+    }
+}
+
+/// `max_completion_length` limits what the model wrote. A tool result, a tool
+/// description and the title of a source are not part of it, although they are
+/// scanned.
+#[tokio::test]
+async fn completion_length_leaves_the_texts_beside_the_answer_out() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    let response = |answer: &str| {
+        json!({"object": "response", "output": [
+            {"type": "mcp_call", "id": "m", "name": "find", "arguments": "{}", "output": "a long tool result"},
+            {"type": "mcp_list_tools", "id": "l", "tools": [{"name": "find", "description": "a long tool description"}]},
+            {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": answer, "annotations": [
+                {"type": "url_citation", "url": "https://example.com", "title": "the long title of a page"}
+            ]}]}
+        ]})
+    };
+    for (answer, within) in [("short", true), ("too long", false)] {
+        let document = response(answer);
+        let event = json!({"type": "response.completed", "response": document});
+        for (content_type, body) in [(JSON, document.to_string()), (SSE, sse(&[event]))] {
+            assert_eq!(
+                deliver(config.clone(), content_type, &body).await.is_ok(),
+                within,
+                "{content_type}: {body}"
+            );
+        }
+    }
+}
+
 /// Backends that serialize every member of a delta send `function_call: null`
 /// on ordinary text chunks.
 #[tokio::test]
