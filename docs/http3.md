@@ -451,7 +451,7 @@ stream after a truncated frame, which the backend treats as a connection
 error for every request on it. So the write is allowed to finish. The
 response-head wait then starts its own `backend_read_timeout_ms` bound, so a
 request can wait up to twice the read timeout in total, or three times with a
-[streamed upload](#streamed-upload-bound) in between.
+[streamed upload](#buffering-policy) in between.
 
 The pool does not yet steer requests away from a connection that is out of
 stream credit. Size the per-backend connection count against the backend's
@@ -731,8 +731,6 @@ so neither is covered by the length check.
 ## Buffering policy
 
 Mirrors the H1/H2 proxy path's plugin-driven decision (see `ClientRequestBody::{Streaming, Buffered}` in `src/proxy/mod.rs`): stream the request body by default, buffer only when a plugin explicitly demands the body pre-`before_proxy` or when the caller pre-buffered it upstream.
-
-<a id="streamed-upload-bound"></a>
 
 A streamed upload to a native HTTP/3 backend, from a client on any protocol, must finish within `backend_read_timeout_ms` of the backend stream opening (`0` = unbounded). The bound is absolute, so frames that trickle in do not extend it. When it expires while the gateway waits for the client's next frame, the client gets `408` `{"error":"Request body read timed out"}` with the health-neutral `client_disconnect` class; when a frame is still being written to the backend, or the client is still sending, the answer is the `504` backend timeout. Either way the backend request stream is reset with `H3_REQUEST_CANCELLED`, the pooled QUIC connection stays, and the target's HTTP/3 capability is not downgraded. The attribution rules shared with the other backend protocols are in [configuration.md](configuration.md#file-mode-configuration-format), under the `backend_read_timeout_ms` header wait.
 
