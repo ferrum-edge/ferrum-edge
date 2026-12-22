@@ -23,7 +23,7 @@
 //! sticks to integration-level invariants.
 
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::k8s_controller::istio_status::{IstioStatusUpdate, plan_istio_status_updates};
@@ -54,6 +54,18 @@ fn object(api_version: &str, kind: &str, name: &str, spec: Value) -> K8sObject {
         spec,
         status: Value::Object(serde_json::Map::new()),
     }
+}
+
+/// The Istio Gateway `namespace/gw` with `servers`.
+fn istio_gateway(namespace: &str, servers: Value) -> K8sObject {
+    let mut gateway = object(
+        "networking.istio.io/v1",
+        ISTIO_GATEWAY_KIND,
+        "gw",
+        json!({ "servers": servers }),
+    );
+    gateway.metadata.namespace = namespace.to_string();
+    gateway
 }
 
 fn update_for<'a>(
@@ -2095,7 +2107,15 @@ fn mesh_bound_virtual_service_status_reports_where_l4_routes_apply() {
             spec["exportTo"] = export_to;
         }
         let obj = object("networking.istio.io/v1", "VirtualService", name, spec);
-        let updates = plan_istio_status_updates(&[obj], options());
+        let gateway = istio_gateway(
+            "edge",
+            json!([{"port": {"number": 9000, "protocol": "TCP"}, "hosts": ["*"]}]),
+        );
+        let updates = plan_istio_status_updates(
+            &[obj, gateway],
+            options().with_source_namespaces(vec!["default".to_string(), "edge".to_string()]),
+        );
+        assert_eq!(updates.len(), 1, "{name}: the Gateway gets no status");
         let update = update_for(&updates, "VirtualService", name);
         let condition = find_condition(
             update.status["conditions"].as_array().unwrap(),
@@ -2115,6 +2135,153 @@ fn mesh_bound_virtual_service_status_reports_where_l4_routes_apply() {
             }
         }
     }
+}
+
+/// The status of `default/vs`, a VirtualService with `spec`, beside `gateways`:
+/// `(FerrumAccepted, reason, message, gateway_route_refusals)`.
+fn gateway_report(spec: Value, gateways: Vec<K8sObject>) -> (String, String, String, Value) {
+    let mut objects = vec![object(
+        "networking.istio.io/v1",
+        "VirtualService",
+        "vs",
+        spec,
+    )];
+    objects.extend(gateways);
+    let updates = plan_istio_status_updates(&objects, options().with_source_namespaces(Vec::new()));
+    let update = update_for(&updates, "VirtualService", "vs");
+    let condition = find_condition(
+        update.status["conditions"].as_array().unwrap(),
+        "FerrumAccepted",
+    );
+    let text = |field: &str| condition[field].as_str().unwrap_or_default().to_string();
+    (
+        text("status"),
+        text("reason"),
+        text("message"),
+        update.ferrum_detail.as_ref().unwrap()["translation"]["gateway_route_refusals"].clone(),
+    )
+}
+
+/// A VirtualService whose only route is bound to a gateway that does not serve
+/// it is not accepted, and says which binding is unserved and why.
+#[test]
+fn virtual_service_no_gateway_serves_is_not_accepted() {
+    use ferrum_edge::k8s_controller::istio_status::VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON;
+
+    let spec = || {
+        json!({
+            "hosts": ["db.example.com"],
+            "gateways": ["edge/gw"],
+            "tcp": [{
+                "match": [{"port": 9000}],
+                "route": [{"destination": {"host": "db", "port": {"number": 9000}}}]
+            }]
+        })
+    };
+    let server = |port: u16, hosts: Value| json!([{"port": {"number": port, "protocol": "TCP"}, "hosts": hosts}]);
+
+    for (case, gateways, reason) in [
+        ("no such Gateway", vec![], "not_permitted"),
+        (
+            "a Gateway for another namespace",
+            vec![istio_gateway("edge", server(9000, json!(["other/*"])))],
+            "not_permitted",
+        ),
+        (
+            "a Gateway without the port",
+            vec![istio_gateway("edge", server(9001, json!(["*"])))],
+            "port_not_declared",
+        ),
+    ] {
+        let (status, condition_reason, message, refusals) = gateway_report(spec(), gateways);
+        assert_eq!(status, "False", "{case}: {message}");
+        assert_eq!(
+            condition_reason, VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON,
+            "{case}"
+        );
+        assert!(
+            message.contains("tcp[] on port 9000 at edge/gw"),
+            "{case}: the message names the binding: {message}"
+        );
+        assert_eq!(
+            refusals,
+            json!([{"gateway": "edge/gw", "route": "tcp", "port": 9000, "reason": reason}]),
+            "{case}"
+        );
+    }
+
+    // Once the Gateway admits the route, the condition and the detail clear.
+    let (status, reason, message, refusals) = gateway_report(
+        spec(),
+        vec![istio_gateway("edge", server(9000, json!(["default/*"])))],
+    );
+    assert_eq!(
+        (status.as_str(), reason.as_str()),
+        ("True", "Accepted"),
+        "{message}"
+    );
+    assert_eq!(refusals, Value::Null);
+}
+
+/// A VirtualService that still has a route a data plane serves stays accepted,
+/// and its unserved bindings are listed beside it.
+#[test]
+fn virtual_service_with_other_routes_stays_accepted_and_lists_unserved_gateways() {
+    let tcp = json!([{
+        "match": [{"port": 9000}],
+        "route": [{"destination": {"host": "db", "port": {"number": 9000}}}]
+    }]);
+    let http = json!([{
+        "route": [{"destination": {"host": "web", "port": {"number": 8080}}}]
+    }]);
+    for (case, spec) in [
+        (
+            "mesh binding",
+            json!({"hosts": ["db.example.com"], "gateways": ["mesh", "edge/gw"], "tcp": tcp}),
+        ),
+        (
+            "http route",
+            json!({"hosts": ["db.example.com"], "gateways": ["edge/gw"], "tcp": tcp, "http": http}),
+        ),
+    ] {
+        let (status, reason, message, refusals) = gateway_report(spec, vec![]);
+        assert_eq!(
+            (status.as_str(), reason.as_str()),
+            ("True", "Accepted"),
+            "{case}"
+        );
+        assert!(message.contains("at edge/gw"), "{case}: {message}");
+        assert_eq!(refusals.as_array().map(Vec::len), Some(1), "{case}");
+    }
+}
+
+/// The list in the status is bounded, and says how many entries it leaves out.
+#[test]
+fn virtual_service_status_bounds_the_unserved_gateway_list() {
+    use ferrum_edge::k8s_controller::istio_status::MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS;
+
+    let ports = MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS + 3;
+    let matches: Vec<Value> = (0..ports)
+        .map(|index| json!({"port": 9000 + index}))
+        .collect();
+    let (_, _, message, refusals) = gateway_report(
+        json!({
+            "hosts": ["db.example.com"],
+            "gateways": ["edge/gw"],
+            "tcp": [{
+                "match": matches,
+                "route": [{"destination": {"host": "db", "port": {"number": 9000}}}]
+            }]
+        }),
+        vec![],
+    );
+    assert!(
+        message.contains(&format!("{ports} tcp[]/tls[] route binding(s)")),
+        "{message}"
+    );
+    let entries = refusals.as_array().expect("a list");
+    assert_eq!(entries.len(), MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS + 1);
+    assert_eq!(entries.last(), Some(&json!({"omitted": 3})));
 }
 
 /// `(FerrumAccepted status, reason, message, translation detail)` of a

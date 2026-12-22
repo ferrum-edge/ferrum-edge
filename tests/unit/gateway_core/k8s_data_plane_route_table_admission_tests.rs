@@ -36,7 +36,7 @@ use ferrum_edge::_test_support::{
 };
 use ferrum_edge::config::types::{GatewayConfig, Proxy};
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
     K8sTranslationOptions, translate_k8s_objects, translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
@@ -155,6 +155,32 @@ fn tls_virtual_service(
 }
 
 const LOCAL: Option<&[&str]> = Some(&["."]);
+
+/// The Istio Gateway `team-b/edge`. It admits `tcp[]` and `tls[]` routes of
+/// every namespace on the ports these tests use.
+fn istio_gateway() -> K8sObject {
+    let servers: Vec<Value> = [3306, 4306]
+        .into_iter()
+        .flat_map(|port| {
+            [
+                json!({"port": {"number": port, "protocol": "TCP"}, "hosts": ["*"]}),
+                json!({
+                    "port": {"number": port, "protocol": "TLS"},
+                    "tls": {"mode": "PASSTHROUGH"},
+                    "hosts": ["*"]
+                }),
+            ]
+        })
+        .collect();
+    object(
+        "networking.istio.io/v1",
+        ISTIO_GATEWAY_KIND,
+        "team-b",
+        "edge",
+        "2026-01-01T00:00:00Z",
+        json!({"servers": servers}),
+    )
+}
 
 /// Bind a VirtualService to `gateways` instead of the mesh default. A named
 /// gateway of another namespace takes its L4 routes there.
@@ -576,8 +602,8 @@ fn a_virtual_service_bound_to_another_namespaces_gateway_never_displaces_its_rou
     );
     let own = tls_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-b", LOCAL);
     for objects in [
-        vec![foreign.clone(), own.clone()],
-        vec![own.clone(), foreign.clone()],
+        vec![foreign.clone(), own.clone(), istio_gateway()],
+        vec![istio_gateway(), own.clone(), foreign.clone()],
     ] {
         let (translation, skipped) = translate(&objects);
         assert_eq!(skipped.len(), 1, "only one is refused: {skipped:?}");
@@ -600,7 +626,7 @@ fn a_virtual_service_bound_to_another_namespaces_gateway_never_displaces_its_rou
     }
 
     // Without a conflict the same route is served there.
-    let (translation, skipped) = translate(&[foreign]);
+    let (translation, skipped) = translate(&[foreign, istio_gateway()]);
     assert!(skipped.is_empty(), "nothing is refused: {skipped:?}");
     assert!(
         backends_on_port(&translation.config, "team-b", 3306)
@@ -623,8 +649,18 @@ fn a_projected_virtual_service_is_judged_in_one_order_across_namespaces() {
             &["mesh", "team-b/edge"],
         );
         for objects in [
-            vec![in_team_b.clone(), edge.clone(), in_team_a.clone()],
-            vec![in_team_a.clone(), edge.clone(), in_team_b.clone()],
+            vec![
+                in_team_b.clone(),
+                edge.clone(),
+                in_team_a.clone(),
+                istio_gateway(),
+            ],
+            vec![
+                istio_gateway(),
+                in_team_a.clone(),
+                edge.clone(),
+                in_team_b.clone(),
+            ],
         ] {
             let (translation, skipped) = translate(&objects);
             assert!(
@@ -1573,6 +1609,7 @@ fn mixed_conflict_shapes_end_to_end_translation_refuses_exact_set() {
         ),
         // Invalid field (`*` host).
         http_virtual_service("star", "2026-01-01T00:00:00Z", &["*"], "svc-star"),
+        istio_gateway(),
         // Cross-namespace projection on port 4306: `proj-pub` also serves in
         // team-b, so `proj-old` there and `proj-new` in team-a both keep theirs.
         tcp_vs_on_port(

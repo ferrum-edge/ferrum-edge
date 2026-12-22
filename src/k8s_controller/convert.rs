@@ -1,6 +1,6 @@
 use kube::api::DynamicObject;
 
-use crate::config_sources::k8s::{K8sMetadata, K8sObject};
+use crate::config_sources::k8s::{K8sMetadata, K8sObject, k8s_object_kind};
 
 pub fn dynamic_object_to_k8s_object(
     obj: &DynamicObject,
@@ -56,7 +56,7 @@ pub fn dynamic_object_to_k8s_object(
 
     K8sObject {
         api_version: api_version.to_string(),
-        kind: kind.to_string(),
+        kind: k8s_object_kind(api_version, kind).to_string(),
         metadata,
         spec,
         status,

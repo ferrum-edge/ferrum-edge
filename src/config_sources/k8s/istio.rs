@@ -512,7 +512,7 @@ fn record_custom_action_providers(
 
 const AUTHZ_TARGET_REF_MAX: usize = crate::modes::mesh::config::MAX_POLICY_TARGET_REFS;
 const GATEWAY_API_GROUP: &str = "gateway.networking.k8s.io";
-const ISTIO_NETWORKING_GROUP: &str = "networking.istio.io";
+pub(super) const ISTIO_NETWORKING_GROUP: &str = "networking.istio.io";
 
 fn resolve_authorization_policy_target_refs(
     acc: &K8sAccumulator,
@@ -5328,14 +5328,23 @@ pub const MAX_PROJECTED_L4_PROXIES: usize = 1024;
 ///   in its sidecars, and `exportTo` cannot stand in for that agreement: it is
 ///   written by the exporting side;
 /// * a named-gateway arm goes only into that gateway's namespace, where only
-///   the data plane bound to that gateway opens it.
+///   the data plane bound to that gateway opens it, and only when the Istio
+///   `Gateway` of that name admits the route ([`super::istio_gateway`]). A
+///   binding that is not served is recorded in `acc` and reported in the
+///   VirtualService's status; the other bindings of the route keep applying.
 ///
 /// `spec.exportTo` narrows both and widens neither.
 fn project_l4_proxy_visibility(
     object: &K8sObject,
+    vs_hosts: &[String],
     proxies: Vec<(Proxy, crate::proxy::stream_match::StreamMatchArm)>,
     upstream_templates: Vec<crate::config::types::Upstream>,
+    acc: &mut K8sAccumulator,
 ) -> Result<(Vec<Proxy>, Vec<crate::config::types::Upstream>), K8sTranslateError> {
+    use super::istio_gateway::{
+        GatewayRouteHosts, GatewayRouteRefusal, GatewayRouteRefusalReason, TcpRouteHosts,
+        VirtualServiceGatewayRefusals,
+    };
     use crate::proxy::stream_match::{MESH_GATEWAY_TOKEN, StreamMatchArm, StreamMatchCriteria};
 
     let export_namespaces = l4_export_namespaces(object)?;
@@ -5359,14 +5368,19 @@ fn project_l4_proxy_visibility(
         ));
     }
 
+    let own_namespace = object.metadata.namespace.as_str();
+    let tcp_hosts = TcpRouteHosts::new(vs_hosts, own_namespace, &acc.options.cluster_domain);
+    // Every `tcp[]` route of a VirtualService has the same hosts, so one answer
+    // per gateway and port serves them all.
+    let mut tcp_refusals: HashMap<(&str, u16), Option<GatewayRouteRefusalReason>> = HashMap::new();
+    let mut refusals = BTreeSet::new();
     let mut projected = Vec::with_capacity(proxies.len());
     let mut projected_upstreams = Vec::new();
     let mut emitted_upstream_keys = HashSet::new();
-    for (proxy, arm) in proxies {
+    for (proxy, arm) in &proxies {
         // `BTreeMap` keeps the projected order deterministic, whatever order
         // the gateways are listed in.
         let mut arms_by_namespace: BTreeMap<&str, Vec<StreamMatchArm>> = BTreeMap::new();
-        let own_namespace = object.metadata.namespace.as_str();
         if visible_in(own_namespace)
             && arm
                 .gateways
@@ -5380,15 +5394,44 @@ fn project_l4_proxy_visibility(
                 .or_default()
                 .push(mesh_arm);
         }
+        let route_hosts = if proxy.passthrough {
+            GatewayRouteHosts::Tls(&proxy.hosts)
+        } else {
+            GatewayRouteHosts::Tcp(&tcp_hosts)
+        };
+        // Always set on an L4 candidate; no server declares port 0.
+        let listen_port = proxy.listen_port.unwrap_or_default();
         let mut named_gateways: BTreeMap<&str, Vec<String>> = BTreeMap::new();
         for gateway in &arm.gateways {
-            if let Some((gateway_namespace, _)) = gateway.split_once('/')
-                && visible_in(gateway_namespace)
-            {
-                named_gateways
+            let Some((gateway_namespace, _)) = gateway.split_once('/') else {
+                continue;
+            };
+            let decide = || {
+                acc.istio_gateways
+                    .refusal(gateway, own_namespace, listen_port, &route_hosts)
+            };
+            let refusal = if !visible_in(gateway_namespace) {
+                Some(GatewayRouteRefusalReason::NotExported)
+            } else if proxy.passthrough {
+                decide()
+            } else {
+                *tcp_refusals
+                    .entry((gateway.as_str(), listen_port))
+                    .or_insert_with(decide)
+            };
+            match refusal {
+                None => named_gateways
                     .entry(gateway_namespace)
                     .or_default()
-                    .push(gateway.clone());
+                    .push(gateway.clone()),
+                Some(reason) => {
+                    refusals.insert(GatewayRouteRefusal {
+                        gateway: gateway.clone(),
+                        route: route_hosts.kind(),
+                        port: listen_port,
+                        reason,
+                    });
+                }
             }
         }
         for (gateway_namespace, gateways) in named_gateways {
@@ -5436,6 +5479,15 @@ fn project_l4_proxy_visibility(
             }
             projected.push(projected_proxy);
         }
+    }
+    if !refusals.is_empty() {
+        acc.record_virtual_service_gateway_refusals(
+            object,
+            VirtualServiceGatewayRefusals {
+                refusals,
+                serves_other_l4_routes: !projected.is_empty(),
+            },
+        );
     }
     Ok((projected, projected_upstreams))
 }
@@ -5627,7 +5679,7 @@ fn virtual_service_l4_proxies(
         }
     }
 
-    project_l4_proxy_visibility(object, proxies, upstream_templates)
+    project_l4_proxy_visibility(object, &vs_hosts, proxies, upstream_templates, acc)
 }
 
 /// The mesh `exportTo` of a VirtualService: the validated, normalized
@@ -9594,6 +9646,16 @@ mod tests {
             spec,
             status: Value::Object(serde_json::Map::new()),
         }
+    }
+
+    fn istio_gateway(namespace: &str, name: &str, servers: Value) -> K8sObject {
+        object_with_metadata(
+            crate::config_sources::k8s::ISTIO_GATEWAY_KIND,
+            "networking.istio.io/v1",
+            name,
+            namespace,
+            serde_json::json!({ "servers": servers }),
+        )
     }
 
     fn istio_mesh_config(mesh_yaml: &str) -> K8sObject {
@@ -15685,8 +15747,20 @@ extensionProviders:
             if !export_to.is_null() {
                 spec["exportTo"] = export_to.clone();
             }
-            let translated =
-                translate_k8s_objects(&[object("VirtualService", spec)], options()).unwrap();
+            let ingress = istio_gateway(
+                "consumer",
+                "ingress",
+                serde_json::json!([{
+                    "port": {"number": 3306, "protocol": "TCP"},
+                    "hosts": ["default/db.example.com"]
+                }]),
+            );
+            let translated = translate_k8s_objects(
+                &[object("VirtualService", spec), ingress],
+                options()
+                    .with_source_namespaces(vec!["default".to_string(), "consumer".to_string()]),
+            )
+            .unwrap();
             let mut proxies: Vec<&Proxy> = translated
                 .config
                 .proxies
@@ -15715,22 +15789,33 @@ extensionProviders:
     #[test]
     fn virtual_service_l4_public_export_reaches_named_gateway_namespace() {
         let translated = translate_k8s_objects(
-            &[object(
-                "VirtualService",
-                serde_json::json!({
-                    "hosts": ["secure.example.com"],
-                    "gateways": ["edge/ingress"],
-                    "tls": [{
-                        "match": [{
-                            "sniHosts": ["secure.example.com"],
-                            "sourceLabels": {"app": "client"},
-                            "sourceNamespace": "consumer"
-                        }],
-                        "route": [{"destination": {"host": "backend.default.svc.cluster.local", "port": {"number": 443}}}]
-                    }]
-                }),
-            )],
-            options(),
+            &[
+                object(
+                    "VirtualService",
+                    serde_json::json!({
+                        "hosts": ["secure.example.com"],
+                        "gateways": ["edge/ingress"],
+                        "tls": [{
+                            "match": [{
+                                "sniHosts": ["secure.example.com"],
+                                "sourceLabels": {"app": "client"},
+                                "sourceNamespace": "consumer"
+                            }],
+                            "route": [{"destination": {"host": "backend.default.svc.cluster.local", "port": {"number": 443}}}]
+                        }]
+                    }),
+                ),
+                istio_gateway(
+                    "edge",
+                    "ingress",
+                    serde_json::json!([{
+                        "port": {"number": 443, "protocol": "TLS"},
+                        "tls": {"mode": "PASSTHROUGH"},
+                        "hosts": ["*.example.com"]
+                    }]),
+                ),
+            ],
+            options().with_source_namespaces(vec!["default".to_string(), "edge".to_string()]),
         )
         .expect("default public export reaches the named gateway namespace");
         let proxy = translated

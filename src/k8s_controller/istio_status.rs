@@ -101,10 +101,10 @@ use tracing::warn;
 
 use crate::config_sources::k8s::{
     K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation, K8sTranslationOptions,
-    RefusedTargetRefsReach, SidecarOutboundPolicy, VirtualServiceMeshL4Scope,
-    classify_sidecar_outbound_traffic_policy, refused_sidecar, route_local_fault_delay_for_rule,
-    service_entry_endpoint_is_network_gateway_only, service_entry_spec_has_udp_exact_host,
-    service_entry_spec_has_udp_wildcard_host,
+    RefusedTargetRefsReach, SidecarOutboundPolicy, VirtualServiceGatewayRefusals,
+    VirtualServiceMeshL4Scope, classify_sidecar_outbound_traffic_policy, refused_sidecar,
+    route_local_fault_delay_for_rule, service_entry_endpoint_is_network_gateway_only,
+    service_entry_spec_has_udp_exact_host, service_entry_spec_has_udp_wildcard_host,
     service_entry_spec_has_unresolvable_static_http_wildcard_host,
     service_entry_spec_has_unresolvable_stream_wildcard_host_with_endpoint_count,
     sidecar_selector_from_istio, translate_k8s_objects_collecting_skips,
@@ -261,7 +261,8 @@ fn istio_api_resource(update: &IstioStatusUpdate) -> Option<ApiResource> {
     let (group, version) = update.api_version.split_once('/')?;
     // Keep the plural/group mapping in lock-step with `ISTIO_CRDS` in
     // `src/k8s_controller/watcher.rs` — that array is the source of truth for
-    // which kinds the controller actually watches.
+    // which kinds the controller translates. (`ISTIO_GATEWAY_CRD` is watched
+    // beside it, but the Gateway gets no Ferrum status.)
     let plural = match (update.kind.as_str(), group, version) {
         ("AuthorizationPolicy", "security.istio.io", _) => "authorizationpolicies",
         ("PeerAuthentication", "security.istio.io", _) => "peerauthentications",
@@ -1514,6 +1515,58 @@ pub const VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE: &str = "no data plane applie
      tcp[]/tls[] routes: they apply only in this VirtualService's own namespace, which exportTo \
      leaves out";
 
+/// The `FerrumAccepted` reason, with status `False`, of a VirtualService that
+/// has no route a data plane serves, because every one of them is bound to a
+/// named gateway that does not serve it.
+pub const VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON: &str = "NoServingGateway";
+
+/// Most unserved bindings listed in
+/// `status.ferrum.translation.gateway_route_refusals`; one more entry counts
+/// the rest.
+pub const MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS: usize = 32;
+
+/// The `FerrumAccepted` message note for a VirtualService with `tcp[]` /
+/// `tls[]` routes that a named gateway does not serve. It spells out the first.
+fn virtual_service_gateway_refusals_note(refused: &VirtualServiceGatewayRefusals) -> String {
+    let first = refused.refusals.first().map_or_else(String::new, |first| {
+        format!(
+            "; {}[] on port {} at {}: {}",
+            first.route.as_str(),
+            first.port,
+            first.gateway,
+            first.reason.message()
+        )
+    });
+    format!(
+        "{} tcp[]/tls[] route binding(s) to a named gateway are not served, listed in \
+         status.ferrum.translation.gateway_route_refusals{first}",
+        refused.refusals.len()
+    )
+}
+
+/// The `status.ferrum.translation.gateway_route_refusals` entries, bounded by
+/// [`MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS`].
+fn virtual_service_gateway_refusal_entries(refused: &VirtualServiceGatewayRefusals) -> Vec<Value> {
+    let mut entries: Vec<Value> = refused
+        .refusals
+        .iter()
+        .take(MAX_VIRTUAL_SERVICE_GATEWAY_REFUSALS)
+        .map(|refusal| {
+            json!({
+                "gateway": refusal.gateway,
+                "route": refusal.route.as_str(),
+                "port": refusal.port,
+                "reason": refusal.reason.as_str(),
+            })
+        })
+        .collect();
+    let omitted = refused.refusals.len() - entries.len();
+    if omitted > 0 {
+        entries.push(json!({ "omitted": omitted }));
+    }
+    entries
+}
+
 /// The `FerrumAccepted` message note for a mesh-bound VirtualService whose
 /// `http[]` routes reach Services in other namespaces (issues #7499, #7501). Those
 /// destinations passed ReferenceGrant, Service and EndpointSlice admission;
@@ -1536,7 +1589,9 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
 /// `Proxy.stream_match` and weighted multi-destination splits materializing an
 /// upstream-backed stream proxy. Malformed predicates, `destination.subset`,
 /// invalid weights, and any other `K8sTranslateError` (bad backend, etc.)
-/// surface through the `Invalid` arm. `corsPolicy` is deferred only for a
+/// surface through the `Invalid` arm. A `tcp[]` / `tls[]` route that a named
+/// gateway does not serve is listed instead, and only a VirtualService with no
+/// other route is `NoServingGateway`. `corsPolicy` is deferred only for a
 /// policy combination Ferrum cannot represent faithfully (a
 /// malformed/unknown origin matcher, an over-budget
 /// matcher list or value, an un-compilable/over-complex regex, an unparseable
@@ -1604,12 +1659,23 @@ fn virtual_service_status(
                     VIRTUAL_SERVICE_MESH_L4_ROUTES_NONE_NOTE,
                 ),
             });
+            // A named gateway serves an L4 route only when its Istio Gateway
+            // admits it. Report every binding it does not, and do not call a
+            // VirtualService accepted when nothing of it is served.
+            let gateway_refusals = translation
+                .virtual_service_gateway_refusals
+                .get(&K8sResourceKey::from_object(object));
+            let serves_a_route = http_route_count > 0
+                || gateway_refusals.is_none_or(|refused| refused.serves_other_l4_routes);
             // Issue #7500: a Service this VirtualService routes is bound to a
             // ServiceWaypoint that will not carry its routes (owner or
             // `exportTo` rule). Never a silent drop: report each one.
             let (service_waypoint_excluded, service_waypoint_exclusions) =
                 virtual_service_service_waypoint_exclusions(object, translation, cluster_domain);
             let mut notes = Vec::new();
+            if let Some(refused) = gateway_refusals {
+                notes.push(virtual_service_gateway_refusals_note(refused));
+            }
             if !deferred.is_empty() {
                 notes.push(format!("deferred fields: {}", deferred.join(", ")));
             }
@@ -1635,15 +1701,17 @@ fn virtual_service_status(
             if !cross_namespace_destinations.is_empty() {
                 notes.push(VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE.to_string());
             }
-            let message = if notes.is_empty() {
+            let outcome = if serves_a_route {
                 format!(
                     "Ferrum accepted this VirtualService ({host_count} host(s), {http_route_count} HTTP route(s))"
                 )
             } else {
-                format!(
-                    "Ferrum accepted this VirtualService ({host_count} host(s), {http_route_count} HTTP route(s)); {}",
-                    notes.join("; ")
-                )
+                "No data plane serves a route of this VirtualService".to_string()
+            };
+            let message = if notes.is_empty() {
+                outcome
+            } else {
+                format!("{outcome}; {}", notes.join("; "))
             };
             let mut detail = json!({
                 "translation": {
@@ -1667,7 +1735,16 @@ fn virtual_service_status(
                 detail["translation"]["service_waypoint_route_exclusions"] =
                     Value::Array(service_waypoint_exclusions);
             }
-            accepted_status(object, true, "Accepted", &message, Some(detail))
+            if let Some(refused) = gateway_refusals {
+                detail["translation"]["gateway_route_refusals"] =
+                    Value::Array(virtual_service_gateway_refusal_entries(refused));
+            }
+            let reason = if serves_a_route {
+                "Accepted"
+            } else {
+                VIRTUAL_SERVICE_NO_SERVING_GATEWAY_REASON
+            };
+            accepted_status(object, serves_a_route, reason, &message, Some(detail))
         }
         Err(error) => {
             let message = format!("Ferrum rejected this VirtualService: {error}");

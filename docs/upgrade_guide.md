@@ -398,7 +398,8 @@ now applies:
 - on a named gateway (`gateways: [infra/edge]`): only in that gateway's
   namespace, on data planes with `FERRUM_STREAM_GATEWAY_REF=infra/edge`. When it
   cannot share a port with a route of that namespace, that namespace's route is
-  kept, whichever is older.
+  kept, whichever is older. The Istio `Gateway` must also admit the route; see
+  the next section.
 
 A route to a destination in another namespace is unaffected; what matters is
 where the clients are. `http[]` routes are unaffected.
@@ -447,6 +448,62 @@ port.
 **Upgrade order.** Where a route applies is decided by the control plane, so
 that part changes when the control plane is upgraded. Leaving out a route that
 cannot be served is decided by each data plane, with any control plane version.
+
+### An Istio Gateway decides which TCP and TLS routes its data planes serve
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route on a named gateway
+(`gateways: [infra/edge]`) opens a listening port in that gateway's data planes.
+1.1.1 served such a route on the VirtualService's word alone and did not read
+the `Gateway`. The control plane now reads the `networking.istio.io` `Gateway`
+of that name and serves the route only when one of its `spec.servers[]` declares
+the port, carries that kind of route, and lists the route's hosts for the
+VirtualService's namespace. This holds for a gateway in the VirtualService's own
+namespace too. The full rule is in
+[mesh.md](mesh.md#which-routes-a-named-gateway-serves).
+
+`mesh` routes, `http[]` routes and Gateway API resources are unaffected.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes on a named gateway, when no Istio `Gateway` object of that name exists,
+or when its `servers[]` do not match the routes. In particular:
+
+- a `Gateway` name that was only a label shared with `FERRUM_STREAM_GATEWAY_REF`;
+- a server that terminates TLS (`tls.mode: SIMPLE` or `MUTUAL`) in front of a
+  `tcp[]` route. Ferrum never terminated TLS for these routes. Its clients spoke
+  plain TCP to the port, or TLS to the destination itself;
+- a server with a `bind` address.
+
+**How to check.** Before the upgrade, list the VirtualServices with `spec.tcp`
+or `spec.tls` whose `gateways` name anything but `mesh`, and compare each with
+its `Gateway`. After it, a route that is not served is listed in the
+VirtualService's `status.ferrum.translation.gateway_route_refusals` with a
+reason. `FerrumAccepted` is `False` with reason `NoServingGateway` when nothing
+else of the VirtualService is served.
+
+**How to fix.** Create or extend the `Gateway` in the gateway's namespace before
+the upgrade. The Istio CRD has to be installed for that; earlier versions ignore
+the object.
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: edge, namespace: infra}
+spec:
+  selector: {app: ferrum-edge-gateway}
+  servers:
+    - port: {number: 5432, name: tcp-db, protocol: TCP}
+      hosts: ["team-a/db.example.com"]
+```
+
+If `FERRUM_K8S_WATCH_NAMESPACES` is set, it must include the gateway's namespace.
+
+**Upgrade order.** The control plane needs `get/list/watch` on
+`gateways.networking.istio.io`. The Helm chart grants it in the same upgrade. If
+you maintain the RBAC yourself, extend it before you upgrade the control plane:
+where the CRD is installed and the grant is missing, the control plane logs the
+rejected watch and retries it. Until the watch succeeds it serves no `tcp[]` or
+`tls[]` route on a named gateway, and it cannot give the mesh configuration a new
+revision. Data planes need no change.
 
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 

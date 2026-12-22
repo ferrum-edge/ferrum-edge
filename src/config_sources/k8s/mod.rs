@@ -10,6 +10,7 @@ mod core;
 mod gateway_api;
 mod gateway_class;
 mod istio;
+mod istio_gateway;
 pub(crate) mod listenerset;
 mod mesh_config;
 pub(crate) mod route_table_admission;
@@ -64,6 +65,13 @@ pub(crate) use istio::virtual_service_route_subset_is_deferred;
 pub(crate) use istio::virtual_service_binds_mesh;
 // And for its `tcp[]`/`tls[]` routes, which only its own namespace applies.
 pub(crate) use istio::{VirtualServiceMeshL4Scope, virtual_service_mesh_l4_scope};
+// Istio `Gateway` admission of the L4 routes bound to a named gateway: the kind
+// name its objects carry, and the refusals the status writer reports.
+#[allow(unused_imports)]
+pub use istio_gateway::{
+    GatewayRouteKind, GatewayRouteRefusal, GatewayRouteRefusalReason, ISTIO_GATEWAY_KIND,
+    VirtualServiceGatewayRefusals, k8s_object_kind,
+};
 // The status writer names the reach of a refused security resource's
 // fail-closed marker from the scope the translator gives it (issue #7863).
 pub use istio::RefusedTargetRefsReach;
@@ -625,6 +633,9 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
+    /// The `tcp[]` / `tls[]` bindings to a named gateway that are not served,
+    /// by VirtualService. The Istio status writer reports them.
+    pub virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -1271,6 +1282,11 @@ pub(crate) struct K8sAccumulator {
     /// (GHSA-qw5p-g8jx-pmv8).
     pub(crate) istio_virtual_service_proxy_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
     pub(crate) istio_virtual_service_upstream_owners: HashMap<NamespacedResourceId, K8sResourceKey>,
+    /// What each Istio `Gateway` of the snapshot admits. Built in the pre-pass,
+    /// so a VirtualService is decided the same way in any object order.
+    istio_gateways: istio_gateway::IstioGatewayIndex,
+    /// See [`K8sTranslation::virtual_service_gateway_refusals`].
+    virtual_service_gateway_refusals: HashMap<K8sResourceKey, VirtualServiceGatewayRefusals>,
     /// Live materialization credit per attachment: the proxies that currently
     /// serve that exact claim. A merged claim is credited to the proxy it
     /// collapsed into, so withdrawing that proxy withdraws the merged claim
@@ -1415,6 +1431,8 @@ impl K8sAccumulator {
             gateway_api_route_upstream_owners: HashMap::new(),
             istio_virtual_service_proxy_owners: HashMap::new(),
             istio_virtual_service_upstream_owners: HashMap::new(),
+            istio_gateways: istio_gateway::IstioGatewayIndex::default(),
+            virtual_service_gateway_refusals: HashMap::new(),
             gateway_api_materialized_route_attachments: HashMap::new(),
             gateway_api_refused_route_attachments: HashSet::new(),
             gateway_api_refused_route_slots_by_route: HashMap::new(),
@@ -1444,6 +1462,30 @@ impl K8sAccumulator {
             gateway_api_backend_session_policies: HashMap::new(),
             gateway_api_backend_session_policy_targets: HashMap::new(),
         }
+    }
+
+    /// Record the named-gateway bindings of a VirtualService that are not
+    /// served, for its status, and warn about them in one line.
+    fn record_virtual_service_gateway_refusals(
+        &mut self,
+        object: &K8sObject,
+        refused: VirtualServiceGatewayRefusals,
+    ) {
+        if let Some(first) = refused.refusals.first() {
+            self.warnings.push(format!(
+                "VirtualService {:?}/{:?} has {} L4 route binding(s) that no gateway data plane \
+                 serves; first: {}[] on port {} at gateway {:?}: {}",
+                object.metadata.namespace,
+                object.metadata.name,
+                refused.refusals.len(),
+                first.route.as_str(),
+                first.port,
+                first.gateway,
+                first.reason.message()
+            ));
+        }
+        self.virtual_service_gateway_refusals
+            .insert(K8sResourceKey::from_object(object), refused);
     }
 
     pub(crate) fn record_backend_tls_policy_status(
@@ -2202,6 +2244,7 @@ impl K8sAccumulator {
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
+            virtual_service_gateway_refusals: self.virtual_service_gateway_refusals,
         }
     }
 }
@@ -2464,6 +2507,8 @@ where
             // path (`multicluster.kubernetes.io/service-name`) when pod discovery
             // is enabled.
             backend_ref::collect_service_import(&mut acc, object)?;
+        } else if object.kind == ISTIO_GATEWAY_KIND {
+            acc.istio_gateways.collect(object);
         } else if object.kind == "Secret" {
             core::collect(&mut acc, object)?;
         } else if object.kind == "ConfigMap"
@@ -2648,6 +2693,12 @@ where
         // Service objects are consumed by the pre-pass for port-name resolution;
         // they do not produce Ferrum proxies/upstreams directly.
         if object.kind == "Service" {
+            continue;
+        }
+
+        // Istio Gateways only admit VirtualService routes, from the index the
+        // pre-pass built.
+        if object.kind == ISTIO_GATEWAY_KIND {
             continue;
         }
 

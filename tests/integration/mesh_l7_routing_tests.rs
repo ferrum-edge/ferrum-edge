@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use ferrum_edge::config::types::{GatewayConfig, LoadBalancerAlgorithm, PluginConfig, Proxy};
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::load_balancer::LoadBalancerCache;
@@ -39,6 +39,22 @@ fn object(kind: &str, spec: Value) -> K8sObject {
         spec,
         status: Value::Object(serde_json::Map::new()),
     }
+}
+
+/// The Istio Gateway `namespace/ingress`, which admits `tcp[]` routes of every
+/// namespace on `ports`.
+fn istio_ingress_gateway(namespace: &str, ports: impl IntoIterator<Item = usize>) -> K8sObject {
+    let servers: Vec<Value> = ports
+        .into_iter()
+        .map(
+            |port| serde_json::json!({"port": {"number": port, "protocol": "TCP"}, "hosts": ["*"]}),
+        )
+        .collect();
+    let mut gateway = object(ISTIO_GATEWAY_KIND, serde_json::json!({"servers": servers}));
+    gateway.api_version = "networking.istio.io/v1".to_string();
+    gateway.metadata.name = "ingress".to_string();
+    gateway.metadata.namespace = namespace.to_string();
+    gateway
 }
 
 fn dispatch_plugin_for_proxy<'a>(config: &'a GatewayConfig, proxy: &Proxy) -> &'a PluginConfig {
@@ -2889,23 +2905,27 @@ fn mesh_l4_virtual_service_caps_proxies_projected_to_named_gateways() {
         let matches: Vec<Value> = (0..MAX_L4_CANDIDATE_PROXIES)
             .map(|index| serde_json::json!({"port": 20_000 + index}))
             .collect();
-        translate_k8s_objects(
-            &[object(
-                "VirtualService",
-                serde_json::json!({
-                    "hosts": ["db.example.com"],
-                    "gateways": gateways,
-                    "tcp": [{
-                        "match": matches,
-                        "route": [{"destination": {
-                            "host": "mysql.default.svc.cluster.local",
-                            "port": {"number": 3306}
-                        }}]
-                    }]
-                }),
-            )],
-            options(),
-        )
+        let mut objects = vec![object(
+            "VirtualService",
+            serde_json::json!({
+                "hosts": ["db.example.com"],
+                "gateways": gateways,
+                "tcp": [{
+                    "match": matches,
+                    "route": [{"destination": {
+                        "host": "mysql.default.svc.cluster.local",
+                        "port": {"number": 3306}
+                    }}]
+                }]
+            }),
+        )];
+        objects.extend((0..gateway_namespaces).map(|index| {
+            istio_ingress_gateway(
+                &format!("edge-{index}"),
+                20_000..20_000 + MAX_L4_CANDIDATE_PROXIES,
+            )
+        }));
+        translate_k8s_objects(&objects, options().with_source_namespaces(Vec::new()))
     };
 
     let at_cap = MAX_PROJECTED_L4_PROXIES / MAX_L4_CANDIDATE_PROXIES;
@@ -3049,20 +3069,23 @@ fn mesh_l4_virtual_service_top_level_gateways_is_strict() {
     }
 
     let translated = translate_k8s_objects(
-        &[object(
-            "VirtualService",
-            serde_json::json!({
-                "hosts": ["db.example.com"],
-                "gateways": ["ingress"],
-                "tcp": [{
-                    "match": [{"port": 3306}],
-                    "route": [{"destination": {
-                        "host": "mysql.default.svc.cluster.local",
-                        "port": {"number": 3306}
-                    }}]
-                }]
-            }),
-        )],
+        &[
+            object(
+                "VirtualService",
+                serde_json::json!({
+                    "hosts": ["db.example.com"],
+                    "gateways": ["ingress"],
+                    "tcp": [{
+                        "match": [{"port": 3306}],
+                        "route": [{"destination": {
+                            "host": "mysql.default.svc.cluster.local",
+                            "port": {"number": 3306}
+                        }}]
+                    }]
+                }),
+            ),
+            istio_ingress_gateway("default", [3306]),
+        ],
         options(),
     )
     .expect("valid top-level gateways translate");

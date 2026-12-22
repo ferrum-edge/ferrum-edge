@@ -150,9 +150,11 @@ enrolled rows and required live assertion IDs; fixture detail is in the
   carriage](mesh.md#mesh-data-planes-nodewaypoint-route-carriage).
 
 - **VirtualService `tcp[]`/`tls[]` routes** apply in the VirtualService's own
-  namespace (`mesh`) or in the namespace of the gateway they name. `exportTo`
-  does not extend them, unlike in Istio, because each one opens its port in the
-  data plane that serves it. See [mesh.md → L4
+  namespace (`mesh`) or in the namespace of the gateway they name, when the
+  Istio `Gateway` there [admits
+  them](mesh.md#which-routes-a-named-gateway-serves). `exportTo` does not extend
+  them, unlike in Istio, because each one opens its port in the data plane that
+  serves it. See [mesh.md → L4
   routing](mesh.md#l4-routing-spectcp--spectls).
 
 ## Wildcard-host egress ServiceEntries

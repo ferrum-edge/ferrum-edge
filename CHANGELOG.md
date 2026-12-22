@@ -1672,6 +1672,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with mode `0700`, like `/data`. A volume an older image already created
   there keeps its root ownership; see `docs/docker.md`.
 
+- **Kubernetes mesh: an Istio `Gateway` now decides which VirtualService `tcp[]`
+  and `tls[]` routes its data planes serve.** Such a route opens a listening
+  port in the data planes of the gateway it names, and the control plane served
+  it without reading the `Gateway`. It now watches `gateways.networking.istio.io`
+  and serves a route only when a server of that Gateway declares the port,
+  carries that kind of route and lists the route's hosts for the VirtualService's
+  namespace. A binding that is not admitted opens no listener and is listed in
+  `status.ferrum.translation.gateway_route_refusals`; a VirtualService with no
+  route left gets `FerrumAccepted=False`, reason `NoServingGateway`. The chart
+  grants the new watch. **Breaking** for `tcp[]`/`tls[]` routes on a named
+  gateway without such a `Gateway`: see the
+  [upgrade guide](docs/upgrade_guide.md#an-istio-gateway-decides-which-tcp-and-tls-routes-its-data-planes-serve).
+
 - **`body_validator` accepts JSON Schemas up to its documented 32-level depth
   (#7670).** The generic 10-level plugin-config depth check ran first, so any
   `json_schema` / `response_json_schema` deeper than 9 levels (a payload only
