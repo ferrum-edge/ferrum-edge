@@ -4740,7 +4740,12 @@ impl http_body::Body for CountingIncoming {
                 Poll::Ready(Some(Ok(frame)))
             }
             Poll::Ready(Some(Err(e))) => {
-                if let Some(wait) = this.unpumped_wait.as_deref() {
+                // A release that landed after the check above took the body out
+                // from under this poll: the gateway's own doing, not a client
+                // fault.
+                if let Some(wait) = this.unpumped_wait.as_deref()
+                    && !wait.client_body_released()
+                {
                     wait.record_client_failure(e.as_ref());
                 }
                 Poll::Ready(Some(Err(e)))

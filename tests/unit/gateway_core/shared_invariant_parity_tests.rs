@@ -6366,6 +6366,19 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             2,
             "{adapter}: the clean end is recorded on the last frame and on Ready(None)"
         );
+        // A release can also land between the check and the poll. The error the
+        // poll then returns is the gateway's own, so the release is read again
+        // before a client failure is recorded.
+        let release_reread = flat
+            .find("wait.client_body_released()")
+            .unwrap_or_else(|| panic!("{adapter}: must tell its own release from a client fault"));
+        let recorded = flat
+            .find("wait.record_client_failure(")
+            .unwrap_or_else(|| panic!("{adapter}: records a client failure"));
+        assert!(
+            polled < release_reread && release_reread < recorded,
+            "{adapter}: a released upload must not be recorded as a client failure"
+        );
     }
     // The transport task registers BEFORE the release is read, so a release
     // that lands in between still wakes it.

@@ -1769,7 +1769,6 @@ async fn a_released_upload_never_reads_as_complete() {
     let (_client, body) = UploadingClient::start().await;
     let (completion_tx, completion_rx) = tokio::sync::oneshot::channel();
     let (_cancel_tx, cancel_rx) = tokio::sync::oneshot::channel();
-    let fault = Arc::new(super::ClientUploadFaultLatch::default());
     let wait = Arc::new(super::UnpumpedUploadWait::default());
     let mut limited = SizeLimitedIncoming::new_with_counter_and_completion(
         body,
@@ -1779,7 +1778,6 @@ async fn a_released_upload_never_reads_as_complete() {
         completion_tx,
         cancel_rx,
     )
-    .with_client_fault_latch(Arc::clone(&fault))
     .with_unpumped_upload_wait(Arc::clone(&wait));
     assert_eq!(
         http_body::Body::size_hint(&limited).exact(),
@@ -1800,7 +1798,7 @@ async fn a_released_upload_never_reads_as_complete() {
         Some(RequestBodyOutcome::Abandoned)
     );
     assert!(
-        fault.observed().is_none(),
+        wait.client_fault().is_none(),
         "the gateway's own release is not a client fault"
     );
 
