@@ -194,13 +194,19 @@ impl HttpEvidence {
     }
 
     /// Forget `version` unless the target has shown it since `attempt_started`.
-    fn refuse(&self, version: HttpEvidenceVersion, attempt_started: u64) {
+    /// `true` when this call is the one that forgot it.
+    ///
+    /// The swap decides, not the read before it: of several attempts that meet
+    /// the same change at once, exactly one gets `true`, and a handshake noted
+    /// in the meantime is newer and wins.
+    fn refuse(&self, version: HttpEvidenceVersion, attempt_started: u64) -> bool {
         let shown_at = self.shown_at(version);
         let last = shown_at.load(Ordering::Relaxed);
-        if last != 0 && last < attempt_started {
-            // A handshake noted in the meantime is newer, and wins.
-            let _ = shown_at.compare_exchange(last, 0, Ordering::Relaxed, Ordering::Relaxed);
-        }
+        last != 0
+            && last < attempt_started
+            && shown_at
+                .compare_exchange(last, 0, Ordering::Relaxed, Ordering::Relaxed)
+                .is_ok()
     }
 
     fn served(&self) -> ServedHttpVersions {
@@ -951,19 +957,22 @@ impl BackendCapabilityRegistry {
     }
 
     /// Note that a target answered an attempt that needed HTTP/1.1 in another
-    /// protocol, on a connection opened at `attempt_started` or later. Returns
-    /// what the target had shown until then.
+    /// protocol, on a connection opened at `attempt_started` or later.
     ///
     /// The target no longer counts as serving HTTP/1.1, unless it has answered
-    /// an HTTP/1.1 request since `attempt_started`. Only for a definite answer: a
-    /// closed, reset or silent connection says nothing. Error path only, one
-    /// lookup.
+    /// an HTTP/1.1 request since `attempt_started`. Returns whether this call
+    /// ended that evidence: the target stopped serving what it served before,
+    /// and this is the one failure to charge for it. Any other caller, in
+    /// parallel or later, gets `false`.
+    ///
+    /// Only for a definite answer: a closed, reset or silent connection says
+    /// nothing. Error path only, one lookup.
     pub fn note_http1_refusal(
         &self,
         proxy: &Proxy,
         target: Option<&UpstreamTarget>,
         attempt_started: Instant,
-    ) -> ServedHttpVersions {
+    ) -> bool {
         self.note_http_refusal(proxy, target, HttpEvidenceVersion::Http1, attempt_started)
     }
 
@@ -975,7 +984,7 @@ impl BackendCapabilityRegistry {
         proxy: &Proxy,
         target: Option<&UpstreamTarget>,
         attempt_started: Instant,
-    ) -> ServedHttpVersions {
+    ) -> bool {
         self.note_http_refusal(proxy, target, HttpEvidenceVersion::Http2, attempt_started)
     }
 
@@ -991,7 +1000,7 @@ impl BackendCapabilityRegistry {
         target: Option<&UpstreamTarget>,
         version: HttpEvidenceVersion,
         attempt_started: Instant,
-    ) -> ServedHttpVersions {
+    ) -> bool {
         CAPABILITY_KEY_BUF.with(|buf| {
             let mut buf = buf.borrow_mut();
             buf.clear();
@@ -1005,13 +1014,10 @@ impl BackendCapabilityRegistry {
         key: &str,
         version: HttpEvidenceVersion,
         attempt_started: Instant,
-    ) -> ServedHttpVersions {
-        let Some(evidence) = self.http_evidence.get(key) else {
-            return ServedHttpVersions::default();
-        };
-        let served = evidence.served();
-        evidence.refuse(version, self.http_evidence_tick(attempt_started));
-        served
+    ) -> bool {
+        self.http_evidence.get(key).is_some_and(|evidence| {
+            evidence.refuse(version, self.http_evidence_tick(attempt_started))
+        })
     }
 
     /// What the target has served so far. Error path only: read once after a

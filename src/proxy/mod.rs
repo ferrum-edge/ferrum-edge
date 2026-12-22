@@ -3862,7 +3862,7 @@ pub(crate) fn note_http1_refusal_for_backend_target(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     attempt_started: Instant,
-) -> backend_capabilities::ServedHttpVersions {
+) -> bool {
     let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
     registry.note_http1_refusal(capability_proxy.as_ref(), upstream_target, attempt_started)
 }
@@ -3875,7 +3875,7 @@ pub(crate) fn note_http2_refusal_for_backend_target(
     proxy: &Proxy,
     upstream_target: Option<&UpstreamTarget>,
     attempt_started: Instant,
-) -> backend_capabilities::ServedHttpVersions {
+) -> bool {
     let capability_proxy = resolve_backend_capability_proxy_for_target(proxy, upstream_target);
     registry.note_http2_refusal(capability_proxy.as_ref(), upstream_target, attempt_started)
 }

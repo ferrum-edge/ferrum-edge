@@ -573,9 +573,10 @@ Refused connections, DNS and certificate failures, timeouts, and plain HTTP/1.1
 requests that a backend drops without an answer are accounted for as before.
 There are two exceptions, both for a target that has only ever spoken the other
 version: an HTTP/2-only target that drops a plain request, and an HTTP/1.1-only
-target that lets a gRPC connection attempt time out.
-[Error classification](error_classification.md#http-version-mismatch) has the
-whole rule.
+target that lets a gRPC connection attempt time out. When a target starts to
+answer in another protocol than it did before, that counts as one failure, not
+one per request. [Error classification](error_classification.md#http-version-mismatch)
+has the whole rule.
 
 **What to do:**
 

@@ -445,9 +445,48 @@ async fn a_target_that_changes_protocol_is_charged_once() {
     }
 }
 
-/// A peer that accepts the connection and stays silent holds every request for
-/// the whole connect timeout, so it counts, unless it is known to serve only
-/// HTTP/1.1: such a server may wait for the end of a request it cannot read.
+/// Requests that meet the change together are charged once between them, whether
+/// they wait for one dial or each open their own.
+#[tokio::test]
+async fn parallel_requests_charge_a_change_of_protocol_once() {
+    const REQUESTS: usize = 8;
+    let port = spawn_preface_peer(OnPreface::Answer(HTTP1_400)).await;
+    let proxy = proxy_to(BackendScheme::Http, port);
+    for pool_count in [1, REQUESTS] {
+        let registry = registry_showing(&proxy, None, served(false, true));
+        let pools: Vec<GrpcConnectionPool> = (0..pool_count)
+            .map(|_| {
+                let pool = GrpcConnectionPool::default();
+                pool.attach_backend_capabilities(Arc::clone(&registry));
+                pool
+            })
+            .collect();
+        let dials = (0..REQUESTS).map(|request| pools[request % pool_count].get_sender(&proxy));
+        let outcomes = tokio::time::timeout(BOUND, futures::future::join_all(dials))
+            .await
+            .expect("the dials must end");
+
+        let mut charged = 0;
+        for outcome in outcomes {
+            let error = match outcome {
+                Ok(_) => panic!("the peer does not serve HTTP/2, so no sender can exist"),
+                Err(error) => error,
+            };
+            let class = classify_grpc_proxy_error(&error);
+            if charged_to_backend(class, true) {
+                charged += 1;
+            } else {
+                assert_eq!(class, ErrorClass::BackendProtocolMismatch, "{error:?}");
+            }
+        }
+        assert_eq!(charged, 1, "{REQUESTS} requests over {pool_count} pools");
+        assert!(!registry.served_http_versions(&proxy, None).http2);
+    }
+}
+
+/// A peer that accepts the connection and stays silent looks like a backend that
+/// hangs, so it counts, unless it is known to serve only HTTP/1.1: such a server
+/// may wait for the end of a request it cannot read.
 #[tokio::test]
 async fn a_silent_peer_counts_unless_it_has_only_answered_http1() {
     let port = spawn_preface_peer(OnPreface::StaySilent).await;
@@ -677,27 +716,24 @@ fn a_late_refusal_does_not_erase_a_newer_handshake() {
     registry.note_http1_answer(&proxy, None);
     registry.note_http2_handshake(&proxy, None);
 
-    let both = served(true, true);
+    assert!(!registry.note_http2_refusal(&proxy, None, refused_dial));
+    assert!(!registry.note_http1_refusal(&proxy, None, refused_dial));
     assert_eq!(
-        registry.note_http2_refusal(&proxy, None, refused_dial),
-        both
+        registry.served_http_versions(&proxy, None),
+        served(true, true)
     );
-    assert_eq!(
-        registry.note_http1_refusal(&proxy, None, refused_dial),
-        both
-    );
-    assert_eq!(registry.served_http_versions(&proxy, None), both);
 
-    // A dial that began after them is newer evidence. It reports what the
-    // target had shown until then, and touches only its own version.
+    // A dial that began after them is newer evidence. It touches only its own
+    // version, and only the first refusal ends it.
     let later_dial = Instant::now() + Duration::from_secs(1);
-    assert_eq!(registry.note_http2_refusal(&proxy, None, later_dial), both);
-    let http1_only = served(true, false);
-    assert_eq!(registry.served_http_versions(&proxy, None), http1_only);
+    assert!(registry.note_http2_refusal(&proxy, None, later_dial));
+    assert!(!registry.note_http2_refusal(&proxy, None, later_dial));
     assert_eq!(
-        registry.note_http1_refusal(&proxy, None, later_dial),
-        http1_only
+        registry.served_http_versions(&proxy, None),
+        served(true, false)
     );
+    assert!(registry.note_http1_refusal(&proxy, None, later_dial));
+    assert!(!registry.note_http1_refusal(&proxy, None, later_dial));
     assert_eq!(
         registry.served_http_versions(&proxy, None),
         served(false, false)
@@ -705,10 +741,37 @@ fn a_late_refusal_does_not_erase_a_newer_handshake() {
 
     // A target nothing is known about stays one.
     let unknown = proxy_to(BackendScheme::Http, 8081);
-    assert_eq!(
-        registry.note_http2_refusal(&unknown, None, later_dial),
-        served(false, false)
-    );
+    assert!(!registry.note_http2_refusal(&unknown, None, later_dial));
+}
+
+/// Of the refusals that meet the same evidence at once, exactly one ends it.
+#[test]
+fn one_of_several_parallel_refusals_ends_the_evidence() {
+    const REFUSALS: usize = 8;
+    let proxy = proxy_to(BackendScheme::Http, 8080);
+    let registry = BackendCapabilityRegistry::new();
+    for round in 0..200 {
+        registry.note_http2_handshake(&proxy, None);
+        let dial_started = Instant::now() + Duration::from_secs(1);
+        let start = std::sync::Barrier::new(REFUSALS);
+        let ended = std::thread::scope(|scope| {
+            let refusals: Vec<_> = (0..REFUSALS)
+                .map(|_| {
+                    scope.spawn(|| {
+                        start.wait();
+                        registry.note_http2_refusal(&proxy, None, dial_started)
+                    })
+                })
+                .collect();
+            refusals
+                .into_iter()
+                .map(|refusal| refusal.join().expect("refusal thread"))
+                .filter(|ended| *ended)
+                .count()
+        });
+        assert_eq!(ended, 1, "round {round}");
+        assert!(!registry.served_http_versions(&proxy, None).http2);
+    }
 }
 
 #[test]
@@ -1228,6 +1291,42 @@ async fn an_http1_failure_counts_by_what_the_target_has_shown() {
                 "{dispatcher:?} {error:?} from a target with {before:?}"
             );
         }
+    }
+}
+
+/// An address that is redeployed from HTTP/1.1 to HTTP/2 counts once, and a
+/// failure older than its last HTTP/1.1 answer says nothing about it.
+#[tokio::test]
+async fn an_http1_target_that_changes_protocol_is_charged_once() {
+    let port = spawn_http1_request_peer(SETTINGS_FRAME).await;
+    let error = hyper_failure(port).await;
+    let transport_class = classify_hyper_client_error(&error);
+    let proxy = proxy_to(BackendScheme::Http, port);
+    let old_dial = Instant::now();
+    let registry = registry_showing(&proxy, None, served(true, false));
+    let attribute = |dial_started: Instant| {
+        attribute_http1_dispatch_failure_for_test(
+            &registry,
+            &proxy,
+            None,
+            Some(dial_started),
+            &error,
+            transport_class,
+        )
+    };
+
+    for _ in 0..2 {
+        assert_eq!(attribute(old_dial), ErrorClass::BackendProtocolMismatch);
+        assert!(registry.served_http_versions(&proxy, None).http1);
+
+        let new_dial = Instant::now() + Duration::from_secs(1);
+        assert_eq!(attribute(new_dial), transport_class);
+        assert!(charged_to_backend(transport_class, false));
+        assert!(!registry.served_http_versions(&proxy, None).http1);
+        assert_eq!(attribute(new_dial), ErrorClass::BackendProtocolMismatch);
+
+        // The next HTTP/1.1 answer makes it accountable again.
+        registry.note_http1_answer(&proxy, None);
     }
 }
 

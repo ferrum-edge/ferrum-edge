@@ -1412,12 +1412,13 @@ pub(crate) enum Http1Exchange {
 /// becomes [`ErrorClass::BackendProtocolMismatch`], which counts against nobody:
 ///
 /// * The backend refused the ALPN offer or answered with bytes that are not
-///   HTTP/1.x: charged only if the target has answered HTTP/1.1 before. It then
-///   no longer counts as serving HTTP/1.1, so the next such failure counts
-///   against nobody. That needs `dial_started`, the time the connection was
-///   dialled: a target that has answered HTTP/1.1 since then keeps the mark, and
-///   so does one whose failing connection is of unknown age (`None`: reqwest, or
-///   a connection from the idle set).
+///   HTTP/1.x: charged only if the target has answered HTTP/1.1 before. With
+///   `dial_started`, the time the connection was dialled, that is charged once:
+///   the target then no longer counts as serving HTTP/1.1, and only the failure
+///   that ended the evidence counts. A target that has answered HTTP/1.1 since
+///   the dial keeps its evidence, and the late failure counts against nobody.
+///   A connection of unknown age (`None`: reqwest, or one from the idle set)
+///   leaves the evidence alone.
 /// * The backend closed or reset the connection without an answer: a
 ///   [`Http1Exchange::WebSocketUpgrade`] follows the same test. A plain
 ///   [`Http1Exchange::Request`] stays charged, because that is also how a
@@ -1449,16 +1450,15 @@ pub(crate) fn attribute_http1_dispatch_failure(
     let mismatch = if crate::retry::error_is_non_http1_answer(error)
         || crate::retry::error_is_alpn_refusal(error)
     {
-        let shown = match dial_started {
-            Some(dial_started) => crate::proxy::note_http1_refusal_for_backend_target(
+        match dial_started {
+            Some(dial_started) => !crate::proxy::note_http1_refusal_for_backend_target(
                 registry,
                 proxy,
                 upstream_target,
                 dial_started,
             ),
-            None => served(),
-        };
-        !shown.http1
+            None => !served().http1,
+        }
     } else {
         match exchange {
             Http1Exchange::Unrecorded => false,

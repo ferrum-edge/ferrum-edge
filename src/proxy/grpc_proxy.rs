@@ -2363,11 +2363,14 @@ impl GrpcPoolManager {
     ///
     /// * The target has completed an HTTP/2 handshake before: the same request
     ///   used to work, so the target changed, not the request. The failure takes
-    ///   `plain_kind`, the transport's ordinary handshake kind, and counts. If it
-    ///   was a definite answer in another protocol (`ProtocolMismatch`), the
-    ///   target no longer counts as serving HTTP/2, so the next one counts
-    ///   against nobody. `dial_started` is when this dial began: a handshake
-    ///   completed since then stands.
+    ///   `plain_kind`, the transport's ordinary handshake kind, and counts.
+    ///
+    ///   A definite answer in another protocol (`ProtocolMismatch`) counts once:
+    ///   the target then no longer counts as serving HTTP/2, and of all requests
+    ///   that meet the change only the one that ended the evidence is charged
+    ///   ([`StoppedServingHttp2`] keeps it from those that shared its dial).
+    ///   `dial_started` is when this dial began: a handshake completed since then
+    ///   stands, and the late failure counts against nobody.
     /// * It has not: the client's gRPC `Content-Type` asked for a protocol the
     ///   target has never shown that it serves, so the failure counts against
     ///   nobody. A target that has answered HTTP/1.1 and drops the HTTP/2 preface
@@ -2392,22 +2395,35 @@ impl GrpcPoolManager {
                 message,
                 source,
             } => {
-                let served = self
-                    .backend_capabilities
-                    .get()
-                    .map(|registry| {
-                        if kind == ProtocolMismatch {
-                            crate::proxy::note_http2_refusal_for_backend_target(
-                                registry,
-                                proxy,
-                                target,
-                                dial_started,
-                            )
-                        } else {
-                            crate::proxy::served_http_versions_for_backend_target(
-                                registry, proxy, target,
-                            )
+                let registry = self.backend_capabilities.get();
+                if kind == ProtocolMismatch {
+                    let stopped_serving_http2 = registry.is_some_and(|registry| {
+                        crate::proxy::note_http2_refusal_for_backend_target(
+                            registry,
+                            proxy,
+                            target,
+                            dial_started,
+                        )
+                    });
+                    return if stopped_serving_http2 {
+                        GrpcProxyError::backend_unavailable_with_source(
+                            plain_kind,
+                            message,
+                            StoppedServingHttp2 { source },
+                        )
+                    } else {
+                        GrpcProxyError::BackendUnavailable {
+                            kind,
+                            message,
+                            source,
                         }
+                    };
+                }
+                let served = registry
+                    .map(|registry| {
+                        crate::proxy::served_http_versions_for_backend_target(
+                            registry, proxy, target,
+                        )
                     })
                     .unwrap_or_default();
                 let kind = if served.http2 {
@@ -2434,9 +2450,8 @@ impl GrpcPoolManager {
     /// an HTTP/2 handshake. Such a server may wait for the rest of a request it
     /// cannot parse, so its silence says what the request asked for.
     ///
-    /// A target that has shown nothing still counts. Every request to it waits
-    /// for the whole connect timeout, which is what the circuit breaker is there
-    /// to prevent, and an HTTP/1.1 request it answers settles the question.
+    /// A target that has shown nothing still counts: a backend that hangs looks
+    /// the same.
     fn attribute_establishment_timeout(
         &self,
         proxy: &Proxy,
@@ -3243,6 +3258,31 @@ pub const GRPC_BACKEND_PROTOCOL_MISMATCH_MESSAGE: &str =
 pub const GRPC_BACKEND_PROTOCOL_UNPROVEN_MESSAGE: &str =
     "Backend did not establish HTTP/2, which gRPC requires";
 
+/// Source of the one failure that is charged to a target which answered an HTTP/2
+/// setup in another protocol after it had served HTTP/2.
+///
+/// Requests that waited for the same dial met the same change, so the shared form
+/// of the error ([`crate::pool::ShareablePoolCreateError::to_shared`]) tells them
+/// `ProtocolMismatch`, which counts against nobody.
+#[derive(Debug)]
+struct StoppedServingHttp2 {
+    source: Option<Box<dyn std::error::Error + Send + Sync + 'static>>,
+}
+
+impl std::fmt::Display for StoppedServingHttp2 {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("backend no longer serves HTTP/2")
+    }
+}
+
+impl std::error::Error for StoppedServingHttp2 {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|source| source as &(dyn std::error::Error + 'static))
+    }
+}
+
 /// Errors specific to gRPC proxying.
 ///
 /// `BackendUnavailable` carries a typed [`GrpcBackendUnavailableKind`] and
@@ -3660,6 +3700,18 @@ impl crate::pool::ShareablePoolCreateError for GrpcProxyError {
                 message.clone(),
                 SharedPoolCreateKind::MaxConnections,
                 error_class,
+                None,
+            ),
+            // The creator's failure is charged for this change of protocol; the
+            // waiters' is not charged again.
+            Self::BackendUnavailable {
+                message,
+                source: Some(source),
+                ..
+            } if source.is::<StoppedServingHttp2>() => SharedPoolCreateError::new(
+                message.clone(),
+                SharedPoolCreateKind::ProtocolMismatch,
+                ErrorClass::BackendProtocolMismatch,
                 None,
             ),
             // Structural too: `BackendProtocolMismatch` covers both kinds.

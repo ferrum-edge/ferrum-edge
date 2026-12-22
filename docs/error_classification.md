@@ -287,12 +287,14 @@ verdicts or how a request is dispatched.
 **A target that changes protocol.** A target that gives a definite answer in
 another protocol (an answer that is not HTTP/2 or not HTTP/1.x, an ALPN refusal,
 or TLS without `h2`) no longer counts as serving the version the request needed.
-That failure is charged, because the same request used to work, and the next
-ones are not. The next completed handshake or HTTP/1.1 answer sets the note
-again. A connection that is closed, reset, or silent gives no definite answer and
-changes nothing. An answer on a connection that is older than the note, or whose
-age the gateway does not know (reqwest, or a reused idle connection), changes
-nothing either.
+The failure that ends the note is charged, because the same request used to work.
+It is the only one: requests that meet the change at the same time, and later
+ones, are not charged. The next completed handshake or HTTP/1.1 answer sets the
+note again. A connection that is closed, reset, or silent gives no definite answer
+and changes nothing. An answer on a connection older than the note says nothing
+about the target as it is now, so it is not charged and changes nothing. Where the
+gateway does not know the age of the connection (reqwest, or a reused idle
+connection), the note stays and decides as in the table.
 
 **A target that has shown nothing yet.** A gRPC or WebSocket backend that has
 been broken since the gateway started, but still accepts connections, is not
