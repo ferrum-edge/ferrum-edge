@@ -1184,7 +1184,7 @@ async fn every_response_plugin_reads_every_provider_stream() {
             ctx.metadata
                 .get("ai_response_guard_rejected")
                 .map(String::as_str),
-            Some("parity_marker"),
+            Some("pii:parity_marker"),
             "ai_response_guard `{name}`"
         );
 
@@ -1246,7 +1246,7 @@ async fn cohere_v1_streams_are_read_or_refused() {
             ctx.metadata
                 .get("ai_response_guard_rejected")
                 .map(String::as_str),
-            Some("parity_marker"),
+            Some("pii:parity_marker"),
             "{content_type}"
         );
 

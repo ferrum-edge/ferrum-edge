@@ -189,23 +189,64 @@ async fn a_call_that_arrives_after_the_first_hook_is_still_governed() {
     );
 }
 
-/// Redaction rewrites one JSON document. In a stream the match cannot be
-/// rewritten, so the response is refused.
-#[tokio::test]
-async fn an_argument_to_redact_refuses_the_stream() {
-    let mut config = config("response_tool_calls");
+fn redacting(inspect_key: &str) -> AiToolGovernor {
+    let mut config = config(inspect_key);
     config["tools"]["lookup"] = json!({
         "action": "redact_args",
         "blocked_arg_patterns": [{"name": "key", "regex": "sk-[a-z]{8}"}]
     });
-    let plugin = make(config);
-    let secret = ndjson(&[ollama_call("lookup", json!({"key": "sk-abcdefgh"}))]);
-    let mut ctx = create_test_context();
-    assert_reject(govern(&plugin, &mut ctx, NDJSON, &secret).await, None);
+    make(config)
+}
 
+/// Redaction rewrites one JSON document. In a stream the match cannot be
+/// rewritten, so the response is refused.
+#[tokio::test]
+async fn an_argument_to_redact_refuses_the_stream() {
+    let secret = ollama_call("lookup", json!({"key": "sk-abcdefgh"}));
+    let stream = ndjson(&[secret, ollama_done()]);
     let clean = ndjson(&[ollama_call("lookup", json!({"key": "none"})), ollama_done()]);
+    for inspect_key in RESPONSE_SURFACES {
+        let plugin = redacting(inspect_key);
+        let mut ctx = create_test_context();
+        assert_reject(govern(&plugin, &mut ctx, NDJSON, &stream).await, None);
+
+        let mut ctx = create_test_context();
+        assert_continue(govern(&plugin, &mut ctx, NDJSON, &clean).await);
+    }
+}
+
+/// A labelled stream may hold a single record, which is also one JSON document.
+/// The rewrite applies to it only where the plugin governs JSON documents. A
+/// config that inspects streams alone never rewrites, so it has to refuse the
+/// record instead of delivering the argument it matched.
+#[tokio::test]
+async fn an_argument_to_redact_in_a_stream_of_one_record_is_never_delivered() {
+    let body = ndjson(&[ollama_call("lookup", json!({"key": "sk-abcdefgh"}))]);
+
+    let plugin = redacting("streaming_response_tool_calls");
     let mut ctx = create_test_context();
-    assert_continue(govern(&plugin, &mut ctx, NDJSON, &clean).await);
+    assert_reject(govern(&plugin, &mut ctx, NDJSON, &body).await, None);
+
+    let plugin = redacting("response_tool_calls");
+    let mut ctx = create_test_context();
+    let mut headers = headers(NDJSON);
+    assert_continue(
+        plugin
+            .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+            .await,
+    );
+    let rewritten = plugin
+        .transform_response_body_with_context(&mut ctx, body.as_bytes(), Some(NDJSON), &headers)
+        .await
+        .expect("the matched argument must be rewritten");
+    let text = String::from_utf8(rewritten.clone()).expect("utf-8");
+    assert!(!text.contains("sk-abcdefgh"), "{text}");
+    assert!(text.contains("[REDACTED_TOOL_ARG:key]"), "{text}");
+    assert_continue(
+        plugin
+            .on_final_response_body(&mut ctx, 200, &headers, &rewritten)
+            .await,
+    );
 }
 
 #[tokio::test]

@@ -4366,7 +4366,12 @@ impl Plugin for AiToolGovernor {
                 &corr,
                 &calls,
                 &ctx.plugin_http_call_ns,
-                !super::response_body_rewrite_allowed(response_status),
+                // The redaction transform has the narrower `governs_buffered_json`
+                // gate: it never rewrites a body governed only because it is
+                // labelled as a stream of JSON records. A match in one has to be
+                // refused, also when the stream holds a single record.
+                !super::response_body_rewrite_allowed(response_status)
+                    || !self.governs_buffered_json(ctx),
             )
             .await;
         self.write_metadata(ctx, &batch);
