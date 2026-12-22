@@ -3895,6 +3895,11 @@ pub struct RequestContext {
     /// path. Replacing the path resets the router strip offset; ordinary
     /// rewrites still compose with the selected backend base path.
     pub route_override_path: Option<String>,
+    /// The request path as the client addressed it, kept when
+    /// `rebase_route_override_path` first replaces `path` with a route's rewrite.
+    /// `None` while `path` is still the client's own. Read through
+    /// [`RequestContext::client_request_path`].
+    path_before_route_rewrite: Option<String>,
     /// Backend-effective path that successfully passed the final route policy
     /// boundary. Not exposed through the public plugin API, so custom plugins
     /// cannot forge the path consumed by security-sensitive deferred work such
@@ -3970,7 +3975,8 @@ pub struct RequestContext {
         Option<Arc<crate::modes::mesh::service_waypoint_l7::ServiceWaypointL7Context>>,
     /// The caller principal `mesh_authz` honored from the OUTER `CONNECT`'s
     /// trusted HBONE `source.principal` assertion for a ServiceWaypoint L7
-    /// inner request (issue #7501). Set ONLY by `mesh_authz`, and only when
+    /// inner request (issue #7501) or L4 relay (issues #7780, #8087). Set ONLY
+    /// by `mesh_authz`, and only when
     /// the assertion passed every assertor gate; `None` everywhere else. Read
     /// through [`RequestContext::mesh_source_principal`], which source-based
     /// routing (`match.sourceNamespace`) and the outbound HBONE asserted
@@ -5262,6 +5268,7 @@ impl RequestContext {
             route_override_response_transform: None,
             route_override_response_transform_published: false,
             route_override_path: None,
+            path_before_route_rewrite: None,
             authorized_backend_path: None,
             route_override_path_is_absolute: false,
             route_override_authority: None,
@@ -6436,6 +6443,24 @@ impl RequestContext {
         self.origin_http_response_status
     }
 
+    /// Replace `path` with a route's rewrite and keep the client's own path. A
+    /// later rewrite of the same request keeps the first, client one.
+    pub(crate) fn rewrite_path_for_route(&mut self, rewritten: String) {
+        let previous = std::mem::replace(&mut self.path, rewritten);
+        if self.path_before_route_rewrite.is_none() {
+            self.path_before_route_rewrite = Some(previous);
+        }
+    }
+
+    /// The path the client addressed, which the pre-routing hooks saw. Unlike
+    /// `path`, a route rewrite does not change it, so a hook that runs after the
+    /// rewrite can decide its scope exactly as `before_proxy` did.
+    pub(crate) fn client_request_path(&self) -> &str {
+        self.path_before_route_rewrite
+            .as_deref()
+            .unwrap_or(&self.path)
+    }
+
     pub(crate) fn bind_authorized_backend_path(&mut self, path: String) {
         self.authorized_backend_path = Some(path);
     }
@@ -7198,6 +7223,7 @@ impl RequestContext {
             route_override_response_transform_published: self
                 .route_override_response_transform_published,
             route_override_path: self.route_override_path.clone(),
+            path_before_route_rewrite: self.path_before_route_rewrite.clone(),
             authorized_backend_path: self.authorized_backend_path.clone(),
             route_override_path_is_absolute: self.route_override_path_is_absolute,
             route_override_authority: self.route_override_authority.clone(),
@@ -8973,7 +8999,7 @@ impl RequestContext {
     }
 
     /// The mesh source principal this request acts as: the caller principal
-    /// `mesh_authz` honored from a ServiceWaypoint L7 tunnel's outer trusted
+    /// `mesh_authz` honored from a ServiceWaypoint tunnel's outer trusted
     /// HBONE assertion when there is one, else the verified peer
     /// (`peer_spiffe_id`). Source-based routing and the outbound HBONE
     /// asserted source read this, so they follow the principal authorization

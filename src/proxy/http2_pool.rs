@@ -119,7 +119,9 @@ use crate::config::PoolConfig;
 use crate::config::types::{GatewayConfig, Proxy};
 use crate::dns::{DnsCache, DnsConfig};
 use crate::pool::shard_fill::{ShardCreateBackoff, ShardCreateGuard, ShardFill, ShardRing};
-use crate::pool::{GenericPool, PoolCreateCaller, PoolManager};
+use crate::pool::{
+    GenericPool, PoolCreateCaller, PoolManager, SenderOrigin, pooled_h2_connection_accepts_streams,
+};
 use crate::proxy::body::{DirectH1RequestBody, DirectH2RequestBody};
 use crate::tls::TlsPolicy;
 use crate::tls::backend::{
@@ -1282,17 +1284,22 @@ impl Http2ConnectionPool {
             crate::pool_profile::Purpose::Request,
             future,
         );
-        future.await
+        future.await.map(|(sender, _)| sender)
     }
 
     /// Same acquisition behavior with a fixed diagnostic purpose for the
     /// capability probe. The probe's create carries its capped connect budget,
     /// so a request that joins it re-dials on failure (issue #6032).
+    ///
+    /// The returned connection is proof that the backend serves HTTP/2 now: a
+    /// pooled one the backend is draining (`GOAWAY`) is dropped and the next is
+    /// tried, so the verdict never rests on a connection that can take no new
+    /// request.
     pub async fn get_sender_for_capability_probe(
         &self,
         proxy: &Proxy,
     ) -> Result<Http2Sender, Http2PoolError> {
-        let future = self.get_sender_unprofiled(proxy, PoolCreateCaller::CapabilityProbe);
+        let future = self.get_live_sender_for_capability_probe(proxy);
         #[cfg(feature = "bench-pool-profile")]
         let future = crate::pool_profile::acquisition(
             crate::pool_profile::Family::H2,
@@ -1302,11 +1309,37 @@ impl Http2ConnectionPool {
         future.await
     }
 
+    async fn get_live_sender_for_capability_probe(
+        &self,
+        proxy: &Proxy,
+    ) -> Result<Http2Sender, Http2PoolError> {
+        let pool_config = self.pool.manager().global_pool_config.for_proxy(proxy);
+        // A draining connection leaves the pool once it is checked, so each
+        // round looks at another shard and one more round always dials.
+        for _ in 0..pool_config.http2_connections_per_host.max(1) {
+            let (mut sender, origin) = self
+                .get_sender_unprofiled(proxy, PoolCreateCaller::CapabilityProbe)
+                .await?;
+            if origin == SenderOrigin::Dialed
+                || pooled_h2_connection_accepts_streams(
+                    &mut sender.inner,
+                    DirectH2RequestBody::Empty,
+                )
+                .await
+            {
+                return Ok(sender);
+            }
+        }
+        self.get_sender_unprofiled(proxy, PoolCreateCaller::CapabilityProbe)
+            .await
+            .map(|(sender, _)| sender)
+    }
+
     async fn get_sender_unprofiled(
         &self,
         proxy: &Proxy,
         caller: PoolCreateCaller,
-    ) -> Result<Http2Sender, Http2PoolError> {
+    ) -> Result<(Http2Sender, SenderOrigin), Http2PoolError> {
         // Every connection here is TLS. A refused destination fails before the
         // pool lookup and the bounded TLS build queue; `get_tls_config` keeps
         // the builder's own check as a backstop.
@@ -1421,7 +1454,7 @@ impl Http2ConnectionPool {
         let (selected_key, base_len, start) = match phase1 {
             Phase1::Hit(sender) => {
                 crate::plugins::otel_tracing::note_backend_connection_reused();
-                return Ok(sender);
+                return Ok((sender, SenderOrigin::Pooled));
             }
             Phase1::Miss {
                 selected_key,
@@ -1474,7 +1507,7 @@ impl Http2ConnectionPool {
             )
         });
         match acquired {
-            Ok(sender) => Ok(sender),
+            Ok(sender) => Ok((sender, SenderOrigin::Dialed)),
             // Only a `maxConnections` refusal (the creator's, or a coalesced
             // waiter's rebuilt from `SharedPoolCreateKind::MaxConnections`)
             // reuses an already-established shard, so a cap below the shard
@@ -1505,7 +1538,7 @@ impl Http2ConnectionPool {
                     None
                 });
                 match recovered {
-                    Some(sender) => Ok(sender),
+                    Some(sender) => Ok((sender, SenderOrigin::Pooled)),
                     None => Err(err),
                 }
             }

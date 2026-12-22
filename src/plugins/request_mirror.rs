@@ -302,8 +302,8 @@ use super::utils::response_body::{
 use super::utils::socket_host::is_loopback_ip_literal_host;
 use super::{MirrorResponseMeta, Plugin, PluginHttpClient, PluginResult, RequestContext};
 use crate::proxy::headers::{
-    SecondaryRequestHostPolicy, filter_secondary_request_headers,
-    synthesize_grpc_te_trailers_if_needed,
+    SecondaryRequestHostPolicy, field_names_equivalent_for_backends,
+    filter_secondary_request_headers, synthesize_grpc_te_trailers_if_needed,
 };
 
 /// Authoritative closed set of top-level `request_mirror` configuration keys.
@@ -1193,7 +1193,7 @@ impl MirrorRouteCredentials {
                 || is_credential_context_header(&lower)
                 || header_names
                     .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&lower));
+                    .any(|known| field_names_equivalent_for_backends(known, &lower));
             if source_is_credential
                 && !header_names
                     .iter()
@@ -1221,7 +1221,7 @@ impl MirrorRouteCredentials {
                 || is_credential_context_header(&lower)
                 || header_names
                     .iter()
-                    .any(|known| known.eq_ignore_ascii_case(&lower))
+                    .any(|known| field_names_equivalent_for_backends(known, &lower))
         };
         if let Some(raw) = ctx.raw_headers_snapshot() {
             for (name, value) in raw.iter() {
@@ -1358,7 +1358,7 @@ fn apply_mirror_credential_policy(
         if !is_mirror_sensitive_header(&lower, operator_patterns)
             && !route_credentials
                 .iter()
-                .any(|credential| credential.eq_ignore_ascii_case(&lower))
+                .any(|credential| field_names_equivalent_for_backends(credential, &lower))
             && !presented.carries_credential_value(value.as_bytes())
         {
             return true;
