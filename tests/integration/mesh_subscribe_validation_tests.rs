@@ -13,6 +13,8 @@
 //!    last-good slice, and must fail over to a control plane that answers
 //!    correctly.
 
+use crate::scaffolding::backends::{ScriptedTcpBackend, TcpStep};
+use crate::scaffolding::certs::TestCa;
 use crate::scaffolding::port_registry::TestSocket;
 
 use std::collections::HashMap;
@@ -28,7 +30,7 @@ use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status};
 
-use ferrum_edge::grpc::dp_client::GrpcJwtSecret;
+use ferrum_edge::grpc::dp_client::{DpGrpcTlsConfig, GrpcJwtSecret};
 use ferrum_edge::grpc::proto::mesh_config_sync_server::{MeshConfigSync, MeshConfigSyncServer};
 use ferrum_edge::grpc::proto::{MeshConfigUpdate, MeshSubscribeRequest};
 use ferrum_edge::modes::mesh::config::{
@@ -839,6 +841,89 @@ async fn a_control_plane_that_never_answers_a_status_report_cannot_suspend_the_r
 
     stop_client((shutdown_tx, handle)).await;
     stalling.shutdown().await;
+    healthy.shutdown().await;
+}
+
+/// A primary CP that accepts TCP and never answers the TLS ClientHello must not
+/// hold the client.
+///
+/// tonic's connect timeout covers the TCP connect only, so without a bound on
+/// the whole connection the client waits here forever and the healthy fallback
+/// is never dialed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_control_plane_that_stalls_the_tls_handshake_is_failed_over() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent CP");
+    let silent = ScriptedTcpBackend::builder(listener)
+        .step(TcpStep::Sleep(Duration::from_secs(300)))
+        .spawn()
+        .expect("start silent CP");
+    let healthy_slice = MeshSlice {
+        version: "v-healthy-fallback".to_string(),
+        workload_spiffe_id: Some(SPIFFE.to_string()),
+        ..bound_slice()
+    };
+    let healthy = start_cp(vec![update_for(&healthy_slice)]).await;
+    let ca = TestCa::new("mesh-connect-bound-test-root").expect("issue test CA");
+
+    let state = MeshRuntimeState::new();
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let handle = tokio::spawn(start_native_mesh_client_with_shutdown(
+        // The TLS settings apply to the `https://` endpoint only.
+        vec![
+            format!("https://127.0.0.1:{}", silent.port),
+            healthy.url.clone(),
+        ],
+        GrpcJwtSecret::new(JWT_SECRET.to_string()),
+        client_config_with_timings(
+            None,
+            Some(SPIFFE),
+            MeshStreamTimings {
+                connect: Duration::from_secs(1),
+                ..MeshStreamTimings::production()
+            },
+        ),
+        state.clone(),
+        shutdown_rx,
+        Some(DpGrpcTlsConfig {
+            ca_cert_pem: Some(ca.cert_pem.clone().into_bytes()),
+            client_cert_pem: None,
+            client_key_pem: None,
+        }),
+        None,
+    ));
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while state
+        .snapshot()
+        .as_ref()
+        .as_ref()
+        .map(|slice| slice.version.as_str())
+        != Some("v-healthy-fallback")
+    {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the client must give up on the stalled handshake and reach the fallback; \
+             silent CP connections={}, status={:?}",
+            silent.accepted_connections(),
+            state.config_stream_status()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    assert!(
+        silent.accepted_connections() >= 1,
+        "the silent primary must have been dialed first"
+    );
+    let status = state
+        .config_stream_status()
+        .expect("the native consumer publishes its stream status");
+    assert_eq!(status.protocol, "native");
+    assert_eq!(status.last_attempt_outcome, "transport_failure");
+
+    stop_client((shutdown_tx, handle)).await;
     healthy.shutdown().await;
 }
 

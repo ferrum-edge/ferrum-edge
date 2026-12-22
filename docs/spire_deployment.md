@@ -758,7 +758,9 @@ the federated bundle is being honored.
 **Symptoms**: `ferrum_mesh_ca_health{ca_type="spire_agent"} == 0`,
 `ferrum_mesh_cert_rotation_failures_total` increasing,
 `"failed to connect to Workload API agent"`, `"Workload API stream RPC failed"`,
-or `"SVID fetch stream error"` log lines.
+or `"SVID fetch stream error"` log lines. An agent that accepts the connection
+and stays silent logs `"Workload API stream RPC failed"` with
+`agent did not answer FetchX509SVID within 60s`.
 
 **Ferrum behavior after startup**: the production
 [`workload_api::fetch_loop`](../src/identity/workload_api/fetch_loop.rs) keeps
@@ -769,6 +771,16 @@ valid bundle is installed. Once the cached SVID expires and the agent is still
 unreachable, new mTLS handshakes fail closed because there is no usable chain.
 During initial startup, no last-good snapshot exists, so the 30-second timeout
 described above aborts startup before mesh listeners bind.
+
+**When a silent agent is noticed**: a Unix socket accepts connections even while
+the process behind it is frozen, so Ferrum limits the waits after the connect.
+The agent has 60 seconds to send its first message on a new stream; this leaves
+room for workload attestation, which can take SPIRE 30 seconds. On an open
+stream Ferrum sends an HTTP/2 keepalive ping every 330 seconds and waits 20
+seconds for the answer. The interval is above the 5-minute minimum that SPIRE's
+gRPC server accepts. An agent that freezes after it has delivered an SVID is
+therefore reported within about 6 minutes. SPIRE replaces a 1-hour SVID after
+about 30 minutes, so more than 20 minutes of its lifetime are left at that point.
 
 **Recovery**:
 

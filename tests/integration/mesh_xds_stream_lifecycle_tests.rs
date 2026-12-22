@@ -6,6 +6,8 @@
 //! and a NACK of a later response cannot discard an already-ACKed coherent
 //! generation staged in the debounce window.
 
+use crate::scaffolding::backends::{ScriptedTcpBackend, TcpStep};
+use crate::scaffolding::certs::TestCa;
 use crate::scaffolding::port_registry::TestSocket;
 
 use std::sync::Arc;
@@ -18,7 +20,7 @@ use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Server;
 use tonic::{Request, Response, Status, Streaming};
 
-use ferrum_edge::grpc::dp_client::GrpcJwtSecret;
+use ferrum_edge::grpc::dp_client::{DpGrpcTlsConfig, GrpcJwtSecret};
 use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::MeshStreamTimings;
 use ferrum_edge::modes::mesh::config_consumer::xds_client::{
     XdsClientConfig, start_xds_client_with_shutdown,
@@ -348,6 +350,15 @@ struct XdsHarness {
 
 impl XdsHarness {
     fn start(urls: Vec<String>, state: MeshRuntimeState, timings: MeshStreamTimings) -> Self {
+        Self::start_with_tls(urls, state, timings, None)
+    }
+
+    fn start_with_tls(
+        urls: Vec<String>,
+        state: MeshRuntimeState,
+        timings: MeshStreamTimings,
+        tls_config: Option<DpGrpcTlsConfig>,
+    ) -> Self {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let config = XdsClientConfig {
             cp_urls: urls,
@@ -372,7 +383,7 @@ impl XdsHarness {
             config,
             state.clone(),
             shutdown_rx,
-            None,
+            tls_config,
             None,
             timings,
         ));
@@ -423,6 +434,57 @@ fn compressed_first_slice() -> MeshStreamTimings {
         first_slice: Duration::from_millis(400),
         ..MeshStreamTimings::production()
     }
+}
+
+/// A primary that accepts TCP and never answers the TLS ClientHello is bounded
+/// as a whole and failed over. The 5s TCP connect timeout this harness
+/// configures does not cover the handshake.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_private_ads_tls_handshake_is_failed_over() {
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind silent ADS listener");
+    let silent = ScriptedTcpBackend::builder(listener)
+        .step(TcpStep::Sleep(Duration::from_secs(300)))
+        .spawn()
+        .expect("start silent ADS peer");
+    let (healthy, healthy_url) = serve(AdsBehaviour::CoherentUnversioned).await;
+    let ca = TestCa::new("private-xds-connect-bound-test-root").expect("issue test CA");
+
+    let harness = XdsHarness::start_with_tls(
+        // The TLS settings apply to the `https://` endpoint only.
+        vec![format!("https://127.0.0.1:{}", silent.port), healthy_url],
+        MeshRuntimeState::new(),
+        MeshStreamTimings {
+            connect: Duration::from_secs(1),
+            ..MeshStreamTimings::production()
+        },
+        Some(DpGrpcTlsConfig {
+            ca_cert_pem: Some(ca.cert_pem.clone().into_bytes()),
+            client_cert_pem: None,
+            client_key_pem: None,
+        }),
+    );
+
+    harness
+        .wait_for_outcome("transport_failure", Duration::from_secs(15))
+        .await;
+    assert!(
+        silent.accepted_connections() >= 1,
+        "the silent primary must have been dialed first"
+    );
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while !harness.state.has_first_slice() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the fallback must supply the first slice; streams={} status={:?}",
+            healthy.stream_count(),
+            harness.state.config_stream_status()
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    harness.shutdown_and_join().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]

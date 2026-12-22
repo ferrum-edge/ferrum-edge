@@ -29,8 +29,8 @@ use ferrum_edge::modes::mesh::config_consumer::stream_lifecycle::{
     MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_INTERVAL_SECS,
     MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_TIMEOUT_SECS, MESH_CONFIG_STREAM_OUTBOUND_TIMEOUT_SECS,
     MESH_CONFIG_STREAM_TCP_KEEPALIVE_SECS, MeshConfigStreamCredential, MeshStreamAttachment,
-    MeshStreamAttempt, MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
-    reconnect_backoff_after_attempt,
+    MeshStreamAttempt, MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings,
+    MeshStreamTracker, reconnect_backoff_after_attempt,
 };
 use ferrum_edge::util::backoff::{BACKOFF_INITIAL_SECS, BACKOFF_MAX_SECS};
 
@@ -326,6 +326,34 @@ fn the_reported_liveness_bound_follows_the_invocation_policy() {
             .status(false)
             .liveness_bound_seconds;
     assert_eq!(reported, 1);
+}
+
+/// The bound on the whole connection must never cut an operator's TCP connect
+/// timeout short, and `0` (no separate TCP limit) must not remove it.
+#[test]
+fn the_connect_bound_follows_the_configured_tcp_timeout() {
+    let production = MeshStreamTimings::production();
+    // The figure documented in docs/mesh.md and docs/configuration.md.
+    assert_eq!(production.connect, Duration::from_secs(20));
+    for (tcp_secs, expected_secs) in [(0, 20), (1, 20), (10, 20), (11, 21), (60, 70)] {
+        assert_eq!(
+            production.with_tcp_connect_timeout_secs(tcp_secs).connect,
+            Duration::from_secs(expected_secs),
+            "TCP connect timeout of {tcp_secs}s"
+        );
+    }
+    // The environment value is an unbounded u64.
+    assert!(production.with_tcp_connect_timeout_secs(u64::MAX).connect > production.connect);
+}
+
+#[test]
+fn a_connect_timeout_has_its_own_closed_set_reason() {
+    let error = MeshStreamConnectError::TimedOut(Duration::from_secs(20));
+    assert_eq!(error.reason_label(), "connect_timeout");
+    assert_eq!(
+        error.to_string(),
+        "connection was not established within 20s"
+    );
 }
 
 #[test]

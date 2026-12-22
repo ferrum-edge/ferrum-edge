@@ -9,6 +9,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **A peer that accepts a connection and then stays silent no longer holds a mesh
+  data plane.** Two waits had no limit:
+  - **Mesh configuration.** The native `MeshSubscribe`, `xds` and `stock_xds`
+    clients limited only the TCP connect. A control plane, or a load balancer in
+    front of it, that accepted TCP and never answered the TLS handshake held the
+    client: it did not fail over, did not back off and logged nothing. The
+    connection as a whole is now limited to 20 seconds, or to
+    `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS` plus 10 seconds when that is
+    longer. A timeout counts as an ordinary dial failure. A value of `0` still
+    removes the separate TCP limit, but no longer leaves the connection without
+    one.
+  - **SPIRE agent.** A frozen agent still accepts connections on its socket, and
+    nothing limited the wait for its answer, so Ferrum stopped renewing its SVID
+    until the agent process ended. An agent that froze on an open stream was not
+    reported at all. The agent now has 60 seconds to send its first message, and
+    an HTTP/2 keepalive ends an open stream whose agent stopped answering. Each
+    failure is logged, increments `ferrum_mesh_cert_rotation_failures_total` and
+    sets `ferrum_mesh_ca_health` to `0`. The current SVID keeps serving while
+    Ferrum reconnects.
 - **The sample `docker-compose.yml` publishes the control plane's gRPC port on
   host loopback only.** The `cp-dp` profile runs configuration sync in
   plaintext and published port `50051` on every host interface. The sample data

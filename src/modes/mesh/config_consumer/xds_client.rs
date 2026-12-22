@@ -18,8 +18,9 @@ use super::pending_generation::{
 };
 use super::stream_lifecycle::{
     MeshConfigStreamCredential, MeshStreamAttachment, MeshStreamAttempt, MeshStreamAttemptProgress,
-    MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
-    configure_mesh_config_stream_endpoint, reconnect_backoff_after_attempt,
+    MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
+    configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
+    reconnect_backoff_after_attempt,
 };
 use crate::grpc::dp_client::{DpGrpcTlsConfig, DpGrpcTlsReload, GrpcJwtSecret};
 use crate::modes::mesh::config::{
@@ -92,6 +93,14 @@ impl XdsAttemptError {
 
     fn log_diagnostic(&self) -> String {
         match self {
+            Self::Transport(error)
+                if matches!(
+                    error.downcast_ref::<MeshStreamConnectError>(),
+                    Some(MeshStreamConnectError::TimedOut(_))
+                ) =>
+            {
+                "xDS connection attempt timed out".to_string()
+            }
             // Transport errors include arbitrary peer status and provider text.
             // Keep the original error for propagation, never for log rendering.
             Self::Transport(_) => "xDS transport failed (details withheld)".to_string(),
@@ -223,7 +232,8 @@ pub struct XdsClientConfig {
     pub egress_admitted_workload_import: bool,
     pub stream_channel_capacity: usize,
     pub primary_retry_secs: u64,
-    /// Client connection timeout. `0` disables tonic's explicit connect timeout.
+    /// TCP connect timeout. `0` disables tonic's explicit connect timeout; the
+    /// connection as a whole is bounded by [`MeshStreamTimings::connect`].
     pub connect_timeout_seconds: u64,
     pub labels: BTreeMap<String, String>,
 }
@@ -1002,8 +1012,7 @@ async fn connect_ads(
             .map_err(XdsAttemptError::transport)?;
     }
 
-    let channel = endpoint
-        .connect()
+    let channel = connect_mesh_config_stream(&endpoint, timings)
         .await
         .map_err(XdsAttemptError::transport)?;
     // External tokens are materialized once per connection attempt so rotation

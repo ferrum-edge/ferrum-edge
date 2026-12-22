@@ -17,7 +17,7 @@
 //!    forever, so failover never happened and stale mesh state kept serving.
 //!
 //! This module is the one policy both halves now share. It is deliberately free
-//! of gRPC/runtime I/O beyond building a tonic [`Endpoint`], so the
+//! of gRPC/runtime I/O beyond building and dialing a tonic [`Endpoint`], so the
 //! classification table is unit-testable without standing up a control plane.
 //!
 //! ## What is *not* shared
@@ -30,7 +30,7 @@
 
 use std::time::Duration;
 
-use tonic::transport::Endpoint;
+use tonic::transport::{Channel, Endpoint};
 
 use crate::util::backoff::{BACKOFF_INITIAL_SECS, next_backoff_secs};
 
@@ -45,6 +45,25 @@ pub const MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 30;
 pub const MESH_CONFIG_STREAM_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 10;
 /// TCP keepalive idle probe interval for mesh configuration sockets.
 pub const MESH_CONFIG_STREAM_TCP_KEEPALIVE_SECS: u64 = 30;
+
+/// Bound on establishing one mesh configuration connection as a whole: name
+/// resolution, the TCP connect, and the TLS and HTTP/2 handshakes after it.
+///
+/// tonic's `connect_timeout` covers the TCP connect only, and the TLS handshake
+/// has no limit of its own unless `ClientTlsConfig::timeout` is set, which it is
+/// not. Without this bound a peer that accepts TCP and then says nothing holds
+/// the attempt forever: no failover to the next control plane, no backoff, and
+/// no log line.
+///
+/// Same value and same reasoning as the DP ConfigSync client
+/// (`CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT` in `crate::grpc::dp_client`): the
+/// default 10s TCP limit plus as much again for the handshakes.
+pub const MESH_CONFIG_STREAM_CONNECT_TIMEOUT_SECS: u64 = 20;
+
+/// What the whole-connection bound always leaves on top of the configured TCP
+/// connect timeout, so that raising the TCP limit never makes the outer bound
+/// cut it short. See [`MeshStreamTimings::with_tcp_connect_timeout_secs`].
+pub const MESH_CONFIG_STREAM_HANDSHAKE_ALLOWANCE_SECS: u64 = 10;
 
 /// A control plane that accepts the streaming RPC but never sends a first
 /// message is indistinguishable from a blackhole at the application layer.
@@ -94,6 +113,10 @@ pub const MESH_CONFIG_APPLY_MAX_DELAY_MS: u64 = 500;
 /// minutes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MeshStreamTimings {
+    /// Bound on establishing the connection as a whole (name resolution, TCP,
+    /// TLS, HTTP/2), before the streaming RPC is opened. See
+    /// [`MESH_CONFIG_STREAM_CONNECT_TIMEOUT_SECS`].
+    pub connect: Duration,
     /// Absolute bound from the streaming-RPC-open await through the first
     /// response frame of any subscribed type. The clock is not reset when
     /// headers arrive: a control plane that accepts the authenticated request
@@ -127,6 +150,7 @@ impl MeshStreamTimings {
     /// The shipped production policy.
     pub const fn production() -> Self {
         Self {
+            connect: Duration::from_secs(MESH_CONFIG_STREAM_CONNECT_TIMEOUT_SECS),
             first_frame: Duration::from_secs(MESH_CONFIG_STREAM_FIRST_FRAME_TIMEOUT_SECS),
             first_slice: Duration::from_secs(MESH_CONFIG_STREAM_FIRST_SLICE_TIMEOUT_SECS),
             max_silence: Duration::from_secs(MESH_SUBSCRIBE_MAX_SILENCE_SECS),
@@ -138,6 +162,20 @@ impl MeshStreamTimings {
             apply_debounce: Duration::from_millis(MESH_CONFIG_APPLY_DEBOUNCE_MS),
             apply_max_delay: Duration::from_millis(MESH_CONFIG_APPLY_MAX_DELAY_MS),
         }
+    }
+
+    /// Widen [`Self::connect`] for an operator-configured TCP connect timeout
+    /// (`FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS`).
+    ///
+    /// The whole-connection bound is never shorter than the TCP limit plus
+    /// [`MESH_CONFIG_STREAM_HANDSHAKE_ALLOWANCE_SECS`]. A value of `0` only
+    /// removes the separate TCP limit; the whole connection stays bounded.
+    pub fn with_tcp_connect_timeout_secs(mut self, tcp_connect_timeout_secs: u64) -> Self {
+        let with_handshake = Duration::from_secs(
+            tcp_connect_timeout_secs.saturating_add(MESH_CONFIG_STREAM_HANDSHAKE_ALLOWANCE_SECS),
+        );
+        self.connect = self.connect.max(with_handshake);
+        self
     }
 
     /// Debounce deadline for a generation staged at `now` whose burst began at
@@ -444,9 +482,10 @@ pub struct MeshStreamDisposition {
 /// stream endpoint.
 ///
 /// `connect_timeout_seconds` of `0` leaves tonic's explicit connect timeout
-/// unset (the existing documented meaning of the mesh knob); the keepalive
-/// policy is applied unconditionally because it is what bounds an **already
-/// established** stream, which no connect timeout can.
+/// unset (the existing documented meaning of the mesh knob). That timeout covers
+/// the TCP connect only; [`connect_mesh_config_stream`] bounds the connection as
+/// a whole. The keepalive policy is applied unconditionally because it is what
+/// bounds an **already established** stream, which no connect timeout can.
 pub fn configure_mesh_config_stream_endpoint(
     endpoint: Endpoint,
     connect_timeout_seconds: u64,
@@ -470,6 +509,42 @@ pub fn configure_mesh_config_stream_endpoint(
         // exactly when a blackhole would be invisible.
         .keep_alive_while_idle(true)
         .tcp_keepalive(Some(tcp_keepalive))
+}
+
+/// Why dialing a mesh configuration endpoint produced no channel.
+#[derive(Debug, thiserror::Error)]
+pub enum MeshStreamConnectError {
+    /// The connection was not established within [`MeshStreamTimings::connect`].
+    #[error("connection was not established within {0:?}")]
+    TimedOut(Duration),
+    /// The connection was refused or failed.
+    #[error(transparent)]
+    Transport(tonic::transport::Error),
+}
+
+impl MeshStreamConnectError {
+    /// Closed-set reason. Carries no peer, URI, or provider text.
+    pub fn reason_label(&self) -> &'static str {
+        match self {
+            Self::TimedOut(_) => "connect_timeout",
+            Self::Transport(_) => "connect_failed",
+        }
+    }
+}
+
+/// Dial `endpoint`, bounded as a whole by [`MeshStreamTimings::connect`].
+///
+/// All three consumers dial through here. A timeout is an ordinary dial
+/// failure: the caller rotates to the next endpoint and backs off. Dropping the
+/// future closes the socket, so nothing is left behind.
+pub async fn connect_mesh_config_stream(
+    endpoint: &Endpoint,
+    timings: MeshStreamTimings,
+) -> Result<Channel, MeshStreamConnectError> {
+    match tokio::time::timeout(timings.connect, endpoint.connect()).await {
+        Ok(result) => result.map_err(MeshStreamConnectError::Transport),
+        Err(_) => Err(MeshStreamConnectError::TimedOut(timings.connect)),
+    }
 }
 
 /// Fixed-cardinality readiness/health classification for the mesh
