@@ -52,6 +52,9 @@ use super::utils::declared_encoding::{
     FORM_CHARSET_FIELD, UNSUPPORTED_CHARSET_DETAIL, UNSUPPORTED_XML_ENCODING_DETAIL,
     content_type_reads_as_utf8, form_charset_reads_as_utf8, xml_declaration_reads_as_utf8,
 };
+use super::utils::multipart_framing::{
+    DelimiterLine, MultipartScanner, is_extended_parameter_for, transfer_encoding_is_identity,
+};
 use super::utils::principal;
 use super::utils::sse::{is_text_event_stream_media_type, original_response_is_event_stream};
 use super::utils::synthetic_response::{
@@ -130,6 +133,20 @@ const XML_MAX_NODES: u32 = 100_000;
 const MULTIPART_DISPOSITION_TYPE_DETAIL: &str =
     "Malformed multipart part: Content-Disposition type must be form-data";
 const MULTIPART_FIELD_NOT_UTF8_DETAIL: &str = "Multipart field is not UTF-8";
+const MULTIPART_FRAMING_DETAIL: &str =
+    "Malformed multipart body: the boundary occurs outside an exact CRLF-delimited boundary line";
+const MULTIPART_TEXT_OUTSIDE_PARTS_DETAIL: &str =
+    "Malformed multipart body: text before the first part or after the closing boundary";
+const MULTIPART_AMBIGUOUS_BOUNDARY_DETAIL: &str =
+    "Multipart Content-Type does not declare exactly one unambiguous boundary";
+const MULTIPART_AMBIGUOUS_NAME_DETAIL: &str =
+    "Malformed multipart part: Content-Disposition does not declare exactly one unambiguous name";
+const MULTIPART_TRANSFER_ENCODING_DETAIL: &str =
+    "Malformed multipart part: Content-Transfer-Encoding must be 7bit, 8bit or binary";
+const MULTIPART_EMPTY_FILENAME_DETAIL: &str =
+    "Malformed multipart part: empty filename on a part that has content";
+const MULTIPART_STRUCTURED_EXTENDED_FILENAME_DETAIL: &str =
+    "Malformed multipart part: filename* on a JSON or XML part";
 const COMPOSED_SCALAR_CONVERSION_DETAIL: &str =
     "No compatible composed-schema scalar conversion for the supplied value";
 const SCALAR_CONVERSION_DETAIL: &str = "Unsupported scalar conversion for the supplied value";
@@ -658,6 +675,9 @@ const MAX_MULTIPART_PARTS: usize = 1024;
 const MAX_MULTIPART_HEADER_BYTES: usize = 8 * 1024;
 const MAX_MULTIPART_HEADER_LINES: usize = 64;
 const MAX_MULTIPART_PARAM_BYTES: usize = 4 * 1024;
+/// Longest `Content-Disposition` value every supported parser still reads.
+/// Beyond it some take the field name from `Content-ID` instead.
+const MAX_MULTIPART_COMMON_DISPOSITION_BYTES: usize = 1024;
 
 #[derive(Default)]
 struct ResponseValidators {
@@ -4489,179 +4509,205 @@ fn multipart_to_value(
     multipart_parts_to_schema_object(grouped, schema, encoding, conversion)
 }
 
+/// Split a `multipart/form-data` body into its parts.
+///
+/// The original bytes are forwarded, so a form that deployed multipart parsers
+/// read in different ways is refused here instead of being resolved to one
+/// reading. The accepted grammar is the one every mainstream form-data client
+/// emits: exact CRLF framing, nothing but line breaks around the parts, one
+/// plain `name` parameter, and content that is not re-encoded for transfer.
 fn parse_multipart_parts(body: &[u8], boundary: &str) -> Result<Vec<MultipartPart>, String> {
     validate_multipart_boundary(boundary)?;
-    let delimiter = format!("--{boundary}");
-    let close_marker = format!("--{boundary}--");
-    let delim_bytes = delimiter.as_bytes();
-    let close_bytes = close_marker.as_bytes();
+    let scanner = MultipartScanner::new(body, boundary);
 
-    let mut parts = Vec::new();
-    let mut saw_close = false;
-
-    // Locate the opening boundary (optional preamble before it).
-    let Some(opening) = find_mime_boundary(body, 0, delim_bytes, close_bytes)? else {
+    let Some(opening) = next_multipart_delimiter(&scanner, 0)? else {
         return Err("Malformed multipart body: missing opening boundary".to_string());
     };
-    if opening.is_close {
+    if opening.closing {
         return Err("Malformed multipart body: empty closed multipart".to_string());
     }
-    let mut pos = opening.after;
+    if !is_blank_outside_parts(&body[..opening.line_start]) {
+        return Err(MULTIPART_TEXT_OUTSIDE_PARTS_DETAIL.to_string());
+    }
 
-    while !saw_close {
-        let Some(end) = find_mime_boundary(body, pos, delim_bytes, close_bytes)? else {
+    let mut parts = Vec::new();
+    let mut pos = opening.next;
+    loop {
+        let Some(end) = next_multipart_delimiter(&scanner, pos)? else {
             return Err("Malformed multipart body: missing closing boundary".to_string());
         };
-        let mut segment = &body[pos..end.at];
-        // Part body excludes the CRLF that precedes the next boundary.
-        segment = trim_trailing_line_break(segment);
-
-        if segment.is_empty() {
+        // The CRLF that opens the next delimiter line is framing, not content.
+        let Some(segment) = end
+            .line_start
+            .checked_sub(2)
+            .and_then(|content_end| body.get(pos..content_end))
+            .filter(|segment| !segment.is_empty())
+        else {
             return Err("Malformed multipart body: empty part".to_string());
-        }
+        };
         if parts.len() >= MAX_MULTIPART_PARTS {
             return Err(format!(
                 "Multipart body exceeds {MAX_MULTIPART_PARTS} parts"
             ));
         }
-        // `find_mime_boundary` already consumes the delimiter line ending.
-        // Another line ending here is therefore an empty header block. Reject
-        // it before searching for a later separator, or a body line that looks
-        // like Content-Disposition could be promoted into the header section.
-        if segment.starts_with(b"\r\n") || segment.starts_with(b"\n") {
-            return Err("Malformed multipart part: empty header block".to_string());
+        parts.push(parse_multipart_part(segment)?);
+        pos = end.next;
+        if end.closing {
+            break;
         }
-        let Some((header_bytes, part_body)) = split_header_body(segment) else {
-            return Err("Malformed multipart part: missing header/body separator".to_string());
-        };
-        if header_bytes.len() > MAX_MULTIPART_HEADER_BYTES {
-            return Err(format!(
-                "Multipart part headers exceed {MAX_MULTIPART_HEADER_BYTES} bytes"
-            ));
-        }
-        let headers = parse_part_headers(header_bytes)?;
-        let Some(disposition) = headers.get("content-disposition") else {
-            return Err("Malformed multipart part: missing Content-Disposition".to_string());
-        };
-        let (disposition_type, params) = parse_header_type_and_params(disposition)?;
-        if !disposition_type.eq_ignore_ascii_case("form-data") {
-            return Err(MULTIPART_DISPOSITION_TYPE_DETAIL.to_string());
-        }
-        let Some(name) = params
-            .get("name")
-            .map(|value| value.value.as_str())
-            .filter(|value| !value.is_empty())
-        else {
-            return Err("Malformed multipart part: missing form-data name".to_string());
-        };
-        if name.len() > MAX_MULTIPART_PARAM_BYTES {
-            return Err("Multipart form-data name exceeds size limit".to_string());
-        }
-        // Resolve ordinary `filename` and RFC 5987/8187 `filename*` with
-        // fail-closed conflict/continuation rules. Presence of either form
-        // marks a file part so structured JSON/XML body spoofing stays closed.
-        let filename = resolve_multipart_filename(&params)?;
-        parts.push(MultipartPart {
-            name: name.to_string(),
-            filename,
-            content_type: headers.get("content-type").cloned(),
-            headers,
-            body: part_body.to_vec(),
-        });
-
-        saw_close = end.is_close;
-        pos = end.after;
     }
-
-    // Trailing epilogue after the close boundary is ignored.
+    // Some parsers keep reading parts here, so an epilogue is not ignorable.
+    if !is_blank_outside_parts(&body[pos..]) {
+        return Err(MULTIPART_TEXT_OUTSIDE_PARTS_DETAIL.to_string());
+    }
     Ok(parts)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct MimeBoundaryMatch {
-    at: usize,
-    after: usize,
-    is_close: bool,
-}
-
-/// Find the next MIME multipart delimiter line starting at `from`.
-///
-/// Boundaries are only recognized as delimiter *lines*: either at byte 0 or
-/// immediately after CRLF/LF, matching `--{boundary}` or `--{boundary}--`,
-/// then optional transport-padding spaces/tabs, then CRLF/LF or end-of-body.
-fn find_mime_boundary(
-    body: &[u8],
+fn next_multipart_delimiter(
+    scanner: &MultipartScanner<'_>,
     from: usize,
-    delim: &[u8],
-    close: &[u8],
-) -> Result<Option<MimeBoundaryMatch>, String> {
-    let finder = memchr::memmem::Finder::new(delim);
-    let mut search_from = from;
-    while search_from <= body.len() {
-        let Some(rel) = finder.find(&body[search_from..]) else {
-            return Ok(None);
-        };
-        let at = search_from + rel;
-        if !is_mime_line_start(body, at, from) {
-            search_from = at + 1;
-            continue;
-        }
-        let after_delim = at + delim.len();
-        let is_close = body[after_delim..].starts_with(b"--");
-        let after_marker = if is_close {
-            // Ensure close marker is exactly `--boundary--` (not a longer token).
-            if !body[at..].starts_with(close) {
-                search_from = at + 1;
-                continue;
-            }
-            at + close.len()
-        } else {
-            after_delim
-        };
-        let after_padding = skip_transport_padding(&body[after_marker..]);
-        let term_at = after_marker + after_padding;
-        let after = match consume_line_terminator(body, term_at) {
-            Some(next) => next,
-            None if term_at == body.len() => term_at,
-            None => {
-                search_from = at + 1;
-                continue;
-            }
-        };
-        return Ok(Some(MimeBoundaryMatch {
-            at,
-            after,
-            is_close,
-        }));
-    }
-    Ok(None)
+) -> Result<Option<DelimiterLine>, String> {
+    scanner
+        .next_from(from)
+        .map_err(|_| MULTIPART_FRAMING_DETAIL.to_string())
 }
 
-fn is_mime_line_start(body: &[u8], at: usize, floor: usize) -> bool {
-    if at == 0 || at == floor {
-        return true;
-    }
-    if at >= 2 && body[at - 2] == b'\r' && body[at - 1] == b'\n' {
-        return true;
-    }
-    at >= 1 && body[at - 1] == b'\n'
-}
-
-fn skip_transport_padding(bytes: &[u8]) -> usize {
+/// Whether the bytes before the first part or after the last one are only line
+/// breaks and blanks. Clients do emit a stray CRLF there; a parser that treats
+/// preamble or epilogue text as one more part has nothing to read from it.
+fn is_blank_outside_parts(bytes: &[u8]) -> bool {
     bytes
         .iter()
-        .take_while(|byte| matches!(byte, b' ' | b'\t'))
-        .count()
+        .all(|byte| matches!(byte, b'\r' | b'\n' | b' ' | b'\t'))
 }
 
-fn consume_line_terminator(body: &[u8], at: usize) -> Option<usize> {
-    if body[at..].starts_with(b"\r\n") {
-        Some(at + 2)
-    } else if body[at..].starts_with(b"\n") {
-        Some(at + 1)
-    } else {
-        None
+/// Parse one part from its exact framed content.
+fn parse_multipart_part(segment: &[u8]) -> Result<MultipartPart, String> {
+    // The delimiter line ending is already consumed, so another line ending
+    // here is an empty header block. Reject it before searching for a later
+    // separator, or a body line that looks like Content-Disposition could be
+    // promoted into the header section.
+    if segment.starts_with(b"\r\n") {
+        return Err("Malformed multipart part: empty header block".to_string());
     }
+    // The first blank line ends the headers. `parse_part_headers` refuses a
+    // bare CR or LF before it, so no parser can find an earlier blank line.
+    let Some(header_len) = memchr::memmem::find(segment, b"\r\n\r\n") else {
+        return Err("Malformed multipart part: missing header/body separator".to_string());
+    };
+    if header_len > MAX_MULTIPART_HEADER_BYTES {
+        return Err(format!(
+            "Multipart part headers exceed {MAX_MULTIPART_HEADER_BYTES} bytes"
+        ));
+    }
+    let header_bytes = &segment[..header_len];
+    let body = &segment[header_len + 4..];
+    let headers = parse_part_headers(header_bytes)?;
+    let Some(disposition) = headers.get("content-disposition") else {
+        return Err("Malformed multipart part: missing Content-Disposition".to_string());
+    };
+    // Some parsers find the disposition by searching the header text, so a
+    // second occurrence inside another header would compete with this one, and
+    // some fall back to `Content-ID` when the disposition is very long.
+    let lowercase_headers = header_bytes.to_ascii_lowercase();
+    if memchr::memmem::find_iter(&lowercase_headers, DISPOSITION_FIELD).count() > 1
+        || (disposition.len() > MAX_MULTIPART_COMMON_DISPOSITION_BYTES
+            && headers.contains_key("content-id"))
+    {
+        return Err(MULTIPART_AMBIGUOUS_NAME_DETAIL.to_string());
+    }
+    let (disposition_type, params) = parse_header_type_and_params(disposition)?;
+    if !disposition_type.eq_ignore_ascii_case("form-data") {
+        return Err(MULTIPART_DISPOSITION_TYPE_DETAIL.to_string());
+    }
+    if params
+        .values()
+        .any(|param| !param.was_quoted && !is_mime_token(&param.value))
+    {
+        return Err("Unquoted header parameter contains illegal characters".to_string());
+    }
+    let name = resolve_multipart_name(&params)?.to_string();
+    // Resolve ordinary `filename` and RFC 5987/8187 `filename*` with
+    // fail-closed conflict/continuation rules. Presence of either form
+    // marks a file part so structured JSON/XML body spoofing stays closed.
+    let filename = resolve_multipart_filename(&params)?;
+    // Browsers send `filename=""` for a file input with no file chosen, always
+    // with an empty body. With content, some parsers read the part as a file
+    // and others as an ordinary field.
+    if filename.as_deref() == Some("") && !body.is_empty() {
+        return Err(MULTIPART_EMPTY_FILENAME_DETAIL.to_string());
+    }
+    if headers
+        .get("content-transfer-encoding")
+        .is_some_and(|encoding| !transfer_encoding_is_identity(encoding))
+    {
+        return Err(MULTIPART_TRANSFER_ENCODING_DETAIL.to_string());
+    }
+    let part = MultipartPart {
+        name,
+        filename,
+        content_type: headers.get("content-type").cloned(),
+        headers,
+        body: body.to_vec(),
+    };
+    // A parser that does not implement `filename*` reads the part as an
+    // ordinary field. For a JSON or XML part that is a document this plugin
+    // would not have validated, because it validates a file part's metadata.
+    if params.contains_key("filename*") && is_structured_multipart_object_part(&part) {
+        return Err(MULTIPART_STRUCTURED_EXTENDED_FILENAME_DETAIL.to_string());
+    }
+    Ok(part)
+}
+
+/// The disposition header field as it appears in lowercased part headers.
+const DISPOSITION_FIELD: &[u8] = b"content-disposition:";
+
+/// Resolve the form field name from a part's `Content-Disposition` parameters.
+///
+/// Exactly one plain `name` is accepted, spelled so that every parser decodes
+/// it to the same text:
+///
+/// - no RFC 2231 form (`name*`, `name*0`), which replaces or supplies the plain
+///   one where it is implemented and is ignored elsewhere;
+/// - no unquoted `'`, which some parsers treat as a quote;
+/// - no backslash escape, `%22`, or RFC 2047 encoded word (`=?...?=`), each of
+///   which only some parsers decode;
+/// - no further `; name=` inside any parameter value, which a parser that
+///   searches the header text would pick up.
+fn resolve_multipart_name(params: &HashMap<String, HeaderParamValue>) -> Result<&str, String> {
+    let ambiguous = || MULTIPART_AMBIGUOUS_NAME_DETAIL.to_string();
+    if params
+        .keys()
+        .any(|key| is_extended_parameter_for(key, &["name"]))
+    {
+        return Err(ambiguous());
+    }
+    let Some(name) = params.get("name").filter(|name| !name.value.is_empty()) else {
+        return Err("Malformed multipart part: missing form-data name".to_string());
+    };
+    if name.value.len() > MAX_MULTIPART_PARAM_BYTES {
+        return Err("Multipart form-data name exceeds size limit".to_string());
+    }
+    if name.has_escape
+        || name.value.contains("%22")
+        || name.value.contains("=?")
+        || (!name.was_quoted && name.value.contains('\''))
+        || params
+            .values()
+            .any(|param| embeds_parameter(&param.value, "name"))
+    {
+        return Err(ambiguous());
+    }
+    Ok(&name.value)
+}
+
+/// Whether a decoded parameter value itself reads as a further `; <name>=`.
+fn embeds_parameter(value: &str, name: &str) -> bool {
+    value.split(';').skip(1).any(|piece| {
+        piece
+            .split_once('=')
+            .is_some_and(|(key, _)| key.trim().eq_ignore_ascii_case(name))
+    })
 }
 
 fn validate_multipart_boundary(boundary: &str) -> Result<(), String> {
@@ -4671,7 +4717,8 @@ fn validate_multipart_boundary(boundary: &str) -> Result<(), String> {
         ));
     }
     // RFC 2046 permits interior spaces in a quoted boundary, but the final
-    // byte must use bcharsnospace.
+    // byte must use bcharsnospace. It also permits a comma, where some parsers
+    // end the value even inside quotes, so that one character is left out.
     if boundary.ends_with(' ') {
         return Err("Invalid multipart boundary: trailing space".to_string());
     }
@@ -4686,7 +4733,6 @@ fn validate_multipart_boundary(boundary: &str) -> Result<(), String> {
                 | b')'
                 | b'+'
                 | b'_'
-                | b','
                 | b'-'
                 | b'.'
                 | b'/'
@@ -4700,6 +4746,17 @@ fn validate_multipart_boundary(boundary: &str) -> Result<(), String> {
     }
     Ok(())
 }
+
+/// Fixed rejection for an object property that the body supplies both as its
+/// own field and as separate member fields. Backends merge the two, keep the
+/// first, or keep the last, so neither can be validated for all of them.
+const PROPERTY_SERIALIZED_TWICE_DETAIL: &str =
+    "Body supplies one object property both as a single field and as separate member fields";
+
+/// Fixed rejection for a bracketed field under a deepObject property that does
+/// not name one of the object's members.
+const DEEP_OBJECT_MEMBER_DETAIL: &str =
+    "Body contains a deepObject field that does not name a member of its object property";
 
 /// Fixed rejection for a form-urlencoded body that carries more than one field
 /// name under a non-object media schema.
@@ -4799,18 +4856,11 @@ fn fields_to_schema_object(
         }
     }
     for (key, values) in &fields {
-        if consumed_keys.contains(key) || out.contains_key(key) {
+        if consumed_keys.contains(key) {
             continue;
         }
-        if let Some((parent, child)) = split_deep_object_key(key)
-            && encoding
-                .get(parent)
-                .is_some_and(|enc| enc.style == EncodingStyle::DeepObject)
-        {
-            // The configured parent consumed all syntactically valid children
-            // above. Do not leak an orphan back into the root object.
-            let _ = child;
-            continue;
+        if let Some(conflict) = unconsumed_field_conflict(key, &out, encoding) {
+            return Err(conflict.to_string());
         }
         out.insert(
             key.clone(),
@@ -4818,6 +4868,40 @@ fn fields_to_schema_object(
         );
     }
     Ok(Value::Object(out))
+}
+
+/// Why a field that no declared property consumed cannot be added to the root
+/// object as an undeclared member, or `None` when it can.
+///
+/// Every field the backend receives has to reach the schema. A field named like
+/// a property that was already rebuilt from its member fields, or one that uses
+/// the bracket syntax of a deepObject property without naming a member, has no
+/// place in the validated instance, so the body is refused.
+fn unconsumed_field_conflict(
+    key: &str,
+    out: &serde_json::Map<String, Value>,
+    encoding: &AHashMap<String, PropertyEncoding>,
+) -> Option<&'static str> {
+    if out.contains_key(key) {
+        return Some(PROPERTY_SERIALIZED_TWICE_DETAIL);
+    }
+    let (parent, _) = key.split_once('[')?;
+    encoding
+        .get(parent)
+        .is_some_and(|encoding| encoding.style == EncodingStyle::DeepObject)
+        .then_some(DEEP_OBJECT_MEMBER_DETAIL)
+}
+
+/// Whether a deepObject member key goes on to address inside a declared member
+/// (`filter[role][]`, `filter[role][x]`). OpenAPI defines no nesting for the
+/// style, and a backend that nests replaces the declared member's value.
+fn addresses_inside_declared_member(
+    child: &str,
+    properties: &serde_json::Map<String, Value>,
+) -> bool {
+    child
+        .split_once(']')
+        .is_some_and(|(member, _)| properties.contains_key(member))
 }
 
 fn exploded_form_object_to_value(
@@ -5046,6 +5130,7 @@ fn take_deep_object_fields(
         if let Some(child) = key
             .strip_prefix(&prefix)
             .and_then(|rest| rest.strip_suffix(']'))
+            .filter(|child| !child.is_empty())
         {
             consumed.insert(key.clone());
             out.insert(child.to_string(), values.clone());
@@ -5083,6 +5168,9 @@ fn deep_object_fields_to_value(
     }
     for (key, values) in fields {
         if !out.contains_key(key) {
+            if addresses_inside_declared_member(key, properties) {
+                return Err(DEEP_OBJECT_MEMBER_DETAIL.to_string());
+            }
             out.insert(
                 key.clone(),
                 values_to_schema_value(values, &Value::Null, None, conversion)?,
@@ -5123,6 +5211,11 @@ fn multipart_parts_to_schema_object(
             && values[0].filename.is_none()
             && is_structured_multipart_object_part(&values[0])
         {
+            if property_encoding.is_some_and(|encoding| {
+                has_exploded_member_part(&parts, property, property_schema, encoding, conversion)
+            }) {
+                return Err(PROPERTY_SERIALIZED_TWICE_DETAIL.to_string());
+            }
             consumed_keys.insert(property.clone());
             out.insert(
                 property.clone(),
@@ -5217,8 +5310,11 @@ fn multipart_parts_to_schema_object(
         }
     }
     for (key, values) in parts {
-        if consumed_keys.contains(&key) || out.contains_key(&key) {
+        if consumed_keys.contains(&key) {
             continue;
+        }
+        if let Some(conflict) = unconsumed_field_conflict(&key, &out, encoding) {
+            return Err(conflict.to_string());
         }
         let value = if values.len() == 1 {
             multipart_part_to_schema_value(
@@ -5245,6 +5341,26 @@ fn multipart_parts_to_schema_object(
         out.insert(key, value);
     }
     Ok(Value::Object(out))
+}
+
+/// Whether a part supplies a declared member of an exploded object property
+/// under the member's own name. `contentType` makes the property one JSON or XML
+/// part, so its member names then mean nothing at the root.
+fn has_exploded_member_part(
+    parts: &HashMap<String, Vec<MultipartPart>>,
+    property: &str,
+    schema: &Value,
+    encoding: &PropertyEncoding,
+    conversion: &ConversionPlan,
+) -> bool {
+    encoding.style == EncodingStyle::Form
+        && encoding.explode
+        && encoding.content_type.is_none()
+        && merged_object_properties(schema, conversion).is_some_and(|members| {
+            members
+                .keys()
+                .any(|member| member != property && parts.contains_key(member))
+        })
 }
 
 fn exploded_multipart_object_to_value(
@@ -5311,6 +5427,9 @@ fn deep_object_parts_to_value(
         };
         if parent != property {
             continue;
+        }
+        if addresses_inside_declared_member(child, properties) {
+            return Err(DEEP_OBJECT_MEMBER_DETAIL.to_string());
         }
         consumed.insert(key.clone());
         let child_schema = properties.get(child).unwrap_or(&Value::Null);
@@ -6454,9 +6573,21 @@ fn ascii_ends_with_ignore_case(value: &str, suffix: &str) -> bool {
         .is_some_and(|candidate| candidate.eq_ignore_ascii_case(suffix.as_bytes()))
 }
 
+/// Read the `boundary` parameter of a multipart `Content-Type`.
+///
+/// Parsers locate it in several ways: by parameter name, by decoding the RFC
+/// 2231 forms (`boundary*`, `boundary*0`) in its place, or by searching the
+/// header text for the first or the last `boundary`. A header that offers a
+/// second candidate, or a value only some parsers unescape, is refused.
 fn multipart_boundary(content_type: &str) -> Result<Option<String>, String> {
     let (_, mut params) = parse_header_type_and_params(content_type)?;
-    let Some(param) = params.remove("boundary") else {
+    let boundary = params.remove("boundary");
+    if params.iter().any(|(name, param)| {
+        name.contains("boundary") || param.value.to_ascii_lowercase().contains("boundary")
+    }) {
+        return Err(MULTIPART_AMBIGUOUS_BOUNDARY_DETAIL.to_string());
+    }
+    let Some(param) = boundary else {
         return Ok(None);
     };
     // RFC 2045/2046: characters outside the MIME token grammar (spaces, `:`,
@@ -6468,6 +6599,9 @@ fn multipart_boundary(content_type: &str) -> Result<Option<String>, String> {
                 .to_string(),
         );
     }
+    if param.has_escape || param.value.to_ascii_lowercase().contains("boundary=") {
+        return Err(MULTIPART_AMBIGUOUS_BOUNDARY_DETAIL.to_string());
+    }
     Ok(Some(param.value))
 }
 
@@ -6475,6 +6609,8 @@ fn multipart_boundary(content_type: &str) -> Result<Option<String>, String> {
 struct HeaderParamValue {
     value: String,
     was_quoted: bool,
+    /// The quoted form held a backslash, which parsers unescape differently.
+    has_escape: bool,
 }
 
 /// Parse a MIME/HTTP header into its type token and parameters with
@@ -6564,20 +6700,34 @@ fn decode_header_param_value(value: &str) -> Result<HeaderParamValue, String> {
     if value.len() >= 2 && value.starts_with('"') && value.ends_with('"') {
         let inner = &value[1..value.len() - 1];
         let mut out = String::with_capacity(inner.len());
+        let mut has_escape = false;
         let mut chars = inner.chars();
         while let Some(ch) = chars.next() {
-            if ch == '\\' {
-                let Some(next) = chars.next() else {
-                    return Err("Trailing escape in quoted header parameter".to_string());
-                };
-                out.push(next);
-            } else {
-                out.push(ch);
+            match ch {
+                '\\' => {
+                    has_escape = true;
+                    match chars.next() {
+                        Some(next @ ('"' | '\\')) => out.push(next),
+                        // Form-data clients write a literal backslash without
+                        // escaping it, and servers keep it (`a\b.txt`).
+                        Some(next) => {
+                            out.push('\\');
+                            out.push(next);
+                        }
+                        None => {
+                            return Err("Trailing escape in quoted header parameter".to_string());
+                        }
+                    }
+                }
+                // The value would end here for some parsers.
+                '"' => return Err("Unescaped quote in quoted header parameter".to_string()),
+                _ => out.push(ch),
             }
         }
         return Ok(HeaderParamValue {
             value: out,
             was_quoted: true,
+            has_escape,
         });
     }
     if value.contains(['"', '\\']) {
@@ -6586,6 +6736,7 @@ fn decode_header_param_value(value: &str) -> Result<HeaderParamValue, String> {
     Ok(HeaderParamValue {
         value: value.to_string(),
         was_quoted: false,
+        has_escape: false,
     })
 }
 
@@ -6830,10 +6981,11 @@ fn parse_part_headers(header_bytes: &[u8]) -> Result<HashMap<String, String>, St
         .map_err(|error| format!("Multipart headers are not UTF-8: {error}"))?;
     let mut out = HashMap::new();
     let mut lines = 0usize;
-    for line in headers.split_inclusive(['\n']) {
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            continue;
+    for line in headers.split("\r\n") {
+        // A bare CR or LF ends the line, or the whole header block, for some
+        // parsers and not for others.
+        if line.bytes().any(|byte| matches!(byte, b'\r' | b'\n')) {
+            return Err("Malformed multipart headers: bare CR or LF".to_string());
         }
         lines += 1;
         if lines > MAX_MULTIPART_HEADER_LINES {
@@ -6848,11 +7000,12 @@ fn parse_part_headers(header_bytes: &[u8]) -> Result<HashMap<String, String>, St
         let Some((name, value)) = line.split_once(':') else {
             return Err("Malformed multipart header line".to_string());
         };
-        let name = name.trim().to_ascii_lowercase();
+        // Not trimmed: `Name :` names this header for some parsers only.
+        let name = name.to_ascii_lowercase();
         if name.is_empty() || http::header::HeaderName::from_bytes(name.as_bytes()).is_err() {
             return Err("Malformed multipart header name".to_string());
         }
-        let value = value.trim();
+        let value = value.trim_matches([' ', '\t']);
         if http::HeaderValue::from_bytes(value.as_bytes()).is_err() {
             return Err("Malformed multipart header value".to_string());
         }
@@ -6861,53 +7014,6 @@ fn parse_part_headers(header_bytes: &[u8]) -> Result<HashMap<String, String>, St
         }
     }
     Ok(out)
-}
-
-/// Choose the earliest header/body separator: the first blank line, i.e. the
-/// first CRLF/LF line terminator immediately followed by another CRLF/LF
-/// terminator.
-///
-/// Matching only `\r\n\r\n` and `\n\n` (and taking the lower index) still misses
-/// mixed `\n\r\n` / `\r\n\n` blank lines. A part whose header block ends with an
-/// LF line but whose blank line is CRLF (`...name"\n\r\n...`) then has no early
-/// match, so a later separator wins and the intervening body prefix is
-/// reclassified as part headers. Scanning every terminator keeps the earliest
-/// blank line winning regardless of CRLF/LF mixing, so body bytes before a later
-/// separator can never be promoted into headers.
-fn split_header_body(segment: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut search = 0;
-    while let Some(rel) = memchr::memchr(b'\n', &segment[search..]) {
-        let lf = search + rel;
-        // The line terminator ending at `lf` starts at a preceding CR when present.
-        let term_start = if lf > 0 && segment[lf - 1] == b'\r' {
-            lf - 1
-        } else {
-            lf
-        };
-        // A blank line requires a second terminator immediately after the first.
-        let after = lf + 1;
-        let second_len = if segment[after..].starts_with(b"\r\n") {
-            Some(2)
-        } else if segment[after..].starts_with(b"\n") {
-            Some(1)
-        } else {
-            None
-        };
-        if let Some(second_len) = second_len {
-            return Some((&segment[..term_start], &segment[after + second_len..]));
-        }
-        search = lf + 1;
-    }
-    None
-}
-
-fn trim_trailing_line_break(mut value: &[u8]) -> &[u8] {
-    if value.ends_with(b"\r\n") {
-        value = &value[..value.len() - 2];
-    } else if value.ends_with(b"\n") {
-        value = &value[..value.len() - 1];
-    }
-    value
 }
 
 fn schema_format(schema: &Value) -> Option<&str> {

@@ -14409,6 +14409,7 @@ async fn functional_mesh_live_source_capture_udp_manager_hbone_round_trip() {
 struct LiveVethPod {
     pod: LivePodNetns,
     host_if: String,
+    pod_if: String,
     host_ip: std::net::Ipv4Addr,
 }
 
@@ -14477,8 +14478,31 @@ impl LiveVethPod {
         Ok(Self {
             pod,
             host_if,
+            pod_if,
             host_ip,
         })
+    }
+
+    /// Give both ends of the veth pair a routable IPv6 address and return the
+    /// pod's.
+    fn add_ipv6(&self) -> Result<std::net::Ipv6Addr, String> {
+        let subnet_octet = self.host_ip.octets()[2];
+        let host_v6 = std::net::Ipv6Addr::new(0xfd00, 0x203, subnet_octet.into(), 0, 0, 0, 0, 1);
+        let pod_v6 = std::net::Ipv6Addr::new(0xfd00, 0x203, subnet_octet.into(), 0, 0, 0, 0, 2);
+        let host_cidr = format!("{host_v6}/64");
+        let status = Command::new("ip")
+            .args(["-6", "addr", "add", &host_cidr, "dev", &self.host_if])
+            .arg("nodad")
+            .status()
+            .map_err(|error| format!("configure host veth IPv6: {error}"))?;
+        if !status.success() {
+            return Err(format!("host veth IPv6 address failed with {status}"));
+        }
+        netns_command(
+            self.pod.pid(),
+            &format!("ip -6 addr add {pod_v6}/64 dev {} nodad", self.pod_if),
+        )?;
+        Ok(pod_v6)
     }
 
     fn pod_ip(&self) -> std::net::Ipv4Addr {
@@ -15648,10 +15672,55 @@ fn tcp_round_trip_from_netns(
     })
 }
 
+/// Send plaintext from the host to `destination` and report whether the
+/// connection reached `app`. `false` means it was closed without reaching it.
+#[cfg(target_os = "linux")]
+fn plaintext_reaches_app(
+    app: &std::net::TcpListener,
+    destination: SocketAddr,
+) -> Result<bool, String> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let mut client = std::net::TcpStream::connect_timeout(&destination, Duration::from_secs(5))
+        .map_err(|error| format!("connect {destination}: {error}"))?;
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(|error| format!("set read timeout: {error}"))?;
+    client
+        .write_all(b"plaintext-capture-probe")
+        .map_err(|error| format!("write to {destination}: {error}"))?;
+    let reached = || match app.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(format!("accept on the pod application: {error}")),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if reached()? {
+            return Ok(true);
+        }
+        let mut reply = [0u8; 64];
+        match client.read(&mut reply) {
+            // A TLS alert may precede the close.
+            Ok(read) if read > 0 => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Ok(_) | Err(_) => return reached(),
+        }
+    }
+    Err(format!(
+        "{destination}: the connection neither reached the application nor closed"
+    ))
+}
+
 /// Raw-TCP counterpart to the UDP live gate: production iptables REDIRECT rules
 /// capture a client in a fresh pod netns, `SO_ORIGINAL_DST` selects the strict
 /// VIP:port route, and a real Sidecar source opens the mesh-mTLS CONNECT tunnel
 /// to gateway B's destination relay and TCP echo.
+///
+/// The pod is dual-stack and the rules are the ones an injected sidecar gets by
+/// default, so the same run proves INBOUND capture in both address families: a
+/// plaintext connection to either pod address reaches the application before the
+/// rules exist and is refused by the STRICT sidecar afterwards.
 ///
 /// This proves the shared REDIRECT-captured `mesh_tcp_inbound` relay datapath
 /// only. The issue #3260 Sidecar `ingress[]` STREAM lane has its OWN live
@@ -15677,6 +15746,9 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
             return;
         }
     };
+    let pod_v6 = veth
+        .add_ipv6()
+        .expect("give the pod a routable IPv6 address");
     let a_spiffe = "spiffe://cluster.local/ns/ferrum/sa/client-app";
     let b_spiffe = "spiffe://cluster.local/ns/ferrum/sa/tcp-echo";
     let temp_a = TempDir::new().expect("TCP gateway A tempdir");
@@ -15770,6 +15842,11 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
                 ("FERRUM_MESH_CAPTURE_MODE", "iptables".to_string()),
                 ("FERRUM_MESH_PROXY_UID", "1337".to_string()),
                 ("FERRUM_MESH_EGRESS_MTLS_PORT", b_inbound.to_string()),
+                // Redirected inbound traffic arrives on the pod's own address.
+                (
+                    "FERRUM_MESH_INBOUND_LISTEN_ADDR",
+                    format!("0.0.0.0:{a_inbound}"),
+                ),
             ],
         },
         veth.pod.pid(),
@@ -15780,14 +15857,50 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
         captured_output(&temp_a)
     );
 
+    assert!(
+        wait_for_tcp_port_in_netns(veth.pod.pid(), a_inbound, STARTUP_TIMEOUT).await,
+        "source Sidecar inbound listener did not bind inside the pod netns\n{}",
+        captured_output(&temp_a)
+    );
+
+    // An application inside the pod, listening on both address families.
+    let app = run_in_live_netns(veth.pod.pid(), || {
+        std::net::TcpListener::bind_test((std::net::Ipv6Addr::UNSPECIFIED, 0))
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|error| format!("bind the pod application: {error}"))
+    })
+    .expect("start the pod application");
+    let app_port = app.local_addr().expect("pod application address").port();
+    let app_addresses = [
+        SocketAddr::from((veth.pod_ip(), app_port)),
+        SocketAddr::from((pod_v6, app_port)),
+    ];
+    for address in app_addresses {
+        assert_eq!(
+            plaintext_reaches_app(&app, address),
+            Ok(true),
+            "{address} must be reachable before capture is installed"
+        );
+    }
+
     let mut capture_config = ferrum_edge::capture::CaptureConfig::explicit(a_inbound, a_outbound);
     capture_config.mode = ferrum_edge::capture::CaptureMode::Iptables;
     capture_config.proxy_uid = Some(1337);
-    capture_config.ip6tables_mode = ferrum_edge::capture::Ip6TablesMode::Disabled;
+    capture_config.include_cidrs =
+        Vec::from(ferrum_edge::capture::DEFAULT_SIDECAR_INCLUDE_CIDRS.map(str::to_string));
     let setup_script = ferrum_edge::capture::IptablesPlan::for_config(&capture_config)
         .unwrap()
         .script();
     netns_command(veth.pod.pid(), &setup_script).expect("install production TCP REDIRECT rules");
+
+    for address in app_addresses {
+        assert_eq!(
+            plaintext_reaches_app(&app, address),
+            Ok(false),
+            "a STRICT sidecar must refuse plaintext to {address}\n--- gateway A ---\n{}",
+            captured_output(&temp_a)
+        );
+    }
 
     // Gateway A runs as uid 1337 inside the pod netns. Deny that uid direct
     // access to the echo port while leaving B's mesh-mTLS listener reachable.
