@@ -10385,6 +10385,27 @@ mod inner {
         query
     }
 
+    /// Equality on a string field whose index is partial on
+    /// `{ $type: "string" }` (see `mongo_index_plan`). MongoDB uses a partial
+    /// index only when the query repeats its filter: equality with a string
+    /// alone does not qualify, and the query then examines every document in
+    /// the namespace.
+    fn partial_index_string_eq(value: &str) -> Document {
+        doc! { "$eq": value, "$type": "string" }
+    }
+
+    /// Whether any document matches, stopping at the first one.
+    async fn document_exists(
+        collection: &Collection<Document>,
+        filter: Document,
+    ) -> mongodb::error::Result<bool> {
+        let found = collection
+            .find_one(filter)
+            .projection(doc! { "_id": 1 })
+            .await?;
+        Ok(found.is_some())
+    }
+
     /// Composite MongoDB `_id` for consumer documents.
     ///
     /// Retained as a named alias for [`namespaced_doc_id`] because the
@@ -15818,12 +15839,11 @@ mod inner {
             name: &str,
             exclude_proxy_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            let mut filter = doc! { "namespace": namespace, "name": name };
+            let mut filter = doc! { "namespace": namespace, "name": partial_index_string_eq(name) };
             if let Some(id) = exclude_proxy_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
-            let count = self.proxies().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.proxies(), filter).await?)
         }
 
         async fn check_upstream_name_unique(
@@ -15832,12 +15852,11 @@ mod inner {
             name: &str,
             exclude_upstream_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            let mut filter = doc! { "namespace": namespace, "name": name };
+            let mut filter = doc! { "namespace": namespace, "name": partial_index_string_eq(name) };
             if let Some(id) = exclude_upstream_id {
                 filter.insert("_id", doc! { "$ne": namespaced_doc_id(namespace, id) });
             }
-            let count = self.upstreams().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.upstreams(), filter).await?)
         }
 
         async fn check_consumer_identity_unique(
@@ -15915,19 +15934,18 @@ mod inner {
             key: &str,
             exclude_consumer_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            // Dotted-path equality matches the partial unique index
+            // Served by the partial unique index
             // `{ namespace: 1, "credentials.keyauth.key": 1 }`.
             let mut filter = doc! {
                 "namespace": namespace,
-                "credentials.keyauth.key": key,
+                "credentials.keyauth.key": partial_index_string_eq(key),
             };
             if let Some(id) = exclude_consumer_id {
                 // Consumer `_id` is composite ("{namespace}:{id}") — exclude
                 // by the plain `id` field.
                 filter.insert("id", doc! { "$ne": id });
             }
-            let count = self.consumers().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.consumers(), filter).await?)
         }
 
         async fn check_mtls_identity_unique(
@@ -15936,19 +15954,18 @@ mod inner {
             identity: &str,
             exclude_consumer_id: Option<&str>,
         ) -> Result<bool, anyhow::Error> {
-            // Dotted-path equality matches the partial unique index
+            // Served by the partial unique index
             // `{ namespace: 1, "credentials.mtls_auth.identity": 1 }`.
             let mut filter = doc! {
                 "namespace": namespace,
-                "credentials.mtls_auth.identity": identity,
+                "credentials.mtls_auth.identity": partial_index_string_eq(identity),
             };
             if let Some(id) = exclude_consumer_id {
                 // Consumer `_id` is composite ("{namespace}:{id}") — exclude
                 // by the plain `id` field.
                 filter.insert("id", doc! { "$ne": id });
             }
-            let count = self.consumers().count_documents(filter).await?;
-            Ok(count == 0)
+            Ok(!document_exists(&self.consumers(), filter).await?)
         }
 
         async fn check_upstream_exists(

@@ -3012,17 +3012,19 @@ fn mongo_query_index_and_transaction_correctness_invariants() {
         "load_full_consumers_opt_session must sort by `_id` to use (namespace, _id) index"
     );
 
-    // 2. Partial unique credential indexes use dotted paths, never $elemMatch.
+    // 2. Partial unique credential indexes need dotted paths, never
+    //    $elemMatch, and a query that repeats the index's `$type` filter.
     let keyauth = mongo_method("check_keyauth_key_unique(");
     assert!(
-        keyauth.contains(r#""credentials.keyauth.key": key"#) && !keyauth.contains("$elemMatch"),
-        "check_keyauth_key_unique must use dotted path to hit partial unique index"
+        keyauth.contains(r#""credentials.keyauth.key": partial_index_string_eq(key)"#)
+            && !keyauth.contains("$elemMatch"),
+        "check_keyauth_key_unique must use a typed dotted path to hit partial unique index"
     );
     let mtls = mongo_method("check_mtls_identity_unique(");
     assert!(
-        mtls.contains(r#""credentials.mtls_auth.identity": identity"#)
+        mtls.contains(r#""credentials.mtls_auth.identity": partial_index_string_eq(identity)"#)
             && !mtls.contains("$elemMatch"),
-        "check_mtls_identity_unique must use dotted path to hit partial unique index"
+        "check_mtls_identity_unique must use a typed dotted path to hit partial unique index"
     );
 
     // 3. Global change sequence sorts exact reverse of `(namespace: 1, sequence: 1)` + $first.

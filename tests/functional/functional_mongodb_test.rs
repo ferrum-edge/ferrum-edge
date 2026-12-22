@@ -10,6 +10,8 @@
 //! - Health endpoint reports MongoDB connectivity
 //! - Plugin-config `expected_proxy_ids` precondition, over HTTP and directly
 //!   against `MongoStore` (standalone + replica set)
+//! - Index use of the admission uniqueness checks, read back from the server's
+//!   profiler
 //!
 //! Prerequisites:
 //!   1. MongoDB running on localhost:27017 (plaintext test)
@@ -4618,4 +4620,189 @@ async fn test_mongodb_change_watermark_ignores_non_numeric_sequence_rows() {
     );
 
     observer.drop().await.expect("drop per-run database");
+}
+
+/// Record every operation of one per-run database, so a test can assert how
+/// the server executed the store's own query instead of a copy of it.
+async fn start_profiling(database: &MongoDatabase) {
+    for command in [doc! { "profile": 0 }, doc! { "drop": "system.profile" }] {
+        // Dropping a profile collection that does not exist yet is an error.
+        let _ = database.run_command(command).await;
+    }
+    database
+        .run_command(doc! { "profile": 2 })
+        .await
+        .expect("enable the profiler");
+}
+
+/// Stop profiling and return the recorded operations on `collection`.
+async fn stop_profiling(database: &MongoDatabase, collection: &str) -> Vec<Document> {
+    database
+        .run_command(doc! { "profile": 0 })
+        .await
+        .expect("disable the profiler");
+    let mut cursor = database
+        .collection::<Document>("system.profile")
+        .find(doc! { "ns": format!("{}.{collection}", database.name()) })
+        .sort(doc! { "ts": 1 })
+        .await
+        .expect("read the profiler");
+    let mut entries = Vec::new();
+    while cursor.advance().await.expect("advance the profiler cursor") {
+        entries.push(cursor.deserialize_current().expect("profiler entry"));
+    }
+    entries
+}
+
+fn profiled_count(entry: &Document, field: &str) -> i64 {
+    match entry.get(field) {
+        Some(Bson::Int32(value)) => i64::from(*value),
+        Some(Bson::Int64(value)) => *value,
+        other => panic!("profiler `{field}` is not an integer: {other:?} in {entry}"),
+    }
+}
+
+async fn assert_uniqueness_checks_use_partial_indexes(url: &str, replica_set: Option<&str>) {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    const DOCUMENTS: usize = 2_000;
+    let (store, observer) = expected_ids_mongo_store(url, replica_set).await;
+    let ids = || (0..DOCUMENTS).map(|n| (format!("r{n}"), format!("ferrum:r{n}")));
+    let consumers: Vec<Document> = ids()
+        .map(|(id, doc_id)| {
+            doc! {
+                "_id": doc_id,
+                "id": &id,
+                "namespace": "ferrum",
+                "username": &id,
+                "credentials": {
+                    // The second key pins equality on any element of the array.
+                    "keyauth": [{ "key": format!("old-{id}") }, { "key": format!("key-{id}") }],
+                    "mtls_auth": [{ "identity": format!("cn-{id}") }],
+                },
+            }
+        })
+        .collect();
+    let named: Vec<Document> = ids()
+        .map(|(id, doc_id)| {
+            doc! {
+                "_id": doc_id,
+                "id": &id,
+                "namespace": "ferrum",
+                "name": format!("name-{id}"),
+            }
+        })
+        .collect();
+    for (collection, documents) in [
+        ("consumers", &consumers),
+        ("proxies", &named),
+        ("upstreams", &named),
+    ] {
+        observer
+            .collection::<Document>(collection)
+            .insert_many(documents)
+            .await
+            .expect("seed documents");
+    }
+
+    for (collection, field, taken) in [
+        ("consumers", "credentials.keyauth.key", "key-r7"),
+        ("consumers", "credentials.mtls_auth.identity", "cn-r7"),
+        ("proxies", "name", "name-r7"),
+        ("upstreams", "name", "name-r7"),
+    ] {
+        start_profiling(&observer).await;
+        for (value, exclude, expected) in [
+            ("free", None, true),
+            (taken, None, false),
+            (taken, Some("r7"), true),
+            (taken, Some("r8"), false),
+        ] {
+            let unique = match (collection, field) {
+                ("consumers", "credentials.keyauth.key") => {
+                    store
+                        .check_keyauth_key_unique("ferrum", value, exclude)
+                        .await
+                }
+                ("consumers", _) => {
+                    store
+                        .check_mtls_identity_unique("ferrum", value, exclude)
+                        .await
+                }
+                ("proxies", _) => {
+                    store
+                        .check_proxy_name_unique("ferrum", value, exclude)
+                        .await
+                }
+                _ => {
+                    store
+                        .check_upstream_name_unique("ferrum", value, exclude)
+                        .await
+                }
+            }
+            .expect("uniqueness check");
+            assert_eq!(
+                unique, expected,
+                "{collection}.{field} {value:?} excluding {exclude:?}"
+            );
+        }
+
+        let entries = stop_profiling(&observer, collection).await;
+        assert_eq!(entries.len(), 4, "one query per check: {entries:?}");
+        for entry in &entries {
+            let plan = entry.get_str("planSummary").expect("planSummary");
+            assert!(
+                plan.starts_with("IXSCAN") && plan.contains(field),
+                "{collection}.{field} must use its partial index, got {plan}"
+            );
+            let examined = profiled_count(entry, "docsExamined");
+            assert!(
+                examined <= 1,
+                "{collection}.{field} examined {examined} of {DOCUMENTS} documents"
+            );
+        }
+    }
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// The four admission uniqueness checks read their partial unique index on the
+/// oldest supported server and on the current one. MongoDB ignores a partial
+/// index unless the query repeats its `$type` filter, and then every create
+/// examines every document in the namespace.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_uniqueness_checks_use_partial_indexes() {
+    let url =
+        std::env::var("FERRUM_TEST_MONGO_URL").unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    if continue_if_backend_available(
+        "mongodb",
+        mongodb_is_available(&url).await,
+        &format!("not available at {}", host_port_from_db_url(&url)),
+    ) {
+        assert_uniqueness_checks_use_partial_indexes(&url, None).await;
+    }
+    if let Some((url, replica_set)) = available_replica_set().await {
+        assert_uniqueness_checks_use_partial_indexes(&url, Some(&replica_set)).await;
+    }
+}
+
+/// The declared replica-set fixture as `(url, replica_set)`, or `None` (after
+/// a SKIP line) when this run has none.
+async fn available_replica_set() -> Option<(String, String)> {
+    let Ok(replica_set) = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET") else {
+        println!("SKIP: FERRUM_TEST_MONGO_REPLICA_SET not set — no replica set available");
+        return None;
+    };
+    let url = std::env::var("FERRUM_TEST_MONGO_REPLICA_SET_URL")
+        .or_else(|_| std::env::var("FERRUM_TEST_MONGO_URL"))
+        .unwrap_or_else(|_| DEFAULT_MONGO_URL.to_string());
+    continue_if_backend_available(
+        "mongodb-replica-set",
+        mongodb_is_available(&url).await,
+        &format!(
+            "declared but not available at {}",
+            host_port_from_db_url(&url)
+        ),
+    )
+    .then_some((url, replica_set))
 }

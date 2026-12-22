@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Performance
+
+- **Writes and configuration polls against a large MongoDB config store are
+  faster.**
+  - Creating or updating a consumer with an API key or an mTLS identity, or a
+    proxy or upstream with a name, checks that the value is unique. Those
+    checks did not use their indexes and read every document of that kind in
+    the namespace, so each write became slower as the namespace grew. They now
+    read at most one document. No index changes, and no migration is needed.
+
 ## [1.2.1] - 2026-12-23
 
 1.2.1 is a patch release of Ferrum Edge on the 1.2 line, with fixes only. It
