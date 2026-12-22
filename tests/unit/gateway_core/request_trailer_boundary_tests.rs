@@ -76,6 +76,16 @@ fn hostile_request_trailers() -> Vec<(&'static str, &'static str)> {
         ("host", "internal.example"),
         ("content-type", "application/grpc"),
         ("early-data", "1"),
+        // The same names in the underscore spelling a CGI-style backend reads
+        // as the hyphenated field.
+        ("x_api_key", "forged"),
+        ("content_type", "application/grpc"),
+        ("content_encoding", "gzip"),
+        ("user_agent", "forged"),
+        ("grpc_timeout", "1S"),
+        ("grpc_encoding", "gzip"),
+        ("x_grpc_web", "1"),
+        ("early_data", "1"),
         // Benign application metadata: this is the one that must survive.
         (BENIGN_TRAILER, "sha256:abc"),
     ]

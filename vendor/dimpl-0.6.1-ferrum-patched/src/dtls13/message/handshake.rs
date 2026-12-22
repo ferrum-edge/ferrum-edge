@@ -152,6 +152,12 @@ impl Handshake {
             first_handshake.header.fragment_offset + first_handshake.header.fragment_length;
 
         for (handshake, source_buf) in iter {
+            // A datagram can hold fragments of several messages, so one of the next
+            // message can come before the last one of this message.
+            if handshake.header.message_seq != first_handshake.header.message_seq {
+                continue;
+            }
+
             if handshake.header.msg_type != first_handshake.header.msg_type {
                 break;
             }
@@ -378,6 +384,9 @@ impl Body {
             }
             MessageType::KeyUpdate => {
                 let (input, byte) = be_u8(input)?;
+                if !input.is_empty() {
+                    return Err(Err::Failure(Error::new(input, ErrorKind::LengthValue)));
+                }
                 let request = KeyUpdateRequest::from_u8(byte)
                     .ok_or_else(|| Err::Failure(Error::new(input, ErrorKind::Fail)))?;
                 Ok((input, Body::KeyUpdate(request)))

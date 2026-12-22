@@ -15990,6 +15990,15 @@ pub mod _test_support {
         }
     }
 
+    /// The error class of a native-H3 request whose stream the backend ended
+    /// with `code` before the response head, and whether that class is evidence
+    /// against the backend's cached HTTP/3 capability.
+    pub fn h3_stream_termination_for_test(code: u64) -> (crate::retry::ErrorClass, bool) {
+        let class =
+            crate::http3::client::h3_stream_termination_error_class(h3::error::Code::from(code));
+        (class, crate::proxy::is_h3_transport_error_class(class))
+    }
+
     /// The slice size each buffered native-H3 `send_data` write is bounded at
     /// (issue #4055).
     pub fn h3_buffered_send_chunk_bytes() -> usize {
@@ -17239,6 +17248,12 @@ pub mod _test_support {
 
     pub fn dtls_packet_error_is_droppable_for_test(error: &dimpl::Error) -> bool {
         crate::dtls::dtls_packet_error_is_droppable_for_test(error)
+    }
+
+    /// The per-session DTLS output buffer for one pair of
+    /// `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` / `FERRUM_DTLS_RECORD_OVERHEAD_BYTES`.
+    pub fn dtls_output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+        crate::dtls::output_buf_size_for_test(max_plaintext, record_overhead)
     }
 
     /// External regression coverage for issue #2959 (DTLS demux identity-aware
@@ -19721,7 +19736,7 @@ pub mod _test_support {
             eager.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager, name);
         }
         if let Some(u) = username {
             eager.insert("x-consumer-username".to_string(), u.to_string());
@@ -19838,7 +19853,7 @@ pub mod _test_support {
             eager_map.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager_map.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager_map, name);
         }
         if let Some(u) = username {
             eager_map.insert("x-consumer-username".to_string(), u.to_string());

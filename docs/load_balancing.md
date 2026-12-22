@@ -164,6 +164,8 @@ Subset matching is exact label matching: a target belongs to a subset when its `
 
 If the selected subset has no healthy targets, selection fails **within** the subset: the load balancer stays in the configured subset and returns no target, and the parent upstream is not consulted or substituted. Unknown subset names never silently fall through to the full upstream. A passive ejection does not necessarily eliminate a member — an effective ejection cap can keep a passively-marked member eligible inside the subset.
 
+The subset also bounds [CONNECT-UDP](http3.md#routing-policy-and-destination-admission) tunnels, where the client names the target: a route with `upstream_subset` admits only targets of that subset.
+
 ```yaml
 proxies:
   - id: "reviews-canary"

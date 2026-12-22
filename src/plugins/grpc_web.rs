@@ -109,8 +109,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
 use crate::proxy::headers::{
-    is_backend_response_strip_header, is_forbidden_backend_request_trailer_name,
-    parse_connection_listed_from_str_map,
+    field_names_equivalent_for_backends, is_backend_response_strip_header,
+    is_forbidden_backend_request_trailer_name, parse_connection_listed_from_str_map,
+    remove_backend_equivalent_request_headers,
 };
 use crate::proxy::response_buffer_budget::{
     self as response_budget, BudgetRef, DecodeChargeHold, ResponseBufferReservation,
@@ -772,7 +773,7 @@ fn parse_request_trailer_block(payload: &[u8]) -> Result<Vec<(String, String)>, 
 fn is_forbidden_grpc_web_request_trailer_name(name: &str) -> bool {
     name.starts_with(':')
         || is_internal_grpc_web_bridge_header(name)
-        || name == HEADER_GRPC_WEB_MODE
+        || field_names_equivalent_for_backends(name, HEADER_GRPC_WEB_MODE)
         || is_forbidden_backend_request_trailer_name(name)
 }
 
@@ -5068,8 +5069,8 @@ impl Plugin for GrpcWebPlugin {
         // Always strip the reserved mode header from inbound headers. The
         // plugin keeps translation mode in owner-scoped metadata and never
         // emits this header, so a client-supplied copy is never gateway state
-        // and must not reach the backend.
-        ctx.headers.remove(HEADER_GRPC_WEB_MODE);
+        // and must not reach the backend, in any spelling a backend reads as it.
+        remove_backend_equivalent_request_headers(&mut ctx.headers, HEADER_GRPC_WEB_MODE);
 
         let Some(content_type) = ctx.headers.get("content-type") else {
             return PluginResult::Continue;
@@ -5216,8 +5217,9 @@ impl Plugin for GrpcWebPlugin {
         headers.insert("content-type".to_string(), native_ct);
         ctx.plugin_state_mut().grpc_web_translated = true;
 
-        // Remove headers that are gRPC-Web specific and shouldn't reach the backend
-        headers.remove("x-grpc-web");
+        // Remove headers that are gRPC-Web specific and shouldn't reach the
+        // backend, in every spelling a backend reads as `x-grpc-web`.
+        remove_backend_equivalent_request_headers(headers, "x-grpc-web");
 
         PluginResult::Continue
     }
