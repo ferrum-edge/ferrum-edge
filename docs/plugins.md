@@ -5412,6 +5412,13 @@ These apply to `request_transformer` only. `response_transformer` screens destin
 - Every header rule that names the gateway-owned `X-Ferrum-Hops` proxy hop count (any case, `_` or `-`) is rejected, including `remove` and `rename` away from it: resetting the count would let a request loop past `FERRUM_MAX_PROXY_HOPS` (see [Proxy hop limit](routing.md#proxy-hop-limit)).
 - Plugin-cache publication refuses a header `add`/`update` or `rename` destination that another plugin on the same route owns as a gateway assertion (a `jwks_auth` / `oauth2_introspection` / `oidc_relying_party` `claim_headers` or `output_claim_headers` destination, an `opa` `decision_request_headers` name, `spiffe_identity`'s `x-ferrum-peer-spiffe-id`), in any case or `_` spelling, and names both plugins: those rules run after the owner sanitized the header, so a `$(header.<name>)` template would copy the client's value straight back. `remove` stays legal. On such a route without a `grpc_web` translator, a `content-type` destination set from a template, a rename, or a gRPC-Web literal is refused too, because it could relabel a request as untranslated gRPC-Web after the gateway's refusal of it. A `mesh_route_dispatch` `request_transform` (an Istio VirtualService `headers.request.set`/`add`) is held to the same rule.
 
+**Field spellings.** A header or query rule covers every spelling a backend may read as its `key`:
+
+- **Headers.** CGI-style backends read `X_Tenant` and `X-Tenant` as one variable. Before the rules run, a request header that differs from a rule's `key` or `new_key` only in `_` versus `-` is removed, whatever the operation. Its value is never moved or used: `rename` moves only the header named exactly like `key`, and `add` counts only that one as present. Rules may name both spellings; the first rule that is equivalent to a header decides whether that header is kept.
+- **Query.** Some backends also split the query on `;`, and form decoders read `+` in a name as a space. `remove`, `update`, and `rename` therefore match `is+admin` for `is admin`, and they drop the whole `&` segment when it carries the name behind a raw `;` (`a=1;is_admin=1`). `%3B` is content and never splits. `add` still checks only the parameter's own percent-decoded name.
+
+Route-level request header transforms follow the header rule as well.
+
 **Request-variable templates in `value`.** Header and query `add` / `update` values may reference a bounded set of request variables, compiled when the plugin loads:
 
 | Variable | Resolves to |

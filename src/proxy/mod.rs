@@ -8297,6 +8297,19 @@ pub(crate) fn run_effective_final_backend_header_policy_hooks(
     }
 }
 
+/// Insert the overlay after removing the other spellings of its names, so a
+/// backend that folds `_` onto `-` reads the overlay's value alone.
+fn insert_egress_header_overlay(
+    headers: &mut HashMap<String, String>,
+    overlay: HashMap<String, String>,
+) {
+    crate::plugins::utils::route_header_transform::remove_other_header_spellings(
+        headers,
+        overlay.keys().map(String::as_str),
+    );
+    headers.extend(overlay);
+}
+
 /// Merge the finalized-request-egress header overlay into the outbound header
 /// map, then restore gateway-owned assertions and re-apply the egress baggage
 /// policy.
@@ -8316,9 +8329,7 @@ pub(crate) fn apply_finalized_request_egress_header_overlay(
         return;
     }
     let headers = owned_proxy_headers.get_or_insert_with(|| ctx.headers.clone());
-    for (name, value) in overlay {
-        headers.insert(name, value);
-    }
+    insert_egress_header_overlay(headers, overlay);
     // Body hooks have already published their outcome. Recheck digest
     // retirement without reconsidering the provisional pre-body skip.
     retire_stale_request_integrity_headers(ctx, owned_proxy_headers);
@@ -8347,9 +8358,7 @@ pub(crate) fn apply_finalized_request_egress_header_overlay_in_map(
     if overlay.is_empty() {
         return;
     }
-    for (name, value) in overlay {
-        headers.insert(name, value);
-    }
+    insert_egress_header_overlay(headers, overlay);
     refresh_backend_gateway_assertion_headers(ctx, headers);
     retire_stale_request_integrity_headers_in_map(ctx, headers);
     crate::modes::mesh::hbone::strip_egress_baggage_in_map(headers, strip_baggage_keys);

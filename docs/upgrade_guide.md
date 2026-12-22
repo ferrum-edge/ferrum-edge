@@ -431,6 +431,20 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### Request header and query rules cover every spelling of a name
+
+`request_transformer` header rules and route-level request header transforms now
+also remove request headers that differ from a configured name only in `_`
+versus `-`. A rule for `X-Tenant` removes a client's `X_Tenant`, whatever the
+operation. If a backend needs such a header, name that spelling in a rule or
+rename the client's header. Query `remove`, `update`, and `rename` rules drop an
+`&` segment that carries the parameter behind a raw `;` (`a=1;tenant=x`), and
+match `+` in a name as a space.
+
+`serverless_function` in `pre_proxy` mode rejects a request that carries another
+`_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
+A header the function returns replaces every such spelling.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose

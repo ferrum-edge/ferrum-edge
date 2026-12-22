@@ -165,6 +165,7 @@ use tracing::debug;
 
 use super::utils::body_transform::{self, BodyRule, RequestBodyRulesOutcome};
 use super::utils::query::OrderedQuery;
+use super::utils::route_header_transform::remove_other_header_spellings;
 use super::utils::transformer_gate;
 use super::{MetadataMap, Plugin, PluginResult, RequestContext};
 use crate::util::json_dup_keys::JsonScanMemo;
@@ -1390,6 +1391,13 @@ impl Plugin for RequestTransformer {
             HashMap::new()
         };
         let mut rule_skipped: Option<&'static str> = None;
+        remove_other_header_spellings(
+            headers,
+            self.header_rules
+                .iter()
+                .flat_map(|rule| std::iter::once(&rule.key).chain(&rule.new_key))
+                .map(String::as_str),
+        );
         for rule in &self.header_rules {
             match rule.operation {
                 HeaderOp::Add => {
@@ -1644,6 +1652,7 @@ fn apply_query_rules(
             }
             QueryOp::Rename => {
                 if let Some(ref new_key) = rule.new_key {
+                    query_mutated |= ordered.remove_semicolon_hidden(&rule.key);
                     let changed = ordered.rename(&rule.key, new_key);
                     if changed {
                         debug!(

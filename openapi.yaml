@@ -33534,6 +33534,8 @@ components:
             update: write the header value.
             remove: delete the header.
             rename: move old → new header name.
+            Before the rules run, request headers that differ from a rule's
+            `key` or `new_key` only in `_` versus `-` are removed.
             Operation-incompatible extras are rejected: only add/update
             may set `value`; only rename may set `new_key`; remove may
             set neither.
@@ -33617,6 +33619,9 @@ components:
             remove: delete every matching decoded-name pair.
             rename: rename every matching pair, preserving value encoding
             and key-without-equals shape; existing destination names stay.
+            update, remove and rename drop a whole `&` segment that carries
+            the name behind a raw `;` (`a=1;name=2`), and match `+` in a
+            name as a space.
             Mutations apply to an ordered, duplicate-aware representation of
             the retained raw query after authentication-owned credential
             pairs (`auth.strip_query_param.*`) are removed from that input,
@@ -38246,7 +38251,7 @@ components:
             type: string
             minLength: 1
             pattern: "^[!#$%&'*+.^_`|~0-9A-Za-z-]+$"
-          description: "Each entry must be a non-empty RFC 9110 HTTP field-name token (no empty string, spaces, or other separators), matching runtime admission. Header names to forward into the function payload (lowercased at config load). Values come from the finalized backend-visible header view (the function is invoked in the finalized-request-egress phase, after request-body transforms and every final request-policy hook), so a header an earlier plugin removed - authorization under strip_authorization_on_success, or a gateway-owned claim_headers destination with no verified claim - is omitted rather than re-read from the client's original request."
+          description: "Each entry must be a non-empty RFC 9110 HTTP field-name token (no empty string, spaces, or other separators), matching runtime admission. Header names to forward into the function payload (lowercased at config load). Values come from the finalized backend-visible header view (the function is invoked in the finalized-request-egress phase, after request-body transforms and every final request-policy hook), so a header an earlier plugin removed - authorization under strip_authorization_on_success, or a gateway-owned claim_headers destination with no verified claim - is omitted rather than re-read from the client's original request. In pre_proxy mode a request that carries another spelling of a listed name (x_tenant for x-tenant) is rejected before the call with code ambiguous_header_spelling, even with on_error=continue; list both spellings to forward both."
         forward_query_params:
           type: boolean
           default: false

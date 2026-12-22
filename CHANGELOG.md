@@ -1392,6 +1392,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   back to `FERRUM_NAMESPACE` when a slice carries none), as `file` and `dp`
   mode already did for theirs.
 
+- **Request header and query rules cover every spelling of a name.** A
+  `request_transformer` header rule, a route-level request header transform, and
+  a header returned by a `pre_proxy` `serverless_function` now also remove
+  request headers that differ only in `_` versus `-`, which CGI-style backends
+  read as the same field. Query `remove`, `update`, and `rename` rules cover a
+  parameter behind a raw `;` and a `+` in a name. A `pre_proxy` function no longer
+  runs when a `forward_headers` name also arrives in another spelling; the
+  request is rejected with `ambiguous_header_spelling`.
+
 - **Mesh sidecars report why a partial `FERRUM_MESH_WORKLOAD_LABELS` leaves
   inbound routes unmaterialized (#7636).** A workload is local only when every
   label on it (on Kubernetes, the Pod's complete label set) matches the
