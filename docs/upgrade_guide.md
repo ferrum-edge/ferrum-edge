@@ -970,7 +970,10 @@ rules. Header-only
 **Breaking.** Startup and `ferrum-edge validate` now refuse a PostgreSQL or MySQL
 URL when the driver would not use the TLS settings that the URL or
 `FERRUM_DB_TLS_MODE` asks for. Earlier releases started, and the connection used
-the driver's default for the setting that was missing.
+the driver's default for the setting that was missing. A URL that selects
+`verify-ca` without a CA certificate is refused as well, as
+`FERRUM_DB_TLS_MODE=verify-ca` already was: that mode does not check the
+hostname, so the CA is what identifies the server.
 
 **Who is affected.** A deployment that uses `FERRUM_DB_TYPE=postgres` or `mysql`
 and has one of these in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
@@ -978,20 +981,30 @@ and has one of these in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
 
 - a TLS query parameter under a name the driver does not read, for example
   `SSLMode`, `ssl_mode`, `ssl_ca`, `ssl=true` or `sslcrl`;
-- a `#`; or
+- a `#`;
+- with `FERRUM_DB_TLS_MODE` unset, `sslmode=verify-ca` (PostgreSQL) or
+  `ssl-mode=VERIFY_CA` (MySQL) and no CA parameter, or an empty one; or
 - with `FERRUM_DB_TLS_MODE` set, a scheme that does not match `FERRUM_DB_TYPE`, a
   `FERRUM_DB_TYPE` in other letters (`POSTGRES`), or a query parameter with a
   value the driver cannot read.
 
+`PGSSLMODE=verify-ca` in the gateway's environment counts for a PostgreSQL URL
+without a TLS mode. A CA from `PGSSLROOTCERT` is accepted, because the driver
+uses it, but not with `FERRUM_FIPS_MODE=enforce`.
+
 SQLite and MongoDB URLs are not affected.
 
 **How to check before upgrading.** Run the new binary's `ferrum-edge validate`
-with the production settings. The message names the setting and the parameter.
+with the production settings, in the gateway's own environment. The message names
+the setting and the parameter.
 
 **How to fix.** Use the spelling from the message, or remove the parameter if the
 driver has no equivalent. [How the drivers read the
 URL](database_tls.md#how-the-drivers-read-the-url) lists the names. Write a `#`
 that belongs to a value as `%23`. Set `FERRUM_DB_TYPE` to `postgres` or `mysql`.
+For `verify-ca`, add the CA that issued the database certificate (`sslrootcert`,
+or `ssl-ca` for MySQL), or switch to `verify-full` (`VERIFY_IDENTITY`) if the
+certificate comes from a public CA and matches the hostname in the URL.
 From then on the connection uses the TLS mode you configured, so check first that
 the database server supports it and, for `verify-ca` and `verify-full`, that its
 certificate is one the gateway accepts.
