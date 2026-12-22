@@ -7,10 +7,12 @@ usage() {
     'Usage: dispatch-agent.sh --worktree ABS_PATH --prompt-file ABS_PATH' \
     '                         --effort low|medium|high|xhigh|max' \
     '                         [--fast]' \
+    '                         [--allow-agent-config-changes]' \
     "                         [--model 'claude-opus-5-5[1m]'|'opus[1m]']" >&2
 }
 
 worktree=''
+allow_config_changes='false'
 prompt_file=''
 effort=''
 fast='false'
@@ -58,6 +60,10 @@ while (($#)); do
       model=${2-}
       shift 2
       ;;
+    --allow-agent-config-changes)
+      allow_config_changes='true'
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -101,6 +107,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../../_lib/resolve-agent-bin.sh
 . "$script_dir/../../_lib/resolve-agent-bin.sh"
+# shellcheck source=../../_lib/worktree-isolation.sh
+. "$script_dir/../../_lib/worktree-isolation.sh"
 
 claude_bin=$(resolve_agent_bin claude CLAUDE_BIN \
   "${HOME}/.local/bin/claude" \
@@ -115,6 +123,7 @@ if [[ "$physical_worktree" != "$physical_root" ]]; then
   printf 'Launch path must be the git worktree root: %s\n' "$physical_root" >&2
   exit 2
 fi
+require_unchanged_agent_config "$physical_root" "$allow_config_changes" || exit 2
 
 cd "$physical_worktree"
 
@@ -131,9 +140,14 @@ fi
 printf '[opus-agents] dispatch model=%s effort=%s fast=%s worktree=%s bin=%s\n' \
   "$model" "$effort" "$fast" "$physical_worktree" "$claude_bin" >&2
 
+# --setting-sources '': no user, project or local settings, so no hooks, plugins,
+#   skills, permissions or CLAUDE.md from the worktree; --settings still applies.
+# --strict-mcp-config:  no MCP servers from .mcp.json or any other configuration.
 exec "$claude_bin" -p \
   --model "$model" \
   --effort "$effort" \
+  --setting-sources '' \
+  --strict-mcp-config \
   --settings "$fast_settings" \
   --permission-mode bypassPermissions \
   --output-format text \
