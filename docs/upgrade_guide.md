@@ -115,6 +115,52 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
+### Validators refuse a body in an encoding they cannot read
+
+**Breaking for clients that declare another charset.** `openapi_validator` and
+`body_validator` read bodies as UTF-8 and forward the original bytes. They now
+refuse a request (`400`) or response (`502`) that declares an encoding with a
+different reading, in the `Content-Type` `charset`, an XML declaration, a
+multipart part, or a form's `_charset_` field. These forms were accepted and are
+now refused:
+
+- `charset=` UTF-16, UTF-7, ISO-2022, EBCDIC, Shift_JIS, or a label the gateway
+  does not know;
+- `charset=ISO-8859-1` (or another ASCII-compatible charset) when the body holds
+  non-ASCII text that happens to be valid UTF-8, or `%80` to `%FF` in a form;
+- an XML declaration such as `encoding="UTF-16"` on a document sent as UTF-8.
+  .NET code that writes XML through a `StringWriter` produces this; set the
+  writer's encoding to UTF-8;
+- `charset*=`, or two `charset` parameters of which one is not accepted.
+
+No `charset`, `charset=utf-8`, and ASCII bodies labelled `ISO-8859-1`,
+`US-ASCII` or `windows-1252` work as before.
+
+`waf` records `FE-ENCODING-001` for an encoding it cannot read in the same
+places, not only in `Content-Type`. The rule still monitors by default. If it is
+set to `enforce`, expect it to block XML documents and multipart parts that
+declare one.
+
+**How to check.** Run the validators with `enforcement_mode: log_only`, and
+`FE-ENCODING-001` in `monitor`, before enforcing.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -278,6 +324,44 @@ whose clients send JSON-shaped bodies under `text/plain`, a form label, or no
 - Text bodies that start with `{`, `[`, `"`, `/` or `#` under a non-JSON label
   are judged as JSON and refused when they do not parse.
 
+**The label no longer narrows what is read.** The same check now also decides
+for the policies that still trusted a non-JSON `Content-Type`:
+
+- `rate_limiting` with `mcp_tool_calls`, and `ai_prompt_shield` with
+  `scan_fields: mcp_arguments`, buffer every in-scope `POST` but native gRPC. A
+  body under a label `mcp_gateway` does not admit is counted, scanned or refused
+  like a declared one when it may be a JSON document that could carry a
+  `tools/call`.
+- `ai_tool_governor` buffers and governs every `POST` whose body may be a JSON
+  document, not only JSON labels.
+- `ai_request_guard` buffers `multipart/*`, `application/octet-stream`,
+  `audio/*`, `image/*` and `video/*` bodies too and evaluates one that may be a
+  JSON document. Ordinary uploads still pass.
+- `ai_rate_limiter` treats a body that may be a JSON document but is not
+  readable UTF-8 JSON (UTF-16 or UTF-32, for example) as an AI call it cannot
+  inspect, whatever its label: it is admitted against the budget and settled
+  after the response, or refused with `400` when `model_limits` is set.
+- `ai_transcript_audit` captures AI requests under every label when
+  `sink.on_buffer_full` or `sink.on_sink_error` is `reject`.
+
+**Only UTF-8 JSON is read.** A JSON body whose `Content-Type` declares any other
+`charset` (`utf-7`, `utf-16`, `iso-8859-1`, `us-ascii`, or an RFC 2231
+`charset*` form) is uninspectable, even when it parses:
+
+- `ai_request_guard` and `ai_semantic_firewall` refuse it as
+  `unsupported_charset` unless they are configured to forward uninspectable
+  bodies; `ai_tool_governor` refuses it in `mode: enforce`; `a2a_gateway`
+  treats it as a request whose method is unknown.
+- `ai_rate_limiter` counts it as a call it cannot inspect, `ai_semantic_cache`
+  neither looks it up nor stores it, and a fail-closed `ai_transcript_audit`
+  records it with its excerpt withheld.
+
+**Compressed bodies under a non-JSON label.** An enforcing instance of these
+plugins (and `ai_rate_limiter` always) has the gateway decode such a `POST` to
+tell an AI call from an upload. The original bytes are forwarded when it is not
+one. A coding the gateway cannot decode (`zstd`, `deflate`) is refused with
+`400`.
+
 **Native gRPC.** On a route with `ai_request_guard`, native gRPC `POST`
 requests are no longer skipped. Under `application/grpc+json`, the guard
 buffers the request, requires a complete sequence of uncompressed gRPC DATA
@@ -292,10 +376,68 @@ requests through without full buffering while checking framing incrementally
 Genuine protobuf frames pass untouched while bare JSON or strictly decoded
 JSON documents in the first frame fail closed.
 
-**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8.
-To keep passing bodies the plugins cannot inspect, set
-`fail_on_uninspectable_body: false` on the plugin (the request is then not
-inspected).
+**What to do.** Send JSON with `Content-Type: application/json` and in UTF-8,
+without a `charset` or with `charset=utf-8`. Keep these plugins off routes that
+carry large or `zstd`-coded uploads (`mcp_tool_calls.endpoint_path` narrows
+`rate_limiting` to the MCP endpoint). To keep passing bodies the plugins cannot
+inspect, set `fail_on_uninspectable_body: false` on `ai_request_guard` or
+`ai_semantic_firewall` (the request is then not inspected).
+
+### `ai_transcript_audit` hashes the decoded text of a compressed response
+
+**Behavior change.** `response_hash` and `response_hash_bytes` of a response
+under `Content-Encoding: gzip`, `br` or `zstd` now cover the decoded text, for
+buffered and streamed responses. They used to cover the compressed bytes, so
+the same answer had one digest per coding, and the excerpt and the MCP outcome
+of a compressed answer were unusable. Uncompressed responses keep their
+digests.
+
+Records can carry new values:
+
+- `response_hash_scope`: `coded` or `coded_partial` when the response could not
+  be decoded; the digest then covers the compressed bytes.
+- `response_body_omitted_reason`: `undecodable_content_encoding`,
+  `decoded_size_limit` or `decode_capacity`.
+- `mcp.calls[].result`: `undecodable`. It counts as an error for
+  `sampling.always_capture_on_error`, as does an MCP error inside a compressed
+  answer, so routes that compress MCP answers can emit more records.
+
+**What to do.** Teach collectors that validate these fields the new values. If
+one recomputes `response_hash` from a stored compressed response, decompress it
+first unless the scope starts with `coded`.
+
+### `graphql` accepts only a UTF-8 JSON body
+
+**Behavior change.** On a route with the `graphql` plugin, these `POST` requests
+now get HTTP 400 with a GraphQL-style error:
+
+- a URL query that names `query`, `operationName`, `variables` or `extensions`,
+  in any ASCII case or percent-encoding, including a bracketed form such as
+  `variables[id]`. Servers disagree on whether the URL or the body wins, so the
+  body alone does not say which operation runs. A parameter name with a broken
+  percent-encoding is refused too;
+- a `Content-Type` other than `application/json` or a `+json` type. The plugin
+  used to accept any value that contained `json`, such as `text/json` or
+  `application/x-json`;
+- `application/json` with a charset other than UTF-8.
+
+The checks also apply after `request_transformer` and other plugins have changed
+the request, so a rule that adds one of these query parameters or rewrites
+`Content-Type` on such a route makes every request fail.
+
+**What to do.** Send the whole GraphQL request in the body with
+`Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
+are unaffected.
+
+### `request_transformer` body rules refuse a JSON body they cannot read
+
+**Change.** An instance with `target: "body"` rules used to forward a body unchanged when it could not parse it. It now answers `400` when the body's `Content-Type` is JSON or absent and the body has a `Content-Encoding` other than `identity`, declares a charset other than UTF-8, or does not parse as one UTF-8 JSON document. Bytes with no `Content-Type` that are not JSON-shaped, bodies with a declared non-JSON type, empty bodies and genuine gRPC frames are still forwarded. Instances with only header or query rules are not affected.
+
+Request body rules now also apply to the labels `text/json` and `application/x-json`. Such a body used to be forwarded unchanged.
+
+A request is also refused when its JSON has a member that differs from the path of a `remove`, `update` or `rename` rule only in letter case, such as `Role` with a rule for `role`. The rule used to leave that member in place.
+
+**Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
 
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
@@ -343,6 +485,34 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
+### Backend TLS sessions end with the server certificate
+
+**Behaviour change.** A TLS session with a backend is now reused only until the
+certificate chain the gateway accepted for it expires (see
+[Session resumption](backend_mtls.md#session-resumption)). On 1.1.1 a session
+could be resumed after that, and a resumed handshake does not check the
+certificate again.
+
+**Who is affected.** Backends and other TLS servers (health-check targets, log
+sinks, LDAP, SMTP and plugin HTTP endpoints) that keep serving an expired
+certificate while verification is on. New connections to them now fail as soon
+as the certificate expires; before, they could keep working until the sessions
+ran out or the gateway restarted. Established connections are not closed.
+
+**What else changes.** When a server renews its certificate, new connections to
+it do full handshakes from the moment the old certificate expires until the
+gateway rebuilds that client's TLS config (a backend TLS reload, a change of
+the backend's TLS settings, or a restart).
+
+**Operator action:** renew server certificates before they expire. None if they
+already are.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
@@ -385,6 +555,179 @@ affinity for unequal-weight upstreams, expect one remap at the upgrade, or
 set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
+
+### More metadata addresses are refused as backends by default
+
+**Who is affected:** a gateway that uses `168.63.129.16` (Azure), or one of the
+IPv6 metadata or credential hosts of Google Cloud, Oracle Cloud, Scaleway,
+Akamai or the EKS Pod Identity Agent, as a backend. One example is a UDP or TCP
+proxy that forwards DNS to `168.63.129.16`.
+
+**What changes on upgrade:** `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` (on by
+default) refuses these exact addresses, as it already refused the AWS and
+Alibaba Cloud ones. `FERRUM_BACKEND_ALLOW_IPS=public` treats `168.63.129.16` as
+private. Neighbouring addresses are not affected. The list is in
+[Backend Egress / SSRF Protection](configuration.md#backend-egress--ssrf-protection).
+
+**How to prepare:** if you need such a backend, add its exact address to
+`FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
+
+### TCP and TLS VirtualService routes apply in their own namespace
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route opens a listening port
+in the data plane that serves it. 1.1.1 applied such a route in every namespace
+its `exportTo` admits, which is every namespace when `exportTo` is omitted. It
+now applies:
+
+- on the `mesh` gateway (the default): only in the VirtualService's own
+  namespace. `exportTo` can still withhold it, but no longer extends it.
+- on a named gateway (`gateways: [infra/edge]`): only in that gateway's
+  namespace, on data planes with `FERRUM_STREAM_GATEWAY_REF=infra/edge`. When it
+  cannot share a port with a route of that namespace, that namespace's route is
+  kept, whichever is older. The Istio `Gateway` must also admit the route; see
+  the next section.
+
+A route to a destination in another namespace is unaffected; what matters is
+where the clients are. `http[]` routes are unaffected.
+
+A Sidecar now binds the listener of a `mesh` route to `127.0.0.1` instead of
+`FERRUM_STREAM_PROXY_BIND_ADDRESS`, because it serves the application in its own
+pod:
+
+- an application that dials its own pod IP, or another pod that dials this
+  listener, no longer reaches it. Dial `127.0.0.1:<port>` from the application;
+- `sourceSubnets` on such a route is matched against `127.0.0.1`.
+
+A process bound to a named gateway keeps the configured bind address.
+
+A stream route that cannot be served no longer affects the rest of a mesh data
+plane. These routes are left out one by one, where 1.1.1 refused the complete
+configuration or did not start:
+
+- a route on a port the data plane uses or reserves. This includes `8000`,
+  `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
+  `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
+  `FERRUM_ADMIN_HTTPS_PORT`;
+- a `mesh` VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. The other sidecars of the namespace still open a route
+  on `3306` for their applications, and it no longer competes with mysql for its
+  port. The injector now tells the sidecar its workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because the mesh configuration describes a pod
+  only once it is Ready;
+- a VirtualService route on a port another listener of the data plane serves,
+  a `tcp[]` route beside a `tls[]` route on one port included;
+- a VirtualService route no listener can serve, such as one that an older
+  control plane published with an id over the length limit;
+- a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
+  its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
+  listener that was running for it stops;
+- a route whose port cannot be opened. It is retried in the background, and
+  the pod is ready without it. An east-west gateway still needs its own
+  listener to be ready. A `dp` mode gateway is also ready without a
+  VirtualService `tcp[]`/`tls[]` listener it cannot open; every other listener
+  still decides its readiness.
+
+A route whose `gateways` do not include the process's
+`FERRUM_STREAM_GATEWAY_REF` used to open a port and refuse every connection. It
+now opens none, in every mode.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes and clients in another namespace, or clients that reach a sidecar's route
+listener at a pod IP; sidecars that the injector does not manage; and monitoring
+that relied on a mesh pod being unready while a stream port could not be opened.
+
+**How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
+`spec.tls` and look for clients in other namespaces. After it,
+`status.ferrum.translation.mesh_l4_routes` says where the `mesh` routes apply
+(`own_namespace`, or `none` when `exportTo` names only other namespaces), and
+`ferrum_mesh_stream_listeners_unopened` counts, by reason, the routes a data
+plane opens no listener for; each is named in its log.
+
+**How to fix.** Create the VirtualService in each namespace whose workloads use
+the route. Declare your workloads' `containerPort`s and restart injected
+workloads, so that their sidecars know which ports are theirs. Set
+`FERRUM_MESH_WORKLOAD_PORTS` yourself on a sidecar the injector does not manage
+(`none` when its workload serves no port). Move a route that is refused with
+`own_port` to another port. Where several workloads share a service account, or
+a client needs a route before it is Ready, see
+[which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken).
+
+**Upgrade order.** Where a route applies is decided by the control plane, so
+that part changes when the control plane is upgraded. Leaving out a route that
+cannot be served is decided by each data plane, with any control plane version.
+
+### An Istio Gateway decides which TCP and TLS routes its data planes serve
+
+**Breaking.** A VirtualService `tcp[]` or `tls[]` route on a named gateway
+(`gateways: [infra/edge]`) opens a listening port in that gateway's data planes.
+1.1.1 served such a route on the VirtualService's word alone and did not read
+the `Gateway`. The control plane now reads the `networking.istio.io` `Gateway`
+of that name and serves the route only when one of its `spec.servers[]` declares
+the port, carries that kind of route, and lists the route's hosts for the
+VirtualService's namespace. This holds for a gateway in the VirtualService's own
+namespace too. The full rule is in
+[mesh.md](mesh.md#which-routes-a-named-gateway-serves).
+
+`mesh` routes, `http[]` routes and Gateway API resources are unaffected.
+
+**Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
+routes on a named gateway, when no Istio `Gateway` object of that name exists,
+or when its `servers[]` do not match the routes. In particular:
+
+- a `Gateway` name that was only a label shared with `FERRUM_STREAM_GATEWAY_REF`;
+- a server that terminates TLS (`tls.mode: SIMPLE` or `MUTUAL`) in front of a
+  `tcp[]` route. Ferrum never terminated TLS for these routes. Its clients spoke
+  plain TCP to the port, or TLS to the destination itself;
+- a server with a `bind` address.
+
+**How to check.** Before the upgrade, list the VirtualServices with `spec.tcp`
+or `spec.tls` whose `gateways` name anything but `mesh`, and compare each with
+its `Gateway`. After it, a route that is not served is listed in the
+VirtualService's `status.ferrum.translation.gateway_route_refusals` with a
+reason. `FerrumAccepted` is `False` with reason `NoServingGateway` when nothing
+else of the VirtualService is served.
+
+**How to fix.** Create or extend the `Gateway` in the gateway's namespace before
+the upgrade. The Istio CRD has to be installed for that; earlier versions ignore
+the object.
+
+```yaml
+apiVersion: networking.istio.io/v1
+kind: Gateway
+metadata: {name: edge, namespace: infra}
+spec:
+  selector: {app: ferrum-edge-gateway}
+  servers:
+    - port: {number: 5432, name: tcp-db, protocol: TCP}
+      hosts: ["team-a/db.example.com"]
+```
+
+If `FERRUM_K8S_WATCH_NAMESPACES` is set, it must include the gateway's namespace.
+
+**Upgrade order.** The control plane needs `get/list/watch` on
+`gateways.networking.istio.io`. The Helm chart grants it in the same upgrade. If
+you maintain the RBAC yourself, extend it before you upgrade the control plane:
+where the CRD is installed and the grant is missing, the control plane logs the
+rejected watch and retries it. Until the watch succeeds it serves no `tcp[]` or
+`tls[]` route on a named gateway, and it cannot give the mesh configuration a new
+revision. Data planes need no change.
+
+### `mcp_gateway` resource denies cover every spelling of a resource
+
+In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
+covers every spelling of the resource it names. A `resources/read` is refused
+with `-32001` when its upstream URI names a denied resource after
+percent-decoding, dot-segment resolution, or lowercasing of the scheme and
+authority. Before, only the literal upstream URI was compared.
+
+If two resources of one server differ only in one of these ways and just one of
+them is denied, both are now refused. Add an `allow` entry for the exact public
+URI of the one that must stay readable. A deny key with more than 8 levels of
+nested percent-encoding is rejected at load.
+
+With a deny default, an allowed template no longer allows a value that leads out
+of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
+resource it names, or a template that covers it, if clients need it.
 
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
@@ -431,6 +774,92 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
 
+### Request header and query rules cover every spelling of a name
+
+`request_transformer` header rules and route-level request header transforms now
+also remove request headers that differ from a configured name only in `_`
+versus `-`. A rule for `X-Tenant` removes a client's `X_Tenant`, whatever the
+operation. If a backend needs such a header, name that spelling in a rule or
+rename the client's header. Query `remove`, `update`, and `rename` rules drop an
+`&` segment that carries the parameter behind a raw `;` (`a=1;tenant=x`), and
+match `+` in a name as a space.
+
+`serverless_function` in `pre_proxy` mode rejects a request that carries another
+`_` / `-` spelling of a `forward_headers` name (code `ambiguous_header_spelling`).
+A header the function returns replaces every such spelling.
+
+### A TLS policy that DTLS cannot use stops startup (#8097)
+
+**Breaking.** The DTLS stack signs with ECDSA certificates only and has no
+post-quantum group, so some `FERRUM_TLS_*` policies leave DTLS with nothing to
+negotiate. The documentation already called that a startup failure, but 1.1.1
+started anyway: a DTLS listener was never opened (one warning, and a
+`frontend_dtls_build_failed` entry in `/overload`), and a proxy with a `dtls`
+backend opened its listener and then failed every session.
+
+**Who is affected.** A deployment that uses DTLS, and either
+
+- enables TLS 1.2 while every TLS 1.2 suite in `FERRUM_TLS_CIPHER_SUITES` is
+  `ECDHE-RSA-*`, or
+- has no suite in `FERRUM_TLS_CIPHER_SUITES` for any enabled version.
+
+The defaults are not affected. Whether DTLS is in use is decided like this:
+
+| DTLS use | What happens now |
+|----------|------------------|
+| `FERRUM_DTLS_CERT_PATH` and `FERRUM_DTLS_KEY_PATH` are both set, with or without a DTLS proxy | `file`, `database`, `dp` and `mesh` refuse to start with ``Invalid TLS policy for DTLS`` |
+| A `udp` proxy has a `dtls` backend | `file`, `database` and `mesh` refuse to start. A `dp` logs the failure and does not open that listener. A config reload reports `backend_tls_invalid` for it |
+
+**How to check before upgrading.** Run the new binary's `ferrum-edge validate`
+with the production settings. It covers the certificate case in every mode, and
+the backend case for a file-mode config. For `database` and `dp` with `dtls`
+backends, compare `FERRUM_TLS_CIPHER_SUITES` with the two conditions above.
+
+**How to fix.** Add the matching `ECDHE-ECDSA-*` suite, set
+`FERRUM_TLS_MIN_VERSION=1.3` with a TLS 1.3 suite in the list, or unset the DTLS
+certificate if nothing uses it. See
+[DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+
+The same check covers the new opt-in group: a list with only `X25519MLKEM768`
+is refused where DTLS is in use.
+
+### FIPS mode refuses password login to PostgreSQL and MySQL (#8110)
+
+**Breaking with `FERRUM_FIPS_MODE=enforce`.** The PostgreSQL and MySQL drivers
+compute password authentication outside the validated module. 1.1.1 admitted
+such a config store; now startup and `ferrum-edge validate` refuse it.
+
+**Who is affected.** A deployment that sets `FERRUM_FIPS_MODE=enforce` and has a
+PostgreSQL or MySQL URL in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+`FERRUM_DB_READ_REPLICA_URL`, when any of these is true:
+
+- the URL has a password, or for PostgreSQL the driver finds one in `PGPASSWORD`
+  or in the password file (`PGPASSFILE`, or `.pgpass` in the home directory);
+- the gateway has no client certificate and key for that URL; or
+- `FERRUM_DB_TYPE` is not exactly `postgres` or `mysql` (`POSTGRES`, for
+  example), or does not match the scheme of the URL.
+
+SQLite, MongoDB (refused as before) and deployments with FIPS mode `off` are not
+affected.
+
+**How to fix, before upgrading.** 1.1.1 already supports certificate login, so
+switch first and upgrade afterwards:
+
+1. On every database server, primary, failover and replica, let the gateway's
+   role log in with a client certificate and no password. For PostgreSQL that is
+   the `cert` method in `pg_hba.conf`; for MySQL an account with an empty
+   password and a `REQUIRE` clause. The statements, and what an empty MySQL
+   password means, are in
+   [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password).
+2. Set `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH`, or
+   the certificate parameters of each URL if `FERRUM_DB_TLS_MODE` is unset.
+3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
+   `FERRUM_DB_URL` changes the destination that spooled audit records are bound
+   to, so let the audit spool drain before the restart.
+4. Run the new binary's `ferrum-edge validate` with the production settings, in
+   the gateway's own environment, so that it sees the same environment variables
+   and password file.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -467,6 +896,22 @@ listeners adds `-host<n>-listener-<digest>` for each one, including the first.
 Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
+
+### WebSocket upgrades are refused on routes with a serverless function or AI request guard
+
+**Breaking for routes that serve WebSocket traffic beside one of these
+plugins (#8149).** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
+only. A WebSocket upgrade on their routes used to reach the backend without
+them. It is now refused before any plugin runs, with `403` and
+`{"error":"Request protocol not permitted on this route"}`, logged with
+`rejection_phase: "route_protocol_admission"`. This applies to every
+configuration of both plugins, and a global instance applies it to every
+HTTP-family route. HTTP and gRPC requests are unaffected.
+
+**What to do.** Serve WebSocket traffic from a separate route that does not
+carry these plugins, and attach a policy that supports WebSocket there (an
+authentication plugin, `opa`, `access_control`). Replace a global instance with
+proxy or proxy-group instances if some routes serve WebSocket.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -563,6 +1008,52 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### mTLS listeners do a full handshake on every connection
+
+A listener that verifies client certificates no longer resumes TLS sessions. A
+resumed session restores the client certificate without running the certificate
+checks. Every new connection is now a full handshake that runs all of them,
+including the certificate's validity period, so a client whose certificate has
+expired is refused when it reconnects. Listeners with a CRL, frontend TLS live
+reload or a SPIFFE verifier already worked this way.
+
+**Who is affected.** Frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3,
+admin HTTPS, control-plane gRPC and mesh inbound listeners that have a client CA
+configured. Listeners without client certificates keep resuming sessions.
+
+**Operator action:** renew client certificates before they expire. If mTLS
+clients open many short connections, let them keep connections open (HTTP
+keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
+handshake. See
+[Session Resumption](frontend_tls.md#session-resumption).
+
+### `openapi_validator` accepts one reading of a multipart or form body
+
+**Breaking for unusual clients.** On an operation with a `multipart/form-data`
+request schema, `openapi_validator` now refuses (`400` by default in `block`
+mode) forms that servers read differently. Some of them are legal MIME:
+
+- a body that uses LF line ends, padding after a boundary, or a boundary string
+  that also occurs in the content;
+- a preamble or an epilogue (line breaks alone are fine);
+- a part sent as `quoted-printable` or `base64`;
+- a field name written as `name*=`, with a backslash, `%22`, or as an RFC 2047
+  encoded word;
+- `filename=""` on a part that has content, and `filename*` on a part whose
+  content type is JSON or XML;
+- `boundary*=`, or a comma in the boundary.
+
+On form and multipart operations, an object property with `deepObject` or
+exploded `form` encoding must arrive in that one serialization. A body that also
+carries a single field of the property's own name is refused.
+
+**How to check.** Bodies from curl, browsers, Python `requests`, Go
+`mime/multipart` and common Java clients are not affected.
+For a client that builds multipart bodies by hand, set
+`enforcement_mode: log_only` first and look for
+`openapi_validator.request_error` in the transaction log. The accepted form is
+described in [Multipart bodies](openapi_validator.md#multipart-bodies).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
@@ -588,6 +1079,49 @@ A steady rate means tunnels are reaching the maximum.
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
+
+### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
+
+**Behaviour change.** A client request field named `content_type` or
+`content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
+HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
+only `content_type` now reaches plugins and the backend with no content type.
+
+**Who is affected.** Only a client that sends one of these two underscore names
+and a backend that reads it. `Content-Type` and `Content-Encoding`, including
+repeated `Content-Encoding` lines, and all other underscore fields
+(`X_Request_Id`, `content_digest`) are forwarded as before. Headers that an
+operator's own rules add to the backend request are not changed.
+
+**How to fix:** send `Content-Type` and `Content-Encoding`. There is no setting
+that restores the old behaviour.
+
+### Any `Early-Data` field marks an HTTP/1.1 or HTTP/2 request as early data
+
+**Behaviour change, only with `FERRUM_TLS_EARLY_DATA_METHODS` set.** On HTTP/1.1
+and HTTP/2 the gateway learns about 0-RTT from the `Early-Data` field an
+upstream proxy or CDN adds. It used to recognize only a first field line whose
+value was exactly `1`. Now the presence of the field decides: `Early-Data: 0`, an
+empty value, a comma-joined list, repeated lines and the spelling `early_data`
+all mean early data. `1` is the only valid value, and RFC 8470 section 5.1 has a
+server read several instances or an invalid one as `1`. Such a request with a
+method outside the list is answered `425 Too Early`; an admitted one reaches the
+backend with exactly one `Early-Data: 1`.
+
+A `Connection` header that lists `Early-Data` no longer removes the field,
+whether or not the setting is on. Without the setting, the field is otherwise
+forwarded as the client sent it, as before.
+
+**Who is affected.** A client or upstream proxy that sends `Early-Data: 0` to
+say that a request is *not* early data. RFC 8470 has no such form: a request
+that is not early data carries no `Early-Data` field.
+
+**How to fix:** make the upstream omit the field on requests that did not arrive
+in early data, or add the method to `FERRUM_TLS_EARLY_DATA_METHODS` if it is
+safe to replay.
 
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
@@ -623,6 +1157,50 @@ or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
 upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
+
+### Underscore spellings are matched in request trailers and credential strips
+
+**Behaviour change.** The comparison described in the previous section (any
+ASCII case, `_` read as `-`) now also covers:
+
+- **Request trailers.** Every name the trailer boundary refuses is refused in
+  those spellings (for example `x_api_key`, `content_type` and `grpc_*`). A
+  native trailer is dropped; a gRPC-Web request whose trailer frame carries one
+  is refused, as it already was for the hyphenated name. Other application
+  trailers are unaffected.
+- **Credential headers a plugin removes from the backend request.** `key_auth`
+  and `jwt_auth` with `hide_credentials`, `jwks_auth` and
+  `oauth2_introspection` with `forward_original_token: false`, the credential
+  strip of `mcp_gateway` and the route credentials `request_mirror` withholds.
+  `X_Api_Key` is now removed together with `X-API-Key`.
+- **Gateway-owned request headers.** `x-ratelimit-identity` (`rate_limiting`)
+  and `x-grpc-web` (`grpc_web` translation).
+
+An HTTP/1.1 or HTTP/2 request accepted as early data
+(`FERRUM_TLS_EARLY_DATA_METHODS`) reaches the backend with exactly one
+`Early-Data: 1` on every route, whichever spellings it arrived with.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses two names that differ only in `_` versus `-` (`x-key` and `x_key`), and
+a session header name in either spelling (`mcp_session_id`).
+
+**Who is affected.** Only a client or backend that relied on one of these
+underscore spellings, or an `mcp_gateway` server that configures such a pair.
+
+**How to fix:** for traffic, nothing to configure. Send an application value
+under an application-specific name, and keep one spelling per `mcp_gateway`
+upstream header.
+
+### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
+
+`metadata.grpc_message` of a buffered response translated by the `grpc_web`
+plugin is now the `grpc-message` of the trailer frame the client receives,
+recorded together with `metadata.grpc_status`. Before, it was absent or held an
+earlier message that did not belong to that status.
+
+**Operator action:** none, unless backend `grpc-message` text must not reach
+your log sinks. In that case drop the `grpc_message` metadata key in the log
+pipeline.
 
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
@@ -660,6 +1238,163 @@ two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
 
+### Ambient captures outbound IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods enrolled by the node agent.** The
+default of `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` for the node agent and for Ambient
+UDP capture (chart: `nodeAgent.capture.includeCidrs`) is now `0.0.0.0/0,::/0`; it
+was `0.0.0.0/0`. A NodeWaypoint node agent already captured IPv6.
+
+- Outbound IPv6 TCP connections of `local_pod` pods are captured. The Ambient
+  proxy listens on `[::1]` next to `127.0.0.1` for them, and a wildcard
+  `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is served as one dual-stack `[::]` listener.
+- An application that reaches an IPv4 peer through an IPv6 socket
+  (`::ffff:a.b.c.d`) follows the IPv4 include and exclude ranges, in both proxy
+  modes. In `local_pod` mode such connections were not captured. In
+  `node_waypoint` mode they followed the IPv6 ranges, so a list of specific IPv4
+  ranges now narrows them.
+- Connections to `127.0.0.0/8` and `::1` are never captured.
+- With Ambient UDP capture on, IPv6 datagrams are captured like IPv4 ones, and
+  one whose destination is not a mesh UDP Service is dropped.
+  `FERRUM_MESH_IP6TABLES_ENABLED=true` then needs working `ip6tables`.
+
+**Who is affected.** Pods that call out over IPv6, or to IPv4 peers through IPv6
+sockets: the proxy now applies its outbound policy to them, so
+`outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside the registry.
+IPv4-only clusters keep starting; a proxy without IPv6 serves IPv4 alone.
+
+**Operator action:** upgrade the Ambient proxy before the node agent, or together
+with it. An older proxy has no `[::1]` listener, so captured IPv6 connections are
+refused until it is upgraded. An explicit range list keeps its meaning: with IPv4
+ranges only, IPv6 stays uncaptured in `local_pod` mode, and the node agent now
+warns for each pod that has an IPv6 address. Add `::/0` to capture it, or put
+`::/0` in `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to keep it out without the warning.
+
+### Sidecar admin and probe listeners serve both address families
+
+Inbound capture leaves out the ports the sidecar itself answers on: the
+application-probe port (15020), and the admin port (9000) when the opt-in
+metrics scrape is on. The sidecar now owns those ports in every address family
+that is left out:
+
+- `FERRUM_ADMIN_BIND_ADDRESS=::` in a mesh Sidecar accepts IPv4 and IPv6 even
+  where the pod sets `net.ipv6.bindv6only=1`. Before, that sysctl limited it to
+  IPv6. Other modes and topologies still follow the sysctl.
+- The application-probe listener falls back to `0.0.0.0` only on a host without
+  IPv6. When another socket holds the port in one address family, the sidecar
+  now stops with the bind error; before, it served IPv4 only.
+- Builds from `main` that already had the scrape setting: port 9000 is left out
+  of `iptables` or `ip6tables` only for the families of the allowed ranges. A
+  scrape over a family with no listed range was never admitted, so no scrape
+  configuration changes.
+
+**Operator action:** if a manually configured Sidecar relied on
+`net.ipv6.bindv6only=1` to keep admin off IPv4, bind a specific IPv6 address or
+set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
+the application container that binds it to another port. Re-create injected pods
+to apply the new capture rules.
+
+### AI token budgets cover more stream forms and unreported output
+
+**Behavior change.** `ai_rate_limiter` and `ai_token_metrics` now read token
+usage from Gemini's `streamGenerateContent` without `alt=sse` (one JSON array of
+stream frames), Ollama's native responses and `application/x-ndjson` streams, and
+Cohere v1 streams. `ai_rate_limiter` also charges for output that no usage report
+covers.
+
+**Who is affected.**
+
+- Routes to those providers. Calls that used to be charged the pre-request
+  estimate, or refused under `on_unmetered_response: reject`, are now charged the
+  tokens the provider reports. `application/stream+json` responses are no longer
+  collected for these plugins; they are read as they stream.
+- `count_mode: completion_tokens` and `total_tokens` under `charge_estimate` (the
+  default) or `reject`. When a response ends without a usage report for the
+  output it delivered, the charge is now the larger of the previous charge and an
+  estimate of that output. In `completion_tokens` mode a request without an
+  output cap reserves nothing, so such a response used to cost nothing.
+- `charge_estimate` in `completion_tokens` mode, when the upstream content-codes
+  a model stream or 4,096 streams are already being read. The stream cannot be
+  read, so a request that reserved nothing now gets a `502` before the response
+  headers are sent.
+
+**What to do.** For exact counts, have OpenAI-compatible clients send
+`stream_options.include_usage: true`. To avoid the `502`, send an output cap
+(`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
+upstream from compressing streams. `on_unmetered_response: warn` still charges
+reported usage only.
+
+### Injected sidecars capture IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods.** With `iptables` capture the
+injector rendered IPv6 rules only when a capture include or exclude range was
+IPv6. Now it always does:
+
+- Inbound IPv6 TCP, and UDP when UDP capture is on, is captured like IPv4,
+  whatever the outbound ranges say. A `STRICT` pod refuses plaintext on its IPv6
+  address too, and `mesh_authz` applies there.
+- With no include range configured, outbound IPv6 is captured as well
+  (`0.0.0.0/0` and `::/0`). An explicit IPv4-only list still leaves outbound
+  IPv6 alone.
+- `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address. If the pod has one and the rules cannot be installed,
+  the init container fails and says why. Ambient per-pod UDP capture applies the
+  same test when one of its ranges is IPv6.
+- `FERRUM_MESH_IP6TABLES_ENABLED=true` now needs working `ip6tables` for every
+  iptables-captured pod, not only for those with an IPv6 range.
+
+Pods and nodes without IPv6 keep starting under the default `auto`.
+
+**Who is affected.**
+
+- Clients that reach an injected pod in plaintext over IPv6: under `STRICT` they
+  are refused, and under `PERMISSIVE` the pod's authorization policies now apply
+  to them.
+- Injected pods that call out over IPv6: the sidecar now applies its outbound
+  policy, so `outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside
+  the registry.
+- Clusters that give pods IPv6 addresses on nodes whose kernel has no IPv6 `nat`
+  table: injected pods stay in init until it is available.
+- Hand-rolled sidecars that set `FERRUM_MESH_CAPTURE_MODE=iptables`: they now
+  serve captured IPv6 without an IPv6 range. If
+  `FERRUM_MESH_INBOUND_LISTEN_ADDR` or `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is a
+  specific address (neither a wildcard nor loopback), or
+  `FERRUM_MESH_CAPTURE_IPV6_ENABLED=false` is set, startup fails until you change
+  it or opt out. The rules you install yourself are not changed: add the
+  `ip6tables` half.
+
+**Operator action:** re-create injected pods to apply the new rules. To keep only
+outbound IPv6 uncaptured, set `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS=0.0.0.0/0` on the
+injector. To opt out of IPv6 capture entirely, set
+`FERRUM_MESH_IP6TABLES_ENABLED=false` on the injector (and on hand-rolled
+sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
+authorization, so do this only where pods have no routable IPv6 address or
+another control covers it.
+
+### Only the sidecar accepts connections on its ports (#8115)
+
+With `iptables` capture, the init container now also installs `filter` rules, in
+both address families, that let only the proxy UID (`FERRUM_MESH_PROXY_UID`,
+default `1337`) accept TCP connections on the sidecar's ports: `15001`, `15006`,
+`15020` when application probes are rewritten, and `9000` when the metrics scrape
+is on. Before, another container of the pod could take one of these ports while
+the sidecar restarted, and receive the redirected connections.
+
+**Who is affected.**
+
+- A pod with an application container that listens on one of these ports:
+  connections to it time out.
+- A pod that sets the sysctl `net.ipv4.tcp_syncookies=2`: captured outbound TCP
+  connections time out. The default `1` works.
+- Nodes whose kernel has no iptables `filter` table or no `owner` match in it:
+  the init container fails, as it does for the `nat` rules.
+
+**Operator action:** move application listeners to other ports, do not run
+application containers as the proxy UID, and re-create injected pods to apply the
+new rules. If you write the capture rules of a sidecar yourself, see
+[Port and IP-Range Capture Overrides](mesh.md#port-and-ip-range-capture-overrides)
+for the rules to add.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
@@ -679,6 +1414,30 @@ SSRF/scheme validation` instead of a repeated poll failure).
 
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
+
+### eBPF capture keeps the outbound capture port for the proxy
+
+**Breaking for an application that listens on the outbound capture port** (the
+port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR`, default `15001`) in a pod enrolled by
+the node-agent with `captureMode: ebpf`. Its TCP `bind()` to that port, on any
+address, now fails with `EPERM` ("Operation not permitted"). Before, it succeeded
+or failed depending on whether the proxy already had the port. This extends the
+rule that injected sidecars with `iptables` capture follow (#8115) to eBPF
+capture.
+
+**Action.** Before upgrading, look for containers in enrolled pods that listen on
+the port, and move them to another one, or change the capture port on the
+node-agent and the proxy together. Do not run an application container as
+`FERRUM_MESH_PROXY_UID` (default `1337`). If a pod sets
+`net.ipv4.ip_local_port_range` to a range that contains the capture port, add the
+port to the pod's `net.ipv4.ip_local_reserved_ports`.
+
+Running pods get the rule when the upgraded node-agent enrolls them again. An
+application that already listens on the port keeps it until the pod is recreated;
+in NodeWaypoint, alert on
+`ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` staying above zero to
+find such pods. See "The outbound capture port belongs to the proxy" in
+`docs/mesh.md`.
 
 ### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
 
@@ -725,6 +1484,28 @@ The chart also checks `ferrumNamespace` against the gateway's own namespace rule
 (#8095). A value outside it now fails `helm upgrade`; before, it was rendered and
 the pod refused to start.
 
+### CONNECT-UDP routes stay inside their upstream subset and port lane
+
+**Breaking.** With `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true`, a CONNECT-UDP
+request on an upstream-backed route now reaches only the targets that ordinary
+requests on the route are balanced over:
+
+- A route with `upstream_subset` admits only the targets of that subset. While
+  the subset has no healthy member, it admits none.
+- A route whose first pick is governed by a port override (`port_overrides` for
+  its `backend_port`) admits only the targets on that port.
+
+**What 1.1.1 did.** Admission considered the upstream's whole target list.
+
+**Who is affected.** Clients that open tunnels to a target outside the route's
+subset or port lane. They now get `403`, logged with the reason
+`connect_udp_target_not_allowed`. Routes without a subset or such an override
+do not change. After a reload that moves a target out of the subset, or pins the
+route to another one, open tunnels to that target end.
+
+**How to fix.** Label the target into the route's subset, or give the clients a
+route on the subset that holds it.
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose
@@ -768,6 +1549,81 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### The oldest ServiceEntry supplies a contested external host
+
+An EgressGateway has one route per HTTP-family host, one listener per TCP port
+and one admission per UDP `(host, port)`. When ServiceEntries in several
+namespaces declared the same one, the gateway took the entry whose namespace
+sorts first. It now uses this order:
+
+1. an entry in the gateway's own namespace;
+2. an entry in the mesh root namespace (`istio-system` by default);
+3. the oldest entry (`metadata.creationTimestamp`, then `namespace/name`; file
+   and native configuration use the listed order).
+
+The entry that comes first also owns the host for DestinationRule lookup. A
+host declared in two namespaces used to have no owner, so a rule from either
+namespace was ignored; the first entry's namespace now keeps its rules, and the
+other namespace's rules stay ignored.
+
+**How to check.** Look for ServiceEntries with the `FerrumAccepted` reason
+`Conflicted`. `status.ferrum.translation.conflicts` names each contested
+declaration and the entry that supplies it. A host whose entries sit in several
+namespaces may be routed to a different entry's endpoints after the upgrade.
+
+**How to fix.** Keep one entry per external host and TCP port, or declare it in
+the gateway's own namespace or the mesh root namespace. Restrict
+`spec.exportTo` on entries that only one team uses.
+
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
+### Mesh DNS answers a Service's name only from its own namespace
+
+With `FERRUM_MESH_DNS_PROXY_ENABLED=true`, a ServiceEntry host that is a name in
+the cluster domain is answered only when the ServiceEntry is in the namespace
+the name belongs to, or in the mesh root namespace. `payments.bank.svc.cluster.local`
+declared in another namespace is left to the upstream resolver, which answers
+the real Service. This covers Service and pod names, `clusterset.local` names,
+wildcards over them, and `payments.bank` when that Service exists. A wildcard
+over a single label (`*.internal`) declared outside the namespace of that name
+answers only for workloads in the ServiceEntry's own namespace.
+
+An external host declared in several namespaces used to be answered with the
+endpoints of all of them. It is now answered from one namespace: the workload's
+own, then the mesh root namespace, then the one with the oldest entry.
+
+**How to check.** Look for `mesh DNS proxy` in
+`status.ferrum.translation.deferred_fields` of your ServiceEntries. The data
+plane also logs a warning that names the ServiceEntry.
+
+**How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
+or in the mesh root namespace when it should answer for the whole mesh.
+
+### Trust-domain aliases apply only between equivalent trust domains
+
+`FERRUM_MESH_TRUST_DOMAIN_ALIASES` now joins the listed trust domains and the
+data plane's own into one set. A trusted HBONE assertor (`ztunnel`, `waypoint`,
+or an entry of `FERRUM_MESH_TRUSTED_HBONE_ASSERTORS`) may assert a
+`source.principal` of another trust domain only when its own trust domain and
+the asserted one are both in the set. Before, only the asserted trust domain was
+checked. Assertions within one trust domain do not change, and nothing changes
+when no aliases are set.
+
+**How to check.** Assertions that are no longer honored are logged with
+`mesh_authz.ignored_baggage=trust_domain_mismatch`, and the request is
+authorized as the peer itself.
+
+**How to fix.** List every trust domain your own mesh issues under. The local
+one is taken from `FERRUM_MESH_WORKLOAD_SPIFFE_ID`, or from the local trust
+bundle. A `mesh_authz` or `workload_metrics` instance you configure yourself
+needs the new `local_trust_domain` key, or every member of the set in
+`trust_domain_aliases`: a single alias with no `local_trust_domain` joins
+nothing.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's
@@ -803,9 +1659,11 @@ validation:
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
   those ports. A refused route no longer keeps other routes off a host and
   path, so refusing one can uncover another. The controller follows that for
-  five rounds in one reconcile. In the fifth it decides everything that is
-  left: claims that conflicted with a route refused there stay withdrawn, with
-  `Conflicted=True`, until the refused route is fixed or removed.
+  five rounds in one reconcile, whatever the routes are refused for. In the
+  fifth it decides everything that is left: claims that conflicted with a route
+  refused there stay withdrawn, with `Conflicted=True`, until the refused route
+  is fixed or removed. See
+  [Refused objects and translation passes](mesh.md#refused-objects-and-translation-passes).
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and
@@ -824,6 +1682,63 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Invalid mesh objects are refused one by one
+
+A mesh data plane refuses its whole slice when one object in it fails
+validation. The Kubernetes translator now applies those checks per object, so
+an object that used to be reported `FerrumAccepted=True` while data planes
+refused everything delivered with it is now `FerrumAccepted=False` with the
+reason, and every other object keeps updating. A refused AuthorizationPolicy,
+PeerAuthentication, RequestAuthentication or Sidecar is published as its
+fail-closed marker, as before.
+
+**What changed.**
+
+- `ServiceEntry`: a blank endpoint address, or `endpoints[]` under
+  `resolution: NONE` (the default when `resolution` is omitted), refuses that
+  ServiceEntry. `endpoints[]` under `resolution: DNS` is now supported: the
+  gateway dials the declared addresses and no longer resolves the host.
+- `AuthorizationPolicy` patterns that are not valid globs,
+  `RequestAuthentication` keys or URLs that `jwks_auth` cannot load, `Sidecar`
+  egress hosts that are not `namespace/host` patterns, and a `VirtualService`
+  whose derived route ids exceed 254 characters refuse that object.
+- `DestinationRule` `trafficPolicy.tls` that a node cannot apply (for example
+  `ISTIO_MUTUAL` on a node without a file-based SVID) used to refuse the slice.
+  The slice now applies, and only the destination, port or subset the setting
+  covers fails closed.
+- A `RequestAuthentication` whose `jwksUri` names an address the node's backend
+  egress policy denies used to refuse the slice. The slice now applies, and
+  every token of that issuer is rejected.
+
+**How to check.** Look for `FerrumAccepted=False` on Istio objects after the
+control plane is upgraded, for `ferrum_backend_tls_refusals_total{surface="slice_apply"}`,
+and for data-plane warnings that name a refused `trafficPolicy.tls` or a denied
+`jwksUri`.
+
+**How to fix.** Correct the field the condition names. For `ISTIO_MUTUAL` on an
+external destination, use `MUTUAL` with an explicit client certificate or give
+the node a file-based SVID.
+
+### Idle pooled HTTP/2 connections are pinged
+
+HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
+now also runs on idle pooled backend connections, so a peer that disappeared is
+detected before a request is sent to it. Each idle connection costs one PING and
+one acknowledgement per interval until it is evicted.
+
+**Who is affected.** Deployments with a very large number of idle backend
+connections, and backends that close a connection for receiving PINGs while no
+stream is open. Some gRPC servers do this with `ENHANCE_YOUR_CALM`
+(`too_many_pings`), but with the default 90 s idle timeout the gateway evicts
+the connection before it reaches their usual limit.
+
+**What to do.** Usually nothing. If you raised the pool idle timeout for such a
+backend, raise `pool_http2_keep_alive_interval_seconds` on its proxies as well,
+or permit keep-alive without calls on the server. An interval of `0`
+(`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
+connection. See
+[connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
 ### Kubernetes status reports a namespace the controller did not publish (#8102)
 

@@ -19127,6 +19127,7 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
         "mistral",
         "bedrock",
         "tgi",
+        "ollama",
     ];
     for supported in &enum_values {
         let config = json!({ "token_limit": 100000, "provider": supported });
@@ -19139,7 +19140,7 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
     }
 
     // Normalized spellings the constructor admits must validate too.
-    for normalized in &[" OPENAI ", "OpenAi", "\tTgi\n", "  bedrock"] {
+    for normalized in &[" OPENAI ", "OpenAi", "\tTgi\n", "  bedrock", "Ollama"] {
         let config = json!({ "token_limit": 100000, "provider": normalized });
         assert!(
             validator.validate(&config).is_ok(),
@@ -19184,6 +19185,10 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
     assert!(
         section.contains("`tgi`"),
         "docs must enumerate tgi as an accepted provider (GHSA-rxj9-f483-g53f)"
+    );
+    assert!(
+        section.contains("`ollama`"),
+        "docs must enumerate ollama as an accepted provider"
     );
 }
 
@@ -21178,6 +21183,8 @@ fn mesh_authz_component_matches_runtime_admission() {
         json!({}),
         json!({"trust_domain_aliases": null}),
         json!({"trust_domain_aliases": ["cluster.local"]}),
+        json!({"local_trust_domain": null}),
+        json!({"local_trust_domain": "cluster.local"}),
         json!({"trusted_hbone_assertors": null}),
         json!({"trusted_hbone_assertors": []}),
         json!({"trusted_hbone_assertors": ["ztunnel", "waypoint"]}),
@@ -21245,6 +21252,8 @@ fn mesh_authz_component_matches_runtime_admission() {
         json!({"trusted_hbone_assertors": [{"assertor": "waypoint", "scope": "mesh_wide"}]}),
         // Trust-domain grammar.
         json!({"trust_domain_aliases": ["not/a/domain"]}),
+        json!({"local_trust_domain": "not/a/domain"}),
+        json!({"local_trust_domain": ["cluster.local"]}),
         // uint16 has a numeric ceiling, not just a format hint.
         json!({"node_waypoint_route_upstreams": [
             {"id": "u", "namespace": "default", "targets": [{"host": "h", "port": 65536}]}
@@ -21423,6 +21432,7 @@ fn mesh_authz_public_guide_documents_its_configuration_contract() {
         "labels",
         "per_pod_policy_scoping",
         "ambient_udp_source_scoping",
+        "local_trust_domain",
         "trust_domain_aliases",
         "trusted_hbone_assertors",
         "cluster_domain",

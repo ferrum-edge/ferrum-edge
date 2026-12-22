@@ -80,6 +80,7 @@ fn test_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::Sidecar,
+        stream_gateway_ref: Some("mesh".into()),
         inbound_listen_addr: test_addr("127.0.0.1:15006"),
         outbound_listen_addr: test_addr("127.0.0.1:15001"),
         hbone_listen_addr: test_addr("127.0.0.1:15008"),
@@ -103,6 +104,7 @@ fn test_runtime() -> MeshRuntimeConfig {
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),
         workload_labels: Default::default(),
+        workload_ports: None,
         dns_enabled: false,
         dns_listen_addr: test_addr("127.0.0.1:15053"),
         dns_upstream_addr: test_addr("127.0.0.53:53"),
@@ -369,32 +371,123 @@ fn dr_istio_mutual_projects_workload_svid_onto_upstream() {
     );
 }
 
+/// `ISTIO_MUTUAL` on a node with no SVID to present: the destination the rule
+/// governs fails closed, and every other destination still gets its update.
 #[test]
-fn dr_istio_mutual_without_runtime_svid_fails_mesh_preparation() {
-    let (mut config, tls) = translate_dr(serde_json::json!({
-        "host": "reviews.default.svc.cluster.local",
-        "trafficPolicy": {
-            "tls": {"mode": "ISTIO_MUTUAL"}
-        }
-    }));
-    assert_eq!(
-        tls.expect("DR.tls should be parsed").mode,
-        MtlsMode::IstioMutual
-    );
+fn dr_istio_mutual_without_runtime_svid_fails_only_its_destination_closed() {
+    let result = translate_k8s_objects(
+        &[
+            istio_object(
+                "DestinationRule",
+                "reviews",
+                serde_json::json!({
+                    "host": "reviews.default.svc.cluster.local",
+                    "trafficPolicy": {
+                        "loadBalancer": {"simple": "LEAST_REQUEST"},
+                        "tls": {"mode": "ISTIO_MUTUAL"}
+                    }
+                }),
+            ),
+            istio_object(
+                "DestinationRule",
+                "ratings",
+                serde_json::json!({
+                    "host": "ratings.default.svc.cluster.local",
+                    "trafficPolicy": {"tls": {"mode": "SIMPLE", "sni": "ratings.example.com"}}
+                }),
+            ),
+        ],
+        k8s_options(),
+    )
+    .expect("translation should succeed");
+    let mut config = result.config;
 
     let mut upstream = build_matching_upstream("reviews-u", "reviews.default.svc.cluster.local");
     upstream.backend_tls_client_cert_path = Some("/existing/client.pem".to_string());
     upstream.backend_tls_client_key_path = Some("/existing/client.key".to_string());
     config.upstreams.push(upstream);
     config.proxies.push(build_proxy("reviews-p", "reviews-u"));
+    config.upstreams.push(build_matching_upstream(
+        "ratings-u",
+        "ratings.default.svc.cluster.local",
+    ));
+    config.proxies.push(build_proxy("ratings-p", "ratings-u"));
 
-    let err = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
-        .expect_err("ISTIO_MUTUAL without runtime SVID material must fail");
+    let prepared = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
+        .expect("one rule this node cannot apply must not refuse the slice");
 
+    let upstream = |id: &str| {
+        prepared
+            .upstreams
+            .iter()
+            .find(|upstream| upstream.id == id)
+            .expect("upstream survives preparation")
+    };
+    let proxy = |id: &str| {
+        prepared
+            .proxies
+            .iter()
+            .find(|proxy| proxy.id == id)
+            .expect("proxy survives preparation")
+    };
+    let refused = upstream("reviews-u");
+    assert!(refused.backend_tls_refused);
     assert!(
-        err.to_string()
-            .contains("requires FERRUM_GATEWAY_SVID_CERT_PATH"),
-        "got: {err}"
+        refused.backend_tls_client_cert_path.is_none()
+            && refused.backend_tls_client_key_path.is_none(),
+        "earlier client material must not stand in for the refused identity"
+    );
+    assert_eq!(
+        refused.algorithm,
+        ferrum_edge::config::types::LoadBalancerAlgorithm::LeastConnections,
+        "the rest of the rule still applies"
+    );
+    assert!(proxy("reviews-p").resolved_tls.tls_refused);
+
+    assert!(!upstream("ratings-u").backend_tls_refused);
+    assert_eq!(
+        proxy("ratings-p").resolved_tls.sni.as_deref(),
+        Some("ratings.example.com")
+    );
+    assert!(!proxy("ratings-p").resolved_tls.tls_refused);
+}
+
+/// The same refusal scoped to one `portLevelSettings` entry.
+#[test]
+fn dr_port_istio_mutual_without_runtime_svid_fails_only_that_port_closed() {
+    let (mut config, _tls) = translate_dr(serde_json::json!({
+        "host": "reviews.default.svc.cluster.local",
+        "trafficPolicy": {
+            "tls": {"mode": "SIMPLE", "sni": "reviews.example.com"},
+            "portLevelSettings": [
+                {"port": {"number": 8080}, "tls": {"mode": "ISTIO_MUTUAL"}}
+            ]
+        }
+    }));
+    config.upstreams.push(build_matching_upstream(
+        "reviews-u",
+        "reviews.default.svc.cluster.local",
+    ));
+    config.proxies.push(build_proxy("reviews-p", "reviews-u"));
+
+    let prepared = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
+        .expect("one port this node cannot serve must not refuse the slice");
+    let upstream = prepared
+        .upstreams
+        .iter()
+        .find(|upstream| upstream.id == "reviews-u")
+        .expect("upstream survives preparation");
+    assert!(
+        upstream.port_overrides[&8080]
+            .tls
+            .as_ref()
+            .expect("the port keeps an explicit TLS slot")
+            .tls_refused
+    );
+    assert!(!upstream.backend_tls_refused);
+    assert_eq!(
+        upstream.backend_tls_sni.as_deref(),
+        Some("reviews.example.com")
     );
 }
 
@@ -1001,15 +1094,12 @@ fn dr_tls_translation_refuses_material_outside_the_rule_namespace() {
     assert_eq!(mesh.destination_rules.len(), 1);
 }
 
+/// A subset configured for `ISTIO_MUTUAL` without SVID material must fail
+/// closed, not silently fall back to upstream-level TLS (which may be `SIMPLE`
+/// with a public CA). Only that subset does: the rest of the destination, and
+/// of the slice, keeps serving.
 #[test]
-fn dr_subset_istio_mutual_without_runtime_svid_fails_closed() {
-    // GAP-3B fail-closed regression guard: a subset configured for
-    // `ISTIO_MUTUAL` without SVID material must REJECT the slice, not
-    // silently fall back to upstream-level TLS. The upstream-level path
-    // already does this (see `dr_istio_mutual_without_runtime_svid_fails_mesh_preparation`);
-    // the subset-level path must match to prevent an operator's
-    // "v1 MUST use mTLS" requirement from quietly degrading to the
-    // upstream's posture (which may be `SIMPLE` with a public CA).
+fn dr_subset_istio_mutual_without_runtime_svid_fails_only_the_subset_closed() {
     let (mut config, _tls) = translate_dr(serde_json::json!({
         "host": "reviews.default.svc.cluster.local",
         "subsets": [{
@@ -1023,22 +1113,24 @@ fn dr_subset_istio_mutual_without_runtime_svid_fails_closed() {
 
     let upstream = build_matching_upstream("reviews-u", "reviews.default.svc.cluster.local");
     config.upstreams.push(upstream);
-    let mut proxy = build_proxy("reviews-p-v1", "reviews-u");
-    proxy.upstream_subset = Some("v1".to_string());
-    config.proxies.push(proxy);
+    let mut v1 = build_proxy("reviews-p-v1", "reviews-u");
+    v1.upstream_subset = Some("v1".to_string());
+    config.proxies.push(v1);
+    config.proxies.push(build_proxy("reviews-p", "reviews-u"));
 
-    let err = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
-        .expect_err("subset ISTIO_MUTUAL without runtime SVID must reject the slice");
-
-    let err_str = err.to_string();
-    assert!(
-        err_str.contains("subset trafficPolicy.tls projection failed"),
-        "expected fail-closed subset projection error, got: {err_str}"
-    );
-    assert!(
-        err_str.contains("v1") && err_str.contains("reviews-u"),
-        "error should identify the offending subset and upstream, got: {err_str}"
-    );
+    let prepared = prepare_gateway_config_via_mesh_slice_with_fixtures(config, &test_runtime())
+        .expect("one subset this node cannot serve must not refuse the slice");
+    let refused = |id: &str| {
+        prepared
+            .proxies
+            .iter()
+            .find(|proxy| proxy.id == id)
+            .expect("proxy survives preparation")
+            .resolved_tls
+            .tls_refused
+    };
+    assert!(refused("reviews-p-v1"), "the subset must fail closed");
+    assert!(!refused("reviews-p"), "the rest of the upstream serves");
 }
 
 #[test]

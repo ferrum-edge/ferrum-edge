@@ -41,6 +41,7 @@ use crate::load_balancer::{
     LoadBalancerCache, target_host_port_key, target_key, write_target_host_port_key,
 };
 use crate::tls::backend::SanAllowListVerifier;
+use crate::tls::client_sessions::{OutboundClientIdentityBuilder, SessionReuse};
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 use crate::tls::{SharedCrlList, backend_client_config_builder, build_server_verifier_with_crls};
 use dashmap::DashMap;
@@ -4294,10 +4295,9 @@ fn build_grpc_probe_client_config(
             .map_err(|error| error.to_string())?;
         let client_auth = load_probe_rustls_client_auth(tls_config, global_identity)
             .map_err(|error| error.to_string())?;
-        let mut client_config =
-            probe_rustls_client_config(verifier, client_auth).map_err(|error| error.to_string())?;
+        let mut client_config = probe_rustls_client_config(verifier, client_auth, crls)
+            .map_err(|error| error.to_string())?;
         client_config.alpn_protocols = vec![b"h2".to_vec()];
-        crate::tls::apply_client_session_resumption(&mut client_config, None, crls);
         return Ok(client_config);
     }
 
@@ -4309,12 +4309,11 @@ fn build_grpc_probe_client_config(
         );
     }
 
-    // Build root cert store (still needed for mTLS client auth builder)
-    let root_store = if let Some(ca_path) = tls_config.effective_ca_source(global_ca_path) {
-        load_probe_tls_root_store(ca_path, "gRPC health probe CA")?
-    } else {
-        rustls::RootCertStore::from_iter(webpki_roots::TLS_SERVER_ROOTS.iter().cloned())
-    };
+    // The CA verifies nothing here, but a configured one must still load: naming
+    // unusable material is a configuration fault even with verification off.
+    if let Some(ca_path) = tls_config.effective_ca_source(global_ca_path) {
+        load_probe_tls_root_store(ca_path, "gRPC health probe CA")?;
+    }
 
     // Build client config with optional mTLS
     let cert_path = tls_config
@@ -4325,9 +4324,9 @@ fn build_grpc_probe_client_config(
         .client_key_path
         .as_deref()
         .or(global_identity.key.as_deref());
-    let builder = crate::tls::backend_client_config_builder(None)
+    let builder = backend_client_config_builder(None)
         .map_err(|error| error.to_string())?
-        .with_root_certificates(root_store);
+        .without_server_verification();
     let mut client_config = match (cert_path, key_path) {
         (Some(cert_path), Some(key_path)) => {
             let certs = load_probe_tls_certificates(
@@ -4357,10 +4356,6 @@ fn build_grpc_probe_client_config(
         }
     };
 
-    // Disable server cert verification
-    client_config
-        .dangerous()
-        .set_certificate_verifier(Arc::new(crate::tls::NoVerifier));
     client_config.alpn_protocols = vec![b"h2".to_vec()];
     Ok(client_config)
 }
@@ -4740,8 +4735,29 @@ pub fn build_probe_server_verifier_for_test(
     }
 }
 
+/// The rustls config a TLS probe dials with, for tests that drive its
+/// handshakes directly. Verified HTTP probes install the same config.
+#[doc(hidden)]
+pub fn build_probe_rustls_config_for_test(
+    global_no_verify: bool,
+    global_ca_path: Option<&str>,
+    crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
+) -> Result<rustls::ClientConfig, String> {
+    let no_identity = HealthCheckClientIdentityPaths {
+        cert: &None,
+        key: &None,
+    };
+    build_grpc_probe_client_config(
+        &BackendTlsConfig::default_verify(),
+        global_ca_path,
+        no_identity,
+        global_no_verify,
+        crls,
+    )
+}
+
 fn finish_probe_client_auth(
-    builder: rustls::ConfigBuilder<rustls::ClientConfig, rustls::client::WantsClientCert>,
+    builder: OutboundClientIdentityBuilder,
     client_auth: ProbeRustlsClientAuth,
 ) -> Result<rustls::ClientConfig, HealthCheckClientError> {
     match client_auth {
@@ -4756,23 +4772,24 @@ fn finish_probe_client_auth(
     }
 }
 
+/// Shared rustls config of both verified probe clients. A probe resumes sessions
+/// as the data path does: until the target's certificate chain expires, and
+/// never while `crls` are enforced.
 fn probe_rustls_client_config(
     verifier: ProbeServerVerifier,
     client_auth: ProbeRustlsClientAuth,
+    crls: &[rustls::pki_types::CertificateRevocationListDer<'static>],
 ) -> Result<rustls::ClientConfig, HealthCheckClientError> {
     let builder = backend_client_config_builder(None)
         .map_err(|e| HealthCheckClientError::VerifierUnavailable(e.to_string()))?;
-    match verifier {
-        ProbeServerVerifier::WebPki(verifier) => {
-            finish_probe_client_auth(builder.with_webpki_verifier(verifier), client_auth)
-        }
-        ProbeServerVerifier::SanAllowList(verifier) => finish_probe_client_auth(
-            builder
-                .dangerous()
-                .with_custom_certificate_verifier(verifier),
-            client_auth,
-        ),
-    }
+    let verifier: Arc<dyn rustls::client::danger::ServerCertVerifier> = match verifier {
+        ProbeServerVerifier::WebPki(verifier) => verifier,
+        ProbeServerVerifier::SanAllowList(verifier) => verifier,
+    };
+    finish_probe_client_auth(
+        builder.with_server_verifier(verifier, SessionReuse::for_crls(crls)),
+        client_auth,
+    )
 }
 
 fn load_probe_rustls_client_auth(
@@ -4841,13 +4858,12 @@ fn build_health_check_client_with_rustls_verifier(
 ) -> Result<reqwest::Client, HealthCheckClientError> {
     let verifier = build_probe_server_verifier(tls_config, global_ca_path.as_deref(), crls)?;
     let client_auth = load_probe_rustls_client_auth(tls_config, global_identity)?;
-    let mut rustls_config = probe_rustls_client_config(verifier, client_auth)?;
+    let mut rustls_config = probe_rustls_client_config(verifier, client_auth, crls)?;
     if dial_host_pin.is_some() || !pool_config.enable_http2 {
         rustls_config.alpn_protocols = vec![b"http/1.1".to_vec()];
     } else {
         rustls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
     }
-    crate::tls::apply_client_session_resumption(&mut rustls_config, None, crls);
 
     let mut builder = reqwest::Client::builder()
         .no_proxy()

@@ -467,7 +467,7 @@ There is one transport-level exception that applies to **every** admin endpoint,
 
 ### `/health`, `/status` — readiness + diagnostics (tiered)
 
-A configured TCP/UDP/TLS/DTLS stream listener with a hard bind/backend-TLS failure or an exited task makes `/health` and `/status` return 503 with `status: "degraded"` and `ready: false`. Soft frontend TLS/DTLS deferrals and DTLS config-build failures report `status: "degraded"` with HTTP 200 and `ready: true` when otherwise healthy. A pending asynchronous bind alone does not degrade health or withdraw readiness during runtime reconciliation. A supervisor retries degraded listeners every 30 seconds using current configuration; readiness recovers when the hard failure clears or the listener is withdrawn. Healthy listeners continue serving, and `/live` is unaffected. Detailed failures remain on authenticated `/overload`; unauthenticated health contains only `status` and `ready`. Initial hard bind failure remains fatal in file/database mode and non-fatal in DP mode.
+A configured TCP/UDP/TLS/DTLS stream listener with a hard bind/backend-TLS failure or an exited task makes `/health` and `/status` return 503 with `status: "degraded"` and `ready: false`. Soft frontend TLS/DTLS deferrals and DTLS config-build failures report `status: "degraded"` with HTTP 200 and `ready: true` when otherwise healthy. A pending asynchronous bind alone does not degrade health or withdraw readiness during runtime reconciliation. A supervisor retries degraded listeners every 30 seconds using current configuration; readiness recovers when the hard failure clears or the listener is withdrawn. Healthy listeners continue serving, and `/live` is unaffected. Detailed failures remain on authenticated `/overload`; unauthenticated health contains only `status` and `ready`. Initial hard bind failure remains fatal in file/database mode and non-fatal in DP and mesh mode. A stream listener that readiness does not depend on (in mesh mode, every one except an east-west gateway's own; in DP mode, one opened only for VirtualService `tcp[]`/`tls[]` routes) reports `status: "degraded"` with HTTP 200 and `ready: true` when it fails.
 
 ```bash
 # Unauthenticated (LB / readiness probe): status + ready only.
@@ -3284,9 +3284,10 @@ other decoding. The endpoint reports the existing evaluator; it does not
 implement a second classifier or change connection behavior.
 
 `dangerous_ranges_blocked=true` (production default) blocks IPv4 link-local,
-`0.0.0.0/8`, multicast, limited broadcast, and the Alibaba metadata host
-`100.100.100.200`; IPv6 unspecified, link-local, multicast, and the AWS metadata
-host `fd00:ec2::254`; and recognized embedded equivalents. Ordinary loopback and
+`0.0.0.0/8`, multicast, and limited broadcast; IPv6 unspecified, link-local, and
+multicast; the exact
+[metadata hosts outside link-local](configuration.md#backend-egress--ssrf-protection);
+and recognized embedded equivalents. Ordinary loopback and
 RFC1918/ULA remain reachable under the default `both` mode. Explicit allow CIDRs
 override the baseline and mode, so baseline-on **does not mean public-only**.
 The two override-presence booleans disclose only whether parsed lists are

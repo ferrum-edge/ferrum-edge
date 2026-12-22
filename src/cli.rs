@@ -1045,6 +1045,7 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
         return validate_backup_export(backup_path, &env_config);
     }
 
+    let mut file_config = None;
     if env_config.mode == OperatingMode::File {
         let config_path = env_config
             .file_config_path
@@ -1119,6 +1120,7 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
             },
             args.allow_empty_namespace,
         )?;
+        file_config = Some(config);
     }
 
     // Check the configured fallback document without connecting to a database.
@@ -1155,12 +1157,26 @@ pub fn execute_validate(args: &ValidateArgs) -> Result<(), String> {
     // free (no binds, no servers, no store mutation, no random JWT mint).
     let security_scope = StartupSecurityScope::for_mode(&env_config.mode);
     if !security_scope.is_empty() {
-        load_startup_security(&env_config).map_err(|e| {
+        let materials = load_startup_security(&env_config).map_err(|e| {
             format!(
                 "Startup security validation failed: {}",
                 render_startup_error(e, &[])
             )
         })?;
+        // `run` refuses to bind a listener whose DTLS backend the TLS policy
+        // cannot serve. That needs both the spec and the policy. The renderer
+        // withholds the quoted proxy id, so the position names the proxy.
+        if let (Some(config), Some(policy)) = (&file_config, &materials.tls_policy) {
+            for (index, proxy) in config.proxies.iter().enumerate() {
+                crate::dtls::check_backend_dtls_policy(proxy, policy).map_err(|e| {
+                    format!(
+                        "Startup security validation failed: proxies[#{}]: {}",
+                        index + 1,
+                        render_startup_error(e, &[])
+                    )
+                })?;
+            }
+        }
         println!("Startup security (env TLS/CIDRs/metrics): OK");
     }
 
@@ -1822,6 +1838,7 @@ fn health_request_tls(
     no_verify: bool,
     deadline: std::time::Instant,
 ) -> Result<HealthResponse, String> {
+    use crate::tls::client_sessions::{OutboundClientConfigBuilder, SessionReuse};
     use std::io::Write;
     use std::sync::Arc;
 
@@ -1835,19 +1852,19 @@ fn health_request_tls(
     // `FERRUM_TLS_AEAD_BACKEND` is deliberately not read here, as documented.
     let provider = Arc::new(crate::fips::base_crypto_provider());
 
-    let mut root_store = rustls::RootCertStore::empty();
-    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-
-    let builder = rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .map_err(|e| format!("Failed to build rustls client config: {}", e))?
-        .with_root_certificates(root_store);
-    let mut tls_config = builder.with_no_client_auth();
-    if no_verify {
-        tls_config
-            .dangerous()
-            .set_certificate_verifier(Arc::new(crate::tls::NoVerifier));
-    }
+    let builder = OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
+        .map_err(|e| format!("Failed to build rustls client config: {}", e))?;
+    let builder = if no_verify {
+        builder.without_server_verification()
+    } else {
+        let mut root_store = rustls::RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let verifier = crate::tls::build_server_verifier_with_crls(root_store, &[])
+            .map_err(|e| format!("Failed to build rustls client config: {}", e))?;
+        // One connection per run: there is no session to resume.
+        builder.with_server_verifier(verifier, SessionReuse::Never)
+    };
+    let tls_config = builder.with_no_client_auth();
 
     let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
         .map_err(|_| "Invalid health TLS server name".to_string())?;

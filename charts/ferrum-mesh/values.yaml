@@ -320,6 +320,11 @@ injector:
     keyPath: /etc/ferrum/injector/tls/tls.key
   # Set FERRUM_MESH_CAPTURE_MODE=iptables here to inject pod capture rules.
   # The chart then promotes the injected sidecar/init image to -ebpf-tools.
+  # Injected pods capture IPv4 and IPv6. A pod with a routable IPv6 address on
+  # a node that cannot install the IPv6 rules fails its init container.
+  # FERRUM_MESH_IP6TABLES_ENABLED: "false" here opts out and leaves the pod's
+  # IPv6 traffic outside the mesh. See docs/mesh.md "Port and IP-Range Capture
+  # Overrides".
   # An explicit FERRUM_INJECTOR_SIDECAR_IMAGE must already have a tools tag
   # (optionally tag@digest); it is preserved once, never silently rewritten.
   # Injected sidecars need an identity source to start: set
@@ -690,8 +695,9 @@ observability:
         # sets FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS on the injector,
         # so pods injected from then on bind admin on the pod address, admit
         # only `allowedCidrs` plus loopback, serve `/metrics` to those sources
-        # without a token, declare a `ferrum-admin` port, and leave that port
-        # out of iptables inbound capture, and label the pod
+        # without a token, declare a `ferrum-admin` port, leave that port out
+        # of iptables inbound capture (only in the address families of
+        # `allowedCidrs`), and label the pod
         # `ferrum.io/sidecar-metrics` with this release's owner value. With
         # observability.enabled the chart also renders a PodMonitor that
         # scrapes that port on pods carrying this release's label, in every
@@ -923,7 +929,9 @@ nodeAgent:
   # /bin/sh and iptables, e.g. the -ebpf-tools image), then refuses like `fail`.
   fallbackMode: fail
   capture:
-    includeCidrs: "0.0.0.0/0"
+    # An explicit list replaces the default for both address families: a list with
+    # IPv4 ranges only leaves the outbound IPv6 traffic of `local_pod` pods out.
+    includeCidrs: "0.0.0.0/0,::/0"
     excludeCidrs: ""
     excludePorts: "15001,15006,15008,15020"
   resources:

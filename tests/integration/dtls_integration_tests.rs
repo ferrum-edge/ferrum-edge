@@ -1118,6 +1118,23 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
     ];
     bad_tag.extend_from_slice(&[0xa5; 32]);
 
+    // Plaintext records: the peer has protected everything since its handshake, so
+    // the engine ignores them. More ChangeCipherSpec records than its receive queue
+    // holds, a fatal alert, a close_notify and application data.
+    let plaintext_record = |content_type: u8, sequence: u8, body: &[u8]| {
+        let mut record = vec![content_type, 0xfe, 0xfd, 0, 0];
+        record.extend_from_slice(&[0, 0, 0, 0, 0x40, sequence]);
+        record.extend_from_slice(&(body.len() as u16).to_be_bytes());
+        record.extend_from_slice(body);
+        record
+    };
+    let mut plaintext: Vec<Vec<u8>> = (0..40)
+        .map(|sequence| plaintext_record(0x14, sequence, &[1]))
+        .collect();
+    plaintext.push(plaintext_record(0x15, 40, &[2, 40]));
+    plaintext.push(plaintext_record(0x15, 41, &[1, 0]));
+    plaintext.push(plaintext_record(0x17, 42, b"plaintext"));
+
     for dtls13 in [false, true] {
         let label = if dtls13 { "DTLS 1.3" } else { "DTLS 1.2" };
         let socket = UdpSocket::bind_test("127.0.0.1:0")
@@ -1162,6 +1179,13 @@ async fn test_frontend_dtls_session_survives_malformed_datagrams_from_its_peer()
                 }
                 if !dtls13 {
                     socket.send(&bad_tag).await.expect("send junk datagram");
+                    // Shorter than the explicit nonce and tag of its protection.
+                    let mut short = bad_tag[..17].to_vec();
+                    short[12] = 4;
+                    socket.send(&short).await.expect("send junk datagram");
+                }
+                for datagram in &plaintext {
+                    socket.send(datagram).await.expect("send junk datagram");
                 }
             }
             client
@@ -2151,4 +2175,215 @@ async fn test_backend_dtls_client_hello_omits_use_srtp_and_keeps_offer_after_hel
         "cookie ClientHello must not offer use_srtp: {:04x?}",
         retry.extensions
     );
+}
+
+#[derive(Clone, Default)]
+struct CapturedLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for CapturedLogs {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Every client whose certificate the listener refuses is turned away, but they share
+/// one warning per second instead of writing one each.
+#[tokio::test]
+async fn test_frontend_dtls_refused_client_certificates_share_a_warning() {
+    const CLIENTS: usize = 12;
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    // The test runtime has one thread, so this covers the session drivers too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+
+    let temp_dir = tempfile::TempDir::new().expect("temp dir");
+    let accepted_ca = generate_ca("DTLS accepted client CA");
+    let other_ca = generate_ca("DTLS other client CA");
+    let client = generate_client_auth_cert(&other_ca, "other-client", &["client-b"]);
+    let client_chain = ferrum_edge::dtls::load_dtls_certificate(
+        &write_pem(&temp_dir, "client.pem", &client.cert_pem),
+        &write_pem(&temp_dir, "client.key", &client.key_pem),
+    )
+    .expect("load client identity");
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(accepted_ca.cert_der.clone()))
+        .expect("add accepted client CA");
+    let verifier = rustls::server::WebPkiClientVerifier::builder(Arc::new(roots))
+        .build()
+        .expect("build DTLS client verifier");
+
+    let server = Arc::new(
+        bind_dtls(
+            "127.0.0.1:0".parse().expect("server bind address"),
+            ferrum_edge::dtls::FrontendDtlsConfig {
+                dimpl_config: Arc::new(
+                    dimpl::Config::builder()
+                        .require_client_certificate(true)
+                        .build()
+                        .expect("build frontend DTLS config"),
+                ),
+                certificate: dimpl::certificate::generate_self_signed_certificate()
+                    .expect("generate server cert")
+                    .into(),
+                client_cert_verifier: Some(verifier),
+                client_trust: None,
+            },
+        )
+        .await
+        .expect("bind mTLS DTLS server"),
+    );
+    let server_addr = server.local_addr();
+    let server_runner = server.clone();
+    let run_task = tokio::spawn(async move { server_runner.run().await });
+
+    // All at once, so that they are refused within about the same second.
+    let outcomes = futures::future::join_all((0..CLIENTS).map(|_| {
+        dtls12_client_handshake(
+            server_addr,
+            client_chain.clone(),
+            Duration::from_secs(5),
+            None,
+        )
+    }))
+    .await;
+    for outcome in outcomes {
+        let outcome = outcome.expect("drive refused DTLS 1.2 client");
+        assert!(!outcome.connected, "the certificate must be refused");
+        assert!(
+            outcome.server_datagrams > 0,
+            "the listener must have answered: {:?}",
+            outcome.transport_error
+        );
+    }
+
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let warnings = captured
+        .lines()
+        .filter(|line| line.contains("Client cert validation failed"))
+        .count();
+    assert!(
+        (1..CLIENTS).contains(&warnings),
+        "{CLIENTS} refusals wrote {warnings} warnings:\n{captured}"
+    );
+
+    server.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
+}
+
+/// A datagram over the plaintext limit is refused on its own, and the sessions of a
+/// listener share one warning per second about them.
+#[tokio::test]
+async fn test_frontend_dtls_oversized_datagrams_share_a_warning() {
+    const SESSIONS: usize = 12;
+    const DATAGRAMS_PER_SESSION: usize = 5;
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    // The test runtime has one thread, so this covers the session drivers too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+    let server = Arc::new(
+        bind_dtls(
+            "127.0.0.1:0".parse().expect("server bind address"),
+            ferrum_edge::dtls::FrontendDtlsConfig {
+                dimpl_config: Arc::new(
+                    dimpl::Config::builder()
+                        .require_client_certificate(false)
+                        .build()
+                        .expect("build frontend DTLS config"),
+                ),
+                certificate: dimpl::certificate::generate_self_signed_certificate()
+                    .expect("generate server cert")
+                    .into(),
+                client_cert_verifier: None,
+                client_trust: None,
+            },
+        )
+        .await
+        .expect("bind DTLS server"),
+    );
+    let server_addr = server.local_addr();
+    let server_runner = server.clone();
+    let run_task = tokio::spawn(async move { server_runner.run().await });
+
+    let maximum = ferrum_edge::dtls::max_plaintext_bytes();
+    let oversized = vec![0u8; maximum + 1];
+    let mut client_addrs = Vec::new();
+    let since = Instant::now();
+    for _ in 0..SESSIONS {
+        let client = crate::scaffolding::clients::dtls::DtlsClient::connect(server_addr)
+            .await
+            .expect("DTLS handshake");
+        let (session, client_addr) = tokio::time::timeout(Duration::from_secs(10), server.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept DTLS session");
+        client_addrs.push(client_addr);
+        for _ in 0..DATAGRAMS_PER_SESSION {
+            let error = session
+                .send(&oversized)
+                .await
+                .expect_err("a datagram over the limit must be refused");
+            assert!(error.to_string().contains("max_plaintext"), "{error}");
+        }
+
+        session
+            .send(b"within the limit")
+            .await
+            .expect("the session must stay usable");
+        let received = client
+            .recv_datagram_with_timeout(Duration::from_secs(10))
+            .await
+            .expect("receive the datagram within the limit");
+        assert_eq!(received, b"within the limit");
+        client.close().await;
+    }
+
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let warnings: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.contains("DTLS dropping oversized datagram"))
+        .collect();
+    let first = warnings
+        .first()
+        .expect("the first oversized datagram must be reported");
+    for field in [
+        format!("({} bytes, max {maximum})", maximum + 1),
+        format!("client={}", client_addrs[0]),
+        "drops=1 suppressed=0".to_string(),
+    ] {
+        assert!(first.contains(&field), "{field}: {first}");
+    }
+    // One for each second that began, and one for the partial second before it.
+    let limit = since.elapsed().as_secs() as usize + 2;
+    assert!(
+        warnings.len() <= limit,
+        "expected at most {limit} warnings, got {}:\n{captured}",
+        warnings.len()
+    );
+
+    server.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
 }

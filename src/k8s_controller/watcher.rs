@@ -57,6 +57,21 @@ pub struct WatcherSelection {
     pub watch_mesh_config: bool,
 }
 
+impl WatcherSelection {
+    /// Every CRD this selection watches where the cluster serves it.
+    pub fn crd_specs(self) -> Vec<&'static CrdSpec> {
+        let mut specs: Vec<&'static CrdSpec> = Vec::new();
+        if self.watch_istio {
+            specs.extend(ISTIO_CRDS);
+            specs.push(&ISTIO_GATEWAY_CRD);
+        }
+        if self.watch_gateway_api {
+            specs.extend(GATEWAY_API_CRDS);
+        }
+        specs
+    }
+}
+
 pub const ISTIO_CRDS: &[CrdSpec] = &[
     CrdSpec {
         group: "security.istio.io",
@@ -133,6 +148,18 @@ pub const ISTIO_CRDS: &[CrdSpec] = &[
         namespaced: true,
     },
 ];
+
+/// The Istio `Gateway`, watched with [`ISTIO_CRDS`] but not one of them: it is
+/// neither translated nor given a status. It decides which VirtualService
+/// `tcp[]` / `tls[]` routes the data planes of a named gateway serve
+/// (`config_sources::k8s::istio_gateway`).
+pub const ISTIO_GATEWAY_CRD: CrdSpec = CrdSpec {
+    group: "networking.istio.io",
+    version: "v1",
+    kind: "Gateway",
+    plural: "gateways",
+    namespaced: true,
+};
 
 pub const GATEWAY_API_CRDS: &[CrdSpec] = &[
     CrdSpec {
@@ -1754,13 +1781,7 @@ pub(crate) async fn start_crd_watchers(
 ) -> usize {
     let mut started = 0usize;
 
-    let mut crd_specs: Vec<&CrdSpec> = Vec::new();
-    if selection.watch_istio {
-        crd_specs.extend(ISTIO_CRDS);
-    }
-    if selection.watch_gateway_api {
-        crd_specs.extend(GATEWAY_API_CRDS);
-    }
+    let crd_specs = selection.crd_specs();
 
     // Deduplicate discovery by group, but gate watcher registration by the
     // exact served kind/version below. A cluster can expose a group without
@@ -2339,7 +2360,7 @@ mod tests {
             10,
             "ten Istio kinds are watched (nine historical + ProxyConfig)"
         );
-        // Selection gate: watch_istio drives registration from ISTIO_CRDS only.
+        // Selection gate: watch_istio drives registration of ISTIO_CRDS.
         let selection = WatcherSelection {
             watch_istio: true,
             watch_gateway_api: false,
@@ -2348,11 +2369,7 @@ mod tests {
             watch_node_locality: false,
             watch_mesh_config: false,
         };
-        assert!(selection.watch_istio);
-        let mut planned = Vec::new();
-        if selection.watch_istio {
-            planned.extend(ISTIO_CRDS.iter().map(|crd| crd.kind));
-        }
+        let planned: Vec<&str> = selection.crd_specs().iter().map(|crd| crd.kind).collect();
         assert!(
             planned.contains(&"ProxyConfig"),
             "watch_istio selection must plan a ProxyConfig watcher"

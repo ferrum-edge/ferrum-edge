@@ -312,6 +312,8 @@ in the primary URL instead of using `FERRUM_DB_FAILOVER_URLS`.
 
 MongoDB TLS can be configured two ways. See [docs/database_tls.md](database_tls.md#mongodb) for full details.
 
+**Driver limitation:** the Rust `mongodb` driver always builds its own rustls crypto provider, so MongoDB TLS connections do not follow Ferrum's pinned key-exchange group order or `FERRUM_TLS_AEAD_BACKEND`, unlike PostgreSQL and MySQL. See [Rustls CryptoProvider and Key-Exchange Order](database_tls.md#rustls-cryptoprovider-and-key-exchange-order).
+
 ### Approach 1: FERRUM_DB_TLS_* Environment Variables (Recommended)
 
 Uses the canonical database TLS env vars. MongoDB supports `disable`, `require`, and `verify-full` here; use URI options for more specialized driver TLS settings.
@@ -323,7 +325,7 @@ FERRUM_DB_TLS_CLIENT_CERT_PATH=/certs/client.crt    # mTLS
 FERRUM_DB_TLS_CLIENT_KEY_PATH=/certs/client.key      # mTLS
 ```
 
-`FERRUM_DB_TLS_MODE=require` enables encrypted MongoDB connections but allows invalid server certificates. `FERRUM_DB_TLS_MODE=verify-full` enables TLS and validates the server certificate chain, using `FERRUM_DB_TLS_CA_CERT_PATH` when provided.
+`FERRUM_DB_TLS_MODE=require` enables encrypted MongoDB connections but allows invalid server certificates. `FERRUM_DB_TLS_MODE=verify-full` enables TLS and validates the server certificate chain, using `FERRUM_DB_TLS_CA_CERT_PATH` when provided. An expiration while the gateway runs can go unnoticed; see [Server Certificate Expiration](database_tls.md#server-certificate-expiration).
 
 **Note:** MongoDB requires client cert + key in a single PEM file. Set only `FERRUM_DB_TLS_CLIENT_CERT_PATH` when it already points to a combined PEM, or provide separate cert/key files and the gateway automatically combines them into an owner-scoped temporary PEM. Generated PEMs use restrictive permissions, remain available while the active MongoDB driver client may need them, and are removed automatically after the owning connection bundle is dropped.
 

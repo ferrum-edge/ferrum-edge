@@ -277,6 +277,8 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 
 - 001 — [verify-ca exclusive root CA and provider-pinned verifier](upstream-sqlx-patches/001-verify-ca-name-context/README.md)
 - 002 — [`Any` typed floating-point `NULL` bindings](upstream-sqlx-patches/002-typed-float-null-bindings/README.md) (retired: upstream since SQLx 0.9.1)
+- 003 — [prefer the process-default rustls `CryptoProvider`](upstream-sqlx-patches/003-process-default-crypto-provider/README.md)
+  ([patch](upstream-sqlx-patches/003-process-default-crypto-provider/sqlx-core-process-default-crypto-provider.patch))
 
 ### tungstenite
 
@@ -296,3 +298,7 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
   ([issue](upstream-dimpl-patches/002-optional-use-srtp-offer/issue.md),
   [PR text](upstream-dimpl-patches/002-optional-use-srtp-offer/pr-description.md),
   [patch](upstream-dimpl-patches/002-optional-use-srtp-offer/dimpl-0.6.1-offer-srtp.patch))
+- 003 — [records it cannot use are dropped](upstream-dimpl-patches/003-record-handling/README.md)
+  ([issue](upstream-dimpl-patches/003-record-handling/issue.md),
+  [PR text](upstream-dimpl-patches/003-record-handling/pr-description.md),
+  [patch](upstream-dimpl-patches/003-record-handling/dimpl-0.6.1-record-handling.patch))

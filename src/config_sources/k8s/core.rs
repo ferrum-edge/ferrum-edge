@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -17,6 +17,7 @@ use crate::modes::mesh::config::{
 };
 
 use super::backend_ref::{EndpointSliceFindings, EndpointSliceGuard};
+use super::refusals::ObjectRefusal;
 use super::{
     K8sAccumulator, K8sObject, K8sServiceKey, K8sTranslateError, K8sTranslationOptions,
     RouteBackend, port_from_u64, string_field,
@@ -551,7 +552,39 @@ pub(super) fn collect(
     }
 }
 
-pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError> {
+/// The Pods a pass refuses because no workload identity can be derived for them,
+/// each with its error. One Pod can back several Services.
+#[derive(Default)]
+struct RefusedPods(BTreeMap<PodKey, K8sTranslateError>);
+
+impl RefusedPods {
+    fn record(&mut self, pod: PodKey, error: K8sTranslateError) {
+        self.0.entry(pod).or_insert(error);
+    }
+
+    /// The refusals by exact object, in the order of `objects`.
+    fn into_refusals(mut self, objects: &[&K8sObject]) -> Vec<ObjectRefusal> {
+        if self.0.is_empty() {
+            return Vec::new();
+        }
+        objects
+            .iter()
+            .filter(|object| object.kind == "Pod")
+            .filter_map(|object| {
+                let pod = PodKey::new(
+                    object.metadata.namespace.as_str(),
+                    object.metadata.name.as_str(),
+                )?;
+                let error = self.0.remove(&pod)?;
+                Some(ObjectRefusal::new(object, error))
+            })
+            .collect()
+    }
+}
+
+/// Publish the Pod-derived mesh inventory. Returns the Pods to refuse, every
+/// one of them, in which case the pass is discarded.
+pub(super) fn finalize(acc: &mut K8sAccumulator, objects: &[&K8sObject]) -> Vec<ObjectRefusal> {
     let replacement_nodes = node_waypoint_replacement_nodes(acc);
     acc.options
         .node_waypoint_inventory
@@ -589,6 +622,7 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
     }
 
     let mut service_backed_pod_keys = BTreeSet::new();
+    let mut refused_pods = RefusedPods::default();
 
     for key in service_keys {
         if acc.explicit_service_entries.contains(&key) {
@@ -610,7 +644,8 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
                     .map(Vec::as_slice)
                     .unwrap_or(&[]),
                 &mut refused,
-            )?;
+                &mut refused_pods,
+            );
             for auto in auto_workloads {
                 service_backed_pod_keys.insert(auto.pod_key);
                 workload_ref_strings.push(auto.workload.spiffe_id.as_str().to_string());
@@ -639,9 +674,50 @@ pub(super) fn finalize(acc: &mut K8sAccumulator) -> Result<(), K8sTranslateError
         }
     }
 
-    add_identity_only_workloads(acc, &service_backed_pod_keys)?;
+    add_identity_only_workloads(acc, &service_backed_pod_keys, &mut refused_pods);
+    refused_pods.into_refusals(objects)
+}
 
-    Ok(())
+/// Write a two-label ServiceEntry host that is a Service of another namespace
+/// (`payments.bank`) out as the Service's full name.
+///
+/// The short form looks like an external host such as `example.com`, and a data
+/// plane sees only the Services its own slice carries, so it could not tell the
+/// two apart. The Service inventory is complete here. Afterwards the host
+/// follows the rules for Service names: the mesh DNS proxy answers it only from
+/// the Service's namespace (`service_entry_dns_audience`). An entry in the mesh
+/// root namespace may answer for any name and keeps its hosts.
+pub(super) fn qualify_foreign_service_hosts(acc: &mut K8sAccumulator) {
+    let cluster_domain = acc.options.cluster_domain.trim().trim_matches('.');
+    let suffix = if cluster_domain.is_empty() {
+        ".svc".to_string()
+    } else {
+        format!(".svc.{}", cluster_domain.to_ascii_lowercase())
+    };
+    let mut entries = std::mem::take(&mut acc.mesh.service_entries);
+    for entry in &mut entries {
+        if entry.namespace == acc.mesh.istio_root_namespace {
+            continue;
+        }
+        let mut qualified = false;
+        for host in &mut entry.hosts {
+            let name = host.trim().trim_end_matches('.').to_ascii_lowercase();
+            let Some((service, namespace)) = name.split_once('.') else {
+                continue;
+            };
+            if namespace != entry.namespace && acc.service_exists(namespace, service) {
+                *host = format!("{name}{suffix}");
+                qualified = true;
+            }
+        }
+        if qualified {
+            let mut listed = HashSet::new();
+            entry
+                .hosts
+                .retain(|host| listed.insert(host.to_ascii_lowercase()));
+        }
+    }
+    acc.mesh.service_entries = entries;
 }
 
 /// Resolve every `ServiceEntry` carrying a `workload_selector` into concrete
@@ -1985,17 +2061,13 @@ fn embedded_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::new(a, b, c, d))
 }
 
-/// Alibaba Cloud's instance metadata service.
-const ALIBABA_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
-/// Azure's WireServer (instance configuration and health).
-const AZURE_WIRESERVER_IPV4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
-/// AWS's IPv6 instance metadata service.
-const AWS_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
-
 /// Addresses that are never a Service backend, whoever claims them: loopback
 /// reaches the gateway itself, link-local and the cloud metadata addresses
 /// reach node and instance services, and the rest are not unicast hosts.
 fn ip_is_never_a_backend(ip: IpAddr) -> bool {
+    if crate::config::is_cloud_metadata_host(&ip) {
+        return true;
+    }
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback()
@@ -2003,15 +2075,12 @@ fn ip_is_never_a_backend(ip: IpAddr) -> bool {
                 || ip.is_link_local()
                 || ip.is_multicast()
                 || ip.is_broadcast()
-                || ip == ALIBABA_METADATA_IPV4
-                || ip == AZURE_WIRESERVER_IPV4
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()
                 || ip.is_multicast()
-                || ip == AWS_METADATA_IPV6
         }
     }
 }
@@ -2278,13 +2347,15 @@ fn collect_node(acc: &mut K8sAccumulator, object: &K8sObject) {
 /// status reports that address, which no observed Pod of another namespace
 /// also reports (issue #6123). The workload carries the Pod's own spelling of
 /// each address, de-duplicated by IP. Every other address is dropped and
-/// counted in `refused`; an endpoint left with no address attaches nothing.
+/// counted in `refused`; an endpoint left with no address attaches nothing. A
+/// Pod without a valid identity is recorded in `refused_pods`.
 fn auto_workloads_for_service(
     acc: &K8sAccumulator,
     service_key: &K8sServiceKey,
     endpoint_slice_indices: &[usize],
     refused: &mut RefusedWorkloadAddresses,
-) -> Result<Vec<CoreAutoWorkload>, K8sTranslateError> {
+    refused_pods: &mut RefusedPods,
+) -> Vec<CoreAutoWorkload> {
     let mut endpoints_by_pod = BTreeMap::new();
     let mut seen_endpoint_addresses: BTreeMap<PodKey, HashSet<IpAddr>> = BTreeMap::new();
     for &slice_index in endpoint_slice_indices {
@@ -2360,12 +2431,12 @@ fn auto_workloads_for_service(
         if !pod.ready || pod.node_waypoint_proxy {
             continue;
         }
-        workloads.push(CoreAutoWorkload {
-            pod_key,
-            workload: workload_from_pod(acc, service_key, pod, &endpoint)?,
-        });
+        match workload_from_pod(acc, service_key, pod, &endpoint) {
+            Ok(workload) => workloads.push(CoreAutoWorkload { pod_key, workload }),
+            Err(error) => refused_pods.record(pod_key, error),
+        }
     }
-    Ok(workloads)
+    workloads
 }
 
 /// Why mesh workload derivation refused to attach an EndpointSlice address to
@@ -2472,7 +2543,8 @@ fn attachable_workload_address<'pod>(
 fn add_identity_only_workloads(
     acc: &mut K8sAccumulator,
     service_backed_pod_keys: &BTreeSet<PodKey>,
-) -> Result<(), K8sTranslateError> {
+    refused_pods: &mut RefusedPods,
+) {
     let mut pod_keys: Vec<PodKey> = acc.core.pods.keys().cloned().collect();
     pod_keys.sort();
     for pod_key in pod_keys {
@@ -2485,11 +2557,11 @@ fn add_identity_only_workloads(
         if !pod.ready || pod.uid.is_empty() || pod.node_waypoint_proxy {
             continue;
         }
-        acc.mesh
-            .workloads
-            .push(identity_only_workload_from_pod(acc, pod)?);
+        match identity_only_workload_from_pod(acc, pod) {
+            Ok(workload) => acc.mesh.workloads.push(workload),
+            Err(error) => refused_pods.record(pod_key, error),
+        }
     }
-    Ok(())
 }
 
 fn workload_from_pod(

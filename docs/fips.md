@@ -294,6 +294,16 @@ reload, which rebuilds through the same constructor.
   (ECDH over Curve25519 is not an approved SP 800-56A scheme). An explicitly
   configured non-approved suite or group is rejected with a bounded diagnostic
   naming it — never silently dropped from the list.
+- The `X25519MLKEM768` post-quantum hybrid is opt-in for the TLS policy, whose
+  FIPS defaults are `secp256r1` and `secp384r1`. Select it with
+  `FERRUM_TLS_KEY_EXCHANGE_GROUPS`, for example `X25519MLKEM768,secp256r1` (this
+  build has no `X25519` group to pair it with). **`enforce` accepting the hybrid
+  is not evidence that a certificate covers ML-KEM.** rustls reports the group as
+  approved whenever the linked module runs in FIPS mode, and its source notes
+  that ML-KEM in the AWS-LC FIPS 3.0 module was still pending validation when
+  that rule was written. Before you enable it, check that the security policy of
+  the certificate you rely on lists ML-KEM-768 and allows the hybrid
+  construction. If it does not, keep the defaults.
 - The base provider (`fips::base_crypto_provider`, also the process default)
   offers the module's approved groups in a pinned order: `secp256r1`,
   `secp384r1`, then the `X25519MLKEM768` hybrid. rustls 0.23.48 made the
@@ -302,7 +312,13 @@ reload, which rebuilds through the same constructor.
   key share a FIPS ClientHello leads with. The order no longer depends on
   optional features either: before the pin, building with `secrets-aws` (or
   `cloud-secrets`) enabled rustls's `prefer-post-quantum` through the AWS SDK
-  and put the hybrid first in that combination only.
+  and put the hybrid first in that combination only. PostgreSQL and MySQL TLS
+  use this process default, and a `fips` build refuses the connection if the
+  installed default is not a FIPS provider. The MongoDB driver never reads the
+  process default: with FIPS mode off its TLS still runs in the AWS-LC FIPS
+  module, but in rustls's own group order, and `FERRUM_FIPS_MODE=enforce`
+  refuses MongoDB config stores altogether
+  ([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 - Peer certificate verification cannot be disabled on any surface; see
   §"Peer verification" below for the complete list.
 
@@ -394,7 +410,7 @@ walks through, so all of the following are refused:
 | Injector admission webhook | `FERRUM_INJECTOR_ALLOW_PLAINTEXT=true` |
 | Mesh stream egress | `FERRUM_MESH_EGRESS_STREAM_ALLOW_PLAINTEXT=true` |
 | Mesh identity | `FERRUM_MESH_ALLOW_NO_CA`, `FERRUM_MESH_ALLOW_STATIC_ID`, `FERRUM_MESH_CA_BOOTSTRAP_DEV` |
-| Config database | MongoDB config stores are refused in their entirety. For PostgreSQL and MySQL, an explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` is refused — none of them authenticate the server certificate chain — leaving `verify-ca` and `verify-full` as the only admitted values. When `FERRUM_DB_TLS_MODE` is unset, each of `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS`, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca`/`verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA`/`VERIFY_IDENTITY` for MySQL); absent or weaker URL parameters are refused |
+| Config database | MongoDB config stores are refused in their entirety. For PostgreSQL and MySQL, an explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` is refused — none of them authenticate the server certificate chain — leaving `verify-ca` and `verify-full` as the only admitted values. When `FERRUM_DB_TLS_MODE` is unset, each of `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS`, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca`/`verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA`/`VERIFY_IDENTITY` for MySQL); absent or weaker URL parameters are refused. How the gateway authenticates *itself* to that database is a separate rule: see [SQL config stores](#sql-config-stores-client-certificate-no-password) |
 | Backend, per upstream/proxy | `backend_tls_verify_server_cert: false` (this also covers the mesh `DestinationRule.trafficPolicy.tls.insecureSkipVerify` override, which is projected onto it before admission) |
 | `spec_expose` | `tls_no_verify: true` |
 | `load_testing` | `gateway_tls_no_verify` — refused when `gateway_tls` is on and it is not explicitly `false`, because it **defaults open** |
@@ -535,6 +551,9 @@ the entry and discloses nothing.
   (`FERRUM_DTLS_CERT_PATH` / `FERRUM_DTLS_KEY_PATH`), a `backend_scheme: dtls`
   stream proxy, and a `udp_logging` sink with `dtls: true`. See
   §"DTLS: why the whole transport is refused".
+- **Password login to a PostgreSQL or MySQL config store**, wherever the
+  password comes from, and any such store without a client certificate. See
+  [SQL config stores](#sql-config-stores-client-certificate-no-password).
 
 Every diagnostic is bounded — at most 8 offending entries are named, followed by
 a count — and carries no secret, key material, path, or free-form
@@ -651,7 +670,8 @@ than being allowed to run outside the boundary:
 
 | Capability | Why | Alternative |
 |---|---|---|
-| MongoDB config database | the driver performs authentication and protocol cryptography through independent HMAC, PBKDF2, SHA-1, SHA-2, and MD5 implementations; its AWS-LC rustls feature routes only TLS | PostgreSQL, MySQL, SQLite, or file mode |
+| MongoDB config database | the driver performs authentication and protocol cryptography through independent HMAC, PBKDF2, SHA-1, SHA-2, and MD5 implementations; its AWS-LC rustls feature routes only TLS | PostgreSQL or MySQL with a client certificate, SQLite, or file mode |
+| Password login to a PostgreSQL or MySQL config database | the SQLx drivers compute SCRAM-SHA-256, MD5, `mysql_native_password`, `caching_sha2_password`, and the MySQL RSA exchange with their own HMAC, SHA-1, SHA-2, MD5, and RSA implementations | a client certificate and no password (see [SQL config stores](#sql-config-stores-client-certificate-no-password)) |
 | `kafka_logging` | librdkafka performs TLS through OpenSSL, which Ferrum cannot route onto the module | `tcp_logging`, `ws_logging`, `http_logging` (all rustls-based) |
 | **DTLS** (frontend listener, `backend_scheme: dtls`, `udp_logging` `dtls: true`) | the vendored `dimpl` stack draws its handshake and record randomness from the `rand` crate, not the module DRBG | a TLS-terminating listener or a rustls-based sink |
 | `soap_ws_security` `rsa-sha1` / `sha1` | SHA-1 is disallowed for signatures (SP 800-131A Rev. 2) | `rsa-sha256` / `sha256` |
@@ -662,6 +682,69 @@ than being allowed to run outside the boundary:
 | Stapled OCSP responses signed with `sha1WithRSAEncryption` or Ed25519, and responses carrying a non-approved responder certificate key | SHA-1 is disallowed for signature verification (SP 800-131A Rev. 2); Ed25519 is not routed through the selected module; an embedded responder certificate bypasses the PEM bundle key gate | a response signed with SHA-2 RSA (PKCS#1 or PSS) or ECDSA P-256/P-384, carrying only approved responder certificates |
 | A gated peer-verification opt-out | an unauthenticated peer defeats the approved key exchange | pin the peer's CA (see the table in §"What FIPS mode enforces") |
 | **External secret providers** (`_VAULT`, `_AWS`, `_AZURE`, `_GCP`, and `vault://`, `aws://`, `azure://`, or `gcp://` TLS-material sources) | their SDKs resolve secrets over their own TLS stacks, which are not built from Ferrum's provider seam and are not selected by the `crypto-ring` / `fips` feature pair | a local file or direct value backed by an operator-validated delivery mechanism (mounted secret, init container, KMS-backed volume) |
+
+### SQL config stores: client certificate, no password
+
+The PostgreSQL and MySQL drivers compute password authentication themselves,
+outside the module, and offer no way to route it. TLS client authentication does
+run in the module. So with `FERRUM_FIPS_MODE=enforce`, each of `FERRUM_DB_URL`,
+every `FERRUM_DB_FAILOVER_URLS` entry, and `FERRUM_DB_READ_REPLICA_URL` must meet
+all of the following, or startup and `ferrum-edge validate` refuse it:
+
+| Requirement | How it is met |
+|---|---|
+| The server is verified | `verify-ca` or `verify-full`, as described in [What FIPS mode enforces](#what-fips-mode-enforces) |
+| The gateway has a client certificate and key | `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH` (or their `_SOURCE` forms), or in the URL `sslcert` and `sslkey` (PostgreSQL) or `ssl-cert` and `ssl-key` (MySQL). `PGSSLCERT` and `PGSSLKEY` do not count |
+| No password from any source the driver reads | PostgreSQL: the URL (`user:password@` or `?password=`), `PGPASSWORD`, and a matching line in the password file (`PGPASSFILE`, or `.pgpass` in the home directory). MySQL: the URL (`user:password@`) |
+| `FERRUM_DB_TYPE` matches the URL | exactly `postgres` for a `postgres://` or `postgresql://` URL, exactly `mysql` for a `mysql://` or `mariadb://` URL |
+
+The error names the setting and the password source, never a value. Ferrum also
+stops the PostgreSQL driver from reading `PGPASSWORD` or the password file again
+later, so a password file that appears after startup is not used.
+
+SQLite has no login, and MongoDB stays refused. Nothing changes when FIPS mode
+is `off`.
+
+**PostgreSQL server setup.** Let the server ask for the certificate only:
+
+```sql
+CREATE ROLE ferrum LOGIN;              -- no PASSWORD clause
+ALTER ROLE ferrum PASSWORD NULL;       -- for an existing role
+```
+
+```text
+# pg_hba.conf, above any broader rule that would match this role
+hostssl  ferrum  ferrum  10.0.0.0/8  cert
+```
+
+Set `ssl = on` and point `ssl_ca_file` at the CA that signed the client
+certificate. With `cert`, the common name of the certificate must equal the
+database user name; use a `map=` entry in `pg_ident.conf` if it does not.
+
+**MySQL server setup.** MySQL has no certificate-only login. It checks the
+password first and the certificate second, so the account needs an empty
+password *and* a certificate requirement:
+
+```sql
+CREATE USER 'ferrum'@'10.%' IDENTIFIED WITH caching_sha2_password BY ''
+  REQUIRE SUBJECT '/CN=ferrum-edge' AND ISSUER '/CN=Database Client CA';
+```
+
+An empty password means that the `REQUIRE` clause is the only thing protecting
+the account. Never create it without one, and do not remove the clause later.
+`REQUIRE X509` accepts *any* valid certificate from a CA that the server trusts
+(`ssl_ca`), so use it only when that CA issues certificates to nobody else;
+otherwise name the subject and the issuer as above. Limit the host part as well.
+A server with the `validate_password` component refuses an account with an empty
+password (`ERROR 1819`) until the policy allows it.
+
+**What the gateway cannot check.** The server chooses the authentication method.
+If `pg_hba.conf` answers the gateway with `scram-sha-256` or `md5` instead of
+`cert`, the driver computes that exchange over an empty password, outside the
+module. PostgreSQL does not store empty passwords, so the login fails and the
+store cannot be used, but the computation has happened. Keep the `cert` rule
+above any password rule for this role, on every failover and replica server too.
+MySQL has no such case: without a password the driver computes no digest.
 
 ### DTLS: why the whole transport is refused
 

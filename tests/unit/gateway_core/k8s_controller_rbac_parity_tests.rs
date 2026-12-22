@@ -13,7 +13,8 @@
 //! Static `include_str!` / const inspection only — no Kubernetes runtime.
 
 use ferrum_edge::k8s_controller::watcher::{
-    GATEWAY_API_CRDS, ISTIO_CORE_RESOURCES, K8S_NAMESPACE_RESOURCES,
+    GATEWAY_API_CRDS, ISTIO_CORE_RESOURCES, ISTIO_CRDS, ISTIO_GATEWAY_CRD, K8S_NAMESPACE_RESOURCES,
+    WatcherSelection,
 };
 
 const CONTROL_PLANE_RBAC: &str =
@@ -70,13 +71,63 @@ fn watch_rule_grants_in(rbac: &str, group: &str, plural: &str) -> bool {
     })
 }
 
-#[test]
-fn every_istio_core_watch_is_granted_by_the_istio_rbac_toggle() {
-    let istio_rbac = CONTROL_PLANE_RBAC
+fn istio_rbac() -> &'static str {
+    CONTROL_PLANE_RBAC
         .split_once("{{- if .Values.controlPlane.rbac.istio }}")
         .and_then(|(_, remainder)| remainder.split_once("{{- end }}"))
         .map(|(block, _)| block)
-        .expect("control-plane RBAC must contain a bounded Istio block");
+        .expect("control-plane RBAC must contain a bounded Istio block")
+}
+
+/// The Istio watches include the Istio `Gateway`, which is only read: it has no
+/// place in `ISTIO_CRDS`, whose kinds are translated and given a status.
+#[test]
+fn every_watched_istio_crd_is_granted_by_the_istio_rbac_toggle() {
+    let watched = |watch_istio: bool| {
+        WatcherSelection {
+            watch_istio,
+            watch_gateway_api: !watch_istio,
+            watch_core: false,
+            watch_gateway_api_data_plane_service: false,
+            watch_node_locality: false,
+            watch_mesh_config: false,
+        }
+        .crd_specs()
+    };
+    let istio = watched(true);
+    assert_eq!(istio.len(), ISTIO_CRDS.len() + 1);
+    for crd in &istio {
+        assert!(
+            watch_rule_grants_in(istio_rbac(), crd.group, crd.plural),
+            "the Istio RBAC toggle must grant list/watch on {} ({}) or its watcher 403-loops",
+            crd.plural,
+            crd.group
+        );
+    }
+
+    let is_istio_gateway = |group: &str, plural: &str| {
+        group == ISTIO_GATEWAY_CRD.group && plural == ISTIO_GATEWAY_CRD.plural
+    };
+    assert!(
+        istio
+            .iter()
+            .any(|crd| is_istio_gateway(crd.group, crd.plural))
+    );
+    assert!(
+        !watched(false)
+            .iter()
+            .any(|crd| is_istio_gateway(crd.group, crd.plural)),
+        "the Istio Gateway is watched with the Istio CRDs only"
+    );
+    assert!(
+        !rule_grants(ISTIO_GATEWAY_CRD.group, "gateways/status"),
+        "no status is written to an Istio Gateway, so none may be granted"
+    );
+}
+
+#[test]
+fn every_istio_core_watch_is_granted_by_the_istio_rbac_toggle() {
+    let istio_rbac = istio_rbac();
 
     for resource in ISTIO_CORE_RESOURCES {
         assert!(

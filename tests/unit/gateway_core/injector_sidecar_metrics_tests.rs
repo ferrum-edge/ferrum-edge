@@ -5,7 +5,8 @@
 //! opens it to the listed sources only: the listener binds the pod address,
 //! admits those sources plus loopback (the exec health probe), grants them the
 //! metrics tier, declares a named port for a PodMonitor, and is left out of
-//! iptables inbound capture so the scrape is not redirected into mesh mTLS.
+//! iptables inbound capture so the scrape is not redirected into mesh mTLS,
+//! only in the address families the listed sources use.
 //! The pod is labeled with the injector's owner so a PodMonitor selects only
 //! the pods its own release opened.
 
@@ -24,6 +25,10 @@ const KEYS: &[&str] = &[
     "FERRUM_INJECTOR_ALLOW_PLAINTEXT",
     "FERRUM_INJECTOR_SIDECAR_IMAGE",
     "FERRUM_MESH_CAPTURE_MODE",
+    "FERRUM_MESH_CAPTURE_INCLUDE_CIDRS",
+    "FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS",
+    "FERRUM_MESH_IP6TABLES_ENABLED",
+    "FERRUM_MESH_CAPTURE_UDP_ENABLED",
     "FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS",
     "FERRUM_INJECTOR_SIDECAR_METRICS_OWNER",
 ];
@@ -345,8 +350,7 @@ fn an_ipv6_source_binds_the_ipv6_wildcard_and_admits_both_loopbacks() {
     let ops = admit(&config);
     let sidecar = sidecar(&ops);
     assert_eq!(env_value(sidecar, "FERRUM_ADMIN_BIND_ADDRESS"), Some("::"));
-    // With `net.ipv6.bindv6only=1` the `::` wildcard refuses 127.0.0.1, so the
-    // probes dial the IPv6 loopback, which `::` always serves.
+    // The probes dial the IPv6 loopback, which the `::` wildcard always serves.
     assert_eq!(probe_hosts(sidecar), ["::1", "::1"]);
     assert_eq!(
         env_value(sidecar, "FERRUM_ADMIN_ALLOWED_CIDRS"),
@@ -382,6 +386,79 @@ fn an_ipv4_mapped_range_keeps_the_ipv4_listener() {
         Some("127.0.0.1/32,::ffff:10.42.0.0/112")
     );
     assert_eq!(probe_hosts(sidecar), ["127.0.0.1", "127.0.0.1"]);
+}
+
+/// Whether `binary` leaves TCP 9000 out of inbound capture. The family's
+/// catch-all redirect must be present, so `false` means "still captured". An
+/// uncaptured port is reserved for the proxy UID, and only then.
+fn admin_port_excluded(script: &str, binary: &str) -> bool {
+    let rule = |rule: &str| {
+        script.find(&format!(
+            "{binary} -t nat -w 5 -A FERRUM_MESH_INBOUND -p tcp {rule}"
+        ))
+    };
+    let redirect = rule("-j REDIRECT --to-ports 15006")
+        .unwrap_or_else(|| panic!("{binary} must capture inbound TCP:\n{script}"));
+    let exclusion = rule("--dport 9000 -j RETURN");
+    assert_eq!(
+        script.contains(&format!(
+            "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 9000 \
+             -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+        )),
+        exclusion.is_some(),
+        "{binary}: the owner rule must follow the exclusion:\n{script}"
+    );
+    match exclusion {
+        Some(exclusion) => {
+            assert!(
+                exclusion < redirect,
+                "{binary}: a RETURN after the redirect never matches:\n{script}"
+            );
+            true
+        }
+        None => false,
+    }
+}
+
+#[test]
+fn the_admin_port_leaves_inbound_capture_only_in_the_families_the_scrape_uses() {
+    // (allowed CIDRs, admin bind, excluded from iptables, from ip6tables)
+    for (cidrs, bind, ipv4, ipv6) in [
+        (None, None, false, false),
+        // The listener binds `0.0.0.0` and owns no IPv6 socket on the port.
+        (Some("10.42.0.0/16"), Some("0.0.0.0"), true, false),
+        (Some("::ffff:10.42.0.0/112"), Some("0.0.0.0"), true, false),
+        (Some("fd00:42::/64"), Some("::"), false, true),
+        (Some("10.42.0.0/16,fd00:42::/64"), Some("::"), true, true),
+        (Some("fd00:42::/64,10.42.0.0/16"), Some("::"), true, true),
+    ] {
+        let mut vars = vec![
+            ("FERRUM_MESH_CAPTURE_MODE", "iptables"),
+            ("FERRUM_MESH_CAPTURE_UDP_ENABLED", "true"),
+        ];
+        if let Some(cidrs) = cidrs {
+            vars.push(("FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS", cidrs));
+        }
+        let ops = admit(&parse(&vars).expect("config"));
+        assert_eq!(
+            env_value(sidecar(&ops), "FERRUM_ADMIN_BIND_ADDRESS"),
+            bind,
+            "{cidrs:?}"
+        );
+        let script = init_script(&ops);
+        assert_eq!(
+            (
+                admin_port_excluded(script, "iptables"),
+                admin_port_excluded(script, "ip6tables")
+            ),
+            (ipv4, ipv6),
+            "{cidrs:?}:\n{script}"
+        );
+        assert!(
+            !script.contains("-p udp --dport 9000 -j RETURN"),
+            "the admin listener is TCP-only ({cidrs:?}):\n{script}"
+        );
+    }
 }
 
 #[test]

@@ -135,6 +135,9 @@ mod mesh_k8s_pod_discovery_tests;
 #[path = "mesh_k8s_pod_discovery/host_udp_capture_tests.rs"]
 mod mesh_k8s_pod_discovery_tests_host_udp_capture;
 mod mesh_l4_weighted_routing_tests;
+// Runs on the shard of the module whose name it starts with.
+#[path = "mesh_l4_weighted_routing/stream_listener_scope_tests.rs"]
+mod mesh_l4_weighted_routing_tests_stream_listener_scope;
 mod mesh_l7_routing_tests;
 mod mesh_local_reload_observability_tests;
 mod mesh_mtls_pool_width_tests;
@@ -161,6 +164,11 @@ mod mesh_topology_hbone_tests;
 mod mesh_unix_h2c_websocket_tests;
 mod mesh_waypoint_request_auth_tests;
 mod mesh_xds_stream_lifecycle_tests;
+// The name keeps this module on the CI shard that already runs the ADS stream
+// tests: shard filters match a module-name prefix. The file sits in a
+// subdirectory because every file directly in this one needs its own shard entry.
+#[path = "mesh_xds_stream_lifecycle/per_stream_capabilities_tests.rs"]
+mod mesh_xds_stream_lifecycle_tests_per_stream_capabilities;
 mod node_agent_topology_metrics_tests;
 mod policy_path_canonicalization_tests;
 mod port_aware_route_traffic_tests;
@@ -175,6 +183,9 @@ mod tcp_fast_path_l4_plugins_tests;
 mod tcp_frontend_tls_order_tests;
 mod transformer_runtime_overlay_generation_tests;
 mod udp_fault_injection_tests;
+// The name starts with the module above, so the same CI shard selects it.
+#[path = "udp_fault_injection/listener_warning_tests.rs"]
+mod udp_fault_injection_tests_listener_warnings;
 mod udp_hook_concurrency_tests;
 mod udp_placement_migration_tests;
 mod upstream_name_uniqueness_tests;

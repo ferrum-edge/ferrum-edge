@@ -7,6 +7,11 @@ pub struct ControllerMetrics {
     pub reconciliations: AtomicU64,
     pub full_syncs: AtomicU64,
     pub errors: AtomicU64,
+    /// Reconciles whose snapshot produced no translation to publish: the
+    /// translation reached its pass limit or did not finish. The last published
+    /// configuration keeps serving, so a rising count means cluster changes are
+    /// not being applied. Each one also counts in [`Self::errors`].
+    pub translations_abandoned: AtomicU64,
     pub last_reconcile_duration_ms: AtomicU64,
     /// Rotating Gateway API status-plan cursor (#2397).
     ///
@@ -142,6 +147,7 @@ impl ControllerMetrics {
             reconciliations: AtomicU64::new(0),
             full_syncs: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            translations_abandoned: AtomicU64::new(0),
             last_reconcile_duration_ms: AtomicU64::new(0),
             gateway_api_status_plan_cursor: AtomicU64::new(0),
             gateway_api_status_window_failed_batches: AtomicU64::new(0),
@@ -172,6 +178,7 @@ impl ControllerMetrics {
             reconciliations: self.reconciliations.load(Ordering::Relaxed),
             full_syncs: self.full_syncs.load(Ordering::Relaxed),
             errors: self.errors.load(Ordering::Relaxed),
+            translations_abandoned: self.translations_abandoned.load(Ordering::Relaxed),
             last_reconcile_duration_ms: self.last_reconcile_duration_ms.load(Ordering::Relaxed),
             watch_idle_relists: self.watch_idle_relists.load(Ordering::Relaxed),
             watch_evidence_refresh_relists: self
@@ -204,6 +211,7 @@ pub struct MetricsSnapshot {
     pub reconciliations: u64,
     pub full_syncs: u64,
     pub errors: u64,
+    pub translations_abandoned: u64,
     pub last_reconcile_duration_ms: u64,
     pub watch_idle_relists: u64,
     pub watch_evidence_refresh_relists: u64,

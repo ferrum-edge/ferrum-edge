@@ -432,7 +432,7 @@ pub async fn run(
     if let (Some(cert_path), Some(key_path)) =
         (&env_config.dtls_cert_path, &env_config.dtls_key_path)
     {
-        startup_security::validate_dtls_material(&env_config)?;
+        startup_security::validate_dtls_material(&env_config, &tls_policy)?;
         proxy_state
             .stream_listener_manager
             .set_frontend_dtls_cert_key(
@@ -1040,7 +1040,13 @@ pub async fn run(
 
     // Start stream proxy listeners (TCP/UDP). In DP mode bind failures are non-fatal:
     // the DP doesn't control its own config (it comes from CP), so a port
-    // conflict shouldn't prevent the DP from starting.
+    // conflict shouldn't prevent the DP from starting. A listener opened only
+    // for a VirtualService L4 route does not decide readiness either: the route
+    // names its own port, and the other routes this gateway serves must stay
+    // reachable when that port cannot be opened.
+    proxy_state.stream_listener_manager.set_readiness_scope(
+        crate::proxy::stream_listener::StreamListenerReadinessScope::ExceptVirtualServiceL4,
+    );
     let failures = proxy_state.stream_listener_manager.reconcile().await;
     for (proxy_id, port, _error) in &failures {
         error!(

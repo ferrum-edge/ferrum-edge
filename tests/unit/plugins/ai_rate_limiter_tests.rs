@@ -7932,7 +7932,8 @@ async fn a_never_ending_stream_forwards_incrementally_without_retaining_the_body
     // 4 MiB of keep-alive comments and content deltas, never terminated.
     let chunk = sse_frame(json!({"choices": [{"delta": {"content": "x".repeat(512)}}]}));
     let mut forwarded_total = 0usize;
-    for _ in 0..(4 * 1024 * 1024 / chunk.len()) {
+    let events = 4 * 1024 * 1024 / chunk.len();
+    for _ in 0..events {
         match inspector.on_chunk(&Bytes::copy_from_slice(&chunk)).await {
             ResponseStreamAction::Forward(bytes) => {
                 assert_eq!(
@@ -7951,10 +7952,12 @@ async fn a_never_ending_stream_forwards_incrementally_without_retaining_the_body
     plugin
         .on_response_stream_terminated(&mut ctx, 200, &BodyOutcome::client_disconnect(0))
         .await;
+    // The reservation is the prompt estimate plus the 400-token cap. Each event
+    // delivers 512 ASCII characters, 128 tokens at the estimate rate.
     assert_eq!(
         observed_usage(&plugin).await,
-        reserved,
-        "a never-ending stream resolves through the unmetered policy exactly once"
+        reserved - 400 + events as u64 * 128,
+        "a never-ending stream is charged once, for the output it delivered"
     );
 }
 
@@ -8827,6 +8830,363 @@ async fn content_coded_streams_are_declined_and_resolved_by_the_unmetered_policy
         reserved,
         "the declined stream resolves through on_unmetered_response, fail-closed by default"
     );
+}
+
+// ─── Record streams, array streams, and output no usage report covers ────
+
+fn metering_limiter(count_mode: &str, on_unmetered_response: &str) -> Arc<AiRateLimiter> {
+    Arc::new(
+        AiRateLimiter::new(
+            &json!({
+                "token_limit": 1_000_000,
+                "window_seconds": 60,
+                "limit_by": "ip",
+                "count_mode": count_mode,
+                "expose_headers": true,
+                "on_unmetered_response": on_unmetered_response
+            }),
+            PluginHttpClient::default(),
+        )
+        .unwrap(),
+    )
+}
+
+/// An AI request without an output cap, so `completion_tokens` mode reserves
+/// nothing for it.
+fn uncapped_ai_request_ctx(prompt: &str) -> RequestContext {
+    let mut ctx = ai_request_ctx(0, prompt);
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({
+            "model": "gpt-4o-mini",
+            "messages": [{"role": "user", "content": prompt}],
+            "stream": true
+        })
+        .to_string(),
+    );
+    ctx
+}
+
+fn content_type_headers(content_type: &str) -> HashMap<String, String> {
+    HashMap::from([("content-type".to_string(), content_type.to_string())])
+}
+
+/// Run one response from its headers on, streamed or buffered as the limiter
+/// itself asks for its media type, and return the charge.
+async fn charge_for_response(
+    plugin: &Arc<AiRateLimiter>,
+    ctx: &mut RequestContext,
+    content_type: &str,
+    body: &[u8],
+) -> u64 {
+    let mut headers = content_type_headers(content_type);
+    ferrum_edge::_test_support::stamp_original_response_metadata_for_test(ctx, 200, &headers);
+    assert_continue(plugin.after_proxy(ctx, 200, &mut headers).await);
+    if plugin.should_buffer_response_body_for_content_type(ctx, Some(content_type), 200, &headers) {
+        assert_continue(plugin.on_response_body(ctx, 200, &mut headers, body).await);
+    } else {
+        let (forwarded, inspected) = drive_stream(
+            plugin,
+            ctx,
+            200,
+            content_type,
+            &body.chunks(7).collect::<Vec<_>>(),
+            BodyOutcome::success(body.len() as u64),
+        )
+        .await;
+        assert!(inspected, "{content_type}");
+        assert_eq!(forwarded, body, "{content_type}");
+    }
+    observed_usage(plugin).await
+}
+
+#[tokio::test]
+async fn every_gemini_response_form_is_charged_the_same() {
+    let frames = [
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "hel"}]}}],
+            "usageMetadata": {"promptTokenCount": 3000, "totalTokenCount": 3000}
+        }),
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "lo"}]}, "finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 3000, "candidatesTokenCount": 1500,
+                "thoughtsTokenCount": 500, "totalTokenCount": 5000
+            }
+        }),
+    ];
+    let forms = [
+        ("generateContent", "application/json", frames[1].to_string()),
+        (
+            "streamGenerateContent",
+            "application/json; charset=UTF-8",
+            serde_json::to_string_pretty(&frames).unwrap(),
+        ),
+        (
+            "streamGenerateContent?alt=sse",
+            "text/event-stream",
+            format!("data: {}\r\n\r\ndata: {}\r\n\r\n", frames[0], frames[1]),
+        ),
+    ];
+    for (count_mode, expected) in [
+        ("prompt_tokens", 3000),
+        ("completion_tokens", 2000),
+        ("total_tokens", 5000),
+    ] {
+        for (form, content_type, body) in &forms {
+            let plugin = metering_limiter(count_mode, "reject");
+            let mut ctx = ai_request_ctx(400, "gemini prompt");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            assert_eq!(
+                charge_for_response(&plugin, &mut ctx, content_type, body.as_bytes()).await,
+                expected,
+                "{form} in {count_mode}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn json_record_streams_are_charged_from_their_terminal_usage() {
+    let ollama = format!(
+        "{}\n{}\n",
+        json!({"message": {"role": "assistant", "content": "hello"}, "done": false}),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true,
+            "prompt_eval_count": 3000, "eval_count": 2000}),
+    );
+    let cohere = format!(
+        "{}\n{}\n",
+        json!({"event_type": "text-generation", "text": "hello"}),
+        json!({"event_type": "stream-end", "response": {"text": "hello", "meta":
+            {"tokens": {"input_tokens": 3000, "output_tokens": 2000}}}}),
+    );
+    for (content_type, body) in [
+        ("application/x-ndjson", &ollama),
+        ("application/stream+json", &cohere),
+    ] {
+        for (count_mode, expected) in [
+            ("prompt_tokens", 3000),
+            ("completion_tokens", 2000),
+            ("total_tokens", 5000),
+        ] {
+            let plugin = metering_limiter(count_mode, "reject");
+            let mut ctx = ai_request_ctx(400, "record stream");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let headers = content_type_headers(content_type);
+            assert!(!plugin.should_buffer_response_body_for_content_type(
+                &ctx,
+                Some(content_type),
+                200,
+                &headers
+            ));
+            assert_eq!(
+                charge_for_response(&plugin, &mut ctx, content_type, body.as_bytes()).await,
+                expected,
+                "streamed {content_type} in {count_mode}"
+            );
+
+            // Another plugin can still collect the body, and a server can label
+            // its records as plain JSON.
+            for collected_type in [content_type, "application/json"] {
+                let plugin = metering_limiter(count_mode, "reject");
+                let mut ctx = ai_request_ctx(400, "record stream");
+                assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+                assert_continue(
+                    plugin
+                        .on_response_body(
+                            &mut ctx,
+                            200,
+                            &mut content_type_headers(collected_type),
+                            body.as_bytes(),
+                        )
+                        .await,
+                );
+                assert_eq!(
+                    observed_usage(&plugin).await,
+                    expected,
+                    "collected {collected_type} in {count_mode}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_buffered_ollama_response_is_charged_from_its_root_counters() {
+    let plugin = metering_limiter("total_tokens", "reject");
+    let mut ctx = ai_request_ctx(400, "ollama");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let body = json!({"model": "llama-test", "response": "hello", "done": true,
+        "prompt_eval_count": 3000, "eval_count": 2000})
+    .to_string();
+    assert_eq!(
+        charge_for_response(&plugin, &mut ctx, "application/json", body.as_bytes()).await,
+        5000
+    );
+}
+
+/// 400 ASCII characters of output, 100 tokens at the estimate rate.
+fn stream_without_usage() -> Vec<u8> {
+    let mut body = sse_frame(json!({"choices": [{"delta": {"content": "x".repeat(300)}}]}));
+    body.extend(sse_frame(json!({"choices": [{"delta": {"tool_calls": [
+        {"function": {"name": "lookup", "arguments": "y".repeat(100)}}]}}]})));
+    body
+}
+
+#[tokio::test]
+async fn a_stream_without_usage_is_charged_for_the_output_it_delivered() {
+    let mut finished = stream_without_usage();
+    finished.extend_from_slice(b"data: [DONE]\n\n");
+    let abandoned = stream_without_usage();
+    for (case, body, outcome) in [
+        (
+            "finished without usage",
+            finished.as_slice(),
+            BodyOutcome::success(finished.len() as u64),
+        ),
+        (
+            "left by the client",
+            abandoned.as_slice(),
+            BodyOutcome::client_disconnect(abandoned.len() as u64),
+        ),
+    ] {
+        for (count_mode, reserves_prompt) in [("completion_tokens", false), ("total_tokens", true)]
+        {
+            let plugin = metering_limiter(count_mode, "charge_estimate");
+            let mut ctx = uncapped_ai_request_ctx("a prompt that is not empty");
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let reserved = instance_reserved(&plugin, &ctx);
+            assert_eq!(reserved > 0, reserves_prompt, "{case} in {count_mode}");
+            assert_continue(plugin.after_proxy(&mut ctx, 200, &mut sse_headers()).await);
+            drive_stream(
+                &plugin,
+                &mut ctx,
+                200,
+                "text/event-stream",
+                &[body],
+                outcome.clone(),
+            )
+            .await;
+            assert_eq!(
+                observed_usage(&plugin).await,
+                reserved + 100,
+                "{case} in {count_mode}"
+            );
+            assert!(instance_released(&plugin, &ctx));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_delivered_output_estimate_only_raises_the_charge() {
+    // (policy, output cap, expected charge) in `completion_tokens` mode, for
+    // 100 tokens of delivered output.
+    for (policy, cap, expected) in [
+        ("charge_estimate", 400, 400),
+        ("charge_estimate", 10, 100),
+        ("reject", 400, 400),
+        ("reject", 10, 100),
+        ("warn", 400, 0),
+        ("warn", 10, 0),
+    ] {
+        let plugin = metering_limiter("completion_tokens", policy);
+        let mut ctx = ai_request_ctx(cap, "capped");
+        assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+        assert_eq!(instance_reserved(&plugin, &ctx), cap);
+        let body = stream_without_usage();
+        drive_stream(
+            &plugin,
+            &mut ctx,
+            200,
+            "text/event-stream",
+            &[&body],
+            BodyOutcome::success(body.len() as u64),
+        )
+        .await;
+        assert_eq!(
+            observed_usage(&plugin).await,
+            expected,
+            "{policy} with a cap of {cap}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn partial_usage_is_raised_to_cover_the_rest_of_the_output() {
+    // The prompt was reported, the output was not.
+    let plugin = metering_limiter("total_tokens", "charge_estimate");
+    let mut ctx = uncapped_ai_request_ctx("hi");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let mut body = sse_frame(json!({"type": "message_start", "message":
+        {"usage": {"input_tokens": 77, "output_tokens": 1}}}));
+    body.extend(sse_frame(json!({"type": "content_block_delta", "delta":
+        {"type": "text_delta", "text": "x".repeat(400)}})));
+    drive_stream(
+        &plugin,
+        &mut ctx,
+        200,
+        "text/event-stream",
+        &[&body],
+        BodyOutcome::client_disconnect(body.len() as u64),
+    )
+    .await;
+    assert_eq!(observed_usage(&plugin).await, 177);
+}
+
+#[tokio::test]
+async fn a_buffered_response_without_usage_is_charged_for_its_output() {
+    let body = json!({"choices": [{"message": {"content": "x".repeat(400)}}]}).to_string();
+
+    let plugin = metering_limiter("completion_tokens", "charge_estimate");
+    let mut ctx = uncapped_ai_request_ctx("hello");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    assert_eq!(instance_reserved(&plugin, &ctx), 0);
+    assert_eq!(
+        charge_for_response(&plugin, &mut ctx, "application/json", body.as_bytes()).await,
+        100
+    );
+
+    // `reject` can still withhold this response, so it does.
+    let plugin = metering_limiter("completion_tokens", "reject");
+    let mut ctx = uncapped_ai_request_ctx("hello");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+    let result = plugin
+        .on_response_body(&mut ctx, 200, &mut json_headers(), body.as_bytes())
+        .await;
+    assert_reject(result, Some(502));
+}
+
+#[tokio::test]
+async fn an_unreadable_model_stream_needs_a_reservation() {
+    for (encoding, capped, refused) in [
+        (Some("gzip"), false, true),
+        (Some("gzip"), true, false),
+        (Some("identity"), false, false),
+        (None, false, false),
+    ] {
+        for content_type in ["text/event-stream", "application/x-ndjson"] {
+            let plugin = metering_limiter("completion_tokens", "charge_estimate");
+            let mut ctx = if capped {
+                ai_request_ctx(400, "hello")
+            } else {
+                uncapped_ai_request_ctx("hello")
+            };
+            assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+            let mut headers = content_type_headers(content_type);
+            if let Some(encoding) = encoding {
+                headers.insert("content-encoding".to_string(), encoding.to_string());
+            }
+            ferrum_edge::_test_support::stamp_original_response_metadata_for_test(
+                &mut ctx, 200, &headers,
+            );
+            let result = plugin.after_proxy(&mut ctx, 200, &mut headers).await;
+            if refused {
+                assert_reject(result, Some(502));
+            } else {
+                assert_continue(result);
+            }
+        }
+    }
 }
 
 // ─── GHSA-pqjf-4jcj-34rp #2: multi-line SSE `data:` assembly ─────────────
@@ -9713,6 +10073,288 @@ async fn mislabelled_ai_bodies_are_buffered_and_reserved() {
         );
         assert!(instance_reserved(&plugin, &ctx) > 0, "{label:?} reserves");
     }
+}
+
+/// A request as the proxy stages it: the size of any body, and a text view only
+/// of one that is valid UTF-8.
+fn staged_post(label: Option<&str>, body: &[u8]) -> (RequestContext, HashMap<String, String>) {
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.metadata.insert(
+        "request_body_size_bytes".to_string(),
+        body.len().to_string(),
+    );
+    if let Ok(text) = std::str::from_utf8(body) {
+        ctx.metadata
+            .insert("request_body".to_string(), text.to_string());
+    }
+    let mut headers = HashMap::new();
+    if let Some(label) = label {
+        headers.insert("content-type".to_string(), label.to_string());
+    }
+    ctx.headers = headers.clone();
+    (ctx, headers)
+}
+
+/// Drive the request half: `before_proxy`, then the final request-body hook
+/// over the same bytes unless the first one already refused.
+async fn drive_request(
+    plugin: &AiRateLimiter,
+    label: Option<&str>,
+    body: &[u8],
+) -> (PluginResult, RequestContext) {
+    let (mut ctx, mut headers) = staged_post(label, body);
+    let early = plugin.before_proxy(&mut ctx, &mut headers).await;
+    if !matches!(early, PluginResult::Continue) {
+        return (early, ctx);
+    }
+    let late = plugin
+        .on_final_request_body_with_context(&mut ctx, &headers, body)
+        .await;
+    (late, ctx)
+}
+
+/// Encode text as UTF-16 or UTF-32 in either byte order, with and without a
+/// byte-order mark.
+fn wide_encodings(text: &str) -> Vec<(String, Vec<u8>)> {
+    let mut encoded = Vec::new();
+    for (bom_name, prefix) in [("", ""), (" with a BOM", "\u{feff}")] {
+        let text = format!("{prefix}{text}");
+        let utf16: Vec<u16> = text.encode_utf16().collect();
+        let utf32: Vec<u32> = text.chars().map(u32::from).collect();
+        encoded.push((
+            format!("UTF-16LE{bom_name}"),
+            utf16.iter().flat_map(|unit| unit.to_le_bytes()).collect(),
+        ));
+        encoded.push((
+            format!("UTF-16BE{bom_name}"),
+            utf16.iter().flat_map(|unit| unit.to_be_bytes()).collect(),
+        ));
+        encoded.push((
+            format!("UTF-32LE{bom_name}"),
+            utf32.iter().flat_map(|unit| unit.to_le_bytes()).collect(),
+        ));
+        encoded.push((
+            format!("UTF-32BE{bom_name}"),
+            utf32.iter().flat_map(|unit| unit.to_be_bytes()).collect(),
+        ));
+    }
+    encoded
+}
+
+/// A chat body some JSON decoder reads and this limiter does not is a
+/// candidate under every label, as it is under `application/json`: an
+/// exhausted budget refuses it, and with `model_limits` its unreadable model
+/// refuses it.
+#[tokio::test]
+async fn unreadable_chat_bodies_are_candidates_under_every_label() {
+    let chat = chat_body("caf\u{e9}");
+    let mut bodies = wide_encodings(&chat);
+    // ASCII text in these encodings is valid UTF-8 as well, so `before_proxy`
+    // has a view of it.
+    bodies.extend(wide_encodings(&chat_body("m")));
+    for (name, prefix) in [
+        ("a NUL", "\0"),
+        ("a vertical tab", "\u{b}"),
+        ("U+00A0", "\u{a0}"),
+        ("U+3000", "\u{3000}"),
+        ("a comment", "/* c */"),
+    ] {
+        bodies.push((
+            format!("UTF-8 behind {name}"),
+            format!("{prefix}{chat}").into_bytes(),
+        ));
+    }
+    let mut latin1 = chat.replace('\u{e9}', "?").into_bytes();
+    for byte in &mut latin1 {
+        if *byte == b'?' {
+            *byte = 0xE9;
+        }
+    }
+    bodies.push(("ISO-8859-1".to_string(), latin1));
+
+    let exhausted = local_limiter(100, "total_tokens", "ip");
+    let mut ai = ai_request_ctx(10, "hi");
+    assert_continue(exhausted.before_proxy(&mut ai, &mut HashMap::new()).await);
+    assert_continue(
+        exhausted
+            .on_response_body(&mut ai, 200, &mut json_headers(), &openai_response(100, 50))
+            .await,
+    );
+    let fresh = local_limiter(10_000, "total_tokens", "ip");
+    let per_model = model_budget_limiter();
+    for label in [
+        None,
+        Some("text/plain"),
+        Some("application/octet-stream"),
+        Some("application/x-www-form-urlencoded"),
+        Some("application/json"),
+    ] {
+        for (name, body) in &bodies {
+            let (result, _) = drive_request(&exhausted, label, body).await;
+            assert!(
+                matches!(
+                    result,
+                    PluginResult::Reject {
+                        status_code: 429,
+                        ..
+                    }
+                ),
+                "{name} under {label:?}: {result:?}"
+            );
+            let (result, _) = drive_request(&per_model, label, body).await;
+            assert!(
+                matches!(
+                    result,
+                    PluginResult::Reject {
+                        status_code: 400,
+                        ..
+                    }
+                ),
+                "{name} under {label:?}: {result:?}"
+            );
+            // With room in the budget it is admitted and settled from the
+            // provider's reply.
+            let (result, ctx) = drive_request(&fresh, label, body).await;
+            assert_continue(result);
+            assert!(
+                has_scoped_meta(&ctx, "ai_ratelimit_compressed_ai_request"),
+                "{name} under {label:?}"
+            );
+        }
+
+        if label == Some("application/json") {
+            continue;
+        }
+        for upload in [
+            &b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR"[..],
+            &b"\xFF\xD8\xFF\xE0\x00\x10JFIF"[..],
+            &b"please call me back"[..],
+            &b"model=o1&prompt=hi"[..],
+            &b"caf\xE9 au lait"[..],
+        ] {
+            for plugin in [&exhausted, &per_model] {
+                let (result, ctx) = drive_request(plugin, label, upload).await;
+                assert_continue(result);
+                assert!(
+                    !has_scoped_meta(&ctx, "ai_ratelimit_request"),
+                    "{upload:?} under {label:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Under a declared charset other than UTF-8 the provider may read another
+/// document from the same bytes (UTF-7 is plain ASCII and still parses), so
+/// neither the model nor the size of the prompt is known.
+#[tokio::test]
+async fn a_chat_body_in_another_charset_is_uninspectable() {
+    let per_model = model_budget_limiter();
+    let plain = local_limiter(10_000, "total_tokens", "ip");
+    let body = chat_body("+AG8-1");
+    for (label, readable) in [
+        ("application/json; charset=utf-7", false),
+        ("application/json; charset=\"utf-7\"", false),
+        ("application/json; charset*=utf-8''utf-7", false),
+        ("application/json; charset=utf-16", false),
+        ("text/plain; charset=utf-7", false),
+        ("application/json; charset=\"UTF-8\"", true),
+        ("text/plain; charset=utf8", true),
+    ] {
+        let (result, _) = drive_request(&per_model, Some(label), body.as_bytes()).await;
+        let (admitted, ctx) = drive_request(&plain, Some(label), body.as_bytes()).await;
+        assert_continue(admitted);
+        assert!(has_scoped_meta(&ctx, "ai_ratelimit_request"), "{label}");
+        assert_eq!(
+            has_scoped_meta(&ctx, "ai_ratelimit_compressed_ai_request"),
+            !readable,
+            "{label}"
+        );
+        if readable {
+            assert_continue(result);
+            assert!(reserved_tokens(&ctx) > 0, "{label}");
+        } else {
+            assert_reject(result, Some(400));
+            assert_eq!(reserved_tokens(&ctx), 0, "{label}");
+        }
+    }
+
+    // A header rule that relabels an admitted body makes its model unknown.
+    let (mut ctx, mut headers) = staged_post(Some("application/json"), body.as_bytes());
+    assert_continue(per_model.before_proxy(&mut ctx, &mut headers).await);
+    let relabelled = HashMap::from([(
+        "content-type".to_string(),
+        "application/json; charset=utf-7".to_string(),
+    )]);
+    assert_reject(
+        per_model
+            .on_final_request_body_with_context(&mut ctx, &relabelled, body.as_bytes())
+            .await,
+        Some(400),
+    );
+}
+
+/// A coded body under a label that does not declare JSON is classified from the
+/// plaintext the representation gate decodes for this limiter.
+#[tokio::test]
+async fn coded_bodies_under_other_labels_are_classified_from_their_plaintext() {
+    let coded = b"\x1F\x8Bcoded";
+    let coded_post = |label: &str| {
+        let (mut ctx, mut headers) = staged_post(Some(label), coded);
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        ctx.headers = headers.clone();
+        (ctx, headers)
+    };
+    let exhausted = local_limiter(100, "total_tokens", "ip");
+    let mut ai = ai_request_ctx(10, "hi");
+    assert_continue(exhausted.before_proxy(&mut ai, &mut HashMap::new()).await);
+    assert_continue(
+        exhausted
+            .on_response_body(&mut ai, 200, &mut json_headers(), &openai_response(100, 50))
+            .await,
+    );
+    for (plaintext, expected) in [
+        (chat_body("m"), Some(429)),
+        (too_deep_chat_body("m"), Some(429)),
+        ("an ordinary compressed note".to_string(), None),
+        (json!({"order_id": 42}).to_string(), None),
+    ] {
+        let (mut ctx, mut headers) = coded_post("text/plain");
+        assert!(exhausted.should_buffer_request_body(&ctx));
+        assert_continue(exhausted.before_proxy(&mut ctx, &mut headers).await);
+        assert!(exhausted.enforces_final_request_body_policy(&ctx, &headers, coded));
+        ferrum_edge::_test_support::stage_final_request_body_plaintext(
+            &mut ctx,
+            plaintext.into_bytes(),
+        );
+        let result = exhausted
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await;
+        match expected {
+            Some(status) => assert_reject(result, Some(status)),
+            None => {
+                assert_continue(result);
+                assert!(!has_scoped_meta(&ctx, "ai_ratelimit_request"));
+            }
+        }
+    }
+
+    // Nothing to claim: no coding, an empty body, a JSON label (admitted as a
+    // candidate already), native gRPC, or a method out of scope.
+    let plugin = local_limiter(10_000, "total_tokens", "ip");
+    let (ctx, headers) = coded_post("text/plain");
+    assert!(!plugin.enforces_final_request_body_policy(&ctx, &headers, b""));
+    let (plain_ctx, plain_headers) = staged_post(Some("text/plain"), b"note");
+    assert!(!plugin.enforces_final_request_body_policy(&plain_ctx, &plain_headers, b"note"));
+    let (mut json_ctx, mut json_coded) = coded_post("application/json");
+    assert_continue(plugin.before_proxy(&mut json_ctx, &mut json_coded).await);
+    assert!(!plugin.enforces_final_request_body_policy(&json_ctx, &json_coded, coded));
+    let (grpc_ctx, grpc_headers) = coded_post("application/grpc+json");
+    assert!(!plugin.enforces_final_request_body_policy(&grpc_ctx, &grpc_headers, coded));
+    let (mut get_ctx, get_headers) = coded_post("text/plain");
+    get_ctx.method = "GET".to_string();
+    assert!(!plugin.enforces_final_request_body_policy(&get_ctx, &get_headers, coded));
 }
 
 /// ai_rate_limiter-MUSE-4: out-of-scope traffic can never be charged, so it

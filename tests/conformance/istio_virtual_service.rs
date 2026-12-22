@@ -19,7 +19,7 @@ use std::collections::HashMap;
 
 use ferrum_edge::config::types::PluginConfig;
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    K8sMetadata, K8sObject, K8sTranslateError, K8sTranslationOptions, translate_k8s_objects,
 };
 use ferrum_edge::identity::spiffe::{SpiffeId, TrustDomain};
 use ferrum_edge::plugins::mesh_route_dispatch::MeshRouteDispatch;
@@ -336,32 +336,43 @@ fn vs_cors_policy_uncompilable_regex_origin_not_projected() {
 }
 
 /// A credentialed regex that passes the reserved-name probe screen but cannot
-/// prove a pinned host is not deferred, which would publish the route without
-/// CORS ownership. The `cors` plugin refuses it, so the VirtualService is
-/// refused.
+/// prove a pinned host is projected rather than deferred, so the route is never
+/// published without the CORS policy it declares. A data plane would refuse the
+/// projection, so the VirtualService that declares it is refused, alone.
 #[test]
-fn vs_cors_policy_credentialed_unprovable_regex_refuses_the_virtual_service() {
+fn vs_cors_policy_credentialed_unprovable_regex_refuses_its_virtual_service() {
     register_feature!(
         category = CATEGORY,
         feature = "http[].corsPolicy credentialed unprovable regex",
         status = Status::Supported,
-        notes = "Refuses the VirtualService (the generated `cors` plugin cannot be constructed) instead of being deferred, which would leave the route without CORS ownership.",
+        notes = "The VirtualService is refused (FerrumAccepted=False) and other objects are unaffected, instead of the policy being deferred, which would publish the route without CORS ownership.",
     );
-    let error = translate_k8s_objects(&[virtual_service(json!({
-        "hosts": ["api.example.com"],
-        "http": [{
-            "route": [{"destination": {"host": "echo.default.svc.cluster.local", "port": {"number": 8080}}}],
-            "corsPolicy": {
-                "allowOrigins": [{"regex": "^https://[a-z]{2,}\\.com$"}],
-                "allowCredentials": true
-            }
-        }]
-    }))], options())
-    .err()
-    .expect("the VirtualService must be refused")
-    .to_string();
-    assert!(error.contains("VirtualService"), "{error}");
-    assert!(error.contains("effectively universal"), "{error}");
+    let error = translate_k8s_objects(
+        &[virtual_service(json!({
+            "hosts": ["api.example.com"],
+            "http": [{
+                "route": [{"destination": {"host": "echo.default.svc.cluster.local", "port": {"number": 8080}}}],
+                "corsPolicy": {
+                    "allowOrigins": [{"regex": "^https://[a-z]{2,}\\.com$"}],
+                    "allowCredentials": true
+                }
+            }]
+        }))],
+        options(),
+    )
+    .expect_err("a credentialed regex that pins no host must be refused");
+    assert!(
+        matches!(
+            &error,
+            K8sTranslateError::InvalidResource { kind, name, .. }
+                if kind == "VirtualService" && name == "vs-under-test"
+        ),
+        "{error}"
+    );
+    assert!(
+        error.to_string().contains("effectively universal"),
+        "{error}"
+    );
 }
 
 /// Credentialed opaque `null` and effectively universal prefix/regex origin

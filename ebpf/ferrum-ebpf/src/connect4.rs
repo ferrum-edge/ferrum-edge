@@ -7,27 +7,28 @@
 //! original destination intact.
 //! 1. Skip if calling UID is in the bypass set (proxy UID 1337)
 //! 2. Skip if destination port is excluded
-//! 3. Skip if destination IP matches an exclude CIDR
-//! 4. Skip if include CIDRs are configured and destination doesn't match
-//! 5. Skip if pod has `includeOutboundPorts` and dest port is NOT in the list
-//! 6. Store original destination in `FERRUM_ORIG_DST4` keyed by socket cookie
-//! 7. Rewrite destination to 127.0.0.1:15001 (outbound capture port)
+//! 3. Skip if destination IP is loopback: the connection never leaves the pod
+//! 4. Skip if destination IP matches an exclude CIDR
+//! 5. Skip if include CIDRs are configured and destination doesn't match
+//! 6. Skip if pod has `includeOutboundPorts` and dest port is NOT in the list
+//! 7. Store original destination in `FERRUM_ORIG_DST4` keyed by socket cookie
+//! 8. Rewrite destination to 127.0.0.1:15001 (outbound capture port)
 
 use aya_ebpf::macros::cgroup_sock_addr;
 use aya_ebpf::maps::lpm_trie::Key as LpmKey;
 use aya_ebpf::programs::SockAddrContext;
 use aya_ebpf::EbpfContext;
 
+use crate::capture_port::outbound_capture_port;
 use crate::maps::{
-    FERRUM_BYPASS_UIDS, FERRUM_CAPTURE_CONFIG, FERRUM_CIDR_EXCLUDE4, FERRUM_CIDR_INCLUDE4,
-    FERRUM_INCLUDE_PORTS, FERRUM_ORIG_DST4, FERRUM_PORT_EXCLUDE, FERRUM_WORKLOAD_IDENTITY,
+    FERRUM_BYPASS_UIDS, FERRUM_CIDR_EXCLUDE4, FERRUM_CIDR_INCLUDE4, FERRUM_INCLUDE_PORTS,
+    FERRUM_ORIG_DST4, FERRUM_PORT_EXCLUDE, FERRUM_WORKLOAD_IDENTITY,
 };
 use crate::sock_ops_emit::emit_drop_reason;
 use ferrum_ebpf_common::{
     host_port_to_sock_addr_user_port, is_tcp_stream_connect, sock_addr_user_port_to_host, CidrKey4,
-    IncludePortsPolicy, OrigDst4, OrigDstKey, WorkloadIdentity, FERRUM_CAPTURE_CONFIG_KEY,
-    IPV4_LOOPBACK_NBO, OUTBOUND_CAPTURE_PORT, SOCK_OPS_DROP_BYPASS_UID_HIT,
-    SOCK_OPS_DROP_EXCLUDE_CIDR_HIT, SOCK_OPS_DROP_EXCLUDE_PORT_HIT,
+    IncludePortsPolicy, OrigDst4, OrigDstKey, WorkloadIdentity, IPV4_LOOPBACK_NBO,
+    SOCK_OPS_DROP_BYPASS_UID_HIT, SOCK_OPS_DROP_EXCLUDE_CIDR_HIT, SOCK_OPS_DROP_EXCLUDE_PORT_HIT,
     SOCK_OPS_DROP_NOT_IN_INCLUDE_CIDR,
 };
 
@@ -65,6 +66,10 @@ fn try_connect4(ctx: &SockAddrContext) -> Result<i32, i64> {
 
     if unsafe { FERRUM_PORT_EXCLUDE.get(&dst_port) }.is_some() {
         emit_drop_reason(SOCK_OPS_DROP_EXCLUDE_PORT_HIT);
+        return Ok(1);
+    }
+
+    if ferrum_ebpf_common::is_ipv4_loopback_nbo(dst_ip) {
         return Ok(1);
     }
 
@@ -120,15 +125,6 @@ fn source_workload_identity() -> WorkloadIdentity {
     match unsafe { FERRUM_WORKLOAD_IDENTITY.get(&cgroup_id) } {
         Some(identity) => *identity,
         None => WorkloadIdentity::unknown(),
-    }
-}
-
-#[inline(always)]
-fn outbound_capture_port() -> u32 {
-    let key = FERRUM_CAPTURE_CONFIG_KEY;
-    match unsafe { FERRUM_CAPTURE_CONFIG.get(&key) } {
-        Some(config) if config.outbound_capture_port != 0 => config.outbound_capture_port & 0xffff,
-        _ => OUTBOUND_CAPTURE_PORT as u32,
     }
 }
 

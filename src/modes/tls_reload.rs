@@ -309,8 +309,7 @@ fn build_proxy_rebuild_fn(
 /// deliberately NOT modelled here: it needs the candidate, which does not exist
 /// yet when the `ServerConfig` is being built. It is also harmless to omit —
 /// with no client-certificate verifier the listener sends no CertificateRequest
-/// at all, so there are no CA-name hints to lose and no mTLS resumption to
-/// suppress.
+/// at all, so there are no CA-name hints to lose.
 pub fn proxy_frontend_live_reload_can_arm(env_config: &EnvConfig) -> bool {
     matches!(
         frontend_live_reload_sources(env_config, FrontendTlsListener::Proxy),
@@ -868,7 +867,6 @@ fn load_dp_operator_client_trust(
     Ok(AcceptedClientTrust {
         verifier: Some(candidate.verifier),
         material: candidate.material,
-        crls_enforced: candidate.crls_enforced,
     })
 }
 

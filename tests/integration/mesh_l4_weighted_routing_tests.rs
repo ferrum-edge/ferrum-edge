@@ -7,7 +7,7 @@ use ferrum_edge::config::types::{
     UPSTREAM_TARGET_SERVICE_PORT_TAG,
 };
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
 };
 use ferrum_edge::health_check::ActiveUnhealthyTargets;
 use ferrum_edge::identity::spiffe::TrustDomain;
@@ -48,6 +48,27 @@ fn vs(name: &str, spec: Value) -> K8sObject {
         "default",
         "networking.istio.io/v1beta1",
         spec,
+    )
+}
+
+/// The Istio Gateway `consumer/edge`, which admits `tcp[]` routes of every
+/// namespace on `ports`.
+fn consumer_edge_gateway(ports: &[u16]) -> K8sObject {
+    let servers: Vec<Value> = ports
+        .iter()
+        .map(|port| {
+            serde_json::json!({
+                "port": {"number": port, "name": format!("tcp-{port}"), "protocol": "TCP"},
+                "hosts": ["*"]
+            })
+        })
+        .collect();
+    object(
+        ISTIO_GATEWAY_KIND,
+        "edge",
+        "consumer",
+        "networking.istio.io/v1",
+        serde_json::json!({"selector": {"app": "edge"}, "servers": servers}),
     )
 }
 
@@ -680,23 +701,27 @@ fn virtual_service_l4_route_rejects_more_than_max_targets_per_upstream() {
 }
 
 #[test]
-fn virtual_service_tcp_weighted_export_projects_upstream_into_consumer_namespace() {
+fn virtual_service_tcp_weighted_route_projects_upstream_into_gateway_namespace() {
     let result = translate_k8s_objects(
-        &[vs(
-            "db-export",
-            serde_json::json!({
-                "hosts": ["db.example.com"],
-                "exportTo": ["consumer"],
-                "tcp": [{
-                    "match": [{"port": 3306, "gateways": ["mesh"]}],
-                    "route": [
-                        {"destination": {"host": "mysql-v1", "port": {"number": 3306}}, "weight": 50},
-                        {"destination": {"host": "mysql-v2", "port": {"number": 3306}}, "weight": 50}
-                    ]
-                }]
-            }),
-        )],
-        options(),
+        &[
+            vs(
+                "db-export",
+                serde_json::json!({
+                    "hosts": ["db.example.com"],
+                    "exportTo": ["consumer"],
+                    "gateways": ["consumer/edge"],
+                    "tcp": [{
+                        "match": [{"port": 3306}],
+                        "route": [
+                            {"destination": {"host": "mysql-v1", "port": {"number": 3306}}, "weight": 50},
+                            {"destination": {"host": "mysql-v2", "port": {"number": 3306}}, "weight": 50}
+                        ]
+                    }]
+                }),
+            ),
+            consumer_edge_gateway(&[3306]),
+        ],
+        options().with_source_namespaces(vec!["default".to_string(), "consumer".to_string()]),
     )
     .expect("exportTo weighted L4 translates");
     let proxy = result
@@ -720,7 +745,7 @@ fn virtual_service_tcp_weighted_export_projects_upstream_into_consumer_namespace
 
 /// Namespace `team-a` + name `db` and namespace `team` + name `a-db` join to
 /// the same `namespace-name` string, so a `-`-delimited generated id derives
-/// ONE upstream id for two unrelated VirtualServices. Both export into
+/// ONE upstream id for two unrelated VirtualServices. Both bind a gateway in
 /// `consumer`, where projected upstreams are keyed by (namespace, id) — a
 /// collision therefore lets one tenant's VirtualService silently REPLACE the
 /// other tenant's L4 destination.
@@ -733,8 +758,9 @@ fn virtual_service_l4_exported_upstream_ids_preserve_source_boundaries() {
         serde_json::json!({
             "hosts": [host],
             "exportTo": ["consumer"],
+            "gateways": ["consumer/edge"],
             "tcp": [{
-                "match": [{"port": port, "gateways": ["mesh"]}],
+                "match": [{"port": port}],
                 "route": [
                     {"destination": {"host": backend, "port": {"number": port}}, "weight": 50},
                     {"destination": {"host": format!("backup-{backend}"), "port": {"number": port}}, "weight": 50}
@@ -758,11 +784,16 @@ fn virtual_service_l4_exported_upstream_ids_preserve_source_boundaries() {
                 "networking.istio.io/v1beta1",
                 weighted_spec("attacker.example.com", 3307, "attacker.example.internal"),
             ),
+            consumer_edge_gateway(&[3306, 3307]),
         ],
         // The shared `options()` helper scopes translation to `default`; these
-        // fixtures deliberately live in two other namespaces, and an
+        // fixtures deliberately live in three other namespaces, and an
         // out-of-scope object is dropped before it ever reaches translation.
-        options().with_source_namespaces(vec!["team-a".to_string(), "team".to_string()]),
+        options().with_source_namespaces(vec![
+            "team-a".to_string(),
+            "team".to_string(),
+            "consumer".to_string(),
+        ]),
     )
     .expect("colliding hyphenated source names translate safely");
 

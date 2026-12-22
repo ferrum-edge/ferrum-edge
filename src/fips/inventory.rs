@@ -219,7 +219,32 @@ pub const INVENTORY: &[CryptoOperation] = &[
         disposition: Disposition::ModuleRoutable,
         rationale: "the `fips` feature selects sqlx/tls-rustls-aws-lc-rs and the `crypto-ring` \
                     feature that would otherwise keep sqlx-core on ring is mutually exclusive \
-                    with it",
+                    with it; vendored sqlx-core patch 003 also routes through \
+                    CryptoProvider::get_default() and refuses a non-FIPS process default on a \
+                    fips build",
+    },
+    CryptoOperation {
+        operation: "PostgreSQL config-database password authentication (SCRAM-SHA-256, MD5)",
+        location: "src/fips/sql_client_auth.rs",
+        implementation: "sqlx-postgres with RustCrypto hmac, sha2, and md-5",
+        disposition: Disposition::Rejected,
+        rationale: "the driver answers the challenge with its own dependencies and has no hook for \
+                    the module, so fips::policy::check_env_config_enforced refuses every store \
+                    URL that has a password from any source the driver reads or lacks a client \
+                    certificate. Remaining limit: a server whose pg_hba.conf asks for a password \
+                    instead of using the cert method still makes the driver compute the exchange \
+                    over an empty password, and that login then fails",
+    },
+    CryptoOperation {
+        operation: "MySQL config-database password authentication (mysql_native_password, \
+                    caching_sha2_password, sha256_password)",
+        location: "src/fips/sql_client_auth.rs",
+        implementation: "sqlx-mysql with RustCrypto sha1, sha2, and rsa",
+        disposition: Disposition::Rejected,
+        rationale: "the driver hashes the password with its own dependencies and has no hook for \
+                    the module, so fips::policy::check_env_config_enforced refuses every store \
+                    URL that has a password or lacks a client certificate. Without a password the \
+                    driver computes no digest, and verified TLS keeps its RSA exchange unused",
     },
     CryptoOperation {
         operation: "MongoDB config database",

@@ -10,8 +10,8 @@
 //! - a VirtualService whose host the data plane refuses outright (a literal
 //!   `*`, or more hosts than a proxy admits);
 //! - a VirtualService `tcp[]` route and another VirtualService's `tls[]`
-//!   passthrough route on one port (also when one is projected into the
-//!   other's namespace by a public `exportTo`);
+//!   passthrough route on one port (also when one reaches the other's
+//!   namespace through a gateway there);
 //! - two TCPRoutes attached to one TCP Gateway listener (from the Gateway's
 //!   namespace or from another namespace the listener admits), and later two
 //!   on one port of two Gateways (issue #8085);
@@ -19,8 +19,9 @@
 //! - a VirtualService `tls[]` route and a TCPRoute on one port.
 //!
 //! Each case now resolves to the OLDER resource (creationTimestamp, then
-//! namespace/name): a newer VirtualService or Gateway API route is refused as
-//! a whole (`FerrumAccepted=False` / `Accepted=False`), a newer TCPRoute on a
+//! namespace/name), except that a VirtualService serving in another namespace
+//! never outranks that namespace's own routes: a newer VirtualService or
+//! Gateway API route is refused as a whole (`FerrumAccepted=False` / `Accepted=False`), a newer TCPRoute on a
 //! shared listener stays attached but unprogrammed (`Conflicted`), and every
 //! translated snapshot passes the data plane's own validators.
 //!
@@ -37,7 +38,7 @@ use ferrum_edge::_test_support::{
 };
 use ferrum_edge::config::types::{BackendScheme, GatewayConfig, Proxy};
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslation,
     K8sTranslationOptions, translate_k8s_objects, translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
@@ -112,8 +113,7 @@ fn http_virtual_service(name: &str, created: &str, hosts: &[&str], backend: &str
 }
 
 /// A VirtualService with one matchless `tcp` route: it listens on the
-/// destination port 3306. `export_to` `None` keeps Istio's public default,
-/// which projects the route into every observed namespace.
+/// destination port 3306. `export_to` `None` keeps Istio's public default.
 fn tcp_virtual_service(
     namespace: &str,
     name: &str,
@@ -157,6 +157,39 @@ fn tls_virtual_service(
 }
 
 const LOCAL: Option<&[&str]> = Some(&["."]);
+
+/// The Istio Gateway `team-b/edge`. It admits `tcp[]` and `tls[]` routes of
+/// every namespace on the ports these tests use.
+fn istio_gateway() -> K8sObject {
+    let servers: Vec<Value> = [3306, 4306]
+        .into_iter()
+        .flat_map(|port| {
+            [
+                json!({"port": {"number": port, "protocol": "TCP"}, "hosts": ["*"]}),
+                json!({
+                    "port": {"number": port, "protocol": "TLS"},
+                    "tls": {"mode": "PASSTHROUGH"},
+                    "hosts": ["*"]
+                }),
+            ]
+        })
+        .collect();
+    object(
+        "networking.istio.io/v1",
+        ISTIO_GATEWAY_KIND,
+        "team-b",
+        "edge",
+        "2026-01-01T00:00:00Z",
+        json!({"servers": servers}),
+    )
+}
+
+/// Bind a VirtualService to `gateways` instead of the mesh default. A named
+/// gateway of another namespace takes its L4 routes there.
+fn bound_to(mut virtual_service: K8sObject, gateways: &[&str]) -> K8sObject {
+    virtual_service.spec["gateways"] = json!(gateways);
+    virtual_service
+}
 
 fn backends_on_port(config: &GatewayConfig, namespace: &str, port: u16) -> Vec<String> {
     let mut hosts: Vec<String> = config
@@ -541,49 +574,104 @@ fn conflicting_virtual_service_l4_routes_in_different_namespaces_both_publish() 
 }
 
 #[test]
-fn a_public_virtual_service_l4_route_is_arbitrated_in_every_namespace_it_reaches() {
-    // A VirtualService without `exportTo` projects its L4 route into every
-    // namespace, so it can conflict with a route of another namespace there.
+fn a_public_mesh_l4_route_does_not_meet_another_namespaces_routes() {
+    // A mesh L4 route opens a listener in the data planes it reaches, so even a
+    // public one stays in its own namespace and conflicts with nothing in
+    // another.
     let public = tcp_virtual_service("team-a", "db-a", "2026-01-01T00:00:00Z", "mysql-a", None);
     let newer = tls_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-b", LOCAL);
     let (translation, skipped) = translate(&[newer, public]);
-    assert!(
-        skipped.contains_key("VirtualService/team-b/db-b"),
-        "the newer VirtualService is refused: {skipped:?}"
-    );
-    assert!(!skipped.contains_key("VirtualService/team-a/db-a"));
-    // The refused object was the only one in `team-b`; the namespace stays
-    // known, so the older public route still reaches it.
-    let in_team_b = backends_on_port(&translation.config, "team-b", 3306);
-    assert!(!in_team_b.is_empty(), "the winner still serves team-b");
-    assert!(
-        in_team_b.iter().all(|host| host.starts_with("mysql-a")),
-        "{in_team_b:?}"
-    );
+    assert!(skipped.is_empty(), "nothing is refused: {skipped:?}");
+    for (namespace, backend) in [("team-a", "mysql-a"), ("team-b", "mysql-b")] {
+        let on_port = backends_on_port(&translation.config, namespace, 3306);
+        assert!(!on_port.is_empty(), "{namespace} keeps its route");
+        assert!(
+            on_port.iter().all(|host| host.starts_with(backend)),
+            "{namespace}: {on_port:?}"
+        );
+    }
     assert_data_plane_accepts(&translation.config);
 }
 
 #[test]
-fn a_projected_virtual_service_is_judged_in_one_order_across_namespaces() {
-    // `team-b/db-old` is the oldest, the public `team-a/edge` (projected into
-    // `team-b` too) is next, and `team-a/db-new` is the newest. `edge` loses
-    // to `db-old` in `team-b`, so it is refused; `db-new` then conflicts with
-    // nothing and must not be refused because `edge` was considered in
-    // `team-a` first.
-    let oldest = tcp_virtual_service("team-b", "db-old", "2026-01-01T00:00:00Z", "mysql-a", LOCAL);
-    let public = tls_virtual_service("team-a", "edge", "2026-02-01T00:00:00Z", "mysql-b", None);
-    let newest = tcp_virtual_service("team-a", "db-new", "2026-03-01T00:00:00Z", "mysql-c", LOCAL);
+fn a_virtual_service_bound_to_another_namespaces_gateway_never_displaces_its_routes() {
+    // The older `team-a/db-a` reaches `team-b` through the gateway there and
+    // cannot share the port with `team-b`'s own newer route. Age does not
+    // decide: the namespace's own route stays.
+    let foreign = bound_to(
+        tcp_virtual_service("team-a", "db-a", "2026-01-01T00:00:00Z", "mysql-a", None),
+        &["team-b/edge"],
+    );
+    let own = tls_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-b", LOCAL);
     for objects in [
-        vec![oldest.clone(), public.clone(), newest.clone()],
-        vec![newest.clone(), public.clone(), oldest.clone()],
+        vec![foreign.clone(), own.clone(), istio_gateway()],
+        vec![istio_gateway(), own.clone(), foreign.clone()],
     ] {
         let (translation, skipped) = translate(&objects);
+        assert_eq!(skipped.len(), 1, "only one is refused: {skipped:?}");
+        let message = skipped
+            .get("VirtualService/team-a/db-a")
+            .expect("the VirtualService from the other namespace is refused")
+            .to_string();
         assert!(
-            skipped.contains_key("VirtualService/team-a/edge"),
-            "the projected VirtualService loses to the older route: {skipped:?}"
+            message.contains("VirtualService \"team-b\"/\"db-b\"")
+                && message.contains("serves in another namespace ranks after"),
+            "the refusal says why the newer route stays: {message}"
         );
-        assert_eq!(skipped.len(), 1, "only it is refused: {skipped:?}");
+        let in_team_b = backends_on_port(&translation.config, "team-b", 3306);
+        assert!(!in_team_b.is_empty(), "team-b keeps its route");
+        assert!(
+            in_team_b.iter().all(|host| host.starts_with("mysql-b")),
+            "{in_team_b:?}"
+        );
         assert_data_plane_accepts(&translation.config);
+    }
+
+    // Without a conflict the same route is served there.
+    let (translation, skipped) = translate(&[foreign, istio_gateway()]);
+    assert!(skipped.is_empty(), "nothing is refused: {skipped:?}");
+    assert!(
+        backends_on_port(&translation.config, "team-b", 3306)
+            .iter()
+            .any(|host| host.starts_with("mysql-a"))
+    );
+}
+
+#[test]
+fn a_projected_virtual_service_is_judged_in_one_order_across_namespaces() {
+    // `team-a/edge` serves in `team-a` (mesh) and, through a gateway, in
+    // `team-b`. Whatever its age it ranks after `team-b/db-b` and `team-a/db-a`,
+    // so it is refused once, and `db-a` is not refused because `edge` was
+    // considered in `team-a` first.
+    let in_team_b = tcp_virtual_service("team-b", "db-b", "2026-02-01T00:00:00Z", "mysql-a", LOCAL);
+    let in_team_a = tcp_virtual_service("team-a", "db-a", "2026-04-01T00:00:00Z", "mysql-c", LOCAL);
+    for created in ["2026-01-01T00:00:00Z", "2026-03-01T00:00:00Z"] {
+        let edge = bound_to(
+            tls_virtual_service("team-a", "edge", created, "mysql-b", None),
+            &["mesh", "team-b/edge"],
+        );
+        for objects in [
+            vec![
+                in_team_b.clone(),
+                edge.clone(),
+                in_team_a.clone(),
+                istio_gateway(),
+            ],
+            vec![
+                istio_gateway(),
+                in_team_a.clone(),
+                edge.clone(),
+                in_team_b.clone(),
+            ],
+        ] {
+            let (translation, skipped) = translate(&objects);
+            assert!(
+                skipped.contains_key("VirtualService/team-a/edge"),
+                "the VirtualService that serves in both namespaces is refused: {skipped:?}"
+            );
+            assert_eq!(skipped.len(), 1, "only it is refused: {skipped:?}");
+            assert_data_plane_accepts(&translation.config);
+        }
     }
 }
 
@@ -1083,8 +1171,9 @@ fn incremental_admission_matches_naive_oracle_across_mixed_conflict_shapes() {
         "svc-u",
     );
 
-    // Cross-namespace projection: `team-b/proj-oldest` beats `team-a/proj-pub`
-    // in `team-b`, so `team-a/proj-newest` keeps port 4306 in `team-a`.
+    // Cross-namespace projection: `team-a/proj-pub` also serves in `team-b`, so
+    // it ranks after `team-b/proj-oldest` and `team-a/proj-newest` although it
+    // is older than both, and each of them keeps port 4306.
     let vs_proj_oldest = tcp_virtual_service(
         "team-b",
         "proj-oldest",
@@ -1093,7 +1182,7 @@ fn incremental_admission_matches_naive_oracle_across_mixed_conflict_shapes() {
         LOCAL,
     );
     let vs_proj_pub =
-        tls_virtual_service("team-a", "proj-pub", "2026-01-02T00:00:00Z", "svc-pp", None);
+        tls_virtual_service("team-a", "proj-pub", "2025-12-31T00:00:00Z", "svc-pp", None);
     let vs_proj_newest = tcp_virtual_service(
         "team-a",
         "proj-newest",
@@ -1618,6 +1707,7 @@ fn incremental_admission_matches_naive_oracle_across_mixed_conflict_shapes() {
         }
         assert!(!refused_map.contains_key("VirtualService/team-a/gamma-priv"));
         assert!(!refused_map.contains_key("VirtualService/team-a/proj-newest"));
+        assert!(!refused_map.contains_key("VirtualService/team-b/proj-oldest"));
         assert!(!refused_map.contains_key("VirtualService/team-a/ok-match-b"));
         assert!(
             refused_map["VirtualService/team-a/id-new"]
@@ -1712,8 +1802,9 @@ fn mixed_conflict_shapes_end_to_end_translation_refuses_exact_set() {
         ),
         // Invalid field (`*` host).
         http_virtual_service("star", "2026-01-01T00:00:00Z", &["*"], "svc-star"),
-        // Cross-namespace projection on port 4306: `proj-old` in team-b beats
-        // `proj-pub`, so `proj-new` survives in team-a.
+        istio_gateway(),
+        // Cross-namespace projection on port 4306: `proj-pub` also serves in
+        // team-b, so `proj-old` there and `proj-new` in team-a both keep theirs.
         tcp_vs_on_port(
             "team-b",
             "proj-old",
@@ -1722,13 +1813,16 @@ fn mixed_conflict_shapes_end_to_end_translation_refuses_exact_set() {
             4306,
             LOCAL,
         ),
-        tls_vs_on_port(
-            "team-a",
-            "proj-pub",
-            "2026-01-02T00:00:00Z",
-            "mysql-pub",
-            4306,
-            None,
+        bound_to(
+            tls_vs_on_port(
+                "team-a",
+                "proj-pub",
+                "2026-01-02T00:00:00Z",
+                "mysql-pub",
+                4306,
+                None,
+            ),
+            &["mesh", "team-b/edge"],
         ),
         tcp_vs_on_port(
             "team-a",
@@ -1749,8 +1843,8 @@ fn mixed_conflict_shapes_end_to_end_translation_refuses_exact_set() {
     assert!(
         skipped["VirtualService/team-a/proj-pub"]
             .to_string()
-            .contains("VirtualService \"team-b\"/\"proj-old\""),
-        "projected VirtualService refusal names the older team-b owner: {}",
+            .contains("serves in another namespace ranks after the routes that do not"),
+        "projected VirtualService refusal says why it lost: {}",
         skipped["VirtualService/team-a/proj-pub"]
     );
     assert!(!skipped.contains_key("VirtualService/team-a/host-a"));

@@ -780,6 +780,36 @@ pub fn validate_resource_id(id: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Hex characters of the identity digest in a [`digest_bound_resource_id`].
+/// 64 bits is far past birthday relevance for the objects of one cluster.
+const RESOURCE_ID_DIGEST_HEX_LEN: usize = 16;
+
+/// A generated id that stays unique and within [`MAX_ID_LENGTH`] whatever the
+/// length of the names in it: `readable`, trimmed to fit, then `__` and a
+/// digest of `identity`.
+///
+/// Uniqueness rests on the digest, not on the readable half, so `identity`
+/// must frame every component by its length and must not be sanitized.
+/// `reserved_len` keeps room for the prefixes of ids derived from this one.
+pub(crate) fn digest_bound_resource_id(
+    mut readable: String,
+    identity: &str,
+    reserved_len: usize,
+) -> String {
+    let digest = hex::encode(crate::fips::approved::Sha256::digest(identity.as_bytes()));
+    let tail = format!("__{}", &digest[..RESOURCE_ID_DIGEST_HEX_LEN]);
+    let mut end = MAX_ID_LENGTH
+        .saturating_sub(tail.len())
+        .saturating_sub(reserved_len)
+        .min(readable.len());
+    while !readable.is_char_boundary(end) {
+        end -= 1;
+    }
+    readable.truncate(end);
+    readable.push_str(&tail);
+    readable
+}
+
 /// Load balancing algorithm for distributing requests across upstream targets.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -9684,19 +9714,13 @@ impl Proxy {
     /// First per-proxy, node-independent snapshot error a data plane would
     /// refuse this already-normalized proxy for, paired with its validator
     /// stage order matching `grpc::dp_client`: `0` fields, `1` hosts, `3`
-    /// regex listen path, `4` listen path encoding, `6` single-proxy stream
-    /// fields. Cross-proxy stages (`2` resource IDs, `5` listen-path overlap,
-    /// and multi-proxy stream port sharing) run at the namespace-table level.
+    /// regex listen path, `4` listen path encoding, `5` resource ID and
+    /// namespace syntax, `6` single-proxy stream fields. Cross-proxy stages
+    /// (unique resource IDs after `1`, listen-path overlap after `5`, and
+    /// multi-proxy stream port sharing) run at the namespace-table level.
     pub(crate) fn first_data_plane_field_error(&self) -> Option<(u8, String)> {
-        if let Err(errs) = self.validate_fields_without_node_local_material()
-            && let Some(first) = errs.into_iter().next()
-        {
-            return Some((0, format!("Proxy {:?}: {}", self.id, first)));
-        }
-        for host in &self.hosts {
-            if let Err(msg) = validate_host_entry(host) {
-                return Some((1, format!("Proxy {:?}: {}", self.id, msg)));
-            }
+        if let Some(error) = self.first_field_or_host_error() {
+            return Some(error);
         }
         if !self.dispatch_kind.is_stream()
             && let Some(path) = self.listen_path.as_deref()
@@ -9710,9 +9734,30 @@ impl Proxy {
                 return Some((4, first));
             }
         }
+        if let Err(msg) = validate_resource_id(&self.id) {
+            return Some((5, format!("Proxy ID: {msg}")));
+        }
+        if let Err(msg) = validate_namespace(&self.namespace) {
+            return Some((5, format!("Proxy {:?}: {msg}", self.id)));
+        }
         let mut stream_errors = Vec::new();
         validate_single_stream_proxy_fields(self, &mut stream_errors);
         stream_errors.into_iter().next().map(|first| (6, first))
+    }
+
+    /// Stages `0` and `1` of [`Self::first_data_plane_field_error`], which
+    /// compile no route pattern.
+    pub(crate) fn first_field_or_host_error(&self) -> Option<(u8, String)> {
+        if let Err(errs) = self.validate_fields_without_node_local_material()
+            && let Some(first) = errs.into_iter().next()
+        {
+            return Some((0, format!("Proxy {:?}: {}", self.id, first)));
+        }
+        self.hosts.iter().find_map(|host| {
+            validate_host_entry(host)
+                .err()
+                .map(|msg| (1, format!("Proxy {:?}: {}", self.id, msg)))
+        })
     }
 
     fn validate_fields_inner(
@@ -12867,6 +12912,17 @@ impl GatewayConfig {
     pub fn validate_mesh_fields(&self) -> Vec<String> {
         match &self.mesh {
             Some(m) => m.validate(),
+            None => Vec::new(),
+        }
+    }
+
+    /// Validate the mesh portion of a config rebuilt from one data plane's
+    /// mesh slice. Same checks as [`Self::validate_mesh_fields`], except that a
+    /// policy target absent from the narrowed slice is not an error (see
+    /// `MeshConfig::validate_slice`).
+    pub(crate) fn validate_mesh_slice_fields(&self) -> Vec<String> {
+        match &self.mesh {
+            Some(m) => m.validate_slice(),
             None => Vec::new(),
         }
     }

@@ -76,7 +76,11 @@ fn explicit_default_contracts_remain_accepted() {
         json!({"direction_emit": null}),
         json!({"tracing_provider": null}),
         json!({"tracing_providers": null}),
-        json!({"trusted_hbone_assertors": null, "trust_domain_aliases": null}),
+        json!({
+            "trusted_hbone_assertors": null,
+            "local_trust_domain": null,
+            "trust_domain_aliases": null
+        }),
         json!({"node_id": "", "workload_spiffe_id": " ", "labels": {}}),
         json!({"span_reporting_disabled": true}),
     ] {

@@ -190,9 +190,10 @@ impl CapturedMeshEgressLifecycle {
 
     pub(crate) fn set_target(&mut self, target: &crate::config::types::UpstreamTarget) {
         self.backend_target = format!("{}:{}", target.host, target.port);
-        if let Some(identity) = target
+        let declared_principal = target
             .tags
-            .get(crate::proxy::hbone_pool::MESH_SPIFFE_ID_TAG)
+            .get(crate::proxy::hbone_pool::MESH_SPIFFE_ID_TAG);
+        if let Some(identity) = declared_principal
             && let Some(metadata) = self
                 .stream_ctx
                 .as_mut()
@@ -214,8 +215,35 @@ impl CapturedMeshEgressLifecycle {
             }
         }
         // Selected target metadata is now stamped; finalize TCP opened once so
-        // opened and closed share `mesh.destination.principal` when present.
+        // opened and closed share `mesh.destination.principal`. A target that
+        // declares no principal waits for `set_tunnel_peer`, which learns it
+        // from the handshake; if the dial fails, teardown finalizes instead.
         // Idempotent if start already finalized a rejected path. UDP is a no-op.
+        if declared_principal.is_some() {
+            self.finalize_tcp_opened_once();
+        }
+    }
+
+    /// Record the peer verified on the tunnel that carries this session as its
+    /// destination principal when `target` declares none (issue #8094), then
+    /// finalize TCP opened under the complete label set.
+    pub(crate) fn set_tunnel_peer(
+        &mut self,
+        target: &crate::config::types::UpstreamTarget,
+        verified_peer: Option<&Arc<str>>,
+    ) {
+        if let Some(principal) =
+            crate::proxy::hbone_pool::undeclared_destination_principal(target, verified_peer)
+            && let Some(metadata) = self
+                .stream_ctx
+                .as_mut()
+                .and_then(|ctx| ctx.metadata.as_mut())
+        {
+            metadata.insert(
+                "mesh.destination.principal".to_string(),
+                principal.to_string(),
+            );
+        }
         self.finalize_tcp_opened_once();
     }
 
@@ -542,6 +570,23 @@ mod tests {
         }
     }
 
+    /// A cross-cluster target: the materializer drops `mesh.spiffe_id`.
+    fn undeclared_target() -> crate::config::types::UpstreamTarget {
+        let mut target = selected_target();
+        target
+            .tags
+            .remove(crate::proxy::hbone_pool::MESH_SPIFFE_ID_TAG);
+        target
+    }
+
+    fn opened_finalized(lifecycle: &CapturedMeshEgressLifecycle) -> bool {
+        lifecycle
+            .stream_ctx
+            .as_ref()
+            .and_then(|ctx| ctx.metadata.as_ref())
+            .is_some_and(crate::plugins::mesh::prometheus_helpers::mesh_tcp_opened_finalized)
+    }
+
     fn observe_disconnect(
         lifecycle: &mut CapturedMeshEgressLifecycle,
     ) -> tokio::sync::oneshot::Receiver<StreamTransactionSummary> {
@@ -791,6 +836,80 @@ mod tests {
             Some(DisconnectCause::GracefulShutdown)
         );
         assert!(summary.connection_error.is_none());
+    }
+
+    // Issue #8094: only the finished handshake names a cross-cluster peer, so
+    // TCP opened waits for it and shares the label with closed and the bytes.
+    #[tokio::test]
+    async fn undeclared_target_finalizes_opened_with_the_verified_tunnel_peer() {
+        const PEER: &str = "spiffe://remote.local/ns/default/sa/orders";
+        let id = "captured-egress-undeclared-peer";
+        let mut lifecycle = start_configured_lifecycle(
+            id,
+            BackendScheme::Tcp,
+            vec![exporter("captured-egress-undeclared-peer-prometheus")],
+            vec![],
+        )
+        .await;
+        let target = undeclared_target();
+        lifecycle.set_target(&target);
+        assert!(!opened_finalized(&lifecycle), "opened waits for the tunnel");
+        lifecycle.set_tunnel_peer(&target, Some(&Arc::from(PEER)));
+        assert!(opened_finalized(&lifecycle));
+        lifecycle.complete_tcp(&crate::proxy::tcp_proxy::StreamCopyResult {
+            bytes_client_to_backend: 42,
+            bytes_backend_to_client: 84,
+            first_failure: None,
+        });
+        let rx = observe_disconnect(&mut lifecycle);
+        drop(lifecycle);
+        disconnected(rx).await;
+        assert_tcp_metrics(id, Some((42, 84)), PEER);
+    }
+
+    #[tokio::test]
+    async fn undeclared_target_with_a_failed_dial_stays_unknown_and_balanced() {
+        let id = "captured-egress-undeclared-failed-dial";
+        let mut lifecycle = start_configured_lifecycle(
+            id,
+            BackendScheme::Tcp,
+            vec![exporter("captured-egress-undeclared-failed-prometheus")],
+            vec![],
+        )
+        .await;
+        lifecycle.set_target(&undeclared_target());
+        let rx = observe_disconnect(&mut lifecycle);
+        drop(lifecycle);
+        disconnected(rx).await;
+        assert_tcp_metrics(id, Some((0, 0)), "unknown");
+    }
+
+    #[tokio::test]
+    async fn tunnel_peer_never_replaces_a_declared_destination() {
+        let id = "captured-egress-declared-peer";
+        let mut lifecycle = start_configured_lifecycle(
+            id,
+            BackendScheme::Tcp,
+            vec![exporter("captured-egress-declared-peer-prometheus")],
+            vec![],
+        )
+        .await;
+        let target = selected_target();
+        lifecycle.set_target(&target);
+        assert!(
+            opened_finalized(&lifecycle),
+            "a declared target never waits"
+        );
+        let relay: Arc<str> = Arc::from("spiffe://cluster.local/ns/edge/sa/relay");
+        lifecycle.set_tunnel_peer(&target, Some(&relay));
+        let rx = observe_disconnect(&mut lifecycle);
+        drop(lifecycle);
+        disconnected(rx).await;
+        assert_tcp_metrics(
+            id,
+            Some((0, 0)),
+            "spiffe://cluster.local/ns/default/sa/orders",
+        );
     }
 
     #[tokio::test]

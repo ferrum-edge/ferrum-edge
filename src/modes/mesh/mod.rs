@@ -26,7 +26,9 @@ pub mod runtime;
 pub mod runtime_overlay_consumers;
 pub mod service_waypoint_l7;
 pub mod slice;
+pub mod stream_listener_scope;
 pub mod validate;
+pub mod workload_ports;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -64,7 +66,7 @@ use crate::modes::mesh::config::{
     MeshOutlierDetection, MeshPolicy, MeshRequestAuthentication, MeshSimpleLb, MeshTelemetryConfig,
     MeshTrafficPolicy, MeshTrafficPolicyTls, MtlsMode, PolicyScope, Resolution, ServiceEntry,
     ServiceEntryLocation, destination_rule_exported_to_namespace, destination_rule_lookup_tier,
-    resolve_target_port, service_entry_exported_to_namespace,
+    resolve_target_port, service_entries_by_precedence, service_entry_exported_to_namespace,
 };
 use crate::modes::mesh::config_consumer::native_client::NativeMeshClientConfig;
 use crate::modes::mesh::config_consumer::stock_xds_client::StockXdsClientConfig;
@@ -260,8 +262,8 @@ pub struct MeshListener {
     ///
     /// Only ever `true` for a wildcard TCP capture listener: those must serve
     /// whichever address families the installed `iptables` / `ip6tables`
-    /// REDIRECT rules divert at them, and a family with rules but no listener is
-    /// an `ECONNREFUSED` black hole. Always `false` for a specific-address
+    /// REDIRECT rules (or, in Ambient, the connect hooks) divert at them, and a
+    /// family with rules but no listener is an `ECONNREFUSED` black hole. Always `false` for a specific-address
     /// (loopback) bind, where each family gets its own listener instead — a
     /// dual-stack socket only receives v4-mapped traffic on the WILDCARD.
     pub dual_stack: bool,
@@ -538,6 +540,11 @@ pub struct MeshRuntimeConfig {
     /// typed mesh model.
     pub stock_xds_limits: crate::xds::stock::StockXdsLimits,
     pub topology: MeshTopology,
+    /// The gateway this process's stream listeners answer for
+    /// ([`EnvConfig::stream_gateway_ref`], `FERRUM_STREAM_GATEWAY_REF`): `mesh`,
+    /// `namespace/name`, or none. A VirtualService L4 route that names no such
+    /// gateway opens no listener here.
+    pub stream_gateway_ref: Option<Arc<str>>,
     pub inbound_listen_addr: SocketAddr,
     pub outbound_listen_addr: SocketAddr,
     pub hbone_listen_addr: SocketAddr,
@@ -585,11 +592,11 @@ pub struct MeshRuntimeConfig {
     /// Mesh xDS client connect timeout in seconds. `0` disables tonic's
     /// explicit connect timeout.
     pub xds_connect_timeout_seconds: u64,
-    /// Operator-configured trust-domain aliases — additional SPIFFE trust
-    /// domains accepted as equivalent to the peer cert's trust domain when
-    /// validating HBONE baggage `source.principal`. Default empty: strict
-    /// same-trust-domain match. Mirror of Istio
-    /// `MeshConfig.trustDomainAliases`.
+    /// Operator-configured trust-domain aliases — SPIFFE trust domains
+    /// equivalent to this data plane's own when validating HBONE baggage
+    /// `source.principal`. A peer outside that set may assert identities of
+    /// its own trust domain only. Default empty: strict same-trust-domain
+    /// match. Mirror of Istio `MeshConfig.trustDomainAliases`.
     pub trust_domain_aliases: Vec<crate::identity::TrustDomain>,
     /// Identity-asserting infrastructure SVIDs trusted to rewrite the authz
     /// principal via HBONE baggage `source.principal`. Empty means
@@ -615,6 +622,10 @@ pub struct MeshRuntimeConfig {
     /// (`key1=val1,key2=val2`); empty when unset. The Kubernetes injector
     /// (Phase D) can populate this from pod labels via the downward API.
     pub workload_labels: std::collections::HashMap<String, String>,
+    /// The ports the workload behind this Sidecar serves, as stated in
+    /// `FERRUM_MESH_WORKLOAD_PORTS`; the injector fills it from the pod spec.
+    /// `None` when not stated, an empty set when the workload serves none.
+    pub workload_ports: Option<BTreeSet<u16>>,
     /// Workload X.509-SVID certificate chain used for mesh-originated backend
     /// mTLS when DestinationRule `ISTIO_MUTUAL` is projected onto an upstream.
     /// Sourced from `FERRUM_GATEWAY_SVID_CERT_PATH`.
@@ -918,6 +929,9 @@ impl MeshRuntimeConfig {
         )?;
         let workload_labels =
             parse_workload_labels(resolve_ferrum_var("FERRUM_MESH_WORKLOAD_LABELS").as_deref())?;
+        let workload_ports = workload_ports::parse_workload_ports(
+            resolve_ferrum_var(workload_ports::WORKLOAD_PORTS_ENV).as_deref(),
+        )?;
 
         let trust_domain_aliases = env_config
             .mesh_trust_domain_aliases
@@ -1047,6 +1061,7 @@ impl MeshRuntimeConfig {
             stock_xds_allow_plaintext,
             stock_xds_limits,
             topology,
+            stream_gateway_ref: env_config.stream_gateway_ref.clone(),
             inbound_listen_addr,
             outbound_listen_addr,
             hbone_listen_addr,
@@ -1066,6 +1081,7 @@ impl MeshRuntimeConfig {
             unix_socket_allowed_roots,
             unix_socket_allowed_uids,
             workload_labels,
+            workload_ports,
             workload_svid_cert_path,
             workload_svid_key_path,
             workload_svid_trust_bundle_path,
@@ -1211,20 +1227,13 @@ impl MeshRuntimeConfig {
                 listeners
             }
             MeshTopology::Ambient => {
-                let mut listeners = vec![
-                    MeshListener {
-                        direction: MeshTrafficDirection::Outbound,
-                        kind: MeshListenerKind::PlaintextCapture,
-                        addr: self.outbound_listen_addr,
-                        dual_stack: false,
-                    },
-                    MeshListener {
-                        direction: MeshTrafficDirection::Inbound,
-                        kind: MeshListenerKind::HboneTermination,
-                        addr: self.hbone_listen_addr,
-                        dual_stack: false,
-                    },
-                ];
+                let mut listeners = self.ambient_outbound_capture_listeners();
+                listeners.push(MeshListener {
+                    direction: MeshTrafficDirection::Inbound,
+                    kind: MeshListenerKind::HboneTermination,
+                    addr: self.hbone_listen_addr,
+                    dual_stack: false,
+                });
                 listeners.extend(self.udp_capture_listener());
                 listeners
             }
@@ -1246,6 +1255,30 @@ impl MeshRuntimeConfig {
                 dual_stack: false,
             }],
         }
+    }
+
+    /// The Ambient outbound capture listeners: one address set that serves both
+    /// address families.
+    ///
+    /// The connect hooks hand a captured connection to the loopback address of
+    /// its own family, `127.0.0.1` for IPv4 and `::1` for IPv6, so an IPv4
+    /// listener alone refuses every captured IPv6 connection. The capture ranges
+    /// belong to the node-agent, a separate process, so the plan does not depend
+    /// on them.
+    ///
+    /// A specific address stays as configured: the hooks never send a connection
+    /// to one, in either family, so there is no other half to add.
+    fn ambient_outbound_capture_listeners(&self) -> Vec<MeshListener> {
+        sidecar_capture_listener_addrs(self.outbound_listen_addr, true)
+            .unwrap_or_else(|_| vec![(self.outbound_listen_addr, false)])
+            .into_iter()
+            .map(|(addr, dual_stack)| MeshListener {
+                direction: MeshTrafficDirection::Outbound,
+                kind: MeshListenerKind::PlaintextCapture,
+                addr,
+                dual_stack,
+            })
+            .collect()
     }
 
     /// Whether this Sidecar must serve IPv6 CAPTURED TCP, i.e. whether
@@ -1799,6 +1832,8 @@ fn prepare_normalized_gateway_config_for_mesh(
     mesh_slice
         .validate_node_waypoint_capture_inventory()
         .map_err(|error| anyhow::anyhow!("Mesh slice validation failed: {error}"))?;
+    // Before any check below can refuse the slice for one of these routes.
+    stream_listener_scope::admit_virtual_service_l4_routes(&mut config, runtime);
     // This is the untrusted/operator boundary. Reserved mesh IDs are invalid
     // here exactly like every other leading-underscore ID. Only after this
     // strict gate succeeds may the trusted materializers below create reserved
@@ -1811,7 +1846,7 @@ fn prepare_normalized_gateway_config_for_mesh(
         ));
     }
 
-    let mesh_errors = config.validate_mesh_fields();
+    let mesh_errors = config.validate_mesh_slice_fields();
     if !mesh_errors.is_empty() {
         return Err(anyhow::anyhow!(
             "Mesh configuration validation failed: {}",
@@ -1845,6 +1880,17 @@ fn prepare_normalized_gateway_config_for_mesh(
         };
     warn_connection_sni_bare_service_fqdn(mesh_slice, &runtime.cluster_domain);
     materialize_sidecar_l4_source_selectors(&mut config, runtime, mesh_slice);
+    // Before anything is materialized beside the carried VirtualService L4
+    // routes: a route on a port of the application must not claim it from an
+    // inbound route or a Sidecar `ingress[]` bind.
+    let own_listener_ports =
+        stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load());
+    stream_listener_scope::refuse_workload_port_routes(
+        &mut config,
+        runtime,
+        mesh_slice,
+        &own_listener_ports,
+    );
     inject_mesh_global_plugins(&mut config, runtime, mesh_slice);
     embed_cross_namespace_destination_workloads_in_authz(
         &mut config,
@@ -1902,6 +1948,11 @@ fn prepare_normalized_gateway_config_for_mesh(
     // path as every other NodeWaypoint UDP/DTLS surface.
     materialize_node_waypoint_udp_listeners(&mut config, runtime, mesh_slice);
     fail_closed_node_waypoint_udp_dtls_scoped_policies(&mut config, runtime);
+    // Every source of a stream listener has run. A listener on a port this
+    // data plane uses itself fails validation of the whole configuration, or
+    // its bind; leave out that route only.
+    stream_listener_scope::refuse_conflicting_stream_listeners(&mut config, &own_listener_ports);
+    stream_listener_scope::bind_sidecar_routes_to_loopback(&mut config, runtime);
     // A cross-namespace destination clone (issue #7499) stays in place while
     // rules apply, but rule matching skips it (it takes its policy from the
     // destination source it is refreshed from below, which rules match as the
@@ -2275,9 +2326,10 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Vec::new(),
         };
         // A NodeWaypoint-enrolled backing pod is reachable only through its
-        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
-        // to it over HBONE instead of dialing the pod (issue #7780). Built from
-        // the same backing set as the relay inventory; never admits anything.
+        // node's NodeWaypoint, so the ServiceWaypoint relays (byte stream, issue
+        // #7780; datagram, issue #8087) tunnel to it over HBONE instead of
+        // dialing the pod. Built from the same backing set as the relay
+        // inventory; never admits anything.
         let inbound_relay_node_waypoint_hops =
             crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
                 service_waypoint_backing.iter().copied(),
@@ -3083,6 +3135,77 @@ fn node_waypoint_udp_resource_id(
     Some(id)
 }
 
+/// The ports this process's stream-proxy validator reserves
+/// ([`EnvConfig::reserved_gateway_ports`]: proxy HTTP/HTTPS, admin HTTP/HTTPS,
+/// CP gRPC, and the mesh UDP capture port where it binds), published by mesh
+/// startup from the same `EnvConfig` the serving `ProxyState` validates with
+/// (issue #7855). Empty until published, so read-only callers that never serve
+/// keep the previous behavior.
+static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16>>> =
+    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
+
+/// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS and
+/// EgressGateway stream materializers must skip (issue #7855), and every other
+/// stream route is refused on. Mesh startup calls this with
+/// [`EnvConfig::reserved_gateway_ports`].
+#[doc(hidden)]
+pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
+    GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
+}
+
+/// Ports a materialized stream listener must not claim.
+///
+/// The stream-proxy validator refuses a colliding port for the WHOLE slice, so
+/// a materializer skips just the claimant that names one of these. `is_own`
+/// tells which proxies the caller itself materialized in an earlier generation
+/// and is about to replace.
+fn reserved_stream_listen_ports(
+    config: &GatewayConfig,
+    runtime: &MeshRuntimeConfig,
+    is_own: fn(&Proxy) -> bool,
+) -> HashSet<u16> {
+    // Ports the mesh runtime itself binds (HBONE, transparent inbound capture,
+    // DNS, …). Claiming one would take the node's mesh datapath down. And ports
+    // the proxy's own stream-proxy validator reserves (proxy/admin/CP gRPC
+    // listeners, issue #7855). A claimant on one of them would be materialized
+    // and then fail `validate_stream_proxy_port_conflicts`, which is fatal
+    // outside DP mode: the WHOLE slice would be rejected, freezing the node's
+    // config (policy changes included) until the claimant went away. Skipping
+    // only that claimant keeps the rest of the slice applying.
+    let mut reserved_ports =
+        stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load());
+    // Ports already claimed by a stream proxy in THIS generation (sidecar
+    // ingress binds, …). Those were materialized earlier and win. A
+    // VirtualService L4 route is the exception: it yields its port to every
+    // other source (`refuse_conflicting_stream_listeners`).
+    reserved_ports.extend(
+        config
+            .proxies
+            .iter()
+            .filter(|proxy| {
+                proxy.dispatch_kind.is_stream()
+                    && !crate::proxy::stream_match::is_istio_vs_l4_proxy_id(&proxy.id)
+                    && !is_own(proxy)
+            })
+            .filter_map(|proxy| proxy.listen_port),
+    );
+    reserved_ports.remove(&0);
+    reserved_ports
+}
+
+/// The backend egress policy the serving `ProxyState` screens plugin endpoints
+/// with, published by mesh startup from the same `EnvConfig`. `None` until
+/// published, so read-only callers that never serve screen nothing here.
+static GATEWAY_EGRESS_POLICY: arc_swap::ArcSwapOption<crate::config::BackendEgressPolicy> =
+    arc_swap::ArcSwapOption::const_empty();
+
+/// Publish the node's backend egress policy for the mesh `jwks_auth` providers
+/// ([`withhold_denied_jwks_source`]).
+#[doc(hidden)]
+pub fn publish_gateway_egress_policy(policy: crate::config::BackendEgressPolicy) {
+    GATEWAY_EGRESS_POLICY.store(Some(Arc::new(policy)));
+}
+
 /// Materialize NodeWaypoint UDP and DTLS **service listeners** from the mesh
 /// service inventory (issue #3286).
 ///
@@ -3140,7 +3263,8 @@ fn node_waypoint_udp_resource_id(
 /// - a port the stream-proxy validator reserves for the gateway's own
 ///   proxy/admin/CP gRPC listeners (`publish_gateway_reserved_ports`, issue
 ///   #7855): materializing it would fail validation for the whole slice,
-/// - a port already claimed by another stream proxy in this generation,
+/// - a port already claimed by another stream proxy in this generation, except a
+///   VirtualService L4 route, which yields the port instead,
 /// - a port whose claimants disagree on frontend posture (`udp` beside `dtls`):
 ///   a shared socket is built from ONE posture before any route can be
 ///   selected, so EVERY claimant on that port is refused rather than letting
@@ -3170,23 +3294,6 @@ fn node_waypoint_udp_resource_id(
 /// live process-global steering datapath. Preparation is not commit —
 /// `apply_destination_rules`, validation, and revision acceptance can still
 /// reject the candidate, and read-only callers reach this path too.
-/// The ports this process's stream-proxy validator reserves
-/// ([`EnvConfig::reserved_gateway_ports`]: proxy HTTP/HTTPS, admin HTTP/HTTPS,
-/// CP gRPC, and the mesh UDP capture port where it binds), published by mesh
-/// startup from the same `EnvConfig` the serving `ProxyState` validates with
-/// (issue #7855). Empty until published, so read-only callers that never serve
-/// keep the previous behavior.
-static GATEWAY_RESERVED_PORTS: std::sync::LazyLock<arc_swap::ArcSwap<HashSet<u16>>> =
-    std::sync::LazyLock::new(|| arc_swap::ArcSwap::from_pointee(HashSet::new()));
-
-/// Publish the gateway-reserved ports the NodeWaypoint UDP/DTLS materializer
-/// must skip (issue #7855). Mesh startup calls this with
-/// [`EnvConfig::reserved_gateway_ports`].
-#[doc(hidden)]
-pub fn publish_gateway_reserved_ports(ports: HashSet<u16>) {
-    GATEWAY_RESERVED_PORTS.store(Arc::new(ports));
-}
-
 fn materialize_node_waypoint_udp_listeners(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -3219,38 +3326,8 @@ fn materialize_node_waypoint_udp_listeners(
         return;
     };
 
-    // Ports the mesh runtime itself binds (HBONE, transparent inbound capture,
-    // …). Claiming one would take the node's mesh datapath down.
-    let mut reserved_ports: HashSet<u16> = runtime
-        .listener_plan()
-        .iter()
-        .map(|listener| listener.addr.port())
-        .filter(|port| *port != 0)
-        .collect();
-    // Ports the proxy's own stream-proxy validator reserves (proxy/admin/CP
-    // gRPC listeners, issue #7855). A Service on one of them would be
-    // materialized and then fail `validate_stream_proxy_port_conflicts`, which
-    // is fatal outside DP mode: the WHOLE slice would be rejected, freezing the
-    // node's config (policy changes included) until the Service went away.
-    // Skipping only that claimant keeps the rest of the slice applying.
-    reserved_ports.extend(
-        GATEWAY_RESERVED_PORTS
-            .load()
-            .iter()
-            .copied()
-            .filter(|port| *port != 0),
-    );
-    // Ports already claimed by a stream proxy in THIS generation (VirtualService
-    // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
-    // win; a datagram listener never shares a port with them.
-    for proxy in &config.proxies {
-        if proxy.dispatch_kind.is_stream()
-            && let Some(port) = proxy.listen_port
-            && port != 0
-        {
-            reserved_ports.insert(port);
-        }
-    }
+    // A datagram listener never shares a port with any of these.
+    let reserved_ports = reserved_stream_listen_ports(config, runtime, |_| false);
 
     // (port) -> candidates. Compatible plain-UDP claimants share ONE listener
     // and are demultiplexed by the exact local destination address the kernel
@@ -5733,17 +5810,38 @@ fn carried_route_plugin_body_is_translator_shaped(
 /// literal host, bounded port and percentage), and the plugin cache
 /// constructs it with the node's own client when it builds the generation.
 fn carried_route_plugin_body_constructs(plugin_name: &str, config: &serde_json::Value) -> bool {
-    use crate::plugins::{
-        cors::CorsPlugin, request_termination::RequestTermination,
-        request_transformer::RequestTransformer, response_transformer::ResponseTransformer,
-    };
     match plugin_name {
-        "request_transformer" => RequestTransformer::new(config).is_ok(),
-        "response_transformer" => ResponseTransformer::new(config).is_ok(),
-        "request_termination" => RequestTermination::new(config).is_ok(),
-        "cors" => CorsPlugin::new(config).is_ok(),
+        "request_transformer" | "response_transformer" | "request_termination" | "cors" => {
+            validate_translated_route_plugin(plugin_name, config).is_ok()
+        }
         "request_mirror" => true,
         _ => false,
+    }
+}
+
+/// Construct a route plugin the Kubernetes translator emitted for a
+/// VirtualService, as the data plane serving the route will.
+///
+/// The translator runs this before it publishes the VirtualService, so a body
+/// a plugin constructor refuses refuses that VirtualService instead of every
+/// slice carrying it. Kinds whose constructor needs a network client are not
+/// judged (see [`carried_route_plugin_body_constructs`]).
+pub(crate) fn validate_translated_route_plugin(
+    plugin_name: &str,
+    config: &serde_json::Value,
+) -> Result<(), String> {
+    use crate::plugins::{
+        cors::CorsPlugin, mesh_route_dispatch::MeshRouteDispatch,
+        request_termination::RequestTermination, request_transformer::RequestTransformer,
+        response_transformer::ResponseTransformer,
+    };
+    match plugin_name {
+        "mesh_route_dispatch" => MeshRouteDispatch::new(config).map(drop),
+        "request_transformer" => RequestTransformer::new(config).map(drop),
+        "response_transformer" => ResponseTransformer::new(config).map(drop),
+        "request_termination" => RequestTermination::new(config).map(drop),
+        "cors" => CorsPlugin::new(config).map(drop),
+        _ => Ok(()),
     }
 }
 
@@ -9090,8 +9188,16 @@ fn weighted_split_dispatch_plugin_id(proxy_id: &str) -> String {
 
 /// The residual upstream holding external host `index` of a leg-dispatched
 /// split (issue #7387). A clash with any existing id refuses the split.
+///
+/// A split id can already use up the resource id limit; its residuals then get
+/// a digest-bound id, which starts like the split's own.
 fn weighted_split_external_upstream_id(split_id: &str, index: usize) -> String {
-    format!("{split_id}-external-{index}")
+    let id = format!("{split_id}-external-{index}");
+    if id.len() <= crate::config::types::MAX_ID_LENGTH {
+        return id;
+    }
+    let identity = format!("{}|{split_id}|external|{index}", split_id.len());
+    crate::config::types::digest_bound_resource_id(id, &identity, 0)
 }
 
 /// The legs of a weighted split dispatched leg by leg (issue #7387): each
@@ -10039,7 +10145,19 @@ fn east_west_gateway_proxy(gateway: &EastWestGateway, listen_port: u16) -> Proxy
 }
 
 fn mesh_east_west_proxy_id(namespace: &str, name: &str) -> String {
-    format!("__mesh-east-west-{namespace}-{name}").replace(['/', '.'], "-")
+    format!("{MESH_EAST_WEST_PROXY_ID_PREFIX}{namespace}-{name}").replace(['/', '.'], "-")
+}
+
+/// Id prefix of the east-west gateway's per-gateway passthrough proxies.
+const MESH_EAST_WEST_PROXY_ID_PREFIX: &str = "__mesh-east-west-";
+/// Id prefix of the east-west gateway's per-Service passthrough proxies.
+const MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX: &str = "__mesh-ew-svc-";
+
+/// True when `id` is a proxy an east-west gateway serves on its own listen
+/// port. Input ids cannot start with `_`, so only the materializer creates it.
+fn is_east_west_gateway_proxy_id(id: &str) -> bool {
+    id.starts_with(MESH_EAST_WEST_PROXY_ID_PREFIX)
+        || id.starts_with(MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX)
 }
 
 // ── East-west service proxy materialization ──────────────────────────────
@@ -10673,7 +10791,7 @@ fn east_west_service_proxy(
 fn mesh_east_west_service_proxy_id(namespace: &str, name: &str, sni_label: &str) -> String {
     let namespace = sanitize_egress_host_id_part(namespace);
     let name = sanitize_egress_host_id_part(name);
-    format!("__mesh-ew-svc-{namespace}-{name}.{sni_label}")
+    format!("{MESH_EAST_WEST_SERVICE_PROXY_ID_PREFIX}{namespace}-{name}.{sni_label}")
 }
 
 /// East-west per-service upstream id; component encoding and the
@@ -12225,7 +12343,14 @@ fn admit_sidecar_ingress_listeners<'a>(
                 );
                 return false;
             }
-            if claimed_ports.contains(&listener.port) || bind_overrides.contains_key(&listener.port)
+            // A stream bind is also checked against the ports the stream-proxy
+            // validator reserves, which `claimed_ports` leaves out on purpose:
+            // they need not be bound here, so an application may use one.
+            let reserved = listener.is_stream_family()
+                && GATEWAY_RESERVED_PORTS.load().contains(&listener.port);
+            if reserved
+                || claimed_ports.contains(&listener.port)
+                || bind_overrides.contains_key(&listener.port)
             {
                 warn!(
                     local_spiffe = %sanitize_startup_scalar(local_spiffe.to_string()),
@@ -14173,6 +14298,10 @@ pub(crate) fn mesh_external_udp_relay_proxy(
 /// `hosts[]`. An entry the gateway half refuses outright can never admit the
 /// source's CONNECT, so materializing a route for it would only manufacture a
 /// guaranteed black hole.
+///
+/// When two entries declare one address and port, the first in
+/// [`service_entries_by_precedence`] order supplies the route, as on the
+/// gateway.
 fn materialize_mesh_external_udp_egress_upstreams(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -14204,7 +14333,11 @@ fn materialize_mesh_external_udp_egress_upstreams(
     let now = crate::time_compat::UtcTimestamp::now();
     let mut upstreams: Vec<Upstream> = Vec::new();
 
-    'service_entries: for entry in &mesh_slice.service_entries {
+    'service_entries: for entry in service_entries_by_precedence(
+        &mesh_slice.service_entries,
+        &runtime.namespace,
+        &mesh_slice.istio_root_namespace,
+    ) {
         if entry.location != ServiceEntryLocation::MeshExternal {
             continue;
         }
@@ -14291,7 +14424,7 @@ fn materialize_mesh_external_udp_egress_upstreams(
             // No numeric `targetPort` is applied here: the source keys and names
             // the SERVICE port (the captured original destination and the CONNECT
             // authority both carry it); resolving the dial port is the gateway's job.
-            let endpoints = resolve_static_udp_dial_endpoints(entry, port_spec, None);
+            let endpoints = resolve_declared_udp_dial_endpoints(entry, port_spec, None);
             if endpoints.is_empty() {
                 warn!(
                     service_entry = %sanitize_startup_scalar(entry.name.to_string()),
@@ -14314,7 +14447,7 @@ fn materialize_mesh_external_udp_egress_upstreams(
                     );
                     break 'service_entries;
                 }
-                // `resolve_static_udp_dial_endpoints` resolves the DIAL port; the
+                // `resolve_declared_udp_dial_endpoints` resolves the DIAL port; the
                 // captured original destination and the CONNECT authority both
                 // carry the SERVICE port, which is what the gateway admits.
                 let dest_ip = endpoint.host.clone();
@@ -16450,8 +16583,11 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
         .iter()
         .filter(|entry| service_entry_exported_to_namespace(entry, client_namespace))
         .collect();
-    let service_entry_hosts =
-        index_service_entry_host_owners(visible_service_entries.iter().copied());
+    let service_entry_hosts = index_service_entry_host_owners(
+        visible_service_entries.iter().copied(),
+        client_namespace,
+        &mesh_slice.istio_root_namespace,
+    );
 
     // Istio resolves the DestinationRule for a destination HOST, so tier
     // arbitration is per destination host, not per upstream. Arbitrating per
@@ -16632,11 +16768,14 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
     // namespaces. Counted, then reported ONCE — a per-rule warning would be
     // per-reload × per-DP spam.
     let mut refused_out_of_lookup_path = 0usize;
-    // Upstreams governed by a tenant rule whose local TLS file did not resolve
-    // under a tenant file root on THIS node. Their backend TLS is marked
-    // refused after every rule has applied, so every TLS build for those
-    // destinations fails while the rest of the slice applies.
-    let mut tls_file_refused_upstreams: HashSet<usize> = HashSet::new();
+    // Upstreams governed by a rule whose TLS settings THIS node cannot honour:
+    // a tenant rule's local TLS file did not resolve under a tenant file root,
+    // or the settings cannot be projected here (`ISTIO_MUTUAL` with no
+    // identity to present, contradictory trust settings). Their backend TLS is
+    // marked refused after every rule has applied, so every TLS build for
+    // those destinations fails while the rest of the slice applies: one rule
+    // never decides whether every other destination gets its update.
+    let mut tls_refused_upstreams: HashSet<usize> = HashSet::new();
     // Client TLS modes the winning rules applied, per upstream index, for the
     // EgressGateway origination decision (issue #7236).
     let mut applied_client_tls_modes: HashMap<usize, AppliedClientTlsModes> = HashMap::new();
@@ -16806,7 +16945,7 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                      identity, which never uses that material"
                 );
             }
-            tls_file_refused_upstreams.extend(tls_bearing_indices.iter().copied());
+            tls_refused_upstreams.extend(tls_bearing_indices.iter().copied());
         }
         let dr = prepared.as_ref().map_or(dr, |prepared| prepared.as_ref());
         // Built once per rule, only when it governs a passthrough upstream.
@@ -16827,7 +16966,20 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
             };
             let upstream = &mut config.upstreams[idx];
             if let Some(ref policy) = dr.traffic_policy {
-                apply_traffic_policy_to_upstream(upstream, policy, runtime)?;
+                if let Err(error) = apply_traffic_policy_to_upstream(upstream, policy, runtime) {
+                    warn!(
+                        rule_namespace = %sanitize_startup_scalar(dr.namespace.to_string()),
+                        rule = %sanitize_startup_scalar(dr.name.to_string()),
+                        upstream = %sanitize_startup_scalar(upstream.id.to_string()),
+                        reason = %sanitize_startup_scalar(error.to_string()),
+                        "DestinationRule trafficPolicy.tls cannot be applied on this node; \
+                         backend TLS for the destination is refused and fails closed"
+                    );
+                    tls_refused_upstreams.insert(idx);
+                }
+                // Recorded for a refused posture too: an EgressGateway route
+                // must still originate TLS (and fail) instead of staying
+                // plaintext.
                 if let Some(ref tls) = policy.tls {
                     applied_client_tls_modes.entry(idx).or_default().top_level = Some(tls.mode);
                 }
@@ -16985,27 +17137,18 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
                 // Resolve per-port backend TLS over the upstream base, mirroring
                 // the per-subset TLS overlay. Computed before the `override_slot`
                 // mutable borrow. Fail-closed: an unresolvable per-port TLS
-                // (e.g. ISTIO_MUTUAL without SVID material) rejects the slice
-                // rather than silently downgrading the port's backend posture.
-                let resolved_port_tls = if let Some(ref port_tls) = port_policy.tls {
-                    let mut slot = upstream_base_tls.clone();
-                    apply_traffic_policy_tls_to_backend_config(
-                        &mut slot,
+                // (e.g. ISTIO_MUTUAL without SVID material) refuses this
+                // port's backend TLS rather than silently downgrading its
+                // posture.
+                let resolved_port_tls = port_policy.tls.as_ref().map(|port_tls| {
+                    overlay_traffic_policy_tls_or_refuse(
+                        &upstream_base_tls,
                         port_tls,
                         runtime,
                         &format!("{upstream_id_for_tls}/port-{port}"),
                         upstream_presents_dynamic_svid,
                     )
-                    .map_err(|e| {
-                        anyhow::anyhow!(
-                            "DestinationRule portLevelSettings.tls projection failed for \
-                             upstream={upstream_id_for_tls:?} port=\"{port}\": {e}"
-                        )
-                    })?;
-                    Some(slot)
-                } else {
-                    None
-                };
+                });
 
                 let is_owner_entry =
                     outbound_upstream_owner_port.get(&upstream_owner_key) == Some(port);
@@ -17354,11 +17497,11 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
     // upstream's `resolved_subset_tls` map. Runs once after all DRs are
     // applied so subset TLS layers over the FINAL upstream-level TLS rather
     // than whatever value a mid-loop pass would have observed.
-    resolve_subset_traffic_policy(config, runtime)?;
+    resolve_subset_traffic_policy(config, runtime);
 
     // Runs after the subset pass so no scope (upstream, per-port, subset) can
-    // keep the refused rule's file reference or fall back to a weaker posture.
-    for &idx in &tls_file_refused_upstreams {
+    // keep the refused rule's TLS material or fall back to a weaker posture.
+    for &idx in &tls_refused_upstreams {
         if let Some(upstream) = config.upstreams.get_mut(idx) {
             fail_closed_upstream_backend_tls(upstream);
         }
@@ -17450,8 +17593,9 @@ fn project_node_waypoint_leg_origination(
 
 /// Fail an upstream's backend TLS closed at every scope (upstream, per-port,
 /// subset). Used when a DestinationRule's local TLS file is refused on this
-/// node: the destination must not fall back to the PeerAuthentication default,
-/// system roots, the global CA, or the gateway's own client certificate.
+/// node, or its top-level `trafficPolicy.tls` cannot be applied here: the
+/// destination must not fall back to the PeerAuthentication default, system
+/// roots, the global CA, or the gateway's own client certificate.
 ///
 /// The refusal is explicit: every scope keeps no material and carries
 /// [`BackendTlsConfig::tls_refused`], which every backend TLS builder checks
@@ -17496,16 +17640,12 @@ fn fail_closed_upstream_backend_tls(upstream: &mut Upstream) {
 /// HTTP connection-pool fields by
 /// [`GatewayConfig::resolve_dispatch_port_overrides`].
 ///
-/// Fail-closed: any subset whose `trafficPolicy.tls` cannot be resolved
-/// (e.g., `ISTIO_MUTUAL` requested without SVID material) rejects the entire
-/// slice via `Err`, matching [`apply_traffic_policy_tls_to_upstream`]'s
-/// upstream-level semantics. Silently degrading to upstream-level TLS would
-/// turn an operator-requested mTLS posture into whatever the upstream defaults
-/// to (potentially `SIMPLE` with a public CA).
-fn resolve_subset_traffic_policy(
-    config: &mut GatewayConfig,
-    runtime: &MeshRuntimeConfig,
-) -> Result<(), anyhow::Error> {
+/// Fail-closed: a subset whose `trafficPolicy.tls` cannot be resolved (e.g.,
+/// `ISTIO_MUTUAL` requested without SVID material) has that subset's backend
+/// TLS refused ([`overlay_traffic_policy_tls_or_refuse`]). Silently degrading
+/// to upstream-level TLS would turn an operator-requested mTLS posture into
+/// whatever the upstream defaults to (potentially `SIMPLE` with a public CA).
+fn resolve_subset_traffic_policy(config: &mut GatewayConfig, runtime: &MeshRuntimeConfig) {
     for upstream in &mut config.upstreams {
         let Some(subsets) = upstream.subsets.as_ref() else {
             // No subsets — make sure any stale map from a previous apply
@@ -17523,29 +17663,15 @@ fn resolve_subset_traffic_policy(
         for subset in subsets {
             let tp = subset.traffic_policy.as_ref();
             // Per-subset TLS overlay, resolved over the upstream-level TLS.
-            let resolved_tls = if let Some(subset_tls) = tp.and_then(|tp| tp.tls.as_ref()) {
-                let identity = format!("{}/{}", upstream.id, subset.name);
-                let mut slot = upstream_base_tls.clone();
-                apply_traffic_policy_tls_to_backend_config(
-                    &mut slot,
+            let resolved_tls = tp.and_then(|tp| tp.tls.as_ref()).map(|subset_tls| {
+                overlay_traffic_policy_tls_or_refuse(
+                    &upstream_base_tls,
                     subset_tls,
                     runtime,
-                    &identity,
+                    &format!("{}/{}", upstream.id, subset.name),
                     upstream_presents_dynamic_svid,
                 )
-                .map_err(|e| {
-                    anyhow::anyhow!(
-                        "DestinationRule subset trafficPolicy.tls projection failed for \
-                             upstream={:?} subset={:?}: {}",
-                        upstream.id,
-                        subset.name,
-                        e
-                    )
-                })?;
-                Some(slot)
-            } else {
-                None
-            };
+            });
             // Per-subset passive health (ejection thresholds), already resolved
             // from the subset's outlierDetection in apply_destination_rules.
             let passive = tp.and_then(|tp| tp.passive_health_check.clone());
@@ -17572,7 +17698,41 @@ fn resolve_subset_traffic_policy(
         }
         upstream.resolved_subset_tls = resolved_map;
     }
-    Ok(())
+}
+
+/// One DestinationRule port's or subset's backend TLS over the upstream's
+/// `base`, or the explicit refusal posture ([`BackendTlsConfig::refused`]) when
+/// this node cannot apply it: that port or subset then fails closed while the
+/// upstream's other scopes, and every other destination, keep serving.
+fn overlay_traffic_policy_tls_or_refuse(
+    base: &BackendTlsConfig,
+    tls: &MeshTrafficPolicyTls,
+    runtime: &MeshRuntimeConfig,
+    identity: &str,
+    presents_dynamic_svid: bool,
+) -> BackendTlsConfig {
+    let mut slot = base.clone();
+    match apply_traffic_policy_tls_to_backend_config(
+        &mut slot,
+        tls,
+        runtime,
+        identity,
+        presents_dynamic_svid,
+    ) {
+        Ok(()) => slot,
+        Err(error) => {
+            warn!(
+                destination = %sanitize_startup_scalar(identity.to_string()),
+                reason = %sanitize_startup_scalar(error.to_string()),
+                "DestinationRule trafficPolicy.tls cannot be applied on this node for this port \
+                 or subset; its backend TLS is refused and fails closed"
+            );
+            crate::tls::backend::record_backend_tls_refusal(
+                crate::tls::backend::BackendTlsRefusalSurface::SliceApply,
+            );
+            BackendTlsConfig::refused()
+        }
+    }
 }
 
 /// Project a `MeshTrafficPolicy` onto a per-port `UpstreamPortOverride` slot.
@@ -18167,6 +18327,10 @@ fn destination_rule_winner_candidate(
 /// posture continues to apply. When `policy.tls` is `Some(...)` the DR's
 /// TLS settings override the PeerAuthentication defaults via
 /// `apply_traffic_policy_tls_to_upstream`.
+///
+/// TLS is applied last: on `Err` every other field of the policy is already in
+/// place and the TLS fields are untouched, so the caller must fail the
+/// upstream's backend TLS closed ([`fail_closed_upstream_backend_tls`]).
 fn apply_traffic_policy_to_upstream(
     upstream: &mut Upstream,
     policy: &MeshTrafficPolicy,
@@ -18192,11 +18356,6 @@ fn apply_traffic_policy_to_upstream(
         apply_outlier_detection_to_passive(passive, od);
     }
 
-    // Backend TLS posture override from DestinationRule.trafficPolicy.tls.
-    if let Some(ref tls) = policy.tls {
-        apply_traffic_policy_tls_to_upstream(upstream, tls, runtime)?;
-    }
-
     // localityLbSetting projection. The current traffic policy owns this
     // mesh-derived slot, so a later matching DestinationRule with no
     // localityLbSetting clears an earlier value instead of leaving stale
@@ -18205,6 +18364,11 @@ fn apply_traffic_policy_to_upstream(
         .locality_lb_setting
         .as_ref()
         .map(into_upstream_locality);
+
+    // Backend TLS posture override from DestinationRule.trafficPolicy.tls.
+    if let Some(ref tls) = policy.tls {
+        apply_traffic_policy_tls_to_upstream(upstream, tls, runtime)?;
+    }
 
     Ok(())
 }
@@ -18655,16 +18819,20 @@ fn materialize_egress_gateway_proxies(
 
     // Stream-family egress proxies bind their own listen_port. Skip ports that
     // collide with the egress gateway's own mTLS-termination listener
-    // (`egress_listen_addr`, default 15090). Without this guard a ServiceEntry
-    // for, say, `external.io:15090/TCP` would materialize a stream proxy on
-    // the same port the gateway is already binding for HTTP-family egress,
-    // causing the stream listener bind to fail at runtime (EADDRINUSE) with
-    // no actionable signal to the operator.
-    let mut mesh_reserved_ports = std::collections::HashSet::new();
-    mesh_reserved_ports.insert(runtime.egress_listen_addr.port());
+    // (`egress_listen_addr`, default 15090), with a listener this process
+    // reserves (proxy, admin, ...), or with another stream proxy. Without this
+    // guard one ServiceEntry for, say, `external.io:15090/TCP` or the admin
+    // port would fail to bind, or fail validation for the whole slice.
+    let mesh_reserved_ports = reserved_stream_listen_ports(config, runtime, |proxy| {
+        proxy.id.starts_with(MESH_EGRESS_RESOURCE_ID_PREFIX)
+    });
 
     let (proxies, upstreams, udp_destinations) = build_egress_proxies_and_upstreams(
-        service_entries,
+        service_entries_by_precedence(
+            service_entries,
+            &runtime.namespace,
+            &mesh_slice.istio_root_namespace,
+        ),
         &runtime.namespace,
         &mesh_reserved_ports,
         runtime.egress_stream_enabled,
@@ -18743,10 +18911,17 @@ fn materialize_egress_gateway_proxies(
 /// `(authority host, service port)` pairs a `udp`-marked CONNECT may name, with
 /// the resolved `targetPort` the gateway's local socket dials.
 ///
+/// Two entries that need the same host route, listen port or UDP destination
+/// cannot both have it: the first one in `service_entries` does, and the later
+/// one is skipped with a warning. The caller passes the entries in
+/// [`service_entries_by_precedence`] order. [`service_entry_egress_conflicts`]
+/// reports the same outcome in the losing entry's status.
+///
 /// Only entries with `location == MeshExternal` are materialized. For each
 /// qualifying entry, one upstream per port is created (keyed by host + port
-/// number). DNS-resolution entries use the ServiceEntry hosts as backend
-/// targets; static-resolution entries use the endpoint addresses.
+/// number). DNS-resolution entries use the endpoint addresses when any are
+/// declared (each a DNS name or an IP), otherwise the ServiceEntry hosts, as
+/// backend targets; static-resolution entries use the endpoint addresses only.
 ///
 /// HTTP-family ports (`http`, `http2`, `grpc`, `tls`) are materialized as
 /// host-routed HTTP-family proxies sharing the egress gateway listener
@@ -18762,16 +18937,16 @@ fn materialize_egress_gateway_proxies(
 /// stream proxy and the outbound capture flow share the destination port so
 /// sidecars dialing the external host are routed to the egress gateway
 /// without rewriting the destination port. ServiceEntry ports that collide
-/// with `mesh_reserved_ports` (the egress gateway's own listener port) are
-/// skipped with a warning instead of materializing — letting them through
-/// would fail at listener bind time with EADDRINUSE.
+/// with `mesh_reserved_ports` ([`reserved_stream_listen_ports`]) are skipped
+/// with a warning instead of materializing — letting them through would fail
+/// at listener bind time, or fail validation for the whole slice.
 ///
 /// Stream egress listeners terminate SVID-mTLS (`frontend_tls: true`, sharing
 /// the mesh-inbound `ServerConfig` slot) and run `mesh_authz` at accept — the
 /// same authn/z as HTTP egress — unless `egress_stream_allow_plaintext` is set,
 /// which restores the legacy plaintext + unauthenticated posture.
-fn build_egress_proxies_and_upstreams(
-    service_entries: &[ServiceEntry],
+fn build_egress_proxies_and_upstreams<'a>(
+    service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
     namespace: &str,
     mesh_reserved_ports: &std::collections::HashSet<u16>,
     egress_stream_enabled: bool,
@@ -18905,10 +19080,11 @@ fn build_egress_proxies_and_upstreams(
 /// `endpoints[]` — the gateway never DNS-resolves the host in that mode. An
 /// endpoint IP is additionally admitted as an authority in its own right, but
 /// then its dial set is that ONE endpoint (never the whole set), so a CONNECT
-/// naming an endpoint reaches only the endpoint it named. Under `DNS`/`NONE`
-/// resolution the entry declares no dialable endpoint set, so the host's single
-/// dial endpoint is the host itself (resolved at dial time — the meaning of
-/// those modes) and endpoints admit nothing.
+/// naming an endpoint reaches only the endpoint it named. Under `DNS` with
+/// declared endpoints the host's dial set is those endpoints too (a DNS name is
+/// resolved at dial time), but an endpoint is no authority of its own. Without
+/// a declared set (`NONE`, or `DNS` with no endpoints) the host's single dial
+/// endpoint is the host itself, resolved at dial time.
 ///
 /// Refusals, all warned with the offending field:
 /// - stream-family egress not enabled (`FERRUM_MESH_EGRESS_STREAM_ENABLED`);
@@ -18922,8 +19098,9 @@ fn build_egress_proxies_and_upstreams(
 ///   destination could never be named by any client;
 /// - an empty/whitespace host;
 /// - a `STATIC` endpoint address that is not a bare IP literal;
-/// - a `STATIC` entry that resolved NO usable endpoint — the host is refused
-///   outright rather than falling back to DNS-resolving the authority;
+/// - an entry whose declared endpoints resolved NO usable endpoint — the host
+///   is refused outright rather than falling back to DNS-resolving the
+///   authority;
 /// - a `(host, port)` pair another ServiceEntry already admitted.
 fn build_udp_egress_destinations_for_entry(
     entry: &ServiceEntry,
@@ -18962,11 +19139,12 @@ fn build_udp_egress_destinations_for_entry(
     let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
     let dial_port = numeric_target_port.unwrap_or(port_spec.port);
 
-    // Resolve the operator-declared STATIC endpoint set ONCE for this port. It
-    // is both the host authority's dial set and the source of the endpoint-IP
-    // authorities below, so the two can never disagree about what is dialable.
-    let static_endpoints = if entry.resolution == Resolution::Static {
-        Some(resolve_static_udp_dial_endpoints(
+    // Resolve the operator-declared endpoint set ONCE for this port. It is both
+    // the host authority's dial set and, under STATIC, the source of the
+    // endpoint-IP authorities below, so the two can never disagree about what
+    // is dialable.
+    let declared_endpoints = if entry.dials_declared_endpoints() {
+        Some(resolve_declared_udp_dial_endpoints(
             entry,
             port_spec,
             numeric_target_port,
@@ -18974,18 +19152,22 @@ fn build_udp_egress_destinations_for_entry(
     } else {
         None
     };
-    // Fail closed rather than silently falling back to DNS: a STATIC entry whose
-    // endpoints are all unusable (non-IP addresses, or none declared) has no
-    // dialable destination, and admitting its host anyway would make the gateway
-    // resolve the authority — exactly the STATIC-endpoint bypass this must not do.
-    if static_endpoints.as_ref().is_some_and(|eps| eps.is_empty()) {
+    // Fail closed rather than silently falling back to DNS: an entry whose
+    // declared endpoints are all unusable (or a STATIC entry with none) has no
+    // dialable destination, and admitting its host anyway would make the
+    // gateway resolve the authority instead of the declared endpoints.
+    if declared_endpoints
+        .as_ref()
+        .is_some_and(|eps| eps.is_empty())
+    {
         warn!(
             service_entry = %sanitize_startup_scalar(entry.name.to_string()),
             namespace = %sanitize_startup_scalar(entry.namespace.to_string()),
             field = "endpoints[]",
             port = %sanitize_startup_scalar(port_spec.port.to_string()),
-            "Skipping STATIC UDP egress ServiceEntry port: it declares no usable IP-literal \
-             endpoint, and a STATIC destination must never be reached by DNS-resolving its host"
+            "Skipping UDP egress ServiceEntry port: its declared endpoints resolve to nothing \
+             usable (STATIC endpoints must be IP literals), and such a destination is never \
+             reached by DNS-resolving its host"
         );
         return;
     }
@@ -19036,8 +19218,8 @@ fn build_udp_egress_destinations_for_entry(
             );
             continue;
         }
-        // STATIC ⇒ dial the declared endpoint set; DNS/NONE ⇒ the host itself.
-        let dial_endpoints = match &static_endpoints {
+        // Declared endpoints ⇒ dial that set; otherwise ⇒ the host itself.
+        let dial_endpoints = match &declared_endpoints {
             Some(endpoints) => endpoints.clone(),
             None => vec![MeshEgressUdpDialEndpoint {
                 host: host.to_ascii_lowercase(),
@@ -19060,8 +19242,11 @@ fn build_udp_egress_destinations_for_entry(
     // ServiceEntry host, so each endpoint IP is admitted as an authority too —
     // with a dial set of exactly THAT endpoint, never the whole set. Direct
     // endpoint-IP admission is therefore always explicitly derived from the
-    // endpoint it names.
-    if let Some(endpoints) = &static_endpoints {
+    // endpoint it names. A DNS entry's endpoints are only where its host
+    // resolves to, so they name nothing by themselves.
+    if entry.resolution == Resolution::Static
+        && let Some(endpoints) = &declared_endpoints
+    {
         for endpoint in endpoints {
             if push_udp_egress_destination(
                 entry,
@@ -19112,16 +19297,17 @@ pub const MAX_EGRESS_UDP_DIAL_ENDPOINTS: usize = 64;
 /// allocations.
 pub const MAX_EGRESS_UDP_DESTINATIONS: usize = 256;
 
-/// Resolve the `STATIC` dial endpoint set of one external `ServiceEntry` UDP
-/// port: every `endpoints[].address` that is a bare IP literal, paired with the
-/// port that endpoint is reached on.
+/// Resolve the declared dial endpoint set of one external `ServiceEntry` UDP
+/// port: every usable `endpoints[].address`, paired with the port that endpoint
+/// is reached on. Under `STATIC` an address must be a bare IP literal; under
+/// `DNS` it may also be a DNS name, resolved at dial time.
 ///
 /// Port precedence mirrors the rest of the egress materializer: a numeric
 /// `targetPort` wins; otherwise a NAMED service port resolves against this
 /// endpoint's own `ports` map; otherwise the service port is dialed. Non-IP
-/// addresses are dropped with a field-specific warning — the gateway must not
-/// DNS-resolve anything in `STATIC` mode.
-fn resolve_static_udp_dial_endpoints(
+/// `STATIC` addresses are dropped with a field-specific warning — the gateway
+/// must not DNS-resolve anything in that mode.
+fn resolve_declared_udp_dial_endpoints(
     entry: &ServiceEntry,
     port_spec: &crate::modes::mesh::config::ServicePort,
     numeric_target_port: Option<u16>,
@@ -19135,7 +19321,7 @@ fn resolve_static_udp_dial_endpoints(
             continue;
         }
         let address = endpoint.address.trim();
-        let Ok(ip) = address.parse::<std::net::IpAddr>() else {
+        let Some(host) = udp_endpoint_dial_host(entry, endpoint) else {
             warn!(
                 service_entry = %sanitize_startup_scalar(entry.name.to_string()),
                 namespace = %sanitize_startup_scalar(entry.namespace.to_string()),
@@ -19146,23 +19332,7 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let has_named_target_port = matches!(
-            port_spec.target_port.as_ref(),
-            Some(crate::modes::mesh::config::ServiceTargetPort::Name(name)) if !name.is_empty()
-        );
-        let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
-        let Some(port) = (match (numeric_target_port, lookup_key, has_named_target_port) {
-            (Some(numeric), _, _) => Some(numeric),
-            // When a named `target_port` was declared, an absent endpoint port
-            // mapping means the target failed to resolve (or was transport-
-            // incompatible) — exclude this endpoint rather than silently
-            // dialing the service port.
-            (None, Some(key), true) => endpoint.ports.get(key).copied(),
-            (None, Some(key), false) => {
-                Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
-            }
-            (None, None, _) => Some(port_spec.port),
-        }) else {
+        let Some(port) = udp_endpoint_dial_port(endpoint, port_spec, numeric_target_port) else {
             continue;
         };
         if port == 0 {
@@ -19176,7 +19346,6 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         }
-        let host = ip.to_string();
         if endpoints
             .iter()
             .any(|existing| existing.host == host && existing.port == port)
@@ -19197,6 +19366,45 @@ fn resolve_static_udp_dial_endpoints(
         endpoints.push(MeshEgressUdpDialEndpoint { host, port });
     }
     endpoints
+}
+
+/// The host a UDP egress port dials for one declared endpoint of `entry`, or
+/// `None` when the entry's resolution mode cannot use the address.
+fn udp_endpoint_dial_host(
+    entry: &ServiceEntry,
+    endpoint: &crate::modes::mesh::config::MeshEndpoint,
+) -> Option<String> {
+    let address = endpoint.address.trim();
+    match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some(ip.to_string()),
+        Err(_) if entry.resolution == Resolution::Dns && !address.is_empty() => {
+            Some(address.to_ascii_lowercase())
+        }
+        Err(_) => None,
+    }
+}
+
+/// The port a UDP egress port dials on one declared endpoint, or `None` when
+/// the endpoint does not resolve it.
+fn udp_endpoint_dial_port(
+    endpoint: &crate::modes::mesh::config::MeshEndpoint,
+    port_spec: &crate::modes::mesh::config::ServicePort,
+    numeric_target_port: Option<u16>,
+) -> Option<u16> {
+    let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+    let has_named_target_port = service_port_has_named_target_port(port_spec);
+    match (numeric_target_port, lookup_key, has_named_target_port) {
+        (Some(numeric), _, _) => Some(numeric),
+        // When a named `target_port` was declared, an absent endpoint port
+        // mapping means the target failed to resolve (or was transport-
+        // incompatible) — exclude this endpoint rather than silently
+        // dialing the service port.
+        (None, Some(key), true) => endpoint.ports.get(key).copied(),
+        (None, Some(key), false) => {
+            Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
+        }
+        (None, None, _) => Some(port_spec.port),
+    }
 }
 
 /// Insert one `(host, port)` admission with its precomputed dial endpoints,
@@ -19436,7 +19644,7 @@ fn build_stream_egress_for_entry(
             host = %sanitize_startup_scalar(representative_host.to_string()),
             port = %sanitize_startup_scalar(port_spec.port.to_string()),
             "Skipping wildcard stream-family egress ServiceEntry host: without \
-             resolution: STATIC and a non-empty endpoints[], the wildcard host itself \
+             resolution: STATIC or DNS and a non-empty endpoints[], the wildcard host itself \
              becomes the upstream dial target and cannot be resolved. Declare concrete \
              endpoints[] or split the family into exact hosts."
         );
@@ -19585,41 +19793,298 @@ fn egress_health_checks() -> Option<HealthCheckConfig> {
     })
 }
 
-/// Whether the EgressGateway refuses a wildcard host of this translated
-/// `resolution: STATIC` ServiceEntry on at least one HTTP-family port because
-/// that port resolves no dial target (issue #7805).
+/// Something an EgressGateway takes from exactly one ServiceEntry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EgressClaim {
+    /// The route of an HTTP-family host. Routes are chosen by host alone, so
+    /// one host has one route whatever the declared port or protocol.
+    HttpHost(String),
+    /// The listener of a stream-family port. A raw stream names no host, so
+    /// one port has one listener whatever the declared host.
+    StreamPort(u16),
+    /// A UDP destination, matched as an exact authority host and port.
+    UdpDestination(String, u16),
+}
+
+impl std::fmt::Display for EgressClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpHost(host) => write!(f, "HTTP host {host}"),
+            Self::StreamPort(port) => write!(f, "TCP port {port}"),
+            Self::UdpDestination(host, port) => write!(f, "UDP destination {host} port {port}"),
+        }
+    }
+}
+
+/// What an EgressGateway materializes from `entry` when no other entry
+/// competes with it, by the same rules as [`build_egress_proxies_and_upstreams`].
+/// A host or port the materializer skips claims nothing.
 ///
-/// Runs the SAME target resolution the HTTP-family builder runs
-/// (`build_http_egress_for_entry` → [`build_egress_upstream_targets`]), so the
+/// The control plane asks this about every ServiceEntry in the cluster, so the
+/// work and the result stay linear in the size of the entry: each port is
+/// resolved at most once, HTTP-family ports are done once one of them has
+/// claimed the hosts, and an entry claims no more UDP destinations than one
+/// gateway admits.
+fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
+    let mut claims = HashSet::new();
+    if entry.location != ServiceEntryLocation::MeshExternal {
+        return claims;
+    }
+    let targets = EgressTargetResolution::new(entry);
+
+    let stream_host_is_served = entry.hosts.first().is_some_and(|host| {
+        !crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
+            host,
+            entry.resolution,
+            targets.active_endpoints,
+        ) && egress_resource_ids_fit_every_port(entry, host)
+    });
+    let mut http_hosts_are_claimed = false;
+
+    // Only the first destinations and endpoints fit a gateway's caps, so the
+    // rest of an oversized entry is never served and claims nothing. Each UDP
+    // port repeats the host, so one longer than a DNS name can be (253) is left
+    // out as well.
+    let udp_hosts: Vec<String> = entry
+        .hosts
+        .iter()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| (1..=253).contains(&host.len()) && !host.contains('*'))
+        .take(MAX_EGRESS_UDP_DESTINATIONS)
+        .collect();
+    let udp_endpoints: Vec<_> = entry
+        .endpoints
+        .iter()
+        .filter(|endpoint| targets.dials_declared_endpoints && endpoint.weight != Some(0))
+        .filter_map(|endpoint| Some((udp_endpoint_dial_host(entry, endpoint)?, endpoint)))
+        .take(MAX_EGRESS_UDP_DIAL_ENDPOINTS)
+        .collect();
+    let mut udp_claims = 0usize;
+
+    for port_spec in &entry.ports {
+        if port_spec.port == 0 {
+            continue;
+        }
+        if matches!(port_spec.protocol, AppProtocol::Udp) {
+            let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+            let mut dialed: Vec<&String> = udp_endpoints
+                .iter()
+                .filter(|(_, endpoint)| {
+                    udp_endpoint_dial_port(endpoint, port_spec, numeric_target_port)
+                        .is_some_and(|port| port != 0)
+                })
+                .map(|(host, _)| host)
+                .collect();
+            if targets.dials_declared_endpoints && dialed.is_empty() {
+                continue;
+            }
+            // Only a STATIC endpoint address is a destination of its own.
+            if entry.resolution != Resolution::Static {
+                dialed.clear();
+            }
+            for host in udp_hosts.iter().chain(dialed) {
+                if udp_claims >= MAX_EGRESS_UDP_DESTINATIONS {
+                    break;
+                }
+                if claims.insert(EgressClaim::UdpDestination(host.clone(), port_spec.port)) {
+                    udp_claims += 1;
+                }
+            }
+            continue;
+        }
+        if egress_backend_scheme(port_spec.protocol).is_none() {
+            continue;
+        }
+        if egress_is_stream_protocol(port_spec.protocol) {
+            if stream_host_is_served && targets.resolves(port_spec) {
+                claims.insert(EgressClaim::StreamPort(port_spec.port));
+            }
+            continue;
+        }
+        // Whether a port resolves does not depend on the host, so the first
+        // one that does claims all of them.
+        if !http_hosts_are_claimed && targets.resolves(port_spec) {
+            http_hosts_are_claimed = true;
+            claims.extend(
+                entry
+                    .hosts
+                    .iter()
+                    .filter(|host| egress_resource_ids_fit_every_port(entry, host))
+                    .map(|host| {
+                        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                        EgressClaim::HttpHost(host)
+                    }),
+            );
+        }
+    }
+    claims
+}
+
+/// One claim a ServiceEntry makes that an earlier ServiceEntry already holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceEntryEgressConflict {
+    /// The contested host, port or destination, ready to print.
+    pub claim: String,
+    pub holder_namespace: String,
+    pub holder_name: String,
+}
+
+/// The claims each ServiceEntry loses to an earlier one, keyed by
+/// `(namespace, name)`, for the Istio status writer.
+///
+/// Entries compete when at least one namespace sees both. The order is
+/// [`service_entries_by_precedence`] as every namespace that declares neither
+/// entry sees it: the mesh root namespace first, then the listed (oldest
+/// first) order. An EgressGateway in the losing entry's own namespace still
+/// prefers that entry, which the status message says.
+pub(crate) fn service_entry_egress_conflicts(
+    service_entries: &[ServiceEntry],
+    root_namespace: &str,
+) -> HashMap<(String, String), Vec<ServiceEntryEgressConflict>> {
+    let claimants: Vec<EgressClaimant<'_>> =
+        service_entries_by_precedence(service_entries, root_namespace, root_namespace)
+            .into_iter()
+            .enumerate()
+            .map(|(position, entry)| EgressClaimant {
+                position,
+                entry,
+                visible_in: service_entry_visible_namespaces(entry),
+            })
+            .collect();
+    let mut holders: HashMap<EgressClaim, EgressClaimHolders<'_>> = HashMap::new();
+    let mut conflicts = HashMap::new();
+    for claimant in &claimants {
+        // Two entries often contest many claims; whether they meet in some
+        // namespace is worked out once.
+        let mut met: HashMap<usize, bool> = HashMap::new();
+        let mut lost = Vec::new();
+        for claim in egress_claims(claimant.entry) {
+            let holder = holders.get(&claim).and_then(|held| {
+                held.first_met(|earlier| {
+                    *met.entry(earlier.position)
+                        .or_insert_with(|| earlier.meets(claimant))
+                })
+            });
+            if let Some(holder) = holder {
+                lost.push(ServiceEntryEgressConflict {
+                    claim: claim.to_string(),
+                    holder_namespace: holder.entry.namespace.clone(),
+                    holder_name: holder.entry.name.clone(),
+                });
+            }
+            holders.entry(claim).or_default().add(claimant);
+        }
+        if !lost.is_empty() {
+            lost.sort_by(|left, right| left.claim.cmp(&right.claim));
+            let entry = claimant.entry;
+            conflicts.insert((entry.namespace.clone(), entry.name.clone()), lost);
+        }
+    }
+    conflicts
+}
+
+/// How many ServiceEntries with a limited `exportTo` each [`EgressClaim`]
+/// remembers. The report compares the audiences of two entries one pair at a
+/// time, so the number of pairs per claim needs a bound. Past it a conflict
+/// between two such entries can go unreported, or name a later public entry as
+/// the holder; an entry that is alone in its namespaces is never reported.
+const MAX_LIMITED_EGRESS_CLAIMANTS: usize = 128;
+
+/// A ServiceEntry in the walk of [`service_entry_egress_conflicts`].
+struct EgressClaimant<'a> {
+    position: usize,
+    entry: &'a ServiceEntry,
+    /// See [`service_entry_visible_namespaces`]. Kept per entry rather than per
+    /// claim, so the sizes of the two lists do not multiply.
+    visible_in: Option<HashSet<&'a str>>,
+}
+
+impl EgressClaimant<'_> {
+    /// Whether some namespace sees both entries.
+    fn meets(&self, other: &EgressClaimant<'_>) -> bool {
+        match (&self.visible_in, &other.visible_in) {
+            (Some(left), Some(right)) => !left.is_disjoint(right),
+            _ => true,
+        }
+    }
+}
+
+/// The entries that make one [`EgressClaim`], as far as a later one can lose
+/// to them.
+#[derive(Default)]
+struct EgressClaimHolders<'a> {
+    /// Entries with a limited `exportTo` ahead of the first public one, in
+    /// precedence order, at most [`MAX_LIMITED_EGRESS_CLAIMANTS`].
+    limited: Vec<&'a EgressClaimant<'a>>,
+    /// The first entry every namespace sees. It meets every later entry, so
+    /// nothing after it is recorded.
+    public: Option<&'a EgressClaimant<'a>>,
+}
+
+impl<'a> EgressClaimHolders<'a> {
+    /// The first entry for which `meets` holds.
+    fn first_met(
+        &self,
+        mut meets: impl FnMut(&EgressClaimant<'a>) -> bool,
+    ) -> Option<&'a EgressClaimant<'a>> {
+        self.limited
+            .iter()
+            .copied()
+            .find(|claimant| meets(claimant))
+            .or(self.public)
+    }
+
+    fn add(&mut self, claimant: &'a EgressClaimant<'a>) {
+        if self.public.is_some() {
+            return;
+        }
+        if claimant.visible_in.is_none() {
+            self.public = Some(claimant);
+        } else if self.limited.len() < MAX_LIMITED_EGRESS_CLAIMANTS {
+            self.limited.push(claimant);
+        }
+    }
+}
+
+/// The namespaces that see `entry` under its `exportTo`, or `None` when all of
+/// them do. The inverse of [`service_entry_exported_to_namespace`].
+fn service_entry_visible_namespaces(entry: &ServiceEntry) -> Option<HashSet<&str>> {
+    let declaring_namespace = entry.namespace.trim();
+    if entry.export_to.is_empty() {
+        return Some(HashSet::from([declaring_namespace]));
+    }
+    entry
+        .export_to
+        .iter()
+        .map(|target| match target.as_str() {
+            "*" => None,
+            "." => Some(declaring_namespace),
+            namespace => Some(namespace),
+        })
+        .collect()
+}
+
+/// Whether the EgressGateway refuses a wildcard host of this translated
+/// ServiceEntry, which dials only its declared endpoints, on at least one
+/// HTTP-family port because that port resolves no dial target (issue #7805).
+///
+/// Asks [`EgressTargetResolution`], which follows the rule the HTTP-family
+/// builder resolves its targets by ([`EgressDialPort`]), so the
 /// Istio status writer reports exactly the ports the materializer skips:
 /// no endpoints, only drained endpoints, or endpoints whose `ports` map does
 /// not resolve the port. Stream, UDP and DTLS ports are reported elsewhere.
 pub(crate) fn egress_static_http_wildcard_host_is_refused(entry: &ServiceEntry) -> bool {
-    if entry.resolution != Resolution::Static {
+    if !entry.dials_declared_endpoints() {
         return false;
     }
-    let Some(host) = entry.hosts.iter().find(|host| host.contains('*')) else {
+    if !entry.hosts.iter().any(|host| host.contains('*')) {
         return false;
-    };
+    }
+    let targets = EgressTargetResolution::new(entry);
     entry.ports.iter().any(|port_spec| {
-        if matches!(port_spec.protocol, AppProtocol::Udp)
-            || egress_is_stream_protocol(port_spec.protocol)
-            || egress_backend_scheme(port_spec.protocol).is_none()
-        {
-            return false;
-        }
-        let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
-        let backend_port = numeric_target_port.unwrap_or(port_spec.port);
-        build_egress_upstream_targets(
-            entry,
-            host,
-            port_spec.port,
-            backend_port,
-            numeric_target_port,
-            crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
-            service_port_has_named_target_port(port_spec),
-        )
-        .is_empty()
+        egress_backend_scheme(port_spec.protocol).is_some()
+            && !egress_is_stream_protocol(port_spec.protocol)
+            && !targets.resolves(port_spec)
     })
 }
 
@@ -19634,9 +20099,10 @@ fn service_port_has_named_target_port(port_spec: &crate::modes::mesh::config::Se
     )
 }
 
-/// Build upstream targets from a `ServiceEntry`. Static resolution uses only
-/// operator-declared endpoints and therefore yields no targets when none are
-/// usable. DNS and None resolution use each host as a target.
+/// Build upstream targets from a `ServiceEntry`. Static resolution, and DNS
+/// resolution with declared endpoints, use only the operator-declared endpoints
+/// and therefore yield no targets when none are usable. Otherwise each host is
+/// its own target.
 fn build_egress_upstream_targets(
     entry: &ServiceEntry,
     host: &str,
@@ -19646,7 +20112,7 @@ fn build_egress_upstream_targets(
     port_lookup_key: Option<&str>,
     named_target_port: bool,
 ) -> Vec<UpstreamTarget> {
-    if entry.resolution == Resolution::Static {
+    if entry.dials_declared_endpoints() {
         // The empty-map fallback below needs an unambiguous lookup key. When
         // two declared ports share it (for example a TCP and a UDP port with
         // the same name), the workload-selector resolver deliberately leaves
@@ -19664,37 +20130,17 @@ fn build_egress_upstream_targets(
                 == 1
         });
         let empty_map_dials_service_port = lookup_key_is_unique && !named_target_port;
+        let dial_port = EgressDialPort::new(
+            backend_port,
+            numeric_target_port,
+            port_lookup_key,
+            empty_map_dials_service_port,
+        );
         entry
             .endpoints
             .iter()
             .filter_map(|ep| {
-                // Respect Ferrum's explicit `weight: 0` drain convention.
-                if ep.weight == Some(0) {
-                    return None;
-                }
-                // A numeric `targetPort` wins over per-endpoint named port maps
-                // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
-                // Workload-selected ServiceEntries already resolved per-workload
-                // overrides into `ep.ports[key]` and cleared numeric `target_port`.
-                // When no numeric `targetPort` is declared, a named endpoint
-                // port is looked up in the endpoint's `ports` map. An endpoint
-                // with NO map at all dials the service port, as in Istio
-                // (`WorkloadEntry.ports` is optional; issue #7849). A map that
-                // lacks the key, a named `targetPort` (unresolved for this
-                // endpoint), or a key shared by two declared ports stays
-                // unresolved, so partial/unresolved maps never route to an
-                // unrelated port.
-                let target_port = match (numeric_target_port, port_lookup_key) {
-                    (Some(numeric), _) => Some(numeric),
-                    (None, Some(key)) => match ep.ports.get(key) {
-                        Some(port) => Some(*port),
-                        None if ep.ports.is_empty() && empty_map_dials_service_port => {
-                            Some(backend_port)
-                        }
-                        None => None,
-                    },
-                    (None, None) => Some(backend_port),
-                }?;
+                let target_port = dial_port.on(ep)?;
 
                 // Copy the ServiceEntry endpoint's operator-authored labels as
                 // target tags, but STRIP the reserved `mesh.*` namespace first so a
@@ -19725,7 +20171,7 @@ fn build_egress_upstream_targets(
             })
             .collect()
     } else {
-        // DNS or None resolution: keep each host's proxy pinned to that host so
+        // No declared endpoints: keep each host's proxy pinned to that host so
         // SNI/Host expectations cannot be crossed by load balancing.
         vec![UpstreamTarget {
             host: host.to_string(),
@@ -19736,6 +20182,126 @@ fn build_egress_upstream_targets(
             locality: None,
             path: None,
         }]
+    }
+}
+
+/// How an HTTP- or stream-family ServiceEntry port finds the port it dials on
+/// a declared endpoint.
+///
+/// A numeric `targetPort` wins over per-endpoint named port maps for explicit
+/// `endpoints[]` ServiceEntries (1.1.1 behavior). Workload-selected
+/// ServiceEntries already resolved per-workload overrides into `ep.ports[key]`
+/// and cleared numeric `target_port`. When no numeric `targetPort` is declared,
+/// a named endpoint port is looked up in the endpoint's `ports` map. An
+/// endpoint with NO map at all dials the service port, as in Istio
+/// (`WorkloadEntry.ports` is optional; issue #7849). A map that lacks the key,
+/// a named `targetPort` (unresolved for this endpoint), or a key shared by two
+/// declared ports stays unresolved, so partial/unresolved maps never route to
+/// an unrelated port.
+#[derive(Debug, Clone, Copy)]
+enum EgressDialPort<'a> {
+    /// The same port on every endpoint.
+    Fixed(u16),
+    /// The endpoint's own `ports[key]`; `without_map` when it has no map.
+    FromEndpoint {
+        key: &'a str,
+        without_map: Option<u16>,
+    },
+}
+
+impl<'a> EgressDialPort<'a> {
+    fn new(
+        backend_port: u16,
+        numeric_target_port: Option<u16>,
+        port_lookup_key: Option<&'a str>,
+        empty_map_dials_service_port: bool,
+    ) -> Self {
+        match (numeric_target_port, port_lookup_key) {
+            (Some(numeric), _) => Self::Fixed(numeric),
+            (None, Some(key)) => Self::FromEndpoint {
+                key,
+                without_map: empty_map_dials_service_port.then_some(backend_port),
+            },
+            (None, None) => Self::Fixed(backend_port),
+        }
+    }
+
+    /// The port to dial on `endpoint`, or `None` when it is no target.
+    fn on(self, endpoint: &crate::modes::mesh::config::MeshEndpoint) -> Option<u16> {
+        // Respect Ferrum's explicit `weight: 0` drain convention.
+        if endpoint.weight == Some(0) {
+            return None;
+        }
+        match self {
+            Self::Fixed(port) => Some(port),
+            Self::FromEndpoint { key, without_map } => match endpoint.ports.get(key) {
+                Some(port) => Some(*port),
+                None if endpoint.ports.is_empty() => without_map,
+                None => None,
+            },
+        }
+    }
+}
+
+/// Which ports of one ServiceEntry [`build_egress_upstream_targets`] finds a
+/// target for, without building the targets. One pass over the entry gathers
+/// what [`EgressDialPort::on`] looks at, so asking about every port stays
+/// linear in the size of the entry.
+struct EgressTargetResolution<'a> {
+    /// [`ServiceEntry::dials_declared_endpoints`]. When it is `false`, each host
+    /// is its own target, so every port has one.
+    dials_declared_endpoints: bool,
+    /// How many of the entry's ports use each endpoint map key.
+    port_keys: HashMap<&'a str, usize>,
+    /// Endpoints that are not drained. The next two describe only these.
+    active_endpoints: usize,
+    any_endpoint_without_map: bool,
+    endpoint_map_keys: HashSet<&'a str>,
+}
+
+impl<'a> EgressTargetResolution<'a> {
+    fn new(entry: &'a ServiceEntry) -> Self {
+        let mut port_keys: HashMap<&str, usize> = HashMap::new();
+        for port_spec in &entry.ports {
+            if let Some(key) = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec)
+            {
+                *port_keys.entry(key).or_default() += 1;
+            }
+        }
+        let active = || entry.endpoints.iter().filter(|ep| ep.weight != Some(0));
+        Self {
+            dials_declared_endpoints: entry.dials_declared_endpoints(),
+            port_keys,
+            active_endpoints: active().count(),
+            any_endpoint_without_map: active().any(|ep| ep.ports.is_empty()),
+            endpoint_map_keys: active()
+                .flat_map(|ep| ep.ports.keys())
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    /// Whether an HTTP- or stream-family port of the entry has a target. The
+    /// answer is the same for every host.
+    fn resolves(&self, port_spec: &crate::modes::mesh::config::ServicePort) -> bool {
+        if !self.dials_declared_endpoints {
+            return true;
+        }
+        let key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+        let key_is_unique = key.is_some_and(|key| self.port_keys.get(key) == Some(&1));
+        let dial_port = EgressDialPort::new(
+            port_spec.port,
+            resolve_target_port(port_spec.target_port.as_ref(), &[]),
+            key,
+            key_is_unique && !service_port_has_named_target_port(port_spec),
+        );
+        match dial_port {
+            EgressDialPort::Fixed(_) => self.active_endpoints > 0,
+            EgressDialPort::FromEndpoint { key, without_map } => {
+                self.endpoint_map_keys.contains(key)
+                    || (without_map.is_some() && self.any_endpoint_without_map)
+            }
+        }
     }
 }
 
@@ -20179,9 +20745,12 @@ fn egress_resource_ids_fit(entry: &ServiceEntry, proxy_id: &str, upstream_id: &s
     false
 }
 
+/// Prefix of every EgressGateway proxy and upstream id.
+const MESH_EGRESS_RESOURCE_ID_PREFIX: &str = "mesh-egress-";
+
 fn mesh_egress_proxy_id(namespace: &str, name: &str, host: &str, port: u16) -> String {
     format!(
-        "mesh-egress-{}-{}-{}-{port}",
+        "{MESH_EGRESS_RESOURCE_ID_PREFIX}{}-{}-{}-{port}",
         sanitize_egress_host_id_part(namespace),
         sanitize_egress_host_id_part(name),
         sanitize_egress_host_id_part(host)
@@ -20190,11 +20759,24 @@ fn mesh_egress_proxy_id(namespace: &str, name: &str, host: &str, port: u16) -> S
 
 fn mesh_egress_upstream_id(namespace: &str, name: &str, host: &str, port: u16) -> String {
     format!(
-        "mesh-egress-up-{}-{}-{}-{port}",
+        "{MESH_EGRESS_RESOURCE_ID_PREFIX}up-{}-{}-{}-{port}",
         sanitize_egress_host_id_part(namespace),
         sanitize_egress_host_id_part(name),
         sanitize_egress_host_id_part(host)
     )
+}
+
+/// Whether [`egress_resource_ids_fit`] holds for `host` whatever the port, for
+/// a caller that asks once per host and does not warn. The ids end in the port
+/// number, so within four characters of the limit this answers `false` for a
+/// host that still fits a shorter one.
+fn egress_resource_ids_fit_every_port(entry: &ServiceEntry, host: &str) -> bool {
+    [
+        mesh_egress_proxy_id(&entry.namespace, &entry.name, host, u16::MAX),
+        mesh_egress_upstream_id(&entry.namespace, &entry.name, host, u16::MAX),
+    ]
+    .iter()
+    .all(|id| id.len() <= crate::config::types::MAX_ID_LENGTH)
 }
 
 /// INJECTIVE encoder for the namespace / name / host parts of an egress
@@ -20296,6 +20878,26 @@ fn node_waypoint_assertor_entries(mesh_slice: &MeshSlice) -> Vec<serde_json::Val
         .collect()
 }
 
+/// The trust domain this data plane belongs to: the one `trust_domain_aliases`
+/// are equivalent to. Taken from its own SPIFFE identity, else from the slice's
+/// local trust bundle.
+fn mesh_local_trust_domain(runtime: &MeshRuntimeConfig, mesh_slice: &MeshSlice) -> Option<String> {
+    [
+        runtime.workload_spiffe_id.as_deref(),
+        mesh_slice.workload_spiffe_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|raw| crate::identity::SpiffeId::new(raw.trim()).ok())
+    .map(|identity| identity.trust_domain().as_str().to_string())
+    .or_else(|| {
+        mesh_slice
+            .trust_bundles
+            .as_ref()
+            .map(|bundles| bundles.local.trust_domain.as_str().to_string())
+    })
+}
+
 fn mesh_managed_trusted_hbone_assertors(
     runtime: &MeshRuntimeConfig,
     mesh_slice: &MeshSlice,
@@ -20323,9 +20925,9 @@ fn mesh_managed_trusted_hbone_assertors(
 /// the rest of the authz config (slice, policies, route upstreams).
 fn mesh_authz_baggage_gate_config(config: &serde_json::Value) -> serde_json::Value {
     let mut gate = serde_json::Map::new();
-    for key in ["trusted_hbone_assertors", "trust_domain_aliases"] {
-        if let Some(value) = config.get(key) {
-            gate.insert(key.to_string(), value.clone());
+    for key in crate::plugins::mesh::workload_metrics::EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS {
+        if let Some(value) = config.get(*key) {
+            gate.insert((*key).to_string(), value.clone());
         }
     }
     serde_json::Value::Object(gate)
@@ -20338,9 +20940,9 @@ fn mirror_mesh_authz_baggage_gate_fields(target: &mut serde_json::Value, gate: &
     let Some(target) = target.as_object_mut() else {
         return;
     };
-    for key in ["trusted_hbone_assertors", "trust_domain_aliases"] {
-        if let Some(value) = gate.get(key) {
-            target.insert(key.to_string(), value.clone());
+    for key in crate::plugins::mesh::workload_metrics::EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS {
+        if let Some(value) = gate.get(*key) {
+            target.insert((*key).to_string(), value.clone());
         }
     }
 }
@@ -20420,6 +21022,7 @@ fn inject_mesh_global_plugins(
         .iter()
         .map(|td| td.as_str().to_string())
         .collect();
+    let local_trust_domain = mesh_local_trust_domain(runtime, mesh_slice);
     let mesh_managed_trusted_assertors = mesh_managed_trusted_hbone_assertors(runtime, mesh_slice);
     let mut mesh_authz_config = serde_json::json!({
         "mesh_slice": mesh_slice,
@@ -20428,6 +21031,9 @@ fn inject_mesh_global_plugins(
         "per_pod_policy_scoping": runtime.topology == MeshTopology::NodeWaypoint,
         "ambient_udp_source_scoping": runtime.topology.uses_ambient_udp_source_scoping(),
     });
+    if let Some(local_trust_domain) = &local_trust_domain {
+        mesh_authz_config["local_trust_domain"] = serde_json::json!(local_trust_domain);
+    }
     // The carried HTTP routes (issue #7233) are materialized as ordinary
     // proxies, upstreams and plugin configs; authorization reads them through
     // `node_waypoint_route_upstreams`. Their route plugin configs (header
@@ -20542,6 +21148,9 @@ fn inject_mesh_global_plugins(
     // under workload_metrics admission, including for mesh-managed instances.
     if let Some(workload_spiffe_id) = &mesh_slice.workload_spiffe_id {
         workload_metrics_config["workload_spiffe_id"] = serde_json::json!(workload_spiffe_id);
+    }
+    if let Some(local_trust_domain) = &local_trust_domain {
+        workload_metrics_config["local_trust_domain"] = serde_json::json!(local_trust_domain);
     }
     // Mirror EVERY enabled global mesh_authz baggage gate PluginCache will
     // execute (issue #4274). Capture-on force-injects reserved `__mesh_authz`
@@ -21074,6 +21683,78 @@ fn mesh_request_auth_jwks_config(
     applicable: &[&MeshRequestAuthentication],
     runtime: &MeshRuntimeConfig,
 ) -> Option<serde_json::Value> {
+    let mut providers = mesh_request_auth_providers(applicable);
+    if providers.is_empty() {
+        return None;
+    }
+    if let Some(egress) = GATEWAY_EGRESS_POLICY.load().as_deref() {
+        for provider in &mut providers {
+            withhold_denied_jwks_source(provider, egress);
+        }
+    }
+
+    // Istio RequestAuthentication is permissive: a request with no token
+    // passes (only a forged/invalid token is rejected) and AuthorizationPolicy
+    // decides whether a principal is required. `jwks_auth` only grants that
+    // through the explicit `allow_missing_token` opt-in; the metadata flag
+    // alone never relaxes authentication.
+    //
+    // `require_exp` defaults to the secure posture (true): tokens that omit
+    // `exp` are rejected so they cannot live forever, satisfying the
+    // "validate_exp = true" invariant. Some Istio issuers legitimately omit
+    // `exp`, so operators can relax this with
+    // `FERRUM_MESH_REQUEST_AUTH_REQUIRE_EXP=false`. Expiry *validation* stays
+    // on regardless — a present-but-expired `exp` is always rejected.
+    Some(serde_json::json!({
+        "providers": providers,
+        "require_exp": runtime.request_auth_require_exp,
+        "emit_mesh_request_principal_metadata": true,
+        "allow_missing_token": true,
+    }))
+}
+
+/// Replace a provider's `jwks_uri` with an empty key set when this node's
+/// backend egress policy denies the address the URI names.
+///
+/// `jwks_auth` refuses to construct with a denied literal endpoint, which would
+/// refuse the whole slice over one resource. The control plane cannot judge it:
+/// the policy belongs to the node. With no key trusted for the issuer, its
+/// tokens are rejected and nothing is dialed, while every other issuer, route
+/// and resource applies. The issuer stays declared, so its tokens are still
+/// validated and its claim headers stay gateway-owned.
+fn withhold_denied_jwks_source(
+    provider: &mut serde_json::Value,
+    egress: &crate::config::BackendEgressPolicy,
+) {
+    let candidate = serde_json::json!({ "providers": [&*provider] });
+    let Err(reason) =
+        crate::plugins::screen_direct_client_endpoint_egress("jwks_auth", &candidate, egress)
+    else {
+        return;
+    };
+    let Some(provider) = provider.as_object_mut() else {
+        return;
+    };
+    warn!(
+        issuer = %sanitize_startup_scalar(
+            provider
+                .get("issuer")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default()
+                .to_string()
+        ),
+        reason = %sanitize_startup_scalar(reason),
+        "mesh RequestAuthentication: this node's backend egress policy denies the jwksUri; no \
+         key is trusted for the issuer, so its tokens are rejected"
+    );
+    provider.remove("jwks_uri");
+    provider.insert("jwks".to_string(), serde_json::json!(r#"{"keys":[]}"#));
+}
+
+/// The distinct `jwks_auth` providers of `applicable`, in resource order.
+fn mesh_request_auth_providers(
+    applicable: &[&MeshRequestAuthentication],
+) -> Vec<serde_json::Value> {
     // Several applicable RequestAuthentications are combined into one
     // `jwks_auth` instance. Identical rules are installed once: verifying the
     // same provider twice is pointless and would count twice against the
@@ -21096,29 +21777,7 @@ fn mesh_request_auth_jwks_config(
             }
         }
     }
-
-    if providers.is_empty() {
-        return None;
-    }
-
-    // Istio RequestAuthentication is permissive: a request with no token
-    // passes (only a forged/invalid token is rejected) and AuthorizationPolicy
-    // decides whether a principal is required. `jwks_auth` only grants that
-    // through the explicit `allow_missing_token` opt-in; the metadata flag
-    // alone never relaxes authentication.
-    //
-    // `require_exp` defaults to the secure posture (true): tokens that omit
-    // `exp` are rejected so they cannot live forever, satisfying the
-    // "validate_exp = true" invariant. Some Istio issuers legitimately omit
-    // `exp`, so operators can relax this with
-    // `FERRUM_MESH_REQUEST_AUTH_REQUIRE_EXP=false`. Expiry *validation* stays
-    // on regardless — a present-but-expired `exp` is always rejected.
-    Some(serde_json::json!({
-        "providers": providers,
-        "require_exp": runtime.request_auth_require_exp,
-        "emit_mesh_request_principal_metadata": true,
-        "allow_missing_token": true,
-    }))
+    providers
 }
 
 /// Re-scope RequestAuthentication on a NodeWaypoint's routes to the
@@ -22110,6 +22769,39 @@ fn build_jwks_provider_config(rule: &MeshJwtRule) -> Option<serde_json::Value> {
     Some(provider)
 }
 
+/// Whether the `jwks_auth` instance a data plane builds from this resource's
+/// own JWT rules can be constructed.
+///
+/// A plugin that cannot be constructed refuses the whole generation, so the
+/// producer checks the rules with the plugin's own constructor and refuses the
+/// one resource instead. Construction is pure: nothing is fetched. The egress
+/// address policy is node-local and is left to the serving node.
+pub(crate) fn validate_request_authentication_providers(
+    policy: &MeshRequestAuthentication,
+) -> Result<(), String> {
+    static CLIENT: std::sync::OnceLock<crate::plugins::PluginHttpClient> =
+        std::sync::OnceLock::new();
+
+    let providers = mesh_request_auth_providers(&[policy]);
+    if providers.is_empty() {
+        return Ok(());
+    }
+    let client = CLIENT.get_or_init(|| {
+        crate::plugins::PluginHttpClient::default_with_backend_allow_ips(
+            crate::config::BackendEgressPolicy::unrestricted(),
+        )
+    });
+    crate::plugins::validate_plugin_config_with_http_client(
+        "jwks_auth",
+        &serde_json::json!({
+            "providers": providers,
+            "emit_mesh_request_principal_metadata": true,
+            "allow_missing_token": true,
+        }),
+        client.clone(),
+    )
+}
+
 /// Install or withdraw the opt-in mesh `prometheus_metrics` exporter
 /// (`FERRUM_MESH_PROMETHEUS_METRICS_ENABLED`, issue #7635).
 ///
@@ -22240,6 +22932,9 @@ pub async fn run(
     // the proxy's stream-proxy validator reserves, or one Service on such a
     // port fails validation for the whole slice.
     publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
+    // Same reason: a RequestAuthentication naming a key endpoint this node may
+    // not dial must cost that issuer its keys, not the slice.
+    publish_gateway_egress_policy(env_config.backend_allow_ips.clone());
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
@@ -22645,7 +23340,7 @@ struct MeshRuntimeBackgroundOwnership {
 async fn serve_mesh_runtime(
     env_config: EnvConfig,
     runtime: MeshRuntimeConfig,
-    config: GatewayConfig,
+    mut config: GatewayConfig,
     shutdown_tx: crate::overload::ShutdownSender,
     mesh_state: MeshRuntimeState,
     initial_apply: Option<(Arc<MeshSlice>, revision::MeshRevisionApplyToken)>,
@@ -22656,6 +23351,18 @@ async fn serve_mesh_runtime(
         finalize_global_plugins_on_shutdown,
         local_source_recovery,
     } = background_ownership;
+    // The live apply path refuses these before it builds the DTLS generation;
+    // the first slice reaches `publish_initial_node_waypoint_dtls_generation`
+    // instead, where an unservable listener would end startup.
+    if let Some((slice, _)) = initial_apply.as_ref() {
+        stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners(
+            &env_config,
+            &runtime,
+            slice,
+            &mut config,
+        );
+    }
+    let stream_listener_refusals = stream_listener_scope::RefusalCounts::of(&config);
     // Prep before MeshStartupOwner exists. Incoming `mesh_background_handles`
     // already hold config-consumer / gRPC TLS watcher tasks from `run()`, so
     // every error here must drain them (issue #2372 root review) rather than
@@ -22682,6 +23389,8 @@ async fn serve_mesh_runtime(
             return Err(fail_mesh_pre_owner(&shutdown_tx, mesh_background_handles, err).await);
         }
     };
+
+    stream_listener_refusals.publish();
 
     // Ownership transfers here: MeshStartupOwner takes the background handles
     // so later arm/fail_with teardown is the sole cleanup path (no double-drain).
@@ -23618,6 +24327,7 @@ async fn arm_mesh_runtime_startup(
         startup_signals: admin_startup_signals,
     } = start_mesh_admin_listeners(
         env_config,
+        runtime.topology,
         &shutdown_tx,
         proxy_state.clone(),
         mesh_state.clone(),
@@ -23655,7 +24365,7 @@ async fn arm_mesh_runtime_startup(
     // (Namespace/WorkloadSelector) mesh policies the same enforcement on raw
     // TCP streams that the HTTP/HBONE path already gets. Injected here, after
     // `with_node_waypoint_identity_resolver` populated the field on
-    // `proxy_state`, and BEFORE `initial_reconcile_stream_listeners()` below so
+    // `proxy_state`, and BEFORE the first stream-listener reconcile below so
     // listeners binding on startup observe it. `None` (and thus a no-op) in
     // every non-NodeWaypoint topology. UDP/DTLS listeners consume the resolver
     // only through the source-attribution index installed just above (issue
@@ -24089,7 +24799,7 @@ async fn arm_mesh_runtime_startup(
     // binds and then fails every handshake. Absent material is not an error: a
     // mesh proxy with no DTLS ports never needs it, and one that has them keeps
     // the visible `FrontendDtlsDeferred` readiness entry.
-    startup_security::validate_dtls_material(env_config)?;
+    startup_security::validate_dtls_material(env_config, &tls_policy)?;
     if let (Some(cert_path), Some(key_path)) = (
         env_config.dtls_cert_path.as_ref(),
         env_config.dtls_key_path.as_ref(),
@@ -24109,9 +24819,10 @@ async fn arm_mesh_runtime_startup(
     // `StreamListenerManager` existed, so the live apply loop correctly treats
     // it as already applied and never enters the dynamic owner-scoped DTLS
     // publication path. Seed that exact accepted generation before the first
-    // listener reconcile. A missing or invalid required DTLS identity is fatal
+    // listener reconcile. DTLS material that is configured but unusable is fatal
     // here: no listener may count as started until its owner-scoped material is
-    // valid and the socket is actually serving.
+    // valid and the socket is actually serving. A Service this node has no
+    // material for already lost its listener in `serve_mesh_runtime`.
     if runtime.topology == MeshTopology::NodeWaypoint
         && let Some(slice) = initial_applied_mesh_slice.as_deref()
     {
@@ -24286,8 +24997,10 @@ async fn arm_mesh_runtime_startup(
         local_source_recovery,
     ));
 
+    let listeners =
+        without_unavailable_ipv6_loopback(runtime.listener_plan(), ipv6_loopback_available);
     info!(
-        listeners = runtime.listener_plan().len(),
+        listeners = listeners.len(),
         inbound_mtls_mode = %sanitize_startup_scalar(format!("{inbound_mtls_mode:?}")),
         "Mesh listener plan prepared"
     );
@@ -24297,7 +25010,7 @@ async fn arm_mesh_runtime_startup(
     // admin bind cannot be hidden by the unconditional readiness store below.
     let mut startup_signals = admin_startup_signals;
     let mesh_topology = runtime.topology;
-    for listener in runtime.listener_plan() {
+    for listener in listeners {
         // Termination listeners resolve their `ServerConfig` per connection
         // from the live PeerAuthentication policy. Every other planned kind is
         // a plaintext capture listener and terminates no TLS: the captured
@@ -24423,11 +25136,18 @@ async fn arm_mesh_runtime_startup(
             ));
         }
 
-        proxy_state.initial_reconcile_stream_listeners().await?;
+        // A stream listener carries one route of one namespace, except on an
+        // east-west gateway, where it is the gateway. Only the latter has to
+        // serve before this process does; any other is reported, retried, and
+        // left out until its port can be opened.
+        proxy_state
+            .stream_listener_manager
+            .set_readiness_scope(mesh_stream_listener_readiness_scope(runtime));
+        proxy_state.stream_listener_manager.reconcile().await;
         wait_for_start_signals(startup_signals, Duration::from_secs(10)).await?;
         proxy_state
             .stream_listener_manager
-            .wait_until_started(Duration::from_secs(10))
+            .wait_until_settled(Duration::from_secs(10))
             .await?;
         if udp_migration_blocks_readiness {
             info!(
@@ -24444,6 +25164,16 @@ async fn arm_mesh_runtime_startup(
     Ok(())
 }
 
+/// The stream listeners a mesh data plane must serve to be ready.
+#[doc(hidden)]
+pub fn mesh_stream_listener_readiness_scope(
+    runtime: &MeshRuntimeConfig,
+) -> proxy::stream_listener::StreamListenerReadinessScope {
+    let required = (runtime.topology == MeshTopology::EastWestGateway)
+        .then_some(runtime.east_west_listen_port);
+    proxy::stream_listener::StreamListenerReadinessScope::OnlyPorts(required.into_iter().collect())
+}
+
 struct MeshAdminListeners {
     handles: Vec<JoinHandle<()>>,
     startup_signals: Vec<(String, tokio::sync::oneshot::Receiver<()>)>,
@@ -24458,9 +25188,49 @@ struct MeshServingSignals {
     listener_failures: Arc<crate::startup::ServingListenerFailures>,
 }
 
+/// Accept backlog of a mesh admin listener bound here, the value
+/// `tokio::net::TcpListener::bind` uses.
+const MESH_ADMIN_LISTEN_BACKLOG: i32 = 1024;
+
+/// Bind one mesh admin listener and signal `started_tx` once it is bound.
+///
+/// A Sidecar shares its network namespace with the application containers, and
+/// an opted-in metrics scrape leaves the admin port out of inbound capture
+/// (issue #8057), so the sidecar has to own that port in every address family
+/// its wildcard bind stands for. A `::` bind therefore turns `IPV6_V6ONLY` off
+/// explicitly: inheriting `net.ipv6.bindv6only=1` would leave the IPv4 half of
+/// the port unowned. A conflict in either family fails the bind; it never
+/// degrades to one family. Every other address and topology keeps the ordinary
+/// bind.
+pub async fn bind_mesh_admin_listener(
+    addr: SocketAddr,
+    topology: MeshTopology,
+    started_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<tokio::net::TcpListener, anyhow::Error> {
+    let listener = if topology == MeshTopology::Sidecar
+        && addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    {
+        proxy::create_proxy_socket(
+            addr,
+            MESH_ADMIN_LISTEN_BACKLOG,
+            None,
+            proxy::ProxyListenerBind {
+                transparent: false,
+                dual_stack: true,
+            },
+        )?
+    } else {
+        tokio::net::TcpListener::bind(addr).await?
+    };
+    info!("Admin API listener started on {}", addr);
+    let _ = started_tx.send(());
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_mesh_admin_listeners(
     env_config: &EnvConfig,
+    topology: MeshTopology,
     shutdown_tx: &crate::overload::ShutdownSender,
     proxy_state: ProxyState,
     mesh_state: MeshRuntimeState,
@@ -24600,16 +25370,20 @@ fn start_mesh_admin_listeners(
                     &admin_http_addr.to_string()
                 ))
             );
-            if let Err(err) = admin::start_admin_listener_with_tls_and_signal(
-                admin_http_addr,
-                admin_state,
-                shutdown,
-                None,
-                Some(started_tx),
-                admin_http_limiter,
-            )
-            .await
-            {
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_http_addr, topology, started_tx).await?;
+                admin::serve_admin_on_listener(
+                    listener,
+                    admin_state,
+                    shutdown,
+                    None,
+                    admin_http_limiter,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
                     &admin_serving_degraded,
@@ -24650,27 +25424,30 @@ fn start_mesh_admin_listeners(
                     &admin_https_addr.to_string()
                 ))
             );
-            let result = if let Some(slot) = admin_tls_slot {
-                admin::start_admin_listener_with_dynamic_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    slot,
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            } else {
-                admin::start_admin_listener_with_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    Some(admin_tls_config),
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            };
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_https_addr, topology, started_tx).await?;
+                if let Some(slot) = admin_tls_slot {
+                    admin::serve_admin_on_listener_with_dynamic_tls(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        slot,
+                        admin_https_limiter,
+                    )
+                    .await
+                } else {
+                    admin::serve_admin_on_listener(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        Some(admin_tls_config),
+                        admin_https_limiter,
+                    )
+                    .await
+                }
+            }
+            .await;
             if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
@@ -27538,23 +28315,26 @@ async fn apply_mesh_inbound_tls_reload(
 ///   destination overlay still applies — plus the accepted client-CA bundle and
 ///   the live CRL snapshot. `Strict` requires and verifies a client
 ///   certificate; `Permissive` and `Disable` do not. DestinationRule client-side
-///   modes (`Simple`, `Mutual`, `IstioMutual`) are invalid here and reject the
-///   complete candidate — they must never become a no-client-auth listener.
+///   modes (`Simple`, `Mutual`, `IstioMutual`) are invalid here and never
+///   become a no-client-auth listener.
 ///   Divergent modes across one Service's backing workloads escalate to the
 ///   most restrictive (`client-side DestinationRule` > `Strict` > `Permissive`
 ///   > `Disable`) so a stray invalid mode cannot be masked by a valid policy.
 /// * EVERY required candidate is built here, before the slice is accepted. A
-///   malformed/truncated CA or CRL, verifier build failure, invalid
-///   client-side mode, or a `Strict` route with no configured client CA
-///   (`FERRUM_DTLS_CLIENT_CA_CERT_PATH`) returns `Err`, which rejects the WHOLE
-///   candidate slice and retains the complete last-good routing AND DTLS
-///   serving generation for both owners. Omitting an unservable `Strict`
-///   listener and still returning `Ok` is not fail-closed: `update_mesh_config`
-///   would reconcile first, `publish_mesh_node_waypoint_dtls_generation` skips
-///   active listeners missing from the new map, and a Permissive-to-Strict
-///   change would leave the existing listener serving its old Permissive
-///   verifier while routing/policy advanced. New routes are never published
-///   beside stale DTLS posture.
+///   malformed/truncated CA or CRL or a verifier build failure returns `Err`,
+///   which rejects the WHOLE candidate slice and retains the complete last-good
+///   routing AND DTLS serving generation for both owners. New routes are never
+///   published beside stale DTLS posture.
+/// * A listener whose Service asks for something this node is not configured
+///   for (no DTLS identity, `Strict` with no
+///   `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, a client-side mode) never gets here:
+///   [`stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners`]
+///   has already removed its route from the candidate. One that is still
+///   present also returns `Err`: omitting it from the map and returning `Ok`
+///   would not be fail-closed, because
+///   `publish_mesh_node_waypoint_dtls_generation` skips active listeners
+///   missing from the map, and a Permissive-to-Strict change would leave the
+///   existing listener serving its old Permissive verifier.
 ///
 /// Route identity is forward-derived (`node_waypoint_udp_proxy_id`) from the
 /// same Service/port pair `materialize_node_waypoint_udp_listeners` used, so the
@@ -28182,18 +28962,26 @@ async fn apply_mesh_slice_generation(
             // one LB. Must run BEFORE `update_config` computes the delta.
             reconcile_mesh_upstream_timestamps(&mut config, &previous_config);
             reconcile_runtime_overlay_plugin_generations(&mut config, &previous_config);
+            // A generated DTLS listener this node cannot serve costs its own
+            // Service the listener, not the whole slice. Removing the proxy
+            // also stops one that is already running for that Service, so a
+            // Permissive-to-Strict change with no client CA never keeps
+            // serving the old Permissive verifier.
+            stream_listener_scope::refuse_unservable_node_waypoint_dtls_listeners(
+                &proxy_state.env_config,
+                runtime,
+                base_slice,
+                &mut config,
+            );
+            let stream_listener_refusals = stream_listener_scope::RefusalCounts::of(&config);
             // Owner-scoped DTLS candidates for every generated NodeWaypoint
             // `dtls` listener on THIS candidate (issue #3858). Built and fully
             // validated BEFORE `update_mesh_config`, so a malformed/truncated
-            // client CA or CRL, a failed verifier build, a client-side
-            // DestinationRule mTLS mode, or a STRICT route with no client CA
-            // rejects the COMPLETE candidate slice and retains the complete
-            // last-good routing AND DTLS serving generation for both ownership
-            // classes. Omitting an unservable STRICT listener would still
-            // accept routing and leave an already-running Permissive listener
-            // serving. New routes are never published beside stale DTLS
-            // posture, and ordinary operator listeners are never consulted or
-            // mutated.
+            // client CA or CRL, or a failed verifier build, rejects the
+            // COMPLETE candidate slice and retains the complete last-good
+            // routing AND DTLS serving generation for both ownership classes.
+            // New routes are never published beside stale DTLS posture, and
+            // ordinary operator listeners are never consulted or mutated.
             let node_waypoint_dtls_configs = match build_node_waypoint_dtls_owner_configs(
                 proxy_state,
                 runtime,
@@ -28307,6 +29095,7 @@ async fn apply_mesh_slice_generation(
                 Some(revision_apply_token),
             );
             if accepted {
+                stream_listener_refusals.publish();
                 // Sidecar ingress routes remain live-reloadable even when
                 // PeerAuthentication TLS rebuilding is disabled. Publish the
                 // listener-port -> backend-app-port demux table for every
@@ -29146,6 +29935,7 @@ pub mod startup_rollback_test_seams {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -29165,6 +29955,7 @@ pub mod startup_rollback_test_seams {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,
@@ -29396,6 +30187,9 @@ pub mod initial_config_wait_test_seams {
 /// Port `0` (ephemeral, used by in-process tests and to disable a listener)
 /// keeps the configured address alone: two ephemeral binds would land on two
 /// unrelated ports, which no redirect rule can name.
+///
+/// A pod without IPv6 cannot bind the `[::1]` half; the serving path drops it
+/// there, see [`without_unavailable_ipv6_loopback`].
 fn sidecar_capture_listener_addrs(
     configured: SocketAddr,
     ipv6_capture: bool,
@@ -29430,9 +30224,64 @@ fn sidecar_capture_listener_addrs(
          configured capture address \"{configured}\" is a specific {} literal, so captured IPv6 \
          connections would be refused with ECONNREFUSED. Use a wildcard (0.0.0.0 / ::) or a \
          loopback address, or disable the IPv6 rule producer with \
-         FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs)",
+         FERRUM_MESH_IP6TABLES_ENABLED=false",
         if ip.is_ipv4() { "IPv4" } else { "IPv6" }
     ))
+}
+
+/// Drop the `[::1]` half of a loopback capture pair in a network namespace that
+/// has no IPv6 loopback address.
+///
+/// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
+/// downgrade. IPv6 capture is planned for every iptables-captured pod and for
+/// every Ambient proxy, and an IPv4-only pod must still start. Only a `[::1]`
+/// listener whose `127.0.0.1` twin is planned on the same port is dropped, so an
+/// address the operator set to `[::1]` alone still fails startup when it cannot
+/// be bound. No traffic escapes capture through the missing listener: without
+/// `::1` a redirected IPv6 connection cannot be delivered, so it fails instead of
+/// leaving the pod.
+///
+/// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
+pub fn without_unavailable_ipv6_loopback(
+    mut listeners: Vec<MeshListener>,
+    ipv6_loopback_available: impl FnOnce() -> bool,
+) -> Vec<MeshListener> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let ipv4_loopback: Vec<(MeshTrafficDirection, MeshListenerKind, u16)> = listeners
+        .iter()
+        .filter(|listener| listener.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .map(|listener| (listener.direction, listener.kind, listener.addr.port()))
+        .collect();
+    let is_paired_ipv6_loopback = |listener: &MeshListener| {
+        listener.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            && ipv4_loopback.contains(&(listener.direction, listener.kind, listener.addr.port()))
+    };
+    if !listeners.iter().any(is_paired_ipv6_loopback) || ipv6_loopback_available() {
+        return listeners;
+    }
+    listeners.retain(|listener| {
+        if !is_paired_ipv6_loopback(listener) {
+            return true;
+        }
+        warn!(
+            direction = ?listener.direction,
+            addr = %sanitize_startup_scalar(listener.addr),
+            "This network namespace has no IPv6 loopback address; mesh capture listens on the \
+             IPv4 loopback address alone"
+        );
+        false
+    });
+    listeners
+}
+
+/// Whether `::1` can be bound here. Only "this namespace has no IPv6" counts as
+/// unavailable; any other error is left for the listener's own bind to report.
+fn ipv6_loopback_available() -> bool {
+    match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(e) => !crate::socket_opts::is_ipv6_unavailable_io_error(&e),
+    }
 }
 
 fn parse_socket_addr(key: &str, raw: &str) -> Result<SocketAddr, String> {
@@ -31185,6 +32034,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31204,6 +32054,7 @@ mod tests {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,
@@ -31314,6 +32165,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31333,6 +32185,7 @@ mod tests {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,
@@ -40813,12 +41666,14 @@ mod tests {
                     MeshRuntimeConfig::from_env_config(&env).expect("mesh runtime config");
                 let plan = runtime.listener_plan();
 
-                assert_eq!(plan.len(), 2);
-                assert!(plan.iter().any(|listener| {
-                    listener.direction == MeshTrafficDirection::Outbound
-                        && listener.kind == MeshListenerKind::PlaintextCapture
-                        && listener.addr.port() == 15001
-                }));
+                assert_eq!(plan.len(), 3);
+                for loopback in ["127.0.0.1:15001", "[::1]:15001"] {
+                    assert!(plan.iter().any(|listener| {
+                        listener.direction == MeshTrafficDirection::Outbound
+                            && listener.kind == MeshListenerKind::PlaintextCapture
+                            && listener.addr.to_string() == loopback
+                    }));
+                }
                 assert!(plan.iter().any(|listener| {
                     listener.direction == MeshTrafficDirection::Inbound
                         && listener.kind == MeshListenerKind::HboneTermination
@@ -50995,10 +51850,10 @@ mod tests {
     #[test]
     fn egress_materialize_skips_mesh_listener_collision_full_path() {
         // End-to-end: `materialize_egress_gateway_proxies` populates
-        // `mesh_reserved_ports` from `runtime.egress_listen_addr.port()` and
-        // must skip ServiceEntries that target the same port. This guards
-        // against a regression where the runtime forgets to plumb the
-        // reserved ports through to `build_egress_proxies_and_upstreams`.
+        // `mesh_reserved_ports` from the runtime's listener plan and must skip
+        // ServiceEntries that target the same port. This guards against a
+        // regression where the runtime forgets to plumb the reserved ports
+        // through to `build_egress_proxies_and_upstreams`.
         let runtime = MeshRuntimeConfig {
             topology: MeshTopology::EgressGateway,
             ..test_mesh_runtime_config()

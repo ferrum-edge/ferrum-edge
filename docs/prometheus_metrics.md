@@ -73,6 +73,24 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 
 **Sidecar tunnel saturation:** a nonzero `rate(ferrum_mesh_mtls_tunnel_pool_saturation_waits_total{result="timed_out"}[5m])` means raw-TCP tunnels to one destination exceeded `maxConcurrentStreams × FERRUM_POOL_HTTP2_CONNECTIONS_PER_HOST`; raise either, or the destination's `connectTimeout` if the overflow is short-lived.
 
+### Mesh stream listeners not opened
+
+`ferrum_mesh_stream_listeners_unopened` counts, for the generation a mesh data plane serves now, the TCP, TLS and UDP routes it opens no listener for. Every other route keeps serving. A generation that opens all of its listeners reports `0` for each `reason`; a data plane that has not accepted a generation yet reports nothing.
+
+| `reason` | Meaning | What to do |
+|----------|---------|------------|
+| `own_port` | The route asks for a port this data plane listens on or reserves (proxy, admin, mesh capture, DNS, east-west). | Move the route to another port, or move the gateway's own port. |
+| `workload_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port the sidecar's own application uses. | Nothing, when the route is meant for clients: their sidecars still open it. Otherwise pick another port. When the application does not use the port, see [which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken). |
+| `shared_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port another source already serves here. | Keep one of the two. |
+| `mixed_kinds` | A `tcp[]` and a `tls[]` route ask for one port, and the other kind came first. | Move one of them to another port. Upgrade the control plane if it is older than the data plane: a current one refuses the second VirtualService. |
+| `invalid_route` | No stream listener can serve the VirtualService `tcp[]`/`tls[]` route as it was published: its id, port, TLS settings or match are not valid. | Upgrade the control plane if it is older than the data plane, or fix the slice source. |
+| `dtls_unservable` | A NodeWaypoint DTLS Service needs a server identity, client CA or authentication mode this node does not have. | Set `FERRUM_DTLS_CERT_PATH` / `FERRUM_DTLS_KEY_PATH` or `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, or change the Service's PeerAuthentication. |
+| `bind_failed` | The listener could not start: something else holds the port, the process may not bind it, or its backend TLS configuration is invalid. It is retried in the background. | Free the port, grant the capability or fix the TLS configuration. `/overload` lists the listener under `stream_listeners.bind_failures`. |
+
+All but `bind_failed` are logged as `Not opening a stream listener for this route`, with the route, port and reason, each time a generation is prepared. A UDP or DTLS Service that a NodeWaypoint skips before it becomes a route (for example because its port is taken) is logged as `Skipping NodeWaypoint UDP/DTLS listener` and not counted here.
+
+**Suggested alert:** `ferrum_mesh_stream_listeners_unopened{reason!="workload_port"} > 0` for 10m.
+
 ### Admin audit delivery
 
 | Family | Type | Labels | Guidance |
@@ -199,6 +217,7 @@ Emitted with the Istio status CAS families after `FERRUM_K8S_CONTROLLER_ENABLED=
 | `ferrum_k8s_controller_reconciliations_total` | counter | — | Every reconcile pass, including the 15s lab full-sync. If this is frozen while HTTPRoutes exist without Ferrum parents, the reconciler is not running. |
 | `ferrum_k8s_controller_full_syncs_total` | counter | — | Periodic re-reconciles of the current reflector store. These cannot recover objects a stalled watch never delivered. |
 | `ferrum_k8s_controller_errors_total` | counter | — | Translation skips plus hard translation failures. |
+| `ferrum_k8s_controller_translations_abandoned_total` | counter | — | Reconciles that published nothing because the snapshot could not be translated within the pass limit, or the translation did not finish. The last published configuration keeps serving, so any increase means cluster changes are not being applied; read the matching error-level log line. Each one also counts in `errors_total`. |
 | `ferrum_k8s_controller_last_reconcile_duration_milliseconds` | gauge | — | Wall-clock length of the last completed reconcile, including status-patch I/O. Sustained values near the 60s Gateway API wait mean the controller is not keeping up. |
 | `ferrum_k8s_controller_config_publications_total` | counter | — | Reconciles that actually committed a changed configuration snapshot. `reconciliations_total` counts passes started, so only this one proves an observed cluster change became newly served config. Frozen here while `reconciliations_total` climbs means every pass found nothing to swap. |
 | `ferrum_k8s_controller_watch_deletes_total` | counter | — | Watch `Delete` events observed across every scope. A withdrawn object that never bumps this, and never shows up as a relist, was never observed — that is a stalled watch, not a slow reconcile. A relist that drops the object delivers no `Delete`, so read this next to `watch_idle_relists_total`. |
@@ -364,7 +383,9 @@ endpoint, topic, namespace, policy id, or record content:
 - `byte_budget` — a per-instance `buffer_max_bytes` budget or the process-wide
   `FERRUM_LOG_DELIVERY_MAX_RETAINED_BYTES` ceiling refused the admission.
 - `record_too_large` — the serialized record exceeded `max_entry_bytes` or its
-  own retained-byte reservation.
+  own retained-byte reservation. The access-log sinks
+  [shorten](plugins.md#long-records) such a record instead, and report this
+  only when even the shortened record does not fit.
 - `queue_full` — the bounded in-memory queue was full and no overflow handoff
   took ownership.
 - `batch_discard` — a whole batch was discarded after its retry budget was
@@ -615,6 +636,7 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `ferrum_k8s_controller_route_status_publications_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Successful Gateway API route parent-status patches (HTTPRoute, GRPCRoute, TCPRoute, TLSRoute, UDPRoute). |
 | `ferrum_k8s_controller_status_batch_timeouts_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Kubernetes status patch batches abandoned by the reconciler's defensive outer timeout after the batch failed to bound itself. |
 | `ferrum_k8s_controller_status_request_timeouts_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Kubernetes status reads and writes abandoned because they exceeded their wall-clock budget on the serialized reconcile loop. |
+| `ferrum_k8s_controller_translations_abandoned_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Kubernetes reconciles that published nothing because translating the snapshot reached its pass limit or did not finish; the last published configuration stays in place. |
 | `ferrum_k8s_controller_watch_deletes_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Kubernetes watch Delete events observed across every watched scope. |
 | `ferrum_k8s_controller_watch_errors_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Kubernetes watch stream errors observed across every watched scope, including refused initial lists and failed watch starts. |
 | `ferrum_k8s_controller_watch_evidence_refresh_relists_total` | counter | — | `k8s_controller` | `documented_only` | `conditional` | Watch-scope reflector rebuilds started by a demand-driven revision-evidence refresh; the scope's live watch keeps delivering while the replacement lists. |
@@ -687,6 +709,7 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `ferrum_mesh_node_waypoint_destination_policy_rejections_total` | counter | `reason`, `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Destination-side AuthorizationPolicy / scope / open-relay rejections on NodeWaypoint. Distinct from asserted-identity rejections. |
 | `ferrum_mesh_node_waypoint_hbone_handshakes_total` | counter | `phase`, `result`, `gateway_namespace` | `mesh_node_waypoint` | `alert_and_dashboard` | `conditional` | NodeWaypoint HBONE handshake outcomes by phase. One failed session increments exactly one phase (inbound_tls XOR inbound_connect on the destination; outbound_dial is independent on the source). |
 | `ferrum_mesh_node_waypoint_missing_destination_metadata_total` | counter | `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Secured NodeWaypoint service targets skipped because Workload.node_waypoint metadata was absent. |
+| `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` | gauge | `family`, `gateway_namespace` | `mesh_node_waypoint` | `documented_only` | `conditional` | Enrolled pods in which another socket holds the outbound capture port, so the gateway cannot listen there, by address family. |
 | `ferrum_mesh_node_waypoint_plaintext_fallback_attempts_total` | counter | `gateway_namespace` | `mesh_node_waypoint` | `dashboard` | `conditional` | Prohibited plaintext fallback attempts blocked under identity-backed NodeWaypoint (fail-closed instead of retaining a plaintext backend). |
 | `ferrum_mesh_outbound_registry_decisions_total` | counter | `mesh_namespace`, `host`, `decision`, `namespace` | `mesh` | `dashboard` | `conditional` | Mesh outbound registry decisions with bounded host buckets (<admit_explicit>, <admit_wildcard>, <denied>). |
 | `ferrum_mesh_outbound_registry_stream_decisions_total` | counter | `mesh_namespace`, `protocol`, `decision`, `namespace` | `mesh` | `documented_only` | `conditional` | Mesh outbound registry decisions for stream-family egress (TCP/UDP/TCP+TLS/UDP+DTLS) by protocol. |
@@ -705,6 +728,7 @@ Sorted by family name. Optional namespace labels are listed when the emitter sup
 | `ferrum_mesh_service_waypoint_route_refusals_total` | counter | `reason`, `namespace` | `mesh` | `documented_only` | `conditional` | ServiceWaypoint inner requests and carried VirtualService routes refused, by closed reason. |
 | `ferrum_mesh_slice_drift_data_planes` | gauge | `state`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Tracked mesh data planes by CP-side slice convergence state. |
 | `ferrum_mesh_slice_drift_tracked_data_planes` | gauge | `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Total mesh data planes retained in the CP slice-drift registry. |
+| `ferrum_mesh_stream_listeners_unopened` | gauge | `reason`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Stream routes this mesh data plane currently serves no listener for, by bounded reason. |
 | `ferrum_mesh_subscribe_audience_rejections_total` | counter | `subscription`, `reason`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | MeshSubscribe subscriptions refused by the control plane because the bearer JWT audience does not match the required subscription purpose, by subscription class and reason. |
 | `ferrum_mesh_tcp_connections_closed_total` | counter | `reporter`, `source_workload`, `source_namespace`, `source_principal`, `source_app`, `source_service`, `destination_workload`, `destination_namespace`, `destination_principal`, `destination_app`, `destination_service`, `request_protocol`, `response_flags`, `connection_security_policy`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Mesh TCP connections closed. |
 | `ferrum_mesh_tcp_connections_opened_total` | counter | `reporter`, `source_workload`, `source_namespace`, `source_principal`, `source_app`, `source_service`, `destination_workload`, `destination_namespace`, `destination_principal`, `destination_app`, `destination_service`, `request_protocol`, `response_flags`, `connection_security_policy`, `gateway_namespace` | `mesh` | `documented_only` | `conditional` | Mesh TCP connections opened. |

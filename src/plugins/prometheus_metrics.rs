@@ -97,6 +97,7 @@ fn ai_provider_label(value: &str) -> Option<&'static str> {
         "mistral" => Some("mistral"),
         "bedrock" | "aws_bedrock" => Some("bedrock"),
         "tgi" => Some("tgi"),
+        "ollama" => Some("ollama"),
         _ => None,
     }
 }
@@ -4179,6 +4180,16 @@ impl MetricsRegistry {
             "",
         );
         output.push_str(
+            "# HELP ferrum_k8s_controller_translations_abandoned_total Kubernetes reconciles that published nothing because translating the snapshot reached its pass limit or did not finish; the last published configuration stays in place.\n",
+        );
+        output.push_str("# TYPE ferrum_k8s_controller_translations_abandoned_total counter\n");
+        render_process_counter(
+            output,
+            "ferrum_k8s_controller_translations_abandoned_total",
+            snapshot.translations_abandoned,
+            "",
+        );
+        output.push_str(
             "# HELP ferrum_k8s_controller_full_syncs_total Periodic Kubernetes controller full-sync reconcile passes.\n",
         );
         output.push_str("# TYPE ferrum_k8s_controller_full_syncs_total counter\n");
@@ -4439,6 +4450,10 @@ impl MetricsRegistry {
         // visible on the next scrape. Labels are the pod's own fixed
         // container/probe pairs plus a bounded outcome.
         crate::modes::mesh::app_probe::render_prometheus(output, &gateway_ns_label);
+        // Stream routes this mesh data plane opens no listener for. Labels are
+        // a closed reason set plus the gateway namespace; the routes are named
+        // in the log and, for a failed bind, on `/overload`.
+        crate::modes::mesh::stream_listener_scope::render_prometheus(output, &gateway_ns_label);
         // Live HBONE tunnel revocations: rendered outside the render cache so
         // an in-flight scrape cannot publish a stale count behind the 5 s TTL
         // right after an admission-fence revocation.

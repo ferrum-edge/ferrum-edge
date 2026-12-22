@@ -374,7 +374,7 @@ fn statuses(
         options(),
         &route_conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates
@@ -383,7 +383,7 @@ fn statuses(
     let istio = plan_istio_status_updates_budgeted(
         objects,
         options(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates

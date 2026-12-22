@@ -2,7 +2,8 @@
 //! fair work budget, and translation reuse (#2397).
 
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, gateway_api_route_conflicts,
+    K8sMetadata, K8sObject, K8sResourceKey, K8sTranslateError, K8sTranslationOptions,
+    gateway_api_route_conflicts,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::k8s_controller::istio_status::plan_istio_status_updates_budgeted;
@@ -115,6 +116,17 @@ fn base_objects_with_routes(route_count: usize) -> Vec<K8sObject> {
         objects.push(http_route(&format!("route-{index:04}")));
     }
     objects
+}
+
+/// The translation a reconcile of `objects` publishes, as its planners get it.
+fn published(objects: &[K8sObject]) -> StatusTranslationReuse {
+    let (translation, errors) =
+        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
+            objects,
+            options(),
+        )
+        .expect("primary translation");
+    StatusTranslationReuse::from_owned(translation, errors)
 }
 
 #[test]
@@ -358,6 +370,7 @@ fn persistently_failing_status_object_does_not_starve_healthy_candidates() {
     // planned for status within a bounded number of reconciles.
     let objects = base_objects_with_routes(8);
     let conflicts = gateway_api_route_conflicts(&objects, &options());
+    let reuse = published(&objects);
     let limit = 3;
     let failing = "route-0000";
     let mut cursor = 0;
@@ -370,7 +383,7 @@ fn persistently_failing_status_object_does_not_starve_healthy_candidates() {
             options(),
             &conflicts,
             Default::default(),
-            None,
+            &reuse,
             StatusPlanBudget::new(limit, cursor),
         );
         assert_eq!(outcome.eligible_candidates, 10);
@@ -412,13 +425,14 @@ fn persistently_failing_status_object_does_not_starve_healthy_candidates() {
 fn fair_budget_bounds_expensive_planning_before_writes() {
     let objects = base_objects_with_routes(8);
     let conflicts = gateway_api_route_conflicts(&objects, &options());
+    let reuse = published(&objects);
 
     let first = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        None,
+        &reuse,
         StatusPlanBudget::new(3, 0),
     );
     assert_eq!(first.eligible_candidates, 10); // class + gateway + 8 routes
@@ -431,7 +445,7 @@ fn fair_budget_bounds_expensive_planning_before_writes() {
         options(),
         &conflicts,
         Default::default(),
-        None,
+        &reuse,
         StatusPlanBudget::new(3, first.next_cursor),
     );
     assert_eq!(second.planned_candidates, 3);
@@ -496,13 +510,16 @@ fn large_route_snapshots_scale_indexing_while_budget_bounds_planning() {
             let conflicts_started = Instant::now();
             let conflicts = gateway_api_route_conflicts(&objects, &options());
             let conflicts_elapsed = conflicts_started.elapsed();
+            let translation_started = Instant::now();
+            let reuse = published(&objects);
+            let translation_elapsed = translation_started.elapsed();
             let first_started = Instant::now();
             let outcome = plan_gateway_api_status_updates_budgeted(
                 &objects,
                 options(),
                 &conflicts,
                 Default::default(),
-                None,
+                &reuse,
                 budget,
             );
             let first_elapsed = first_started.elapsed();
@@ -530,15 +547,16 @@ fn large_route_snapshots_scale_indexing_while_budget_bounds_planning() {
                 options(),
                 &conflicts,
                 Default::default(),
-                None,
+                &reuse,
                 budget,
             );
             let repeat_elapsed = repeat_started.elapsed();
             writeln!(
                 std::io::stderr(),
-                "status-plan-scale routes={route_count} fixture_us={} conflicts_us={} first_us={} repeat_us={}",
+                "status-plan-scale routes={route_count} fixture_us={} conflicts_us={} translation_us={} first_us={} repeat_us={}",
                 fixture_elapsed.as_micros(),
                 conflicts_elapsed.as_micros(),
+                translation_elapsed.as_micros(),
                 first_elapsed.as_micros(),
                 repeat_elapsed.as_micros(),
             )
@@ -568,6 +586,7 @@ fn large_route_snapshots_scale_indexing_while_budget_bounds_planning() {
 fn budgeted_full_coverage_matches_unlimited_plan_over_rotations() {
     let objects = base_objects_with_routes(5);
     let conflicts = gateway_api_route_conflicts(&objects, &options());
+    let reuse = published(&objects);
     let unlimited = plan_gateway_api_status_updates(&objects, options(), &conflicts);
 
     let mut cursor = 0usize;
@@ -578,7 +597,7 @@ fn budgeted_full_coverage_matches_unlimited_plan_over_rotations() {
             options(),
             &conflicts,
             Default::default(),
-            None,
+            &reuse,
             StatusPlanBudget::new(2, cursor),
         );
         cursor = outcome.next_cursor;
@@ -609,13 +628,14 @@ fn mixed_kind_candidates_enter_shared_window_within_ceil_bound() {
     // every eligible candidate enters within ceil(eligible / limit) rounds.
     let objects = base_objects_with_routes(5);
     let conflicts = gateway_api_route_conflicts(&objects, &options());
+    let reuse = published(&objects);
     let limit = 2usize;
     let probe = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        None,
+        &reuse,
         StatusPlanBudget::new(limit, 0),
     );
     let eligible = probe.eligible_candidates;
@@ -630,7 +650,7 @@ fn mixed_kind_candidates_enter_shared_window_within_ceil_bound() {
             options(),
             &conflicts,
             Default::default(),
-            None,
+            &reuse,
             StatusPlanBudget::new(limit, cursor),
         );
         assert_eq!(outcome.eligible_candidates, eligible);
@@ -661,19 +681,13 @@ fn translation_reuse_preserves_gateway_status_parity() {
     let conflicts = gateway_api_route_conflicts(&objects, &options());
     let mut baseline = plan_gateway_api_status_updates(&objects, options(), &conflicts);
 
-    let (translation, errors) =
-        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
-            &objects,
-            options(),
-        )
-        .expect("primary translation");
-    let reuse = StatusTranslationReuse::from_owned(translation, errors);
+    let reuse = published(&objects);
     let reused = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     );
     let mut reused_updates = reused.updates;
@@ -687,23 +701,95 @@ fn translation_reuse_preserves_gateway_status_parity() {
     assert!(Arc::strong_count(&reuse.translation) >= 1);
 }
 
+/// Status reports the translation that was published. The refusals below exist
+/// only there: translating the objects again would accept every one of them.
+#[test]
+fn planners_report_the_published_refusals_without_translating_again() {
+    let mut objects = base_objects_with_routes(2);
+    for name in ["served", "refused"] {
+        let mut policy = object(
+            "AuthorizationPolicy",
+            name,
+            json!({ "action": "DENY", "rules": [{}] }),
+        );
+        policy.api_version = "security.istio.io/v1".to_string();
+        objects.push(policy);
+    }
+    let clean = published(&objects);
+    assert!(clean.errors.is_empty(), "{:?}", clean.errors);
+
+    let refusals = objects
+        .iter()
+        .filter(|object| ["route-0001", "refused"].contains(&object.metadata.name.as_str()))
+        .map(|object| {
+            (
+                K8sResourceKey::from_object(object),
+                K8sTranslateError::InvalidResource {
+                    kind: object.kind.clone(),
+                    namespace: object.metadata.namespace.clone(),
+                    name: object.metadata.name.clone(),
+                    message: "refused by the published translation".to_string(),
+                },
+            )
+        })
+        .collect();
+    let mut reuse = clean.clone();
+    reuse.errors = Arc::new(refusals);
+
+    let routes = plan_gateway_api_status_updates_budgeted(
+        &objects,
+        options(),
+        &reuse.translation.route_conflicts,
+        Default::default(),
+        &reuse,
+        StatusPlanBudget::unlimited(0),
+    );
+    for (name, accepted) in [("route-0000", "True"), ("route-0001", "False")] {
+        let update = routes
+            .updates
+            .iter()
+            .find(|update| update.kind == "HTTPRoute" && update.name == name)
+            .unwrap_or_else(|| panic!("{name} must get a status"));
+        assert_eq!(
+            condition_status(&update.status, "Accepted"),
+            Some(accepted),
+            "{name}: {}",
+            update.status
+        );
+    }
+
+    let istio = plan_istio_status_updates_budgeted(
+        &objects,
+        options(),
+        &reuse,
+        StatusPlanBudget::unlimited(0),
+    );
+    for (name, accepted) in [("served", "True"), ("refused", "False")] {
+        let update = istio
+            .updates
+            .iter()
+            .find(|update| update.name == name)
+            .unwrap_or_else(|| panic!("{name} must get a status"));
+        assert_eq!(
+            condition_status(&update.status, "FerrumAccepted"),
+            Some(accepted),
+            "{name}: {}",
+            update.status
+        );
+    }
+}
+
 #[test]
 fn large_snapshot_eligible_set_is_ordered_and_budget_bounded() {
     let objects = base_objects_with_routes(280);
     let conflicts = gateway_api_route_conflicts(&objects, &options());
-    let (translation, errors) =
-        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
-            &objects,
-            options(),
-        )
-        .expect("primary translation");
-    let reuse = StatusTranslationReuse::from_owned(translation, errors);
+    let reuse = published(&objects);
     let outcome = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::new(DEFAULT_STATUS_PLAN_WORK_BUDGET, 0),
     );
     assert_eq!(outcome.eligible_candidates, 282); // class + gateway + 280 routes
@@ -744,8 +830,12 @@ fn istio_budgeted_planning_reuses_shared_translation_path() {
         spec: json!({ "action": "ALLOW" }),
         status: Value::Object(serde_json::Map::new()),
     }];
-    let outcome =
-        plan_istio_status_updates_budgeted(&objects, options(), None, StatusPlanBudget::new(1, 0));
+    let outcome = plan_istio_status_updates_budgeted(
+        &objects,
+        options(),
+        &published(&objects),
+        StatusPlanBudget::new(1, 0),
+    );
     assert_eq!(outcome.eligible_candidates, 1);
     assert_eq!(outcome.planned_candidates, 1);
     assert_eq!(outcome.updates.len(), 1);
@@ -770,8 +860,12 @@ fn istio_status_planning_skips_objects_without_watch_snapshot_uid() {
         spec: json!({ "action": "ALLOW" }),
         status: Value::Object(serde_json::Map::new()),
     }];
-    let outcome =
-        plan_istio_status_updates_budgeted(&objects, options(), None, StatusPlanBudget::new(1, 0));
+    let outcome = plan_istio_status_updates_budgeted(
+        &objects,
+        options(),
+        &published(&objects),
+        StatusPlanBudget::new(1, 0),
+    );
     assert_eq!(outcome.eligible_candidates, 0);
     assert_eq!(outcome.planned_candidates, 0);
     assert!(
@@ -935,13 +1029,7 @@ fn mixed_valid_invalid_and_rotating_windows_preserve_status_parity() {
     let conflicts = gateway_api_route_conflicts(&objects, &options());
     let unlimited = plan_gateway_api_status_updates(&objects, options(), &conflicts);
 
-    let (translation, errors) =
-        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
-            &objects,
-            options(),
-        )
-        .expect("primary translation");
-    let reuse = StatusTranslationReuse::from_owned(translation, errors);
+    let reuse = published(&objects);
 
     let mut cursor = 0usize;
     let mut seen = HashMap::<(String, String), Value>::new();
@@ -951,7 +1039,7 @@ fn mixed_valid_invalid_and_rotating_windows_preserve_status_parity() {
             options(),
             &conflicts,
             Default::default(),
-            Some(&reuse),
+            &reuse,
             StatusPlanBudget::new(2, cursor),
         );
         cursor = outcome.next_cursor;
@@ -1114,7 +1202,7 @@ fn namespace_selector_and_cross_namespace_grant_parity() {
         translation_options,
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     );
 
@@ -1232,19 +1320,13 @@ fn multiple_gateways_and_listeners_attached_routes_stay_scoped() {
 
     let objects = vec![gateway_class, edge_a, edge_b, route_a, route_b, route_both];
     let conflicts = gateway_api_route_conflicts(&objects, &options());
-    let (translation, errors) =
-        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
-            &objects,
-            options(),
-        )
-        .expect("primary translation");
-    let reuse = StatusTranslationReuse::from_owned(translation, errors);
+    let reuse = published(&objects);
     let outcome = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     );
 
@@ -2354,19 +2436,13 @@ fn reference_grant_permission_index_avoids_raw_grant_scans() {
     objects.push(backend_service("backend", "api"));
 
     let conflicts = gateway_api_route_conflicts(&objects, &options());
-    let (translation, errors) =
-        ferrum_edge::config_sources::k8s::translate_k8s_objects_collecting_skips(
-            &objects,
-            options(),
-        )
-        .expect("primary translation");
-    let reuse = StatusTranslationReuse::from_owned(translation, errors);
+    let reuse = published(&objects);
     let outcome = plan_gateway_api_status_updates_budgeted(
         &objects,
         options(),
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     );
     let route = outcome
@@ -2777,7 +2853,7 @@ fn rejected_gateway_listeners_report_translation_failed_not_unsupported_protocol
         options(),
         &conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     );
     let gateway_status = &planned

@@ -10,7 +10,8 @@
 use std::collections::{BTreeSet, HashMap};
 
 use ferrum_edge::config_sources::k8s::{
-    K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects_collecting_skips,
+    ISTIO_GATEWAY_KIND, K8sMetadata, K8sObject, K8sTranslationOptions,
+    translate_k8s_objects_collecting_skips,
 };
 use ferrum_edge::identity::spiffe::TrustDomain;
 use ferrum_edge::k8s_controller::istio_status::plan_istio_status_updates_budgeted;
@@ -129,7 +130,7 @@ fn planned_statuses(
         options(),
         &route_conflicts,
         Default::default(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates
@@ -138,7 +139,7 @@ fn planned_statuses(
     let istio = plan_istio_status_updates_budgeted(
         objects,
         options(),
-        Some(&reuse),
+        &reuse,
         StatusPlanBudget::unlimited(0),
     )
     .updates
@@ -330,7 +331,8 @@ fn a_service_parent_waits_on_the_route_namespace() {
 
 #[test]
 fn a_virtual_service_waits_on_every_namespace_its_routes_reach() {
-    // No `exportTo`: the L4 route is projected into `team-b` as well.
+    // The L4 route serves its own namespace and, through a gateway there,
+    // `team-b`.
     let public = object(
         ISTIO_API,
         "VirtualService",
@@ -338,6 +340,7 @@ fn a_virtual_service_waits_on_every_namespace_its_routes_reach() {
         "db-public",
         json!({
             "hosts": ["db-public.example.com"],
+            "gateways": ["mesh", "team-b/edge"],
             "tcp": [{
                 "route": [{"destination": {"host": "mysql", "port": {"number": 3306}}}]
             }]
@@ -356,7 +359,19 @@ fn a_virtual_service_waits_on_every_namespace_its_routes_reach() {
             }]
         }),
     );
-    let objects = vec![service("team-b", "other"), public, private];
+    let edge = object(
+        ISTIO_API,
+        ISTIO_GATEWAY_KIND,
+        "team-b",
+        "edge",
+        json!({
+            "servers": [{
+                "port": {"number": 3306, "name": "tcp-db", "protocol": "TCP"},
+                "hosts": ["team-a/db-public.example.com"]
+            }]
+        }),
+    );
+    let objects = vec![service("team-b", "other"), edge, public, private];
 
     let accepted = |statuses: &HashMap<(String, String, String), Value>, name: &str| {
         let status = status_of(statuses, "VirtualService", "team-a", name);

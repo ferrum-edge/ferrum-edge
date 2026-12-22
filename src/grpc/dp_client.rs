@@ -2362,8 +2362,7 @@ async fn stage_frontend_tls_snapshot(
             // Bound only under the same opt-in that can arm the scope. Without
             // `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED` no operator client-trust
             // generation is ever published, so the wrapper would only strip this
-            // listener's CertificateRequest CA-name hints and its TLS 1.3
-            // resumption for nothing.
+            // listener's CertificateRequest CA-name hints for nothing.
             let handshake_scope = proxy_state
                 .env_config
                 .frontend_tls_live_reload_enabled
@@ -3681,12 +3680,12 @@ async fn connect_and_subscribe_with_startup_ready_inner(
                             // stream or misclassify this as a CP error.
                             if let Err(error) = proxy_state
                                 .stream_listener_manager
-                                .wait_until_started(Duration::from_secs(10))
+                                .wait_until_settled(Duration::from_secs(10))
                                 .await
                             {
                                 warn!(
                                     error = %sanitize_startup_cause(error, &[]),
-                                    "Stream listener startup wait timed out after CP snapshot; continuing (bind failures are non-fatal in DP mode)"
+                                    "A stream listener is not serving after the CP snapshot; continuing (bind failures are non-fatal in DP mode)"
                                 );
                             }
                             // Block DP readiness on the first capability
@@ -4396,7 +4395,6 @@ mod tests {
             client_trust: crate::tls::AcceptedClientTrust {
                 verifier: None,
                 material: crate::tls::ClientTrustMaterial::from_test_digest([marker; 32]),
-                crls_enforced: false,
             },
         })
     }

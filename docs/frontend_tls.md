@@ -94,6 +94,15 @@ currently keep rustls 0-RTT disabled until per-request early-data state is
 available, so the method allowlist does not enable a TCP TLS early-data byte cap
 either.
 
+On HTTP/1.1 and HTTP/2 the allowlist gates requests that an upstream proxy or CDN
+terminated in 0-RTT and marked with the `Early-Data` field. The presence of the
+field decides. RFC 8470 section 5.1 defines one valid value, `1`, and has a
+server read several instances, or an invalid one, as that value, so `0`, an
+empty value, a joined list, repeated lines and the spelling `early_data` all
+count as early data. A request whose method is not listed gets
+`425 Too Early`; an admitted one is forwarded with exactly one `Early-Data: 1`.
+The upstream must omit the field on requests that did not arrive in early data.
+
 0-RTT and frontend mTLS are mutually exclusive on the HTTP/3 listener. When
 `FERRUM_FRONTEND_TLS_CLIENT_CA_BUNDLE_PATH` is set, the H3 listener sets QUIC
 rustls `max_early_data_size` to `0` and never takes quinn's 0.5-RTT accept path.
@@ -416,21 +425,11 @@ are listed at the end of this section.
   A CRL that expires while the gateway is running therefore stops authorizing
   **new** handshakes on every surface it is installed on, without a reload and
   without a restart. Keep the CRL refreshed ahead of its own `nextUpdate`.
-- **No session resumption while a CRL is enforced.** A resumed TLS 1.2 or
-  TLS 1.3 session restores the client certificate from the session and skips
-  the verifier, including its `nextUpdate` check. Every inbound listener whose
-  client-certificate verifier enforces at least one CRL therefore disables TLS
-  1.3 tickets, TLS 1.2 session tickets and the TLS 1.2 session-ID cache:
-  frontend HTTPS/H2 and TCP+TLS, HTTP/3, admin HTTPS, CP gRPC, and the mesh
-  inbound listener. This holds with or without
-  `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED`, so a client admitted before a CRL
-  expired cannot keep reconnecting after it (issue #6538). Every new connection
-  to such a listener pays a full handshake; established connections are not
-  affected. A frontend, admin, CP gRPC or mesh operator-CA mTLS listener
-  without a CRL and without live reload keeps normal resumption. A
-  live-reload (scope-bound) listener disables it, and so does any listener
-  that installs the live SPIFFE peer verifier: that verifier reads CRLs and
-  trust bundles on every handshake.
+- **Every handshake reaches the CRL check.** A resumed TLS session would skip
+  the client-certificate verifier, including its `nextUpdate` check, so no
+  listener that verifies client certificates resumes sessions. A client admitted
+  before a CRL expired therefore cannot keep reconnecting after it
+  (issue #6538). See [Session Resumption](#session-resumption).
 - **CRL refresh is a restart-blocking dependency.** The same refusal applies at
   **startup**, not only at reload: `FERRUM_TLS_CRL_FILE_PATH` /
   `FERRUM_TLS_CRL_SOURCE` is loaded during startup in every serving mode
@@ -880,23 +879,17 @@ credential an operator could withdraw. It therefore:
   live reload — arming is what declines the TCP+TLS kTLS handoff, and an unarmed
   listener never does.
 
-The two rustls-level changes this control makes to a `ServerConfig` — the live
-handshake verifier wrapper (whose CertificateRequest CA-name hints are
-deliberately empty) and the suppression of TLS 1.3 session tickets and the
-stateful session cache — are likewise applied **only where a client-trust
-generation can actually be published**: an mTLS listener built without
+The one rustls-level change this control makes to a `ServerConfig` — the live
+handshake verifier wrapper, whose CertificateRequest CA-name hints are
+deliberately empty — is likewise applied **only where a client-trust generation
+can actually be published**: an mTLS listener built without
 `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED` keeps its `certificate_authorities`
-hints and its session resumption exactly as before. The one independent
-exception is resumption on a listener whose verifier enforces a CRL: that is
-disabled with or without live reload, so the CRL `nextUpdate` check runs on
-every handshake (see "No session resumption while a CRL is enforced" above). Suppressing resumption is
-required once a withdrawal can land mid-life, because a session ticket does not
-re-run client-certificate verification; where no generation can ever advance,
-there is no withdrawn generation for a ticket to outlive. The one exception is
-HTTP/3 under a data plane, whose reload channel is CP-delivered rather than
-operator-file-driven: there the QUIC listener binds the wrapper whenever it has
-a reload channel at all, which is the same condition under which it arms
-`proxy_h3`.
+hints. The one exception is HTTP/3 under a data plane, whose reload channel is
+CP-delivered rather than operator-file-driven: there the QUIC listener binds the
+wrapper whenever it has a reload channel at all, which is the same condition
+under which it arms `proxy_h3`. A withdrawal also relies on every new connection
+reaching the verifier, which holds because no mTLS listener resumes sessions,
+with or without live reload (see [Session Resumption](#session-resumption)).
 
 Certificate/key-only live reload is unaffected on such a listener: it rotates
 normally, simply without a trust generation. A listener's authentication mode is
@@ -1125,7 +1118,8 @@ For production frontend TLS settings, see [Hardening → Frontend TLS](hardening
 
 ### Client-Certificate Authorization Lifetime
 
-The TLS handshake proves the client certificate was valid **at handshake time**.
+The TLS handshake proves the client certificate was valid **at handshake time**;
+an mTLS listener never resumes a session, so this holds for every connection.
 That is necessary but not sufficient for the gateway's authorization contract:
 HTTP/2 and HTTP/3 multiplex new request streams over one transport connection
 for a long time without repeating the handshake, HTTP/1.1 reuses a connection
@@ -1358,7 +1352,7 @@ The gateway supports fine-grained control over TLS protocol versions, cipher sui
 | **Inbound** | Proxy HTTPS, Admin HTTPS, HTTP/3 (QUIC) listeners |
 | **Outbound** | HTTP/1.1 and HTTP/2 backends (reqwest), hyper HTTP/2 pool, gRPC (grpcs://) backends, WebSocket (wss://) backends, TCP-TLS stream backends, HTTP/3 QUIC backends |
 
-> **Note:** DTLS (UDP-TLS) uses `dimpl`, which has its own cipher negotiation independent of rustls. The version, cipher-suite and key-exchange-group settings are translated into that vocabulary and applied to every DTLS surface (frontend listener, live-reload rebuild, generated NodeWaypoint listeners, backend client) — see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) for the mapping and for the one dimension that does not carry over (`ECDHE-RSA-*` suites, which DTLS cannot authenticate). `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` and `FERRUM_TLS_SESSION_CACHE_SIZE` remain rustls-only: they apply to inbound TCP/QUIC listeners and have no DTLS equivalent.
+> **Note:** DTLS (UDP-TLS) uses `dimpl`, which has its own cipher negotiation independent of rustls. The version, cipher-suite and key-exchange-group settings are translated into that vocabulary and applied to every DTLS surface (frontend listener, live-reload rebuild, generated NodeWaypoint listeners, backend client) — see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) for the mapping and for the two values that do not carry over (`ECDHE-RSA-*` suites, which DTLS cannot authenticate, and the `X25519MLKEM768` group, which the DTLS stack does not implement). `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` and `FERRUM_TLS_SESSION_CACHE_SIZE` remain rustls-only: they apply to inbound TCP/QUIC listeners and have no DTLS equivalent.
 
 ### Environment Variables
 
@@ -1369,7 +1363,7 @@ The gateway supports fine-grained control over TLS protocol versions, cipher sui
 | `FERRUM_TLS_CIPHER_SUITES` | *(see defaults below)* | Comma-separated cipher suites (inbound + outbound) |
 | `FERRUM_TLS_KEY_EXCHANGE_GROUPS` | *(see defaults below)* | Comma-separated key exchange groups (inbound + outbound) |
 | `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` | `true` | Server cipher-suite preference (inbound only; TLS 1.2 and 1.3) |
-| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions |
+| `FERRUM_TLS_SESSION_CACHE_SIZE` | `4096` | Inbound stateful session cache for TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions. Not used by listeners that verify client certificates, which do not resume sessions. Also the session cache of each backend client config (see [Session resumption](backend_mtls.md#session-resumption)) |
 
 ### Protocol Version Examples
 
@@ -1428,12 +1422,13 @@ When `FERRUM_TLS_KEY_EXCHANGE_GROUPS` is not set, the gateway uses `X25519` and 
 | `X25519` | — | Curve25519 (modern, fast, recommended) |
 | `secp256r1` | `P-256`, `P256` | NIST P-256 (widely compatible) |
 | `secp384r1` | `P-384`, `P384` | NIST P-384 (stronger, slower) |
+| `X25519MLKEM768` | — | Post-quantum hybrid of X25519 and ML-KEM-768. Opt-in, TLS 1.3 only, see [below](#post-quantum-key-exchange-opt-in) |
 
 Curve names are case-insensitive.
 
-Only the three groups above are accepted; hybrid post-quantum groups are not currently configurable. `FERRUM_TLS_KEY_EXCHANGE_GROUPS` is where such names would be added.
+Only the groups above are accepted; any other name, including the pre-standard `X25519Kyber768Draft00`, stops startup and `ferrum-edge validate`. The `fips` build has no `X25519`.
 
-Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. Offering a post-quantum hybrid on the ordinary build is a separate decision.
+Configurations Ferrum builds outside the TLS policy (and the provider installed as the process default) take the build's base provider, whose group order is pinned rather than inherited from rustls: `X25519`, `secp256r1`, `secp384r1` on the ordinary build, and `secp256r1`, `secp384r1`, `X25519MLKEM768` on the `fips` build (the hybrid last, so it is never the first key share). rustls 0.23.48 reordered both providers' defaults (`secp384r1` ahead of `X25519` for `ring`, `X25519MLKEM768` first for AWS-LC); the pin keeps a dependency update from changing the ClientHello. The ordinary build keeps the `ring` provider, which rustls 0.23.48 deprecates because `ring` has no post-quantum key exchange: the [record-layer selection](#record-layer-cipher-suite-backend) swaps only that provider's cipher suites, and its measurements were taken against it. The hybrid stays out of the ordinary build's base provider, so only the operator's own list can select it.
 
 With `FERRUM_FIPS_MODE=enforce`, the default cipher suites and groups narrow to the FIPS-approved set (no ChaCha20-Poly1305, no X25519); see [fips.md](fips.md).
 
@@ -1446,6 +1441,38 @@ export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519"
 ```bash
 export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519,secp256r1,secp384r1"
 ```
+
+### Post-quantum key exchange (opt-in)
+
+`X25519MLKEM768` protects recorded traffic against a later quantum computer: an attacker has to break both X25519 and ML-KEM-768 to recover the session keys. It covers key exchange only. Certificates and signatures stay classical.
+
+**It is off by default and the defaults are unchanged.** The TLS policy offers and accepts it only when `FERRUM_TLS_KEY_EXCHANGE_GROUPS` names it. Its handshake cost in Ferrum has not been benchmarked, so measure your own handshake rate before enabling it on a busy listener.
+
+```bash
+# Ordinary build: prefer the hybrid, keep classical groups for other peers
+export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519MLKEM768,X25519,secp256r1"
+
+# fips build (no X25519; read the validation caveat in fips.md first)
+export FERRUM_TLS_KEY_EXCHANGE_GROUPS="X25519MLKEM768,secp256r1"
+```
+
+What the position in the list does:
+
+| List | Clients connecting to Ferrum | Ferrum connecting to backends |
+|------|------------------------------|-------------------------------|
+| Hybrid first | The hybrid is used when the client prefers it | The hybrid key share is in the first ClientHello (with an `X25519` share beside it when `X25519` is also listed) |
+| Hybrid after a classical group | Same as above: a server follows the client's preference, not its own order | The first ClientHello is classical and only advertises the hybrid. A backend that insists on it costs one extra round trip |
+
+**Keep a classical group in the list.** Peers without the hybrid need one, and so does every TLS 1.2 peer, because the hybrid exists only in TLS 1.3. A list with nothing but the hybrid is refused when the version and suite settings leave only TLS 1.2; with TLS 1.3 enabled it is accepted and TLS 1.2 handshakes fail.
+
+**Where it applies.** Every surface that takes the TLS policy: proxy and admin HTTPS, HTTP/3, Gateway listeners, TCP+TLS listeners, mesh inbound listeners, the CP gRPC server, the injector webhook, and proxy backends over HTTP/1.1, HTTP/2, gRPC, WebSocket, TCP+TLS and HTTP/3.
+
+**Where it does not apply.**
+
+- DTLS. The DTLS stack has no post-quantum group. Listeners and backends use the classical groups in the list, and the gateway logs that once per process. A list with no classical group is refused; see [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+- Connections that Ferrum builds outside the TLS policy, such as outbound mesh mTLS and HBONE, active health probes, the DP-to-CP gRPC client, log sinks, LDAP, ACME and database clients. On the ordinary build these stay classical whatever the list says, so traffic between two Ferrum mesh proxies is classical too. The `fips` build advertises the hybrid last on them, whatever the list says.
+
+**Larger handshake messages.** The hybrid adds a 1216-byte key share to the ClientHello and 1120 bytes to the ServerHello. A hybrid-first ClientHello is usually larger than one TCP segment, and it does not fit a 1200-byte QUIC Initial packet. Ferrum reads split ClientHellos on every listener, SNI passthrough included, but an old middlebox or backend that expects the whole message in one packet can drop it. If a backend stops answering after you put the hybrid first, move it behind a classical group.
 
 ### Server Cipher Order
 
@@ -1494,8 +1521,10 @@ admin listeners, backend connections, health probes, CP/DP and mesh, log
 sinks) and every library client that takes rustls's process-default provider.
 HTTP/3 is built from the same provider, but its packets are not protected by
 the selected implementation.
+PostgreSQL and MySQL config-database connections are among those clients.
 A dependency that names its own provider keeps `ring`'s suites regardless; the
-SQL config-database client (sqlx) is one.
+MongoDB config-database driver is one
+([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 
 Only the record layer of TLS over TCP moves: the AEAD and the HKDF/PRF hash a
 suite carries. Key exchange, signature verification, the private-key provider,
@@ -1684,7 +1713,40 @@ When using load balancers:
 
 ## Session Resumption
 
-Enabled by default. TLS 1.3 normally uses stateless auto-rotating tickets; HTTP/3 uses the bounded stateful cache sized by `FERRUM_TLS_SESSION_CACHE_SIZE` when server 0-RTT is explicitly enabled on a non-mTLS listener, because rustls requires stateful resumption for early data. TLS 1.2 uses the same bound for its stateful session ID cache. Resumption (TLS 1.3 tickets, TLS 1.2 tickets and the TLS 1.2 session-ID cache) is disabled on an mTLS listener whose client verifier enforces a CRL, so every handshake reaches the CRL `nextUpdate` check, and on an mTLS listener whose client-trust scope can advance under `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED=true`, so a session cannot outlive an accepted client-CA or CRL withdrawal. Static mTLS listeners without a CRL retain normal resumption. Resumption otherwise saves 1 RTT on reconnections. 0-RTT remains disabled by default because of replay risk.
+Session resumption saves one round trip when a client reconnects. Whether an
+inbound listener offers it depends on client-certificate verification:
+
+| Listener | Resumption |
+|---|---|
+| Does not verify client certificates | Enabled |
+| Verifies client certificates (required, or optional on a permissive mesh listener) | Disabled; every new connection is a full handshake |
+
+A resumed TLS 1.2 or TLS 1.3 session restores the client certificate from the
+session and never runs the client-certificate verifier. That verifier is what
+checks, for each new connection, the validity period of the client certificate
+and its intermediates, the enforced CRLs and their `nextUpdate`, and the
+currently accepted client CA. Every listener that verifies client certificates
+therefore disables TLS 1.3 tickets, TLS 1.2 session tickets and the TLS 1.2
+session-ID cache, whatever its CRL and live-reload settings: frontend HTTPS and
+HTTP/2, terminated TCP+TLS, HTTP/3, admin HTTPS, control-plane gRPC, and mesh
+inbound with either a SPIFFE or an operator CA. DTLS listeners do not implement
+resumption at all.
+
+The cost is one full handshake for each new mTLS connection. Requests on an
+established connection do not pay it, so keep connections open (HTTP keep-alive,
+HTTP/2, HTTP/3) where clients connect often.
+[Client-Certificate Authorization Lifetime](#client-certificate-authorization-lifetime)
+describes how authorization on a long-lived connection is bounded.
+
+Where resumption is enabled:
+
+- TLS 1.3 uses stateless tickets whose keys rotate automatically.
+- TLS 1.2 uses the same tickets and a stateful session-ID cache bounded by
+  `FERRUM_TLS_SESSION_CACHE_SIZE`.
+- HTTP/3 with server 0-RTT enabled uses the bounded stateful cache instead of
+  tickets, because rustls requires stateful resumption for early data. 0-RTT is
+  disabled by default because of replay risk, and is never used on an mTLS
+  listener.
 
 ## Migration Guide
 

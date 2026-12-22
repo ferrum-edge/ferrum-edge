@@ -1059,6 +1059,7 @@ const CHILD_BOUND_READINESS_FIXTURES: &[&str] = &[
     "drive_waypoint_target_refs",
     "drive_inbound_relay_third_workload_refusal",
     "drive_inbound_path_parameter_requests",
+    "functional_mesh_mode_starts_when_slice_routes_name_ports_in_use",
 ];
 
 /// Drivers that must void an attempt whose gateway died mid-run.
@@ -1078,6 +1079,7 @@ const DEAD_GATEWAY_VOIDING_DRIVERS: &[&str] = &[
     "drive_waypoint_target_refs",
     "drive_inbound_relay_third_workload_refusal",
     "drive_inbound_path_parameter_requests",
+    "functional_mesh_mode_starts_when_slice_routes_name_ports_in_use",
 ];
 
 /// Extract one top-level `async fn <name>` body from [`MESH_MODE_TEST_SOURCE`].
@@ -1477,6 +1479,153 @@ async fn functional_mesh_mode_starts_after_native_mesh_subscribe() {
     }
 
     panic!("mesh mode did not start after {RETRY_ATTEMPTS} attempts\n{last_failure}");
+}
+
+/// A VirtualService L4 route as the control plane carries it in the slice.
+fn slice_l4_route(listen_port: u16, backend_port: u16) -> Value {
+    serde_json::json!({
+        "id": format!("istio-vs-l4_tcp__ferrum__route-{listen_port}__0-0"),
+        "namespace": "ferrum",
+        "backend_scheme": "tcp",
+        "backend_host": "127.0.0.1",
+        "backend_port": backend_port,
+        "listen_port": listen_port,
+        "stream_match": {"arms": [{"gateways": ["mesh"]}]}
+    })
+}
+
+/// Connect to `port` and check that four bytes come back unchanged.
+async fn tcp_port_echoes(port: u16) -> Result<(), String> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let exchange = async {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).await?;
+        stream.write_all(b"ping").await?;
+        let mut reply = [0u8; 4];
+        stream.read_exact(&mut reply).await?;
+        Ok::<[u8; 4], std::io::Error>(reply)
+    };
+    match tokio::time::timeout(Duration::from_secs(5), exchange).await {
+        Ok(Ok(reply)) if &reply == b"ping" => Ok(()),
+        Ok(Ok(reply)) => Err(format!("port {port} answered {reply:?}")),
+        Ok(Err(error)) => Err(format!("port {port}: {error}")),
+        Err(_) => Err(format!("port {port}: no echo within 5 seconds")),
+    }
+}
+
+/// What a healthy sidecar must show for
+/// [`functional_mesh_mode_starts_when_slice_routes_name_ports_in_use`].
+async fn observe_sidecar_with_ports_in_use(
+    route_port: u16,
+    workload_port: u16,
+    admin_port: u16,
+) -> Result<(), String> {
+    tcp_port_echoes(route_port).await?;
+    if !tcp_port_stays_closed(workload_port, Duration::from_secs(1)).await {
+        return Err(format!(
+            "the workload's port {workload_port} was opened for a route"
+        ));
+    }
+    // Readiness is published just after the listeners are up.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let last = match plaintext_http_get(admin_port, "127.0.0.1", "/health").await {
+            Ok((200, _)) => return Ok(()),
+            Ok((status, body)) => format!("/health answered {status}: {body}"),
+            Err(error) => format!("/health failed: {error}"),
+        };
+        if Instant::now() >= deadline {
+            return Err(last);
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// A Sidecar starts, reports ready and serves an ordinary VirtualService L4
+/// route when other routes of the same slice name its own listeners, a port
+/// its workload serves, and a port another process holds.
+#[ignore]
+#[tokio::test]
+async fn functional_mesh_mode_starts_when_slice_routes_name_ports_in_use() {
+    ensure_gateway_built().expect("gateway binary built");
+
+    let mut last_failure = String::new();
+    for attempt in 1..=RETRY_ATTEMPTS {
+        let node_id = format!("functional-mesh-l4-ports-{attempt}");
+        let (echo_port, _accepted, echo) = start_tcp_echo_on(loopback_ephemeral()).await;
+        let held = bind_fixture_listener(loopback_ephemeral())
+            .await
+            .expect("hold a port");
+        let held_port = held.local_addr().expect("held address").port();
+        let ports = reserve_mesh_ports().await;
+        let inbound_port = ports.inbound;
+        let outbound_port = ports.outbound;
+        let admin_port = reserve_unique_mesh_port().await;
+        let workload_port = reserve_unique_mesh_port().await;
+        let route_port = reserve_unique_mesh_port().await;
+
+        let mut slice = initial_mesh_slice(&node_id);
+        slice.virtual_service_l4_proxies = [
+            admin_port,
+            inbound_port,
+            outbound_port,
+            workload_port,
+            held_port,
+            route_port,
+        ]
+        .into_iter()
+        .map(|port| slice_l4_route(port, echo_port))
+        .collect();
+        let cp = start_static_mesh_cp(slice).await;
+        let temp = TempDir::new().expect("temp dir");
+        let mut child = spawn_mesh_gateway(
+            &temp,
+            MeshGatewaySpawnOptions {
+                cp_addr: cp.addr,
+                ports,
+                node_id: &node_id,
+                config_protocol: "native",
+                topology: "sidecar",
+                waypoint_name: None,
+                env_overrides: vec![
+                    ("FERRUM_ADMIN_HTTP_PORT", admin_port.to_string()),
+                    ("FERRUM_MESH_WORKLOAD_PORTS", workload_port.to_string()),
+                ],
+            },
+        );
+
+        let mut not_ready = None;
+        for port in [route_port, inbound_port, outbound_port, admin_port] {
+            let readiness = wait_for_gateway_listener(&mut child, port, STARTUP_TIMEOUT).await;
+            if !readiness.is_ready() {
+                not_ready = Some(readiness.describe("sidecar", port));
+                break;
+            }
+        }
+        let outcome = if not_ready.is_some() {
+            Ok(())
+        } else {
+            observe_sidecar_with_ports_in_use(route_port, workload_port, admin_port).await
+        };
+
+        // An attempt whose gateway exited never owned its ports, so it is void.
+        let exited = exited_gateway_diagnostic(&mut [("sidecar", &mut child)]);
+        let output = captured_output(&temp);
+        kill_child(&mut child);
+        cp.shutdown().await;
+        echo.abort();
+        drop(held);
+        if let Some(reason) = not_ready.or(exited) {
+            last_failure = format!("attempt {attempt}: {reason}\n{output}");
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            continue;
+        }
+        if let Err(error) = outcome {
+            panic!("{error}\n{output}");
+        }
+        return;
+    }
+
+    panic!("the sidecar did not serve the slice after {RETRY_ATTEMPTS} attempts\n{last_failure}");
 }
 
 #[ignore]
@@ -14409,6 +14558,7 @@ async fn functional_mesh_live_source_capture_udp_manager_hbone_round_trip() {
 struct LiveVethPod {
     pod: LivePodNetns,
     host_if: String,
+    pod_if: String,
     host_ip: std::net::Ipv4Addr,
 }
 
@@ -14477,8 +14627,31 @@ impl LiveVethPod {
         Ok(Self {
             pod,
             host_if,
+            pod_if,
             host_ip,
         })
+    }
+
+    /// Give both ends of the veth pair a routable IPv6 address and return the
+    /// pod's.
+    fn add_ipv6(&self) -> Result<std::net::Ipv6Addr, String> {
+        let subnet_octet = self.host_ip.octets()[2];
+        let host_v6 = std::net::Ipv6Addr::new(0xfd00, 0x203, subnet_octet.into(), 0, 0, 0, 0, 1);
+        let pod_v6 = std::net::Ipv6Addr::new(0xfd00, 0x203, subnet_octet.into(), 0, 0, 0, 0, 2);
+        let host_cidr = format!("{host_v6}/64");
+        let status = Command::new("ip")
+            .args(["-6", "addr", "add", &host_cidr, "dev", &self.host_if])
+            .arg("nodad")
+            .status()
+            .map_err(|error| format!("configure host veth IPv6: {error}"))?;
+        if !status.success() {
+            return Err(format!("host veth IPv6 address failed with {status}"));
+        }
+        netns_command(
+            self.pod.pid(),
+            &format!("ip -6 addr add {pod_v6}/64 dev {} nodad", self.pod_if),
+        )?;
+        Ok(pod_v6)
     }
 
     fn pod_ip(&self) -> std::net::Ipv4Addr {
@@ -15648,10 +15821,117 @@ fn tcp_round_trip_from_netns(
     })
 }
 
+/// Send plaintext from the host to `destination` and report whether the
+/// connection reached `app`. `false` means it was closed without reaching it.
+#[cfg(target_os = "linux")]
+fn plaintext_reaches_app(
+    app: &std::net::TcpListener,
+    destination: SocketAddr,
+) -> Result<bool, String> {
+    use std::io::{ErrorKind, Read, Write};
+
+    let mut client = std::net::TcpStream::connect_timeout(&destination, Duration::from_secs(5))
+        .map_err(|error| format!("connect {destination}: {error}"))?;
+    client
+        .set_read_timeout(Some(Duration::from_millis(100)))
+        .map_err(|error| format!("set read timeout: {error}"))?;
+    client
+        .write_all(b"plaintext-capture-probe")
+        .map_err(|error| format!("write to {destination}: {error}"))?;
+    let reached = || match app.accept() {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == ErrorKind::WouldBlock => Ok(false),
+        Err(error) => Err(format!("accept on the pod application: {error}")),
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if reached()? {
+            return Ok(true);
+        }
+        let mut reply = [0u8; 64];
+        match client.read(&mut reply) {
+            // A TLS alert may precede the close.
+            Ok(read) if read > 0 => {}
+            Err(error) if matches!(error.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
+            Ok(_) | Err(_) => return reached(),
+        }
+    }
+    Err(format!(
+        "{destination}: the connection neither reached the application nor closed"
+    ))
+}
+
+/// Connect to `destination`, from the pod network namespace of `from_pod` or from
+/// the host, and report whether `listener` accepted the connection. `false`
+/// means that the handshake never completed.
+#[cfg(target_os = "linux")]
+fn listener_accepts(
+    listener: &std::net::TcpListener,
+    from_pod: Option<u32>,
+    destination: SocketAddr,
+) -> Result<bool, String> {
+    use std::io::ErrorKind;
+
+    let connect =
+        move || match std::net::TcpStream::connect_timeout(&destination, Duration::from_secs(2)) {
+            Ok(client) => Ok(Some(client)),
+            Err(error) if error.kind() == ErrorKind::TimedOut => Ok(None),
+            Err(error) => Err(format!("connect {destination}: {error}")),
+        };
+    let client = match from_pod {
+        Some(pid) => run_in_live_netns(pid, connect)?,
+        None => connect()?,
+    };
+    // The client can see the handshake complete just before the listener does.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match listener.accept() {
+            Ok(_) => return Ok(true),
+            Err(error) if error.kind() == ErrorKind::WouldBlock => {}
+            Err(error) => return Err(format!("accept for {destination}: {error}")),
+        }
+        if client.is_none() {
+            return Ok(false);
+        }
+        if Instant::now() >= deadline {
+            return Err(format!(
+                "{destination}: connected, but not to the expected listener"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// Bind every address of `port` inside the pod netns, as another container of
+/// the pod would. The caller already leases `port` from the port registry.
+#[cfg(target_os = "linux")]
+fn listen_in_live_netns(pid: u32, port: u16) -> Result<std::net::TcpListener, String> {
+    run_in_live_netns(pid, move || {
+        let listen = || -> std::io::Result<std::net::TcpListener> {
+            let socket = socket2::Socket::new(socket2::Domain::IPV6, socket2::Type::STREAM, None)?;
+            // Connections that the stopped gateway closed may be in TIME_WAIT.
+            socket.set_reuse_address(true)?;
+            socket.bind(&SocketAddr::from((std::net::Ipv6Addr::UNSPECIFIED, port)).into())?;
+            socket.listen(128)?;
+            socket.set_nonblocking(true)?;
+            Ok(socket.into())
+        };
+        listen().map_err(|error| format!("bind pod port {port}: {error}"))
+    })
+}
+
 /// Raw-TCP counterpart to the UDP live gate: production iptables REDIRECT rules
 /// capture a client in a fresh pod netns, `SO_ORIGINAL_DST` selects the strict
 /// VIP:port route, and a real Sidecar source opens the mesh-mTLS CONNECT tunnel
 /// to gateway B's destination relay and TCP echo.
+///
+/// The pod is dual-stack and the rules are the ones an injected sidecar gets by
+/// default, so the same run proves INBOUND capture in both address families: a
+/// plaintext connection to either pod address reaches the application before the
+/// rules exist and is refused by the STRICT sidecar afterwards.
+///
+/// Once the sidecar has stopped, a process with another uid takes its capture
+/// ports, and must not get a redirected connection (issue #8115).
 ///
 /// This proves the shared REDIRECT-captured `mesh_tcp_inbound` relay datapath
 /// only. The issue #3260 Sidecar `ingress[]` STREAM lane has its OWN live
@@ -15677,6 +15957,9 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
             return;
         }
     };
+    let pod_v6 = veth
+        .add_ipv6()
+        .expect("give the pod a routable IPv6 address");
     let a_spiffe = "spiffe://cluster.local/ns/ferrum/sa/client-app";
     let b_spiffe = "spiffe://cluster.local/ns/ferrum/sa/tcp-echo";
     let temp_a = TempDir::new().expect("TCP gateway A tempdir");
@@ -15770,6 +16053,11 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
                 ("FERRUM_MESH_CAPTURE_MODE", "iptables".to_string()),
                 ("FERRUM_MESH_PROXY_UID", "1337".to_string()),
                 ("FERRUM_MESH_EGRESS_MTLS_PORT", b_inbound.to_string()),
+                // Redirected inbound traffic arrives on the pod's own address.
+                (
+                    "FERRUM_MESH_INBOUND_LISTEN_ADDR",
+                    format!("0.0.0.0:{a_inbound}"),
+                ),
             ],
         },
         veth.pod.pid(),
@@ -15780,14 +16068,62 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
         captured_output(&temp_a)
     );
 
+    assert!(
+        wait_for_tcp_port_in_netns(veth.pod.pid(), a_inbound, STARTUP_TIMEOUT).await,
+        "source Sidecar inbound listener did not bind inside the pod netns\n{}",
+        captured_output(&temp_a)
+    );
+
+    // An application inside the pod, listening on both address families.
+    let app = run_in_live_netns(veth.pod.pid(), || {
+        std::net::TcpListener::bind_test((std::net::Ipv6Addr::UNSPECIFIED, 0))
+            .and_then(|listener| listener.set_nonblocking(true).map(|()| listener))
+            .map_err(|error| format!("bind the pod application: {error}"))
+    })
+    .expect("start the pod application");
+    let app_port = app.local_addr().expect("pod application address").port();
+    let app_addresses = [
+        SocketAddr::from((veth.pod_ip(), app_port)),
+        SocketAddr::from((pod_v6, app_port)),
+    ];
+    for address in app_addresses {
+        assert_eq!(
+            plaintext_reaches_app(&app, address),
+            Ok(true),
+            "{address} must be reachable before capture is installed"
+        );
+    }
+
     let mut capture_config = ferrum_edge::capture::CaptureConfig::explicit(a_inbound, a_outbound);
     capture_config.mode = ferrum_edge::capture::CaptureMode::Iptables;
     capture_config.proxy_uid = Some(1337);
-    capture_config.ip6tables_mode = ferrum_edge::capture::Ip6TablesMode::Disabled;
+    capture_config.include_cidrs =
+        Vec::from(ferrum_edge::capture::DEFAULT_SIDECAR_INCLUDE_CIDRS.map(str::to_string));
     let setup_script = ferrum_edge::capture::IptablesPlan::for_config(&capture_config)
         .unwrap()
         .script();
     netns_command(veth.pod.pid(), &setup_script).expect("install production TCP REDIRECT rules");
+    // `2` answers every SYN with a cookie, as a SYN flood would.
+    let set_syncookies = |value: u8| {
+        netns_command(
+            veth.pod.pid(),
+            &format!("echo {value} >/proc/sys/net/ipv4/tcp_syncookies"),
+        )
+        .expect("set the pod's SYN cookie mode")
+    };
+
+    for syncookies in [2, 1] {
+        set_syncookies(syncookies);
+        for address in app_addresses {
+            assert_eq!(
+                plaintext_reaches_app(&app, address),
+                Ok(false),
+                "a STRICT sidecar must answer {address} and refuse plaintext \
+                 (tcp_syncookies={syncookies})\n--- gateway A ---\n{}",
+                captured_output(&temp_a)
+            );
+        }
+    }
 
     // Gateway A runs as uid 1337 inside the pod netns. Deny that uid direct
     // access to the echo port while leaving B's mesh-mTLS listener reachable.
@@ -15822,7 +16158,78 @@ async fn functional_mesh_live_source_capture_raw_tcp_mtls_round_trip() {
         "the REDIRECTed TCP client must retain the original VIP:port as its peer"
     );
 
+    // The sidecar goes away, as during a container restart, and its ports are
+    // free for every other process in the pod (issue #8115).
     gateway_a.stop();
+
+    // An application may still use one of these numbers as a source port.
+    for source_port in [a_outbound, a_inbound] {
+        let connected = run_in_live_netns(veth.pod.pid(), move || {
+            let local = SocketAddr::from(([127, 0, 0, 1], source_port));
+            let app = SocketAddr::from(([127, 0, 0, 1], app_port));
+            let connect = || {
+                let socket =
+                    socket2::Socket::new(socket2::Domain::IPV4, socket2::Type::STREAM, None)?;
+                socket.set_reuse_address(true)?;
+                // Reset on close, so no TIME_WAIT keeps the port busy below.
+                socket.set_linger(Some(Duration::ZERO))?;
+                socket.bind(&local.into())?;
+                socket.connect_timeout(&app.into(), Duration::from_secs(2))
+            };
+            connect().map_err(|error| format!("connect from {local} to {app}: {error}"))
+        });
+        assert_eq!(connected, Ok(()));
+    }
+
+    // This process runs as root, so its sockets do not belong to the proxy uid.
+    let other_outbound =
+        listen_in_live_netns(veth.pod.pid(), a_outbound).expect("take the outbound capture port");
+    let other_inbound =
+        listen_in_live_netns(veth.pod.pid(), a_inbound).expect("take the inbound capture port");
+    // On-link but unassigned: the REDIRECT rewrites it before anyone looks for it.
+    let mut unassigned_v6 = pod_v6.octets();
+    unassigned_v6[15] = 0x50;
+    let outbound_destinations = [destination, SocketAddr::from((unassigned_v6, echo_port))];
+    let outbound_accepted = |address: SocketAddr| {
+        listener_accepts(&other_outbound, Some(veth.pod.pid()), address)
+            .expect("dial out of the pod")
+    };
+    let inbound_accepted = |address: SocketAddr| {
+        listener_accepts(&other_inbound, None, address).expect("dial into the pod")
+    };
+    // A SYN cookie reply has no socket, and must not open the outbound port.
+    for syncookies in [2, 1] {
+        set_syncookies(syncookies);
+        for address in outbound_destinations {
+            assert!(
+                !outbound_accepted(address),
+                "a process other than the proxy got the pod's connection to {address} \
+                 (tcp_syncookies={syncookies})"
+            );
+        }
+    }
+    for address in app_addresses {
+        assert!(
+            !inbound_accepted(address),
+            "a process other than the proxy got the connection to {address}"
+        );
+    }
+    // Without the owner rules the same listeners do get these connections, so
+    // the checks above did not pass for another reason.
+    for binary in ["iptables", "ip6tables"] {
+        netns_command(
+            veth.pod.pid(),
+            &format!("{binary} -w 5 -t filter -F FERRUM_MESH_PORT_OWNER"),
+        )
+        .expect("flush the port owner rules");
+    }
+    for address in outbound_destinations {
+        assert!(outbound_accepted(address), "{address}");
+    }
+    for address in app_addresses {
+        assert!(inbound_accepted(address), "{address}");
+    }
+
     gateway_b.stop();
     cp_a.shutdown().await;
     cp_b.shutdown().await;

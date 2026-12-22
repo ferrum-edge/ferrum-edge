@@ -94,6 +94,26 @@ pub fn sanitize_interface_name(value: impl Display) -> String {
     sanitize_startup_scalar(rendered)
 }
 
+/// Log a configuration resource id as is when it has the shape every stored
+/// resource id must have (1-254 bytes of `[A-Za-z0-9._-]`, starting with ASCII
+/// alphanumeric or `_`), and withhold anything else through
+/// [`sanitize_startup_scalar`].
+pub fn sanitize_resource_identifier(value: impl Display) -> String {
+    let rendered = value.to_string();
+    let shaped = (1..=254).contains(&rendered.len())
+        && rendered
+            .as_bytes()
+            .first()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
+        && rendered
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'));
+    if shaped && !contains_registered_secret(&rendered) {
+        return rendered;
+    }
+    sanitize_startup_scalar(rendered)
+}
+
 /// Log a plugin name as is when it has a safe identifier shape (1–128 bytes of
 /// `[A-Za-z0-9_-]`, starting with ASCII alphanumeric or `_`), and withhold
 /// anything else through [`sanitize_startup_scalar`].

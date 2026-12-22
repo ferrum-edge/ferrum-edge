@@ -71,6 +71,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::Sidecar,
+        stream_gateway_ref: Some("mesh".into()),
         inbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         outbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         hbone_listen_addr: "127.0.0.1:0".parse().expect("addr"),
@@ -94,6 +95,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),
         workload_labels: HashMap::new(),
+        workload_ports: None,
         dns_enabled: false,
         dns_listen_addr: "127.0.0.1:15053".parse().expect("addr"),
         dns_upstream_addr: "127.0.0.53:53".parse().expect("addr"),
@@ -120,7 +122,35 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
 pub fn runtime_for_topology(topology: MeshTopology) -> MeshRuntimeConfig {
     MeshRuntimeConfig {
         topology,
+        // As `EnvConfig::stream_gateway_ref`: only a Sidecar is bound implicitly.
+        stream_gateway_ref: (topology == MeshTopology::Sidecar).then(|| "mesh".into()),
         ..default_mesh_runtime()
+    }
+}
+
+static GATEWAY_RESERVED_PORTS_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Publishes the process-wide gateway-reserved port set and restores the empty
+/// one on drop. Holders are serialized, but every other preparation in this
+/// process refuses a stream route on a published port too, so publish only
+/// ports no other test uses.
+pub struct GatewayReservedPortsGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl GatewayReservedPortsGuard {
+    pub fn publish(ports: &[u16]) -> Self {
+        let lock = GATEWAY_RESERVED_PORTS_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(ports.iter().copied().collect());
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for GatewayReservedPortsGuard {
+    fn drop(&mut self) {
+        ferrum_edge::modes::mesh::publish_gateway_reserved_ports(Default::default());
     }
 }
 

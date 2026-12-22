@@ -65,22 +65,35 @@ pub enum ErrorClass {
     GatewayBufferCapacity,
     /// Request body exceeded the configured maximum size.
     RequestBodyTooLarge,
-    /// Request header section exceeded the backend's advertised field-section
-    /// limit (HTTP/3 `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114 §4.2.2), so
-    /// the client stack refused to send the request before any bytes reached
-    /// the backend.
+    /// Request header or trailer section exceeded the backend's advertised
+    /// field-section limit (HTTP/3 `SETTINGS_MAX_FIELD_SECTION_SIZE`, RFC 9114
+    /// §4.2.2), so the gateway's HTTP/3 client stack refused to send that
+    /// section.
     ///
-    /// Client-caused refusal: answered HTTP `431 Request Header Fields Too
-    /// Large` (native gRPC Trailers-Only `RESOURCE_EXHAUSTED`), grouped with
-    /// the `client_side_no_backend_signal` classes so it trips no circuit
-    /// breaker, dings no passive health, penalizes no load-balancer sample,
-    /// shrinks no adaptive-concurrency permit, and never downgrades the cached
-    /// HTTP/3 capability. Non-retryable so a different target is never dialed
-    /// for a request the client oversized.
+    /// - Initial headers are refused before the request stream opens: nothing
+    ///   reached the backend (`request_on_wire = false`).
+    /// - Client-supplied request trailers are refused on a stream that is
+    ///   already open, after the headers and any body
+    ///   (`request_on_wire = true`).
+    ///
+    /// Client-caused refusal. Before the response starts it is answered HTTP
+    /// `431 Request Header Fields Too Large` (native gRPC Trailers-Only
+    /// `RESOURCE_EXHAUSTED`). A full-duplex native HTTP/3 gRPC call whose
+    /// response headers are already committed ends with terminal
+    /// `RESOURCE_EXHAUSTED` trailers while no response DATA has been offered,
+    /// and with a stream reset (`H3_INTERNAL_ERROR`) once it has.
+    ///
+    /// Grouped with the `client_side_no_backend_signal` classes either way, so
+    /// it trips no circuit breaker, dings no passive health, penalizes no
+    /// load-balancer sample, shrinks no adaptive-concurrency permit, and never
+    /// downgrades the cached HTTP/3 capability. Non-retryable, so a different
+    /// target is never dialed for a request the client oversized.
     RequestHeaderTooLarge,
     /// Could not acquire or create an HTTP client from the connection pool.
     /// Also the reqwest/H1 mapping of hyper `is_canceled` (the request was
-    /// never dispatched; issue #3578 / #4406).
+    /// never dispatched; issue #3578 / #4406), and a request that an HTTP/3
+    /// backend refused without processing it (`H3_REQUEST_REJECTED`, RFC 9114
+    /// §4.1.1).
     ConnectionPoolError,
     /// All ephemeral ports are exhausted — the OS returned EADDRNOTAVAIL.
     PortExhaustion,
@@ -94,6 +107,10 @@ pub enum ErrorClass {
     /// next request stays on H3 — `H3_NO_ERROR` is the peer's
     /// spec-legal teardown signal (RFC 9114 §8.1), not a transport-level
     /// capability failure. See [`crate::http3::client::is_h3_graceful_close`].
+    ///
+    /// Also a backend that ended only this request's stream before the response
+    /// head with `H3_NO_ERROR`, or with a code HTTP/3 does not define, which RFC
+    /// 9114 §8 makes equivalent.
     GracefulRemoteClose,
     /// Terminal gateway policy refused dispatch or response-transform output.
     ///
@@ -683,6 +700,9 @@ pub fn classify_grpc_proxy_error(e: &crate::proxy::grpc_proxy::GrpcProxyError) -
         // head (GHSA-xcg4-wj3x-gjj2): never retried and backend-health neutral,
         // the same class the H1/H2 authorization placeholder carries.
         GrpcProxyError::AuthorizationExpired { .. } => ErrorClass::ClientDisconnect,
+        // The client's own request stream failed and hyper reset the backend
+        // stream because of it: never retried, and backend-health neutral.
+        GrpcProxyError::ClientUploadFailed { .. } => ErrorClass::ClientDisconnect,
         GrpcProxyError::BackendUnavailable {
             kind,
             message,

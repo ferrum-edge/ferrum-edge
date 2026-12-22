@@ -57,17 +57,14 @@ pub struct OrigDst6 {
 /// passive-established it looks the tuple up and re-stamps the record under the
 /// accept-side cookie. Both callbacks must compute an identical key, so:
 ///
-/// - `netns_cookie` (`bpf_get_netns_cookie`) disambiguates pods, and is the
-///   load-bearing part of the preferred key. Every captured connection is
-///   rewritten to `127.0.0.1:15001`, so `client_addr`/`server_addr` collapse to
-///   loopback and only the ephemeral `client_port` varies — and ephemeral ports
-///   are per-netns, so two pods can present the *same* 4-tuple into this one
-///   global map. The exact netns key stops one pod's record from overwriting
-///   another's. The sock-ops program may also publish a best-effort
-///   `netns_cookie = 0` fallback for kernels where the passive callback reports
-///   the accepting task's netns rather than the accepted socket's workload
-///   netns; the proxy must validate the accepted record against the pod-specific
-///   in-netns listener before admitting the connection.
+/// - `netns_cookie` (`bpf_get_netns_cookie`) disambiguates pods and is part of
+///   every key. Every captured connection is rewritten to `127.0.0.1:15001`, so
+///   `client_addr`/`server_addr` collapse to loopback and only `client_port`
+///   varies — and source ports are per-netns, so two pods can present the *same*
+///   4-tuple into this one global map. Never publish or look up a key without
+///   it. The helper reads the socket's own namespace (`sock_net(sk)`), and both
+///   sockets of a loopback connection are in the same one, so the two callbacks
+///   always agree on it.
 /// - `client_addr` / `server_addr` are kept in **network byte order** (the
 ///   kernel stores `local_ip4` / `remote_ip4` that way on both sides).
 /// - `client_port` / `server_port` are normalized to **host byte order** (see
@@ -104,22 +101,6 @@ impl ConnTuple4 {
             netns_cookie,
         }
     }
-
-    /// Same connection tuple with the netns discriminator removed. Used only as
-    /// a secondary bridge key on live kernels whose sock-ops passive callback
-    /// reports the accepting task's netns instead of the accepted socket's
-    /// workload netns; userspace still validates the resolved pod UID against
-    /// the listener's expected pod before admitting traffic.
-    pub const fn any_netns(self) -> Self {
-        Self {
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            client_port: self.client_port,
-            server_port: self.server_port,
-            _pad: 0,
-            netns_cookie: 0,
-        }
-    }
 }
 
 /// IPv6 connection 4-tuple key for the accept-side cookie bridge (GAP-2M).
@@ -152,19 +133,6 @@ impl ConnTuple6 {
             server_port,
             _pad: 0,
             netns_cookie,
-        }
-    }
-
-    /// Same connection tuple with the netns discriminator removed. See
-    /// [`ConnTuple4::any_netns`] for the live-kernel compatibility rationale.
-    pub const fn any_netns(self) -> Self {
-        Self {
-            client_addr: self.client_addr,
-            server_addr: self.server_addr,
-            client_port: self.client_port,
-            server_port: self.server_port,
-            _pad: 0,
-            netns_cookie: 0,
         }
     }
 }
@@ -708,6 +676,16 @@ pub const fn is_tcp_stream_connect(sock_type: u32) -> bool {
     sock_type == SOCK_STREAM
 }
 
+/// True when a `bind()` in an enrolled pod asks for the port the connect hooks
+/// send captured connections to. Ports are in host byte order.
+///
+/// Only a stream socket can receive those connections; UDP has its own port
+/// space. Port 0 (let the kernel choose) never equals a capture port.
+#[inline(always)]
+pub const fn bind_claims_capture_port(sock_type: u32, port: u16, capture_port: u32) -> bool {
+    sock_type == SOCK_STREAM && port as u32 == capture_port
+}
+
 /// Inbound HBONE port carried in the capture config for sidecarless topologies.
 pub const INBOUND_HBONE_PORT: u16 = 15008;
 
@@ -994,6 +972,72 @@ pub const IPV4_LOOPBACK_NBO: u32 = u32::from_ne_bytes([127, 0, 0, 1]);
 
 /// IPv6 loopback `[::1]` stored as the kernel's `user_ip6` expects (NBO).
 pub const IPV6_LOOPBACK_NBO: [u32; 4] = [0, 0, 0, u32::from_ne_bytes([0, 0, 0, 1])];
+
+/// The third `user_ip6` word of an IPv4-mapped address (`::ffff:0:0/96`).
+const IPV4_MAPPED_WORD_NBO: u32 = u32::from_ne_bytes([0, 0, 0xff, 0xff]);
+
+/// The IPv4 address inside an IPv4-mapped IPv6 destination (`::ffff:a.b.c.d`),
+/// in the byte order [`CidrKey4`] uses, or `None` for any other destination.
+///
+/// An `AF_INET6` socket can dial an IPv4 peer through this form, and the kernel
+/// then runs `cgroup/connect6` for the connect and never `cgroup/connect4`. The
+/// peer is an IPv4 one all the same, so the IPv4 capture ranges apply to it.
+///
+/// The words are compared one by one: a whole-array comparison can become a
+/// `memcmp` call, which a BPF program cannot make.
+#[inline(always)]
+pub const fn ipv4_mapped_nbo(addr: [u32; 4]) -> Option<u32> {
+    if addr[0] == 0 && addr[1] == 0 && addr[2] == IPV4_MAPPED_WORD_NBO {
+        Some(addr[3])
+    } else {
+        None
+    }
+}
+
+/// The loopback address `cgroup/connect6` sends a captured connection to.
+///
+/// A native IPv6 connection goes to `::1`. A connection to an IPv4-mapped peer
+/// goes to `::ffff:127.0.0.1`, which the IPv4 capture listener accepts, so
+/// capturing IPv4 traffic never depends on IPv6 being available in the pod.
+///
+/// A NodeWaypoint is the exception: it learns which pod a connection came from
+/// by pairing the two ends of the loopback connection, separately per socket
+/// family. The connecting socket is `AF_INET6` in both cases, so its accepting
+/// socket must be too.
+///
+/// The words are chosen one by one so the result never needs a constant table.
+#[inline(always)]
+pub const fn captured_connect6_loopback_nbo(dst: [u32; 4], node_waypoint: bool) -> [u32; 4] {
+    let (third, fourth) = if ipv4_mapped_nbo(dst).is_some() && !node_waypoint {
+        (IPV4_MAPPED_WORD_NBO, IPV4_LOOPBACK_NBO)
+    } else {
+        (IPV6_LOOPBACK_NBO[2], IPV6_LOOPBACK_NBO[3])
+    };
+    [IPV6_LOOPBACK_NBO[0], IPV6_LOOPBACK_NBO[1], third, fourth]
+}
+
+/// Whether an IPv4 connect destination is loopback (`127.0.0.0/8`).
+///
+/// A loopback connection never leaves the pod, so it is not mesh egress and the
+/// connect hooks leave it alone whatever the capture ranges say. This is the
+/// eBPF counterpart of the `--dst-type LOCAL` RETURN in the iptables rules.
+#[inline(always)]
+pub const fn is_ipv4_loopback_nbo(addr: u32) -> bool {
+    addr.to_ne_bytes()[0] == 127
+}
+
+/// Whether an IPv6 connect destination is loopback: `::1`, or an IPv4-mapped
+/// `127.0.0.0/8` address. See [`is_ipv4_loopback_nbo`].
+#[inline(always)]
+pub const fn is_ipv6_loopback_nbo(addr: [u32; 4]) -> bool {
+    if let Some(ipv4) = ipv4_mapped_nbo(addr) {
+        return is_ipv4_loopback_nbo(ipv4);
+    }
+    addr[0] == IPV6_LOOPBACK_NBO[0]
+        && addr[1] == IPV6_LOOPBACK_NBO[1]
+        && addr[2] == IPV6_LOOPBACK_NBO[2]
+        && addr[3] == IPV6_LOOPBACK_NBO[3]
+}
 
 /// Convert a `bpf_sock_ops.remote_port` value to a host-byte-order port.
 ///
@@ -1434,6 +1478,19 @@ mod tests {
     }
 
     #[test]
+    fn bind_claims_only_the_configured_tcp_capture_port() {
+        let capture = OUTBOUND_CAPTURE_PORT as u32;
+        assert!(bind_claims_capture_port(SOCK_STREAM, 15001, capture));
+        assert!(!bind_claims_capture_port(SOCK_DGRAM, 15001, capture));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 15002, capture));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 0, capture));
+
+        // The port follows the configuration, not the default.
+        assert!(bind_claims_capture_port(SOCK_STREAM, 16001, 16001));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 15001, 16001));
+    }
+
+    #[test]
     fn sock_addr_user_port_low_half_round_trip() {
         // bpf_sock_addr.user_port carries sin_port: network byte order in the
         // LOW 16 bits (high half zero), unlike bpf_sock_ops.remote_port. Encode
@@ -1461,22 +1518,31 @@ mod tests {
     }
 
     #[test]
-    fn conn_tuple_any_netns_preserves_connection_tuple() {
-        let tuple4 = ConnTuple4::new(42, 0x0100_007f, 49152, 0x0100_007f, 15001);
-        let any4 = tuple4.any_netns();
-        assert_eq!(any4.client_addr, tuple4.client_addr);
-        assert_eq!(any4.server_addr, tuple4.server_addr);
-        assert_eq!(any4.client_port, tuple4.client_port);
-        assert_eq!(any4.server_port, tuple4.server_port);
-        assert_eq!(any4.netns_cookie, 0);
+    fn conn_tuple_keys_differ_only_by_network_namespace() {
+        // Two pods that use the same source port present the same loopback
+        // connection; the netns cookie is what keeps their records apart.
+        let pod_a4 = ConnTuple4::new(42, 0x0100_007f, 49152, 0x0100_007f, 15001);
+        let pod_b4 = ConnTuple4::new(43, 0x0100_007f, 49152, 0x0100_007f, 15001);
+        assert_ne!(pod_a4, pod_b4);
+        assert_eq!(
+            pod_a4,
+            ConnTuple4 {
+                netns_cookie: pod_a4.netns_cookie,
+                ..pod_b4
+            }
+        );
 
-        let tuple6 = ConnTuple6::new(99, [0, 0, 0, 1], 49153, [0, 0, 0, 1], 15001);
-        let any6 = tuple6.any_netns();
-        assert_eq!(any6.client_addr, tuple6.client_addr);
-        assert_eq!(any6.server_addr, tuple6.server_addr);
-        assert_eq!(any6.client_port, tuple6.client_port);
-        assert_eq!(any6.server_port, tuple6.server_port);
-        assert_eq!(any6.netns_cookie, 0);
+        let loopback6 = [0, 0, 0, u32::from_be(1)];
+        let pod_a6 = ConnTuple6::new(42, loopback6, 49152, loopback6, 15001);
+        let pod_b6 = ConnTuple6::new(43, loopback6, 49152, loopback6, 15001);
+        assert_ne!(pod_a6, pod_b6);
+        assert_eq!(
+            pod_a6,
+            ConnTuple6 {
+                netns_cookie: pod_a6.netns_cookie,
+                ..pod_b6
+            }
+        );
     }
 
     #[test]

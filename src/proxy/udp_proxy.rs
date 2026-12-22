@@ -161,6 +161,60 @@ fn publish_session_request_budget(session: &UdpSession, request_size: u64) {
     }
 }
 
+/// Conditions one listener can meet once per datagram or once per session, each
+/// with its own [`UdpWarningLog`] so that many events of one kind do not hide the
+/// first one of another.
+#[derive(Default)]
+struct UdpListenerWarnings {
+    /// A plain-UDP session could not be set up, or its first datagram could not
+    /// be forwarded.
+    session_setup: UdpWarningLog,
+    /// The circuit breaker of the selected backend was open.
+    breaker_open: UdpWarningLog,
+    /// Mesh `REGISTRY_ONLY` did not admit the selected destination.
+    unregistered_destination: UdpWarningLog,
+    /// The frontend socket reported an error instead of a datagram.
+    frontend_receive: UdpWarningLog,
+    /// A reply datagram could not be sent to its client. The batched reply paths
+    /// that keep the session alive after such a failure exist only on Linux.
+    #[cfg(target_os = "linux")]
+    reply_send: UdpWarningLog,
+}
+
+/// How often one condition happened on a listener, and the limiter for its warning.
+/// The frontend DTLS server uses it for its own conditions.
+///
+/// A failed setup or handshake frees its session slots right away, so no session limit
+/// bounds how often it can happen. The warning is therefore emitted at most once per
+/// limiter window, with the running total and the number of records withheld since the
+/// last one. The client address rides only on the records that are emitted.
+#[derive(Default)]
+pub(crate) struct UdpWarningLog {
+    limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
+    pub(crate) events: AtomicU64,
+}
+
+/// The accounting an emitted record carries.
+pub(crate) struct UdpWarningDue {
+    /// Events of this kind on the listener so far, including this one.
+    pub(crate) total: u64,
+    /// Events since the previous record that were counted but not logged.
+    pub(crate) suppressed: u64,
+}
+
+impl UdpWarningLog {
+    /// Count one event. `Some` when the caller should log it.
+    pub(crate) fn on_event(&self) -> Option<UdpWarningDue> {
+        let total = self
+            .events
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        self.limiter
+            .on_event(coarse_epoch_millis())
+            .map(|suppressed| UdpWarningDue { total, suppressed })
+    }
+}
+
 const UDP_TRAFFIC_COUNTER_SHARDS: usize = 16;
 
 #[derive(Default)]
@@ -253,6 +307,9 @@ pub struct UdpProxyMetrics {
     /// cardinality: one listener-local counter, never labelled by client
     /// address.
     pub per_ip_rejections: AtomicU64,
+    /// Rate-limited warnings for conditions that can repeat once per datagram or
+    /// once per session.
+    warnings: UdpListenerWarnings,
 }
 
 impl Default for UdpProxyMetrics {
@@ -277,6 +334,7 @@ impl Default for UdpProxyMetrics {
                 crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter::default(),
             per_ip_admission: crate::proxy::PerIpStreamAdmission::default(),
             per_ip_rejections: AtomicU64::new(0),
+            warnings: UdpListenerWarnings::default(),
         }
     }
 }
@@ -3295,6 +3353,7 @@ fn shutdown_watch_triggered(rx: &watch::Receiver<bool>) -> bool {
 #[cfg(target_os = "linux")]
 struct UdpReplyCommitGuard<'a, 'b> {
     session: &'a UdpSession,
+    metrics: &'a UdpProxyMetrics,
     client_addr: SocketAddr,
     proxy_id: &'a str,
     authorization: Option<crate::proxy::auth_lifetime::StreamAuthDeadline>,
@@ -3559,13 +3618,17 @@ async fn direct_send_reply_or_drop(
         UdpDirectSendOutcome::Stop(stop) => Some(stop),
         UdpDirectSendOutcome::Sent(Err(e)) => {
             send_drops.record_datagram(data.len());
-            warn!(
-                proxy_id = %proxy_id,
-                client = %udp_client_log_addr(client_addr),
-                size = data.len(),
-                error = %e,
-                "UDP fallback direct-send failed; datagram lost"
-            );
+            if let Some(due) = commit_guard.metrics.warnings.reply_send.on_event() {
+                warn!(
+                    proxy_id = %proxy_id,
+                    client = %udp_client_log_addr(client_addr),
+                    size = data.len(),
+                    error = %e,
+                    drops = due.total,
+                    suppressed = due.suppressed,
+                    "UDP fallback direct-send failed; datagram lost"
+                );
+            }
             None
         }
         UdpDirectSendOutcome::Sent(Ok(_)) => None,
@@ -4596,7 +4659,15 @@ pub async fn start_udp_listener_holding_port(
             ready = frontend_socket.readable(), if pktinfo_primary => {
                 if let Err(e) = ready {
                     udp_count!(ReadinessError, 1);
-                    warn!(proxy_id = %proxy_id, "UDP readable error: {}", e);
+                    if let Some(due) = metrics.warnings.frontend_receive.on_event() {
+                        warn!(
+                            proxy_id = %proxy_id,
+                            errors = due.total,
+                            suppressed = due.suppressed,
+                            "UDP readable error: {}",
+                            e
+                        );
+                    }
                     continue;
                 }
 
@@ -4802,7 +4873,15 @@ pub async fn start_udp_listener_holding_port(
                 let (len, client_addr) = match result {
                     Ok(r) => r,
                     Err(e) => {
-                        warn!(proxy_id = %proxy_id, "UDP recv error: {}", e);
+                        if let Some(due) = metrics.warnings.frontend_receive.on_event() {
+                            warn!(
+                                proxy_id = %proxy_id,
+                                errors = due.total,
+                                suppressed = due.suppressed,
+                                "UDP recv error: {}",
+                                e
+                            );
+                        }
                         continue;
                     }
                 };
@@ -5589,7 +5668,11 @@ fn spawn_new_session_datagram(
         .await;
         if let Err(e) = result {
             let client_or_policy_drop = is_client_or_policy_udp_setup_drop(&e);
-            if client_or_policy_drop {
+            // An open breaker is reported where it rejects the session, which is
+            // where the selected proxy is known. One failure stays one record.
+            let already_reported = find_stream_setup_error(&e)
+                .is_some_and(|setup| setup.kind == StreamSetupKind::CircuitBreakerOpen);
+            if client_or_policy_drop || already_reported {
                 debug!(
                     proxy_id = %proxy_id,
                     client = %udp_client_log_addr(client_addr),
@@ -5597,12 +5680,14 @@ fn spawn_new_session_datagram(
                     error = %e,
                     "UDP session setup dropped client datagram"
                 );
-            } else {
+            } else if let Some(due) = metrics.warnings.session_setup.on_event() {
                 warn!(
                     proxy_id = %proxy_id,
                     client = %udp_client_log_addr(client_addr),
                     listen_port = listen_port,
                     error = %e,
+                    failures = due.total,
+                    suppressed = due.suppressed,
                     "UDP session setup or initial forward failed"
                 );
             }
@@ -5767,19 +5852,24 @@ async fn process_new_session_datagram(
             }
             Decision::Deny => {
                 enforcement.record_stream_decision(protocol_label, Decision::Deny);
-                // Same canonical principal the session identity and rate-limit
-                // keys use, so a dropped datagram is attributable to the client
-                // those keys name (GHSA-vjwj-657f-5w9g).
-                let peer_ip = crate::util::client_identity::canonical_ip(identity.resolved().ip());
-                warn!(
-                    proxy_id = %view.proxy.id,
-                    client = %peer_ip,
-                    listen_port = listen_port,
-                    backend_host = %backend_host,
-                    backend_port = backend_port,
-                    protocol = protocol_label,
-                    "Mesh REGISTRY_ONLY: dropping UDP datagram to unadmitted destination"
-                );
+                if let Some(due) = metrics.warnings.unregistered_destination.on_event() {
+                    // Same canonical principal the session identity and rate-limit
+                    // keys use, so a dropped datagram is attributable to the client
+                    // those keys name (GHSA-vjwj-657f-5w9g).
+                    let peer_ip =
+                        crate::util::client_identity::canonical_ip(identity.resolved().ip());
+                    warn!(
+                        proxy_id = %view.proxy.id,
+                        client = %peer_ip,
+                        listen_port = listen_port,
+                        backend_host = %backend_host,
+                        backend_port = backend_port,
+                        protocol = protocol_label,
+                        drops = due.total,
+                        suppressed = due.suppressed,
+                        "Mesh REGISTRY_ONLY: dropping UDP datagram to unadmitted destination"
+                    );
+                }
                 return Ok(());
             }
             Decision::Skip => {}
@@ -8529,15 +8619,19 @@ async fn handle_dtls_client_inner(
             }
             Decision::Deny => {
                 enforcement.record_stream_decision(protocol_label, Decision::Deny);
-                warn!(
-                    proxy_id = %proxy_id,
-                    client = %udp_client_log_addr(identity.resolved()),
-                    listen_port,
-                    backend_host = %backend_host,
-                    backend_port,
-                    protocol = protocol_label,
-                    "Mesh REGISTRY_ONLY: rejecting DTLS frontend session to unadmitted destination"
-                );
+                if let Some(due) = metrics.warnings.unregistered_destination.on_event() {
+                    warn!(
+                        proxy_id = %proxy_id,
+                        client = %udp_client_log_addr(identity.resolved()),
+                        listen_port,
+                        backend_host = %backend_host,
+                        backend_port,
+                        protocol = protocol_label,
+                        rejections = due.total,
+                        suppressed = due.suppressed,
+                        "Mesh REGISTRY_ONLY: rejecting DTLS frontend session to unadmitted destination"
+                    );
+                }
                 return Err(StreamSetupError::new(
                     StreamSetupKind::RejectedByPlugin,
                     "(mesh REGISTRY_ONLY)",
@@ -8603,11 +8697,15 @@ async fn handle_dtls_client_inner(
                 cb_probe = HalfOpenProbeGuard::for_admitted_probe(&cb, probe_ticket);
             }
             Err(_) => {
-                warn!(
-                    proxy_id = %proxy_id,
-                    client = %udp_client_log_addr(client_addr),
-                    "DTLS session rejected: circuit breaker open"
-                );
+                if let Some(due) = metrics.warnings.breaker_open.on_event() {
+                    warn!(
+                        proxy_id = %proxy_id,
+                        client = %udp_client_log_addr(client_addr),
+                        rejections = due.total,
+                        suppressed = due.suppressed,
+                        "DTLS session rejected: circuit breaker open"
+                    );
+                }
                 return Err(StreamSetupError::new(
                     StreamSetupKind::CircuitBreakerOpen,
                     "(DTLS session)",
@@ -9561,11 +9659,15 @@ async fn create_session(
                 cb_probe = HalfOpenProbeGuard::for_admitted_probe(&cb, probe_ticket);
             }
             Err(_) => {
-                warn!(
-                    proxy_id = %proxy_id,
-                    client = %udp_client_log_addr(client_addr),
-                    "UDP session rejected: circuit breaker open"
-                );
+                if let Some(due) = metrics.warnings.breaker_open.on_event() {
+                    warn!(
+                        proxy_id = %proxy_id,
+                        client = %udp_client_log_addr(client_addr),
+                        rejections = due.total,
+                        suppressed = due.suppressed,
+                        "UDP session rejected: circuit breaker open"
+                    );
+                }
                 return Err(StreamSetupError::new(
                     StreamSetupKind::CircuitBreakerOpen,
                     "(UDP session)",
@@ -10485,13 +10587,19 @@ async fn create_session(
                                             if e.raw_os_error() == Some(libc::EMSGSIZE)
                                                 || len > super::udp_batch::SEND_MMSG_SLOT_SIZE =>
                                         {
-                                            warn!(
-                                                proxy_id = %reply_proxy_id,
-                                                client = %udp_client_log_addr(client_addr),
-                                                size = len,
-                                                error = %e,
-                                                "UDP singleton direct-send failed for oversized/EMSGSIZE reply; datagram lost"
-                                            );
+                                            if let Some(due) =
+                                                reply_metrics.warnings.reply_send.on_event()
+                                            {
+                                                warn!(
+                                                    proxy_id = %reply_proxy_id,
+                                                    client = %udp_client_log_addr(client_addr),
+                                                    size = len,
+                                                    error = %e,
+                                                    drops = due.total,
+                                                    suppressed = due.suppressed,
+                                                    "UDP singleton direct-send failed for oversized/EMSGSIZE reply; datagram lost"
+                                                );
+                                            }
                                             sent_ok = false;
                                             break 'singleton_retry;
                                         }
@@ -10518,13 +10626,17 @@ async fn create_session(
                                 if e.raw_os_error() == Some(libc::EMSGSIZE)
                                     || len > super::udp_batch::SEND_MMSG_SLOT_SIZE =>
                             {
-                                warn!(
-                                    proxy_id = %reply_proxy_id,
-                                    client = %udp_client_log_addr(client_addr),
-                                    size = len,
-                                    error = %e,
-                                    "UDP singleton direct-send failed for oversized/EMSGSIZE reply; datagram lost"
-                                );
+                                if let Some(due) = reply_metrics.warnings.reply_send.on_event() {
+                                    warn!(
+                                        proxy_id = %reply_proxy_id,
+                                        client = %udp_client_log_addr(client_addr),
+                                        size = len,
+                                        error = %e,
+                                        drops = due.total,
+                                        suppressed = due.suppressed,
+                                        "UDP singleton direct-send failed for oversized/EMSGSIZE reply; datagram lost"
+                                    );
+                                }
                                 sent_ok = false;
                             }
                             Err(e) => {
@@ -10814,6 +10926,7 @@ async fn create_session(
 
                             let mut commit_guard = UdpReplyCommitGuard {
                                 session: &reply_session,
+                                metrics: &reply_metrics,
                                 client_addr,
                                 proxy_id: &reply_proxy_id,
                                 authorization: reply_authorization_plan,
@@ -11017,6 +11130,7 @@ async fn create_session(
                             gso_failed = true;
                             let mut commit_guard = UdpReplyCommitGuard {
                                 session: &reply_session,
+                                metrics: &reply_metrics,
                                 client_addr,
                                 proxy_id: &reply_proxy_id,
                                 authorization: reply_authorization_plan,
@@ -11149,12 +11263,17 @@ async fn create_session(
                                 Ok(_) => continue,
                                 Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
                                 Err(e) if e.raw_os_error() == Some(libc::EMSGSIZE) => {
-                                    warn!(
-                                        proxy_id = %reply_proxy_id,
-                                        client = %udp_client_log_addr(client_addr),
-                                        error = %e,
-                                        "UDP sendmmsg dropped oversized reply (EMSGSIZE); keeping session alive"
-                                    );
+                                    if let Some(due) = reply_metrics.warnings.reply_send.on_event()
+                                    {
+                                        warn!(
+                                            proxy_id = %reply_proxy_id,
+                                            client = %udp_client_log_addr(client_addr),
+                                            error = %e,
+                                            drops = due.total,
+                                            suppressed = due.suppressed,
+                                            "UDP sendmmsg dropped oversized reply (EMSGSIZE); keeping session alive"
+                                        );
+                                    }
                                     break;
                                 }
                                 Err(e) => {
@@ -11524,6 +11643,7 @@ async fn create_session(
                         stop_notified.as_mut().enable();
                         let mut commit_guard = UdpReplyCommitGuard {
                             session: &reply_session,
+                            metrics: &reply_metrics,
                             client_addr,
                             proxy_id: &reply_proxy_id,
                             authorization: reply_authorization_plan,
@@ -11778,6 +11898,7 @@ async fn create_session(
                                         stop_notified.as_mut().enable();
                                         let mut commit_guard = UdpReplyCommitGuard {
                                             session: &reply_session,
+                                            metrics: &reply_metrics,
                                             client_addr,
                                             proxy_id: &reply_proxy_id,
                                             authorization: reply_authorization_plan,
@@ -12020,6 +12141,7 @@ async fn create_session(
                             stop_notified.as_mut().enable();
                             let mut commit_guard = UdpReplyCommitGuard {
                                 session: &reply_session,
+                                metrics: &reply_metrics,
                                 client_addr,
                                 proxy_id: &reply_proxy_id,
                                 authorization: reply_authorization_plan,

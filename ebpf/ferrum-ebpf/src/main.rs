@@ -1,10 +1,12 @@
 //! Ferrum Edge eBPF programs for ambient mesh traffic capture.
 //!
-//! Nine programs implement transparent traffic interception plus TCP-layer
+//! Eleven programs implement transparent traffic interception plus TCP-layer
 //! observability:
 //!
 //! | Program             | Hook              | Purpose                              |
 //! |---------------------|-------------------|--------------------------------------|
+//! | `ferrum_bind4`      | cgroup/bind4      | Keep the outbound capture port for the proxy (AF_INET) |
+//! | `ferrum_bind6`      | cgroup/bind6      | Keep the outbound capture port for the proxy (AF_INET6) |
 //! | `ferrum_connect4`   | cgroup/connect4   | Rewrite outbound IPv4 TCP to loopback |
 //! | `ferrum_connect6`   | cgroup/connect6   | Rewrite outbound IPv6 TCP to loopback |
 //! | `ferrum_getpeername4` | cgroup/getpeername4 | Return original IPv4 destination   |
@@ -20,6 +22,8 @@
 #![no_std]
 #![no_main]
 
+mod bind;
+mod capture_port;
 mod connect4;
 mod connect6;
 mod first_byte;

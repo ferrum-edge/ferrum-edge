@@ -344,12 +344,57 @@ fn injected_init_script_returns_local_traffic_before_the_outbound_redirect() {
 /// refused while the pod reports ready.
 #[test]
 fn injected_sidecar_learns_when_ipv6_capture_rules_are_installed() {
-    let ipv4_only = injected_patch_ops(pod_object(), |_| {});
+    // Inbound IPv6 capture is the default, and an IPv4-only outbound list does
+    // not turn it off.
+    for include in [vec![], vec!["10.0.0.0/8".to_string()]] {
+        let label = format!("outbound ranges {include:?}");
+        let ops = injected_patch_ops(pod_object(), |config| {
+            config.include_outbound_cidrs = include;
+        });
+        let script = init_container_script(&ops);
+        for rule in [
+            "ip6tables -t nat -w 5 -A FERRUM_MESH_INBOUND -p tcp -j REDIRECT --to-ports 15006",
+            "ip6tables -t nat -w 5 -A PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
+        ] {
+            assert!(script.contains(rule), "{label}: missing {rule}:\n{script}");
+        }
+        assert_eq!(
+            sidecar_env_value(&ops, "FERRUM_MESH_CAPTURE_IPV6_ENABLED"),
+            Some("true"),
+            "{label}"
+        );
+        assert_eq!(
+            sidecar_env_value(&ops, "FERRUM_MESH_IP6TABLES_ENABLED"),
+            None,
+            "{label}"
+        );
+    }
+
+    // The opt-out reaches both halves: no rules, and a sidecar that plans no
+    // IPv6 listener although its capture mode is iptables.
+    let opted_out = injected_patch_ops(pod_object(), |config| {
+        config.ip6tables_mode = Ip6TablesMode::Disabled;
+    });
+    assert!(!init_container_script(&opted_out).contains("ip6tables"));
     assert_eq!(
-        sidecar_env_value(&ipv4_only, "FERRUM_MESH_CAPTURE_IPV6_ENABLED"),
-        None,
-        "an IPv4-only capture scope must not claim IPv6 capture"
+        sidecar_env_value(&opted_out, "FERRUM_MESH_CAPTURE_IPV6_ENABLED"),
+        None
     );
+    assert_eq!(
+        sidecar_env_value(&opted_out, "FERRUM_MESH_IP6TABLES_ENABLED"),
+        Some("false")
+    );
+
+    // Explicit capture mode installs no rules, so it says nothing about IPv6.
+    let explicit = injected_patch_ops(pod_object(), |config| {
+        config.capture_mode = CaptureMode::Explicit;
+    });
+    for name in [
+        "FERRUM_MESH_CAPTURE_IPV6_ENABLED",
+        "FERRUM_MESH_IP6TABLES_ENABLED",
+    ] {
+        assert_eq!(sidecar_env_value(&explicit, name), None, "{name}");
+    }
 
     let dual_stack = injected_patch_ops(pod_object(), |config| {
         config.include_outbound_cidrs = vec!["0.0.0.0/0".to_string(), "fd00::/8".to_string()];
@@ -437,6 +482,8 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
             }]
         }
     });
+    // Both address families are captured by default, and the sidecar binds the
+    // probe port in both.
     let ops = injected_patch_ops(pod, |_| {});
 
     for (path, expected_probe_path) in [
@@ -492,10 +539,21 @@ fn admission_rewrites_application_probes_to_the_sidecar_probe_port() {
     );
 
     let script = init_container_script(&ops);
-    assert!(
-        script.contains("-p tcp --dport 15020 -j RETURN"),
-        "the sidecar's own TCP probe port must be excluded:\n{script}"
-    );
+    for binary in ["iptables", "ip6tables"] {
+        assert!(
+            script.contains(&format!(
+                "{binary} -t nat -w 5 -A FERRUM_MESH_INBOUND -p tcp --dport 15020 -j RETURN"
+            )),
+            "the sidecar's own TCP probe port must be excluded by {binary}:\n{script}"
+        );
+        assert!(
+            script.contains(&format!(
+                "{binary} -t filter -w 5 -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15020 \
+                 -m owner --socket-exists ! --uid-owner 1337 -j DROP"
+            )),
+            "an uncaptured port must be reserved for the proxy uid by {binary}:\n{script}"
+        );
+    }
     assert!(
         !script.contains("-p udp --dport 15020 -j RETURN"),
         "the TCP-only probe server must not create a UDP capture bypass:\n{script}"
@@ -536,7 +594,7 @@ fn admission_keeps_unowned_pre_rewritten_probe_port_captured() {
     assert_eq!(sidecar_env_value(&ops, "FERRUM_MESH_APP_PROBE_PORT"), None);
     let script = init_container_script(&ops);
     assert!(
-        !script.contains("--dport 15020 -j RETURN"),
+        !script.contains("--dport 15020 -j RETURN") && !script.contains("--sport 15020"),
         "an application may own an unregistered probe port, so it must stay captured:\n{script}"
     );
 }

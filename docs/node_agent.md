@@ -12,7 +12,7 @@ For the security posture of this mode (required Linux capabilities, mounts, secc
 |---|---|---|
 | Proxy mode | `FERRUM_NODE_AGENT_PROXY_MODE=local_pod` | Selects the capture topology. `local_pod` redirects to the co-located pod proxy. `node_waypoint` drives the sidecarless node-waypoint datapath: per-pod dual-family in-netns capture listeners, the GAP-2M socket-cookie bridge, the pod registry, and the direct-inbound pod-veth guard (see below). The remote `node-waypoint-ebpf-live` workflow gates IPv4 and IPv6 capture, secured node-to-node transport, SPIRE-backed identity, direct Pod-IP bypass checks, source workload IPv4 reuse, HBONE negative authentication probes, and SPIRE/NodeWaypoint restart recovery. |
 | Admin listener | `FERRUM_NODE_AGENT_ADMIN_ENABLED=false` | Opts in to the read-only admin listeners for node-agent metrics/health. When enabled, `FERRUM_ADMIN_HTTP_PORT` and `FERRUM_ADMIN_HTTPS_PORT` control plaintext and TLS listeners independently (port `0` disables that transport only). HTTPS uses the shared `FERRUM_ADMIN_TLS_*` contract and fails closed on explicit TLS intent without server cert/key. The listener defaults to loopback unless `FERRUM_ADMIN_BIND_ADDRESS` or `FERRUM_ADMIN_ALLOWED_CIDRS` is set. `/live` is always unauthenticated/minimal; unauthenticated `/health` returns only `status`/`ready`; `/metrics` requires admin JWT, metrics bearer token, or metrics CIDR. |
-| Outbound capture port | `15001` | The port written into the BPF capture config map and used by cgroup connect hooks when rewriting outbound sockets. |
+| Outbound capture port | `15001` | The port written into the BPF capture config map and used by cgroup connect hooks when rewriting outbound sockets. The cgroup bind hooks refuse a TCP `bind()` to it from an enrolled pod's own processes, so only the proxy can listen there (see [The outbound capture port belongs to the proxy](mesh.md#node-waypoint)). |
 | HBONE redirect port | `FERRUM_NODE_AGENT_HBONE_REDIRECT_PORT=15008` | The HBONE listener/redirect port carried in the same BPF config map for sidecarless topologies. Must match the mesh proxy HBONE listener (`15008` today). Node-agent startup automatically adds this port to outbound capture exclusions. |
 | Unix socket | `/run/ferrum/node-agent.sock` | Reserved path for future node-agent/proxy coordination. It is contract metadata only; nothing listens here. (The optional CNI plugin uses its own socket, `FERRUM_NODE_AGENT_CNI_SOCKET_PATH` — see [CNI plugin install](#cni-plugin-install-optional).) |
 | BPF config map | `FERRUM_CAPTURE_CONFIG` | Singleton map keyed by `0`, containing outbound capture and HBONE redirect ports plus the NodeWaypoint inbound relay socket mark trusted by the pod-veth tc guard. |
@@ -21,9 +21,31 @@ For the security posture of this mode (required Linux capabilities, mounts, secc
 | BPF original destination maps | `FERRUM_ORIG_DST4`, `FERRUM_ORIG_DST6` | Socket-cookie keyed original destination records. The `connect4`/`connect6` hooks write them (stamped with the source pod's UID + SPIFFE hash from `FERRUM_WORKLOAD_IDENTITY`); the node-agent pins them at `/sys/fs/bpf/ferrum/orig_dst{4,6}`; the node-waypoint mesh-proxy's **orig-dst bridge** (`src/ebpf/orig_dst_bridge.rs`) mirrors each record into the `NodeWaypointIdentityResolver`. |
 | BPF UDP relay authorization maps and gate | `FERRUM_UDP_REPLY_SOURCES`, `FERRUM_UDP_REPLY_SOURCES6`, `FERRUM_UDP_RELAY_CGROUPS`, `FERRUM_UDP_REPLY_SOURCE_GATE` | Exact `(source address, source port)` pairs a SERVING NodeWaypoint UDP/DTLS listener may reply from, the NodeWaypoint relay pod's own cgroup-v2 ids (the non-forgeable sender proof both UDP arms require FIRST — the node-agent resolves them from this node's cgroup hierarchy using the pod UID the proxy publishes, and refuses any id belonging to an enrolled workload), plus one shared BPF-visible gate both tc UDP classifier families consult before any of the three. The node-agent retracts `<pod registry dir>/.udp-reply-src/applied`, disables the gate, replaces the relay-cgroup map and then both source families while every entry is inert, revalidates the exact bounded manifest, enables the gate, and only then writes `applied`. After successful fencing, any unlink, scan, remove, insert, partial-family, revalidation, or acknowledgement-write failure leaves the gate closed and retryable; stale keys left by a failed removal are inert, not proof of a narrower coherent set. If the gate cannot be disabled, the node-agent reports a hard fencing failure and neither mutates nor acknowledges a successor. All four maps are required for NodeWaypoint readiness, including an ACTIVE generation with zero ClusterIP sources (the bound headless/VIP-less listener: relay cgroups are written, the source maps stay empty, the gate opens) and an INACTIVE withdrawal (both maps cleared, gate closed). |
 | BPF workload identity map | `FERRUM_WORKLOAD_IDENTITY` | Per-cgroup source workload identity (`{pod_uid, workload_spiffe_hash}`), keyed by `bpf_get_current_cgroup_id`. The node-agent writes one entry per enrolled pod cgroup; the connect hooks read it to stamp orig-dst records. Absent entry → connect hooks store the all-zero sentinel, which node-waypoint resolution treats as fail-closed. |
-| BPF capture filters | `FERRUM_BYPASS_UIDS`, `FERRUM_CIDR_*`, `FERRUM_PORT_EXCLUDE` | UID, CIDR, and port exclusions applied before outbound rewrite. |
+| BPF capture filters | `FERRUM_BYPASS_UIDS`, `FERRUM_CIDR_*`, `FERRUM_PORT_EXCLUDE` | UID, CIDR, and port exclusions applied before outbound rewrite. The bind hooks use the same UID exemption. |
 
 The eBPF connect programs read `FERRUM_CAPTURE_CONFIG` before rewriting to loopback. If the singleton config entry is absent, they fall back to ABI defaults so older loaders fail open to the historical `15001` behavior.
+
+### Capture ranges and address families
+
+`FERRUM_MESH_CAPTURE_INCLUDE_CIDRS` (chart: `nodeAgent.capture.includeCidrs`)
+defaults to `0.0.0.0/0,::/0`, so outbound TCP connections are captured in both
+address families. How a range applies:
+
+- **An explicit list replaces the default for both families.** In `local_pod`
+  mode a list with IPv4 ranges only leaves IPv6 connections uncaptured, and the
+  node agent logs a warning for each enrolled pod that has an IPv6 address. Add an
+  IPv6 range (`::/0` for all of it) to capture them, or name one in
+  `FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS` to leave them out on purpose. In
+  `node_waypoint` mode `::/0` is added to a list without an IPv6 range.
+- **An IPv4 peer follows the IPv4 ranges whichever socket dials it.** An
+  application with an IPv6 socket reaches an IPv4 peer as `::ffff:a.b.c.d`, and
+  the kernel runs `connect6` for it. The IPv4 include and exclude ranges decide
+  about that connection, and in `local_pod` mode it goes to the IPv4 capture
+  listener.
+- **Loopback is never captured.** A connection to `127.0.0.0/8` or `::1` stays in
+  the pod, whatever the ranges and `includeOutboundPorts` say.
+- **A pod with an `includeOutboundPorts` policy** is captured by port in both
+  families, not by range.
 
 ### Startup rollback of pinned eBPF state
 
@@ -57,7 +79,7 @@ Ordering on the normal shutdown path is per-pod first, then node-global: each en
 
 ### Enforcement while the node-agent is not running (GHSA-7q68-vc4h-r27x)
 
-A node-agent that is not running must not turn enrolled pods into plain pods. Every per-pod hook the agent attaches through a kernel `bpf_link` is therefore pinned at `/sys/fs/bpf/ferrum/pods/<pod uid>/<hook>-<kernel link id>` on the host bpffs (the chart mounts `nodeAgent.bpfFsPath` there): the cgroup capture hooks (`connect4`/`connect6`, `getpeername4`/`getpeername6`) and the host-veth direct-pod guard (`ferrum_tc_inbound`, both directions). A pinned link stays attached after its process exits, so a DaemonSet rollout, a config change, SIGKILL, an OOM kill, a crash, or an agent that fails at startup and crash-loops leaves every enrolled pod captured and guarded, running the last generation's programs against its last published maps:
+A node-agent that is not running must not turn enrolled pods into plain pods. Every per-pod hook the agent attaches through a kernel `bpf_link` is therefore pinned at `/sys/fs/bpf/ferrum/pods/<pod uid>/<hook>-<kernel link id>` on the host bpffs (the chart mounts `nodeAgent.bpfFsPath` there): the cgroup capture hooks (`bind4`/`bind6`, `connect4`/`connect6`, `getpeername4`/`getpeername6`) and the host-veth direct-pod guard (`ferrum_tc_inbound`, both directions). A pinned link stays attached after its process exits, so a DaemonSet rollout, a config change, SIGKILL, an OOM kill, a crash, or an agent that fails at startup and crash-loops leaves every enrolled pod captured and guarded, running the last generation's programs against its last published maps:
 
 - **Inbound.** Direct TCP connection attempts to an enrolled pod are still dropped unless they come from a trusted node source with the relay mark (the NodeWaypoint relay) or are kubelet probes on the pod's probe ports. Plaintext and `DENY`-listed callers stay out; traffic through the waypoint keeps working.
 - **Outbound.** TCP from an enrolled pod is still steered at its capture listener. On a graceful shutdown the pod's registry entry is removed, the mesh proxy closes that pod's in-netns listener, and the pod's outbound connects are refused until the next generation re-enrolls it. They never leave uncaptured.
@@ -80,7 +102,7 @@ Watcher-loop exit is classified deliberately: an operator-requested shutdown sti
 
 | Event | Source trigger | Node-agent action |
 |---|---|---|
-| Initial `Apply` for a previously-unseen pod | Pod creation | Resolve cgroup path, attach `connect4`/`connect6`/`getpeername4`/`getpeername6` programs, attach the host-side pod-veth tc classifier on ingress/egress, write `FERRUM_POD_IPS` / `FERRUM_POD_IPS6`, write `FERRUM_INCLUDE_PORTS` if the pod carries `includeOutboundPorts`. Counts toward `ferrum_node_agent_pods_enrolled_total`. |
+| Initial `Apply` for a previously-unseen pod | Pod creation | Resolve cgroup path, attach `bind4`/`bind6`/`connect4`/`connect6`/`getpeername4`/`getpeername6` programs in that order, attach the host-side pod-veth tc classifier on ingress/egress, write `FERRUM_POD_IPS` / `FERRUM_POD_IPS6`, write `FERRUM_INCLUDE_PORTS` if the pod carries `includeOutboundPorts`. Counts toward `ferrum_node_agent_pods_enrolled_total`. |
 | Subsequent `Apply` for an already-tracked pod | Pod metadata, label, or annotation update; status/condition change; container restart | Re-evaluate enrollment criteria (opt-in/opt-out labels and annotations), reconcile pod IP, **diff the parsed `includeOutboundPorts` policy** against the stashed baseline. Identical policy is a structural no-op (no BPF syscalls). A changed policy re-programs `FERRUM_INCLUDE_PORTS` for that pod's cgroup id; removed annotation drops the entry. Opt-in→opt-out flip triggers un-enrollment, opt-out→opt-in triggers enrollment. |
 | `Delete` | Pod deletion | Detach BPF programs, remove `FERRUM_POD_IPS` / `FERRUM_POD_IPS6` and `FERRUM_INCLUDE_PORTS` entries. Counts toward `ferrum_node_agent_pods_unenrolled_total`. |
 
@@ -295,8 +317,13 @@ pipeline:
 > program (GAP-2M): at active-established it re-keys the IPv4 or IPv6 record by
 > `(netns cookie, connection tuple)`, and at passive-established it re-stamps it
 > under the accept-side cookie, so `resolve_stream` matches the mirrored
-> record. Pod-UID resolution (`identities_by_pod_uid`) is also wired — the
-> resolver lazily enrolls `pod_uid`→identity by hash-joining the slice's
+> record. The netns cookie is part of every such key. Each captured connection
+> is a loopback connection to the capture port, so pods on one node that use the
+> same source port differ only by network namespace, and a record is matched,
+> consumed or removed only within the namespace that created it. The accept side
+> acts only on sockets accepted on the outbound capture port. Pod-UID
+> resolution (`identities_by_pod_uid`) is also wired — the resolver lazily
+> enrolls `pod_uid`→identity by hash-joining the slice's
 > `workload_spiffe_hash`→SPIFFE index against the eBPF-stamped record. If two
 > SPIFFE IDs collide on that truncated hash, the proxy marks the hash unusable
 > and fails closed instead of picking either identity. The IPv4 and IPv6
@@ -318,7 +345,11 @@ node-waypoint accept fails closed.
 > the regular suite. End-to-end kernel verification runs in the
 > `node-waypoint-ebpf-live` workflow: it builds the `-ebpf` image, loads it into
 > a disposable dual-stack kind cluster, validates BPF attachments/maps, and
-> exercises same-node and cross-node policy-scoped traffic.
+> exercises same-node and cross-node policy-scoped traffic. The `ebpf-live` job
+> also attaches the bridge on a real kernel and holds the same loopback
+> connection (same source port, same capture port) open in three network
+> namespaces at once, for IPv4 and IPv6: each of the two enrolled pods must
+> resolve to its own record and the un-enrolled namespace to none.
 
 ## Pod registry for in-netns capture (node-waypoint TCP + Ambient UDP)
 
@@ -667,6 +698,12 @@ bypass `mesh_authz`. Until the proxy opens the pod-loopback listener for an
 address family, captured connections for that family may be refused, but they
 fail closed instead of bypassing policy. The inbound `getpeername4`/
 `getpeername6` programs are also attached during enrollment.
+
+`bind4` and `bind6` are attached first, so no process of the pod can take the
+outbound capture port once a connect program redirects to it. They follow the
+rules of the connect programs: if one cannot be loaded, the node-agent does not
+start; if one cannot be attached to a pod, the enrollment is rolled back and
+retried. Every kernel the node-agent accepts supports them.
 
 For destination-side bypass protection, the same enrollment writes the pod's
 IPv4 and IPv6 addresses into `FERRUM_POD_IPS` / `FERRUM_POD_IPS6` and attaches
@@ -1856,9 +1893,9 @@ source the kernel uses to reach local pods (for example the node's pod-CIDR
 gateway, which may differ from the node's `status.hostIP`), so set it explicitly
 via `nodeAgent.trustedKubeletProbeSourceIps`.
 
-NodeWaypoint adds `::/0` to the capture include set so IPv6 destinations reach
-`connect6`, which redirects them to `[::1]`. Excluded v6 (CIDR/port excludes)
-still flows. The proxy writes
+NodeWaypoint adds `::/0` to a capture include list that names no IPv6 range, so
+IPv6 destinations reach `connect6`, which redirects them to `[::1]`. Excluded v6
+(CIDR/port excludes) still flows. The proxy writes
 `<registry_dir>/.ready4/<pod_uid>` for IPv4 and
 `<registry_dir>/.ready6/<pod_uid>` for IPv6; these dotdirs are skipped by the
 pod-discovery scan.
@@ -1871,7 +1908,7 @@ node.
 
 The node agent probes the kernel once at startup (see `KernelProbeResult::supports_ebpf`):
 
-1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs).
+1. Linux kernel version >= 5.7 (required for cgroup_sockaddr BPF programs). `FERRUM_NODE_AGENT_PROXY_MODE=node_waypoint` needs a newer kernel; see [NodeWaypoint kernel floor](#nodewaypoint-kernel-floor).
 2. cgroup v2 mounted at `FERRUM_NODE_AGENT_CGROUP_ROOT` (default `/sys/fs/cgroup`).
 3. bpffs mounted at `FERRUM_NODE_AGENT_BPF_FS_PATH` (`/sys/fs/bpf`; any other value is refused at startup because pins live at fixed `/sys/fs/bpf/ferrum/*` paths). The probe checks the filesystem type (`statfs` magic `BPF_FS_MAGIC`), not just that the directory exists: where bpffs is not mounted, `/sys/fs/bpf` is still a plain sysfs directory, and the probe reports `bpffs_missing` (issue #7817).
 
@@ -1889,6 +1926,19 @@ Suggested remediations by reason label:
 | `kernel_too_old` | Upgrade the node to a kernel >= 5.7. Most modern distributions (RHEL 9 / Ubuntu 22.04 / Debian 12 / Amazon Linux 2023) already satisfy this. |
 | `cgroup_v1` | Mount the unified cgroup v2 hierarchy (`systemd.unified_cgroup_hierarchy=1` on systemd hosts). cgroup_sockaddr BPF programs require cgroup v2 and cannot attach to the v1 hierarchy. |
 | `bpffs_missing` | Mount `bpffs` at `/sys/fs/bpf` inside the node-agent container: `mount -t bpf bpffs /sys/fs/bpf`. The DaemonSet manifest in `charts/ferrum-mesh/` mounts this automatically when configured. |
+
+### NodeWaypoint kernel floor
+
+`FERRUM_NODE_AGENT_PROXY_MODE=node_waypoint` needs Linux >= 5.15, or a vendor
+kernel that backports `bpf_get_netns_cookie` for `sock_ops` programs. The
+`sock_ops` program behind source-identity resolution keys every record by the
+network namespace cookie that helper returns, and a kernel without the helper
+rejects the program at load. The startup probe checks only the 5.7 floor, so on
+such a kernel the node agent passes the probe and then refuses startup with
+`ferrum_mesh_node_topology_degraded{reason="node_waypoint_sock_ops_unavailable"}`
+set to `1`; its log carries the verifier error under `Failed to load SOCK_OPS
+program`. The `local_pod` mode does not need the program and keeps the 5.7
+floor.
 
 ### Mixed-kernel clusters
 

@@ -2512,6 +2512,7 @@ fn every_http3_cached_failure_evicts_only_through_the_connection_level_predicate
         "error.lifetime_expired()",
         "error.is_stream_credit_timeout()",
         "error.route_deadline_expiry().is_some()",
+        "error.is_request_rejected_by_backend()",
         "H3RequestStreamOpenFailure::HeaderSectionTooLarge",
         "H3RequestStreamOpenFailure::StreamTerminatedByBackend",
     ] {
@@ -4370,7 +4371,7 @@ const CONSUMER_ASSERTION_NAMESPACE_SITES: &[(&str, &str, &str)] = &[
     (
         "raw native-gRPC / direct-H2 / mesh replay merge base",
         "src/proxy/headers.rs",
-        ".filter(|name| is_consumer_assertion_header(name.as_str()))",
+        ".filter(|name| is_gateway_assertion_header(name.as_str()))",
     ),
     (
         // The folded gateway predicate, so underscore spellings of
@@ -4444,12 +4445,22 @@ const CONSUMER_ASSERTION_NAMESPACE_SITES: &[(&str, &str, &str)] = &[
     (
         "mesh_route_dispatch request_transform admission",
         "src/plugins/mesh_route_dispatch.rs",
-        "crate::proxy::headers::is_consumer_assertion_header(&rule.key)",
+        "match gateway_owned_request_transform_header(&rule.key, removes) {",
+    ),
+    (
+        "gateway-owned route transform header classifier",
+        "src/plugins/mesh_route_dispatch.rs",
+        "crate::proxy::headers::is_consumer_assertion_header(name)",
     ),
     (
         "Gateway API RequestHeaderModifier translation (per-route refusal)",
         "src/config_sources/k8s/gateway_api.rs",
-        "!response_side && crate::proxy::headers::is_consumer_assertion_header(name)",
+        "match gateway_owned_request_transform_header(name, removes) {",
+    ),
+    (
+        "Istio VirtualService header translation (per-route refusal)",
+        "src/config_sources/k8s/istio.rs",
+        "= gateway_owned_request_transform_header(name, removes) else {",
     ),
     (
         "request_deduplication header_name admission",
@@ -4644,6 +4655,11 @@ fn streaming_h2_arm_uses_the_tested_body_regime() {
 // would let a client name one of those assertions and have the gateway strip
 // it. Each raw-header capture therefore confines the nominations first
 // (`proxy::headers::confine_connection_nominated_request_headers`).
+//
+// The same step normalizes the fields the gateway reads by one exact name:
+// alternate spellings of `Content-Type` and `Content-Encoding` are dropped, and
+// `Early-Data` is owned by the frontend. Both run on the block that is stored,
+// after the confinement, so every later reader of the request sees the result.
 
 /// `(frontend, source file, function-body raw-header capture)`.
 const RAW_HEADER_INGRESS_SITES: &[(&str, &str, &str)] = &[
@@ -4660,10 +4676,17 @@ const RAW_HEADER_INGRESS_SITES: &[(&str, &str, &str)] = &[
 ];
 
 /// How many lines above the capture the confinement call may sit.
-const CONNECTION_CONFINEMENT_WINDOW_LINES: usize = 8;
+const CONNECTION_CONFINEMENT_WINDOW_LINES: usize = 20;
+
+/// The calls every raw-header capture makes on the client block, in order.
+const RAW_HEADER_INGRESS_NORMALIZATION: &[&str] = &[
+    "confine_connection_nominated_request_headers(",
+    "drop_request_representation_header_aliases(",
+    "_early_data_request_header(",
+];
 
 #[test]
-fn every_raw_header_ingress_confines_connection_nominations_first() {
+fn every_raw_header_ingress_normalizes_the_client_block_first() {
     for (frontend, file, capture) in RAW_HEADER_INGRESS_SITES {
         let text = source(file);
         let needle = format!("    {capture}");
@@ -4680,13 +4703,21 @@ fn every_raw_header_ingress_confines_connection_nominations_first() {
             "{frontend}: `{file}` must capture the client header block exactly once"
         );
         let start = sites[0].saturating_sub(CONNECTION_CONFINEMENT_WINDOW_LINES);
-        let window = &lines[start..sites[0]];
-        assert!(
-            window
+        let window: Vec<&str> = lines[start..sites[0]]
+            .iter()
+            .copied()
+            .filter(|line| !line.trim_start().starts_with("//"))
+            .collect();
+        let mut next = 0;
+        for call in RAW_HEADER_INGRESS_NORMALIZATION {
+            let found = window[next..]
                 .iter()
-                .any(|line| line.contains("confine_connection_nominated_request_headers(")),
-            "{frontend}: `{file}` must confine `Connection` nominations before the capture"
-        );
+                .position(|line| line.contains(call))
+                .unwrap_or_else(|| {
+                    panic!("{frontend}: `{file}` must call `{call}..)` in order before the capture")
+                });
+            next += found + 1;
+        }
     }
 
     // Every function-body capture in production sources is listed above.
@@ -4870,6 +4901,22 @@ fn h1_h2_early_data_method_gate_matches_the_wire_method() {
         !body.contains("early_data_methods.contains(&method)"),
         "H1/H2 must not gate 0-RTT on the policy method, which is `GET` for an RFC 8441 WebSocket"
     );
+    // The relayed field is classified once, at ingress. Reading it again at the
+    // gate would bring back a second rule about its value or its spelling.
+    let classify_needle = "own_upstream_early_data_request_header(req.headers_mut())";
+    assert_eq!(
+        body.matches(classify_needle).count(),
+        1,
+        "H1/H2 must classify a relayed `Early-Data` field exactly once"
+    );
+    assert!(
+        !body.contains(".get(\"early-data\")"),
+        "H1/H2 must not read `Early-Data` by name after the ingress classification"
+    );
+    assert!(
+        body.find(classify_needle) < body.find(gate_needle),
+        "H1/H2 must classify early data before the method gate"
+    );
     let rewrite = body.find(rewrite_needle).unwrap_or(usize::MAX);
     let wire = body.find(wire_needle).unwrap_or(0);
     let gate = body.find(gate_needle).unwrap_or(0);
@@ -4979,20 +5026,26 @@ fn every_functional_gateway_spawner_launches_the_harness_selected_binary() {
 // The scan covers the files inside the two suite directories only. Both suites
 // also compile the shared `tests/scaffolding` helpers through `#[path]`, and
 // those legitimately re-execute the test executable for their child fixtures;
-// they stay out of the scan. No file inside either suite directory has that
-// reason, so one that reads the test executable's path is that spelling again.
-// The match is textual and deliberately broad (a comment trips it too): if a
-// suite-local test ever needs to re-execute itself, exempt that file here by
-// name rather than loosening the rule for the gateway locator.
+// they stay out of the scan. Inside the suite directories only the files named
+// in `FEATURE_SUITE_SELF_REEXEC` have that reason, so any other file that reads
+// the test executable's path is that spelling again. The match is textual and
+// deliberately broad (a comment trips it too): if another suite-local test needs
+// to re-execute itself, exempt that file by name rather than loosening the rule
+// for the gateway locator.
 
 const FEATURE_SUITE_SOURCES: [&str; 2] = ["tests/secrets_functional", "tests/service_integration"];
+/// Suite-local tests that run themselves in a child process: the AWS SDK reads
+/// its trust store once per process, so each client needs a process of its own.
+const FEATURE_SUITE_SELF_REEXEC: [&str; 1] = ["tests/secrets_functional/aws_backend.rs"];
 const SECRETS_STARTUP_SMOKE: &str = "tests/secrets_functional/startup_smoke.rs";
 
 #[test]
 fn feature_suite_gateway_spawners_use_the_binary_cargo_built_for_them() {
     let offenders: Vec<String> = rust_sources_under(&FEATURE_SUITE_SOURCES)
         .into_iter()
-        .filter(|(_, text)| text.contains("current_exe("))
+        .filter(|(path, text)| {
+            text.contains("current_exe(") && !FEATURE_SUITE_SELF_REEXEC.contains(&path.as_str())
+        })
         .map(|(path, _)| path)
         .collect();
     assert!(
@@ -5433,7 +5486,9 @@ fn no_production_certificate_verifier_hard_codes_its_signature_schemes() {
         !cli.contains("ServerCertVerifier for"),
         "src/cli.rs must use crate::tls::NoVerifier instead of a private verifier"
     );
-    assert!(cli.contains("crate::tls::NoVerifier"));
+    assert!(cli.contains(".without_server_verification()"));
+    let sessions = source("src/tls/client_sessions.rs");
+    assert!(sessions.contains("Arc::new(crate::tls::NoVerifier)"));
 }
 
 /// The final-request-body hook-context hand-back lives in one
@@ -6174,6 +6229,50 @@ fn every_streamed_upload_header_bound_consults_the_client_stall_evidence() {
     );
 }
 
+/// A client that breaks its own upload fails the gateway's request body, and
+/// the transport then reports a failed send, or a failed read of a response the
+/// backend had already started. Every dispatcher that streams a client upload
+/// must ask the upload whose failure it was before it charges the backend.
+#[test]
+fn every_streamed_upload_dispatcher_attributes_a_client_upload_failure() {
+    let proxy = source("src/proxy/mod.rs");
+    for &(signature, _, _) in CLIENT_UPLOAD_STALL_DISPATCHERS {
+        let body = item_body(&proxy, signature, "\n}\n");
+        assert!(
+            body.contains("send_error_ended_by_gateway_upload(")
+                && (body.contains("gateway_ended_upload_response(")
+                    || body.contains("attribute_gateway_ended_upload(")),
+            "{signature}: a send its own upload ended must be attributed from the upload's evidence"
+        );
+        assert!(
+            body.contains("client_upload_ended_response_read(")
+                || body.contains("reattribute_failed_response_read("),
+            "{signature}: a buffered response cut by the client's upload must not be charged to the backend"
+        );
+    }
+
+    // The unpumped bodies record why the client failed them.
+    let body_rs = source("src/proxy/body.rs");
+    for adapter in [
+        "impl http_body::Body for SizeLimitedIncoming {",
+        "impl http_body::Body for CountingIncoming {",
+        "impl http_body::Body for DirectH2RequestBody {",
+    ] {
+        let adapter_body = item_body(&body_rs, adapter, "\n}\n");
+        assert!(
+            adapter_body.contains(".record_client_failure(")
+                && adapter_body.contains(".record_client_truncation()"),
+            "{adapter}: the unpumped adapter must record why the client body failed"
+        );
+    }
+    let grpc = source("src/proxy/grpc_proxy.rs");
+    assert!(
+        item_body(&grpc, "async fn proxy_grpc_streaming_dispatch(", "\n}\n")
+            .contains("settle_client_ended_upload("),
+        "native gRPC must attribute a streaming send its own upload ended"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // An unpumped upload is released when its dispatcher leaves the backend
 // attempt before the backend answered (issue #8062).
@@ -6266,11 +6365,33 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             && h2.contains("latch.upload_wait().record_end();"),
         "a passthrough body that is already ended must never be released"
     );
+    // A request queued for a backend stream is never polled, so its body has to
+    // stay where the guard can drop it until the first poll (issue #8096).
+    assert!(
+        h2.contains("latch.upload_wait().hold_client_body(body);"),
+        "a live passthrough body must wait in the release guard's custody"
+    );
 
     // The adapters honour the release before touching the client body, wake
     // through the task that last polled them, and record a clean end so a
     // finished upload is never released.
     let body_rs = source("src/proxy/body.rs");
+    assert_eq!(
+        body_rs
+            .matches("self.inner.hold_for_release(&wait);")
+            .count(),
+        2,
+        "both unpumped adapters must keep the client body in the release guard's custody"
+    );
+    assert!(
+        stripped(item_body(
+            &body_rs,
+            "impl http_body::Body for DirectH2RequestBody {",
+            "\n}\n"
+        ))
+        .contains("ifinner.is_none(){*inner=latch.upload_wait().take_client_body();}"),
+        "the passthrough arm must take the body out on its first poll, not lock per frame"
+    );
     for adapter in [
         "impl http_body::Body for SizeLimitedIncoming {",
         "impl http_body::Body for CountingIncoming {",
@@ -6299,6 +6420,19 @@ fn every_unpumped_upload_dispatcher_releases_the_body_when_it_gives_up() {
             flat.matches("wait.record_end();").count(),
             2,
             "{adapter}: the clean end is recorded on the last frame and on Ready(None)"
+        );
+        // A release can also land between the check and the poll. The error the
+        // poll then returns is the gateway's own, so the release is read again
+        // before a client failure is recorded.
+        let release_reread = flat
+            .find("wait.client_body_released()")
+            .unwrap_or_else(|| panic!("{adapter}: must tell its own release from a client fault"));
+        let recorded = flat
+            .find("wait.record_client_failure(")
+            .unwrap_or_else(|| panic!("{adapter}: records a client failure"));
+        assert!(
+            polled < release_reread && release_reread < recorded,
+            "{adapter}: a released upload must not be recorded as a client failure"
         );
     }
     // The transport task registers BEFORE the release is read, so a release

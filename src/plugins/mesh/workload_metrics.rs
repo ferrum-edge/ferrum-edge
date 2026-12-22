@@ -26,7 +26,7 @@ use crate::plugins::mesh::authz::{
     HboneBaggageHonor, IGNORED_UDP_SOURCE_SCOPE_METADATA, TrustedAssertorIndex,
     hbone_baggage_honor, hbone_baggage_identity, hbone_wire_folded_baggage,
     merge_hbone_baggage_honor, mesh_authz_destination_port, mesh_stream_authz_destination_port,
-    parse_trust_domain_aliases, parse_trusted_hbone_assertors,
+    parse_equivalent_trust_domains, parse_trusted_hbone_assertors,
 };
 use crate::plugins::mesh::prometheus_helpers::{
     MESH_METRICS_DISABLED_METADATA, MESH_WORKLOAD_METRICS_OBSERVED_METADATA, MeshMetricFamily,
@@ -162,9 +162,10 @@ impl Default for DirectionEmit {
 
 /// Internal injection field: exact copy of every enabled global `mesh_authz`
 /// baggage gate PluginCache will execute. Absent = the plugin's own
-/// single-gate `trusted_hbone_assertors` / `trust_domain_aliases` config
-/// (direct / user-created instances). Present = fail-closed conjunction of
-/// those compiled gates. Not an operator-facing schema field.
+/// single-gate config (direct / user-created instances), read from the
+/// [`EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS`] at the config root. Present =
+/// fail-closed conjunction of those compiled gates. Not an operator-facing
+/// schema field.
 pub const EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATES_KEY: &str = "_effective_mesh_authz_baggage_gates";
 
 /// Hard cap on injected/configured effective authz gates. Construction fails
@@ -172,8 +173,13 @@ pub const EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATES_KEY: &str = "_effective_mesh_authz_
 /// never with unrelated assertor inventory.
 pub const MAX_EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATES: usize = 16;
 
-const EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS: &[&str] =
-    &["trusted_hbone_assertors", "trust_domain_aliases"];
+/// Every config key that decides whether HBONE baggage is honored. One
+/// injected gate carries exactly these, copied from its `mesh_authz` instance.
+pub const EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS: &[&str] = &[
+    "trusted_hbone_assertors",
+    "local_trust_domain",
+    "trust_domain_aliases",
+];
 
 /// Every root `config` key `workload_metrics` reads, and the exact set mesh
 /// slice injection writes (`inject_workload_metrics_plugin`). Unknown root
@@ -192,6 +198,7 @@ pub const WORKLOAD_METRICS_CONFIG_KEYS: &[&str] = &[
     "namespace",
     "workload_spiffe_id",
     "labels",
+    "local_trust_domain",
     "trust_domain_aliases",
     "trusted_hbone_assertors",
     EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATES_KEY,
@@ -217,11 +224,11 @@ pub const WORKLOAD_METRICS_CONFIG_KEYS: &[&str] = &[
 ];
 
 /// One compiled `mesh_authz` baggage gate: the same
-/// [`TrustedAssertorIndex`] + alias list authorization uses.
+/// [`TrustedAssertorIndex`] + trust-domain set authorization uses.
 #[derive(Default)]
 struct BaggageTrustGate {
     trusted_hbone_assertors: TrustedAssertorIndex,
-    trust_domain_aliases: Vec<TrustDomain>,
+    equivalent_trust_domains: Vec<TrustDomain>,
 }
 
 impl BaggageTrustGate {
@@ -232,14 +239,14 @@ impl BaggageTrustGate {
                 "workload_metrics",
                 effective_gate_index,
             )?,
-            trust_domain_aliases: parse_trust_domain_aliases(config)?,
+            equivalent_trust_domains: parse_equivalent_trust_domains(config)?,
         })
     }
 
     fn honor(&self, peer: &SpiffeId, asserted: &SpiffeId) -> HboneBaggageHonor {
         hbone_baggage_honor(
             &self.trusted_hbone_assertors,
-            &self.trust_domain_aliases,
+            &self.equivalent_trust_domains,
             peer,
             asserted,
         )
