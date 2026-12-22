@@ -297,6 +297,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `graphql` accepts only a UTF-8 JSON body
+
+**Behavior change.** On a route with the `graphql` plugin, these `POST` requests
+now get HTTP 400 with a GraphQL-style error:
+
+- a URL query that names `query`, `operationName`, `variables` or `extensions`,
+  in any ASCII case or percent-encoding, including a bracketed form such as
+  `variables[id]`. Servers disagree on whether the URL or the body wins, so the
+  body alone does not say which operation runs. A parameter name with a broken
+  percent-encoding is refused too;
+- a `Content-Type` other than `application/json` or a `+json` type. The plugin
+  used to accept any value that contained `json`, such as `text/json` or
+  `application/x-json`;
+- `application/json` with a charset other than UTF-8.
+
+The checks also apply after `request_transformer` and other plugins have changed
+the request, so a rule that adds one of these query parameters or rewrites
+`Content-Type` on such a route makes every request fail.
+
+**What to do.** Send the whole GraphQL request in the body with
+`Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
+are unaffected.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets

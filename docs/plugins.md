@@ -6308,7 +6308,9 @@ Compression note:
 
 GraphQL-aware proxying with query analysis, depth/complexity limiting, and per-operation rate limiting.
 
-Request buffering is only enabled when at least one GraphQL policy is configured and the incoming request is a JSON `POST`. The inspectable transport is POST with a JSON content type and a JSON object body containing a non-empty string `query`. Other HTTP representations fail closed with HTTP 400 GraphQL-style JSON errors: GraphQL GET (`?query=`), GraphQL-over-SSE GET, raw `application/graphql`, JSON batch arrays, automatic persisted query (APQ) hash-only envelopes, multipart `operations`, and missing/unparseable bodies.
+Request buffering is only enabled when at least one GraphQL policy is configured and the incoming request is a JSON `POST`. The inspectable transport is POST with a JSON content type (`application/json` or a `+json` type, without a charset or with UTF-8) and a JSON object body containing a non-empty string `query`. Other HTTP representations fail closed with HTTP 400 GraphQL-style JSON errors: GraphQL GET (`?query=`), GraphQL-over-SSE GET, raw `application/graphql`, form bodies, JSON batch arrays, automatic persisted query (APQ) hash-only envelopes, multipart `operations`, and missing/unparseable bodies.
+
+A POST whose URL query names `query`, `operationName`, `variables` or `extensions` fails closed too, because many servers read these from the URL and may prefer them to the body. Names are matched in any ASCII case and percent-encoding. Other URL parameters are forwarded. The content type and the URL query are checked again on the request the backend receives, after later plugins have changed it.
 
 On WebSocket proxies the plugin runs during the HTTP upgrade handshake and rejects the GET upgrade so uninspectable GraphQL-over-WebSocket frames are never admitted. It does not inspect WebSocket frames after upgrade. gRPC, TCP, and UDP are unsupported.
 
