@@ -124,7 +124,7 @@ pub(crate) use istio::service_entry_spec_has_unresolvable_stream_wildcard_host_w
 // the translator and reported as deferred by the status writer.
 pub(crate) use istio::service_entry_endpoint_is_network_gateway_only;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::time_compat::UtcTimestamp;
@@ -642,6 +642,12 @@ pub struct K8sTranslation {
     /// marker builder and the Istio status writer both read it, so status
     /// names the reach that is enforced.
     pub refused_authorization_policy_reach: HashMap<K8sResourceKey, RefusedTargetRefsReach>,
+    /// The namespaces besides its own that a VirtualService's L4 routes serve
+    /// in, each the namespace of a gateway they name. Absent for a
+    /// VirtualService that serves only in its own namespace. The Istio status writer reads it to report a
+    /// VirtualService whose routes wait on a namespace the publication gate
+    /// held back.
+    pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -2284,6 +2290,16 @@ impl K8sAccumulator {
         if !self.mesh.is_empty_overlay() {
             self.config.mesh = Some(Box::new(self.mesh));
         }
+        let mut virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>> =
+            HashMap::new();
+        for (proxy, owner) in self.istio_virtual_service_proxy_owners {
+            if proxy.namespace != owner.namespace {
+                virtual_service_projected_namespaces
+                    .entry(owner)
+                    .or_default()
+                    .insert(proxy.namespace);
+            }
+        }
         let mut known_namespaces: Vec<String> = self.known_namespaces.into_iter().collect();
         known_namespaces.sort();
         self.config.known_namespaces.extend(known_namespaces);
@@ -2310,6 +2326,7 @@ impl K8sAccumulator {
             // Filled by `translate_k8s_objects_with_filter` once the
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
+            virtual_service_projected_namespaces,
         }
     }
 }

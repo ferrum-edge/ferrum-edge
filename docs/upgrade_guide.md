@@ -1635,6 +1635,31 @@ or permit keep-alive without calls on the server. An interval of `0`
 connection. See
 [connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
+### Kubernetes status reports a namespace the controller did not publish (#8102)
+
+**What changed.** The controller keeps a namespace on its last accepted
+Kubernetes configuration when a data plane would refuse the current one (for
+example, a route that collides with a proxy created through the Admin API).
+Status did not show it: routes in such a namespace still reported that they
+were programmed. Now, for as long as the namespace is held:
+
+- Gateway API routes, Gateways, listeners and ListenerSets served from it
+  report `Programmed=False` with reason `NamespaceHeld`. `Accepted` stays
+  `True`.
+- A VirtualService that serves in it reports `FerrumAccepted=False` with
+  reason `NamespaceHeld`.
+
+Traffic is unchanged: the last accepted configuration keeps serving.
+
+**Who is affected.** Automation that waits for these conditions, such as a
+deployment check on `Programmed` or `FerrumAccepted`. It now waits (or fails)
+where it used to pass for a change that was not applied.
+
+**How to fix.** The condition message names the namespace, and the control
+plane logs an error starting with `Kubernetes configuration rejected` that
+names the failed check. Fix that resource; the next reconcile publishes the
+namespace and clears the condition.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

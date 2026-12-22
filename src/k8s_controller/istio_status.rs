@@ -112,7 +112,9 @@ use crate::config_sources::k8s::{
     workload_selector_from_istio,
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
-use crate::k8s_controller::status::StatusTranslationReuse;
+use crate::k8s_controller::status::{
+    NAMESPACE_HELD_REASON, StatusTranslationReuse, namespace_held_detail,
+};
 use crate::k8s_controller::status_budget::{
     STATUS_BATCH_BUDGET, STATUS_UPDATE_BUDGET, StatusOperation, await_status_operation,
 };
@@ -617,7 +619,12 @@ pub fn plan_istio_status_updates_budgeted(
                 peer_authentication_status(object, result, &options.istio_root_namespace)
             }
             "DestinationRule" => destination_rule_status(object, result),
-            "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
+            "VirtualService" => virtual_service_status(
+                object,
+                result,
+                &options.cluster_domain,
+                virtual_service_held_namespace(object, reuse),
+            ),
             "ServiceEntry" => service_entry_status(object, result, &options.cluster_domain),
             "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
@@ -1583,6 +1590,31 @@ pub const VIRTUAL_SERVICE_CROSS_NAMESPACE_DESTINATIONS_NOTE: &str = "cross-names
      data plane that cannot route one does not receive the route, leaving plain Service routing \
      for that host where it already exists";
 
+/// The first namespace this VirtualService's routes serve in that the
+/// publication gate held back: its own, or that of a gateway its L4 routes
+/// name and that serves them.
+fn virtual_service_held_namespace<'a>(
+    object: &'a K8sObject,
+    reuse: &'a StatusTranslationReuse,
+) -> Option<&'a str> {
+    let held = &reuse.held_namespaces;
+    if held.is_empty() {
+        return None;
+    }
+    let own = object.metadata.namespace.as_str();
+    if held.contains(own) {
+        return Some(own);
+    }
+    reuse
+        .translation
+        .virtual_service_projected_namespaces
+        .get(&K8sResourceKey::from_object(object))
+        .into_iter()
+        .flatten()
+        .map(String::as_str)
+        .find(|namespace| held.contains(*namespace))
+}
+
 /// Status for `VirtualService`. The translator consumes `spec.http` routes
 /// (incl. `mirror` / `rewrite` / `redirect` / `corsPolicy`) and `spec.tcp` /
 /// `spec.tls` L4 route blocks (translated to stream proxies: port / SNI
@@ -1603,6 +1635,7 @@ fn virtual_service_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
     cluster_domain: &str,
+    held_namespace: Option<&str>,
 ) -> (Value, Option<Value>) {
     let host_count = object
         .spec
@@ -1739,6 +1772,21 @@ fn virtual_service_status(
             if let Some(refused) = gateway_refusals {
                 detail["translation"]["gateway_route_refusals"] =
                     Value::Array(virtual_service_gateway_refusal_entries(refused));
+            }
+            // `FerrumAccepted` is the only condition on an Istio resource, so
+            // it also says when the translated routes are not published.
+            if let Some(namespace) = held_namespace {
+                let message = format!(
+                    "Ferrum translated this VirtualService but has not applied it: {}",
+                    namespace_held_detail(namespace)
+                );
+                return accepted_status(
+                    object,
+                    false,
+                    NAMESPACE_HELD_REASON,
+                    &message,
+                    Some(detail),
+                );
             }
             let reason = if serves_a_route {
                 "Accepted"

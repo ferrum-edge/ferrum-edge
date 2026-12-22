@@ -43,6 +43,8 @@
 //! validators at the end.
 
 use std::cmp::Ordering;
+#[cfg(feature = "test-support")]
+use std::collections::BTreeSet;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use crate::config::types::{
@@ -61,10 +63,6 @@ use super::{
     namespaced_resource_key,
 };
 
-/// How many older owners on one stream port a refusal message checks pairwise
-/// to name the one it conflicts with when no direct SNI-index lookup applies.
-const MAX_NAMED_CONFLICT_CHECKS: usize = 64;
-
 /// Test-only counters observing admission work in one thread.
 #[cfg(feature = "test-support")]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -75,6 +73,9 @@ pub struct RouteTableAdmissionStats {
     pub proxy_clones: usize,
     /// Total per-proxy field validations executed by route-table admission.
     pub single_proxy_field_validations: usize,
+    /// Admitted owners compared with a refused candidate to name the one it
+    /// conflicts with on a stream port.
+    pub stream_port_conflict_owner_checks: usize,
 }
 
 #[cfg(feature = "test-support")]
@@ -147,6 +148,20 @@ fn record_single_proxy_field_validations(count: usize) {
 #[cfg(not(feature = "test-support"))]
 #[inline]
 fn record_single_proxy_field_validations(_count: usize) {}
+
+#[cfg(feature = "test-support")]
+fn record_stream_port_conflict_owner_check() {
+    ADMISSION_STATS.with(|cell| {
+        if let Some(mut stats) = cell.get() {
+            stats.stream_port_conflict_owner_checks += 1;
+            cell.set(Some(stats));
+        }
+    });
+}
+
+#[cfg(not(feature = "test-support"))]
+#[inline]
+fn record_stream_port_conflict_owner_check() {}
 
 /// Who owns an already-admitted proxy that a candidate conflicts with.
 ///
@@ -502,7 +517,7 @@ impl HostOnlyBucket {
 /// Incremental SNI host-conflict index under `sni_hosts_conflict` (exact vs
 /// exact, or wildcard vs nested/equal wildcard; exact vs wildcard and empty
 /// catch-alls do not conflict here).
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct SniHostIndex {
     exact_hosts: HashMap<String, ConflictOwner>,
     wildcard_suffixes: HashMap<String, ConflictOwner>,
@@ -608,10 +623,11 @@ impl StreamPortRepresentative {
     }
 }
 
-/// Incremental state for one stream `listen_port`, matching the port-sharing
-/// rules of [`GatewayConfig::validate_stream_proxies`].
-#[derive(Clone, Default)]
-struct StreamPortBucket {
+/// Incremental counters and SNI indexes for a subset of stream proxies on one
+/// `listen_port`, matching the port-sharing rules of
+/// [`GatewayConfig::validate_stream_proxies`].
+#[derive(Default)]
+struct StreamPortState {
     count: usize,
     representative: Option<StreamPortRepresentative>,
     passthrough_count: usize,
@@ -626,15 +642,14 @@ struct StreamPortBucket {
     empty_hosts_count: usize,
     unmatched_sni_hosts: SniHostIndex,
     all_sni_hosts: SniHostIndex,
-    entries: Vec<(usize, ConflictOwner)>,
 }
 
-impl StreamPortBucket {
+impl StreamPortState {
     fn proxy_has_stream_match(proxy: &Proxy) -> bool {
         proxy.stream_match.as_ref().is_some_and(|m| !m.is_empty())
     }
 
-    fn insert(&mut self, proxy_idx: usize, proxy: &Proxy, owner: ConflictOwner) {
+    fn insert(&mut self, proxy: &Proxy, owner: ConflictOwner) {
         if self.representative.is_none() {
             self.representative = Some(StreamPortRepresentative::from_proxy(proxy));
         }
@@ -675,7 +690,6 @@ impl StreamPortBucket {
             self.pp_enabled_count += 1;
         }
         self.all_sni_hosts.insert(&proxy.hosts, owner);
-        self.entries.push((proxy_idx, owner));
     }
 
     fn check_proxies(&self, candidate_proxies: &[&Proxy]) -> bool {
@@ -808,79 +822,206 @@ impl StreamPortBucket {
         }
         true
     }
+}
 
-    /// Identify the oldest single owner on this port that conflicts pairwise
-    /// with `candidate_proxies` (with `Unowned` checked first), matching the
-    /// diagnostic semantics of `refusal_reason`.
+/// Everything [`StreamPortState::check_proxies`] reads from one admitted owner's
+/// proxies on a port, except the SNI host names they declare.
+///
+/// Two owners with an equal shape get the same answer from every check that
+/// does not compare host names, so one owner stands for all of them.
+#[derive(PartialEq, Eq)]
+struct StreamOwnerShape {
+    all_passthrough: bool,
+    all_opaque_sni_eligible: bool,
+    all_terminating_sni_eligible: bool,
+    all_stream_match_eligible: bool,
+    all_node_waypoint_udp: bool,
+    any_proxy_protocol: bool,
+    all_proxy_protocol: bool,
+    any_hosts: bool,
+    any_stream_match: bool,
+    /// Capped at 2: the checks only tell none, one, and several apart.
+    empty_hosts: usize,
+    /// Capped at 2, like `empty_hosts`.
+    empty_stream_matches: usize,
+    representative: StreamPortRepresentative,
+}
+
+impl StreamOwnerShape {
+    /// `None` when `state` holds no proxy.
+    fn from_state(state: &StreamPortState) -> Option<Self> {
+        let representative = state.representative.clone()?;
+        let all = |count: usize| count == state.count;
+        Some(Self {
+            all_passthrough: all(state.passthrough_count),
+            all_opaque_sni_eligible: all(state.opaque_sni_eligible_count),
+            all_terminating_sni_eligible: all(state.terminating_sni_eligible_count),
+            all_stream_match_eligible: all(state.stream_match_eligible_count),
+            all_node_waypoint_udp: all(state.node_waypoint_udp_count),
+            any_proxy_protocol: state.pp_enabled_count > 0,
+            all_proxy_protocol: all(state.pp_enabled_count),
+            any_hosts: state.has_hosts_count > 0,
+            any_stream_match: state.has_stream_match_count > 0,
+            empty_hosts: state.empty_hosts_count.min(2),
+            empty_stream_matches: state.empty_stream_match_count.min(2),
+            representative,
+        })
+    }
+}
+
+/// The admitted owners of one stream port that share a [`StreamOwnerShape`].
+struct StreamOwnerGroup {
+    shape: StreamOwnerShape,
+    /// The oldest owner in the group.
+    first_owner: usize,
+    unmatched_sni_hosts: SniHostIndex,
+    all_sni_hosts: SniHostIndex,
+}
+
+impl StreamOwnerGroup {
+    /// The oldest owner in the group whose SNI hosts conflict with a candidate
+    /// proxy, under the same `stream_match` rule as
+    /// [`StreamPortState::check_proxies`].
+    fn first_sni_conflict_owner(&self, candidate_proxies: &[&Proxy]) -> Option<usize> {
+        candidate_proxies
+            .iter()
+            .filter_map(|proxy| {
+                if StreamPortState::proxy_has_stream_match(proxy) {
+                    self.unmatched_sni_hosts.conflict_owner(&proxy.hosts)
+                } else {
+                    self.all_sni_hosts.conflict_owner(&proxy.hosts)
+                }
+            })
+            .filter_map(|owner| match owner {
+                ConflictOwner::Owner(owner_idx) => Some(owner_idx),
+                ConflictOwner::Unowned => None,
+            })
+            .min()
+    }
+}
+
+/// Incremental state for one stream `listen_port`, matching the port-sharing
+/// rules of [`GatewayConfig::validate_stream_proxies`].
+///
+/// Admitted owners are grouped by [`StreamOwnerShape`], so naming the owner a
+/// candidate conflicts with never rescans the port. The number of groups does
+/// not grow with the number of owners: the admitted proxies on a port already
+/// form one valid shared listener, so they agree on its kind, PROXY protocol
+/// setting, and TLS settings, and can differ only in the remaining few
+/// host and `stream_match` properties.
+#[derive(Default)]
+struct StreamPortBucket {
+    all: StreamPortState,
+    unowned: StreamPortState,
+    /// Proxy indices of each admitted owner on this port.
+    owner_proxies: HashMap<usize, Vec<usize>>,
+    owner_groups: Vec<StreamOwnerGroup>,
+}
+
+impl StreamPortBucket {
+    /// Admit every proxy `owner` has on this port. Owners are admitted oldest
+    /// first, each at most once per port.
+    fn admit(&mut self, indices: Vec<usize>, proxies: &[Proxy], owner: ConflictOwner) {
+        for &idx in &indices {
+            self.all.insert(&proxies[idx], owner);
+        }
+        let ConflictOwner::Owner(owner_idx) = owner else {
+            for &idx in &indices {
+                self.unowned.insert(&proxies[idx], owner);
+            }
+            return;
+        };
+
+        let mut owner_state = StreamPortState::default();
+        for &idx in &indices {
+            owner_state.insert(&proxies[idx], owner);
+        }
+        let Some(shape) = StreamOwnerShape::from_state(&owner_state) else {
+            return;
+        };
+        let position = match self
+            .owner_groups
+            .iter()
+            .position(|group| group.shape == shape)
+        {
+            Some(position) => position,
+            None => {
+                self.owner_groups.push(StreamOwnerGroup {
+                    shape,
+                    first_owner: owner_idx,
+                    unmatched_sni_hosts: SniHostIndex::default(),
+                    all_sni_hosts: SniHostIndex::default(),
+                });
+                self.owner_groups.len() - 1
+            }
+        };
+        let group = &mut self.owner_groups[position];
+        for &idx in &indices {
+            let proxy = &proxies[idx];
+            if !StreamPortState::proxy_has_stream_match(proxy) {
+                group.unmatched_sni_hosts.insert(&proxy.hosts, owner);
+            }
+            group.all_sni_hosts.insert(&proxy.hosts, owner);
+        }
+        self.owner_proxies.insert(owner_idx, indices);
+    }
+
+    fn check_proxies(&self, candidate_proxies: &[&Proxy]) -> bool {
+        self.all.check_proxies(candidate_proxies)
+    }
+
+    /// The oldest single owner on this port whose proxies conflict with
+    /// `candidate_proxies` (the unowned proxies first), or `None` when the
+    /// candidate conflicts only with several older owners taken together.
+    ///
+    /// Within one [`StreamOwnerGroup`] every owner gets the same answer except
+    /// for SNI host conflicts. The oldest conflicting owner of a group is
+    /// therefore its oldest owner or its oldest owner with an SNI conflict,
+    /// and checking those two per group is exact.
     fn find_conflict_owner(
         &self,
         candidate_proxies: &[&Proxy],
         proxies: &[Proxy],
     ) -> Option<ConflictOwner> {
-        let mut unowned_bucket = StreamPortBucket::default();
-        for &(proxy_idx, owner) in &self.entries {
-            if owner == ConflictOwner::Unowned {
-                unowned_bucket.insert(proxy_idx, &proxies[proxy_idx], owner);
-            }
-        }
-        if !unowned_bucket.check_proxies(candidate_proxies) {
+        if !self.unowned.check_proxies(candidate_proxies) {
             return Some(ConflictOwner::Unowned);
         }
 
-        // Check up to `MAX_NAMED_CONFLICT_CHECKS` distinct admitted owners on
-        // this port in ascending conflict order.
-        let mut checked_owners = 0usize;
-        let mut cursor = 0usize;
-        while cursor < self.entries.len() && checked_owners < MAX_NAMED_CONFLICT_CHECKS {
-            let owner = self.entries[cursor].1;
-            let mut end = cursor + 1;
-            while end < self.entries.len() && self.entries[end].1 == owner {
-                end += 1;
-            }
-            if let ConflictOwner::Owner(_) = owner {
-                let mut pair = unowned_bucket.clone();
-                for &(proxy_idx, _) in &self.entries[cursor..end] {
-                    pair.insert(proxy_idx, &proxies[proxy_idx], owner);
+        let mut earliest: Option<usize> = None;
+        let mut combined: Vec<&Proxy> = Vec::new();
+        for group in &self.owner_groups {
+            let sni_owner = group.first_sni_conflict_owner(candidate_proxies);
+            for owner_idx in std::iter::once(group.first_owner).chain(sni_owner) {
+                if earliest.is_some_and(|current| current <= owner_idx) {
+                    continue;
                 }
-                if !pair.check_proxies(candidate_proxies) {
-                    return Some(owner);
-                }
-                checked_owners += 1;
-            }
-            cursor = end;
-        }
-
-        // For large SNI ports (> MAX_NAMED_CONFLICT_CHECKS distinct owners),
-        // consult the O(1) SNI host index and verify pairwise.
-        let mut sni_owner = None;
-        for &proxy in candidate_proxies {
-            let hit = if Self::proxy_has_stream_match(proxy) {
-                self.unmatched_sni_hosts.conflict_owner(&proxy.hosts)
-            } else {
-                self.all_sni_hosts.conflict_owner(&proxy.hosts)
-            };
-            if let Some(owner) = hit {
-                record_min_owner(&mut sni_owner, owner);
-            }
-        }
-        if let Some(owner @ ConflictOwner::Owner(_)) = sni_owner {
-            let mut pair = unowned_bucket;
-            for &(proxy_idx, entry_owner) in &self.entries {
-                if entry_owner == owner {
-                    pair.insert(proxy_idx, &proxies[proxy_idx], owner);
+                let Some(indices) = self.owner_proxies.get(&owner_idx) else {
+                    continue;
+                };
+                record_stream_port_conflict_owner_check();
+                // The unowned and this owner's proxies are both admitted, so
+                // checking the owner's and the candidate's proxies on top of
+                // the unowned ones judges exactly those three sets together.
+                combined.clear();
+                combined.extend(indices.iter().map(|&idx| &proxies[idx]));
+                combined.extend_from_slice(candidate_proxies);
+                if !self.unowned.check_proxies(&combined) {
+                    earliest = Some(owner_idx);
                 }
             }
-            if !pair.check_proxies(candidate_proxies) {
-                return Some(owner);
-            }
         }
-        None
+        earliest.map(ConflictOwner::Owner)
     }
 }
 
 enum NamespaceRejection {
+    /// The candidate's own proxies fail without any other route.
     OwnFailure,
-    Conflict(Option<ConflictOwner>),
+    /// The oldest single owner the candidate conflicts with.
+    Conflict(ConflictOwner),
+    /// The candidate conflicts on this stream port only with several older
+    /// owners taken together. Every other check compares proxies in pairs.
+    CombinedStreamConflict(u16),
 }
 
 /// Incremental cross-proxy admission index for one failing namespace.
@@ -968,7 +1109,7 @@ impl NamespaceAdmissionIndex {
             }
             for port_proxies in candidate_stream_ports.values() {
                 if port_proxies.len() >= 2
-                    && !StreamPortBucket::default().check_proxies(port_proxies)
+                    && !StreamPortState::default().check_proxies(port_proxies)
                 {
                     return Err(NamespaceRejection::OwnFailure);
                 }
@@ -976,13 +1117,12 @@ impl NamespaceAdmissionIndex {
         }
 
         // Phase 2: conflicts between candidate and already-admitted proxies.
-        let mut conflict_found = false;
         let mut earliest_owner: Option<ConflictOwner> = None;
+        let mut combined_conflict_port: Option<u16> = None;
 
         for &idx in candidate_indices {
             let proxy = &proxies[idx];
             if let Some(&owner) = self.seen_proxy_ids.get(proxy.id.as_str()) {
-                conflict_found = true;
                 record_min_owner(&mut earliest_owner, owner);
             }
             if proxy.dispatch_kind.is_stream() || is_service_waypoint_l7_route_id(&proxy.id) {
@@ -1001,7 +1141,6 @@ impl NamespaceAdmissionIndex {
                             &self.gamma,
                         )
                     {
-                        conflict_found = true;
                         record_min_owner(&mut earliest_owner, owner);
                     }
                 }
@@ -1009,7 +1148,6 @@ impl NamespaceAdmissionIndex {
                     if let Some(bucket) = self.host_only.get(&proxy.listen_port)
                         && let Some(owner) = bucket.conflict_owner(proxy)
                     {
-                        conflict_found = true;
                         record_min_owner(&mut earliest_owner, owner);
                     }
                 }
@@ -1020,21 +1158,24 @@ impl NamespaceAdmissionIndex {
             if let Some(bucket) = self.stream_ports.get(port)
                 && !bucket.check_proxies(port_proxies)
             {
-                conflict_found = true;
-                if let Some(owner) = bucket.find_conflict_owner(port_proxies, proxies) {
-                    record_min_owner(&mut earliest_owner, owner);
+                match bucket.find_conflict_owner(port_proxies, proxies) {
+                    Some(owner) => record_min_owner(&mut earliest_owner, owner),
+                    None => {
+                        combined_conflict_port.get_or_insert(*port);
+                    }
                 }
             }
         }
 
-        if conflict_found {
-            Err(NamespaceRejection::Conflict(earliest_owner))
-        } else {
-            Ok(())
+        match (earliest_owner, combined_conflict_port) {
+            (Some(owner), _) => Err(NamespaceRejection::Conflict(owner)),
+            (None, Some(port)) => Err(NamespaceRejection::CombinedStreamConflict(port)),
+            (None, None) => Ok(()),
         }
     }
 
     fn admit_batch(&mut self, indices: &[usize], proxies: &[Proxy], owner: ConflictOwner) {
+        let mut stream_ports: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
         for &idx in indices {
             let proxy = &proxies[idx];
             self.seen_proxy_ids
@@ -1049,10 +1190,7 @@ impl NamespaceAdmissionIndex {
                 if let Some(port) = proxy.listen_port
                     && port >= 1
                 {
-                    self.stream_ports
-                        .entry(port)
-                        .or_default()
-                        .insert(idx, proxy, owner);
+                    stream_ports.entry(port).or_default().push(idx);
                 }
                 continue;
             }
@@ -1076,6 +1214,12 @@ impl NamespaceAdmissionIndex {
                 }
             }
         }
+        for (port, port_indices) in stream_ports {
+            self.stream_ports
+                .entry(port)
+                .or_default()
+                .admit(port_indices, proxies, owner);
+        }
     }
 }
 
@@ -1089,9 +1233,53 @@ struct FailingNamespace {
     index: NamespaceAdmissionIndex,
 }
 
+/// Why route-table admission left a failing namespace to the publication gate.
+enum UnresolvableReason {
+    /// Proxies no route object owns fail the data plane's checks, so refusing
+    /// route objects cannot repair the namespace.
+    UnownedRoutes,
+    /// The full validators reject the admitted table: the incremental index
+    /// accepted something they refuse. Carries their first error.
+    AdmittedTableRejected(String),
+}
+
+fn unresolvable_namespace_warning(namespace: &str, reason: &UnresolvableReason) -> String {
+    match reason {
+        UnresolvableReason::UnownedRoutes => format!(
+            "translated routes in namespace {namespace:?} that no route object owns fail the \
+             data plane's checks; the controller keeps that namespace on its last accepted \
+             Kubernetes configuration until they are fixed"
+        ),
+        UnresolvableReason::AdmittedTableRejected(first_error) => format!(
+            "the routes admitted in namespace {namespace:?} still fail the data plane's checks \
+             ({first_error}); the controller keeps that namespace on its last accepted \
+             Kubernetes configuration until they pass. Route admission should have refused one \
+             of those routes, so this is a controller defect worth reporting"
+        ),
+    }
+}
+
+/// The two warnings for a namespace left to the publication gate: unowned
+/// routes first, then an admitted table the full validators reject with
+/// `first_error`. The second one has no known trigger, so tests read its text
+/// here.
+#[cfg(feature = "test-support")]
+pub fn route_table_admission_unresolvable_warnings_for_test(
+    namespace: &str,
+    first_error: &str,
+) -> (String, String) {
+    (
+        unresolvable_namespace_warning(namespace, &UnresolvableReason::UnownedRoutes),
+        unresolvable_namespace_warning(
+            namespace,
+            &UnresolvableReason::AdmittedTableRejected(first_error.to_string()),
+        ),
+    )
+}
+
 struct AdmissionOutcome {
     refusals: Vec<K8sTranslateError>,
-    unresolvable_namespaces: Vec<String>,
+    unresolvable_namespaces: Vec<(String, UnresolvableReason)>,
 }
 
 /// The route-owning objects whose proxies would make a data plane refuse a
@@ -1144,12 +1332,8 @@ pub(super) fn refuse_data_plane_rejected_route_owners(
         &cluster_domain,
     );
 
-    for namespace in outcome.unresolvable_namespaces {
-        acc.push_warning_once(format!(
-            "translated routes in namespace {namespace:?} that no route object owns fail the \
-             data plane's checks; the controller keeps that namespace on its last accepted \
-             Kubernetes configuration until they are fixed"
-        ));
+    for (namespace, reason) in outcome.unresolvable_namespaces {
+        acc.push_warning_once(unresolvable_namespace_warning(&namespace, &reason));
     }
     outcome.refusals
 }
@@ -1224,7 +1408,7 @@ fn run_incremental_admission(
 
     let mut failing: BTreeMap<&str, FailingNamespace> = BTreeMap::new();
     let mut owners: BTreeMap<K8sResourceKey, OwnedRoutes<'_>> = BTreeMap::new();
-    let mut unresolvable_namespaces: Vec<String> = Vec::new();
+    let mut unresolvable_namespaces: Vec<(String, UnresolvableReason)> = Vec::new();
     let mut objects_by_key: Option<HashMap<K8sResourceKey, &K8sObject>> = None;
 
     for (namespace, entries) in by_namespace {
@@ -1274,7 +1458,8 @@ fn run_incremental_admission(
                 .check_batch(&unowned_indices, &view.proxies, &single_errors)
                 .is_err()
         {
-            unresolvable_namespaces.push(namespace.to_string());
+            unresolvable_namespaces
+                .push((namespace.to_string(), UnresolvableReason::UnownedRoutes));
             continue;
         }
 
@@ -1358,11 +1543,11 @@ fn run_incremental_admission(
                 &state.mesh,
                 cluster_domain,
             ),
-            NamespaceRejection::Conflict(Some(ConflictOwner::Unowned)) => {
+            NamespaceRejection::Conflict(ConflictOwner::Unowned) => {
                 "its routes conflict with routes the controller generates for that namespace"
                     .to_string()
             }
-            NamespaceRejection::Conflict(Some(ConflictOwner::Owner(older_idx))) => {
+            NamespaceRejection::Conflict(ConflictOwner::Owner(older_idx)) => {
                 let older = &owners[older_idx];
                 owner_conflict_reason(
                     candidate.reaches_another_namespace(),
@@ -1370,8 +1555,8 @@ fn run_incremental_admission(
                     &older.describe(),
                 )
             }
-            NamespaceRejection::Conflict(None) => {
-                "its routes conflict with older routes in that namespace".to_string()
+            NamespaceRejection::CombinedStreamConflict(port) => {
+                combined_stream_conflict_reason(port, candidate.reaches_another_namespace())
             }
         };
         refusals.push(invalid_resource(
@@ -1407,8 +1592,11 @@ fn run_incremental_admission(
             "incremental route-table admission left validator errors in namespace {namespace:?}: \
              {final_errors:?}"
         );
-        if !final_errors.is_empty() {
-            unresolvable_namespaces.push(namespace.to_string());
+        if let Some(first_error) = final_errors.first() {
+            unresolvable_namespaces.push((
+                namespace.to_string(),
+                UnresolvableReason::AdmittedTableRejected(first_error.clone()),
+            ));
         }
     }
 
@@ -1416,6 +1604,22 @@ fn run_incremental_admission(
         refusals,
         unresolvable_namespaces,
     }
+}
+
+/// The refusal reason when no single admitted resource conflicts with the
+/// candidate, but several of them do together on one stream port. They are
+/// older, unless the candidate ranks last because it serves in another
+/// namespace.
+fn combined_stream_conflict_reason(port: u16, candidate_reaches_another_namespace: bool) -> String {
+    let resources = if candidate_reaches_another_namespace {
+        "resources that rank before it"
+    } else {
+        "older resources"
+    };
+    format!(
+        "its routes conflict on port {port} with the combined stream routes of several \
+         {resources}; no single one of them conflicts with it alone"
+    )
 }
 
 /// Format the refusal reason when `candidate`'s own proxies in `namespace` fail
@@ -1586,8 +1790,16 @@ pub fn compare_route_table_admission_against_naive_for_test(
     RouteTableAdmissionEquivalenceReport {
         incremental_refusals: format_refusals(incremental.refusals),
         naive_refusals: format_refusals(naive.refusals),
-        incremental_unresolvable: incremental.unresolvable_namespaces,
-        naive_unresolvable: naive.unresolvable_namespaces,
+        incremental_unresolvable: incremental
+            .unresolvable_namespaces
+            .into_iter()
+            .map(|(namespace, _)| namespace)
+            .collect(),
+        naive_unresolvable: naive
+            .unresolvable_namespaces
+            .into_iter()
+            .map(|(namespace, _)| namespace)
+            .collect(),
     }
 }
 
@@ -1679,7 +1891,7 @@ fn run_naive_reference_admission(
 
     let mut failing: BTreeMap<&str, NaiveFailingNamespace<'_>> = BTreeMap::new();
     let mut owners: BTreeMap<K8sResourceKey, NaiveOwnedRoutes<'_>> = BTreeMap::new();
-    let mut unresolvable_namespaces: Vec<String> = Vec::new();
+    let mut unresolvable_namespaces: Vec<(String, UnresolvableReason)> = Vec::new();
     let objects_by_key: HashMap<K8sResourceKey, &K8sObject> = objects
         .iter()
         .map(|object| (K8sResourceKey::from_object(object), *object))
@@ -1700,7 +1912,8 @@ fn run_naive_reference_admission(
             }
         }
         if !view_errors(&unowned, &mesh).is_empty() {
-            unresolvable_namespaces.push(namespace.to_string());
+            unresolvable_namespaces
+                .push((namespace.to_string(), UnresolvableReason::UnownedRoutes));
             continue;
         }
         for (object, proxy) in owned {
@@ -1766,7 +1979,6 @@ fn run_naive_reference_admission(
                 admitted_owners
                     .iter()
                     .filter(|older| older.proxies.contains_key(namespace))
-                    .take(MAX_NAMED_CONFLICT_CHECKS)
                     .find_map(|older| {
                         let mut pair = with_unowned.clone();
                         if let Some(older_proxies) = older.proxies.get(namespace) {
@@ -1781,7 +1993,28 @@ fn run_naive_reference_admission(
                         })
                     })
                     .unwrap_or_else(|| {
-                        "its routes conflict with older routes in that namespace".to_string()
+                        let ports: BTreeSet<u16> =
+                            own.iter().filter_map(|proxy| proxy.listen_port).collect();
+                        let older = admitted.get(namespace).map(Vec::as_slice);
+                        ports
+                            .into_iter()
+                            .find(|port| {
+                                let on_port: Vec<&Proxy> = older
+                                    .unwrap_or_default()
+                                    .iter()
+                                    .chain(own)
+                                    .copied()
+                                    .filter(|proxy| proxy.listen_port == Some(*port))
+                                    .collect();
+                                !view_errors(&on_port, &view.mesh).is_empty()
+                            })
+                            .map(|port| {
+                                combined_stream_conflict_reason(
+                                    port,
+                                    candidate.reaches_another_namespace(),
+                                )
+                            })
+                            .unwrap_or_else(|| "no conflict found".to_string())
                     })
             }
         };
