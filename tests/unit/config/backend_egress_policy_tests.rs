@@ -3,7 +3,10 @@
 //! `FERRUM_BACKEND_ALLOW_CIDRS` / `FERRUM_BACKEND_DENY_CIDRS` and the
 //! dangerous-range baseline.
 
-use ferrum_edge::config::{BackendAllowIps, BackendEgressPolicy, is_always_blocked_range};
+use ferrum_edge::config::{
+    BackendAllowIps, BackendEgressPolicy, is_always_blocked_range, is_cloud_metadata_host,
+    is_private_ip,
+};
 use std::net::IpAddr;
 
 fn ip(s: &str) -> IpAddr {
@@ -53,6 +56,42 @@ fn default_blocks_cloud_metadata_and_link_local() {
     assert!(!p.is_allowed(&ip("64:ff9b:1:a9fe:a9fe::"))); // 169.254.169.254
     assert!(!p.is_allowed(&ip("64:ff9b:1:6464:64c8::"))); // 100.100.100.200 (Alibaba)
     assert!(p.is_allowed(&ip("64:ff9b:1:808:808::"))); // 8.8.8.8 (public) stays allowed
+}
+
+#[test]
+fn default_blocks_each_metadata_host_outside_link_local_exactly() {
+    let default = default_policy();
+    let public = BackendEgressPolicy::from_env(BackendAllowIps::Public, "", "", false)
+        .expect("valid public policy");
+    for (host, neighbour) in [
+        ("fd00:ec2::254", "fd00:ec2::253"),
+        ("fd00:ec2::23", "fd00:ec2::24"),
+        ("fd20:ce::254", "fd20:ce::253"),
+        ("fd00:c1::a9fe:a9fe", "fd00:c1::a9fe:a9fd"),
+        ("fd00:42::42", "fd00:42::43"),
+        ("fd00:a9fe:a9fe::1", "fd00:a9fe:a9fe::2"),
+        ("100.100.100.200", "100.100.100.199"),
+        ("168.63.129.16", "168.63.129.17"),
+    ] {
+        assert!(is_cloud_metadata_host(&ip(host)), "{host}");
+        assert!(is_always_blocked_range(&ip(host)), "{host}");
+        assert!(!default.is_allowed(&ip(host)), "{host}");
+        assert!(
+            is_private_ip(&ip(host)),
+            "the baseline stays inside the private set: {host}"
+        );
+        assert!(!public.is_allowed(&ip(host)), "public mode: {host}");
+        assert!(default.is_allowed(&ip(neighbour)), "{neighbour}");
+
+        // The narrow escape hatch still works.
+        let allowed = BackendEgressPolicy::from_env(BackendAllowIps::Both, host, "", true)
+            .expect("valid allow list");
+        assert!(allowed.is_allowed(&ip(host)), "{host}");
+    }
+    // An encoded IPv4 host is the same host.
+    for encoded in ["::ffff:168.63.129.16", "64:ff9b::a83f:8110"] {
+        assert!(!default.is_allowed(&ip(encoded)), "{encoded}");
+    }
 }
 
 #[test]

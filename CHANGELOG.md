@@ -859,6 +859,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before removing Ferrum from a node, un-mesh its workloads while the
   node-agent runs; see `docs/upgrade_guide.md`.
 
+- **Access records over the size limit are shortened instead of dropped.** A
+  served request whose path, `User-Agent` or metadata made its record larger
+  than `FERRUM_LOG_MAX_RECORD_BYTES` (`stdout_logging`) or `max_entry_bytes`
+  (`http_logging`, `tcp_logging`, `udp_logging`, `ws_logging`,
+  `kafka_logging`, `loki_logging`) left no log line. The record is now written
+  with long strings cut and, if needed, metadata entries left out; identity,
+  route, status and timing are kept, and the new `truncated_fields` list names
+  the fields that were cut. `udp_logging` applies the same to a record longer
+  than one datagram of its transport, and `kafka_logging` cuts a partition key
+  over a quarter of `max_entry_bytes`. Records within the limit are unchanged.
 - **The logged gRPC-Web status is the one the client receives (#7811).** The
   gRPC-Web translation recorded the first backend `grpc-status` value that
   parsed after trimming, while the trailer frame forwards only values that pass
@@ -956,6 +966,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `PUT /api-specs/{id}`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
+- **The default egress baseline covers the metadata hosts of more clouds.**
+  Outside link-local it listed only the AWS IPv6 and Alibaba Cloud hosts. It now
+  also refuses `fd20:ce::254` (Google Cloud), `fd00:c1::a9fe:a9fe` (Oracle
+  Cloud), `fd00:42::42` (Scaleway), `fd00:a9fe:a9fe::1` (Akamai), `fd00:ec2::23`
+  (EKS Pod Identity Agent) and `168.63.129.16` (Azure WireServer). The
+  Kubernetes endpoint checks use the same list, and the WAF rules
+  `FE-SSRF-001` and `FE-SSRF-001-Q` name the same hosts. See the upgrade guide.
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
   `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
@@ -1003,6 +1020,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   say `bytes (UTF-8)` and the size-limit tables say "UTF-8 bytes"; credential
   values keep their character limits. No limit changed.
 
+- **API spec import: a server URL is bounded after its variables are
+  substituted.** `x-ferrum-validate` and `x-ferrum-mcp` replaced each
+  `{variable}` of a server URL with its default without a length limit. A server
+  URL (or Swagger `basePath`) over 2,048 bytes, before or after substitution, is
+  now refused with `400 MalformedExtension`, and all server URLs of a document
+  count against the expansion limit `$ref` resolution uses. Import errors quote
+  at most 256 bytes of a document location.
 - **Mesh config re-applies no longer warn about Ferrum-generated proxies
   (#7770).** The generated plaintext mesh proxies (`__mesh-inbound-…`,
   `__mesh-outbound-…`, east-west passthrough and the HBONE/TCP/UDP relays) set
@@ -1163,6 +1187,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   budget). Only a request racing that close gets the `421`. No request is
   admitted under the old class after the retirement; only the documented
   client outcome changed.
+
+- **A request has one `Content-Type` and one `Content-Encoding` spelling, for
+  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
+  read `content_encoding` and `Content-Encoding` as the same field, while the
+  gateway reads only the hyphenated name. Every frontend now removes the
+  underscore spellings of these two fields before the first plugin runs, so the
+  gateway and the backend describe the request body by the same fields. The
+  hyphenated fields and every other header with an underscore are forwarded
+  unchanged. See the
+  [upgrade guide](docs/upgrade_guide.md#underscore-spellings-of-content-type-and-content-encoding-are-no-longer-forwarded).
+- **The HTTP/1.1 and HTTP/2 early-data gate reads every form of `Early-Data`.**
+  With `FERRUM_TLS_EARLY_DATA_METHODS` set, only a first field line of exactly
+  `1` was recognized. The field now marks a request as early data whatever its
+  value or spelling and however often it is repeated, as RFC 8470 section 5.1
+  asks, and an admitted request reaches the backend with exactly one
+  `Early-Data: 1`. A `Connection` header can no longer remove the field. See the
+  [upgrade guide](docs/upgrade_guide.md#any-early-data-field-marks-an-http11-or-http2-request-as-early-data).
 
 - **Security: `ai_tool_governor` no longer forwards a binary Bedrock event
   stream in enforce mode.** With `streaming_response_tool_calls` enabled, a 2xx
@@ -1492,6 +1533,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   router's `x-path-param-*` captures and consumer assertions reached the
   backend. They are now ignored with the same folded (`_` = `-`,
   case-insensitive) ownership rules `request_transformer` applies to its rules.
+- **Listeners that verify client certificates no longer resume TLS sessions.** A
+  resumed session restores the client certificate without running the
+  certificate checks, so they now run on every new connection and a client
+  whose certificate has expired is refused when it reconnects. This already
+  applied to listeners with a CRL, frontend live reload or a SPIFFE verifier; it
+  now also covers frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3, admin
+  HTTPS, control-plane gRPC and mesh inbound with an operator CA in their
+  default configuration. Each new mTLS connection is a full handshake.
+  Listeners without client certificates keep resuming. See the
+  [upgrade guide](docs/upgrade_guide.md#mtls-listeners-do-a-full-handshake-on-every-connection).
 - Kubernetes mesh: a VirtualService `http[]` route that names a
   DestinationRule subset (`route[].destination.subset`) is now reported in
   `status.ferrum.translation.deferred_fields` and logged at translation.
