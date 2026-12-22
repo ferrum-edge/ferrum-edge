@@ -64,7 +64,9 @@ use super::{
 };
 use crate::identity::SvidBundle;
 use crate::identity::spiffe::TrustDomain;
-use crate::identity::workload_api::client::{JwtBundleSet, WorkloadApiClient};
+use crate::identity::workload_api::client::{
+    JwtBundleSet, WorkloadApiClient, WorkloadApiClientError, WorkloadApiTimings,
+};
 use crate::identity::workload_api::fetch_loop::{
     FetchLoopConfig, FetchLoopMetricsSource, SvidFetchHandle, spawn_fetch_loop_with_handle,
 };
@@ -132,6 +134,7 @@ impl SpireAgentCa {
                 reconnect_backoff: RECONNECT_BACKOFF_INITIAL,
                 max_reconnect_backoff: RECONNECT_BACKOFF_MAX,
                 metrics_source: FetchLoopMetricsSource::SpireAgent,
+                timings: WorkloadApiTimings::production(),
             },
             svid.clone(),
         );
@@ -412,6 +415,15 @@ async fn jwt_bundle_stream_loop(socket_path: String, jwt_bundles: Arc<ArcSwap<Jw
                             }
                         }
                     }
+                }
+                Err(e @ WorkloadApiClientError::AnswerTimeout { .. }) => {
+                    // Unlike a refusal, silence is never a normal answer.
+                    warn!(
+                        socket = %socket_path,
+                        error = %e,
+                        "SPIRE agent CA: JWT bundle stream got no answer; retaining the last \
+                         published JWT authorities"
+                    );
                 }
                 Err(e) => {
                     debug!(

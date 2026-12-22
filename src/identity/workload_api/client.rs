@@ -10,10 +10,16 @@
 //!   returning fresh [`SvidBundle`] values through a capacity-one /
 //!   latest-wins relay (slow consumers coalesce to newest state) plus a
 //!   oneshot that fires when the first bundle is ready.
+//!
+//! An agent that accepts the connection and then says nothing must not hold a
+//! caller forever: a Unix socket accepts connections even while the process
+//! behind it is frozen. [`WorkloadApiTimings`] bounds the wait for the first
+//! message, and HTTP/2 keepalive notices an agent that stops answering later.
 
 #[cfg(unix)]
 use hyper_util::rt::TokioIo;
-#[cfg(unix)]
+use std::future::Future;
+use std::pin::Pin;
 use std::time::Duration;
 #[cfg(unix)]
 use tokio::net::UnixStream;
@@ -46,6 +52,84 @@ use std::collections::BTreeMap;
 const WORKLOAD_METADATA_KEY: &str = "workload.spiffe.io";
 const WORKLOAD_METADATA_VAL: &str = "true";
 
+/// Bound on the first message of a streaming Workload API RPC, counted from the
+/// call.
+///
+/// A healthy agent can need a while: SPIRE attests the caller first (the
+/// Kubernetes attestor polls the kubelet for up to 30s by default) and then
+/// waits until its cache holds an SVID for it. The value leaves room for both
+/// and matches the first-frame bound of the mesh configuration streams.
+pub const WORKLOAD_API_ANSWER_TIMEOUT_SECS: u64 = 60;
+
+/// HTTP/2 PING interval while a Workload API stream is open.
+///
+/// SPIRE serves this API with grpc-go's default keepalive enforcement, which
+/// closes a connection that pings more often than every 5 minutes with
+/// `too_many_pings`. The value stays above that minimum with a margin.
+pub const WORKLOAD_API_HTTP2_KEEPALIVE_INTERVAL_SECS: u64 = 330;
+
+/// HTTP/2 PING ack deadline. A missed ack fails the stream, and the caller
+/// reconnects.
+pub const WORKLOAD_API_HTTP2_KEEPALIVE_TIMEOUT_SECS: u64 = 20;
+
+/// Timing policy of one Workload API connection.
+///
+/// Production always uses [`WorkloadApiTimings::production`]. The value is
+/// ordinary call state with no environment override; tests pass short limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WorkloadApiTimings {
+    /// See [`WORKLOAD_API_ANSWER_TIMEOUT_SECS`].
+    pub answer: Duration,
+    /// See [`WORKLOAD_API_HTTP2_KEEPALIVE_INTERVAL_SECS`].
+    pub keepalive_interval: Duration,
+    /// See [`WORKLOAD_API_HTTP2_KEEPALIVE_TIMEOUT_SECS`].
+    pub keepalive_timeout: Duration,
+}
+
+impl WorkloadApiTimings {
+    /// The shipped production policy.
+    pub const fn production() -> Self {
+        Self {
+            answer: Duration::from_secs(WORKLOAD_API_ANSWER_TIMEOUT_SECS),
+            keepalive_interval: Duration::from_secs(WORKLOAD_API_HTTP2_KEEPALIVE_INTERVAL_SECS),
+            keepalive_timeout: Duration::from_secs(WORKLOAD_API_HTTP2_KEEPALIVE_TIMEOUT_SECS),
+        }
+    }
+}
+
+type InboundStream<T> = Pin<Box<dyn Stream<Item = Result<T, tonic::Status>> + Send>>;
+
+/// Open a streaming RPC and wait for its first message, at most `limit` in all.
+///
+/// Waiting for the response headers alone would not be enough: an agent can
+/// send them and then stay silent. The first item, whatever it is, is handed on
+/// unchanged at the head of the returned stream. Dropping the future on a
+/// timeout cancels the RPC.
+async fn open_answered_stream<T, F>(
+    rpc: &'static str,
+    limit: Duration,
+    open: F,
+) -> Result<InboundStream<T>, WorkloadApiClientError>
+where
+    T: Send + 'static,
+    F: Future<Output = Result<tonic::Response<tonic::Streaming<T>>, tonic::Status>>,
+{
+    let answered = async {
+        let mut inbound = open
+            .await
+            .map_err(|e| WorkloadApiClientError::Rpc(e.to_string()))?
+            .into_inner()
+            .fuse();
+        let first = inbound.next().await;
+        let stream: InboundStream<T> = Box::pin(tokio_stream::iter(first).chain(inbound));
+        Ok::<_, WorkloadApiClientError>(stream)
+    };
+    match tokio::time::timeout(limit, answered).await {
+        Ok(result) => result,
+        Err(_) => Err(WorkloadApiClientError::AnswerTimeout { rpc, limit }),
+    }
+}
+
 /// Wrap a payload into a `tonic::Request` carrying the SPIFFE Workload API
 /// security metadata. Use this for every Workload API RPC.
 fn workload_request<T>(payload: T) -> Request<T> {
@@ -61,6 +145,7 @@ fn workload_request<T>(payload: T) -> Request<T> {
 pub struct WorkloadApiClient {
     inner: SpiffeWorkloadApiClient<Channel>,
     socket_path: String,
+    answer_timeout: Duration,
 }
 
 impl WorkloadApiClient {
@@ -75,8 +160,16 @@ impl WorkloadApiClient {
     /// expected `Read + Write` shape. The base URI is a dummy — it's only
     /// used as the HTTP/2 `:authority`; the actual transport is the UDS
     /// the connector returns.
-    #[cfg(unix)]
     pub async fn connect(socket_path: impl Into<String>) -> Result<Self, WorkloadApiClientError> {
+        Self::connect_with_timings(socket_path, WorkloadApiTimings::production()).await
+    }
+
+    /// [`Self::connect`] with an explicit timing policy.
+    #[cfg(unix)]
+    pub async fn connect_with_timings(
+        socket_path: impl Into<String>,
+        timings: WorkloadApiTimings,
+    ) -> Result<Self, WorkloadApiClientError> {
         let socket_path = socket_path.into();
         let socket_for_connector = socket_path.clone();
 
@@ -84,7 +177,11 @@ impl WorkloadApiClient {
             .map_err(|e| {
                 WorkloadApiClientError::Config(format!("workload API endpoint init: {e}"))
             })?
-            .connect_timeout(Duration::from_secs(5));
+            .connect_timeout(Duration::from_secs(5))
+            // Pings are sent only while a stream is open (tonic's default):
+            // grpc-go counts pings on a connection without one as abuse.
+            .http2_keep_alive_interval(timings.keepalive_interval)
+            .keep_alive_timeout(timings.keepalive_timeout);
 
         let channel = endpoint
             .connect_with_connector(service_fn(move |_: tonic::transport::Uri| {
@@ -99,11 +196,18 @@ impl WorkloadApiClient {
 
         let inner = SpiffeWorkloadApiClient::new(channel);
         info!(socket = %socket_path, "connected to SPIFFE Workload API agent");
-        Ok(Self { inner, socket_path })
+        Ok(Self {
+            inner,
+            socket_path,
+            answer_timeout: timings.answer,
+        })
     }
 
     #[cfg(not(unix))]
-    pub async fn connect(socket_path: impl Into<String>) -> Result<Self, WorkloadApiClientError> {
+    pub async fn connect_with_timings(
+        socket_path: impl Into<String>,
+        _timings: WorkloadApiTimings,
+    ) -> Result<Self, WorkloadApiClientError> {
         let socket_path = socket_path.into();
         Err(WorkloadApiClientError::Config(format!(
             "SPIFFE Workload API Unix-socket transport is only supported on Unix platforms (requested {socket_path})"
@@ -123,6 +227,10 @@ impl WorkloadApiClient {
     /// that need to "wait for an SVID to be ready" before proceeding. Slow
     /// consumers coalesce to the newest decoded bundle; superseded
     /// private-key-bearing payloads are dropped without FIFO retention.
+    ///
+    /// Returns once the agent has sent its first message, or with
+    /// [`WorkloadApiClientError::AnswerTimeout`] when it does not do so within
+    /// [`WorkloadApiTimings::answer`].
     pub async fn fetch_x509_svid_stream(
         &mut self,
         expected_spiffe_id: Option<SpiffeId>,
@@ -133,15 +241,14 @@ impl WorkloadApiClient {
         ),
         WorkloadApiClientError,
     > {
-        let response = self
-            .inner
-            .fetch_x509svid(workload_request(X509svidRequest {}))
-            .await
-            .map_err(|e| WorkloadApiClientError::Rpc(e.to_string()))?;
-        Ok(Self::relay_x509_svid_stream(
-            response.into_inner(),
-            expected_spiffe_id,
-        ))
+        let inbound = open_answered_stream(
+            "FetchX509SVID",
+            self.answer_timeout,
+            self.inner
+                .fetch_x509svid(workload_request(X509svidRequest {})),
+        )
+        .await?;
+        Ok(Self::relay_x509_svid_stream(inbound, expected_spiffe_id))
     }
 
     /// Decode an inbound `FetchX509SVID` response stream into coalesced
@@ -233,18 +340,23 @@ impl WorkloadApiClient {
     /// subsystem speaks (issue #3617). It carries no private key and mints
     /// nothing. The active mesh SPIRE identity path currently starts only the
     /// X.509 fetch loop; it does not call this helper.
+    ///
+    /// The first message is bounded exactly as in
+    /// [`Self::fetch_x509_svid_stream`].
     pub async fn fetch_jwt_bundles_stream(
         &mut self,
     ) -> Result<
         impl Stream<Item = Result<JwtBundleSet, WorkloadApiClientError>> + Send + 'static,
         WorkloadApiClientError,
     > {
-        let response = self
-            .inner
-            .fetch_jwt_bundles(workload_request(JwtBundlesRequest {}))
-            .await
-            .map_err(|e| WorkloadApiClientError::Rpc(e.to_string()))?;
-        Ok(Self::relay_jwt_bundles_stream(response.into_inner()))
+        let inbound = open_answered_stream(
+            "FetchJWTBundles",
+            self.answer_timeout,
+            self.inner
+                .fetch_jwt_bundles(workload_request(JwtBundlesRequest {})),
+        )
+        .await?;
+        Ok(Self::relay_jwt_bundles_stream(inbound))
     }
 
     /// Decode an inbound `FetchJWTBundles` response stream into coalesced
@@ -712,6 +824,9 @@ pub enum WorkloadApiClientError {
     Transport(String),
     #[error("Workload API RPC error: {0}")]
     Rpc(String),
+    /// The agent accepted the call and sent no message in time.
+    #[error("Workload API agent did not answer {rpc} within {limit:?}")]
+    AnswerTimeout { rpc: &'static str, limit: Duration },
 }
 
 #[cfg(test)]

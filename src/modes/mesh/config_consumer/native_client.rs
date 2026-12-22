@@ -14,8 +14,9 @@ use super::native_tls::{
 };
 use super::stream_lifecycle::{
     MeshConfigStreamCredential, MeshStreamAttachment, MeshStreamAttempt, MeshStreamAttemptProgress,
-    MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
-    configure_mesh_config_stream_endpoint, reconnect_backoff_after_attempt,
+    MeshStreamConnectError, MeshStreamRetirement, MeshStreamTimings, MeshStreamTracker,
+    configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
+    reconnect_backoff_after_attempt,
 };
 use super::update_validation::{
     MeshUpdateConsumer, MeshUpdateExpectation, MeshUpdateRejection, validate_mesh_config_update,
@@ -505,6 +506,9 @@ pub async fn start_native_mesh_client_with_shutdown(
 fn connection_error_diagnostic(error: &anyhow::Error, attempt: MeshStreamAttempt) -> &'static str {
     // Local refusals have a closed reason enum. Provider and peer errors can
     // carry arbitrary text; the existing attempt classification is safe.
+    if let Some(MeshStreamConnectError::TimedOut(_)) = error.downcast_ref() {
+        return "connect_timeout";
+    }
     error
         .downcast_ref::<MeshApplyError>()
         .map(MeshApplyError::reason_label)
@@ -546,7 +550,7 @@ async fn connect_mesh_subscribe(
         tls_observer = observer;
     }
 
-    let channel = match endpoint.connect().await {
+    let channel = match connect_mesh_config_stream(&endpoint, config.timings).await {
         Ok(channel) => channel,
         Err(error) => {
             return Err(annotate_connect_error(error, tls_observer.as_deref()));

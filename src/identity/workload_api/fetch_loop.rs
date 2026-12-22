@@ -17,7 +17,7 @@ use tokio::time::sleep;
 use tokio_stream::StreamExt;
 use tracing::{debug, error, info, warn};
 
-use super::client::WorkloadApiClient;
+use super::client::{WorkloadApiClient, WorkloadApiTimings};
 use crate::identity::{SpiffeId, SvidBundle};
 
 /// Returns whether the installer already published the backend SVID rotation.
@@ -200,6 +200,8 @@ pub struct FetchLoopConfig {
     pub max_reconnect_backoff: Duration,
     /// Bounded source label and optional CA-health identity for telemetry.
     pub metrics_source: FetchLoopMetricsSource,
+    /// Answer bound and keepalive of each connection to the agent.
+    pub timings: WorkloadApiTimings,
 }
 
 impl Default for FetchLoopConfig {
@@ -210,6 +212,7 @@ impl Default for FetchLoopConfig {
             reconnect_backoff: Duration::from_secs(1),
             max_reconnect_backoff: Duration::from_secs(30),
             metrics_source: FetchLoopMetricsSource::default(),
+            timings: WorkloadApiTimings::production(),
         }
     }
 }
@@ -238,7 +241,7 @@ async fn fetch_loop_main(config: FetchLoopConfig, handle: SvidFetchHandle) {
     // its first SVID and before any successful sample has existed.
     config.metrics_source.set_ca_health(false);
     loop {
-        match WorkloadApiClient::connect(&config.socket_path).await {
+        match WorkloadApiClient::connect_with_timings(&config.socket_path, config.timings).await {
             Ok(mut client) => match client
                 .fetch_x509_svid_stream(config.expected_spiffe_id.clone())
                 .await

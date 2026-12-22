@@ -1830,6 +1830,7 @@ mod tls_lifecycle {
     // for TLS they do not exercise.
     use super::stream_lifecycle::{EndpointBehaviour, LifecycleHarness, serve};
 
+    use crate::scaffolding::backends::{ScriptedTcpBackend, TcpStep};
     use ferrum_edge::config::env_config::EnvConfig;
     use ferrum_edge::grpc::dp_client::{DpGrpcTlsConfig, DpGrpcTlsReload};
     use ferrum_edge::modes::mesh::config_consumer::stock_xds_credential::{
@@ -2945,6 +2946,58 @@ mod tls_lifecycle {
 
         harness.shutdown_and_join().await;
         primary.shutdown().await;
+        fallback.shutdown().await;
+    }
+
+    /// A primary that accepts TCP and never answers the TLS ClientHello is
+    /// bounded as a whole and failed over. The 5s TCP connect timeout this
+    /// harness configures does not cover the handshake.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_stalled_tls_handshake_is_failed_over() {
+        let material = issue_material(&["localhost"], false);
+        let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .expect("bind silent ADS listener");
+        let silent = ScriptedTcpBackend::builder(listener)
+            .step(TcpStep::Sleep(Duration::from_secs(300)))
+            .spawn()
+            .expect("start silent ADS peer");
+        let fallback = serve_tls(TlsBehaviour::Converged, &material, false).await;
+
+        let harness = TlsHarness::start(TlsClientSpec {
+            urls: vec![
+                format!("https://127.0.0.1:{}", silent.port),
+                fallback.url.clone(),
+            ],
+            token_path: None,
+            policy: fast_policy(Duration::from_secs(3600)),
+            tls_config: Some(dp_tls(&material, false)),
+            tls_reload: None,
+            timings: MeshStreamTimings {
+                connect: Duration::from_secs(1),
+                ..MeshStreamTimings::production()
+            },
+            watch_credential: false,
+        })
+        .await;
+
+        harness
+            .wait_for_services(2, "the fallback after a stalled handshake")
+            .await;
+        assert!(
+            silent.accepted_connections() >= 1,
+            "the silent primary must have been dialed first"
+        );
+        assert_eq!(
+            harness.status_field(|status| status.last_attempt_outcome),
+            Some("transport_failure")
+        );
+        assert_eq!(
+            harness.status_field(|status| status.fallback_active),
+            Some(true)
+        );
+
+        harness.shutdown_and_join().await;
         fallback.shutdown().await;
     }
 

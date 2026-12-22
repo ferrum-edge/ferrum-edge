@@ -1164,8 +1164,16 @@ impl MeshRuntimeConfig {
             primary_retry_secs: self.xds_primary_retry_secs,
             connect_timeout_seconds: self.xds_connect_timeout_seconds,
             limits: self.stock_xds_limits,
-            timings: MeshStreamTimings::production(),
+            timings: self.xds_stream_timings(),
         }
+    }
+
+    /// Stream timing policy of the two ADS consumers. The bound on the whole
+    /// connection follows `FERRUM_MESH_XDS_CONNECT_TIMEOUT_SECONDS`, so a larger
+    /// TCP limit is never cut short by it.
+    fn xds_stream_timings(&self) -> MeshStreamTimings {
+        MeshStreamTimings::production()
+            .with_tcp_connect_timeout_secs(self.xds_connect_timeout_seconds)
     }
 
     fn xds_client_config(&self) -> XdsClientConfig {
@@ -23221,6 +23229,7 @@ pub async fn run(
             );
         } else {
             let xds_config = runtime.xds_client_config();
+            let xds_timings = runtime.xds_stream_timings();
             let state = mesh_state.clone();
             let shutdown_rx = shutdown_tx.subscribe();
             let handle = tokio::spawn(config_consumer::xds_client::start_xds_client_with_shutdown(
@@ -23230,7 +23239,7 @@ pub async fn run(
                 shutdown_rx,
                 grpc_tls.clone(),
                 grpc_tls_reload,
-                MeshStreamTimings::production(),
+                xds_timings,
             ));
             background_handles.push(handle);
             info!(
@@ -31621,6 +31630,11 @@ mod tests {
                 assert_eq!(xds_config.stream_channel_capacity, 64);
                 assert_eq!(xds_config.primary_retry_secs, 300);
                 assert_eq!(xds_config.connect_timeout_seconds, 17);
+                // The whole connection gets the TCP limit plus the handshakes.
+                assert_eq!(
+                    runtime.xds_stream_timings().connect,
+                    std::time::Duration::from_secs(27)
+                );
                 assert_eq!(
                     xds_config.labels.get("app").map(String::as_str),
                     Some("api")

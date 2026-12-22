@@ -109,7 +109,8 @@ use super::stock_xds_transport::{
 };
 use super::stream_lifecycle::{
     MeshStreamAttachment, MeshStreamAttempt, MeshStreamRetirement, MeshStreamTimings,
-    MeshStreamTracker, configure_mesh_config_stream_endpoint, reconnect_backoff_after_attempt,
+    MeshStreamTracker, configure_mesh_config_stream_endpoint, connect_mesh_config_stream,
+    reconnect_backoff_after_attempt,
 };
 use crate::grpc::dp_client::{DpGrpcTlsConfig, DpGrpcTlsReload};
 use crate::modes::mesh::config::MeshConfig;
@@ -163,8 +164,9 @@ pub struct StockXdsClientConfig {
     pub allow_loopback_plaintext: bool,
     pub stream_channel_capacity: usize,
     pub primary_retry_secs: u64,
-    /// Client connection timeout. `0` disables tonic's explicit connect timeout.
-    /// Transport keepalive is applied regardless — it is what bounds an already
+    /// TCP connect timeout. `0` disables tonic's explicit connect timeout. The
+    /// connection as a whole is bounded by [`MeshStreamTimings::connect`], and
+    /// transport keepalive is applied regardless — it is what bounds an already
     /// established stream.
     pub connect_timeout_seconds: u64,
     pub limits: StockXdsLimits,
@@ -1234,24 +1236,24 @@ async fn connect_stock_ads(
         config.credential.is_configured(),
     );
 
-    let channel = match endpoint.connect().await {
+    let channel = match connect_mesh_config_stream(&endpoint, config.timings).await {
         Ok(channel) => channel,
         // The tonic transport error can render the configured URI/host, so the
         // attempt is reported by index and closed-set reason only.
-        Err(_) => {
+        Err(error) => {
             return StockAttemptOutcome::failed(
                 MeshStreamAttempt::TransportFailure {
                     delivered_usable_state: false,
                     after_established: false,
                 },
-                "connect_failed",
+                error.reason_label(),
             );
         }
     };
 
     // Re-prove the credential is STILL the current observation, and still
     // inside its absolute deadline, before the streaming RPC is opened. Dialing
-    // is unbounded in principle (DNS, TCP, TLS handshake), so a rotation or an
+    // can take seconds (DNS, TCP, TLS handshake), so a rotation or an
     // invalidation that landed during the dial must not be able to ride into
     // the new stream.
     if credential

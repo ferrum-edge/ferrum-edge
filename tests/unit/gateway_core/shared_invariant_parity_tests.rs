@@ -5428,6 +5428,35 @@ fn spire_agent_ca_x509_stream_is_the_shared_workload_api_fetch_loop() {
     assert!(main.contains("if !failure_recorded {"));
 }
 
+/// All three mesh configuration clients dial through the one helper that bounds
+/// the connection as a whole. A bare `endpoint.connect()` is bounded for TCP
+/// only: a peer that accepts and then stalls the TLS handshake would hold the
+/// client forever. The bound equals the DP ConfigSync client's.
+#[test]
+fn mesh_config_clients_dial_through_the_bounded_connect_helper() {
+    for client in ["native_client", "xds_client", "stock_xds_client"] {
+        let path = format!("src/modes/mesh/config_consumer/{client}.rs");
+        let production = without_cfg_test_items(&source(&path));
+        assert!(
+            production.contains("connect_mesh_config_stream(&endpoint,"),
+            "{path} must dial through connect_mesh_config_stream"
+        );
+        let compact: String = production.split_whitespace().collect();
+        assert!(
+            !compact.contains("endpoint.connect()"),
+            "{path} must not dial without the whole-connection bound"
+        );
+    }
+    let policy = source("src/modes/mesh/config_consumer/stream_lifecycle.rs");
+    assert!(policy.contains("tokio::time::timeout(timings.connect, endpoint.connect())"));
+    assert!(policy.contains("pub const MESH_CONFIG_STREAM_CONNECT_TIMEOUT_SECS: u64 = 20;"));
+    assert!(
+        source("src/grpc/dp_client.rs").contains(
+            "const CONFIGSYNC_CONNECT_ATTEMPT_TIMEOUT: Duration = Duration::from_secs(20);"
+        )
+    );
+}
+
 /// Remote control-plane URLs are logged in the same structural
 /// `scheme://host[:port]/redacted` form as notification and observability
 /// endpoints: no userinfo, path, query, or fragment survives.
