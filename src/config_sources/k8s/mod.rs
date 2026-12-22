@@ -2816,6 +2816,9 @@ where
         return Err(first);
     }
 
+    // Every ServiceEntry is translated: list them in precedence order.
+    istio::order_service_entries_by_age(&mut acc, &included_objects);
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from
@@ -2823,6 +2826,10 @@ where
     // (`acc.mesh.workloads`); when pod discovery is off it still selects from
     // `WorkloadEntry`s.
     core::resolve_service_entry_workload_selectors(&mut acc);
+
+    // Every Service is collected: settle which two-label ServiceEntry hosts
+    // are Service names.
+    core::qualify_foreign_service_hosts(&mut acc);
 
     if acc.options.pod_discovery_enabled {
         core::finalize(&mut acc)?;

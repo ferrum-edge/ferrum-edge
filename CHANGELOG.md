@@ -1655,6 +1655,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway has no opaque SNI passthrough on `HTTPS` or `TLS` ports, so a
   workload that originates its own TLS is not relayed through it, as before.
 
+- **The mesh DNS proxy answers a Service's name only from the Service's own
+  namespace.** A ServiceEntry host such as `payments.bank.svc.cluster.local`
+  was added to the answers wherever the entry was visible, whatever namespace
+  declared it. It is now used only from a ServiceEntry in `bank` or in the mesh
+  root namespace, and otherwise the query goes to the upstream resolver. The
+  same holds for pod names, `clusterset.local` names, wildcards over them, and
+  the two-label form of an existing Service. An external host declared in
+  several namespaces is answered from one of them (the workload's own, then the
+  mesh root namespace, then the oldest entry) instead of from all of them. The
+  ServiceEntry's status lists hosts the DNS proxy does not answer. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - **The gateway's own `502` / `504` to an HTTP/3 client carry the reject-path
   decorators (#7743, #7857).** A backend dispatch failure answered by the
   gateway (backend refused, backend read timeout, backend closed the

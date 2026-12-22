@@ -1177,6 +1177,28 @@ TCPRoute and listener.
 
 **Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
 
+### Mesh DNS answers a Service's name only from its own namespace
+
+With `FERRUM_MESH_DNS_PROXY_ENABLED=true`, a ServiceEntry host that is a name in
+the cluster domain is answered only when the ServiceEntry is in the namespace
+the name belongs to, or in the mesh root namespace. `payments.bank.svc.cluster.local`
+declared in another namespace is left to the upstream resolver, which answers
+the real Service. This covers Service and pod names, `clusterset.local` names,
+wildcards over them, and `payments.bank` when that Service exists. A wildcard
+over a single label (`*.internal`) declared outside the namespace of that name
+answers only for workloads in the ServiceEntry's own namespace.
+
+An external host declared in several namespaces used to be answered with the
+endpoints of all of them. It is now answered from one namespace: the workload's
+own, then the mesh root namespace, then the one with the oldest entry.
+
+**How to check.** Look for `mesh DNS proxy` in
+`status.ferrum.translation.deferred_fields` of your ServiceEntries. The data
+plane also logs a warning that names the ServiceEntry.
+
+**How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
+or in the mesh root namespace when it should answer for the whole mesh.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's
