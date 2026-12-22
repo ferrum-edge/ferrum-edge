@@ -69,6 +69,7 @@ use ldap3::{
     parse_filter,
 };
 use rustls::ClientConfig;
+use rustls::client::danger::ServerCertVerifier;
 #[cfg(test)]
 use rustls::pki_types::CertificateDer;
 use rustls::pki_types::CertificateRevocationListDer;
@@ -87,6 +88,7 @@ use zeroize::Zeroizing;
 
 use crate::consumer_index::ConsumerIndex;
 use crate::dns::{DnsCache, DnsConfig};
+use crate::tls::client_sessions::SessionReuse;
 use crate::tls::source::{CertSource, MaterialKind, load_material_blocking};
 
 use super::utils::PluginHttpClient;
@@ -2966,11 +2968,9 @@ pub(crate) fn build_ldap_tls_config(
     // that go through the global accessor — a `ClientConfig` built
     // without `with_provider()` would also work in production but breaks
     // unit tests that exercise `LdapAuth::new()` before `install_default()`
-    // has run. Always supplying the provider explicitly avoids that ordering
-    // hazard.
-    let provider = Arc::new(crate::fips::base_crypto_provider());
-    let builder = ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
+    // has run. Always supplying the provider explicitly, as
+    // `auxiliary_client_config_builder` does, avoids that ordering hazard.
+    let builder = crate::tls::auxiliary_client_config_builder()
         .map_err(|e| format!("ldap_auth: failed to build rustls client config: {e}"))?;
 
     // An explicit CA remains a configuration requirement when verification is
@@ -2982,10 +2982,7 @@ pub(crate) fn build_ldap_tls_config(
 
     let config = if no_verify {
         warn!("ldap_auth: TLS certificate verification DISABLED (FERRUM_TLS_NO_VERIFY=true)");
-        builder
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(crate::tls::NoVerifier))
-            .with_no_client_auth()
+        builder.without_server_verification().with_no_client_auth()
     } else {
         // Build a WebPki verifier from the (CA-exclusive) trust store and apply
         // the gateway's parsed CRL list so revoked LDAP server certificates are
@@ -3000,30 +2997,25 @@ pub(crate) fn build_ldap_tls_config(
         });
         // With a live source the verifier follows CRL generations after a
         // backend TLS reload (#6651) instead of freezing the snapshot list.
-        match live_source {
-            Some(client) => {
-                let verifier = client
+        //
+        // The config is reused across LDAP reconnects: enforced CRLs disable
+        // resumption, which would skip the CRL expiration check.
+        let (verifier, reuse): (Arc<dyn ServerCertVerifier>, _) = match live_source {
+            Some(client) => (
+                client
                     .crl_server_verifier(root_store)
-                    .map_err(|_| "ldap_auth: failed to build TLS verifier".to_string())?;
-                let mut config = builder
-                    .dangerous()
-                    .with_custom_certificate_verifier(verifier)
-                    .with_no_client_auth();
-                if client.enforces_gateway_crls() {
-                    config.resumption = rustls::client::Resumption::disabled();
-                }
-                config
-            }
-            None => {
-                let verifier = crate::tls::build_server_verifier_with_crls(root_store, crls)
-                    .map_err(|_| "ldap_auth: failed to build TLS verifier".to_string())?;
-                let mut config = builder.with_webpki_verifier(verifier).with_no_client_auth();
-                // The config is reused across LDAP reconnects; resumption would skip
-                // the CRL expiration check on a resumed handshake.
-                crate::tls::apply_crl_enforced_client_resumption(&mut config, crls);
-                config
-            }
-        }
+                    .map_err(|_| "ldap_auth: failed to build TLS verifier".to_string())?,
+                SessionReuse::for_revocation(client.enforces_gateway_crls()),
+            ),
+            None => (
+                crate::tls::build_server_verifier_with_crls(root_store, crls)
+                    .map_err(|_| "ldap_auth: failed to build TLS verifier".to_string())?,
+                SessionReuse::for_crls(crls),
+            ),
+        };
+        builder
+            .with_server_verifier(verifier, reuse)
+            .with_no_client_auth()
     };
 
     Ok(Arc::new(config))

@@ -13,6 +13,7 @@
 //! | rustls policy construction | [`check_tls_policy`] |
 //! | external secret resolution | [`check_external_secret_sources`] |
 //! | PEM certificate / JWKS key load | [`super::keys`] |
+//! | SQL config-store login | [`super::sql_client_auth`], from [`check_env_config`] |
 //!
 //! Every diagnostic is bounded: it names the setting, states the rule, and — for
 //! collection-valued settings — reports at most [`MAX_REPORTED_VIOLATIONS`]
@@ -416,6 +417,17 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
         }
     }
 
+    // The SQL drivers hash passwords themselves, outside the module, so each
+    // store must be opened with a client certificate and without a password.
+    // This runs for every `FERRUM_DB_TYPE`, not only the two above: the pool
+    // picks its driver from the URL scheme.
+    if let Some(db_type) = env_config.db_type.as_deref() {
+        for (setting, url) in sql_config_store_urls(env_config) {
+            let url = env_config.append_db_tls_params_to_url(url, db_type)?;
+            super::sql_client_auth::check_store_url(&setting, &url, db_type)?;
+        }
+    }
+
     // ── TLS versions ────────────────────────────────────────────────────
     // Ferrum already restricts both bounds to 1.2/1.3, and SP 800-52r2 permits
     // both. Re-assert here so a future widening of the ordinary vocabulary
@@ -564,6 +576,36 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
     Ok(())
 }
 
+/// Every configured config-store URL with the setting it comes from:
+/// `FERRUM_DB_URL`, each `FERRUM_DB_FAILOVER_URLS` entry and
+/// `FERRUM_DB_READ_REPLICA_URL`. Blank values are not configured.
+fn sql_config_store_urls(env_config: &EnvConfig) -> Vec<(String, &str)> {
+    let primary = env_config
+        .db_url
+        .as_deref()
+        .map(|url| ("FERRUM_DB_URL".to_string(), url));
+    let failover = env_config
+        .db_failover_urls
+        .iter()
+        .enumerate()
+        .map(|(index, url)| {
+            (
+                format!("FERRUM_DB_FAILOVER_URLS[#{}]", index + 1),
+                url.as_str(),
+            )
+        });
+    let replica = env_config
+        .db_read_replica_url
+        .as_deref()
+        .map(|url| ("FERRUM_DB_READ_REPLICA_URL".to_string(), url));
+    primary
+        .into_iter()
+        .chain(failover)
+        .chain(replica)
+        .filter(|(_, url)| !url.trim().is_empty())
+        .collect()
+}
+
 /// Refuse SQL config-database URLs that do not demonstrably authenticate the
 /// peer when `FERRUM_DB_TLS_MODE` is unset.
 ///
@@ -571,32 +613,7 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
 /// `FERRUM_DB_READ_REPLICA_URL`. Diagnostics name the env setting and the
 /// offending query-parameter key only — never the URL or its credentials.
 fn refuse_unverified_sql_url_tls(env_config: &EnvConfig, dialect: &str) -> Result<(), String> {
-    let mut checks: Vec<(String, &str)> = Vec::new();
-    if let Some(url) = env_config
-        .db_url
-        .as_deref()
-        .filter(|url| !url.trim().is_empty())
-    {
-        checks.push(("FERRUM_DB_URL".to_string(), url));
-    }
-    for (index, url) in env_config.db_failover_urls.iter().enumerate() {
-        if url.trim().is_empty() {
-            continue;
-        }
-        checks.push((
-            format!("FERRUM_DB_FAILOVER_URLS[#{}]", index + 1),
-            url.as_str(),
-        ));
-    }
-    if let Some(url) = env_config
-        .db_read_replica_url
-        .as_deref()
-        .filter(|url| !url.trim().is_empty())
-    {
-        checks.push(("FERRUM_DB_READ_REPLICA_URL".to_string(), url));
-    }
-
-    for (label, url) in checks {
+    for (label, url) in sql_config_store_urls(env_config) {
         match EnvConfig::sql_url_tls_peer_auth(url, dialect) {
             SqlUrlTlsPeerAuth::Verified => {}
             SqlUrlTlsPeerAuth::Absent { expected_param } => {

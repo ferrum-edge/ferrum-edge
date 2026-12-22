@@ -855,6 +855,10 @@ fn timestamp_only_soap_config() -> serde_json::Value {
 fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
     let mut a2a_deny = minimal_plugin_config("a2a_gateway");
     a2a_deny["policy"] = json!({"methods": {"message/send": {"action": "deny"}}});
+    let mut terminate_function = minimal_plugin_config("serverless_function");
+    terminate_function["mode"] = json!("terminate");
+    let mut lenient_function = minimal_plugin_config("serverless_function");
+    lenient_function["on_error"] = json!("continue");
     let mut log_only_validator = minimal_plugin_config("openapi_validator");
     log_only_validator["enforcement_mode"] = json!("log_only");
     let mut tool_call_limiter = minimal_plugin_config("rate_limiting");
@@ -905,6 +909,34 @@ fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
             minimal_plugin_config("a2a_gateway"),
             false,
             false,
+        ),
+        (
+            "pre_proxy serverless_function runs on gRPC but not WebSocket",
+            "serverless_function",
+            minimal_plugin_config("serverless_function"),
+            false,
+            true,
+        ),
+        (
+            "serverless_function that tolerates a failed call",
+            "serverless_function",
+            lenient_function,
+            false,
+            true,
+        ),
+        (
+            "terminate serverless_function",
+            "serverless_function",
+            terminate_function,
+            false,
+            true,
+        ),
+        (
+            "ai_request_guard runs on gRPC but not WebSocket",
+            "ai_request_guard",
+            minimal_plugin_config("ai_request_guard"),
+            false,
+            true,
         ),
         (
             "openapi_validator in block mode",
