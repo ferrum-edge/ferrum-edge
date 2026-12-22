@@ -68,7 +68,8 @@ image:
 replicaCount: 2
 
 # Logical Ferrum namespace selector (FERRUM_NAMESPACE). Optional; leave empty to
-# use the binary default.
+# use the binary default. At most 254 letters, digits, '.', '_' and '-',
+# starting with a letter or digit (the binary's own rule).
 ferrumNamespace: ""
 
 # Graceful shutdown. terminationGracePeriodSeconds must cover the WHOLE
@@ -408,14 +409,17 @@ dp:
 #   namespace      - "" (the default) is ferrumNamespace, the namespace this
 #                    data plane serves: the Gateway's namespace. With
 #                    ferrumNamespace unset the chart refuses an empty one
-#                    (it cannot see a FERRUM_NAMESPACE from a ferrum.conf or
-#                    extraEnv), so name it here. Add an entry for each other
-#                    namespace a ReferenceGrant lets a listener take its
-#                    Secret from.
-#   resourceNames  - the listener Secrets to grant (least privilege, and
-#                    recommended). Empty grants `get` on EVERY Secret in the
-#                    namespace, including ones that have nothing to do with
-#                    Gateway listeners.
+#                    (it cannot see a FERRUM_NAMESPACE from a ferrum.conf),
+#                    so name it here. Also name it here when ferrumNamespace
+#                    is not a valid Kubernetes namespace name. Add an entry
+#                    for each other namespace a ReferenceGrant lets a listener
+#                    take its Secret from.
+#   resourceNames  - the listener Secrets to grant. Required: an empty list
+#                    fails render unless allowAllSecrets is true.
+#   allowAllSecrets - true grants `get` on EVERY Secret in the namespace,
+#                    including ones that have nothing to do with Gateway
+#                    listeners. Leave resourceNames empty with it. Only for a
+#                    namespace that holds nothing but listener certificates.
 # Each namespace may appear once. The chart refuses to render the grant for the
 # shared `default` ServiceAccount (serviceAccount.create=false without a name).
 # -----------------------------------------------------------------------------
@@ -425,6 +429,7 @@ gatewayApi:
     secrets:
       - namespace: ""
         resourceNames: []
+        allowAllSecrets: false
 
 # -----------------------------------------------------------------------------
 # TLS material. Each enabled surface mounts a Secret (standard tls.crt/tls.key/

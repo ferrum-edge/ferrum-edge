@@ -8,7 +8,7 @@
 # Digest-pinned Debian base. Dependabot bumps this FROM line directly, while
 # Dockerfile keeps its Debian base in ARG defaults that the weekly base-image
 # refresh updates, so the two digests can differ between those runs.
-FROM debian:13-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS data-dir
+FROM debian:13-slim@sha256:faa19aad47c2bab02ff384beff2e98af8a452d6a089015a639b502e123d48979 AS data-dir
 RUN mkdir -m 0755 /data \
     && mkdir -p -m 0755 /var/lib/ferrum \
     && mkdir -m 0700 /var/lib/ferrum/audit-spool

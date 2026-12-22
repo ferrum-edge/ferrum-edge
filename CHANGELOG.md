@@ -39,19 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **Kubernetes status and refusal messages say what the controller did not
-  apply (#8102).** When the controller keeps a namespace on its last accepted
-  Kubernetes configuration, the routes, Gateways, listeners and ListenerSets
-  served from it now report `Programmed=False` / `NamespaceHeld`, and
-  VirtualServices report `FerrumAccepted=False` / `NamespaceHeld`; they used
-  to report a change no data plane had applied as programmed. A route refused
-  over a shared stream port names the older resource it conflicts with however
-  many share that port, without rescanning them, and a conflict that only
-  several older resources cause together names the port. An internal mismatch
-  between route admission and the data plane's checks logs its own warning
-  instead of blaming routes no object owns. A change to a plugin `config`
-  field named `created_at`, `updated_at` or `loaded_at` is now published; it
-  was mistaken for record metadata and ignored. See the
+- **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
+  is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
+  no `resourceNames` rendered a Role that could read every Secret in the
+  namespace. Such an entry now fails render unless it sets the new
+  `allowAllSecrets: true`. An entry that inherits a `ferrumNamespace` which is
+  not a valid Kubernetes namespace name fails render too, and
+  `values.schema.json` now checks `ferrumNamespace` against the gateway's own
+  namespace rule. The chart's messages and docs no longer say `extraEnv` can set
+  `FERRUM_NAMESPACE`; the chart has always refused that. See the
   [upgrade guide](docs/upgrade_guide.md).
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
@@ -210,9 +206,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   data planes export `ferrum_frontend_tls_withdrawn_listeners{reason}` and the
   chart alerts on it (`FerrumGatewayListenerCertificateWithdrawn`); and retries
   keep their schedule while the data plane is disconnected, between connection
-  attempts. Establishing a ConfigSync connection is now bounded end to end
-  (20s), so a control plane that stalls the TLS or HTTP/2 handshake can no
-  longer hold a data plane in one attempt forever.
+  attempts. Connecting to a control plane for ConfigSync (the TCP connect and
+  the TLS and HTTP/2 handshakes) now times out after 20s, so a control plane
+  that stalls a handshake can no longer hold a data plane in one attempt
+  forever. The Subscribe call and the pauses between attempts are not part of
+  that bound.
 - **NodeWaypoint: a UDP/DTLS Service on a gateway-reserved port no longer freezes the node's mesh config.** With `FERRUM_MESH_NODE_WAYPOINT_UDP_LISTENERS_ENABLED=true`, a Service on a port the stream-proxy validator reserves for the gateway's own listeners (by default 8000, 8443, 9000, 9443) was materialized and then failed validation, which rejected the whole slice: later policy changes, including new `DENY`s, stopped applying while the NodeWaypoint stayed Ready. The materializer now skips only that Service, with its usual diagnostic. (#7855)
 
 - **A request-scoped failure no longer evicts a pooled HTTP/3 backend
@@ -660,6 +658,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `TLS server certificate not trusted (unknown issuer)`, `connection
   refused`, or `the server answered HTTP 404 without a Vault error body`). No text from the underlying error or
   response body is echoed, so the source reference and token stay out of it.
+
+- **Kubernetes status and refusal messages say what the controller did not
+  apply (#8102).** When the controller keeps a namespace on its last accepted
+  Kubernetes configuration, the routes, Gateways, listeners and ListenerSets
+  served from it now report `Programmed=False` / `NamespaceHeld`, and
+  VirtualServices report `FerrumAccepted=False` / `NamespaceHeld`; they used
+  to report a change no data plane had applied as programmed. A route refused
+  over a shared stream port names the older resource it conflicts with however
+  many share that port, without rescanning them, and a conflict that only
+  several older resources cause together names the port. An internal mismatch
+  between route admission and the data plane's checks logs its own warning
+  instead of blaming routes no object owns. A change to a plugin `config`
+  field named `created_at`, `updated_at` or `loaded_at` is now published; it
+  was mistaken for record metadata and ignored. See the
+  [upgrade guide](docs/upgrade_guide.md).
 
 - **`ferrum-edge validate` now refuses the mesh configurations `run` refuses
   before serving (#7766).** `validate` printed `Validation passed.` for a
