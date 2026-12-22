@@ -645,6 +645,173 @@ async fn grpc_web_passthrough_buffered_deadline_split_and_unreadable_status() {
     }
 }
 
+/// A backend that ignores the request's media type answers a gRPC-declared
+/// request with an ordinary JSON document. The response is then what decides:
+/// `api_chargeback` bills the delivered `200`, and an `ai_response_guard` that
+/// can refuse a response never lets the document through unread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn grpc_declared_request_answered_in_json_is_billed_and_guarded_as_http() {
+    const DOCUMENT: &str = r#"{"contact":"someone@example.com"}"#;
+    const KEY: &str = "json-answer-key-11223344";
+    let (_json_backend, json_port) =
+        spawn_h2c_backend("application/json", DOCUMENT.as_bytes().to_vec()).await;
+    let descriptor = format!(
+        "{}/tests/fixtures/test_validator.bin",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let scoped = |id: &str, proxy_id: &str, plugin: &str, config: Value| {
+        json!({
+            "id": id,
+            "plugin_name": plugin,
+            "config": config,
+            "scope": "proxy",
+            "proxy_id": proxy_id,
+            "enabled": true,
+        })
+    };
+    let mut billed = route(
+        "billed",
+        json_port,
+        json!([{"plugin_config_id": "billed-key"}, {"plugin_config_id": "billed-price"}]),
+    );
+    billed["auth_mode"] = json!("single");
+    let config = json!({
+        "version": "1",
+        "proxies": [
+            billed,
+            route("guarded", json_port, json!([{"plugin_config_id": "guard"}])),
+            route("enrolled", json_port, json!([{"plugin_config_id": "guard-grpc"}])),
+        ],
+        "consumers": [{
+            "id": "json-answer-consumer",
+            "username": "json-answer-user",
+            "credentials": {"keyauth": [{"key": KEY}]},
+        }],
+        "upstreams": [],
+        "plugin_configs": [
+            {
+                "id": "access-log",
+                "plugin_name": "stdout_logging",
+                "config": {},
+                "scope": "global",
+                "enabled": true,
+            },
+            scoped("billed-key", "billed", "key_auth", json!({"key_location": "header:x-api-key"})),
+            scoped("billed-price", "billed", "api_chargeback", json!({
+                "pricing_tiers": [{"status_codes": [200], "price_per_call": 0.001}],
+                "render_cache_ttl_seconds": 0,
+                "cache_invalidation_min_age_ms": 0,
+                "cleanup_interval_seconds": 0,
+            })),
+            scoped("guard", "guarded", "ai_response_guard", json!({
+                "pii_patterns": ["email"],
+                "action": "reject",
+            })),
+            scoped("guard-grpc", "enrolled", "ai_response_guard", json!({
+                "pii_patterns": ["email"],
+                "action": "reject",
+                "grpc": {
+                    "descriptor_path": descriptor,
+                    "methods": {"/test.Greeter/SayHello": {"response_type": "test.HelloResponse"}},
+                },
+            })),
+        ],
+    });
+    let harness = GatewayHarness::builder()
+        .file_config(to_file_mode_yaml(&config))
+        .log_level("info")
+        .env("FERRUM_POOL_WARMUP_ENABLED", "false")
+        .capture_output()
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let base = harness.proxy_base_url().to_string();
+    let client = reqwest::Client::builder()
+        .http2_prior_knowledge()
+        .timeout(Duration::from_secs(10))
+        .build()
+        .expect("h2c client");
+
+    // Whatever the request called itself, the client got the document and the
+    // consumer is charged for it.
+    let labels = ["application/grpc", "application/grpc-web"];
+    let billed_url = format!("{base}/billed/v1/orders");
+    for label in labels {
+        let (_, body) = post_json_document(&client, &billed_url, label, KEY).await;
+        assert!(body.contains(DOCUMENT), "{label}: {body}");
+    }
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    loop {
+        let charges = harness
+            .get_admin_json("/charges?format=json")
+            .await
+            .expect("fetch chargeback JSON");
+        let calls = charges["consumers"]["json-answer-user"]["proxies"]["billed"]["by_status"]
+            ["200"]["calls"]
+            .as_u64();
+        if calls == Some(labels.len() as u64) {
+            break;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "every delivered 200 must be charged: {charges:#?}"
+        );
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let logs = harness
+        .wait_for_log_contains(
+            |logs| logged_metadata(logs, "billed", "non_grpc_response").len() == labels.len(),
+            Duration::from_secs(10),
+        )
+        .await;
+    assert_eq!(
+        logged_metadata(&logs, "billed", "non_grpc_response"),
+        vec![json!("true"); labels.len()],
+        "{logs}"
+    );
+
+    // Without a `grpc` block the guard cannot run on native gRPC at all, so the
+    // request is refused; on the composed gRPC-Web chain it reads the document.
+    let guarded_url = format!("{base}/guarded/v1/orders");
+    let (headers, body) = post_json_document(&client, &guarded_url, "application/grpc", KEY).await;
+    assert_eq!(headers["grpc-status"], "7");
+    assert!(!body.contains(DOCUMENT), "{body}");
+    let (_, body) = post_json_document(&client, &guarded_url, "application/grpc-web", KEY).await;
+    assert!(!body.contains(DOCUMENT), "{body}");
+
+    // With one, a method it does not enroll is left alone only while the
+    // backend answers in gRPC.
+    let unenrolled_url = format!("{base}/enrolled/test.Greeter/Other");
+    let (headers, body) =
+        post_json_document(&client, &unenrolled_url, "application/grpc", KEY).await;
+    assert_ne!(headers["grpc-status"], "0");
+    assert!(!body.contains(DOCUMENT), "{body}");
+}
+
+/// POST a JSON document under `content_type` and return the response head and
+/// body. Every answer to a gRPC-declared request is an HTTP `200`.
+async fn post_json_document(
+    client: &reqwest::Client,
+    url: &str,
+    content_type: &str,
+    api_key: &str,
+) -> (reqwest::header::HeaderMap, String) {
+    let response = client
+        .post(url)
+        .header("content-type", content_type)
+        .header("te", "trailers")
+        .header("x-api-key", api_key)
+        .body(r#"{"id":1}"#)
+        .send()
+        .await
+        .expect("gateway response");
+    assert_eq!(response.status(), reqwest::StatusCode::OK, "url={url}");
+    let headers = response.headers().clone();
+    let body = response.bytes().await.expect("response body");
+    (headers, String::from_utf8_lossy(&body).into_owned())
+}
+
 /// Three request messages and a trailer frame, as a gRPC-Web client may
 /// upload them.
 fn passthrough_upload_frames() -> [Vec<u8>; 4] {

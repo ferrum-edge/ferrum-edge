@@ -4691,6 +4691,90 @@ fn grpc_buffering_vote_is_limited_to_enrolled_methods() {
     assert!(plugin.should_buffer_response_body(&ctx_with_content_type("POST", "application/json")));
 }
 
+/// Run a backend response head through the production response-hook runner and
+/// return the refusal status, if any, with the resulting context.
+async fn grpc_response_head_outcome(
+    plugin: AiResponseGuard,
+    method: &str,
+    status: u16,
+    mut head: HashMap<String, String>,
+) -> (Option<u16>, RequestContext) {
+    let mut ctx = grpc_ctx(method);
+    let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(plugin)];
+    let refused = ferrum_edge::_test_support::run_after_proxy_hooks_reject_for_test(
+        &plugins, &mut ctx, status, &mut head,
+    )
+    .await
+    .map(|(status, _, _)| status);
+    (refused, ctx)
+}
+
+/// A `grpc` block only leaves an unenrolled method alone while the backend
+/// answers it in gRPC. An ordinary HTTP answer is one the guard never buffers
+/// on that dispatch, so an enforcing instance refuses it.
+#[tokio::test]
+async fn an_unenrolled_grpc_method_answered_without_grpc_is_uninspectable() {
+    const OTHER: &str = "/test.Greeter/Other";
+    let head = |content_type: &str| {
+        HashMap::from([("content-type".to_string(), content_type.to_string())])
+    };
+
+    for answer in [
+        head("application/json"),
+        head("application/json; charset=utf-8"),
+        head("text/event-stream"),
+        HashMap::new(),
+    ] {
+        let (refused, ctx) =
+            grpc_response_head_outcome(grpc_guard("reject"), OTHER, 200, answer.clone()).await;
+        assert_eq!(refused, Some(502), "{answer:?}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_rejected")
+                .map(String::as_str),
+            Some("non_grpc_response_to_grpc_request"),
+            "{answer:?}"
+        );
+    }
+
+    // A gRPC response keeps passing, trailers-only without a content type
+    // included, and so does an answer that is not a success.
+    for (status, answer) in [
+        (200, head("application/grpc")),
+        (200, head("application/grpc+proto")),
+        (200, head("Application/GRPC+json")),
+        (
+            200,
+            HashMap::from([("grpc-status".to_string(), "5".to_string())]),
+        ),
+        (503, head("application/json")),
+    ] {
+        let (refused, _) =
+            grpc_response_head_outcome(grpc_guard("reject"), OTHER, status, answer.clone()).await;
+        assert_eq!(refused, None, "{status} {answer:?}");
+    }
+
+    // An enrolled method is still judged on its buffered body.
+    let (refused, _) = grpc_response_head_outcome(
+        grpc_guard("reject"),
+        "/test.Greeter/SayHello",
+        200,
+        head("application/json"),
+    )
+    .await;
+    assert_eq!(refused, None);
+
+    // A warn-only instance reports it and lets it through.
+    let (refused, ctx) =
+        grpc_response_head_outcome(grpc_guard("warn"), OTHER, 200, head("application/json")).await;
+    assert_eq!(refused, None);
+    assert!(
+        ctx.metadata.contains_key("ai_response_guard_warning"),
+        "{:?}",
+        ctx.metadata
+    );
+}
+
 #[tokio::test]
 async fn grpc_enrolled_method_never_releases_on_sse_content_type() {
     let plugin = grpc_guard("reject");

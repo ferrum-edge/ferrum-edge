@@ -10982,6 +10982,57 @@ fn grpc_block_extends_supported_protocols_and_buffering() {
     assert!(!http_only.should_buffer_request_body(&grpc_ctx("/test.Greeter/SayHello")));
 }
 
+/// A fail-closed instance with a `grpc` block refuses an unenrolled call that
+/// the backend answered in ordinary HTTP: nothing recorded that exchange. A
+/// gRPC answer, an answer that is not a success, and a fail-open instance are
+/// unaffected.
+#[tokio::test]
+async fn fail_closed_grpc_block_refuses_an_unenrolled_call_answered_without_grpc() {
+    let fail_closed = |policy: &str| {
+        let mut config = config_with_sink("https://audit.example.com/x", grpc_audit_overrides());
+        config["sink"][policy] = json!("reject");
+        AiTranscriptAudit::new(&config, loopback_http_client()).expect("fail-closed audit config")
+    };
+    let refused = |plugin: AiTranscriptAudit, status: u16, content_type: &'static str| async move {
+        let plugins: Vec<Arc<dyn Plugin>> = vec![Arc::new(plugin)];
+        let mut ctx = grpc_ctx("/test.Greeter/Other");
+        let mut head = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+        ferrum_edge::_test_support::run_after_proxy_hooks_reject_for_test(
+            &plugins, &mut ctx, status, &mut head,
+        )
+        .await
+        .map(|(status, _, _)| status)
+    };
+
+    for policy in ["on_buffer_full", "on_sink_error"] {
+        assert_eq!(
+            refused(fail_closed(policy), 200, "application/json").await,
+            Some(502),
+            "{policy}"
+        );
+        assert_eq!(
+            refused(fail_closed(policy), 200, "application/grpc").await,
+            None,
+            "{policy}"
+        );
+        assert_eq!(
+            refused(fail_closed(policy), 500, "application/json").await,
+            None,
+            "{policy}"
+        );
+    }
+    assert_eq!(
+        refused(
+            grpc_audit_plugin(grpc_audit_overrides()),
+            200,
+            "application/json"
+        )
+        .await,
+        None,
+        "a fail-open instance never refuses traffic"
+    );
+}
+
 #[test]
 fn grpc_config_validation_fail_closed() {
     let base_sink = json!({

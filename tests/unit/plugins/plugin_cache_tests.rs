@@ -861,6 +861,21 @@ fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
     tool_call_limiter["mcp_tool_calls"] = json!({});
     let mut strict_dedup = minimal_plugin_config("request_deduplication");
     strict_dedup["enforce_required"] = json!(true);
+    let mut warn_only_guard = minimal_plugin_config("ai_response_guard");
+    warn_only_guard["action"] = json!("warn");
+    let mut grpc_guard = minimal_plugin_config("ai_response_guard");
+    grpc_guard["grpc"] = json!({
+        "descriptor_path": format!(
+            "{}/tests/fixtures/test_validator.bin",
+            env!("CARGO_MANIFEST_DIR")
+        ),
+        "methods": {"/test.Greeter/SayHello": {"response_type": "test.HelloResponse"}}
+    });
+    let audit_sink = |policy: &str| {
+        let mut config = minimal_plugin_config("ai_transcript_audit");
+        config["sink"][policy] = json!("reject");
+        config
+    };
 
     // (row, plugin, config, Grpc view refused, WebSocket view refused)
     let rows: Vec<(&str, &str, serde_json::Value, bool, bool)> = vec![
@@ -980,6 +995,48 @@ fn every_admission_gating_plugin_marks_the_flavor_views_it_cannot_run_on() {
             "sse with both request checks disabled",
             "sse",
             json!({"require_get_method": false, "require_accept_header": false}),
+            false,
+            false,
+        ),
+        (
+            "ai_response_guard that can refuse a response",
+            "ai_response_guard",
+            minimal_plugin_config("ai_response_guard"),
+            true,
+            true,
+        ),
+        (
+            "warn-only ai_response_guard",
+            "ai_response_guard",
+            warn_only_guard,
+            false,
+            false,
+        ),
+        (
+            "ai_response_guard with a grpc block runs on native gRPC",
+            "ai_response_guard",
+            grpc_guard,
+            false,
+            true,
+        ),
+        (
+            "ai_transcript_audit that refuses on a full buffer",
+            "ai_transcript_audit",
+            audit_sink("on_buffer_full"),
+            true,
+            true,
+        ),
+        (
+            "ai_transcript_audit that refuses on a sink error",
+            "ai_transcript_audit",
+            audit_sink("on_sink_error"),
+            true,
+            true,
+        ),
+        (
+            "fail-open ai_transcript_audit",
+            "ai_transcript_audit",
+            minimal_plugin_config("ai_transcript_audit"),
             false,
             false,
         ),

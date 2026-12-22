@@ -41234,7 +41234,7 @@ components:
     AiResponseGuardConfig:
       type: object
       additionalProperties: false
-      description: "Plugin: ai_response_guard — validation and filtering for AI/LLM API responses. Enforcing actions fail closed when a governed buffered response is oversized or uninspectable. Native gRPC protobuf responses are inspected only for methods enrolled in the descriptor-based grpc block; unenrolled methods are never decoded and never buffered. With grpc, JSON-only rules must be inactive: require_json must be omitted or false, and required_fields must be omitted or empty."
+      description: "Plugin: ai_response_guard — validation and filtering for AI/LLM API responses. Enforcing actions fail closed when a governed buffered response is oversized or uninspectable. Native gRPC protobuf responses are inspected only for methods enrolled in the descriptor-based grpc block; unenrolled methods are never decoded and never buffered, and a successful answer to one that is not a gRPC response is uninspectable. An instance that can refuse a response also refuses native gRPC requests on its routes when it has no grpc block, and WebSocket upgrades always. With grpc, JSON-only rules must be inactive: require_json must be omitted or false, and required_fields must be omitted or empty."
       allOf:
         - if:
             required: [grpc]
@@ -43570,8 +43570,9 @@ components:
         status code, per-byte bandwidth pricing (both client->backend and
         backend->client, applied to HTTP-family AND stream proxies), and
         per-connection pricing for stream proxies (TCP/TCP+TLS/UDP/DTLS).
-        Ordinary HTTP uses the wire status. Native gRPC and translated
-        gRPC-Web use the final client-visible grpc-status mapped to the
+        Ordinary HTTP uses the wire status, and so does an ordinary HTTP
+        response to a request sent as gRPC or gRPC-Web. A gRPC response to such
+        a request uses the final client-visible grpc-status mapped to the
         canonical effective HTTP status; missing/malformed/unknown terminal
         status, and a terminal status present on the wire but unreadable by the
         gateway, fail closed to 500. Explicitly zero-priced tiers still meter calls.
@@ -43950,8 +43951,10 @@ components:
         and `currency` fields as `api_chargeback`, then exports either
         per-transaction events (`mode: per_event`) or periodic accumulator
         deltas (`mode: snapshot`) to ClickHouse. Ordinary HTTP uses its wire
-        status for pricing. Native gRPC and translated gRPC-Web use the final
-        normalized grpc-status mapped to the canonical effective HTTP status.
+        status for pricing, and so does an ordinary HTTP response to a request
+        sent as gRPC or gRPC-Web. A gRPC response to such a request uses the
+        final normalized grpc-status mapped to the canonical effective HTTP
+        status.
         Explicitly zero-priced tiers still count matching calls. Successful H1/H2/H3
         WebSocket handshakes use the 101 tier and ws protocol label; rejected
         handshakes retain their error status. Admission into memory is not durable:
@@ -44674,9 +44677,9 @@ components:
       type: object
       description: |
         JSON format response from the /charges endpoint. Ordinary HTTP entries
-        use their wire status. Native gRPC and translated gRPC-Web entries use
-        the final client-visible grpc-status mapped to the canonical effective
-        HTTP status; the mapping affects billing output only and does not
+        use their wire status. A gRPC response to a native gRPC or gRPC-Web
+        request uses the final client-visible grpc-status mapped to the
+        canonical effective HTTP status; the mapping affects billing output only and does not
         overwrite transaction-log transport status.
       properties:
         currency:
@@ -44862,8 +44865,9 @@ components:
                       description: |
                         HTTP-family per-call breakdown by billable status (empty
                         for stream-only proxies; populated for `http` and
-                        `mixed`). Ordinary HTTP uses the wire status. Native
-                        gRPC and translated gRPC-Web use the final terminal code
+                        `mixed`). Ordinary HTTP uses the wire status. A gRPC
+                        response to a native gRPC or gRPC-Web request uses the
+                        final terminal code
                         mapped to its canonical effective HTTP status; missing,
                         malformed, and unknown terminal codes use 500.
                       additionalProperties:

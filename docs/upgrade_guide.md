@@ -297,6 +297,33 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### gRPC handling follows the response, not only the request label
+
+**Behavior change.** A backend that ignores the request's `Content-Type` can
+answer a request sent as gRPC or gRPC-Web with an ordinary HTTP response. That
+answer is now treated as the HTTP response it is:
+
+- `api_chargeback` and `api_chargeback_sink` bill it at its HTTP status. It used
+  to be priced as gRPC `UNKNOWN` (`500`), so a delivered `200` could go
+  uncharged. A gRPC response, including one that lost its status, is billed as
+  before.
+- The transaction log marks it with `metadata.non_grpc_response: "true"`.
+  `grpc_status` stays `2`.
+- `ai_response_guard` with a `grpc` block refuses such an answer (`502`, or the
+  gRPC equivalent) on a method it does not enroll, and records it under
+  `action: warn`.
+
+**Native gRPC and WebSocket on guarded routes.** `ai_response_guard` (unless it
+is warn-only) and `ai_transcript_audit` with `on_buffer_full: reject` or
+`on_sink_error: reject` now refuse a native gRPC or WebSocket request that they
+cannot run on, with `PERMISSION_DENIED` or `403`, as the AI request policies
+already do. They used to let it through without inspection or a record. gRPC-Web
+is not affected.
+
+**What to do.** Serve native gRPC and WebSocket traffic from routes that do not
+carry these plugins (a global instance reaches every route), or add a `grpc`
+block that enrolls the gRPC methods they should inspect.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets

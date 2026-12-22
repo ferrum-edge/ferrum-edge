@@ -496,6 +496,34 @@ async fn grpc_per_event_exports_billable_and_raw_terminal_statuses() {
     assert!((events[1]["charge_call"].as_f64().unwrap() - 0.09).abs() < 1e-12);
 }
 
+/// A gRPC-declared request that the backend answered in ordinary HTTP exports
+/// the HTTP outcome: no gRPC status, billed at the delivered status.
+#[test]
+fn grpc_request_answered_without_grpc_exports_its_http_status() {
+    let mut config = ApiChargebackSinkConfig {
+        mode: ferrum_edge::plugins::api_chargeback_sink::SinkMode::Snapshot,
+        ..Default::default()
+    };
+    config.currency = "USD".to_string();
+    config.pricing_version = "test-v1".to_string();
+    let accumulator = SnapshotAccumulator::new();
+    let mut summary = grpc_summary("grpc-answered-in-http", "2");
+    summary
+        .metadata
+        .insert("non_grpc_response".to_string(), "true".to_string());
+
+    accumulator.record_http_for_test(&summary, "alice", unit_call_charge(0.01));
+
+    let events = accumulator
+        .compute_deltas(&config, "node-a", 100, "snap-grpc-http")
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].status_code, 200);
+    assert_eq!(events[0].http_status_code, Some(200));
+    assert_eq!(events[0].grpc_status, None);
+    assert_eq!(events[0].call_count, 1);
+}
+
 #[test]
 fn grpc_snapshot_keeps_terminal_statuses_that_share_a_billing_bucket_separate() {
     let mut config = ApiChargebackSinkConfig {

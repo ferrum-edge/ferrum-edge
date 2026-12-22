@@ -8523,6 +8523,7 @@ where
             ctx.record_authorization_termination_once(termination, grpc_auth_family(ctx));
             cb_probe.release_neutral();
             drop(backend_admission_permits.take());
+            ctx.note_gateway_grpc_terminal();
             crate::proxy::insert_grpc_error_metadata(
                 &mut ctx.metadata,
                 grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -15284,6 +15285,7 @@ fn apply_h3_grpc_reject_metadata(
     reject: &crate::proxy::NormalizedRejectResponse,
 ) {
     if let Some(grpc_status) = reject.grpc_status {
+        ctx.note_gateway_grpc_terminal();
         crate::proxy::insert_grpc_error_metadata(
             &mut ctx.metadata,
             grpc_status,
@@ -15632,6 +15634,7 @@ where
     S: SendStream<Bytes>,
 {
     ctx.record_authorization_termination_once(termination, grpc_auth_family(ctx));
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(
         &mut ctx.metadata,
         grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -15763,6 +15766,7 @@ where
     // The status this writer sends is the call's recorded status, for native
     // gRPC as for gRPC-Web: the transaction log and `prometheus_metrics` read
     // it from `ctx.metadata` (#7824).
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(&mut ctx.metadata, grpc_status, grpc_message);
     if let Some(mut translated) =
         crate::plugins::grpc_web::translated_error_response(ctx, grpc_status, grpc_message)

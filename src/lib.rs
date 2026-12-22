@@ -12294,6 +12294,12 @@ pub mod _test_support {
         crate::proxy::insert_grpc_error_metadata(metadata, grpc_status, grpc_message)
     }
 
+    /// Record that the gateway answered this gRPC request itself, in gRPC, as
+    /// every gateway-authored gRPC terminal does.
+    pub fn note_gateway_grpc_terminal_for_test(ctx: &mut crate::plugins::RequestContext) {
+        ctx.note_gateway_grpc_terminal();
+    }
+
     pub fn clone_log_metadata(ctx: &crate::plugins::RequestContext) -> HashMap<String, String> {
         crate::proxy::clone_log_metadata(ctx).into_iter().collect()
     }

@@ -373,7 +373,25 @@ pub struct HttpBillingOutcome {
 /// `500`; billing the wire `200` would price a possibly failed call as success.
 const UNREADABLE_GRPC_STATUS_BILLING_CODE: u16 = 500;
 
+/// The status an HTTP-family transaction is billed under.
+///
+/// The gRPC mapping applies to a gRPC response only. The request's
+/// `Content-Type` is what the client asked for, so a backend that answered it
+/// with an ordinary HTTP response
+/// ([`crate::proxy::grpc_proxy::NON_GRPC_RESPONSE_METADATA_KEY`]) is billed for
+/// the HTTP status it delivered, exactly like the same answer to a plain HTTP
+/// request, and exports no gRPC status.
 pub fn http_billing_outcome(summary: &TransactionSummary) -> HttpBillingOutcome {
+    if summary
+        .metadata
+        .contains_key(crate::proxy::grpc_proxy::NON_GRPC_RESPONSE_METADATA_KEY)
+    {
+        return HttpBillingOutcome {
+            status_code: summary.response_status_code,
+            http_status_code: summary.response_status_code,
+            grpc_status: None,
+        };
+    }
     let grpc_status = summary.grpc_status();
     let status_code = grpc_status
         .map(crate::proxy::grpc_proxy::grpc_status_to_http_status)

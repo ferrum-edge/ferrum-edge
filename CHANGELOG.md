@@ -1143,6 +1143,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   too: the SPIFFE peer verifier needs a root for every trust domain, so such
   a bundle froze X.509 trust updates.
 
+- **BREAKING: gRPC handling follows the response, not only the request's
+  `Content-Type`.** A backend may answer a request sent as gRPC or gRPC-Web with
+  an ordinary HTTP response. `api_chargeback` and `api_chargeback_sink` now bill
+  that answer at its HTTP status instead of as gRPC `UNKNOWN` (`500`), the
+  transaction log marks it with `metadata.non_grpc_response`, and an
+  `ai_response_guard` or fail-closed `ai_transcript_audit` with a `grpc` block
+  refuses it on a method it does not enroll. `ai_response_guard` (unless
+  warn-only) and `ai_transcript_audit` with a `reject` sink policy now also
+  refuse native gRPC and WebSocket requests on routes where they cannot run on
+  that protocol, as the AI request policies already do. gRPC responses and
+  gRPC-Web requests are unaffected. See the
+  [upgrade guide](docs/upgrade_guide.md#grpc-handling-follows-the-response-not-only-the-request-label).
 - **A mesh DestinationRule `portLevelSettings` entry for a port the Service does
   not declare now logs the documented warning (#7763).** Every mesh outbound
   upstream is per port, so any `portLevelSettings` key other than an upstream's

@@ -4409,6 +4409,17 @@ impl Plugin for AiResponseGuard {
         }
     }
 
+    /// An instance that can refuse a response decides what its routes return,
+    /// so a flavor view that omits it must refuse the request rather than serve
+    /// it unguarded: the client picks the flavor with its `Content-Type` or
+    /// upgrade headers, and a backend that ignores them answers with the JSON
+    /// this instance governs. Native gRPC is only refused without a `grpc`
+    /// block, which is what puts the instance on that view. A `warn`-only
+    /// instance never refuses anything.
+    fn gates_request_admission(&self) -> bool {
+        self.has_enforcing_disposition()
+    }
+
     fn requires_response_body_buffering(&self) -> bool {
         // The constructor refuses an instance without a validation rule.
         true
@@ -4504,6 +4515,24 @@ impl Plugin for AiResponseGuard {
         response_status: u16,
         response_headers: &mut HashMap<String, String>,
     ) -> PluginResult {
+        // A `grpc` block leaves the methods it does not enroll alone because
+        // this instance has no descriptor for their protobuf messages. A
+        // backend that answered in ordinary HTTP instead sent a document the
+        // HTTP rules govern, on a dispatch that never buffers it, so it is
+        // uninspectable. An enrolled method keeps its framing contract, and a
+        // gRPC response is never affected.
+        if (200..300).contains(&response_status)
+            && !synthetic_response_omits_body(&ctx.method, response_status)
+            && ctx.is_native_grpc_request()
+            && ctx.origin_answered_grpc_request_without_grpc()
+            && !self.grpc_inspection_applies(ctx)
+        {
+            return self.respond_to_uninspectable(
+                ctx,
+                "non_grpc_response_to_grpc_request",
+                "a gRPC request was answered with a response that is not gRPC",
+            );
+        }
         if !ctx.is_native_grpc_request()
             && self.should_buffer_response_body(ctx)
             && !synthetic_response_omits_body(&ctx.method, response_status)

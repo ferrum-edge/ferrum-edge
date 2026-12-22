@@ -4917,6 +4917,16 @@ impl Plugin for AiTranscriptAudit {
         }
     }
 
+    /// A fail-closed sink policy stops audited traffic it cannot record. A
+    /// flavor view that omits this instance would serve the same exchange
+    /// unrecorded, and the client picks that view with its `Content-Type` or
+    /// upgrade headers, so the gateway refuses the request there. Native gRPC
+    /// is only refused without a `grpc` block. A fail-open instance never
+    /// refuses traffic.
+    fn gates_request_admission(&self) -> bool {
+        self.fails_closed()
+    }
+
     fn enforces_finalized_request_policy(&self) -> bool {
         true
     }
@@ -5415,9 +5425,22 @@ impl Plugin for AiTranscriptAudit {
     async fn after_proxy(
         &self,
         ctx: &mut RequestContext,
-        _response_status: u16,
+        response_status: u16,
         _response_headers: &mut HashMap<String, String>,
     ) -> PluginResult {
+        // A `grpc` block leaves the methods it does not enroll out of the
+        // audit because they are protobuf calls nobody asked to record. A
+        // backend that answered one in ordinary HTTP served an exchange this
+        // instance never looked at, so a fail-closed policy stops it. A gRPC
+        // response is never affected.
+        if (200..300).contains(&response_status)
+            && self.fails_closed()
+            && self.grpc_enrollment_owns_request(ctx)
+            && ctx.origin_answered_grpc_request_without_grpc()
+            && !self.grpc_capture_applies(ctx)
+        {
+            return reject_unaudited_non_grpc_exchange();
+        }
         if !flag(&ctx.metadata, MD_CANDIDATE) || !self.has_staged_candidate(&ctx.metadata) {
             return PluginResult::Continue;
         }
@@ -6694,6 +6717,19 @@ fn export_precluded(staging: Option<&AuditStaging>) -> bool {
 fn process_monotonic_seconds() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
     START.get_or_init(Instant::now).elapsed().as_secs()
+}
+
+/// Refusal for a gRPC-declared call on an unenrolled method that the backend
+/// answered with an ordinary HTTP response, under a fail-closed sink policy.
+fn reject_unaudited_non_grpc_exchange() -> PluginResult {
+    let mut headers = HashMap::new();
+    headers.insert("content-type".to_string(), "application/json".to_string());
+    PluginResult::Reject {
+        status_code: 502,
+        body: r#"{"error":"audit_unavailable","message":"request rejected by ai_transcript_audit: a gRPC request was answered with a response that is not gRPC"}"#
+            .to_string(),
+        headers,
+    }
 }
 
 fn reject_audit_unavailable() -> PluginResult {

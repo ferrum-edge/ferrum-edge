@@ -6172,6 +6172,128 @@ async fn test_unreadable_grpc_status_bills_the_500_tier() {
     );
 }
 
+/// The gRPC status mapping prices a gRPC response. A request the client declared
+/// as gRPC or gRPC-Web that the backend answered in ordinary HTTP is priced at
+/// the HTTP status it got, as the same answer to a plain request is.
+#[tokio::test]
+async fn test_non_grpc_response_to_a_grpc_request_bills_its_http_status() {
+    use ferrum_edge::_test_support::{
+        clone_log_metadata, note_gateway_grpc_terminal_for_test, set_request_http_flavor_for_test,
+        set_request_wire_protocol_for_test, stamp_original_response_metadata_for_test,
+        take_log_metadata,
+    };
+    use ferrum_edge::config::types::HttpWireTransport;
+    use ferrum_edge::plugins::RequestContext;
+
+    const MARKER: &str = "non_grpc_response";
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Declared {
+        Plain,
+        Grpc,
+        GrpcWeb,
+    }
+    let answered = |declared: Declared, head: &[(&str, &str)]| {
+        let mut ctx = RequestContext::new(
+            "127.0.0.1".to_string(),
+            "POST".to_string(),
+            "/v1/orders".to_string(),
+        );
+        if declared == Declared::Grpc {
+            set_request_http_flavor_for_test(&mut ctx, ferrum_edge::HttpFlavor::Grpc);
+        }
+        set_request_wire_protocol_for_test(
+            &mut ctx,
+            HttpWireTransport::Http2,
+            declared == Declared::GrpcWeb,
+        );
+        // A copy a plugin wrote is never the answer.
+        ctx.metadata.insert(MARKER.to_string(), "true".to_string());
+        let head = head
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect();
+        stamp_original_response_metadata_for_test(&mut ctx, 200, &head);
+        ctx
+    };
+    let json_head: &[(&str, &str)] = &[("content-type", "application/json")];
+
+    let config = json!({
+        "pricing_tiers": [{"status_codes": [200], "price_per_call": 0.001}]
+    });
+    let plugin = ApiChargeback::new(&config, "ferrum").unwrap();
+    let registry = global_registry();
+    for declared in [Declared::Grpc, Declared::GrpcWeb] {
+        for head in [json_head, &[]] {
+            let mut ctx = answered(declared, head);
+            let metadata = clone_log_metadata(&ctx);
+            assert_eq!(
+                metadata.get(MARKER).map(String::as_str),
+                Some("true"),
+                "{declared:?} {head:?}"
+            );
+            assert_eq!(
+                take_log_metadata(&mut ctx).get(MARKER),
+                metadata.get(MARKER)
+            );
+        }
+
+        // The proxy still reports UNKNOWN, which is what a gRPC client saw.
+        let proxy_id = format!("non-grpc-answer-{declared:?}");
+        let consumer = "non-grpc-answer-user";
+        let mut summary = make_grpc_summary(&proxy_id, consumer, Some("2"));
+        summary
+            .metadata
+            .extend(clone_log_metadata(&answered(declared, json_head)));
+        let outcome = ferrum_edge::plugins::chargeback::http_billing_outcome(&summary);
+        assert_eq!(outcome.status_code, 200, "{declared:?}");
+        assert_eq!(outcome.http_status_code, 200, "{declared:?}");
+        assert_eq!(outcome.grpc_status, None, "{declared:?}");
+        plugin.log(&summary).await;
+        assert!(
+            registry.entries.contains_key(&make_key_with_prices(
+                consumer,
+                &proxy_id,
+                200,
+                ProtocolFamily::Http,
+                0.001,
+                0.0,
+                0.0,
+            )),
+            "{declared:?}: the delivered 200 is charged"
+        );
+
+        // A gRPC response keeps the gRPC mapping, whichever head field says so.
+        for head in [
+            &[("content-type", "application/grpc")][..],
+            &[("content-type", "application/grpc-web+proto")][..],
+            &[("content-type", "application/grpc-web-text")][..],
+            &[("grpc-status", "14")][..],
+        ] {
+            let metadata = clone_log_metadata(&answered(declared, head));
+            assert!(!metadata.contains_key(MARKER), "{declared:?} {head:?}");
+        }
+
+        // A gRPC answer the gateway wrote itself is priced by its gRPC status.
+        let mut ctx = answered(declared, json_head);
+        note_gateway_grpc_terminal_for_test(&mut ctx);
+        assert!(
+            !clone_log_metadata(&ctx).contains_key(MARKER),
+            "{declared:?}"
+        );
+    }
+
+    assert!(
+        !clone_log_metadata(&answered(Declared::Plain, json_head)).contains_key(MARKER),
+        "a plain HTTP request has no gRPC mapping to leave out"
+    );
+
+    // A gRPC response with no status at all is still billed as UNKNOWN.
+    let unknown = make_grpc_summary("grpc-missing-status", "alice", Some("2"));
+    let outcome = ferrum_edge::plugins::chargeback::http_billing_outcome(&unknown);
+    assert_eq!(outcome.status_code, 500);
+    assert_eq!(outcome.grpc_status, Some(2));
+}
+
 /// api_chargeback-CLAUDE-3: rendering a document acknowledges nothing until
 /// its receipt is returned, and a cached re-serve carries the same receipt.
 #[test]
