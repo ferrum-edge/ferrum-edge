@@ -54,6 +54,7 @@ mod unit {
         mod body_validator_tests;
         mod bodyless_sse_refusal_tests;
         mod bot_detection_tests;
+        mod bounded_record_tests;
         mod byte_budget_tests;
         mod chargeback_mirror_billing_tests;
         mod claim_header_ownership_tests;

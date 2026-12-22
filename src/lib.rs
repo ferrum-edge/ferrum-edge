@@ -17139,11 +17139,6 @@ pub mod _test_support {
         crate::plugins::udp_logging::max_deliverable_entry_bytes(max_datagram_bytes)
     }
 
-    /// Process-wide count of records rejected alone by the datagram gate.
-    pub fn udp_logging_local_record_drops_for_test() -> u64 {
-        crate::plugins::udp_logging::local_record_drops_for_test()
-    }
-
     /// Lost-record total for injected split-batch retry sequences.
     ///
     /// Each inner slice is one attempt. Labels: `"reject"` (deterministic

@@ -12,14 +12,12 @@
 //! frontend client-certificate authentication, because materializing the
 //! connection before the peer's `Certificate` flight would leave
 //! `peer_identity()` unknowable (see [`crate::http3::peer_identity`]).
-//! Session resumption is enabled by default (saves 1 RTT on reconnects).
-//! Ordinary listeners use stateless rotating tickets; non-mTLS listeners with
-//! early data enabled use the bounded stateful cache rustls requires for server
-//! 0-RTT. An mTLS listener disables tickets and the stateful cache when its
-//! client verifier enforces CRLs (so every handshake reaches the CRL
-//! `nextUpdate` check, issue #6538) or when its client-trust scope can advance
-//! under frontend live reload (so resumption cannot outlive an accepted
-//! client-CA or CRL withdrawal).
+//! Session resumption is enabled on listeners without client-certificate
+//! authentication (saves 1 RTT on reconnects). They use stateless rotating
+//! tickets, or the bounded stateful cache rustls requires for server 0-RTT when
+//! early data is enabled. An mTLS listener disables tickets and the stateful
+//! cache, so every connection runs the client-certificate verifier (see
+//! [`crate::tls::disable_server_session_resumption`]).
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
@@ -1238,7 +1236,6 @@ fn load_configured_h3_client_trust(
             .map(|candidate| crate::tls::AcceptedClientTrust {
                 verifier: Some(candidate.verifier),
                 material: candidate.material,
-                crls_enforced: candidate.crls_enforced,
             })
             .map_err(|e| {
                 anyhow::anyhow!(
@@ -1254,7 +1251,6 @@ fn load_configured_h3_client_trust(
         None => Ok(crate::tls::AcceptedClientTrust {
             verifier: None,
             material: crate::tls::ClientTrustMaterial::default(),
-            crls_enforced: false,
         }),
     }
 }
@@ -1284,8 +1280,8 @@ fn configured_h3_reload_candidate(
 /// every successful frontend TLS cert/key reload.
 ///
 /// Forces TLS 1.3 (RFC 9001), carries forward client-cert mTLS if configured,
-/// applies 0-RTT and session-ticket resumption from the gateway policy, and
-/// stamps the H3-only ALPN advertisement.
+/// applies 0-RTT and session-ticket resumption from the gateway policy (never on
+/// an mTLS listener), and stamps the H3-only ALPN advertisement.
 ///
 /// `client_trust` is the verifier this endpoint will enforce together with the
 /// identity of the material behind it; the caller installs that verifier, then
@@ -1295,9 +1291,9 @@ fn configured_h3_reload_candidate(
 /// generation at all" — i.e. it has a frontend TLS reload channel, the same
 /// first half of the startup `arm_client_trust` predicate. Only then is the
 /// live handshake wrapper installed (with its deliberately empty, and therefore
-/// generation-neutral, CertificateRequest CA-name hints) and TLS 1.3 resumption
-/// suppressed. Without a reload channel no generation can ever advance, so both
-/// would be pure cost on a static mTLS HTTP/3 listener (issue #3857).
+/// generation-neutral, CertificateRequest CA-name hints). Without a reload
+/// channel no generation can ever advance, so the wrapper would be pure cost on
+/// a static mTLS HTTP/3 listener (issue #3857).
 fn build_h3_quinn_server_config(
     tls_config: &Arc<rustls::ServerConfig>,
     tls_policy: &TlsPolicy,
@@ -1474,9 +1470,9 @@ fn build_h3_rustls_server_config(
     // Rustls accepts server early data only with stateful resumption, because
     // the stored session record carries the freshness/anti-replay inputs. Keep
     // that cache bounded by FERRUM_TLS_SESSION_CACHE_SIZE. When early data is
-    // disabled (including every mTLS listener), prefer the ordinary stateless
-    // rotating ticketer; if construction fails, the same bounded stateful cache
-    // remains as the fail-safe resumption fallback.
+    // disabled, prefer the ordinary stateless rotating ticketer; if construction
+    // fails, the same bounded stateful cache remains as the fail-safe resumption
+    // fallback. An mTLS listener turns all of this off again below.
     if server_tls_config.max_early_data_size == 0 {
         match crate::fips::ticketer() {
             Ok(ticketer) => {
@@ -1492,14 +1488,10 @@ fn build_h3_rustls_server_config(
     }
     server_tls_config.session_storage =
         rustls::server::ServerSessionMemoryCache::new(tls_policy.session_cache_size);
-    if client_trust.verifier.is_some() && (bind_live_verifier || client_trust.crls_enforced) {
-        // A QUIC session ticket does not re-run client-certificate
-        // verification. Disable resumption when the verifier enforces CRLs, so
-        // a client admitted before a CRL's `nextUpdate` cannot resume after it
-        // (issue #6538), and when this listener can publish a withdrawal, so a
-        // resumed connection still meets the accepted verifier. A static mTLS
-        // listener without CRLs keeps resumption: nothing it enforces can
-        // change or expire while the process runs.
+    // A QUIC session ticket does not re-run client-certificate verification, so
+    // a listener that verifies client certificates never resumes sessions, with
+    // or without CRLs and live reload.
+    if client_trust.verifier.is_some() {
         crate::tls::disable_server_session_resumption(&mut server_tls_config);
     }
 
@@ -3837,6 +3829,9 @@ async fn handle_h3_request(
         &mut raw_headers,
         state.env_config.real_ip_header.as_deref(),
     );
+    // Keep one spelling of the fields that describe the request body, as the
+    // HTTP/1.1 and HTTP/2 frontend does.
+    crate::proxy::headers::drop_request_representation_header_aliases(&mut raw_headers);
     // H3 owns `Early-Data` (issue #8053); see `own_h3_early_data_request_header`.
     crate::proxy::headers::own_h3_early_data_request_header(&mut raw_headers, is_early_data);
     ctx.set_raw_headers(raw_headers);
@@ -24855,14 +24850,16 @@ mod build_h3_quinn_server_config_mtls_tests {
 }
 
 #[cfg(test)]
-mod h3_crl_resumption_tests {
-    //! Issue #6538: an mTLS HTTP/3 listener whose client verifier enforces CRLs
-    //! must not resume sessions, even without frontend live reload. A resumed
-    //! TLS 1.3 handshake skips the client-certificate verifier and so its CRL
-    //! `nextUpdate` check. `build_h3_rustls_server_config` is module-private,
-    //! so these tests live inline. QUIC only wraps the rustls config this
-    //! builder returns, so an in-memory TLS 1.3 exchange over it exercises the
-    //! same session-resumption state a QUIC reconnect would.
+mod h3_session_resumption_tests {
+    //! An mTLS HTTP/3 listener must not resume sessions, even without CRLs and
+    //! frontend live reload. A resumed TLS 1.3 handshake skips the
+    //! client-certificate verifier, and so both the certificate's validity
+    //! period and the CRL `nextUpdate` check (issue #6538).
+    //! `build_h3_rustls_server_config` is module-private, so these tests live
+    //! inline. QUIC only wraps the rustls config this builder returns, so an
+    //! in-memory TLS 1.3 exchange over it exercises the same session-resumption
+    //! state a QUIC reconnect would. The live-listener case is in
+    //! `tests/integration/frontend_tls_sessions/`.
     use std::io::Cursor;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -24878,7 +24875,7 @@ mod h3_crl_resumption_tests {
     use crate::config::EnvConfig;
     use crate::tls::{CrlList, TlsPolicy};
 
-    const HOST: &str = "h3.crl-resumption.test";
+    const HOST: &str = "h3.session-resumption.test";
     /// Bound on the in-memory exchange rounds, so a regression fails instead
     /// of spinning.
     const PUMP_ROUNDS: usize = 32;
@@ -24905,15 +24902,18 @@ mod h3_crl_resumption_tests {
     }
 
     impl Fixture {
-        fn new() -> Self {
+        /// A client certificate that is valid now and expires after
+        /// `client_lifetime`.
+        fn new(client_lifetime: TimeDuration) -> Self {
             let _ = crate::fips::base_crypto_provider().install_default();
+            let now = OffsetDateTime::now_utc();
             let dir = tempfile::tempdir().expect("tempdir");
             let ca_key =
                 rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("CA key");
             let mut ca = rcgen::CertificateParams::new(Vec::<String>::new()).expect("CA params");
             ca.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
             ca.distinguished_name
-                .push(rcgen::DnType::CommonName, "H3 CRL resumption CA");
+                .push(rcgen::DnType::CommonName, "H3 session resumption CA");
             ca.key_usages = vec![
                 rcgen::KeyUsagePurpose::KeyCertSign,
                 rcgen::KeyUsagePurpose::CrlSign,
@@ -24944,8 +24944,12 @@ mod h3_crl_resumption_tests {
             );
             let client_key =
                 rcgen::KeyPair::generate_for(&rcgen::PKCS_ECDSA_P256_SHA256).expect("client key");
-            let client_cert = rcgen::CertificateParams::new(vec!["h3-client.test".to_string()])
-                .expect("client params")
+            let mut client_params =
+                rcgen::CertificateParams::new(vec!["h3-client.test".to_string()])
+                    .expect("client params");
+            client_params.not_before = now - TimeDuration::hours(1);
+            client_params.not_after = now + client_lifetime;
+            let client_cert = client_params
                 .signed_by(&client_key, &issuer)
                 .expect("client cert");
             Self {
@@ -24955,7 +24959,7 @@ mod h3_crl_resumption_tests {
                 frontend,
                 client_chain: vec![client_cert.der().clone()],
                 client_key: client_key.serialize_der(),
-                now: OffsetDateTime::now_utc(),
+                now,
             }
         }
 
@@ -24975,19 +24979,25 @@ mod h3_crl_resumption_tests {
         }
 
         /// The production H3 rustls config for a static (no live reload)
-        /// mTLS listener, with a controllable clock.
-        fn h3_server(&self, crls: &CrlList) -> (Arc<rustls::ServerConfig>, Arc<Clock>) {
+        /// listener, with a controllable clock. `client_auth` configures the
+        /// client CA bundle.
+        fn h3_server(
+            &self,
+            client_auth: bool,
+            crls: &CrlList,
+        ) -> (Arc<rustls::ServerConfig>, Arc<Clock>) {
             let tls_policy = TlsPolicy::from_env_config(&EnvConfig::default()).expect("tls policy");
             let ca_path = self.dir.path().join("client-ca.pem");
-            let client_trust =
-                load_configured_h3_client_trust(Some(ca_path.to_str().expect("utf8")), crls)
-                    .expect("client trust");
-            assert_eq!(client_trust.crls_enforced, !crls.is_empty());
+            let client_trust = load_configured_h3_client_trust(
+                client_auth.then(|| ca_path.to_str().expect("utf8")),
+                crls,
+            )
+            .expect("client trust");
             let mut config = build_h3_rustls_server_config(
                 &self.frontend,
                 &tls_policy,
                 &client_trust,
-                true,
+                client_auth,
                 false,
             )
             .expect("H3 rustls config");
@@ -25053,10 +25063,12 @@ mod h3_crl_resumption_tests {
         panic!("in-memory TLS 1.3 exchange did not quiesce");
     }
 
-    #[test]
-    fn crl_enforcing_static_h3_mtls_reconnect_after_next_update_is_refused() {
-        let fixture = Fixture::new();
-        let (server, clock) = fixture.h3_server(&fixture.crls());
+    /// Connect twice while the client is acceptable, then move the clock on by
+    /// two minutes and return the error the third attempt gets. Every attempt
+    /// uses one client session store, so only a server that never resumes makes
+    /// each of them a full handshake.
+    fn refusal_after_two_minutes(fixture: &Fixture, crls: &CrlList) -> rustls::Error {
+        let (server, clock) = fixture.h3_server(true, crls);
         assert_eq!(server.send_tls13_tickets, 0, "TLS 1.3 tickets");
         assert!(!server.ticketer.enabled(), "stateless tickets");
         assert!(
@@ -25070,37 +25082,56 @@ mod h3_crl_resumption_tests {
         assert_eq!(
             second.handshake_kind(),
             Some(HandshakeKind::Full),
-            "a CRL-enforcing H3 listener must not resume sessions"
+            "an mTLS H3 listener must not resume sessions"
         );
 
         clock.0.store(
             (fixture.now + TimeDuration::minutes(2)).unix_timestamp() as u64,
             Ordering::Relaxed,
         );
-        let error = connect(&client, &server).expect_err("expired CRL refuses the reconnect");
+        connect(&client, &server).expect_err("the late reconnect must be refused")
+    }
+
+    #[test]
+    fn static_h3_mtls_reconnect_after_the_client_certificate_expired_is_refused() {
+        let fixture = Fixture::new(TimeDuration::seconds(5));
+        let error = refusal_after_two_minutes(&fixture, &Arc::new(Vec::new()));
         assert!(
             matches!(
                 error,
                 rustls::Error::InvalidCertificate(
-                    CertificateError::ExpiredRevocationListContext { .. }
-                ) | rustls::Error::InvalidCertificate(CertificateError::ExpiredRevocationList)
+                    CertificateError::Expired | CertificateError::ExpiredContext { .. }
+                )
+            ),
+            "the reconnect must fail the certificate validity check, got {error:?}"
+        );
+    }
+
+    #[test]
+    fn crl_enforcing_static_h3_mtls_reconnect_after_next_update_is_refused() {
+        let fixture = Fixture::new(TimeDuration::days(1));
+        let error = refusal_after_two_minutes(&fixture, &fixture.crls());
+        assert!(
+            matches!(
+                error,
+                rustls::Error::InvalidCertificate(
+                    CertificateError::ExpiredRevocationList
+                        | CertificateError::ExpiredRevocationListContext { .. }
+                )
             ),
             "the reconnect must fail the CRL expiry check, got {error:?}"
         );
     }
 
+    /// The control: the same client does resume when the listener lets it.
     #[test]
-    fn static_h3_mtls_without_crls_still_resumes() {
-        let fixture = Fixture::new();
-        let (server, _clock) = fixture.h3_server(&Arc::new(Vec::new()));
+    fn h3_without_client_certificates_still_resumes() {
+        let fixture = Fixture::new(TimeDuration::days(1));
+        let (server, _clock) = fixture.h3_server(false, &Arc::new(Vec::new()));
         let client = fixture.client();
         connect(&client, &server).expect("prime session");
         let resumed = connect(&client, &server).expect("control reconnect");
-        assert_eq!(
-            resumed.handshake_kind(),
-            Some(HandshakeKind::Resumed),
-            "a static H3 mTLS listener without CRLs keeps session resumption"
-        );
+        assert_eq!(resumed.handshake_kind(), Some(HandshakeKind::Resumed));
     }
 }
 
