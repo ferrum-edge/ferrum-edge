@@ -2688,7 +2688,8 @@ pub struct EnvConfig {
     /// (refused under production posture). Default: 256.
     pub xds_max_streams_per_principal: usize,
     /// Maximum distinct node state keys with at least one active configuration
-    /// stream. Also bounds the ADS snapshot/nonce/identity/waypoint/scoping maps.
+    /// stream. ADS snapshots and nonces belong to streams, so the stream
+    /// budgets bound them, not this one.
     /// A state key exists only while a stream holds it, so this only binds
     /// below `xds_max_total_streams` (or when that budget is unbounded); at the
     /// defaults the total-stream budget saturates first. `0` disables the cap
