@@ -38450,7 +38450,10 @@ components:
         GraphQL HTTP representations fail closed with HTTP 400 GraphQL-style
         JSON errors (non-POST methods including GraphQL GET/`?query=` and
         GraphQL-over-SSE GET, non-JSON content types including
-        `application/graphql`, missing or unparseable bodies, JSON batch arrays,
+        `application/graphql` and form bodies, JSON declared with a charset
+        other than UTF-8, `query`, `operationName`, `variables` or `extensions`
+        in the URL query of a POST, missing or unparseable bodies, JSON batch
+        arrays,
         APQ envelopes without an inline query document, and multipart
         `operations`). The plugin attaches to HTTP and WebSocket proxies so
         WebSocket upgrade handshakes are refused before uninspectable
@@ -47065,7 +47068,8 @@ components:
               re-entry rather than after exhausting the depth limit; `details` carries the chain of
               `$ref` literals that closed the cycle
             - `SchemaTooLarge` — reference expansion exceeded the per-expansion or cumulative
-              per-document materialized-node / byte budget, an external `$ref` document exceeded
+              per-document materialized-node / byte budget (which substituted server URLs also
+              count against), an external `$ref` document exceeded
               its per-document or aggregate byte budget, the persisted external-ref snapshot
               exceeded the 128 MiB normalized or 64 MiB compressed ceiling, or the generated
               operation table exceeded the generated-config byte ceiling

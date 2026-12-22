@@ -13,7 +13,9 @@
 //! that serves TLS over TCP: the record-layer AEAD and the HKDF/PRF hash the
 //! suite carries. Key-exchange groups, signature verification, the key
 //! provider, the secure random source, and the session ticketer stay on `ring`,
-//! exactly as before.
+//! exactly as before. (An operator can add AWS-LC's post-quantum hybrid group
+//! to the TLS policy; that is independent of this selection. See
+//! [`super::selectable_kx_group`].)
 //!
 //! # QUIC packet protection stays on `ring`
 //!

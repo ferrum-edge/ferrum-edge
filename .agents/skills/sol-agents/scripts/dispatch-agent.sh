@@ -6,10 +6,12 @@ usage() {
   printf '%s\n' \
     'Usage: dispatch-agent.sh --worktree ABS_PATH --prompt-file ABS_PATH' \
     '                         --effort low|medium|high|xhigh|max|ultra' \
-    '                         [--fast | --no-fast]' >&2
+    '                         [--fast | --no-fast]' \
+    '                         [--allow-agent-config-changes]' >&2
 }
 
 worktree=''
+allow_config_changes='false'
 prompt_file=''
 effort=''
 fast='false'
@@ -58,6 +60,10 @@ while (($#)); do
       fi
       shift
       ;;
+    --allow-agent-config-changes)
+      allow_config_changes='true'
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -97,6 +103,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../../_lib/resolve-agent-bin.sh
 . "$script_dir/../../_lib/resolve-agent-bin.sh"
+# shellcheck source=../../_lib/worktree-isolation.sh
+. "$script_dir/../../_lib/worktree-isolation.sh"
 
 codex_bin=$(resolve_agent_bin codex CODEX_BIN \
   /opt/homebrew/bin/codex \
@@ -111,6 +119,7 @@ if [[ "$physical_worktree" != "$physical_root" ]]; then
   printf 'Launch path must be the git worktree root: %s\n' "$physical_root" >&2
   exit 2
 fi
+require_unchanged_agent_config "$physical_root" "$allow_config_changes" || exit 2
 
 cd "$physical_worktree"
 
@@ -125,8 +134,14 @@ if [[ "$fast" == 'true' ]]; then
   config_args+=(--config 'features.fast_mode=true')
 fi
 
+# --ignore-user-config: skip saved trust decisions. One saved for the main checkout
+#   also covers its linked worktrees and would enable the worktree's .codex
+#   config, hooks and MCP servers. Authentication still comes from CODEX_HOME.
+# --ignore-rules:       no execution-policy rules from the user or the worktree.
 exec "$codex_bin" exec \
   --model gpt-6.2-sol \
+  --ignore-user-config \
+  --ignore-rules \
   "${config_args[@]}" \
   --sandbox danger-full-access \
   --cd "$physical_worktree" \

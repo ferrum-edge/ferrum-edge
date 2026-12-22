@@ -409,6 +409,67 @@ fn snapshot_cache_is_keyed_by_node_id() {
     assert!(cache.get("node-b").unwrap().version.starts_with("v2:"));
 }
 
+/// Streams that share a cache key share its snapshot (issue #8088): the entry
+/// goes away with the last of them, and never with a stream on another key.
+#[test]
+fn snapshot_cache_keeps_a_shared_entry_until_its_last_stream_releases_it() {
+    let cache = XdsSnapshotCache::new();
+    cache.retain_key("node-a");
+    cache.retain_key("node-a");
+    cache.retain_key("node-b");
+    for node_id in ["node-a", "node-b"] {
+        cache.insert(translate_mesh_slice_to_snapshot(
+            &MeshSlice::from_gateway_config(
+                &gateway_config(),
+                MeshSliceRequest::from_xds_node(node_id.to_string(), "default".to_string()),
+            ),
+        ));
+    }
+
+    assert!(!cache.release_key("node-a"), "one stream still uses node-a");
+    assert!(cache.get("node-a").is_some());
+
+    assert!(cache.release_key("node-b"));
+    assert!(cache.get("node-b").is_none());
+    assert!(cache.get("node-a").is_some());
+
+    assert!(cache.release_key("node-a"));
+    assert!(cache.is_empty());
+    assert!(
+        !cache.release_key("node-a"),
+        "a release without a matching retain is a no-op"
+    );
+}
+
+/// A stream that retained the key before the predecessor's release finished
+/// must keep the snapshot it inserts, however the two interleave.
+#[test]
+fn snapshot_cache_departing_stream_never_evicts_its_successors_entry() {
+    let cache = XdsSnapshotCache::new();
+    let snapshot = translate_mesh_slice_to_snapshot(&MeshSlice::from_gateway_config(
+        &gateway_config(),
+        MeshSliceRequest::from_xds_node("node-a".to_string(), "default".to_string()),
+    ));
+
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                for _ in 0..1_000 {
+                    cache.retain_key("node-a");
+                    cache.insert(snapshot.clone());
+                    assert!(
+                        cache.get("node-a").is_some(),
+                        "a retained key must keep its snapshot"
+                    );
+                    cache.release_key("node-a");
+                }
+            });
+        }
+    });
+
+    assert!(cache.is_empty());
+}
+
 #[test]
 fn snapshot_reports_resource_removal_by_type_url() {
     let slice = MeshSlice::from_gateway_config(

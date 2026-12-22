@@ -24,19 +24,19 @@
 //!
 //! The **GAP-2M accept-side bridge is now implemented in the kernel `sock_ops`
 //! program** (`ebpf/ferrum-ebpf/src/sock_ops.rs`): at active-established it
-//! re-keys the connect-side record by the connection 4-tuple, and at
-//! passive-established it re-stamps that record into `FERRUM_ORIG_DST4`/
+//! re-keys the connect-side record by network namespace and connection 4-tuple,
+//! and at passive-established it re-stamps that record into `FERRUM_ORIG_DST4`/
 //! `FERRUM_ORIG_DST6` under the *accept-side* cookie. This bridge therefore
 //! mirrors accept-side-cookie records too, so the accept path's `SO_COOKIE`
 //! lookup resolves the source identity without any change to this module.
 //!
 //! **Verification status:** CI compile-checks the kernel program
-//! (`build-ebpf`), loads + attaches it on a real ≥5.7 kernel and asserts a
-//! stamped `FERRUM_ORIG_DST4` record for a captured connection (`ebpf-live`),
-//! and exercises the multi-pod NodeWaypoint datapath in the
-//! `node-waypoint-ebpf-live` gate. A tuple/byte-order mismatch fails closed
-//! (no accept-side record written), never misattributes identity. Pod-identity
-//! enrollment into
+//! (`build-ebpf`), loads + attaches it on a real kernel and asserts that the
+//! accepted sockets of two pods using the same source port each resolve to their
+//! own IPv4 and IPv6 record (`ebpf-live`), and exercises the multi-pod
+//! NodeWaypoint datapath in the `node-waypoint-ebpf-live` gate. A
+//! tuple/byte-order mismatch fails closed (no accept-side record written), never
+//! misattributes identity. Pod-identity enrollment into
 //! `identities_by_pod_uid` is wired: the resolver lazily enrolls
 //! `pod_uid` → identity by hash-joining the eBPF-stamped
 //! `(pod_uid, workload_spiffe_hash)` against the slice's
