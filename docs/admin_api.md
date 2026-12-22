@@ -3284,9 +3284,10 @@ other decoding. The endpoint reports the existing evaluator; it does not
 implement a second classifier or change connection behavior.
 
 `dangerous_ranges_blocked=true` (production default) blocks IPv4 link-local,
-`0.0.0.0/8`, multicast, limited broadcast, and the Alibaba metadata host
-`100.100.100.200`; IPv6 unspecified, link-local, multicast, and the AWS metadata
-host `fd00:ec2::254`; and recognized embedded equivalents. Ordinary loopback and
+`0.0.0.0/8`, multicast, and limited broadcast; IPv6 unspecified, link-local, and
+multicast; the exact
+[metadata hosts outside link-local](configuration.md#backend-egress--ssrf-protection);
+and recognized embedded equivalents. Ordinary loopback and
 RFC1918/ULA remain reachable under the default `both` mode. Explicit allow CIDRs
 override the baseline and mode, so baseline-on **does not mean public-only**.
 The two override-presence booleans disclose only whether parsed lists are

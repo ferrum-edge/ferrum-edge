@@ -12329,7 +12329,7 @@ components:
           format: uint64
           minimum: 1
           maximum: 86400
-          description: HTTP/2 PING interval in seconds (overrides global)
+          description: HTTP/2 PING interval in seconds, on active and idle pooled connections (overrides global)
         pool_http2_keep_alive_timeout_seconds:
           type: [integer, "null"]
           format: uint64
@@ -23137,8 +23137,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted log record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted log record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23273,8 +23273,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted NDJSON record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted NDJSON record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23478,8 +23478,8 @@ components:
           minimum: 1024
           maximum: 1048576
           description: >-
-            Maximum serialized bytes for one admitted JSON record. Oversized
-            records are dropped before enqueue.
+            Maximum serialized bytes for one admitted JSON record. A larger
+            record is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -23668,7 +23668,10 @@ components:
           maximum: 1048576
           description: >-
             Maximum retained bytes for one pre-serialized Kafka payload plus its
-            optional partition key. Oversized entries are dropped before enqueue.
+            optional partition key. A larger payload is shortened and lists the
+            cut fields in `truncated_fields`; a partition key is cut to a
+            quarter of this limit. Below 256 bytes nothing is shortened and a
+            larger entry is dropped.
             An explicit producer_config message.max.bytes must be at least
             max_entry_bytes + 128 bytes of record framing (a cross-field bound
             the constructor enforces); without one, message.max.bytes defaults
@@ -24039,7 +24042,9 @@ components:
           default: 65536
           minimum: 1024
           maximum: 1048576
-          description: Maximum serialized size of one admitted log record
+          description: >-
+            Maximum serialized size of one admitted log record. A larger record
+            is shortened and lists the cut fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -24209,9 +24214,9 @@ components:
             Maximum retained bytes for one serialized JSON line plus its Loki
             labels. Configuration is rejected unless the configured
             serializer's minimum HTTP and stream lines plus static, reserved,
-            and worst-case dynamic label values fit this budget. Request-shaped
-            fields can still make an individual serialized line exceed the
-            budget; those oversized entries are dropped before enqueue.
+            and worst-case dynamic label values fit this budget. A line that
+            request-shaped fields make larger is shortened and lists the cut
+            fields in `truncated_fields`.
         buffer_max_bytes:
           type: integer
           default: 16777216
@@ -25840,7 +25845,9 @@ components:
         `TransactionSummary.error_class` / `StreamTransactionSummary.error_class`
         and used by alert rules. `graceful_remote_close` is the HTTP/3 backend's
         spec-legal teardown signal (RFC 9114 §8.1) — the request still 502s but
-        the connection stays H3-capable. `dispatch_policy_rejected` covers
+        the connection stays H3-capable. `connection_pool_error` also covers a
+        request an HTTP/3 backend refused without processing it
+        (`H3_REQUEST_REJECTED`). `dispatch_policy_rejected` covers
         terminal gateway decisions taken before any backend dial (for example
         an unsupportable backend TLS SNI override) and is intentionally not a
         connection error, so retry policies do not fire.
@@ -47071,7 +47078,8 @@ components:
               re-entry rather than after exhausting the depth limit; `details` carries the chain of
               `$ref` literals that closed the cycle
             - `SchemaTooLarge` — reference expansion exceeded the per-expansion or cumulative
-              per-document materialized-node / byte budget, an external `$ref` document exceeded
+              per-document materialized-node / byte budget (which substituted server URLs also
+              count against), an external `$ref` document exceeded
               its per-document or aggregate byte budget, the persisted external-ref snapshot
               exceeded the 128 MiB normalized or 64 MiB compressed ceiling, or the generated
               operation table exceeded the generated-config byte ceiling
