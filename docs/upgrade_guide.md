@@ -115,6 +115,23 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that

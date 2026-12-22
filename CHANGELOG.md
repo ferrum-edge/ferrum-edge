@@ -1135,6 +1135,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   field, on any route, instead of as `Content-Length: 0`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#head-responses-lose-content-length-under-response_transformer-body-rules-7652).
 
+- **Cross-cluster mesh calls carry the destination principal on the caller's
+  metrics (#8094).** A cross-cluster target names no `mesh.spiffe_id`, so the
+  caller recorded `destination_principal="unknown"` and a Prometheus scraping
+  both clusters counted one Sidecar deny twice. The caller now reports the
+  SPIFFE ID that the peer proved in the mTLS handshake of the connection that
+  carried the call (Sidecar mesh-mTLS and HBONE, captured TCP and UDP egress
+  included). Pinned targets are unchanged, a relay is never named as the
+  destination, and a call that reached no connection stays `unknown`. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - **The `POST /mesh/egress-scope/test` docs name its `operator` role
   (#7773).** `docs/admin_api.md`, `docs/mesh.md` and `openapi.yaml` described
   the egress-scope dry-run as available with "standard admin JWT
