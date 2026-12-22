@@ -19248,14 +19248,7 @@ fn resolve_declared_udp_dial_endpoints(
             continue;
         }
         let address = endpoint.address.trim();
-        let host = match address.parse::<std::net::IpAddr>() {
-            Ok(ip) => Some(ip.to_string()),
-            Err(_) if entry.resolution == Resolution::Dns && !address.is_empty() => {
-                Some(address.to_ascii_lowercase())
-            }
-            Err(_) => None,
-        };
-        let Some(host) = host else {
+        let Some(host) = udp_endpoint_dial_host(entry, endpoint) else {
             warn!(
                 service_entry = %sanitize_startup_scalar(entry.name.to_string()),
                 namespace = %sanitize_startup_scalar(entry.namespace.to_string()),
@@ -19300,6 +19293,22 @@ fn resolve_declared_udp_dial_endpoints(
         endpoints.push(MeshEgressUdpDialEndpoint { host, port });
     }
     endpoints
+}
+
+/// The host a UDP egress port dials for one declared endpoint of `entry`, or
+/// `None` when the entry's resolution mode cannot use the address.
+fn udp_endpoint_dial_host(
+    entry: &ServiceEntry,
+    endpoint: &crate::modes::mesh::config::MeshEndpoint,
+) -> Option<String> {
+    let address = endpoint.address.trim();
+    match address.parse::<std::net::IpAddr>() {
+        Ok(ip) => Some(ip.to_string()),
+        Err(_) if entry.resolution == Resolution::Dns && !address.is_empty() => {
+            Some(address.to_ascii_lowercase())
+        }
+        Err(_) => None,
+    }
 }
 
 /// The port a UDP egress port dials on one declared endpoint, or `None` when
@@ -19749,7 +19758,6 @@ fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
         return claims;
     }
     let targets = EgressTargetResolution::new(entry);
-    let is_static = entry.resolution == Resolution::Static;
 
     let stream_host_is_served = entry.hosts.first().is_some_and(|host| {
         !crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
@@ -19774,11 +19782,8 @@ fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
     let udp_endpoints: Vec<_> = entry
         .endpoints
         .iter()
-        .filter(|endpoint| is_static && endpoint.weight != Some(0))
-        .filter_map(|endpoint| {
-            let ip: std::net::IpAddr = endpoint.address.trim().parse().ok()?;
-            Some((ip.to_string(), endpoint))
-        })
+        .filter(|endpoint| targets.dials_declared_endpoints && endpoint.weight != Some(0))
+        .filter_map(|endpoint| Some((udp_endpoint_dial_host(entry, endpoint)?, endpoint)))
         .take(MAX_EGRESS_UDP_DIAL_ENDPOINTS)
         .collect();
     let mut udp_claims = 0usize;
@@ -19789,18 +19794,22 @@ fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
         }
         if matches!(port_spec.protocol, AppProtocol::Udp) {
             let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
-            let dialed_ips: Vec<&String> = udp_endpoints
+            let mut dialed: Vec<&String> = udp_endpoints
                 .iter()
                 .filter(|(_, endpoint)| {
                     udp_endpoint_dial_port(endpoint, port_spec, numeric_target_port)
                         .is_some_and(|port| port != 0)
                 })
-                .map(|(ip, _)| ip)
+                .map(|(host, _)| host)
                 .collect();
-            if is_static && dialed_ips.is_empty() {
+            if targets.dials_declared_endpoints && dialed.is_empty() {
                 continue;
             }
-            for host in udp_hosts.iter().chain(dialed_ips) {
+            // Only a STATIC endpoint address is a destination of its own.
+            if entry.resolution != Resolution::Static {
+                dialed.clear();
+            }
+            for host in udp_hosts.iter().chain(dialed) {
                 if udp_claims >= MAX_EGRESS_UDP_DESTINATIONS {
                     break;
                 }
@@ -20166,7 +20175,8 @@ impl<'a> EgressDialPort<'a> {
 /// what [`EgressDialPort::on`] looks at, so asking about every port stays
 /// linear in the size of the entry.
 struct EgressTargetResolution<'a> {
-    /// `false`: each host is its own target, so every port has one.
+    /// [`ServiceEntry::dials_declared_endpoints`]. When it is `false`, each host
+    /// is its own target, so every port has one.
     dials_declared_endpoints: bool,
     /// How many of the entry's ports use each endpoint map key.
     port_keys: HashMap<&'a str, usize>,
@@ -20187,7 +20197,7 @@ impl<'a> EgressTargetResolution<'a> {
         }
         let active = || entry.endpoints.iter().filter(|ep| ep.weight != Some(0));
         Self {
-            dials_declared_endpoints: entry.resolution == Resolution::Static,
+            dials_declared_endpoints: entry.dials_declared_endpoints(),
             port_keys,
             active_endpoints: active().count(),
             any_endpoint_without_map: active().any(|ep| ep.ports.is_empty()),

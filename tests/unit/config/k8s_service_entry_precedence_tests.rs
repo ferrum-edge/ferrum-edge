@@ -607,3 +607,110 @@ fn a_declaration_the_gateway_skips_holds_nothing() {
         .expect("the address is admitted");
     assert_eq!(destination.namespace, "apps-dev");
 }
+
+/// A `DNS` entry with `endpoints[]` dials those instead of its host, so it
+/// holds a host, port or destination only when an endpoint serves it. The
+/// addresses are not destinations of their own, as those of a `STATIC` entry
+/// are.
+#[test]
+fn a_dns_entry_holds_what_its_endpoints_serve() {
+    let _env = EnvGuard::new(&[]);
+    let host = "pay.example.com";
+    let backend = "backend.example.net";
+    let entry = |namespace: &str, created: &str, resolution: &str, endpoints: Value| {
+        object(
+            "ServiceEntry",
+            namespace,
+            "api",
+            created,
+            json!({
+                "hosts": [host],
+                "location": "MESH_EXTERNAL",
+                "resolution": resolution,
+                "ports": [
+                    {"number": 443, "name": "web", "protocol": "HTTPS"},
+                    {"number": 5432, "name": "db", "protocol": "TCP"},
+                    {"number": 5353, "name": "dns", "protocol": "UDP"}
+                ],
+                "endpoints": endpoints
+            }),
+        )
+    };
+    let http = "HTTP host pay.example.com";
+    let tcp = "TCP port 5432";
+    let udp = "UDP destination pay.example.com port 5353";
+
+    // The older entry's endpoints, and the claims it holds with them.
+    let cases = [
+        (
+            json!([{"address": backend}, {"address": OTHER_ENDPOINT}]),
+            vec![http, tcp, udp],
+        ),
+        (json!([{"address": backend, "weight": 0}]), vec![]),
+        // HTTP and TCP skip an endpoint whose map lacks the port's name; UDP
+        // dials the service port.
+        (
+            json!([{"address": backend, "ports": {"other": 8443}}]),
+            vec![udp],
+        ),
+    ];
+    for (endpoints, held) in cases {
+        let case = endpoints.to_string();
+        let objects = vec![
+            entry("payments", OLDER, "DNS", endpoints),
+            entry(
+                "apps-dev",
+                NEWER,
+                "STATIC",
+                json!([{"address": OTHER_ENDPOINT}]),
+            ),
+        ];
+
+        let updates = plan_istio_status_updates(&objects, options());
+        let detail = status_for(&updates, "apps-dev")
+            .ferrum_detail
+            .as_ref()
+            .expect("translation detail");
+        let expected = if held.is_empty() {
+            Value::Null
+        } else {
+            held.iter()
+                .map(|claim| json!({"claim": claim, "service_entry": "payments/api"}))
+                .collect()
+        };
+        assert_eq!(detail["translation"]["conflicts"], expected, "{case}");
+
+        // The gateway serves exactly the held declarations from the older
+        // entry.
+        let gateway = egress_gateway(objects);
+        let from_older = |proxy: &Proxy| {
+            target_hosts(&gateway, proxy)
+                .iter()
+                .any(|target| target == backend)
+        };
+        assert_eq!(
+            from_older(proxy_for_host(&gateway, host)),
+            held.contains(&http),
+            "{case}"
+        );
+        let listener = gateway
+            .proxies
+            .iter()
+            .find(|proxy| proxy.listen_port == Some(5432))
+            .expect("one entry supplies the TCP port");
+        assert_eq!(from_older(listener), held.contains(&tcp), "{case}");
+        let udp_owner = |destination_host: &str| {
+            mesh(&gateway)
+                .egress_udp_destinations
+                .iter()
+                .find(|destination| destination.host == destination_host)
+                .map(|destination| destination.namespace.as_str())
+        };
+        assert_eq!(
+            udp_owner(host) == Some("payments"),
+            held.contains(&udp),
+            "{case}"
+        );
+        assert_eq!(udp_owner(OTHER_ENDPOINT), Some("apps-dev"), "{case}");
+    }
+}
