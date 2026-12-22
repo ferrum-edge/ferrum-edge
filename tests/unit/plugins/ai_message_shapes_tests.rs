@@ -414,7 +414,7 @@ fn request_documents_are_the_body_or_the_entries_of_a_batch() {
     };
 
     let plain = json!({"model": "one", "messages": []});
-    assert_eq!(documents(&plain), [plain.clone()]);
+    assert_eq!(documents(&plain), vec![plain.clone()]);
 
     let first = json!({"model": "one"});
     let second = json!({"requests": [{"params": {"model": "nested"}}]});
