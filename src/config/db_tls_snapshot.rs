@@ -202,6 +202,27 @@ fn snapshot_error(message: &'static str) -> sqlx::Error {
     sqlx::Error::Configuration(message.into())
 }
 
+/// Whether `db_url` hands the driver a client certificate and its key.
+///
+/// Reads the parameters the snapshot reads, with the same precedence: the last
+/// value of each kind wins. `PGSSLCERT` and `PGSSLKEY` do not count, because
+/// the snapshot neither pins nor reloads material that comes from them.
+pub(crate) fn has_client_identity(db_url: &str, db_type: &str) -> bool {
+    let Ok(url) = url::Url::parse(db_url) else {
+        return false;
+    };
+    let (mut cert, mut key) = (false, false);
+    for (name, value) in url.query_pairs() {
+        let present = !value.trim().is_empty();
+        match material_kind(db_type, &name) {
+            Some(MaterialKind::Cert) => cert = present,
+            Some(MaterialKind::Key) => key = present,
+            _ => {}
+        }
+    }
+    cert && key
+}
+
 fn material_kind(db_type: &str, key: &str) -> Option<MaterialKind> {
     match (db_type, key) {
         ("postgres", "sslrootcert" | "ssl-root-cert" | "ssl-ca")

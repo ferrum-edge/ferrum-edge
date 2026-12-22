@@ -1520,10 +1520,24 @@ first and unchanged. The tunnel is dispatched at the same point in
 RFC 9298 lets the *client* name the destination, so the destination is
 **admitted, not load balanced**: the requested `target_host:target_port` must
 already be configured for the matched proxy — its `backend_host:backend_port`,
-or one of the referenced upstream's targets. Anything else is refused with 403
+or a target of the referenced upstream. Anything else is refused with 403
 before a socket exists, so a CONNECT-UDP route can never reach further than the
 ordinary HTTP route on the same proxy. Operators express the allow-list simply
 by pointing the proxy's upstream at the destinations they intend to expose.
+
+For an upstream-backed route the admitted set is the pool that ordinary requests
+on the route are balanced over, taken from the load balancer's own index:
+
+- With `upstream_subset`, only targets in that subset are admitted. An unknown
+  subset, or one that no target matches, admits nothing. A `host:port` listed in
+  several subsets is admitted by a route on any of them.
+- When a port override applies to the route's first pick (every target is on
+  the overridden port, or `backend_port` names it), only targets on that port
+  are admitted.
+- Without either, every target of the upstream is admitted.
+
+A target outside the pool gets the same 403 and the same reason token
+(`connect_udp_target_not_allowed`) as one that is not in the upstream at all.
 
 "Not load balanced" is structural, not incidental: the HTTP/3 handler runs no
 upstream selection at all for a CONNECT-UDP request
@@ -1536,21 +1550,22 @@ failure history is not evidence about a UDP destination (the handler still
 releases any probe slot it is handed, as defence in depth).
 
 Admission does reuse the balancer's health-aware RFC 2782 SRV priority
-boundary, without advancing a cursor. A client that names a standby-tier
-`host:port` while a lower-numbered tier still has a healthy member is refused
-with the same 403 as an unconfigured destination; the gateway-side reason
-token is `connect_udp_target_srv_tier_standby`. An upstream with no SRV
-priority tags is unaffected. If every member is unhealthy, the same
-all-unhealthy degraded fallback as selection applies (every tagged member is
-eligible).
+boundary over that same pool, without advancing a cursor. A client that names a
+standby-tier `host:port` while a lower-numbered tier of the pool still has a
+healthy member is refused with the same 403 as an unconfigured destination; the
+gateway-side reason token is `connect_udp_target_srv_tier_standby`. The same
+token covers a target that is unhealthy while another member of the pool is
+healthy. If every member is unhealthy, the behavior is that of selection: a
+route without a subset falls back to every member of its pool, while a route
+with `upstream_subset` admits nothing until a member of the subset recovers.
 
 Admission is bound to the exact requested member, which is what makes the
 transport screening sound: the matched target must be one a **direct UDP dial**
 may reach. A destination tagged for HBONE, sidecar mTLS, cross-cluster
 east-west, or Unix-socket dispatch is refused, even when another member of the
 same upstream is directly dialable, and even when the same `host:port` also
-appears untagged — the whole matching set is screened, so a duplicate cannot
-launder a transport-constrained sibling. All three refusal kinds —
+appears untagged or in another subset — the whole matching set is screened, so a
+duplicate cannot launder a transport-constrained sibling. All three refusal kinds —
 unconfigured (`connect_udp_target_not_allowed`), standby SRV tier
 (`connect_udp_target_srv_tier_standby`), and transport-required
 (`connect_udp_target_transport_required`) — return the same 403 and the same
@@ -1560,8 +1575,9 @@ egress policy is likewise evaluated against the requested host and this
 route's effective `dns_override`, not against a selected backend.
 
 The live generation re-check re-runs configuration and transport screening, not
-the health-aware SRV gate. A reload that newly requires another transport for
-the destination withdraws the tunnel instead of letting it outlive the policy;
+the health-aware SRV gate. A reload that moves the target out of the route's
+subset, pins the route to another subset, or newly requires another transport
+for the destination withdraws the tunnel instead of letting it outlive the policy;
 a transient health flap, a recovered primary SRV tier, or a passive ejection
 does not, because CONNECT-UDP is admitted, never balanced, and a live tunnel
 must not self-terminate on health state.
@@ -1853,7 +1869,7 @@ closed. This is deliberately not general policy reauthentication.
   CONNECT-UDP traffic against a real UDP echo server, plus spoofed-destination,
   malformed-template, non-HTTPS-`:scheme`, forbidden-field,
   unknown-`:protocol`, oversize-capsule, FIN-mid-capsule, disabled-profile,
-  and reload-withdrawal coverage, plus a mixed upstream whose HBONE-tagged
+  reload-withdrawal, and route-subset coverage, plus a mixed upstream whose HBONE-tagged
   member is refused while its directly dialable sibling relays, and an open
   backend circuit breaker that does not govern the tunnel. The stream-end
   assertions distinguish a clean FIN from a reset; neither accepts "either".

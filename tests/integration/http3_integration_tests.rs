@@ -188,6 +188,13 @@ mod backend_early_stream_end_and_drain;
 #[path = "http3_backend_client/header_section_too_large_tests.rs"]
 mod backend_header_section_too_large;
 
+// Native gRPC over the HTTP/3 frontend, on both the native HTTP/3 backend relay
+// and the HTTP/2 bridge: the logged terminal status and `ai_request_guard`'s
+// prefix peek. A submodule so the existing `http3_integration_tests` shard
+// filter runs it.
+#[path = "http3_backend_client/grpc_relay_tests.rs"]
+mod backend_grpc_relay;
+
 // The opt-in post-quantum hybrid group on the HTTPS and HTTP/3 listeners
 // (issue #8097). A submodule so the existing `http3_integration_tests` shard
 // filter runs it.

@@ -424,7 +424,6 @@ fn the_admin_port_leaves_inbound_capture_only_in_the_families_the_scrape_uses() 
     ] {
         let mut vars = vec![
             ("FERRUM_MESH_CAPTURE_MODE", "iptables"),
-            ("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS", "0.0.0.0/0,::/0"),
             ("FERRUM_MESH_CAPTURE_UDP_ENABLED", "true"),
         ];
         if let Some(cidrs) = cidrs {

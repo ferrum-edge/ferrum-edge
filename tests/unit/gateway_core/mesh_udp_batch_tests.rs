@@ -1,6 +1,8 @@
 //! Batched framed-datagram tunnel writes on the mesh UDP path (issue #5048):
 //! `FrameBatch` bounds, FIFO drain of already-queued datagrams, byte-reservation
-//! release, exact partial-write accounting, and the write deadline.
+//! release, exact partial-write accounting, and the write deadline. Also the
+//! `FrameForwarder` that moves the same framing between two tunnels (issue
+//! #8087).
 
 use std::pin::Pin;
 use std::sync::Arc;
@@ -11,10 +13,10 @@ use std::time::Duration;
 use bytes::{Bytes, BytesMut};
 use ferrum_edge::proxy::mesh_udp_capture::{QueueDrain, drain_queued_datagrams};
 use ferrum_edge::proxy::mesh_udp_frame::{
-    BatchWriteFailureKind, FrameBatch, MAX_BATCH_BUFFER_BYTES, MAX_BATCH_DATAGRAMS,
-    MAX_BATCH_WIRE_BYTES, MAX_FRAME_PAYLOAD, read_datagram,
+    BatchWriteFailureKind, ForwardEnd, FrameBatch, FrameForwarder, MAX_BATCH_BUFFER_BYTES,
+    MAX_BATCH_DATAGRAMS, MAX_BATCH_WIRE_BYTES, MAX_FRAME_PAYLOAD, encode_datagram, read_datagram,
 };
-use tokio::io::AsyncWrite;
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 /// Decode every whole frame in `wire` (no I/O) and return the payloads.
 fn decode_all(wire: &[u8]) -> Vec<Vec<u8>> {
@@ -35,6 +37,8 @@ fn decode_all(wire: &[u8]) -> Vec<Vec<u8>> {
 /// forever) once `stall_after` bytes were accepted.
 struct ScriptedSink {
     written: Vec<u8>,
+    /// Accepted `poll_write` calls.
+    writes: usize,
     chunk: usize,
     fail_after: Option<usize>,
     stall_after: Option<usize>,
@@ -44,6 +48,7 @@ impl ScriptedSink {
     fn new(chunk: usize) -> Self {
         Self {
             written: Vec::new(),
+            writes: 0,
             chunk,
             fail_after: None,
             stall_after: None,
@@ -79,6 +84,7 @@ impl AsyncWrite for ScriptedSink {
             n = n.min(limit - done);
         }
         self.written.extend_from_slice(&buf[..n]);
+        self.writes += 1;
         Poll::Ready(Ok(n))
     }
 
@@ -420,4 +426,242 @@ async fn drain_keeps_zero_length_datagrams_distinct() {
         vec![Vec::new(), b"x".to_vec(), Vec::new()]
     );
     drop(tx);
+}
+
+// ── FrameForwarder (issue #8087) ───────────────────────────────────────────
+
+/// How a [`ScriptedSource`] behaves once its bytes are used up.
+#[derive(Clone, Copy)]
+enum SourceEnd {
+    Eof,
+    Error(std::io::ErrorKind),
+    /// Nothing more is readable yet.
+    Pending,
+}
+
+/// Source that yields `wire` in `chunk` byte reads, then ends as told.
+struct ScriptedSource {
+    wire: Vec<u8>,
+    read: usize,
+    chunk: usize,
+    end: SourceEnd,
+}
+
+impl AsyncRead for ScriptedSource {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let left = self.wire.len() - self.read;
+        if left == 0 {
+            return match self.end {
+                SourceEnd::Eof => Poll::Ready(Ok(())),
+                SourceEnd::Error(kind) => Poll::Ready(Err(kind.into())),
+                SourceEnd::Pending => Poll::Pending,
+            };
+        }
+        let n = left.min(self.chunk).min(buf.remaining());
+        let start = self.read;
+        buf.put_slice(&self.wire[start..start + n]);
+        self.read += n;
+        Poll::Ready(Ok(()))
+    }
+}
+
+fn framed(datagrams: &[Vec<u8>]) -> Vec<u8> {
+    let mut wire = BytesMut::new();
+    for datagram in datagrams {
+        encode_datagram(&mut wire, datagram).expect("encode");
+    }
+    wire.to_vec()
+}
+
+fn source(wire: Vec<u8>, chunk: usize, end: SourceEnd) -> ScriptedSource {
+    ScriptedSource {
+        wire,
+        read: 0,
+        chunk,
+        end,
+    }
+}
+
+/// One `poll_forward` call with an inert waker.
+fn poll_forward_once(
+    forwarder: &mut FrameForwarder,
+    source: &mut ScriptedSource,
+    sink: &mut ScriptedSink,
+    last_activity_ms: &mut u64,
+) -> Poll<ForwardEnd> {
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    forwarder.poll_forward(&mut cx, source, sink, last_activity_ms)
+}
+
+/// Poll until the direction ends. Bounded: every script here ends.
+fn forward_to_end(
+    forwarder: &mut FrameForwarder,
+    source: &mut ScriptedSource,
+    sink: &mut ScriptedSink,
+) -> ForwardEnd {
+    let mut last_activity_ms = 0;
+    for _ in 0..100_000 {
+        if let Poll::Ready(end) = poll_forward_once(forwarder, source, sink, &mut last_activity_ms)
+        {
+            return end;
+        }
+    }
+    panic!("the forwarder never ended");
+}
+
+#[test]
+fn frame_forwarder_passes_frames_through_and_counts_only_payload() {
+    // The maximal datagram is larger than the forwarder's buffer, so it crosses
+    // in pieces.
+    let datagrams = vec![
+        b"one".to_vec(),
+        Vec::new(),
+        vec![7u8; 300],
+        vec![9u8; MAX_FRAME_PAYLOAD],
+        b"last".to_vec(),
+    ];
+    let wire = framed(&datagrams);
+    let payload: usize = datagrams.iter().map(Vec::len).sum();
+    for read_chunk in [1usize, 2, 3, 7, 1024, usize::MAX] {
+        for write_chunk in [1usize, 5, 1024, usize::MAX] {
+            let mut forwarder = FrameForwarder::new();
+            let mut source = source(wire.clone(), read_chunk, SourceEnd::Eof);
+            let mut sink = ScriptedSink::new(write_chunk);
+            let end = forward_to_end(&mut forwarder, &mut source, &mut sink);
+            assert_eq!(end, ForwardEnd::ReaderClosed);
+            assert_eq!(decode_all(&sink.written), datagrams);
+            assert_eq!(forwarder.payload_bytes(), payload as u64);
+        }
+    }
+}
+
+/// Everything already readable leaves in one write, and an isolated datagram
+/// does not wait for more.
+#[test]
+fn frame_forwarder_gathers_ready_datagrams_and_never_waits_for_more() {
+    let datagrams: Vec<Vec<u8>> = (0..100u8).map(|n| vec![n; 20]).collect();
+    let mut forwarder = FrameForwarder::new();
+    let mut source = source(framed(&datagrams), 22, SourceEnd::Pending);
+    let mut sink = ScriptedSink::new(usize::MAX);
+    let mut last_activity_ms = 0;
+    assert!(
+        poll_forward_once(
+            &mut forwarder,
+            &mut source,
+            &mut sink,
+            &mut last_activity_ms
+        )
+        .is_pending()
+    );
+    assert_eq!(sink.writes, 1, "one write for the whole burst");
+    assert_eq!(decode_all(&sink.written), datagrams);
+    assert_eq!(forwarder.payload_bytes(), 2_000);
+    assert_eq!(
+        forwarder.write_blocked_ms(u64::MAX),
+        None,
+        "the forwarder waits for the reader, not for a write"
+    );
+}
+
+#[test]
+fn frame_forwarder_writes_what_it_read_before_reporting_a_read_error() {
+    let datagrams = vec![b"kept".to_vec()];
+    let mut forwarder = FrameForwarder::new();
+    let mut source = source(
+        framed(&datagrams),
+        usize::MAX,
+        SourceEnd::Error(std::io::ErrorKind::ConnectionReset),
+    );
+    let mut sink = ScriptedSink::new(3);
+    let end = forward_to_end(&mut forwarder, &mut source, &mut sink);
+    assert_eq!(
+        end,
+        ForwardEnd::ReadFailed(std::io::ErrorKind::ConnectionReset)
+    );
+    assert_eq!(decode_all(&sink.written), datagrams);
+    assert_eq!(forwarder.payload_bytes(), 4);
+}
+
+/// A datagram the writer did not take in full is not counted, however the
+/// direction ends.
+#[test]
+fn frame_forwarder_counts_only_datagrams_delivered_in_full() {
+    let wire = framed(&[b"first".to_vec(), b"second".to_vec()]);
+
+    let mut forwarder = FrameForwarder::new();
+    let mut failing = ScriptedSink::new(usize::MAX);
+    failing.fail_after = Some(9);
+    let end = forward_to_end(
+        &mut forwarder,
+        &mut source(wire.clone(), usize::MAX, SourceEnd::Eof),
+        &mut failing,
+    );
+    assert_eq!(end, ForwardEnd::WriteFailed(std::io::ErrorKind::BrokenPipe));
+    assert_eq!(forwarder.payload_bytes(), 5);
+
+    // The peer closes inside a frame: the partial frame is passed on, where the
+    // far decoder drops it, and is not counted.
+    let mut forwarder = FrameForwarder::new();
+    let cut = wire[..wire.len() - 1].to_vec();
+    let mut sink = ScriptedSink::new(usize::MAX);
+    let end = forward_to_end(
+        &mut forwarder,
+        &mut source(cut.clone(), usize::MAX, SourceEnd::Eof),
+        &mut sink,
+    );
+    assert_eq!(end, ForwardEnd::ReaderClosed);
+    assert_eq!(sink.written, cut);
+    assert_eq!(forwarder.payload_bytes(), 5);
+}
+
+/// The stall clock runs only while a write makes no progress, and a source that
+/// keeps sending into the stall never grows the forwarder's one buffer.
+#[test]
+fn frame_forwarder_times_a_blocked_write_and_stays_bounded() {
+    let wire = framed(&[vec![1u8; MAX_FRAME_PAYLOAD]]);
+    let mut forwarder = FrameForwarder::new();
+    let mut source = source(wire, 1024, SourceEnd::Eof);
+    let mut sink = ScriptedSink::new(usize::MAX);
+    sink.stall_after = Some(100);
+    // The monotonic clock starts at its first reading, so zero is a valid stamp.
+    let mut last_activity_ms = u64::MAX;
+    assert_eq!(forwarder.write_blocked_ms(0), None);
+    for _ in 0..50 {
+        assert!(
+            poll_forward_once(
+                &mut forwarder,
+                &mut source,
+                &mut sink,
+                &mut last_activity_ms
+            )
+            .is_pending()
+        );
+    }
+    assert_ne!(
+        last_activity_ms,
+        u64::MAX,
+        "arriving bytes refresh the idle clock"
+    );
+    let now = ferrum_edge::socket_opts::monotonic_now_ms();
+    let blocked = forwarder
+        .write_blocked_ms(now + 5_000)
+        .expect("the write is blocked");
+    assert!(blocked >= 5_000, "blocked for {blocked}ms");
+    assert_eq!(
+        source.read, MAX_BATCH_WIRE_BYTES,
+        "backpressure: nothing past the one buffer is read"
+    );
+
+    // Progress stops the clock.
+    sink.stall_after = None;
+    assert_eq!(
+        forward_to_end(&mut forwarder, &mut source, &mut sink),
+        ForwardEnd::ReaderClosed
+    );
+    assert_eq!(forwarder.write_blocked_ms(now + 5_000), None);
+    assert_eq!(forwarder.payload_bytes(), MAX_FRAME_PAYLOAD as u64);
 }

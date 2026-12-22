@@ -26,10 +26,10 @@ use tokio_rustls::TlsAcceptor;
 use tracing::{debug, error, info, warn};
 
 use crate::capture::{
-    CaptureConfig, CaptureMode, DEFAULT_PROXY_UID, FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
-    ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION, IncludeOutboundPorts, Ip6TablesMode, IptablesPlan,
-    UdpCaptureSettings, include_outbound_ports_from_annotations, udp_capture_settings_from_env,
-    validate_cidr_list,
+    CaptureConfig, CaptureMode, DEFAULT_PROXY_UID, DEFAULT_SIDECAR_INCLUDE_CIDRS,
+    FERRUM_INCLUDE_OUTBOUND_PORTS_ANNOTATION, ISTIO_INCLUDE_OUTBOUND_PORTS_ANNOTATION,
+    IncludeOutboundPorts, Ip6TablesMode, IptablesPlan, UdpCaptureSettings,
+    include_outbound_ports_from_annotations, udp_capture_settings_from_env, validate_cidr_list,
 };
 use crate::config::EnvConfig;
 use crate::config::conf_file::resolve_ferrum_var;
@@ -268,6 +268,13 @@ impl InjectorConfig {
             &resolve_ferrum_var("FERRUM_MESH_IP6TABLES_ENABLED")
                 .unwrap_or_else(|| "auto".to_string()),
         )?;
+        if capture_mode == CaptureMode::Iptables && ip6tables_mode == Ip6TablesMode::Disabled {
+            warn!(
+                "FERRUM_MESH_IP6TABLES_ENABLED=false: injected pods capture IPv4 only. A pod with \
+                 an IPv6 address receives and sends IPv6 traffic outside the mesh, without mTLS \
+                 or authorization. Use auto unless no injected pod has IPv6"
+            );
+        }
         let UdpCaptureSettings {
             udp_capture_enabled,
             udp_outbound_port,
@@ -2090,9 +2097,11 @@ fn sidecar_udp_capture_active(config: &InjectorConfig) -> bool {
         && config.capture_mode == CaptureMode::Iptables
 }
 
-/// Whether this pod's rendered capture plan actually installs `ip6tables`
-/// REDIRECT rules, so the sidecar must plan an IPv6-capable TCP capture
-/// listener (issue #4271).
+/// Whether this pod's rendered capture plan contains `ip6tables` REDIRECT
+/// rules, so the sidecar must plan an IPv6-capable TCP capture listener
+/// (issue #4271). Every iptables-captured pod does unless the operator set
+/// `FERRUM_MESH_IP6TABLES_ENABLED=false`; a pod that turns out to have no IPv6
+/// drops the IPv6 half of the listener plan at bind time.
 ///
 /// Gated on `CaptureMode::Iptables` for the same reason
 /// [`sidecar_udp_capture_active`] is: the netfilter rules come from the iptables
@@ -2153,14 +2162,19 @@ fn sidecar_env(
         }));
     }
     // Tell the sidecar which address families its capture listeners must serve
-    // (issue #4271). The init container emits `ip6tables` REDIRECT rules
-    // whenever the pod's resolved capture scope carries an IPv6 CIDR; without
-    // this signal the runtime would bind an IPv4-only listener and every
-    // captured IPv6 connection would be refused with `ECONNREFUSED` while the
-    // pod reports ready. Derived from the SAME rendered plan the init container
-    // runs, so producer and consumer cannot disagree.
+    // (issue #4271). Without this signal the runtime could bind an IPv4-only
+    // listener and every captured IPv6 connection would be refused with
+    // `ECONNREFUSED` while the pod reports ready. Derived from the SAME rendered
+    // plan the init container runs, so producer and consumer cannot disagree.
+    // The operator's opt-out travels as the rule producer's own setting, because
+    // the sidecar derives IPv6 capture from its iptables capture mode otherwise.
     if sidecar_capture_ipv6_active(config, pod) {
         env.push(json!({"name": "FERRUM_MESH_CAPTURE_IPV6_ENABLED", "value": "true"}));
+    } else if config.capture_mode == CaptureMode::Iptables {
+        env.push(json!({
+            "name": "FERRUM_MESH_IP6TABLES_ENABLED",
+            "value": Ip6TablesMode::Disabled.as_env_value()
+        }));
     }
     // Rewritten kubelet application probes (issue #4533). Emitted ONLY when
     // the pod actually has rewritten probes, so an unprobed workload does not
@@ -2499,7 +2513,9 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
     capture.tproxy_mark = config.tproxy_mark;
     capture.udp_dns_capture_enabled = config.udp_dns_capture_enabled;
 
-    // CIDR resolution layered on top of injector-level defaults:
+    // CIDR resolution layered on top of injector-level defaults. These lists
+    // scope OUTBOUND capture only; inbound capture covers both address families
+    // whatever they contain.
     //   - `includeOutboundIPRanges` REPLACES the env-derived include list when
     //     present (Istio semantics: include-overrides-include).
     //   - `excludeOutboundIPRanges` APPENDS to the env-derived exclude list.
@@ -2523,7 +2539,10 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
         _ if !config.include_outbound_cidrs.is_empty() => {
             (config.include_outbound_cidrs.clone(), true)
         }
-        _ => (vec!["0.0.0.0/0".to_string()], false),
+        _ => (
+            Vec::from(DEFAULT_SIDECAR_INCLUDE_CIDRS.map(str::to_string)),
+            false,
+        ),
     };
     capture.include_cidrs = resolved_include;
     capture.include_cidrs_explicit = include_cidrs_explicit;
@@ -5552,7 +5571,7 @@ mod tests {
 
         let capture = capture_config(&config, &pod).expect("capture config");
 
-        assert_eq!(capture.include_cidrs, vec!["0.0.0.0/0".to_string()]);
+        assert_eq!(capture.include_cidrs, DEFAULT_SIDECAR_INCLUDE_CIDRS);
         assert!(
             !capture.include_cidrs_explicit,
             "implicit catch-all include must be distinguishable from operator-provided CIDRs"
@@ -5630,9 +5649,8 @@ mod tests {
         let capture = capture_config(&config, &pod).expect("capture config");
 
         assert_eq!(
-            capture.include_cidrs,
-            vec!["0.0.0.0/0".to_string()],
-            "empty annotation + empty env must default to 0.0.0.0/0 (must NOT produce zero include rules)"
+            capture.include_cidrs, DEFAULT_SIDECAR_INCLUDE_CIDRS,
+            "empty annotation + empty env must default to every destination (must NOT produce zero include rules)"
         );
         assert!(!capture.include_cidrs_explicit);
     }
