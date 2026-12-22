@@ -122,11 +122,11 @@
       },
       "reaffirmation": null,
       "retirement": {
-        "trigger": "A compatible SQLx release resolves the rustls CryptoProvider from CryptoProvider::get_default() first (falling back to the feature-selected provider only when unset) while refusing a non-FIPS process default on a FIPS rustls build.",
+        "trigger": "A compatible SQLx release ships transact-rs/sqlx#4553, whose AnyConnectOptions::rustls_config lets Ferrum pass a ClientConfig built from its own provider to PostgreSQL and MySQL connections. SQLx deliberately does not read CryptoProvider::get_default(), which rustls 0.24 deletes, so this patch must also be gone before Ferrum moves to rustls 0.24.",
         "co_retirement_group": null,
         "compatible_release_test": {
           "status": "not_started",
-          "notes": null
+          "notes": "transact-rs/sqlx#4553 merged 2026-12-17; no SQLx release contained it as of 2026-12-21 (newest: 0.9.1)."
         }
       },
       "regression_tests": [
@@ -134,7 +134,7 @@
         "vendor/sqlx-core-0.9.1-ferrum-patched (tls_rustls::tests::connector_falls_back_to_feature_provider_when_no_default_is_installed)",
         "vendor/sqlx-core-0.9.1-ferrum-patched (tls_rustls::tests::connector_errors_without_panicking_when_installed_provider_has_no_suites)",
         "tests/unit/tls/fips_kx_group_order_tests.rs::sqlx_postgres_and_mysql_tls_use_process_default_provider_order",
-        "tests/unit/tls/fips_kx_group_order_tests.rs::sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run",
+        "tests/unit/tls/fips_kx_group_order_tests.rs::sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run",
         "tests/unit/tls/fips_kx_group_order_tests.rs::fips_sqlx_tls_refuses_non_fips_process_default_provider"
       ]
     },

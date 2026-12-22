@@ -127,6 +127,14 @@ fn ordering_only_reorders_and_keeps_unnamed_groups_in_place() {
 
 const SQLX_KX_ORDER_CHILD: &str = "SQLX_KX_ORDER_TEST_CHILD";
 
+/// Bound every wait in these tests, so a driver that never dials (or never
+/// answers) fails the assertion instead of hanging the test binary.
+async fn bounded<T>(what: &str, future: impl std::future::Future<Output = T>) -> T {
+    tokio::time::timeout(std::time::Duration::from_secs(30), future)
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {what}"))
+}
+
 fn run_sqlx_child(test_name: &str) {
     let test_path = format!("unit::tls::fips_kx_group_order_tests::{test_name}");
     let output = std::process::Command::new(std::env::current_exe().expect("test executable"))
@@ -271,8 +279,14 @@ fn sqlx_postgres_and_mysql_tls_use_process_default_provider_order() {
             .port();
         let pg_server = tokio::spawn(serve_postgres_ssl_and_capture_groups(pg_listener));
         let pg_url = format!("postgres://ferrum:pw@127.0.0.1:{pg_port}/ferrum?sslmode=require");
-        let _ = sqlx::AnyConnection::connect(&pg_url).await;
-        let pg_groups = pg_server.await.expect("Postgres server task");
+        let _ = bounded(
+            "the PostgreSQL connect",
+            sqlx::AnyConnection::connect(&pg_url),
+        )
+        .await;
+        let pg_groups = bounded("the PostgreSQL ClientHello", pg_server)
+            .await
+            .expect("Postgres server task");
         assert_eq!(
             pg_groups, expected,
             "PostgreSQL TLS ClientHello must inherit Ferrum's pinned process-default KX order"
@@ -288,8 +302,14 @@ fn sqlx_postgres_and_mysql_tls_use_process_default_provider_order() {
         let mysql_server = tokio::spawn(serve_mysql_ssl_and_capture_groups(mysql_listener));
         let mysql_url =
             format!("mysql://ferrum:pw@127.0.0.1:{mysql_port}/ferrum?ssl-mode=REQUIRED");
-        let _ = sqlx::AnyConnection::connect(&mysql_url).await;
-        let mysql_groups = mysql_server.await.expect("MySQL server task");
+        let _ = bounded(
+            "the MySQL connect",
+            sqlx::AnyConnection::connect(&mysql_url),
+        )
+        .await;
+        let mysql_groups = bounded("the MySQL ClientHello", mysql_server)
+            .await
+            .expect("MySQL server task");
         assert_eq!(
             mysql_groups, expected,
             "MySQL TLS ClientHello must inherit Ferrum's pinned process-default KX order"
@@ -298,9 +318,9 @@ fn sqlx_postgres_and_mysql_tls_use_process_default_provider_order() {
 }
 
 #[test]
-fn sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run() {
+fn sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run() {
     if std::env::var_os(SQLX_KX_ORDER_CHILD).is_none() {
-        run_sqlx_child("sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run");
+        run_sqlx_child("sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run");
         return;
     }
 
@@ -348,7 +368,9 @@ fn sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run() {
         let acquire = tokio::spawn(async move {
             let _ = pool.acquire().await;
         });
-        let pg_groups = pg_server.await.expect("Postgres server task");
+        let pg_groups = bounded("the PostgreSQL ClientHello", pg_server)
+            .await
+            .expect("Postgres server task");
         acquire.abort();
         assert_eq!(
             pg_groups, expected,
@@ -406,16 +428,21 @@ fn fips_sqlx_tls_refuses_non_fips_process_default_provider() {
                 .expect("read after Postgres TLS refusal")
         });
         let pg_url = format!("postgres://ferrum:pw@127.0.0.1:{pg_port}/ferrum?sslmode=require");
-        let pg_err = sqlx::AnyConnection::connect(&pg_url)
-            .await
-            .expect_err("FIPS build must refuse non-FIPS process default for PostgreSQL");
+        let pg_err = bounded(
+            "the PostgreSQL connect",
+            sqlx::AnyConnection::connect(&pg_url),
+        )
+        .await
+        .expect_err("FIPS build must refuse non-FIPS process default for PostgreSQL");
         assert!(
             matches!(pg_err, sqlx::Error::Tls(_))
                 && pg_err.to_string().contains("not FIPS-approved"),
             "expected FIPS refusal for PostgreSQL, got: {pg_err:?}"
         );
         assert_eq!(
-            pg_server.await.expect("Postgres server task"),
+            bounded("the PostgreSQL disconnect", pg_server)
+                .await
+                .expect("Postgres server task"),
             0,
             "PostgreSQL must close without sending a TLS ClientHello"
         );
@@ -441,16 +468,21 @@ fn fips_sqlx_tls_refuses_non_fips_process_default_provider() {
         });
         let mysql_url =
             format!("mysql://ferrum:pw@127.0.0.1:{mysql_port}/ferrum?ssl-mode=REQUIRED");
-        let mysql_err = sqlx::AnyConnection::connect(&mysql_url)
-            .await
-            .expect_err("FIPS build must refuse non-FIPS process default for MySQL");
+        let mysql_err = bounded(
+            "the MySQL connect",
+            sqlx::AnyConnection::connect(&mysql_url),
+        )
+        .await
+        .expect_err("FIPS build must refuse non-FIPS process default for MySQL");
         assert!(
             matches!(mysql_err, sqlx::Error::Tls(_))
                 && mysql_err.to_string().contains("not FIPS-approved"),
             "expected FIPS refusal for MySQL, got: {mysql_err:?}"
         );
         assert_eq!(
-            mysql_server.await.expect("MySQL server task"),
+            bounded("the MySQL disconnect", mysql_server)
+                .await
+                .expect("MySQL server task"),
             0,
             "MySQL must close without sending SSLRequest or a TLS ClientHello"
         );

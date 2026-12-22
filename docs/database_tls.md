@@ -80,27 +80,24 @@ inherit Ferrum's bootstrapped provider:
   (`X25519`, `secp256r1`, `secp384r1`) and CPU-selected TLS record-layer cipher
   suites (`FERRUM_TLS_AEAD_BACKEND`).
 - **`fips` builds:** Ferrum's pinned FIPS key-exchange group order
-  (`secp256r1`, `secp384r1`, `X25519MLKEM768`) over the AWS-LC FIPS module. On
-  a `fips` build, `sqlx-core` also fails closed if a non-FIPS process-default
-  provider is installed instead of silently downgrading SQL TLS outside the
-  module.
+  (`secp256r1`, `secp384r1`, `X25519MLKEM768`) over the AWS-LC FIPS module. If
+  an embedding application installed a non-FIPS process-default provider first,
+  a PostgreSQL or MySQL TLS connection fails with an error instead of leaving
+  the module, whatever `FERRUM_FIPS_MODE` says.
 
-**MongoDB driver limitation:** the Rust `mongodb` driver (checked on 3.10.2 and
-3.11.0) does not accept a custom `rustls::ClientConfig` or `CryptoProvider` in
-`TlsOptions` and ignores `CryptoProvider::get_default()`, constructing its
-feature-selected `default_provider()` directly on every client build. MongoDB
-TLS handshakes therefore do not inherit Ferrum's pinned key-exchange group
-order or `FERRUM_TLS_AEAD_BACKEND`:
+**MongoDB driver limitation:** the Rust `mongodb` driver (checked in 3.10.2 and
+3.11.0) accepts no rustls `ClientConfig` or `CryptoProvider` and never reads the
+process default; it calls the `default_provider()` its Cargo feature selects.
+MongoDB TLS handshakes therefore do not follow Ferrum's pinned key-exchange
+group order or `FERRUM_TLS_AEAD_BACKEND`:
 
-- On ordinary (`crypto-ring`) builds (`mongodb` 3.10.2 with `rustls-tls`),
-  MongoDB calls `rustls::crypto::ring::default_provider()`, which on rustls
-  0.23.48 leads TLS 1.3 ClientHellos with `secp384r1` ahead of `X25519`.
-- On `fips` builds with `FERRUM_FIPS_MODE=off` (`mongodb/rustls-tls-aws-lc`
-  unified with `rustls/fips`), MongoDB still uses the AWS-LC FIPS module rather
-  than `ring`, but offers rustls 0.23.48's unpinned AWS-LC default order
-  (`X25519MLKEM768` first rather than `secp256r1`). Under
-  `FERRUM_FIPS_MODE=enforce`, MongoDB config stores are refused outright
-  ([`docs/fips.md`](fips.md)).
+- **Ordinary builds:** the driver uses `ring` with rustls's own order, which
+  since rustls 0.23.48 puts `secp384r1` ahead of `X25519`. A server that prefers
+  another group can then add one round trip to each new connection.
+- **`fips` builds:** the driver's TLS uses the AWS-LC FIPS module, never `ring`,
+  but in rustls's own order, with `X25519MLKEM768` first.
+  `FERRUM_FIPS_MODE=enforce` refuses MongoDB config stores outright
+  ([`docs/fips.md`](fips.md)), so this applies only with FIPS mode off.
 
 ## Live Reload
 

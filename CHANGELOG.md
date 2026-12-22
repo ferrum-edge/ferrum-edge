@@ -39,22 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
-- **PostgreSQL and MySQL TLS now inherit the process-default rustls
-  `CryptoProvider` (#8098).** Vendored `sqlx-core` (patch 003) previously
-  constructed `ring::default_provider()` / `aws_lc_rs::default_provider()`
-  directly, bypassing Ferrum's pinned key-exchange group order (`X25519` first
-  on ordinary builds, `secp256r1` first on `fips` builds) and CPU-selected
-  record-layer cipher suites on PostgreSQL and MySQL handshakes. `sqlx-core`
-  now prefers `CryptoProvider::get_default()` (falling back to the
-  feature-selected provider only when unset, failing closed if a non-FIPS
-  default is installed on a `fips` build, and returning `Error::Tls` instead of
-  panicking on an unusable suite set), and Ferrum's SQL pool entry points
-  ensure the pinned provider is installed when library consumers connect
-  without gateway bootstrap. The `mongodb` Rust driver (checked through 3.10.2
-  and 3.11.0) exposes no custom rustls configuration hook and ignores
-  `CryptoProvider::get_default()`; that limitation is now documented in
-  `docs/database_tls.md`, `docs/mongodb.md`, `docs/frontend_tls.md`, and
-  `docs/fips.md`.
+- **PostgreSQL and MySQL TLS now use the process-default rustls provider
+  (#8098).** The SQL driver built its own crypto provider, so database
+  handshakes ignored Ferrum's pinned key-exchange group order (`X25519` first
+  on ordinary builds, `secp256r1` first on `fips` builds) and
+  `FERRUM_TLS_AEAD_BACKEND`. Vendored `sqlx-core` patch 003 makes it use the
+  installed provider. On a `fips` build, a PostgreSQL or MySQL TLS connection
+  is refused if an embedding application installed a non-FIPS provider. The
+  MongoDB driver has no such option; `docs/database_tls.md` documents what its
+  TLS connections use instead.
 - **Kubernetes route translation now refuses oversized upstream expansions,
   oversized `mesh_route_dispatch` configs, and inadmissible VirtualService
   listen paths per route.** Istio `VirtualService` HTTP routes now run the

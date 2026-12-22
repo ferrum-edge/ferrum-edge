@@ -225,7 +225,7 @@ sections:
   run by the `test-vendor-patches` job, plus
   `tests/unit/tls/fips_kx_group_order_tests.rs`
   (`sqlx_postgres_and_mysql_tls_use_process_default_provider_order`,
-  `sqlx_database_store_installs_pinned_provider_when_bootstrap_did_not_run`,
+  `sqlx_lazy_pool_installs_pinned_provider_when_bootstrap_did_not_run`,
   `fips_sqlx_tls_refuses_non_fips_process_default_provider`), which run on both
   ordinary CI and the FIPS Build & Test lane's `tls::fips_` filter. Upstream
   constructs `ring::default_provider()` / `aws_lc_rs::default_provider()`

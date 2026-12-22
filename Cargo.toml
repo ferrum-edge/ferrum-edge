@@ -761,8 +761,11 @@ ferrum-edge = { path = ".", default-features = false, features = ["test-support"
 #   installed on a FIPS rustls build), so PostgreSQL and MySQL TLS inherit
 #   Ferrum's pinned key-exchange group order and record-layer suites (#8098).
 #
-# Retirement plan: when a compatible SQLx release carries both behaviors while
-# keeping chain, validity, and signature verification, remove the
+# Retirement plan: SQLx will not read the process default itself; it adds
+# explicit provider options instead (transact-rs/sqlx#4553, merged but not in a
+# release yet), and the same change makes a configured root CA exclusive. When a
+# compatible SQLx release ships it and Ferrum passes its own `ClientConfig`
+# through `AnyConnectOptions::rustls_config`, remove the
 # `[patch.crates-io]` line (here, in `fuzz/Cargo.toml` and in
 # `tests/performance/mesh/Cargo.toml`), update the three lockfiles, then drop
 # `vendor/sqlx-core-0.9.1-ferrum-patched/` and update the drift manifest. See

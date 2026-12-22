@@ -1048,14 +1048,7 @@ impl EffectiveSqlBackend {
         options: sqlx::any::AnyPoolOptions,
         timeout_seconds: u64,
     ) -> Result<sqlx::AnyPool, sqlx::Error> {
-        if matches!(self.db_type.as_str(), "postgres" | "mysql") {
-            // Ensure vendored `sqlx-core` (patch 003) sees Ferrum's pinned
-            // process-default rustls CryptoProvider even outside binary
-            // bootstrap, and fail closed under FIPS enforcement if a non-FIPS
-            // provider was installed.
-            crate::fips::ensure_internal_client_crypto_provider()
-                .map_err(|err| sqlx::Error::Tls(Box::new(err)))?;
-        }
+        crate::config::db_loader::ensure_sql_tls_crypto_provider(&self.db_type)?;
         sqlx::any::install_default_drivers();
         let snapshot = crate::config::db_loader::await_pool_connect_with_timeout(
             timeout_seconds,

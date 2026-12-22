@@ -119,7 +119,10 @@ hostname check waived that authenticates no particular server.
 Retire when a compatible upstream SQLx release treats a configured root CA as
 exclusive, builds the verify-ca verifier with the selected crypto provider (or
 otherwise cannot panic on a dual-provider build), and passes the same
-handshake controls. Once [patch 003](../003-process-default-crypto-provider/README.md)
+handshake controls. SQLx `main` does both since
+[transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553) (merged
+2026-12-17, in no release as of 2026-12-21), so re-check this patch against the
+first release that contains it. Once [patch 003](../003-process-default-crypto-provider/README.md)
 is also retired, remove the `[patch.crates-io]` entries (root
 `Cargo.toml`, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`) and
 update the three lockfiles while the vendor copy still exists; then remove the

@@ -303,14 +303,12 @@ reload, which rebuilds through the same constructor.
   optional features either: before the pin, building with `secrets-aws` (or
   `cloud-secrets`) enabled rustls's `prefer-post-quantum` through the AWS SDK
   and put the hybrid first in that combination only. PostgreSQL and MySQL TLS
-  (vendored `sqlx-core` patch 003) resolve their provider from this process
-  default and fail closed if a non-FIPS default is installed on a `fips` build.
-  The `mongodb` driver (3.10.2 / 3.11.0) constructs `aws_lc_rs::default_provider()`
-  directly instead of consulting the process default, so on a `fips` build with
-  `FERRUM_FIPS_MODE=off` it still uses the AWS-LC FIPS module (through
-  `mongodb/rustls-tls-aws-lc` + `rustls/fips`) but with rustls's unpinned group
-  order; under `FERRUM_FIPS_MODE=enforce`, MongoDB config stores are refused
-  outright.
+  use this process default, and a `fips` build refuses the connection if the
+  installed default is not a FIPS provider. The MongoDB driver never reads the
+  process default: with FIPS mode off its TLS still runs in the AWS-LC FIPS
+  module, but in rustls's own group order, and `FERRUM_FIPS_MODE=enforce`
+  refuses MongoDB config stores altogether
+  ([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 - Peer certificate verification cannot be disabled on any surface; see
   §"Peer verification" below for the complete list.
 
