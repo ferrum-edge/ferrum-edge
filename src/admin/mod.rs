@@ -1146,7 +1146,8 @@ pub async fn start_admin_listener_with_dynamic_tls_and_signal(
 /// listener through avoids the bind→drop→rebind window where another process
 /// can steal the port between releasing it and the listener task re-binding.
 /// Production callers go through [`start_admin_listener_with_tls_and_signal`],
-/// which binds internally and signals startup readiness.
+/// which binds internally and signals startup readiness. Mesh mode binds with
+/// `modes::mesh::bind_mesh_admin_listener` and passes the listener here.
 ///
 /// `file::serve` (the in-process gateway entry point) calls this for a
 /// supplied `ServeOptions::admin_http` listener, and for

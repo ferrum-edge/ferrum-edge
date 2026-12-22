@@ -1368,7 +1368,7 @@ Every variant emits the same structure; the table lists only the keys and values
 |---|---|
 | Streaming response (H1/H2) | Adds `"response_streamed": true` and, when the body finished, `"body_completed": true`; `"response_delivery": "observed"`; `latency_gateway_processing_ms`, `latency_backend_total_ms`, and `latency_gateway_overhead_ms` are `-1.0`; `latency_total_ms` covers the whole streamed lifetime |
 | HTTP/3 (QUIC) | The summary is built after the downstream send settles, so `"response_delivery": "observed"`, and a completed send adds `"body_completed": true` (an incomplete one carries its `body_error_class` / `client_disconnected` outcome); other fields as H1/H2 |
-| gRPC | `http_method: "POST"`, `request_path: "/<package.Service>/<Method>"`, `response_status_code: 200`; adds `grpc_status`; `metadata` carries `grpc_service` and `grpc_method`, plus `grpc_status` / `grpc_message` for gateway-generated errors |
+| gRPC | `http_method: "POST"`, `request_path: "/<package.Service>/<Method>"`, `response_status_code: 200`; adds `grpc_status`; `metadata` carries `grpc_service` and `grpc_method`, plus `grpc_status` / `grpc_message` for gateway-generated errors and for buffered responses the `grpc_web` plugin translated |
 | WebSocket upgrade handshake | `response_status_code: 101` (HTTP/1.1) or `http_method: "CONNECT"` with status `200` (HTTP/2 or HTTP/3 Extended CONNECT); `backend_target` uses `ws://` / `wss://`; `latency_backend_ttfb_ms` and `latency_backend_total_ms` are `0.0` |
 | WebSocket upgrade failed | `response_status_code: 502`; adds `error_class` (for example `connection_refused`); `metadata.rejection_phase: "websocket_backend_error"`; `backend_resolved_ip` absent; backend latencies `-1.0` |
 | Rejected request (auth failure) | `response_status_code: 401`; `consumer_username: null`; `backend_target` keeps the matched proxy's configured target for attribution only (the backend was not contacted); backend latencies `-1.0`; `metadata.rejection_phase: "authenticate"` |
@@ -1408,7 +1408,10 @@ HBONE relay-synthesis refusal) is logged under the gateway's serving namespace
 (`FERRUM_NAMESPACE`). Gateway-generated gRPC
 errors also populate `metadata.grpc_status` and `metadata.grpc_message` so log
 sinks can distinguish gRPC failures even though the downstream HTTP status is
-`200`.
+`200`. For a buffered gRPC-Web response translated by `grpc_web`, and for a
+rejection that carries a gRPC-Web body, both values are read from the one
+trailer frame the client receives (`grpc_message` in its wire form); a frame
+without `grpc-message` leaves `metadata.grpc_message` unset.
 
 ##### Pre-plugin routing and method failures in transaction logs
 
@@ -6334,7 +6337,9 @@ Compression note:
 
 GraphQL-aware proxying with query analysis, depth/complexity limiting, and per-operation rate limiting.
 
-Request buffering is only enabled when at least one GraphQL policy is configured and the incoming request is a JSON `POST`. The inspectable transport is POST with a JSON content type and a JSON object body containing a non-empty string `query`. Other HTTP representations fail closed with HTTP 400 GraphQL-style JSON errors: GraphQL GET (`?query=`), GraphQL-over-SSE GET, raw `application/graphql`, JSON batch arrays, automatic persisted query (APQ) hash-only envelopes, multipart `operations`, and missing/unparseable bodies.
+Request buffering is only enabled when at least one GraphQL policy is configured and the incoming request is a JSON `POST`. The inspectable transport is POST with a JSON content type (`application/json` or a `+json` type, without a charset or with UTF-8) and a JSON object body containing a non-empty string `query`. Other HTTP representations fail closed with HTTP 400 GraphQL-style JSON errors: GraphQL GET (`?query=`), GraphQL-over-SSE GET, raw `application/graphql`, form bodies, JSON batch arrays, automatic persisted query (APQ) hash-only envelopes, multipart `operations`, and missing/unparseable bodies.
+
+A POST whose URL query names `query`, `operationName`, `variables` or `extensions` fails closed too, because many servers read these from the URL and may prefer them to the body. Names are matched in any ASCII case and percent-encoding. Other URL parameters are forwarded. The content type and the URL query are checked again on the request the backend receives, after later plugins have changed it.
 
 On WebSocket proxies the plugin runs during the HTTP upgrade handshake and rejects the GET upgrade so uninspectable GraphQL-over-WebSocket frames are never admitted. It does not inspect WebSocket frames after upgrade. gRPC, TCP, and UDP are unsupported.
 

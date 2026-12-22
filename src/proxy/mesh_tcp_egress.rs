@@ -400,6 +400,10 @@ pub(crate) async fn handle_mesh_tcp_egress(
         return;
     };
 
+    if let Some(observability) = observability.as_mut() {
+        observability.set_tunnel_peer(&target, tunnel.verified_peer_spiffe_id());
+    }
+
     debug!(
         service = %entry.service_fqdn,
         transport,

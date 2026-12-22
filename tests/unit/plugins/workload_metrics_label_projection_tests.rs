@@ -439,6 +439,7 @@ fn the_dispatcher_overlay_and_both_entry_paths_stay_wired() {
         .and_then(|body| body.split("\nfn ").next())
         .expect("annotate_gateway_mesh_metadata");
     assert!(overlay.contains("ctx.record_mesh_gateway_destination_overlay(&target.tags);"));
+    assert!(overlay.contains("ctx.record_mesh_gateway_destination_principal(principal);"));
     for source in [proxy, include_str!("../../../src/http3/server.rs")] {
         let digest = source
             .find("ctx.set_response_presentation_policy_digest(")
@@ -817,4 +818,111 @@ async fn a_gateway_relayed_target_keeps_the_route_destination() {
     let key = mesh_request_key(&summary_for(&ctx)).expect("mesh key");
     assert_eq!(&*key.destination_workload, "orders");
     assert_eq!(&*key.destination_app, "orders");
+}
+
+/// Issue #8094: a cross-cluster Sidecar target declares no `mesh.spiffe_id`, so
+/// the principal the connection verified is the only one the caller can report.
+#[tokio::test]
+async fn an_unpinned_dispatch_target_reports_the_verified_peer_principal() {
+    let plugins = chain(&configs()[1]);
+    let mut tags = mesh_target_tags();
+    tags.remove("mesh.spiffe_id");
+    let mut eager = context(Shape::OutboundLocal, false);
+    let mut deferred = context(Shape::OutboundLocal, true);
+    for ctx in [&mut eager, &mut deferred] {
+        stamp(&plugins, ctx).await;
+        ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_with_peer_for_test(
+            ctx,
+            tags.clone(),
+            Some(Arc::from(PEER_ID)),
+        );
+    }
+    assert_eq!(shadow_projection(&eager), label_subset(&eager.metadata));
+    assert_eq!(eager.mesh_label_shadow(), deferred.mesh_label_shadow());
+    assert!(label_subset(&deferred.metadata).is_empty());
+
+    let expected = mesh_request_key(&summary_for(&eager)).expect("mesh key");
+    assert_eq!(&*expected.destination_principal, PEER_ID);
+    // Only the principal is learned: the workload still comes from the route.
+    assert_eq!(&*expected.destination_workload, "orders");
+    assert_eq!(
+        mesh_request_key_for_request(&summary_for(&deferred), &deferred).as_ref(),
+        Some(&expected)
+    );
+}
+
+/// The verified peer fills a gap and never overrides a declaration: a pinned
+/// target keeps its own principal, a relayed target never names the relay, and
+/// an attempt without a connection stays `unknown`.
+#[tokio::test]
+async fn the_verified_peer_never_replaces_a_declared_or_relayed_destination() {
+    const OTHER_ID: &str = "spiffe://cluster.local/ns/edge/sa/relay";
+    let plugins = chain(&configs()[1]);
+    let pinned = mesh_target_tags();
+    let mut relayed = mesh_target_tags();
+    relayed.remove("mesh.spiffe_id");
+    relayed.insert(
+        "mesh.hbone_peer_spiffe_id".to_string(),
+        OTHER_ID.to_string(),
+    );
+    let mut unpinned = mesh_target_tags();
+    unpinned.remove("mesh.spiffe_id");
+    for (tags, peer, expected) in [
+        (pinned, Some(OTHER_ID), PEER_ID),
+        (relayed, Some(OTHER_ID), "unknown"),
+        (unpinned, None, "unknown"),
+    ] {
+        for deferred in [false, true] {
+            let mut ctx = context(Shape::OutboundLocal, deferred);
+            stamp(&plugins, &mut ctx).await;
+            ferrum_edge::_test_support::annotate_gateway_mesh_dispatch_with_peer_for_test(
+                &mut ctx,
+                tags.clone(),
+                peer.map(Arc::from),
+            );
+            let key = mesh_request_key_for_request(&summary_for(&ctx), &ctx).expect("mesh key");
+            assert_eq!(
+                &*key.destination_principal, expected,
+                "{tags:?} deferred={deferred}"
+            );
+        }
+    }
+}
+
+/// The dispatcher clears the captured peer before every retry and on every
+/// refused rotation, so a final result never names an earlier attempt's peer.
+#[test]
+fn a_retry_never_inherits_the_previous_attempts_verified_peer() {
+    const CLEAR: &str = "final_mesh_peer_principal = None;";
+    let proxy = include_str!("../../../src/proxy/mod.rs");
+    let retry_loop = proxy
+        .split("while retry::should_retry(retry_config, &method, &result, attempt) {")
+        .nth(1)
+        .and_then(|body| {
+            body.split("(result, current_cb_target_key, final_upstream_target)")
+                .next()
+        })
+        .expect("generic retry loop");
+    let refusals: Vec<_> = retry_loop
+        .split("final_upstream_target = current_target.clone();")
+        .skip(1)
+        .collect();
+    assert!(!refusals.is_empty());
+    let mut refused = 0;
+    for branch in refusals {
+        if let Some((before, _)) = branch.split_once("sticky_dispatch_refused = true;")
+            && !before.contains("let attempt_result")
+        {
+            refused += 1;
+            assert!(
+                before.contains(CLEAR),
+                "a refused rotation keeps a stale peer"
+            );
+        }
+    }
+    assert!(refused >= 4, "refused rotation branches: {refused}");
+    let (before_attempt, _) = retry_loop
+        .split_once("let attempt_result =")
+        .expect("retry dispatch");
+    assert!(before_attempt.trim_end().ends_with(CLEAR));
 }
