@@ -24089,7 +24089,7 @@ async fn arm_mesh_runtime_startup(
     // binds and then fails every handshake. Absent material is not an error: a
     // mesh proxy with no DTLS ports never needs it, and one that has them keeps
     // the visible `FrontendDtlsDeferred` readiness entry.
-    startup_security::validate_dtls_material(env_config)?;
+    startup_security::validate_dtls_material(env_config, &tls_policy)?;
     if let (Some(cert_path), Some(key_path)) = (
         env_config.dtls_cert_path.as_ref(),
         env_config.dtls_key_path.as_ref(),

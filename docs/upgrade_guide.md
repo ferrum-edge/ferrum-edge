@@ -489,6 +489,41 @@ other JSON, note that `generation`, `generated_text`, `outputs[].text`,
 `generations[].text`, `output[].name`, and `tool_calls[]` are read whatever the
 rest of the document looks like.
 
+### A TLS policy that DTLS cannot use stops startup (#8097)
+
+**Breaking.** The DTLS stack signs with ECDSA certificates only and has no
+post-quantum group, so some `FERRUM_TLS_*` policies leave DTLS with nothing to
+negotiate. The documentation already called that a startup failure, but 1.1.1
+started anyway: a DTLS listener was never opened (one warning, and a
+`frontend_dtls_build_failed` entry in `/overload`), and a proxy with a `dtls`
+backend opened its listener and then failed every session.
+
+**Who is affected.** A deployment that uses DTLS, and either
+
+- enables TLS 1.2 while every TLS 1.2 suite in `FERRUM_TLS_CIPHER_SUITES` is
+  `ECDHE-RSA-*`, or
+- has no suite in `FERRUM_TLS_CIPHER_SUITES` for any enabled version.
+
+The defaults are not affected. Whether DTLS is in use is decided like this:
+
+| DTLS use | What happens now |
+|----------|------------------|
+| `FERRUM_DTLS_CERT_PATH` and `FERRUM_DTLS_KEY_PATH` are both set, with or without a DTLS proxy | `file`, `database`, `dp` and `mesh` refuse to start with ``Invalid TLS policy for DTLS`` |
+| A `udp` proxy has a `dtls` backend | `file`, `database` and `mesh` refuse to start. A `dp` logs the failure and does not open that listener. A config reload reports `backend_tls_invalid` for it |
+
+**How to check before upgrading.** Run the new binary's `ferrum-edge validate`
+with the production settings. It covers the certificate case in every mode, and
+the backend case for a file-mode config. For `database` and `dp` with `dtls`
+backends, compare `FERRUM_TLS_CIPHER_SUITES` with the two conditions above.
+
+**How to fix.** Add the matching `ECDHE-ECDSA-*` suite, set
+`FERRUM_TLS_MIN_VERSION=1.3` with a TLS 1.3 suite in the list, or unset the DTLS
+certificate if nothing uses it. See
+[DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy).
+
+The same check covers the new opt-in group: a list with only `X25519MLKEM768`
+is refused where DTLS is in use.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -510,7 +545,8 @@ path in the same namespace: the older route (oldest `creationTimestamp`, then
 reported `Conflicted=True` for that claim only. A route that served a
 hostnamed port alone in 1.1.1 can therefore lose that path to an older
 hostless route on the same Gateway, and a GRPCRoute on such a listener can
-lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule), as
+long as that HTTPRoute still serves something on the listener (#8091). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
@@ -681,6 +717,17 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
+
+`metadata.grpc_message` of a buffered response translated by the `grpc_web`
+plugin is now the `grpc-message` of the trailer frame the client receives,
+recorded together with `metadata.grpc_status`. Before, it was absent or held an
+earlier message that did not belong to that status.
+
+**Operator action:** none, unless backend `grpc-message` text must not reach
+your log sinks. In that case drop the `grpc_message` metadata key in the log
+pipeline.
+
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
 The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
@@ -796,8 +843,12 @@ routes a data plane would refuse, instead of publishing them:
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
   port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
   TLSRoute on one port (a refused route reports `Accepted=False`).
-- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
-  but opens nothing there: `Programmed=False` / `Conflicted`.
+- Of two TCPRoutes on one listen port of a serving namespace, the newer one
+  stays attached but opens nothing there: `Programmed=False` / `Conflicted`.
+  This applies to one TCP Gateway listener and to listeners of two Gateways that
+  declare the same port, and the newer route's listeners on other ports keep
+  serving (#8085). Two UDPRoutes on one Gateway listener were already
+  arbitrated this way; two on one port of different Gateways now are too.
 - A TCPRoute with more than one rule on a Gateway listener is refused with
   `Accepted=False` / `UnsupportedValue`.
 
@@ -854,7 +905,11 @@ validation:
   refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
   GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
-  those ports.
+  those ports. A refused route no longer keeps other routes off a host and
+  path, so refusing one can uncover another. The controller follows that for
+  five rounds in one reconcile. In the fifth it decides everything that is
+  left: claims that conflicted with a route refused there stay withdrawn, with
+  `Conflicted=True`, until the refused route is fixed or removed.
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

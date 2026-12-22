@@ -1015,7 +1015,7 @@ See [dns_resolver.md](dns_resolver.md) for full configuration reference.
 | `FERRUM_TLS_MIN_VERSION` | No | `1.2` | Minimum TLS protocol version, inbound + outbound (`1.2` or `1.3`). Applies to DTLS too — DTLS 1.2/1.3 track TLS 1.2/1.3 one-for-one on every `udp` + `dtls` frontend listener and backend client. See [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) |
 | `FERRUM_TLS_MAX_VERSION` | No | `1.3` | Maximum TLS protocol version, inbound + outbound (`1.2` or `1.3`). Applies to DTLS too. See [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) |
 | `FERRUM_TLS_CIPHER_SUITES` | No | *(secure defaults)* | Comma-separated cipher suites, inbound + outbound (see [TLS Policy Hardening](frontend_tls.md#tls-policy-hardening)). Applies to DTLS too. The three TLS 1.3 suites and the three `ECDHE-ECDSA-*` TLS 1.2 suites map one-for-one onto DTLS; `ECDHE-RSA-*` has no DTLS counterpart because the DTLS stack authenticates with ECDSA P-256/P-384 certificates only. A selection whose entire TLS 1.2 half is `ECDHE-RSA-*` is refused at startup on a DTLS surface rather than silently losing DTLS 1.2. See [DTLS and the TLS policy](tcp_udp_proxy.md#dtls-and-the-tls-policy) |
-| `FERRUM_TLS_KEY_EXCHANGE_GROUPS` | No | `X25519,secp256r1` | Comma-separated key exchange groups, inbound + outbound. Applies to DTLS too: X25519, secp256r1 and secp384r1 are exactly the groups the DTLS stack implements, so the mapping is one-for-one |
+| `FERRUM_TLS_KEY_EXCHANGE_GROUPS` | No | `X25519,secp256r1` | Comma-separated key exchange groups, inbound + outbound: `X25519`, `secp256r1`, `secp384r1`, and the opt-in post-quantum hybrid `X25519MLKEM768` (TLS 1.3 only; off unless this list names it, and not benchmarked). An unknown name fails startup and `ferrum-edge validate`, and so does a list with only the hybrid when the version and suite settings leave only TLS 1.2. See [Post-quantum key exchange](frontend_tls.md#post-quantum-key-exchange-opt-in). Applies to DTLS too: the three classical groups map one-for-one, the hybrid is skipped there with one log line, and a list with no classical group is refused on a DTLS surface |
 | `FERRUM_TLS_PREFER_SERVER_CIPHER_ORDER` | No | `true` | Prefer server cipher order during TLS 1.2 negotiation (inbound only) |
 | `FERRUM_TLS_SESSION_CACHE_SIZE` | No | `4096` | Inbound TLS stateful session cache size: TLS 1.2 session IDs and HTTP/3 server 0-RTT sessions when early data is enabled on a non-mTLS listener |
 | `FERRUM_TLS_MAX_MATERIAL_SIZE_BYTES` | No | `4194304` | Maximum bytes admitted from any TLS certificate/key/CA/CRL/OCSP/JWKS material source (local files, inline PEM, external secret providers, Kubernetes Secrets, managed store, and ACME store) before whole-value buffering. File reads use a bounded reader through `limit+1` so metadata, growth, and TOCTOU cannot bypass the ceiling. Default and hard maximum are both 4 MiB; `0` is rejected (not unlimited). Values above the hard maximum clamp down. A malformed value fails closed. EnvConfig installs one authoritative process ceiling (identical reinstall accepted; mismatch fails closed). Explicit helper/store ceilings reject `0` and cap hostile high values before any read/convert/clone. Oversized material returns a stable, source-redacted configuration error; live rotation retains last-known-good TLS state and records a bounded `load_error`. See [size_limits.md](size_limits.md#tls-material-source-ceiling) |
@@ -1504,8 +1504,12 @@ proxies it has three roles:
   carrying it. An HTTP/1.1 client connection is closed after that response,
   because the unread rest of the body cannot be told apart from a next
   request. With `backend_write_timeout_ms: 0`, where no upload timer runs,
-  the response also carries `Connection: close` (issue #8062). On HTTP/2
-  and HTTP/3 only the request stream ends; the connection stays open.
+  the response also carries `Connection: close` (issue #8062). The client
+  connection does not wait for the backend: it closes even while the backend
+  connection itself cannot, because a TLS backend stopped reading, or while
+  the request is still queued for an HTTP/2 stream the backend has no
+  capacity for (issue #8096). On HTTP/2 and HTTP/3 only the request stream
+  ends; the connection stays open.
 
   **Open request streams.** The rule looks only at whether the request body
   is still open and the transport is waiting on the client. It cannot tell a
