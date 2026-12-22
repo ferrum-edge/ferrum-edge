@@ -33431,6 +33431,8 @@ components:
         application/x-json bodies, and to JSON sent without a Content-Type.
         With body rules, a JSON body that is content-coded, declared in a
         charset other than UTF-8, or not one JSON document is refused with 400.
+        So is one with a member that differs from the path of a remove, update
+        or rename rule only in letter case, unless a rule names that spelling.
         Unknown operations / targets and missing required fields are also
         rejected. Every rule must set an explicit `target` (`header`,
         `query`, or `body`); there is no default.

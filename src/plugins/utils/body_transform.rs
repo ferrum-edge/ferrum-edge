@@ -35,6 +35,15 @@
 //! deeper than its recursion limit): see [`UNMATERIALIZABLE_JSON_REASON`].
 //! Bytes that are not JSON at all keep their existing parse-error handling. The screen runs only on the body-rule path,
 //! so an instance without body rules pays nothing.
+//!
+//! ## Member-name case
+//!
+//! Rules match member names exactly, but many backends bind them ignoring case.
+//! The request side therefore refuses a document with a member that a `remove`,
+//! `update` or `rename` rule misses only because of letter case
+//! ([`MEMBER_CASE_VARIANT_REASON`]), unless a rule names that spelling too.
+//! `add` keeps a client value anyway, and a response is spelled by the
+//! operator's own backend, so neither is checked.
 
 use std::borrow::Cow;
 
@@ -65,6 +74,13 @@ pub(crate) fn strip_utf8_bom(body: &[u8]) -> &[u8] {
 /// skipping the rules would forward a targeted field untouched.
 pub const UNMATERIALIZABLE_JSON_REASON: &str =
     "JSON body is a well-formed document the body rules could not evaluate";
+
+/// Fixed reason for a request document with a member whose name differs from a
+/// rule's path segment only in letter case. The rule does not match it, but many
+/// backends bind JSON members ignoring case and would read it as the member the
+/// rule removes, overwrites or renames.
+pub const MEMBER_CASE_VARIANT_REASON: &str =
+    "JSON body has a member whose name differs from a body rule only in letter case";
 
 // ── Path parsing ──────────────────────────────────────────────────────────
 
@@ -173,6 +189,100 @@ fn child_mut<'a>(parent: &'a mut Value, segment: &str) -> Option<&'a mut Value> 
             .and_then(move |i| arr.get_mut(i)),
         _ => None,
     }
+}
+
+// ── Member-name case ──────────────────────────────────────────────────────
+
+/// Whether two member names are equal when letter case is ignored. ASCII case is
+/// not enough: Go's `encoding/json` also reads U+017F as `s` and U+212A as `k`.
+fn same_name_ignoring_case(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    if a.is_ascii() && b.is_ascii() {
+        return false;
+    }
+    fn folded(name: &str) -> impl Iterator<Item = char> + '_ {
+        name.chars()
+            .flat_map(char::to_uppercase)
+            .flat_map(char::to_lowercase)
+    }
+    folded(a).eq(folded(b))
+}
+
+/// Whether a member path of the document is one the operator already spelled
+/// out, so `rule` need not refuse it as a case variant of its own path: another
+/// `remove`, `update` or `rename` rule acts on it (or on a member above it), or
+/// it is where `rule` itself renames to.
+fn rules_name_path(rules: &[BodyRule], rule: &BodyRule, path: &[&str]) -> bool {
+    rules
+        .iter()
+        .filter(|other| other.operation != BodyOperation::Add)
+        .map(|other| &other.key_path.segments)
+        .any(|named| {
+            named.len() <= path.len() && named.iter().zip(path).all(|(name, part)| name == part)
+        })
+        || rule
+            .new_key_path
+            .as_ref()
+            .is_some_and(|target| target.segments.iter().eq(path.iter()))
+}
+
+/// Whether `node`, reached over the member names in `path`, leads to a member
+/// that matches `rule`'s path only when letter case is ignored. `varied` says
+/// that a name in `path` already differs from the rule's spelling.
+///
+/// `remove` and `rename` act on an existing member, so only a complete path
+/// counts. `update` also creates its path: a differently cased parent would sit
+/// beside the one it creates, so for `update` the parent alone counts.
+fn has_case_variant<'a>(
+    node: &'a Value,
+    rule: &'a BodyRule,
+    rules: &[BodyRule],
+    path: &mut Vec<&'a str>,
+    varied: bool,
+) -> bool {
+    let depth = path.len();
+    let rest = rule.key_path.segments.get(depth..).unwrap_or_default();
+    if varied && (rest.is_empty() || rule.operation == BodyOperation::Update) {
+        path.extend(rest.iter().map(String::as_str));
+        let named = rules_name_path(rules, rule, path);
+        path.truncate(depth);
+        return !named;
+    }
+    let Some(segment) = rest.first() else {
+        return false;
+    };
+    match node {
+        Value::Object(map) => map.iter().any(|(name, value)| {
+            if !same_name_ignoring_case(name, segment) {
+                return false;
+            }
+            path.push(name);
+            let found = has_case_variant(value, rule, rules, path, varied || name != segment);
+            path.pop();
+            found
+        }),
+        Value::Array(_) => child(node, segment).is_some_and(|value| {
+            path.push(segment);
+            let found = has_case_variant(value, rule, rules, path, varied);
+            path.pop();
+            found
+        }),
+        _ => false,
+    }
+}
+
+/// Whether the client's document has a member some rule would act on if letter
+/// case were ignored, and no rule names it as spelled. `add` never replaces a
+/// client value, so it is not checked. Each rule visits only members on its own
+/// path, comparing the names beside them.
+fn has_unnamed_case_variant(document: &Value, rules: &[BodyRule]) -> bool {
+    let mut path = Vec::new();
+    rules
+        .iter()
+        .filter(|rule| rule.operation != BodyOperation::Add)
+        .any(|rule| has_case_variant(document, rule, rules, &mut path, false))
 }
 
 // ── Path operations ────────────────────────────────────────────────────────────
@@ -597,8 +707,10 @@ pub enum RequestBodyRulesOutcome {
     /// duplicate object member names (compared after escape decoding, at any
     /// depth), an invalid surrogate escape, a document past the bounded
     /// screen's budgets, or a well-formed document `serde_json` could not
-    /// materialize ([`UNMATERIALIZABLE_JSON_REASON`]; GHSA-pq95-952r-2x32). No rule was applied, and the
-    /// caller must refuse the request instead of forwarding the original bytes.
+    /// materialize ([`UNMATERIALIZABLE_JSON_REASON`]; GHSA-pq95-952r-2x32) —
+    /// or it has a member a rule misses only because of letter case
+    /// ([`MEMBER_CASE_VARIANT_REASON`]). No rule was applied, and the caller
+    /// must refuse the request instead of forwarding the original bytes.
     /// The reason is a fixed-cardinality string that never echoes body bytes.
     Ambiguous(&'static str),
 }
@@ -639,11 +751,19 @@ enum BodyRulesPass {
 ///
 /// A leading UTF-8 BOM is stripped first, and a document the duplicate-member
 /// screen cannot vouch for returns [`RequestBodyRulesOutcome::Ambiguous`]
-/// (GHSA-pq95-952r-2x32). Production calls
+/// (GHSA-pq95-952r-2x32). So does a document with a member that a `remove`,
+/// `update` or `rename` rule misses only because of letter case
+/// ([`MEMBER_CASE_VARIANT_REASON`]). Production calls
 /// [`apply_request_body_rules_screened`] so the screen reuses the request's
 /// memo; this entry point screens directly.
 pub fn apply_request_body_rules(body: &[u8], rules: &[BodyRule]) -> RequestBodyRulesOutcome {
-    request_body_rules_outcome(run_body_rules(body, rules, usize::MAX, None))
+    request_body_rules_outcome(run_body_rules(
+        body,
+        rules,
+        BodySide::Request,
+        usize::MAX,
+        None,
+    ))
 }
 
 /// [`apply_request_body_rules`] with the duplicate-member screen served by the
@@ -654,7 +774,13 @@ pub(crate) fn apply_request_body_rules_screened(
     rules: &[BodyRule],
     memo: &mut JsonScanMemo,
 ) -> RequestBodyRulesOutcome {
-    request_body_rules_outcome(run_body_rules(body, rules, usize::MAX, Some(memo)))
+    request_body_rules_outcome(run_body_rules(
+        body,
+        rules,
+        BodySide::Request,
+        usize::MAX,
+        Some(memo),
+    ))
 }
 
 fn request_body_rules_outcome(pass: BodyRulesPass) -> RequestBodyRulesOutcome {
@@ -706,7 +832,7 @@ pub(crate) fn apply_body_rules_bounded(
     ceiling: usize,
     memo: Option<&mut JsonScanMemo>,
 ) -> BoundedBodyRulesOutcome {
-    match run_body_rules(body, rules, ceiling, memo) {
+    match run_body_rules(body, rules, BodySide::Response, ceiling, memo) {
         BodyRulesPass::Construction(construction) => {
             BoundedBodyRulesOutcome::Construction(construction)
         }
@@ -717,9 +843,18 @@ pub(crate) fn apply_body_rules_bounded(
     }
 }
 
+/// Who wrote the document. A client can choose the case of a request member; a
+/// response member is spelled by the operator's own backend.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodySide {
+    Request,
+    Response,
+}
+
 fn run_body_rules(
     body: &[u8],
     rules: &[BodyRule],
+    side: BodySide,
     ceiling: usize,
     memo: Option<&mut JsonScanMemo>,
 ) -> BodyRulesPass {
@@ -772,6 +907,12 @@ fn run_body_rules(
             return BodyRulesPass::Skipped(BodyRulesSkipReason::ParseError);
         }
     };
+
+    // Judge the client's own document, before a rule adds or moves members.
+    if side == BodySide::Request && has_unnamed_case_variant(&json, rules) {
+        debug!("body_transform: refusing a JSON body with a case variant of a rule's member");
+        return BodyRulesPass::Ambiguous(MEMBER_CASE_VARIANT_REASON);
+    }
 
     if !apply_rules_to_document(&mut json, rules) {
         return BodyRulesPass::Skipped(BodyRulesSkipReason::NoRuleApplied);

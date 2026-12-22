@@ -4803,3 +4803,18 @@ async fn legacy_json_labels_are_json_for_request_body_rules() {
         assert!(!plugin.should_buffer_request_body(&ctx), "{content_type}");
     }
 }
+
+/// The refusal for a member that differs from a rule only in letter case
+/// reaches the client on both production body stages.
+#[tokio::test]
+async fn member_case_variant_of_a_body_rule_is_refused() {
+    let headers = json_request_headers();
+    for body in [
+        br#"{"user":{"Role":"admin"}}"#.as_slice(),
+        br#"{"user":{"role":"x","ROLE":"admin"}}"#,
+        br#"{"user":{"Token":"admin"}}"#,
+        br#"{"user":{"\u0052ole":"admin"}}"#,
+    ] {
+        assert_body_is_refused(&headers, body, &String::from_utf8_lossy(body)).await;
+    }
+}

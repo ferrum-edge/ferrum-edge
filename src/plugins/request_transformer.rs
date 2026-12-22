@@ -99,6 +99,13 @@
 //! document (`json_sniff::may_be_json_document`); other untyped bytes, declared
 //! non-JSON types and genuine gRPC frames pass through unchanged.
 //!
+//! ## Members that differ from a rule only in letter case
+//!
+//! Rules match member names exactly, but many backends bind them ignoring case.
+//! A document with a member that a `remove`, `update` or `rename` rule misses
+//! only because of letter case is refused with the same `400`, unless a rule
+//! names that spelling too (see `body_transform`).
+//!
 //! ## Ambiguous JSON bodies (GHSA-pq95-952r-2x32)
 //!
 //! Body rules strip one optional leading UTF-8 BOM and screen the candidate
@@ -1184,16 +1191,17 @@ enum BodyPass {
     Replaced(Vec<u8>),
     Skipped(&'static str),
     Unchanged,
-    /// The JSON body is ambiguous (GHSA-pq95-952r-2x32) or cannot be read as one
-    /// plain UTF-8 JSON document; the request must be refused rather than
-    /// forwarded with the original bytes.
+    /// The JSON body is ambiguous (GHSA-pq95-952r-2x32), has a member a rule
+    /// misses only because of letter case, or cannot be read as one plain UTF-8
+    /// JSON document; the request must be refused rather than forwarded with the
+    /// original bytes.
     Refused(&'static str),
 }
 
 /// Fixed client-visible error for a request refused because the configured body
 /// rules cannot be applied to its JSON body (GHSA-pq95-952r-2x32). Never echoes
 /// body bytes, header values or the internal reason.
-const AMBIGUOUS_JSON_BODY_ERROR: &str = r#"{"error":"Request body contains duplicate JSON object member names or is not one uncompressed UTF-8 JSON document the gateway could evaluate"}"#;
+const AMBIGUOUS_JSON_BODY_ERROR: &str = r#"{"error":"Request body contains duplicate JSON object member names or a member name that differs from a configured one only in letter case, or is not one uncompressed UTF-8 JSON document the gateway could evaluate"}"#;
 
 fn ambiguous_json_body_reject() -> PluginResult {
     PluginResult::Reject {

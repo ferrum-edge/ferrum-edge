@@ -1127,7 +1127,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   now refused with `400` instead of being forwarded without the configured
   changes. The request labels `text/json` and `application/x-json` count as
   JSON. Add `compression` with `decompress_request: true` to accept
-  compressed uploads. See `docs/upgrade_guide.md`.
+  compressed uploads. A member that differs from the path of a `remove`,
+  `update` or `rename` rule only in letter case is refused too, unless a rule
+  names that spelling. See `docs/upgrade_guide.md`.
 
 - **One non-numeric MongoDB `config_changes.sequence` no longer fails every
   Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
