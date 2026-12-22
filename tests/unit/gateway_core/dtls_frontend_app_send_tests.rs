@@ -898,7 +898,7 @@ fn refused_dtls_handshakes_never_commit_the_server_final_flight() {
             "an unauthenticated peer under a configured client verifier",
         ),
         (
-            "warn!(client = %peer_addr, \"Client cert validation failed: {}\", e);",
+            "format_args!(\"Client cert validation failed: {e}\")",
             "a client chain the configured verifier refuses",
         ),
     ] {

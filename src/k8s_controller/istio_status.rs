@@ -120,6 +120,7 @@ use crate::k8s_controller::status_budget::{
 use crate::k8s_controller::status_plan::{
     StatusPlanBudget, fair_work_window_iter, select_fair_work_window,
 };
+use crate::modes::mesh::dns_proxy::{DnsAudience, service_entry_dns_audience};
 
 const ISTIO_STATUS_PATCH_MAX_ATTEMPTS: usize = 5;
 const ISTIO_STATUS_PATCH_RETRY_BASE_MS: u64 = 10;
@@ -622,7 +623,7 @@ pub fn plan_istio_status_updates_budgeted(
                 &options.cluster_domain,
                 virtual_service_held_namespace(object, reuse),
             ),
-            "ServiceEntry" => service_entry_status(object, result),
+            "ServiceEntry" => service_entry_status(object, result, &options.cluster_domain),
             "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
@@ -1933,9 +1934,13 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
 /// an HTTP-family wildcard host under `resolution: STATIC` with no usable
 /// endpoint.
+///
+/// Hosts the mesh DNS proxy does not answer from this entry are reported the
+/// same way, through the proxy's own rule (`service_entry_dns_audience`).
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    cluster_domain: &str,
 ) -> (Value, Option<Value>) {
     let resolution = object
         .spec
@@ -2069,6 +2074,37 @@ fn service_entry_status(
             "spec.hosts[]: wildcard host on an HTTP-family port with resolution: STATIC \
              and no usable endpoint — not materialized (STATIC never falls back to the \
              route host or request authority)",
+        );
+    }
+
+    // Names in the cluster's own DNS domain belong to their namespace. Ask the
+    // mesh DNS proxy's own rule which hosts it leaves out, on the translated
+    // entry, where a Service's two-label name is already written out in full.
+    let root_namespace = result
+        .ok()
+        .and_then(|translation| translation.config.mesh.as_deref())
+        .map(|mesh| mesh.istio_root_namespace.as_str())
+        .unwrap_or_default();
+    let some_host_is_answered_for = |audience: DnsAudience| {
+        translated_entry.is_some_and(|entry| {
+            entry.hosts.iter().any(|host| {
+                service_entry_dns_audience(host, &entry.namespace, root_namespace, cluster_domain)
+                    == audience
+            })
+        })
+    };
+    if some_host_is_answered_for(DnsAudience::Nobody) {
+        deferred.push(
+            "spec.hosts[]: Service or pod name of another namespace, or cluster-domain name \
+             of no namespace — not answered by the mesh DNS proxy (only a ServiceEntry in \
+             the named namespace or in the mesh root namespace is)",
+        );
+    }
+    if some_host_is_answered_for(DnsAudience::OwnNamespace) {
+        deferred.push(
+            "spec.hosts[]: wildcard over a single label, which also covers Service names of \
+             another namespace — answered by the mesh DNS proxy only for workloads in this \
+             ServiceEntry's namespace",
         );
     }
 

@@ -383,13 +383,27 @@ The full WHATWG UTF-16LE label set is recognized, not just `utf-16le` /
 `csunicode` all transcode. `unicodefffe` remains UTF-16BE.
 
 A body that declares a charset the WAF cannot transcode at all records
-**FE-ENCODING-001** instead of being scanned as ASCII cover text. These
+**FE-ENCODING-001** instead of being scanned as ASCII cover text. The
+declaration counts wherever a backend may take it from:
+
+- a `charset` parameter of `Content-Type`: any of several, including the
+  RFC 2231 form `charset*`;
+- the `encoding` of an XML declaration, for the whole body or a document inside
+  it, whatever the media type is. A declaration at the start of the body that
+  cannot be read, or that names UTF-16 or UTF-32 in 8-bit text and then
+  continues in wide characters, is recorded too;
+- a `Content-Type` line inside a multipart body (with `inspect_multipart` on);
+- a form's `_charset_` field.
+
+These
 encodings can represent ASCII payloads in bytes that no rule matches — UTF-7
 writes `<script>` as `+ADw-script+AD4-`. The flagged families are UTF-7
-(`utf-7`, `unicode-1-1-utf-7`, `csunicode11utf7`), the ISO-2022 escape-shift
-encodings (`iso-2022-jp`, `iso-2022-kr`, `iso-2022-cn`, `csiso2022jp`,
-`csiso2022kr`), `hz-gb-2312`, and EBCDIC (`ibm037`, `cp037`, `ibm500`,
-`cp500`, `ibm1047`, `cp1047`, `ebcdic-cp-us`). The list is explicit, so
+(`utf-7`, `utf7`, `unicode-1-1-utf-7`, `csunicode11utf7`), the ISO-2022
+escape-shift encodings (`iso-2022-jp`, `iso-2022-kr`, `iso-2022-cn`,
+`csiso2022jp`, `csiso2022kr`, and their variants), `hz-gb-2312`, EBCDIC
+(`ebcdic-*` and the IBM EBCDIC code pages, such as `ibm037`, `cp500`,
+`ibm1047` and `ibm01140`), SCSU, BOCU-1, and `unicode_escape`. Case and
+punctuation in a label are ignored. The families are explicit, so
 single-byte ASCII-superset charsets (`iso-8859-1`, `windows-1252`,
 Shift_JIS, GBK, Big5) are unaffected. FE-ENCODING-001 is opt-in-enforce, so
 this reports by default and blocks only when the rule is set to `enforce`;

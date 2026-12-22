@@ -278,9 +278,14 @@ async fn custom_header_token_is_stripped_when_forward_original_token_false() {
     assert_continue(result);
 
     let mut outbound = ctx.headers.clone();
+    // A spelling a backend reads as the same header goes with it.
+    outbound.insert("x_token".to_string(), "copy".to_string());
+    outbound.insert("x_tokens".to_string(), "kept".to_string());
     let result = plugin.before_proxy(&mut ctx, &mut outbound).await;
     assert_continue(result);
     assert!(!outbound.contains_key("x-token"));
+    assert!(!outbound.contains_key("x_token"));
+    assert_eq!(outbound.get("x_tokens").map(String::as_str), Some("kept"));
 }
 
 #[tokio::test]

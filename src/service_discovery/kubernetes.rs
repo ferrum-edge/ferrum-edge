@@ -24,7 +24,9 @@
 use crate::config::types::{KubernetesAddressType, UpstreamTarget};
 use crate::dns::DnsCacheResolver;
 use crate::plugins::PluginHttpClient;
-use crate::plugins::utils::http_client::{DedicatedClientAlpn, DedicatedPluginClient};
+use crate::plugins::utils::http_client::{
+    DedicatedClientAlpn, DedicatedPluginClient, DedicatedVerification,
+};
 use crate::util::endpointslice::{
     EndpointSliceEndpointEligibility, endpoint_slice_endpoint_eligibility,
 };
@@ -568,19 +570,15 @@ fn build_cluster_ca_client(
     http_client: &PluginHttpClient,
     pem: &str,
 ) -> Result<DedicatedPluginClient, anyhow::Error> {
-    let certificates = cluster_ca_certificates(pem)?
-        .iter()
-        .map(|certificate| reqwest::Certificate::from_der(certificate.as_ref()))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| anyhow::anyhow!("Kubernetes service-account CA rejected"))?;
+    cluster_ca_certificates(pem)?;
     let dns_cache = http_client.dns_cache().cloned();
     http_client
         .dedicated_client(
-            true,
+            DedicatedVerification::Full,
             Some(pem.as_bytes()),
             None,
             DedicatedClientAlpn::Negotiated,
-            move |crl_tls| {
+            move |verified_tls| {
                 // Same no-proxy / no-redirect invariants and DNS resolver
                 // (egress screen) as the shared plugin client.
                 let mut builder = reqwest::Client::builder()
@@ -593,11 +591,13 @@ fn build_cluster_ca_client(
                 if let Some(dns_cache) = dns_cache.clone() {
                     builder = builder.dns_resolver(Arc::new(DnsCacheResolver::new(dns_cache)));
                 }
-                builder = match crl_tls {
-                    Some(tls) => builder.use_preconfigured_tls(tls),
-                    None => builder.tls_certs_only(certificates.clone()),
+                // The config carries the CA bundle. A client without one would
+                // trust other roots.
+                let Some(tls) = verified_tls else {
+                    return Err("Kubernetes API client has no TLS configuration".to_string());
                 };
                 builder
+                    .use_preconfigured_tls(tls)
                     .build()
                     .map_err(|_| "failed to build Kubernetes API client".to_string())
             },
