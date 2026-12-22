@@ -1096,3 +1096,190 @@ fn no_servers_keeps_raw_paths_key_matcher() {
         )]
     );
 }
+
+/// Where a `servers` array may sit in a document.
+#[derive(Debug, Clone, Copy)]
+enum ServersAt {
+    Root,
+    PathItem,
+    Operation,
+}
+
+const SERVER_LEVELS: [ServersAt; 3] = [ServersAt::Root, ServersAt::PathItem, ServersAt::Operation];
+
+/// The extensions whose generators expand server URLs.
+const SERVER_CONSUMERS: [&str; 2] = ["x-ferrum-validate", "x-ferrum-mcp"];
+
+fn spec_with_servers(extension: &str, level: ServersAt, servers: Value) -> Value {
+    let mut spec = json!({
+        "openapi": "3.1.0",
+        "info": {"title": "Servers", "version": "1.0.0"},
+        "x-ferrum-proxy": {
+            "id": "server-base-proxy",
+            "listen_path": "/mounted",
+            "backend_host": "backend.internal",
+            "backend_port": 443
+        },
+        "paths": {
+            "/pets": {
+                "get": {
+                    "operationId": "listPets",
+                    "responses": {"200": {"description": "ok"}}
+                }
+            }
+        }
+    });
+    spec[extension] = json!(true);
+    match level {
+        ServersAt::Root => spec["servers"] = servers,
+        ServersAt::PathItem => spec["paths"]["/pets"]["servers"] = servers,
+        ServersAt::Operation => spec["paths"]["/pets"]["get"]["servers"] = servers,
+    }
+    spec
+}
+
+/// A server whose URL expands to exactly `bytes`, from far less text.
+fn server_expanding_to(bytes: usize) -> Value {
+    let fixed = "/v1?q=".len();
+    let repeated = 64;
+    let filler = bytes - fixed - 10 * repeated;
+    json!([{
+        "url": format!("/v1?q={}{{last}}", "{part}".repeat(10)),
+        "variables": {
+            "part": {"default": "p".repeat(repeated)},
+            "last": {"default": "l".repeat(filler)}
+        }
+    }])
+}
+
+#[test]
+fn expanded_server_urls_are_bounded_at_every_level() {
+    for extension in SERVER_CONSUMERS {
+        for level in SERVER_LEVELS {
+            let spec = spec_with_servers(extension, level, server_expanding_to(2048));
+            extract(spec.to_string().as_bytes(), Some(SpecFormat::Json), "prod")
+                .unwrap_or_else(|error| panic!("{extension} {level:?}: {error}"));
+
+            let spec = spec_with_servers(extension, level, server_expanding_to(2049));
+            let error = extract_err(&spec.to_string());
+            assert!(
+                matches!(
+                    error,
+                    ExtractError::MalformedExtension {
+                        which: "servers",
+                        ..
+                    }
+                ),
+                "{extension} {level:?}: {error}"
+            );
+            assert!(
+                error.to_string().contains("must not exceed 2048 bytes"),
+                "{extension} {level:?}: {error}"
+            );
+        }
+    }
+}
+
+#[test]
+fn an_overlong_server_url_error_stays_short() {
+    let repeated = json!([{
+        "url": format!("/{}", "{a}".repeat(600)),
+        "variables": {"a": {"default": "x".repeat(200_000)}}
+    }]);
+    let literal = json!([{"url": format!("/{}", "x".repeat(200_000))}]);
+    for servers in [repeated, literal] {
+        for level in SERVER_LEVELS {
+            let spec = spec_with_servers("x-ferrum-validate", level, servers.clone());
+            let message = extract_err(&spec.to_string()).to_string();
+            assert!(message.contains("must not exceed"), "{level:?}");
+            assert!(message.len() < 1024, "{level:?}: {} bytes", message.len());
+        }
+    }
+
+    // Swagger 2.0 has one base path, held to the same length.
+    let swagger = json!({
+        "swagger": "2.0",
+        "info": {"title": "Servers", "version": "1.0.0"},
+        "x-ferrum-validate": true,
+        "x-ferrum-proxy": {
+            "id": "server-base-proxy",
+            "backend_host": "backend.internal",
+            "backend_port": 443
+        },
+        "basePath": format!("/{}", "x".repeat(2048)),
+        "paths": {"/pets": {"get": {"responses": {"200": {"description": "ok"}}}}}
+    });
+    let message = extract_err(&swagger.to_string()).to_string();
+    assert!(message.contains("must not exceed"), "{message}");
+}
+
+#[test]
+fn errors_quote_long_document_locations_in_part() {
+    let mut spec = spec_with_servers("x-ferrum-validate", ServersAt::PathItem, json!([]));
+    let path_item = spec["paths"]["/pets"].take();
+    spec["paths"] = json!({ format!("/{}", "x".repeat(100_000)): path_item });
+    let message = extract_err(&spec.to_string()).to_string();
+    assert!(message.contains("must not be an empty array"));
+    assert!(message.len() < 1024, "{} bytes", message.len());
+
+    let error = ExtractError::SchemaTooLarge {
+        location: "é".repeat(100_000),
+    };
+    assert!(error.to_string().len() < 1024);
+}
+
+#[test]
+fn server_urls_across_a_document_share_one_expansion_budget() {
+    let document = |paths: usize| {
+        let servers: Vec<Value> = (0..32)
+            .map(|_| {
+                json!({
+                    "url": format!("/v1?q={}", "{a}".repeat(20)),
+                    "variables": {"a": {"default": "x".repeat(100)}}
+                })
+            })
+            .collect();
+        let mut spec = spec_with_servers("x-ferrum-validate", ServersAt::Root, json!([]));
+        spec.as_object_mut().expect("object").remove("servers");
+        spec["paths"] = (0..paths)
+            .map(|index| {
+                (
+                    format!("/p{index}"),
+                    json!({
+                        "servers": servers,
+                        "get": {"responses": {"200": {"description": "ok"}}}
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<String, Value>>()
+            .into();
+        spec.to_string()
+    };
+
+    let config = extract_validator_config(&document(20));
+    assert_eq!(op_templates(&config).len(), 20);
+
+    // Each URL is within its own limit; together they are not.
+    let error = extract_err(&document(500));
+    assert!(
+        matches!(&error, ExtractError::SchemaTooLarge { location } if location.ends_with(".servers")),
+        "{error}"
+    );
+}
+
+#[test]
+fn a_repeated_server_variable_is_substituted_everywhere() {
+    let servers = json!([{
+        "url": "https://{region}.example.com/{version}/{region}",
+        "variables": {
+            "region": {"default": "eu", "enum": ["eu", "us"]},
+            "version": {"default": "v2"}
+        }
+    }]);
+    let spec = spec_with_servers("x-ferrum-validate", ServersAt::Root, servers);
+    let config = extract_validator_config(&spec.to_string());
+    assert_eq!(
+        config["operations"][0]["path_template"],
+        "/mounted/v2/eu/pets"
+    );
+}
