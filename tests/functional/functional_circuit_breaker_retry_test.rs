@@ -1008,7 +1008,7 @@ async fn spawn_all_frontends_gateway(
         "plugin_configs": []
     });
     let gateway = TestGateway::builder()
-        .mode_file(serde_yaml::to_string(&config).expect("serialize config"))
+        .mode_file(crate::scaffolding::to_file_mode_yaml(&config))
         .log_level("debug")
         .env("FERRUM_ENABLE_HTTP3", "true")
         .env_ephemeral_port("FERRUM_PROXY_HTTPS_PORT")
