@@ -473,6 +473,7 @@ pub const BUILTIN_SAFE_METADATA_KEYS: &[&str] = &[
     "mesh_route_dispatch.rule_name",
     "mirror_error",
     "namespace",
+    "non_grpc_response",
     "opa.decision",
     "opa.reason",
     "openapi_validator.action",

@@ -17601,6 +17601,7 @@ async fn dispatch_grpc_native_h3(
                 termination,
                 crate::proxy::auth_lifetime::StreamAuthProtocolFamily::Grpc,
             );
+            ctx.note_gateway_grpc_terminal();
             crate::proxy::insert_grpc_error_metadata(
                 &mut ctx.metadata,
                 crate::proxy::grpc_proxy::grpc_status::UNAUTHENTICATED,
@@ -22389,6 +22390,7 @@ pub(crate) fn h3_reject_log_status_and_metadata(
     headers: &HashMap<String, String>,
 ) -> u16 {
     if ctx.gateway_deadline_response_selected() {
+        ctx.note_gateway_grpc_terminal();
         crate::proxy::insert_grpc_error_metadata(
             &mut ctx.metadata,
             crate::proxy::grpc_proxy::grpc_status::DEADLINE_EXCEEDED,
@@ -22432,6 +22434,7 @@ pub(crate) fn h3_reject_log_status_and_metadata(
         let (status, message) = h3_grpc_reject_signal(http_status, http_body, headers);
         (status, Some(message))
     };
+    ctx.note_gateway_grpc_terminal();
     crate::proxy::insert_grpc_error_metadata(
         &mut ctx.metadata,
         grpc_status,

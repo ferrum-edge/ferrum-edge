@@ -3058,6 +3058,15 @@ pub struct RequestContext {
     /// Kept private so request metadata cannot forge origin success for
     /// invalidation or similar origin-success boundaries.
     origin_http_response_status: Option<u16>,
+    /// Whether the backend answered a request the client declared as gRPC or
+    /// gRPC-Web in gRPC, decided from the backend's own response head before
+    /// any response hook ran. `None` for every other request, and whenever no
+    /// backend head was received or the gateway answered in gRPC itself.
+    ///
+    /// The request's flavor is only what the client asked for: a backend that
+    /// ignores the media type answers with an ordinary HTTP document. Kept
+    /// private so request metadata cannot forge it.
+    origin_response_is_grpc: Option<bool>,
     /// Client-visible HTTP wire transport stamped once at frontend intake
     /// (H1/H2 in `crate::proxy`, H3 in `crate::http3::server`).
     ///
@@ -5157,6 +5166,7 @@ impl RequestContext {
             response_transform_size_refusal_selected: false,
             response_cache_hit: false,
             origin_http_response_status: None,
+            origin_response_is_grpc: None,
             request_wire_transport: None,
             request_is_grpc_web: false,
             request_is_grpc_web_text: false,
@@ -6443,6 +6453,44 @@ impl RequestContext {
         self.origin_http_response_status
     }
 
+    /// Record whether the backend answered this request in gRPC.
+    ///
+    /// Proxy core calls this with the backend's own response head (the merged
+    /// header and trailer view on the buffered gRPC paths) before any response
+    /// hook can relabel it. Only a request the client declared as gRPC or
+    /// gRPC-Web has the question to answer. A head is gRPC when it carries a
+    /// native gRPC or gRPC-Web `Content-Type`, or names a `grpc-status`.
+    pub(crate) fn record_origin_response_protocol(
+        &mut self,
+        response_headers: &HashMap<String, String>,
+    ) {
+        if !self.is_native_grpc_request() && !self.request_is_grpc_web() {
+            return;
+        }
+        let is_grpc = response_headers.contains_key("grpc-status")
+            || response_headers.get("content-type").is_some_and(|value| {
+                crate::plugins::utils::body_transform::is_framed_grpc_content_type(value)
+            });
+        self.origin_response_is_grpc = Some(is_grpc);
+    }
+
+    /// Record that the gateway answered this gRPC request itself, in gRPC, so
+    /// the backend's own representation never reached the client and says
+    /// nothing about the response that did.
+    pub(crate) fn note_gateway_grpc_terminal(&mut self) {
+        self.origin_response_is_grpc = None;
+    }
+
+    /// Whether the client declared this request as gRPC or gRPC-Web and the
+    /// response it gets is a backend answer that is not gRPC.
+    ///
+    /// Policy that treats a gRPC exchange specially (its framing, its terminal
+    /// status) must not apply that treatment to such a response: it is an
+    /// ordinary HTTP response, whatever the request's `Content-Type` said.
+    pub(crate) fn origin_answered_grpc_request_without_grpc(&self) -> bool {
+        self.origin_response_is_grpc == Some(false) && !self.response_replaced_by_gateway()
+    }
+
     /// Replace `path` with a route's rewrite and keep the client's own path. A
     /// later rewrite of the same request keeps the first, client one.
     pub(crate) fn rewrite_path_for_route(&mut self, rewritten: String) {
@@ -6997,6 +7045,7 @@ impl RequestContext {
             response_transform_size_refusal_selected: self.response_transform_size_refusal_selected,
             response_cache_hit: self.response_cache_hit,
             origin_http_response_status: self.origin_http_response_status,
+            origin_response_is_grpc: self.origin_response_is_grpc,
             request_wire_transport: self.request_wire_transport,
             request_is_grpc_web: self.request_is_grpc_web,
             request_is_grpc_web_text: self.request_is_grpc_web_text,
@@ -11236,6 +11285,7 @@ impl TransactionSummary {
             "request_protocol",
             "grpc_status",
             crate::proxy::grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY,
+            crate::proxy::grpc_proxy::NON_GRPC_RESPONSE_METADATA_KEY,
             "grpc_message",
             "rejection_phase",
             "mirror_error",

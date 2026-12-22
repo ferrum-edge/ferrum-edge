@@ -681,6 +681,9 @@ pub(crate) fn stamp_original_response_metadata(
     response_status: u16,
     response_headers: &HashMap<String, String>,
 ) {
+    // Also recorded by `run_after_proxy_hooks`; a chain with no response hook
+    // reaches only this stamp.
+    ctx.record_origin_response_protocol(response_headers);
     ctx.metadata.insert(
         ORIGINAL_RESPONSE_METADATA_STAMPED_KEY.to_string(),
         "true".to_string(),
@@ -6118,6 +6121,15 @@ fn project_log_metadata(
             auth_lifetime::STREAM_AUTH_TERMINATION_METADATA_KEY.to_string(),
             termination.as_str().to_string(),
         );
+    }
+    // Typed state is the only source: a plugin-written copy never stands.
+    if ctx.origin_answered_grpc_request_without_grpc() {
+        metadata.insert(
+            grpc_proxy::NON_GRPC_RESPONSE_METADATA_KEY.to_string(),
+            "true".to_string(),
+        );
+    } else {
+        metadata.remove(grpc_proxy::NON_GRPC_RESPONSE_METADATA_KEY);
     }
     ctx.project_correlation_ids(&mut metadata);
     redact_request_body_from_log_metadata(&mut metadata);
@@ -31480,6 +31492,10 @@ pub(crate) async fn run_after_proxy_hooks(
     response_status: u16,
     response_headers: &mut HashMap<String, String>,
 ) -> Option<AfterProxyReject> {
+    // Whether the backend answered a gRPC-declared request in gRPC, read from
+    // its own head before anything below can relabel it. Repeats the
+    // original-response stamp's answer; the streaming gRPC relays do not stamp.
+    ctx.record_origin_response_protocol(response_headers);
     // ORIGIN response-header boundary. Runs before every other response hook so
     // a plugin that routed this request to a third-party destination can bound
     // what that destination contributed WITHOUT discarding the gateway
@@ -32807,6 +32823,7 @@ pub(crate) fn insert_grpc_error_metadata<MS: std::hash::BuildHasher>(
 
 fn apply_grpc_reject_metadata(ctx: &mut RequestContext, reject: &NormalizedRejectResponse) {
     if let Some(grpc_status) = reject.grpc_status {
+        ctx.note_gateway_grpc_terminal();
         insert_grpc_error_metadata(
             &mut ctx.metadata,
             grpc_status,
@@ -47158,11 +47175,13 @@ async fn handle_proxy_request_inner(
                     None
                 };
                 if body_framing_invalid {
+                    ctx.note_gateway_grpc_terminal();
                     ctx.metadata.insert(
                         "grpc_status".to_string(),
                         grpc_proxy::grpc_status::INVALID_ARGUMENT.to_string(),
                     );
                 } else if body_exceeded {
+                    ctx.note_gateway_grpc_terminal();
                     ctx.metadata.insert(
                         "grpc_status".to_string(),
                         grpc_proxy::grpc_status::RESOURCE_EXHAUSTED.to_string(),

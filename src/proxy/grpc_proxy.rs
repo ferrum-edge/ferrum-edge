@@ -3408,6 +3408,14 @@ impl crate::pool::ShareablePoolCreateError for GrpcProxyError {
 /// than defaulting to `UNKNOWN` (2), which the client never received.
 pub const GRPC_STATUS_UNREADABLE_METADATA_KEY: &str = "grpc_status_unreadable";
 
+/// Transaction metadata key (`"true"`) for a request the client declared as
+/// gRPC or gRPC-Web that the backend answered with an ordinary HTTP response:
+/// no gRPC `Content-Type` and no `grpc-status` in the response head. A gRPC
+/// client reads that as `UNKNOWN`, which `grpc_status` still reports, but the
+/// delivered response is the HTTP one, so billing prices its HTTP status.
+/// Projected from typed request state, never read back from request metadata.
+pub const NON_GRPC_RESPONSE_METADATA_KEY: &str = "non_grpc_response";
+
 /// gRPC status codes for gateway-generated errors.
 pub mod grpc_status {
     pub const OK: u32 = 0;

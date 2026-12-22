@@ -852,6 +852,7 @@ Tags: `method`, `status`, `status_class`, `grpc_status` (gRPC only), `proxy`, `b
 - Standard codes `0`–`16` retain their decimal label
 - Malformed or non-standard codes collapse to `OTHER` (cardinality bound)
 - Missing terminal status on a known gRPC transaction normalizes to `2` (`UNKNOWN`), matching the shared `TransactionSummary::grpc_status` contract. A call the client cancelled after the response headers is recorded `1` (`CANCELLED`) instead (see [request lifetime → client-abort terminal convention](request_lifetime_dispatch.md#client-abort-terminal-convention)). A status present on the wire but unreadable by the gateway (`metadata.grpc_status_unreadable`, e.g. a pass-through gRPC-Web compressed trailer frame) is not missing: it omits both the tag and the counter
+- A backend that answered a gRPC-declared request with an ordinary HTTP response (no gRPC `Content-Type` and no `grpc-status` in its response head) sent no gRPC status either, so the call is recorded `2` like any other missing status; `metadata.non_grpc_response: "true"` in the transaction log tells the two apart
 - Ordinary backend failures and gateway-generated gRPC rejections use the same tag/counter family
 - Plain HTTP / non-gRPC transactions omit both the tag and the counter
 
@@ -1227,7 +1228,7 @@ All logging plugins (`stdout_logging`, `http_logging`, `ws_logging`, `tcp_loggin
 | `backend_target` | String or null | Backend the request was forwarded to. For HTTP this is the full URL (`scheme://host:port/path`); `null` when the request was rejected before backend selection. Same JSON key as `StreamTransactionSummary.backend_target` (which uses `host:port` form because stream proxies have no path). |
 | `backend_resolved_ip` | String or null | DNS-resolved backend IP; omitted from JSON when null |
 | `response_status_code` | u16 | HTTP status code |
-| `grpc_status` | u32 | Final normalized gRPC application status, separate from HTTP transport status; emitted for gRPC transactions. Missing terminal status normalizes to `2` (UNKNOWN), or to `1` (CANCELLED) when the client disconnected after the response headers (`client_disconnected: true`); malformed input uses the existing `u32::MAX` invalid-status sentinel. A status present on the wire but unreadable by the gateway is omitted, and `metadata.grpc_status_unreadable` names why (see `grpc_web`) |
+| `grpc_status` | u32 | Final normalized gRPC application status, separate from HTTP transport status; emitted for gRPC transactions. Missing terminal status normalizes to `2` (UNKNOWN), or to `1` (CANCELLED) when the client disconnected after the response headers (`client_disconnected: true`); malformed input uses the existing `u32::MAX` invalid-status sentinel. A status present on the wire but unreadable by the gateway is omitted, and `metadata.grpc_status_unreadable` names why (see `grpc_web`). `metadata.non_grpc_response: "true"` marks a gRPC-declared request that the backend answered with an ordinary HTTP response |
 | `latency_total_ms` | f64 | Total request-to-response time (for streamed responses: request receipt → body terminal) |
 | `latency_gateway_processing_ms` | f64 | Total time excluding attributed backend communication; `-1.0` when streaming backend total is unknown |
 | `latency_backend_ttfb_ms` | f64 | Time to first byte / response headers from backend; `-1.0` when no backend first byte or response headers were observed (including failures before response headers) |
@@ -1900,8 +1901,9 @@ dimensions:
 
 1. **Per-call pricing** (`pricing_tiers`) — HTTP-family only (HTTP/1.1, H2, H3,
    gRPC, WebSocket upgrades). Charges a flat fee per call keyed by the ordinary
-   wire HTTP status, except native gRPC and translated gRPC-Web use the final
-   client-visible `grpc-status` mapped to an effective HTTP status.
+   wire HTTP status, except that a gRPC response to a native gRPC or gRPC-Web
+   request uses the final client-visible `grpc-status` mapped to an effective
+   HTTP status.
 2. **Bandwidth pricing** (`bandwidth_pricing`) — applies to both HTTP-family
    and stream proxies (TCP, TCP+TLS, UDP, DTLS). Charges per byte using the
    unified gateway-perspective `bytes_sent` (client→backend) and
@@ -2186,8 +2188,13 @@ codes map to `500`, as does a terminal status that is present on the wire but
 unreadable by the gateway (for example a compressed gRPC-Web trailer frame) —
 the raw `grpc_status` stays unset in logs and sink events, but the call is never
 billed at the wire `200` success tier. This uses finalized gateway/backend response state, never
-client request metadata. The mapped status is the `status_code` label and
-`by_status` key in charge output; the wire HTTP status remains separately
+client request metadata. The mapping applies to a gRPC **response**: when the
+backend answers a request sent as gRPC or gRPC-Web with an ordinary HTTP
+response (no gRPC `Content-Type` and no `grpc-status` in its response head), the
+call is billed at the HTTP status it delivered, as the same answer to a plain
+HTTP request is, and the transaction log carries
+`metadata.non_grpc_response: "true"`. The mapped status is the `status_code`
+label and `by_status` key in charge output; the wire HTTP status remains separately
 available in transaction logs.
 
 **Mirror accounting.** `request_mirror` shadow summaries (`mirror: true`) still
@@ -2420,8 +2427,10 @@ its namespace's replay. See
 "Dead-letter source credit and peak on-disk bytes" for the re-proof and
 fail-closed rules.
 
-Ordinary HTTP is priced by wire status. Native gRPC and translated gRPC-Web use the same canonical effective-status mapping documented
-for `api_chargeback`; durable events retain the billable `status_code`, raw
+Ordinary HTTP is priced by wire status. A gRPC response to a native gRPC or
+gRPC-Web request uses the same canonical effective-status mapping documented
+for `api_chargeback`, and an ordinary HTTP response to one is priced by its wire
+status with no `grpc_status`; durable events retain the billable `status_code`, raw
 `http_status_code`, and normalized final `grpc_status` as separate fields.
 As with in-memory chargeback, `request_mirror` shadow summaries (`mirror: true`)
 remain available to logging/observability plugins but are never consumer-billable
@@ -7429,9 +7438,11 @@ Validates and filters LLM response content before it reaches the client. Complem
 | `required_fields` | String[] | `[]` | Required top-level JSON fields (rejects with 502 if missing) |
 | `max_completion_length` | Integer | `0` | Maximum completion text length in characters — Unicode scalar values, not UTF-8 bytes (0 = unlimited) |
 | `allowlist` | Object | — | PII exceptions (see **Allowlist** below): `values` (exact matched strings, at most 1024, each 1–1024 bytes) and `patterns` (regexes that must match the whole matched text, at most 256) |
-| `grpc` | Object | — | Native-gRPC inspection contract (see below). Absent means the plugin stays HTTP-only |
+| `grpc` | Object | — | Native-gRPC inspection contract (see below). Absent means the plugin stays HTTP-only, and an instance that can refuse a response makes its routes refuse native gRPC requests |
 
 At least one non-empty `pii_patterns`, `custom_pii_patterns`, `blocked_phrases`, `blocked_patterns`, or `required_fields` list, `require_json: true`, or positive `max_completion_length` must be configured.
+
+**Request protocols.** The client picks native gRPC or WebSocket with its request headers, and a backend may answer a gRPC-labelled request with ordinary JSON. An instance that can refuse a response (any configuration except a warn-only one without `require_json` or `required_fields`) therefore never lets a request through on a protocol it does not run on: a WebSocket upgrade is refused with `403`, and native gRPC without a `grpc` block with trailers-only `PERMISSION_DENIED` (see [Protocol Support](plugin_execution_order.md#protocol-support)). gRPC-Web requests run the full HTTP plugin chain. Serve native gRPC or WebSocket traffic from a route without the guard, or add a `grpc` block.
 
 **Native gRPC inspection.** Set `grpc` to enroll specific methods for schema-aware protobuf response inspection. The block is closed (`descriptor_path`, `methods`, `max_message_bytes`, `max_messages`); each `methods` entry is closed too (`response_type`, `text_fields`).
 
@@ -7446,7 +7457,7 @@ At least one non-empty `pii_patterns`, `custom_pii_patterns`, `blocked_phrases`,
 
 Semantics:
 
-- **Enrollment is the whole scope.** A gRPC response whose method is not in `methods` is not inspected and does not vote for response-body buffering, so unrelated gRPC traffic keeps streaming. The method is the trailing `/Service/Method` of the backend-effective path the proxy binds at the backend-path boundary — a `grpc`-enrolled guard joins that boundary itself, so `strip_listen_path`, a proxy `backend_path`, or a target path is resolved to the method the backend actually serves without a companion `grpc_method_router`. That bound path is private and is never outranked by the plugin-writable `grpc_full_method` metadata, which (like the client request path after it) stands in only for a reply produced before dispatch (a mock, for example). This is the same resolution `body_validator` uses.
+- **Enrollment is the whole scope.** A gRPC response whose method is not in `methods` is not inspected and does not vote for response-body buffering, so unrelated gRPC traffic keeps streaming. That holds for a gRPC response only: a successful answer to such a call that is not gRPC (no gRPC `Content-Type` and no `grpc-status` in its response head) is an ordinary HTTP document this dispatch does not buffer, so it is uninspectable (`non_grpc_response_to_grpc_request`) and refused under `reject`, `redact` and structural enforcement. The method is the trailing `/Service/Method` of the backend-effective path the proxy binds at the backend-path boundary — a `grpc`-enrolled guard joins that boundary itself, so `strip_listen_path`, a proxy `backend_path`, or a target path is resolved to the method the backend actually serves without a companion `grpc_method_router`. That bound path is private and is never outranked by the plugin-writable `grpc_full_method` metadata, which (like the client request path after it) stands in only for a reply produced before dispatch (a mock, for example). This is the same resolution `body_validator` uses.
 - **Framing and compression.** The buffered body is parsed as complete length-prefixed frames; a truncated frame, a stray trailing byte, or an unrecognized compressed-flag value is malformed. A compressed frame is inflated only when `grpc-encoding` is `gzip`, and the compressed payload must be exactly one fully consumed gzip member (trailing garbage and concatenated members are rejected). Any other encoding is uninspectable. Redaction re-frames the response and re-compresses the frames that arrived compressed, so `grpc-encoding` stays truthful.
 - **Trailers.** Unchanged responses preserve trailers. When redaction rewrites the body, the shared body-rewrite policy retains reserved gRPC terminal metadata (`grpc-status`, `grpc-message`, and `grpc-status-details-bin`) and retires application trailers and their merged-header copies.
 - **Streaming.** Server-streaming responses are inspected as their concatenated frames, bounded by `max_messages`, per-message `max_message_bytes`, and an aggregate decoded/decompressed ceiling of `max_scan_bytes`; nothing is buffered without a bound, and exceeding any bound is uninspectable rather than partially inspected. Selected string fields are scanned both individually and as an ordered aggregate so a blocked phrase or length overflow split across frames cannot bypass the guard; redact mode fails closed when a match exists only across string/frame boundaries.
@@ -7502,7 +7513,7 @@ Unknown root fields and unknown keys inside custom pattern objects are rejected 
 - `ai_response_guard_detected` — detected pattern types (warn mode)
 - `ai_response_guard_redacted` — redacted pattern types (redact mode)
 - `ai_response_guard_rejected` — why a response was rejected: the detected pattern types, a fixed uninspectable reason code (below), `missing_required_field:<field>`, or a completion-length message
-- `ai_response_guard_warning` — warn-mode completion-length messages and uninspectable reason codes: `body_exceeds_max_scan_bytes`, `empty_response_body`, `invalid_json`, `ambiguous_json_document`, `non_utf8_response`, `unsupported_response_content_type`, `uninspectable_sse`, `sse_cannot_satisfy_json_structure`, `streaming_response_requires_bounded_inspection`, `grpc_framed_response_requires_grpc_contract`, `encoded_response_not_decoded`, `grpc_web_translation_blocks_redaction`, and the `grpc_*` framing/descriptor/decode reasons
+- `ai_response_guard_warning` — warn-mode completion-length messages and uninspectable reason codes: `body_exceeds_max_scan_bytes`, `empty_response_body`, `invalid_json`, `ambiguous_json_document`, `non_utf8_response`, `unsupported_response_content_type`, `uninspectable_sse`, `sse_cannot_satisfy_json_structure`, `streaming_response_requires_bounded_inspection`, `grpc_framed_response_requires_grpc_contract`, `encoded_response_not_decoded`, `grpc_web_translation_blocks_redaction`, `non_grpc_response_to_grpc_request`, and the `grpc_*` framing/descriptor/decode reasons
 
 ```yaml
 plugin_name: ai_response_guard
