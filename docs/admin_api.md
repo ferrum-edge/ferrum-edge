@@ -3265,7 +3265,8 @@ registry. The v1 classifier includes:
   `192.0.0.0/24` except globally reachable `192.0.0.9` and `192.0.0.10`,
   documentation `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`, deprecated
   6to4 relay `192.88.99.0/24`, benchmarking `198.18.0.0/15`, multicast
-  `224.0.0.0/4`, and reserved/broadcast `240.0.0.0/4`.
+  `224.0.0.0/4`, reserved/broadcast `240.0.0.0/4`, and the Azure WireServer
+  address `168.63.129.16`.
 - IPv6 unspecified/loopback, discard-only `100::/64`, dummy `100:0:0:1::/64`,
   documentation `2001:db8::/32`, deprecated 6to4 `2002::/16`, ULA `fc00::/7`,
   link-local `fe80::/10`, multicast `ff00::/8`, and `2001::/23` except the
