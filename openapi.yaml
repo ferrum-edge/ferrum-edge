@@ -40652,7 +40652,8 @@ components:
       additionalProperties: false
       description: >-
         Plugin: ai_token_metrics — Extracts token usage from HTTP JSON LLM
-        response bodies and from streamed SSE / AWS event-stream responses.
+        response bodies and from streamed SSE, AWS event-stream, and
+        newline-delimited JSON responses.
         Native gRPC protobuf messages are unsupported and the plugin is not
         registered for the Grpc protocol view. Unknown keys are rejected.
         Streamed responses are metered incrementally without buffering;
@@ -40665,8 +40666,8 @@ components:
         provider:
           type: string
           default: auto
-          enum: [auto, openai, anthropic, google, cohere, mistral, bedrock, tgi]
-          description: "Exact lowercase LLM provider format; surrounding whitespace and alternate casing are rejected. `tgi` selects Hugging Face TGI native `/generate` shapes (`details.generated_tokens`)."
+          enum: [auto, openai, anthropic, google, cohere, mistral, bedrock, tgi, ollama]
+          description: "Exact lowercase LLM provider format; surrounding whitespace and alternate casing are rejected. `tgi` selects Hugging Face TGI native `/generate` shapes (`details.generated_tokens`). `ollama` selects Ollama native `/api/*` shapes (`prompt_eval_count`, `eval_count`)."
         include_model:
           type: boolean
           default: true
@@ -40971,18 +40972,20 @@ components:
             after_proxy.
         provider:
           type: string
-          pattern: "^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*(?:[Aa][Uu][Tt][Oo]|[Oo][Pp][Ee][Nn][Aa][Ii]|[Aa][Nn][Tt][Hh][Rr][Oo][Pp][Ii][Cc]|[Gg][Oo][Oo][Gg][Ll][Ee]|[Cc][Oo][Hh][Ee][Rr][Ee]|[Mm][Ii][Ss][Tt][Rr][Aa][Ll]|[Bb][Ee][Dd][Rr][Oo][Cc][Kk]|[Tt][Gg][Ii])[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$"
+          pattern: "^[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*(?:[Aa][Uu][Tt][Oo]|[Oo][Pp][Ee][Nn][Aa][Ii]|[Aa][Nn][Tt][Hh][Rr][Oo][Pp][Ii][Cc]|[Gg][Oo][Oo][Gg][Ll][Ee]|[Cc][Oo][Hh][Ee][Rr][Ee]|[Mm][Ii][Ss][Tt][Rr][Aa][Ll]|[Bb][Ee][Dd][Rr][Oo][Cc][Kk]|[Tt][Gg][Ii]|[Oo][Ll][Ll][Aa][Mm][Aa])[\u0009-\u000D\u0020\u0085\u00A0\u1680\u2000-\u200A\u2028\u2029\u202F\u205F\u3000]*$"
           default: auto
           description: >-
             LLM provider format for token extraction. Accepted values: auto,
-            openai, anthropic, google, cohere, mistral, bedrock, tgi. The
+            openai, anthropic, google, cohere, mistral, bedrock, tgi, ollama. The
             constructor trims surrounding Unicode whitespace and lower-cases the
             value, so `" OpenAI "` is accepted and normalizes to `openai`; the
             pattern above admits exactly those spellings and no others.
             Gemini/Vertex payloads use `google`; Hugging Face TGI native
             `/generate` and `/generate_stream` shapes use `tgi`, whose
             authoritative counter is `details.generated_tokens` (TGI's
-            OpenAI-compatible surface stays `openai`).
+            OpenAI-compatible surface stays `openai`). Ollama native `/api/*`
+            shapes use `ollama`, whose counters are `prompt_eval_count` and
+            `eval_count`.
         on_unmetered_response:
           type: string
           enum: [reject, charge_estimate, warn]
@@ -40992,7 +40995,11 @@ components:
             charge_estimate keeps the pre-request reservation, reject returns a
             502 and keeps the reservation (the 502 carries the x-ai-ratelimit-*
             headers when expose_headers is on), warn logs and releases the
-            reservation. On a STREAMED response the headers are already
+            reservation. Except under warn, a response that delivered more
+            output than its usage reports and reservation cover is charged an
+            estimate of that output, and a model stream charge_estimate cannot
+            read is refused with a 502 before its headers are sent when the
+            request reserved nothing. On a STREAMED response the headers are already
             committed, so reject cannot substitute a 502; it degrades to its
             fail-closed accounting half (the reservation stays charged) and logs
             the violation.
