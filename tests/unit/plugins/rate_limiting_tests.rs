@@ -3018,8 +3018,15 @@ async fn mcp_tool_calls_scope_follows_the_mcp_gateway_media_types_and_endpoint()
         "application/json-rpc".to_string(),
     );
     assert!(plugin.should_buffer_request_body(&ctx));
+    // Any other label is buffered too: it does not say what the server reads.
     ctx.headers
         .insert("content-type".to_string(), "text/plain".to_string());
+    assert!(plugin.should_buffer_request_body(&ctx));
+    // A `grpc_web` translation relabels length-prefixed frames as native gRPC.
+    ctx.headers.insert(
+        "content-type".to_string(),
+        "application/grpc+json".to_string(),
+    );
     assert!(!plugin.should_buffer_request_body(&ctx));
     ctx.method = "GET".to_string();
     ctx.headers.remove("content-type");
@@ -3259,6 +3266,177 @@ async fn mcp_tool_calls_refuse_an_in_scope_post_without_a_body_snapshot() {
     ctx.method = "POST".to_string();
     ctx.path = "/pets".to_string();
     assert_continue(plugin.before_proxy(&mut ctx, &mut HashMap::new()).await);
+}
+
+/// An MCP server may read the body whatever its `Content-Type` says, so a
+/// `tools/call` is counted under every label.
+#[tokio::test]
+async fn mcp_tool_calls_are_counted_under_every_label() {
+    for label in [
+        "text/plain",
+        "text/plain; x=application/json",
+        "application/octet-stream",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+        "text/plain, application/json",
+        "application/grpc-web+json",
+    ] {
+        let plugin = mcp_limiter(json!({}));
+        for id in 0..2 {
+            let (mut ctx, mut headers) = mcp_post_bytes(mcp_call(id, "a").to_string().as_bytes());
+            headers.insert("content-type".to_string(), label.to_string());
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_eq!(
+                header(&ctx.metadata, "ratelimit_mcp_tool_calls"),
+                Some("1"),
+                "{label}"
+            );
+        }
+        let (mut ctx, mut headers) = mcp_post_bytes(mcp_call(3, "a").to_string().as_bytes());
+        headers.insert("content-type".to_string(), label.to_string());
+        let (refusal, _) = jsonrpc_refusal(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(
+            refusal["error"]["code"],
+            json!(MCP_TOOL_CALL_RATE_LIMITED),
+            "{label}"
+        );
+    }
+}
+
+/// A body under another label is held to the declared-JSON rules once it may
+/// carry a call, and is left alone otherwise.
+#[tokio::test]
+async fn mcp_tool_calls_under_other_labels_refuse_only_what_may_be_a_call() {
+    let plugin = mcp_limiter(json!({}));
+    let call = mcp_call(1, "a").to_string();
+    let mut utf8_bom = b"\xEF\xBB\xBF".to_vec();
+    utf8_bom.extend_from_slice(call.as_bytes());
+    let ambiguous =
+        br#"{"jsonrpc":"2.0","id":1,"method":"tools/call","method":"tools/list"}"#.to_vec();
+    for (label, body, reason) in [
+        ("text/plain", utf16le_with_bom(&call), "unparseable_body"),
+        ("text/plain", utf8_bom, "unparseable_body"),
+        ("application/octet-stream", ambiguous, "true"),
+        (
+            "text/plain; charset=utf-7",
+            call.clone().into_bytes(),
+            "unsupported_charset",
+        ),
+        (
+            "text/plain; charset=utf-7",
+            b"+AHsAIg-method+ACI-".to_vec(),
+            "unsupported_charset",
+        ),
+        (
+            "text/plain; charset=iso-8859-1",
+            call.clone().into_bytes(),
+            "unsupported_charset",
+        ),
+    ] {
+        let (mut ctx, mut headers) = mcp_post_bytes(&body);
+        headers.insert("content-type".to_string(), label.to_string());
+        let (refusal, _) = jsonrpc_refusal(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(refusal["error"]["code"], json!(-32600), "{label}");
+        assert_eq!(
+            header(&ctx.metadata, "ratelimit_mcp_uninspectable"),
+            Some(reason),
+            "{label}"
+        );
+    }
+
+    let list = r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#;
+    for (label, body) in [
+        (
+            "application/x-www-form-urlencoded",
+            &b"note=tools/call&id=1"[..],
+        ),
+        ("text/plain; charset=iso-8859-1", &b"caf\xE9"[..]),
+        ("text/markdown", &b"# Title\n\nplain text"[..]),
+        ("text/plain", list.as_bytes()),
+        ("image/png", &b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR"[..]),
+        ("application/octet-stream", &b""[..]),
+        // A gRPC-Web frame carrying a protobuf message.
+        (
+            "application/grpc-web+proto",
+            &b"\x00\x00\x00\x00\x03\x0A\x01a"[..],
+        ),
+    ] {
+        let (mut ctx, mut headers) = mcp_post_bytes(body);
+        headers.insert("content-type".to_string(), label.to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert!(
+            !ctx.metadata.contains_key("ratelimit_mcp_uninspectable")
+                && !ctx.metadata.contains_key("ratelimit_mcp_tool_calls"),
+            "{label}"
+        );
+    }
+}
+
+/// Content-coded bytes under another label say nothing about the document in
+/// them, so the call is counted from the plaintext the representation gate
+/// decodes for this plugin.
+#[tokio::test]
+async fn mcp_tool_calls_count_a_coded_body_under_another_label_from_its_plaintext() {
+    let plugin = mcp_limiter(json!({"endpoint_path": "/mcp"}));
+    let coded = b"\x1F\x8Bcoded";
+    let coded_post = |label: &str| {
+        let (ctx, mut headers) = mcp_post_bytes(coded);
+        headers.insert("content-type".to_string(), label.to_string());
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        (ctx, headers)
+    };
+    for id in 0..3 {
+        let (mut ctx, mut headers) = coded_post("text/plain");
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert!(!ctx.metadata.contains_key("ratelimit_mcp_tool_calls"));
+        assert!(plugin.needs_final_request_body_context());
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &headers, coded));
+        // A header rule that relabels the body after this plugin ran changes
+        // nothing: the body was not counted.
+        let mut relabelled = headers.clone();
+        relabelled.insert("content-type".to_string(), "application/json".to_string());
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &relabelled, coded));
+
+        ferrum_edge::_test_support::stage_final_request_body_plaintext(
+            &mut ctx,
+            mcp_call(id, "a").to_string().into_bytes(),
+        );
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await;
+        if id < 2 {
+            assert_continue(result);
+            assert_eq!(header(&ctx.metadata, "ratelimit_mcp_tool_calls"), Some("1"));
+        } else {
+            let (refusal, _) = jsonrpc_refusal(result);
+            assert_eq!(refusal["error"]["code"], json!(MCP_TOOL_CALL_RATE_LIMITED));
+        }
+    }
+
+    // An ordinary coded upload decodes to something that is not a call.
+    let (mut ctx, headers) = coded_post("text/plain");
+    ferrum_edge::_test_support::stage_final_request_body_plaintext(&mut ctx, b"prose".to_vec());
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await,
+    );
+
+    // Nothing to claim: no coding, an empty body, another path, native gRPC,
+    // or a limiter that counts no tool calls.
+    let (ctx, headers) = coded_post("text/plain");
+    assert!(!plugin.enforces_final_request_body_policy(&ctx, &headers, b""));
+    let mut identity = headers.clone();
+    identity.insert("content-encoding".to_string(), "identity".to_string());
+    assert!(!plugin.enforces_final_request_body_policy(&ctx, &identity, coded));
+    let (mut other_path, _) = coded_post("text/plain");
+    other_path.path = "/pets".to_string();
+    assert!(!plugin.enforces_final_request_body_policy(&other_path, &headers, coded));
+    let (grpc, grpc_headers) = coded_post("application/grpc+json");
+    assert!(!plugin.enforces_final_request_body_policy(&grpc, &grpc_headers, coded));
+    let plain = make_rate_limiter(json!({"window_seconds": 60, "max_requests": 2}));
+    assert!(!plain.enforces_final_request_body_policy(&ctx, &headers, coded));
+    assert!(!plain.needs_final_request_body_context());
 }
 
 /// rate_limiting-SOL-3 / -CLAUDE-4: a successful WebSocket handshake bypasses

@@ -102,6 +102,7 @@ use super::utils::ai_pii::{KeyedBodyHasher, PiiRedactor};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::byte_budget::{ByteBudget, ByteLease};
 use super::utils::grpc_method::{canonical_grpc_method, resolve_grpc_method_path};
+use super::utils::json_sniff;
 use super::utils::mcp_jsonrpc;
 use super::utils::metadata_redaction::{
     REDACTED_PLACEHOLDER, is_sensitive_header_name, metadata_value_is_redacted,
@@ -979,6 +980,10 @@ struct AuditStaging {
     /// bounded frame decoder and nothing else. No other request header, and no
     /// header value, is stored. `None` on the HTTP JSON path.
     grpc_request_encoding: Option<GrpcMessageEncoding>,
+    /// Under a fail-closed policy, the request label declared a charset other
+    /// than UTF-8 when the candidate was staged, so its body is never read as
+    /// the UTF-8 document it may parse as.
+    foreign_charset: bool,
     /// The MCP `tools/call` summary read from the client's JSON-RPC body when
     /// the candidate was staged. `Some` also marks an MCP candidate, which the
     /// final backend-visible body (an upstream-named envelope, or an OpenAPI
@@ -3017,16 +3022,18 @@ impl AiTranscriptAudit {
     /// still be audited as a possible AI request.
     ///
     /// Callers reach this only for a body on the candidate surface
-    /// (a POST whose media type is JSON-ish, or a Content-Type-less body the
-    /// MCP prefilter flagged). Any such body strict parsing refuses can still
-    /// be executed by a lenient upstream — UTF-16 / UTF-32, a leading `//` or
-    /// `/* */` comment, a non-ASCII whitespace prefix, `NaN`, trailing commas —
-    /// and no byte heuristic enumerates every dialect. So under a fail-closed
-    /// policy every unreadable candidate body is conservatively in scope,
-    /// exactly like a body past the redaction scan ceiling and independent of
-    /// `capture.mcp_tool_calls`: it is staged, admitted, and recorded (its
-    /// excerpt withheld as `unparseable_document`), never silently forwarded
-    /// unaudited. Fail-open policies keep the heuristic classification.
+    /// (a POST whose media type is JSON-ish, a Content-Type-less body the MCP
+    /// prefilter flagged, or a body the shared sniff says may be JSON). Any
+    /// such body strict parsing refuses, or whose declared charset is not the
+    /// UTF-8 it would be parsed as, can still be executed by a lenient upstream
+    /// — UTF-16 / UTF-32, a leading `//` or `/* */` comment, a non-ASCII
+    /// whitespace prefix, `NaN`, trailing commas — and no byte heuristic
+    /// enumerates every dialect. So under a fail-closed policy every unreadable
+    /// candidate body is conservatively in scope, exactly like a body past the
+    /// redaction scan ceiling and independent of `capture.mcp_tool_calls`: it
+    /// is staged, admitted, and recorded (its excerpt withheld as
+    /// `unparseable_document`), never silently forwarded unaudited. Fail-open
+    /// policies keep the heuristic classification.
     fn unreadable_document_in_scope(&self, body: &[u8], parsed: Option<&Value>) -> bool {
         // An empty body carries no request at all, so it is never "unreadable".
         !body.is_empty() && parsed.is_none() && self.fails_closed()
@@ -3254,6 +3261,7 @@ impl AiTranscriptAudit {
                 capture_skipped: capture.skipped,
                 rate_reservation: capture.rate_reservation,
                 grpc_request_encoding: Some(encoding),
+                foreign_charset: false,
                 mcp: None,
                 mcp_retained_bytes: 0,
                 mcp_arguments_bytes: 0,
@@ -3771,7 +3779,8 @@ impl AiTranscriptAudit {
     /// Classify `body` and stage the audit candidate: writes the
     /// `ai_transcript_audit.*` request-side metadata and inserts the staging
     /// entry keyed by the new `record_id`. `body` is the request body as
-    /// currently known; callers have already checked the JSON content-type.
+    /// currently known; callers have already checked that it is on the
+    /// candidate surface.
     ///
     /// Staging itself is deliberately cheap — JSON classification plus bounded
     /// metadata. Expensive capture (keyed HMAC, redaction, excerpt, model/tool
@@ -3790,6 +3799,7 @@ impl AiTranscriptAudit {
     fn stage_candidate(
         &self,
         ctx: &mut RequestContext,
+        content_type: Option<&str>,
         body: &[u8],
         phase: BodyPhase,
     ) -> PluginResult {
@@ -3803,7 +3813,12 @@ impl AiTranscriptAudit {
         // JSON POST is conservatively audited as a possible AI request.
         let scan_limited =
             self.mode.redacts_body() && body.len() > self.limits.max_redaction_scan_bytes;
-        let parsed: Option<Value> = if scan_limited {
+        // Under a declared charset other than UTF-8 the provider may decode
+        // another document from the same bytes, so a fail-closed policy counts
+        // a body that parses as UTF-8 among the unreadable ones.
+        let foreign_charset =
+            self.fails_closed() && json_sniff::declares_unreadable_charset(content_type);
+        let parsed: Option<Value> = if scan_limited || foreign_charset {
             None
         } else {
             parse_json_document(body)
@@ -4002,6 +4017,7 @@ impl AiTranscriptAudit {
                 rate_reservation: capture.rate_reservation,
                 // HTTP JSON path: there is no gRPC framing to witness.
                 grpc_request_encoding: None,
+                foreign_charset,
                 mcp: mcp_section,
                 mcp_retained_bytes,
                 mcp_arguments_bytes,
@@ -4060,7 +4076,11 @@ impl AiTranscriptAudit {
         // stream flag. It remains conservatively in audit scope.
         let scan_limited =
             self.mode.redacts_body() && body.len() > self.limits.max_redaction_scan_bytes;
-        let parsed: Option<Value> = if scan_limited {
+        let foreign_charset = self
+            .staging
+            .get(&record_id)
+            .is_some_and(|staging| staging.foreign_charset);
+        let parsed: Option<Value> = if scan_limited || foreign_charset {
             None
         } else {
             parse_json_document(body)
@@ -4584,27 +4604,62 @@ impl AiTranscriptAudit {
         }
     }
 
-    /// Whether a request `Content-Type` makes a `POST` a JSON capture
-    /// candidate. With `capture.mcp_tool_calls` the media types `mcp_gateway`
-    /// admits qualify too — `application/json-rpc` and any `+json`. A request
-    /// without `Content-Type` is recognized on every path by default; an
-    /// explicit `capture.mcp_endpoint_path` narrows that scope. A byte pre-scan
-    /// still keeps ordinary non-MCP POST bodies cheap.
+    /// Whether a request `Content-Type` declares a JSON capture candidate. With
+    /// `capture.mcp_tool_calls` the media types `mcp_gateway` admits qualify
+    /// too — `application/json-rpc` and any `+json`.
+    fn declares_candidate_json(&self, content_type: Option<&str>) -> bool {
+        content_type.is_some_and(|value| {
+            is_json_content_type(value)
+                || (self.capture.mcp_tool_calls && mcp_jsonrpc::content_type_is_json(value))
+        })
+    }
+
+    /// Whether a request without `Content-Type` is on the MCP capture surface:
+    /// on every path by default, or on `capture.mcp_endpoint_path` when one is
+    /// configured.
+    fn unlabelled_mcp_in_scope(&self, ctx: &RequestContext) -> bool {
+        self.capture.mcp_tool_calls
+            && self
+                .capture
+                .mcp_endpoint_path
+                .as_deref()
+                .is_none_or(|path| ctx.path == path)
+    }
+
+    /// Whether the label of a `POST` leaves it a possible JSON capture
+    /// candidate, so its body must be read. Under a fail-closed policy every
+    /// label but native gRPC does: audited traffic must stop rather than flow
+    /// unaudited, and a provider may parse the body as JSON whatever the client
+    /// called it. [`Self::releases_undeclared_body`] then decides from the
+    /// bytes. A fail-open instance reads a body its label declares JSON, and an
+    /// unlabelled one on the MCP surface.
     fn candidate_content_type(&self, ctx: &RequestContext, content_type: Option<&str>) -> bool {
-        match content_type {
-            Some(value) => {
-                is_json_content_type(value)
-                    || (self.capture.mcp_tool_calls && mcp_jsonrpc::content_type_is_json(value))
-            }
-            None => {
-                self.capture.mcp_tool_calls
-                    && self
-                        .capture
-                        .mcp_endpoint_path
-                        .as_deref()
-                        .is_none_or(|path| ctx.path == path)
-            }
+        self.declares_candidate_json(content_type)
+            || (content_type.is_none() && self.unlabelled_mcp_in_scope(ctx))
+            || (self.fails_closed() && !json_sniff::is_native_grpc_label(content_type))
+    }
+
+    /// Whether a candidate's body shows that a label which does not declare
+    /// JSON had nothing to audit, so ordinary uploads are not staged as possible
+    /// AI requests. An unlabelled body on the MCP surface is kept when
+    /// [`mcp_jsonrpc::may_carry_tool_call`] flags it (a BOM-prefixed or UTF-16
+    /// call is, a PNG or JPEG upload is not). Under a fail-closed policy any
+    /// body that may be a JSON document is kept as well.
+    fn releases_undeclared_body(
+        &self,
+        ctx: &RequestContext,
+        content_type: Option<&str>,
+        body: &[u8],
+    ) -> bool {
+        if self.declares_candidate_json(content_type) {
+            return false;
         }
+        let may_call_tool = content_type.is_none()
+            && self.unlabelled_mcp_in_scope(ctx)
+            && mcp_jsonrpc::may_carry_tool_call(body);
+        let may_be_json =
+            self.fails_closed() && json_sniff::sniffed_body_may_be_json(content_type, body);
+        !may_call_tool && !may_be_json
     }
 
     /// Summarize the MCP `tools/call` requests in a client JSON-RPC document,
@@ -4939,9 +4994,9 @@ impl Plugin for AiTranscriptAudit {
         &self,
         ctx: &RequestContext,
         headers: &HashMap<String, String>,
-        _body: &[u8],
+        body: &[u8],
     ) -> bool {
-        if !self.fails_closed() || ctx.is_native_grpc_request() {
+        if !self.fails_closed() || ctx.is_native_grpc_request() || body.is_empty() {
             return false;
         }
         ctx.method.eq_ignore_ascii_case("POST")
@@ -5220,14 +5275,15 @@ impl Plugin for AiTranscriptAudit {
             }
             return self.request_phase_commit_admission(ctx);
         }
+        let content_type = headers.get("content-type").map(String::as_str);
         let candidate_shape = ctx.method.eq_ignore_ascii_case("POST")
-            && self.candidate_content_type(ctx, headers.get("content-type").map(String::as_str));
+            && self.candidate_content_type(ctx, content_type);
         if !candidate_shape {
             return PluginResult::Continue;
         }
-        if skip_content_type_less_non_mcp(
-            headers.get("content-type").map(String::as_str),
-            self.capture.mcp_tool_calls,
+        if self.releases_undeclared_body(
+            ctx,
+            content_type,
             ctx.metadata
                 .get("request_body")
                 .map(String::as_bytes)
@@ -5246,7 +5302,8 @@ impl Plugin for AiTranscriptAudit {
         let Some(body) = ctx.metadata.remove("request_body") else {
             return PluginResult::Continue;
         };
-        let stage_result = self.stage_candidate(ctx, body.as_bytes(), BodyPhase::Provisional);
+        let stage_result =
+            self.stage_candidate(ctx, content_type, body.as_bytes(), BodyPhase::Provisional);
         ctx.metadata.insert("request_body".to_string(), body);
         if !matches!(stage_result, PluginResult::Continue) {
             return stage_result;
@@ -5362,21 +5419,14 @@ impl Plugin for AiTranscriptAudit {
             self.discard_staged_candidate(ctx);
             return PluginResult::Continue;
         }
-        let is_json =
-            self.candidate_content_type(ctx, headers.get("content-type").map(String::as_str));
-        if !is_json {
+        let content_type = headers.get("content-type").map(String::as_str);
+        if !self.candidate_content_type(ctx, content_type)
+            || self.releases_undeclared_body(ctx, content_type, http_body)
+        {
             self.discard_staged_candidate(ctx);
             return PluginResult::Continue;
         }
-        if skip_content_type_less_non_mcp(
-            headers.get("content-type").map(String::as_str),
-            self.capture.mcp_tool_calls,
-            http_body,
-        ) {
-            self.discard_staged_candidate(ctx);
-            return PluginResult::Continue;
-        }
-        let stage_result = self.stage_candidate(ctx, http_body, BodyPhase::Final);
+        let stage_result = self.stage_candidate(ctx, content_type, http_body, BodyPhase::Final);
         if !matches!(stage_result, PluginResult::Continue) {
             return stage_result;
         }
@@ -6188,20 +6238,6 @@ fn empty_mcp_section(body: &[u8]) -> StagedMcp {
         retained_bytes: 0,
         arguments_bytes: 0,
     }
-}
-
-/// Keep no-Content-Type POSTs available to the MCP audit path without staging
-/// ordinary uploads as possible AI requests. Only a body
-/// [`mcp_jsonrpc::may_carry_tool_call`] does not flag (no BOM, no UTF-16 / UTF-32
-/// JSON, no leading comment or non-ASCII character, no object/array naming the
-/// method or carrying an escape) is skipped, so a BOM-prefixed or UTF-16 call
-/// is still staged while a PNG or JPEG upload is not.
-fn skip_content_type_less_non_mcp(
-    content_type: Option<&str>,
-    mcp_tool_calls: bool,
-    body: &[u8],
-) -> bool {
-    content_type.is_none() && mcp_tool_calls && !mcp_jsonrpc::may_carry_tool_call(body)
 }
 
 /// Tees streaming (SSE) response bytes into a bounded, revocable accumulator
@@ -7074,7 +7110,7 @@ fn redact_body_decoded_json_strings(
             .map(|serialized| redactor.redact(&serialized))
     } else if let Some(redacted_sse) = redact_sse_json_frames(redactor, raw) {
         Some(redacted_sse)
-    } else if super::utils::json_sniff::may_be_json_document(raw) {
+    } else if json_sniff::may_be_json_document(raw) {
         None
     } else {
         Some(redactor.redact(&String::from_utf8_lossy(raw)))
@@ -7845,7 +7881,7 @@ fn redact_sse_event(redactor: &PiiRedactor, lines: &[&str], out: &mut String) ->
                         .unwrap_or_else(|_| "[UNPARSEABLE]".to_string()),
                 )
             }
-            Err(_) if super::utils::json_sniff::may_be_json_document(trimmed.as_bytes()) => {
+            Err(_) if json_sniff::may_be_json_document(trimmed.as_bytes()) => {
                 Some("[UNPARSEABLE]".to_string())
             }
             Err(_) => None,

@@ -5184,6 +5184,12 @@ async fn policy_covers_unrecognized_shapes_and_disabled_bindings() {
             ("POST", "/a2a", "application/json", "null"),
             ("POST", "/a2a", "application/json", "[]"),
             ("POST", "/a2a", "text/plain", "{}"),
+            (
+                "POST",
+                "/a2a",
+                "application/json; charset=utf-7",
+                r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t"}}"#,
+            ),
             ("GET", "/a2a", "application/json", "{}"),
             ("PATCH", "/a2a/tasks/task-1", "application/json", "{}"),
             ("POST", "/a2a/message:send/", "application/json", "{}"),
@@ -5253,6 +5259,57 @@ async fn policy_covers_unrecognized_shapes_and_disabled_bindings() {
         gateway.before_proxy(&mut ctx, &mut headers).await,
         PluginResult::Reject { .. }
     ));
+}
+
+/// The classifier reads UTF-8, so a method named in a body declared in another
+/// charset is unknown: the backend may decode a different one from the same
+/// bytes (UTF-7 is plain ASCII and still parses).
+#[tokio::test]
+async fn a_method_in_another_charset_is_unknown() {
+    let gateway = plugin(json!({
+        "policy": {"default_action": "deny", "methods": {"tasks/get": {"action": "allow"}}}
+    }));
+    let body = r#"{"jsonrpc":"2.0","id":1,"method":"tasks/get","params":{"id":"t+AC0-1"}}"#;
+    for (content_type, allowed) in [
+        ("application/json", true),
+        ("application/json; charset=utf-8", true),
+        ("application/json; charset=\"UTF-8\"", true),
+        ("application/json; charset=utf8", true),
+        ("application/json; charset=utf-7", false),
+        ("application/json; charset=\"utf-7\"", false),
+        ("application/json; charset*=utf-8''utf-7", false),
+        ("application/json; charset=utf-16", false),
+        ("application/json; charset=iso-8859-1", false),
+    ] {
+        let (mut ctx, _) = jsonrpc_ctx_with_raw_body(body.to_string());
+        ctx.headers
+            .insert("content-type".to_string(), content_type.to_string());
+        assert!(gateway.should_buffer_request_body(&ctx), "{content_type}");
+        let mut headers = ctx.headers.clone();
+        let result = gateway.before_proxy(&mut ctx, &mut headers).await;
+        assert_eq!(
+            matches!(result, PluginResult::Continue),
+            allowed,
+            "{content_type}"
+        );
+        if allowed {
+            // A header rule that changes the charset afterwards leaves the
+            // admitted method unproven.
+            let relabelled = HashMap::from([(
+                "content-type".to_string(),
+                "application/json; charset=utf-7".to_string(),
+            )]);
+            assert!(
+                matches!(
+                    gateway
+                        .on_final_request_body_with_context(&mut ctx, &relabelled, body.as_bytes())
+                        .await,
+                    PluginResult::Reject { .. }
+                ),
+                "{content_type}"
+            );
+        }
+    }
 }
 
 #[tokio::test]
