@@ -240,13 +240,19 @@ async fn a_held_route_follows_changes_of_its_listener() {
 /// and dials nothing.
 #[test]
 fn held_stream_routes_that_are_not_admitted_keep_their_port_and_dial_nothing() {
-    let listeners = |tcp: &str, second_sni: &str| {
+    let listeners = |plain: &str, second_sni: &str| {
         gateway(json!([
             {
                 "name": "db",
                 "port": 15432,
                 "protocol": "TCP",
-                "allowedRoutes": {"namespaces": {"from": tcp}, "kinds": [{"kind": "TCPRoute"}]}
+                "allowedRoutes": {"namespaces": {"from": plain}, "kinds": [{"kind": "TCPRoute"}]}
+            },
+            {
+                "name": "dns",
+                "port": 15353,
+                "protocol": "UDP",
+                "allowedRoutes": {"namespaces": {"from": plain}, "kinds": [{"kind": "UDPRoute"}]}
             },
             {
                 "name": "sni-a",
@@ -276,6 +282,16 @@ fn held_stream_routes_that_are_not_admitted_keep_their_port_and_dial_nothing() {
             "db",
             json!({
                 "parentRefs": [{"name": "edge", "namespace": "ferrum", "sectionName": "db"}],
+                "rules": [{"backendRefs": [local_backend()]}]
+            }),
+        ),
+        // Of the stream routes, only a UDPRoute spreads over several backends.
+        object(
+            "UDPRoute",
+            "team-b",
+            "dns",
+            json!({
+                "parentRefs": [{"name": "edge", "namespace": "ferrum", "sectionName": "dns"}],
                 "rules": [{"backendRefs": [local_backend(), {"name": "other", "port": 8080}]}]
             }),
         ),
@@ -303,20 +319,21 @@ fn held_stream_routes_that_are_not_admitted_keep_their_port_and_dial_nothing() {
         proxy.upstream_id.is_some()
             || (proxy.backend_host.as_str(), proxy.backend_port) != NO_BACKEND
     };
+    let all_served = || [15432, 15353, 15443].map(served);
 
     let open = with_gateway(listeners("All", "All"), &routes);
     harness.serve(&open);
     harness.hold(&open);
-    assert_eq!((served(15432), served(15443)), (true, true));
-    assert!(harness.stream_proxy(15432).upstream_id.is_some());
+    assert_eq!(all_served(), [true, true, true]);
+    assert!(harness.stream_proxy(15353).upstream_id.is_some());
 
     harness.hold(&with_gateway(listeners("Same", "All"), &routes));
-    assert_eq!((served(15432), served(15443)), (false, true));
+    assert_eq!(all_served(), [false, false, true]);
 
     // The proxy answers for the SNI names of both listeners.
     harness.serve(&open);
     harness.hold(&with_gateway(listeners("All", "Same"), &routes));
-    assert_eq!((served(15432), served(15443)), (true, false));
+    assert_eq!(all_served(), [true, true, false]);
     assert_eq!(
         harness.stream_proxy(15443).hosts,
         ["a.example.com", "b.example.com"]
