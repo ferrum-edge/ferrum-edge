@@ -13,6 +13,7 @@ mod granted_references;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
+pub(crate) mod route_resource_admission;
 pub(crate) mod route_table_admission;
 // Public so external tests import translation-status types from this module
 // instead of a binary-unused `pub use` re-export.
@@ -634,6 +635,10 @@ pub struct K8sTranslation {
     /// VirtualService whose routes wait on a namespace the publication gate
     /// held back.
     pub virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>>,
+    /// The route objects that serve through each generated route proxy, by the
+    /// proxy's `(namespace, id)`. The publication gate works on proxies, so
+    /// status needs this to report a refused one on its routes.
+    pub route_proxy_owners: HashMap<(String, String), BTreeSet<K8sResourceKey>>,
 }
 
 /// Skipped Telemetry tracing providers of one Telemetry, bounded for status
@@ -1328,6 +1333,12 @@ pub(crate) struct K8sAccumulator {
         HashMap<NamespacedResourceId, NamespacedResourceId>,
     /// Verdicts an earlier pass of this translation settled for good.
     pub(crate) settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
+    /// Generated plugin configs this translation already checked, in this pass
+    /// or an earlier one.
+    admitted_plugin_configs: Arc<route_resource_admission::AdmittedPluginConfigs>,
+    /// The routes each GAMMA Service proxy serves, by the proxy's
+    /// `(namespace, id)`. See [`K8sTranslation::route_proxy_owners`].
+    pub(crate) gamma_route_proxy_owners: HashMap<(String, String), BTreeSet<K8sResourceKey>>,
     /// Per-route `mesh_route_dispatch` contributions on each materialized
     /// Gateway API HTTP/gRPC route proxy, used for conflict-ordered size
     /// admission against `MAX_PLUGIN_CONFIG_SIZE`.
@@ -1461,6 +1472,8 @@ impl K8sAccumulator {
             gateway_api_transport_refused_claims: HashMap::new(),
             gateway_api_route_proxy_served_by: HashMap::new(),
             settled_route_arbitration: None,
+            admitted_plugin_configs: Arc::default(),
+            gamma_route_proxy_owners: HashMap::new(),
             gateway_api_dispatch_proxy_contributions: HashMap::new(),
             gateway_api_listener_policies: HashMap::new(),
             gateway_api_frontend_tls_listeners: Vec::new(),
@@ -2242,13 +2255,21 @@ impl K8sAccumulator {
         }
         let mut virtual_service_projected_namespaces: HashMap<K8sResourceKey, BTreeSet<String>> =
             HashMap::new();
+        let mut route_proxy_owners = self.gamma_route_proxy_owners;
+        for (proxy, routes) in self.gateway_api_dispatch_proxy_contributions {
+            route_proxy_owners.insert(
+                (proxy.namespace, proxy.id),
+                routes.into_keys().collect::<BTreeSet<_>>(),
+            );
+        }
         for (proxy, owner) in self.istio_virtual_service_proxy_owners {
             if proxy.namespace != owner.namespace {
                 virtual_service_projected_namespaces
-                    .entry(owner)
+                    .entry(owner.clone())
                     .or_default()
-                    .insert(proxy.namespace);
+                    .insert(proxy.namespace.clone());
             }
+            route_proxy_owners.insert((proxy.namespace, proxy.id), BTreeSet::from([owner]));
         }
         let mut known_namespaces: Vec<String> = self.known_namespaces.into_iter().collect();
         known_namespaces.sort();
@@ -2276,6 +2297,7 @@ impl K8sAccumulator {
             // accumulator's inventory is complete.
             refused_authorization_policy_reach: HashMap::new(),
             virtual_service_projected_namespaces,
+            route_proxy_owners,
         }
     }
 }
@@ -2444,6 +2466,11 @@ fn is_gateway_api_route_kind(kind: &str) -> bool {
     )
 }
 
+/// Kinds whose objects generate proxies and are refused one by one.
+fn is_route_kind(kind: &str) -> bool {
+    is_gateway_api_route_kind(kind) || kind == "VirtualService"
+}
+
 pub(crate) fn translate_k8s_objects_with_filter<F>(
     objects: &[K8sObject],
     options: K8sTranslationOptions,
@@ -2468,6 +2495,8 @@ struct TranslationPasses {
     dispatch_refusal_rounds: usize,
     /// Set by the last of those rounds that may leave anything undecided.
     settled_route_arbitration: Option<Arc<gateway_api::SettledRouteArbitration>>,
+    /// Generated plugin configs that passed their checks in an earlier pass.
+    admitted_plugin_configs: Arc<route_resource_admission::AdmittedPluginConfigs>,
 }
 
 /// One translation pass. When a pass refuses several route objects, the first
@@ -2663,6 +2692,7 @@ where
     udp_amplification_policy::finalize_conflicts(&mut acc);
 
     acc.settled_route_arbitration = passes.settled_route_arbitration.clone();
+    acc.admitted_plugin_configs = Arc::clone(&passes.admitted_plugin_configs);
     let gateway_api_route_conflicts = match acc.settled_route_arbitration.as_deref() {
         Some(settled) => settled.conflicts_among(&included_objects),
         None => {
@@ -2717,9 +2747,10 @@ where
     }
     acc.gateway_api_route_conflicts = gateway_api_route_conflicts;
 
-    // Gateway API routes this pass refused so far. Translating one route never
+    // Route objects this pass refused so far. Translating one route never
     // depends on another one, so they are all collected before the snapshot is
-    // translated again without them.
+    // translated again without them. (A VirtualService claims its ids only once
+    // it translated, so a refused one never costs another its id.)
     let mut refused_routes: Vec<K8sTranslateError> = Vec::new();
     for object in &included_objects {
         if object.kind == "Namespace" || object.kind == "GatewayClass" {
@@ -2727,7 +2758,7 @@ where
         }
         // The result of this pass is already discarded: only look for further
         // routes to refuse.
-        if !refused_routes.is_empty() && !is_gateway_api_route_kind(&object.kind) {
+        if !refused_routes.is_empty() && !is_route_kind(&object.kind) {
             continue;
         }
         if !includes_object_namespace(&acc.options, object) {
@@ -2767,8 +2798,13 @@ where
             continue;
         }
 
-        if is_gateway_api_route_kind(&object.kind) {
-            match gateway_api::translate(&mut acc, object) {
+        if is_route_kind(&object.kind) {
+            let translated = if is_gateway_api_route_kind(&object.kind) {
+                gateway_api::translate(&mut acc, object)
+            } else {
+                istio::translate(&mut acc, object)
+            };
+            match translated {
                 Ok(true) => continue,
                 Ok(false) => {}
                 Err(error) => {
@@ -4035,10 +4071,7 @@ pub(crate) fn mesh_route_dispatch_rules_for_proxy(
         // plugin can re-evaluate case-folded matching. Istio documents the flag
         // as exact/prefix-only; regex URI entries therefore keep their raw regex
         // semantics and do not receive `ignore_uri_case`.
-        let ignore_uri_case = entry
-            .get("ignoreUriCase")
-            .and_then(Value::as_bool)
-            .unwrap_or(false);
+        let ignore_uri_case = istio::entry_folds_uri_case(entry);
 
         let mut match_criteria = serde_json::Map::new();
         // Track whether this entry carries any non-URI predicate that we
@@ -4716,18 +4749,25 @@ pub(crate) fn mesh_route_dispatch_plugin_from_rules(
     })
 }
 
-/// Returns `true` if the `method` value object carries one of the predicate
-/// operators that `mesh_route_dispatch` supports today. Method `StringMatch`
-/// support tracks Istio: `exact`, `prefix`, `regex`.
+/// Returns `true` if the `method` value object is a `StringMatch` that
+/// `mesh_route_dispatch` compiles. Method support tracks Istio: `exact`,
+/// `prefix`, `regex`. A literal operand must be an HTTP method token, because
+/// the plugin refuses any other value at construction.
 fn method_value_has_supported_predicate(value: &Value) -> bool {
-    string_match_has_exactly_one_supported_operator(value, &["exact", "prefix", "regex"])
+    string_match_operand_is_compilable(value, false)
+        && ["exact", "prefix"].iter().all(|operator| {
+            value
+                .get(operator)
+                .and_then(Value::as_str)
+                .is_none_or(crate::plugins::mesh_route_dispatch::is_method_token)
+        })
 }
 
-/// Returns `true` if any header value object carries one of the predicate
-/// operators that `mesh_route_dispatch` supports today. Header `StringMatch`
-/// support tracks Istio: `exact`, `prefix`, `regex`.
+/// Returns `true` if the header value object is a `StringMatch` that
+/// `mesh_route_dispatch` compiles. Header support tracks Istio: `exact`,
+/// `prefix`, `regex`, with a non-empty `prefix` / `regex` operand.
 fn header_value_has_supported_predicate(value: &Value) -> bool {
-    string_match_has_exactly_one_supported_operator(value, &["exact", "prefix", "regex"])
+    string_match_operand_is_compilable(value, false)
 }
 
 /// Returns `true` if the `authority` value object carries one of the
@@ -4736,29 +4776,12 @@ fn header_value_has_supported_predicate(value: &Value) -> bool {
 /// CRD models `authority` as exactly one predicate per rule (NOT a list),
 /// so this mirrors the single-field shape rather than the headers / query
 /// params collection shape.
+///
+/// Unlike a header value, an empty `exact` operand is refused: no request
+/// carries an empty authority, and the plugin refuses it at construction.
 fn authority_value_has_supported_predicate(value: &Value) -> bool {
-    let Some(obj) = value.as_object() else {
-        return false;
-    };
-    if obj.len() != 1 {
-        return false;
-    }
-    let Some((key, value)) = obj.iter().next() else {
-        return false;
-    };
-    if !["exact", "prefix", "regex"].contains(&key.as_str()) {
-        return false;
-    }
-    let Some(raw) = value.as_str() else {
-        return false;
-    };
-    if raw.is_empty() {
-        return false;
-    }
-    if key == "regex" && regex::Regex::new(raw).is_err() {
-        return false;
-    }
-    true
+    string_match_operand_is_compilable(value, false)
+        && value.get("exact").and_then(Value::as_str) != Some("")
 }
 
 /// Query-param `StringMatch` supports `exact`, `prefix`, and `regex`, matched
@@ -4802,14 +4825,18 @@ fn string_match_operand_is_compilable(value: &Value, allow_presence: bool) -> bo
     match key.as_str() {
         "exact" => true,
         "prefix" => !operand.is_empty(),
-        "regex" => !operand.is_empty() && regex::Regex::new(&format!(r"\A(?:{operand})\z")).is_ok(),
+        "regex" => {
+            !operand.is_empty()
+                && crate::plugins::mesh_route_dispatch::compile_full_match_regex(operand).is_ok()
+        }
         _ => false,
     }
 }
 
-/// `withoutHeaders` names must be RFC 9110 tokens that stay distinct after
-/// ASCII lowercasing; the plugin refuses anything else at construction.
-fn without_headers_names_are_supported(headers: &serde_json::Map<String, Value>) -> bool {
+/// `headers` and `withoutHeaders` names must be RFC 9110 tokens that stay
+/// distinct after ASCII lowercasing; the plugin refuses anything else at
+/// construction.
+fn header_match_names_are_supported(headers: &serde_json::Map<String, Value>) -> bool {
     let mut seen = HashSet::with_capacity(headers.len());
     headers.keys().all(|name| {
         http::header::HeaderName::from_bytes(name.as_bytes()).is_ok()
@@ -4903,9 +4930,9 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
 
     // Method `StringMatch` supports `exact` / `prefix` / `regex`. Any other
     // shape (missing op, unknown op, non-string value, non-object method
-    // entry) is treated as an unsupported predicate so the route falls
-    // closed via `request_termination` rather than silently widening
-    // traffic.
+    // entry), a literal that is not a method token, or a pattern that does not
+    // compile is treated as an unsupported predicate so the route falls closed
+    // via `request_termination` rather than silently widening traffic.
     if let Some(method) = entry.get("method")
         && !method_value_has_supported_predicate(method)
     {
@@ -4917,12 +4944,15 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
             return true;
         };
         // Header `StringMatch` supports `exact` / `prefix` / `regex`. Any
-        // other shape (missing op, unknown op, non-string value) is treated
-        // as an unsupported predicate so the route falls closed via
-        // `request_termination` rather than silently widening traffic.
-        if headers
-            .values()
-            .any(|v| !header_value_has_supported_predicate(v))
+        // other shape (missing op, unknown op, non-string value), an operand
+        // the plugin cannot compile, or a name that is not a distinct header
+        // name is treated as an unsupported predicate so the route falls
+        // closed via `request_termination` rather than silently widening
+        // traffic.
+        if !header_match_names_are_supported(headers)
+            || headers
+                .values()
+                .any(|v| !header_value_has_supported_predicate(v))
         {
             return true;
         }
@@ -4977,7 +5007,7 @@ pub(crate) fn mesh_route_dispatch_has_unsupported_predicate(entry: &Value) -> bo
             return true;
         };
         if without.is_empty()
-            || !without_headers_names_are_supported(without)
+            || !header_match_names_are_supported(without)
             || without
                 .values()
                 .any(|v| !without_header_value_has_supported_predicate(v))

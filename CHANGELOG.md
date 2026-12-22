@@ -1488,6 +1488,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   The `ws_logging` collector connection uses the same client, so a collector
   that selects none of the offered subprotocols is now accepted too.
 
+- **Kubernetes: a route whose generated plugin configuration cannot be loaded
+  is refused on its own.** The controller accepted some route values that the
+  plugin generated from them refuses (a `RequestRedirect` path with whitespace
+  or non-ASCII characters, a header filter naming `X-Ferrum-Hops`), and the
+  namespace that serves the route then stopped updating. The translators now
+  apply the generated plugin's own rules, and every configuration generated
+  from an `HTTPRoute`, `GRPCRoute`, Service-attached route or VirtualService is
+  checked before it is published: only that route is refused, with a status
+  that says why. If a generated configuration still fails at publication, only
+  its route proxy answers `500` (reason `RouteConfigurationRefused`) and the
+  rest of the namespace is published, also right after a control plane restart.
+  See the [upgrade guide](docs/upgrade_guide.md#kubernetes-routes-with-values-the-data-plane-refuses-are-refused-one-by-one).
 - **Mesh: the EgressGateway materializes a STATIC ServiceEntry whose port is
   named and whose endpoints have no `ports` map (#7849, #7844).** The usual
   Istio shape (`ports: [{number: 443, name: https}]`,

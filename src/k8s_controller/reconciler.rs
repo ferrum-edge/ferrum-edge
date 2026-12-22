@@ -1,4 +1,4 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -9,11 +9,12 @@ use serde_json::Value;
 use tokio::sync::{broadcast, watch};
 use tracing::{debug, error, info, warn};
 
-use crate::config::types::{GatewayConfig, K8sMeshOverlay};
+use crate::config::types::{GatewayConfig, K8sMeshOverlay, PluginConfig};
 use crate::config::validation_pipeline::{
-    collect_duplicate_resource_id_errors,
+    collect_duplicate_resource_id_errors, collect_rejecting_generated_plugin_config_errors,
     collect_rejecting_runtime_config_errors_with_cluster_domain, effective_k8s_cluster_domain,
 };
+use crate::config_sources::k8s::route_resource_admission::refuse_route_proxy_requests;
 use crate::config_sources::k8s::{
     K8sObject, K8sTranslateError, K8sTranslation, K8sTranslationOptions, NodeWaypointInventory,
     PodClaimInventory, translate_k8s_objects_collecting_skips, withdraw_revoked_references,
@@ -762,6 +763,10 @@ pub struct K8sPublication {
     /// the publication was refused there. Each one keeps its last accepted
     /// Kubernetes resources, and status reports its routes as not programmed.
     pub held_namespaces: BTreeSet<String>,
+    /// `(namespace, id)` of published route proxies that answer every request
+    /// with a 500, because a data plane would refuse a plugin configuration
+    /// their routes generated.
+    pub refused_route_proxies: BTreeSet<(String, String)>,
 }
 
 impl K8sPublication {
@@ -785,6 +790,7 @@ impl K8sPublication {
         Self {
             config: None,
             held_namespaces,
+            refused_route_proxies: BTreeSet::new(),
         }
     }
 }
@@ -897,15 +903,24 @@ pub fn publish_k8s_reconcile(
         );
         let refused =
             || K8sPublication::refused(active.as_ref(), effective_translation, managed_namespaces);
-        let (contained_translation, mut precomposed, held_namespaces) = match admission {
-            K8sOverlayAdmission::Admitted(composed) => (None, composed, BTreeSet::new()),
-            K8sOverlayAdmission::Contained {
-                translation,
-                composed,
-                namespaces,
-            } => (Some(*translation), composed, namespaces),
-            K8sOverlayAdmission::Refused => return refused(),
-        };
+        let (contained_translation, mut precomposed, held_namespaces, refused_route_proxies) =
+            match admission {
+                K8sOverlayAdmission::Admitted(composed) => {
+                    (None, composed, BTreeSet::new(), BTreeSet::new())
+                }
+                K8sOverlayAdmission::Contained {
+                    translation,
+                    composed,
+                    namespaces,
+                    refused_route_proxies,
+                } => (
+                    Some(*translation),
+                    composed,
+                    namespaces,
+                    refused_route_proxies,
+                ),
+                K8sOverlayAdmission::Refused => return refused(),
+            };
         let effective_translation = contained_translation
             .as_ref()
             .unwrap_or(effective_translation);
@@ -955,6 +970,7 @@ pub fn publish_k8s_reconcile(
             return K8sPublication {
                 config: None,
                 held_namespaces,
+                refused_route_proxies,
             };
         };
 
@@ -978,6 +994,7 @@ pub fn publish_k8s_reconcile(
         K8sPublication {
             config: Some(new_config),
             held_namespaces,
+            refused_route_proxies,
         }
     })
 }
@@ -1057,14 +1074,17 @@ enum K8sOverlayAdmission {
     /// rejecting contract: publish the translation as it is. Carries the
     /// already-composed candidate when one was built against `active`.
     Admitted(Option<Box<GatewayConfig>>),
-    /// Publish this translation instead: the namespaces whose new view a data
-    /// plane would refuse carry their previously accepted Kubernetes resources,
-    /// along with its already-composed candidate against `active`.
+    /// Publish this translation instead: where a data plane would refuse the
+    /// new view of a namespace, the routes behind it refuse their requests, or
+    /// the namespace carries its previously accepted Kubernetes resources. Comes
+    /// with its already-composed candidate against `active`.
     Contained {
         translation: Box<GatewayConfig>,
         composed: Option<Box<GatewayConfig>>,
         /// The namespaces held on their previously accepted resources.
         namespaces: BTreeSet<String>,
+        /// See [`K8sPublication::refused_route_proxies`].
+        refused_route_proxies: BTreeSet<(String, String)>,
     },
     /// Even the contained translation would newly break a namespace a data
     /// plane accepts today: publish nothing and keep the last accepted overlay.
@@ -1089,11 +1109,23 @@ enum K8sOverlayAdmission {
 /// returned so the FIPS gate and CAS swap reuse it without cloning `active` a
 /// second time. Mirroring the CP incremental poll's per-namespace isolation
 /// (#2983), a failing namespace is contained rather than allowed to block every
-/// other namespace: its Kubernetes-owned proxies, upstreams, plugin configs and
-/// listener-port flags are taken from the last accepted overlay. A namespace
-/// whose contained view still fails is published only when a data plane
-/// already refuses that namespace's current view, because the publication
-/// then leaves it no worse; otherwise the whole translation is refused.
+/// other namespace, in the smallest unit that passes:
+///
+/// 1. When plugin configs that routes generated are what fails, only the
+///    proxies those routes serve through are taken out of service: they answer
+///    every request with a 500 ([`refuse_route_proxy_requests`]). The rest of
+///    the namespace is published as translated. This needs no previous overlay,
+///    so one route cannot hold a namespace back after a restart either. The
+///    translator checks each route on its own first, so this step only sees
+///    what routes merged into one plugin config do together.
+/// 2. Otherwise, or when that is not enough, the namespace's Kubernetes-owned
+///    proxies, upstreams, plugin configs and listener-port flags are taken from
+///    the last accepted overlay.
+///
+/// A namespace whose contained view still fails is published only when a data
+/// plane already refuses that namespace's current view, because the
+/// publication then leaves it no worse; otherwise the whole translation is
+/// refused.
 fn admit_k8s_overlay_for_data_planes(
     active: &GatewayConfig,
     translation: &GatewayConfig,
@@ -1118,17 +1150,70 @@ fn admit_k8s_overlay_for_data_planes(
             error!(
                 namespace = %crate::startup::sanitize_startup_scalar(namespace),
                 "Kubernetes configuration rejected for namespace — a data plane would refuse \
-                 it; keeping the namespace's last accepted Kubernetes resources: {}",
+                 it: {}",
                 crate::startup::sanitize_startup_cause(message, &[])
             );
         }
     }
 
-    let rejected_namespaces: BTreeSet<String> = rejected
+    let mut rejected_namespaces: BTreeSet<String> = rejected
         .into_iter()
         .map(|(namespace, _)| namespace)
         .collect();
-    let contained = contain_k8s_overlay_namespaces(translation, previous, &rejected_namespaces);
+    let mut refused_route_proxies = candidate
+        .as_ref()
+        .map(|candidate| {
+            route_proxies_of_rejected_plugins(candidate, translation, &rejected_namespaces)
+        })
+        .unwrap_or_default();
+    let mut refusing = None;
+    if !refused_route_proxies.is_empty() {
+        let mut edited = translation.clone();
+        refuse_route_proxy_requests(&mut edited, &refused_route_proxies);
+        let (edited_candidate, still_rejected) = k8s_overlay_namespace_rejections(
+            active,
+            &edited,
+            managed_namespaces,
+            &rejected_namespaces,
+            &cluster_domain,
+            false,
+        );
+        rejected_namespaces = still_rejected
+            .into_iter()
+            .map(|(namespace, _)| namespace)
+            .collect();
+        refused_route_proxies.retain(|(namespace, _)| !rejected_namespaces.contains(namespace));
+        for (namespace, proxy_id) in &refused_route_proxies {
+            error!(
+                namespace = %crate::startup::sanitize_startup_scalar(namespace),
+                proxy_id = %crate::startup::sanitize_startup_scalar(proxy_id),
+                "Generated route configuration rejected — answering the requests of this route \
+                 proxy with 500 and publishing the rest of its namespace"
+            );
+        }
+        if rejected_namespaces.is_empty() {
+            return K8sOverlayAdmission::Contained {
+                translation: Box::new(edited),
+                composed: edited_candidate.map(Box::new),
+                namespaces: BTreeSet::new(),
+                refused_route_proxies,
+            };
+        }
+        // What the edit did in a namespace that still fails is replaced below
+        // with the rest of that namespace.
+        refusing = Some(edited);
+    }
+    for namespace in &rejected_namespaces {
+        error!(
+            namespace = %crate::startup::sanitize_startup_scalar(namespace),
+            "Keeping the namespace's last accepted Kubernetes resources"
+        );
+    }
+    let contained = contain_k8s_overlay_namespaces(
+        refusing.as_ref().unwrap_or(translation),
+        previous,
+        &rejected_namespaces,
+    );
     let (contained_candidate, still_rejected) = k8s_overlay_namespace_rejections(
         active,
         &contained,
@@ -1163,7 +1248,53 @@ fn admit_k8s_overlay_for_data_planes(
         translation: Box::new(contained),
         composed: contained_candidate.map(Box::new),
         namespaces: rejected_namespaces,
+        refused_route_proxies,
     }
+}
+
+/// The route proxies of `translation` in `namespaces` that carry a generated
+/// plugin config a data plane refuses on its own account, as `(namespace, id)`.
+/// `candidate` is `translation` composed with the active configuration, whose
+/// normalized plugin configs are what a data plane would receive.
+fn route_proxies_of_rejected_plugins(
+    candidate: &GatewayConfig,
+    translation: &GatewayConfig,
+    namespaces: &BTreeSet<String>,
+) -> BTreeSet<(String, String)> {
+    let route_proxies: HashSet<(&str, &str)> = translation
+        .proxies
+        .iter()
+        .filter(|proxy| {
+            namespaces.contains(&proxy.namespace)
+                && has_any_prefix(&proxy.id, K8S_MANAGED_PROXY_ID_PREFIXES)
+        })
+        .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        .collect();
+    let route_proxy_of = |plugin: &PluginConfig| {
+        let proxy_id = plugin.proxy_id.as_deref()?;
+        (has_any_prefix(&plugin.id, K8S_MANAGED_PLUGIN_CONFIG_ID_PREFIXES)
+            && route_proxies.contains(&(plugin.namespace.as_str(), proxy_id)))
+        .then(|| (plugin.namespace.clone(), proxy_id.to_string()))
+    };
+    let generated = GatewayConfig {
+        plugin_configs: candidate
+            .plugin_configs
+            .iter()
+            .filter(|plugin| route_proxy_of(plugin).is_some())
+            .cloned()
+            .collect(),
+        ..GatewayConfig::default()
+    };
+    let unconstructible = collect_rejecting_generated_plugin_config_errors(&generated)
+        .into_iter()
+        .filter_map(|rejected| generated.plugin_configs.get(rejected.index));
+    generated
+        .plugin_configs
+        .iter()
+        .filter(|plugin| plugin.validate_fields().is_err())
+        .chain(unconstructible)
+        .filter_map(route_proxy_of)
+        .collect()
 }
 
 /// Namespaces whose data-plane view composing `translation` onto `active` can
@@ -1786,7 +1917,9 @@ async fn do_reconcile(store_set: Arc<tokio::sync::Mutex<ResourceStoreSet>>, ctx:
         mesh_revision.as_ref(),
         Some(ctx.revision.as_ref()),
     );
-    let status_reuse = status_reuse.with_held_namespaces(publication.held_namespaces);
+    let status_reuse = status_reuse
+        .with_held_namespaces(publication.held_namespaces)
+        .with_refused_route_proxies(&publication.refused_route_proxies);
     let Some(new_config) = publication.config else {
         // Issue #4491: a reconcile that changes nothing used to leave no trace
         // above debug level, so a missed delete and a quiet cluster looked

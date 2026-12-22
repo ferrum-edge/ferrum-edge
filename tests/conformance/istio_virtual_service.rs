@@ -336,18 +336,18 @@ fn vs_cors_policy_uncompilable_regex_origin_not_projected() {
 }
 
 /// A credentialed regex that passes the reserved-name probe screen but cannot
-/// prove a pinned host is still projected, so the route keeps CORS ownership.
-/// `cors` construction then refuses it, and because `cors` is fail-closed the
-/// reload is rejected and the last published policy keeps serving.
+/// prove a pinned host is not deferred, which would publish the route without
+/// CORS ownership. The `cors` plugin refuses it, so the VirtualService is
+/// refused.
 #[test]
-fn vs_cors_policy_credentialed_unprovable_regex_fails_closed_at_construction() {
+fn vs_cors_policy_credentialed_unprovable_regex_refuses_the_virtual_service() {
     register_feature!(
         category = CATEGORY,
         feature = "http[].corsPolicy credentialed unprovable regex",
         status = Status::Supported,
-        notes = "Projected, then refused by fail-closed cors construction (reload rejected, last published policy retained) instead of being deferred, which would leave the route without CORS ownership.",
+        notes = "Refuses the VirtualService (the generated `cors` plugin cannot be constructed) instead of being deferred, which would leave the route without CORS ownership.",
     );
-    let projected = cors_plugin_for(&[virtual_service(json!({
+    let error = translate_k8s_objects(&[virtual_service(json!({
         "hosts": ["api.example.com"],
         "http": [{
             "route": [{"destination": {"host": "echo.default.svc.cluster.local", "port": {"number": 8080}}}],
@@ -356,12 +356,12 @@ fn vs_cors_policy_credentialed_unprovable_regex_fails_closed_at_construction() {
                 "allowCredentials": true
             }
         }]
-    }))])
-    .expect("an unprovable credentialed regex must still be projected");
-    let err = ferrum_edge::plugins::cors::CorsPlugin::new(&projected.config)
-        .err()
-        .expect("cors construction must refuse it");
-    assert!(err.contains("effectively universal"), "{err}");
+    }))], options())
+    .err()
+    .expect("the VirtualService must be refused")
+    .to_string();
+    assert!(error.contains("VirtualService"), "{error}");
+    assert!(error.contains("effectively universal"), "{error}");
 }
 
 /// Credentialed opaque `null` and effectively universal prefix/regex origin

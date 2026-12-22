@@ -24,6 +24,7 @@ use crate::modes::mesh::metric_tag_cel::{
     parse_metric_tag_cel_expression, validate_metric_tag_cel_for_families,
 };
 
+use super::route_resource_admission::admit_route_resources;
 use super::{
     K8sAccumulator, K8sObject, K8sTranslateError, K8sTranslationOptions,
     MeshRouteDispatchDestination, MeshRouteDispatchPolicy, ProxyUpsert, RouteBackend,
@@ -96,6 +97,7 @@ pub(super) fn translate(
             let authorized_cross_namespace_targets =
                 authorize_virtual_service_cross_namespace_destinations(acc, object)?;
             let (proxies, upstreams, plugins) = virtual_service_routes(object, acc)?;
+            admit_route_resources(acc, object, &plugins, &upstreams)?;
             // Resolved before anything is upserted so an invalid `exportTo`
             // refuses the VirtualService atomically.
             let mesh_http_export_to = virtual_service_mesh_http_route_export_to(object)?;
@@ -4066,9 +4068,11 @@ fn uri_match_for_literal_listen_path(listen_path: &Option<String>) -> Option<Val
 /// Header names Ferrum refuses as a VirtualService `headers.*.set` / `.add`
 /// target: framing and hop-by-hop fields are owned by the transports, and a
 /// route transform that rewrote one would corrupt message framing rather than
-/// carry operator intent. `remove` is unrestricted — stripping a header is
-/// exactly the operation this issue exists to make reliable
-/// (`headers.request.remove: [x-internal-auth]`).
+/// carry operator intent. `remove` is unrestricted by this list — stripping a
+/// header is exactly the operation this issue exists to make reliable
+/// (`headers.request.remove: [x-internal-auth]`). The gateway-owned request
+/// headers are refused separately, by the generated plugin's own rule
+/// ([`ensure_vs_request_header_not_gateway_owned`]).
 const VS_UNWRITABLE_HEADERS: &[&str] = &[
     "connection",
     "content-length",
@@ -4213,22 +4217,8 @@ fn validate_vs_header_block(
                         ),
                     ));
                 }
-                // Gateway-owned request assertions: `mesh_route_dispatch`
-                // refuses these `request_transform` destinations at
-                // construction, so refuse this VirtualService here instead of
-                // emitting a plugin config that fails later.
-                if direction == "request"
-                    && (crate::proxy::headers::is_path_param_assertion_header(&normalized)
-                        || crate::proxy::headers::is_consumer_assertion_header(&normalized))
-                {
-                    return Err(invalid_resource(
-                        object,
-                        format!(
-                            "VirtualService {field} cannot write gateway-owned request header \
-                             {normalized:?}: the `x-path-param-*` route-capture and \
-                             `x-consumer-*` consumer assertion namespaces are gateway-owned"
-                        ),
-                    ));
+                if direction == "request" {
+                    ensure_vs_request_header_not_gateway_owned(object, &field, &normalized, false)?;
                 }
                 let value = value.as_str().ok_or_else(|| {
                     invalid_resource(
@@ -4274,10 +4264,51 @@ fn validate_vs_header_block(
                     format!("VirtualService {field}[] entries must be strings"),
                 )
             })?;
-            validate_vs_header_name(object, &field, name)?;
+            let normalized = validate_vs_header_name(object, &field, name)?;
+            if direction == "request" {
+                ensure_vs_request_header_not_gateway_owned(object, &field, &normalized, true)?;
+            }
         }
     }
     Ok(())
+}
+
+/// Refuse a VirtualService request-header transform that names a header the
+/// gateway owns. `mesh_route_dispatch` refuses these `request_transform`
+/// targets at construction, so the VirtualService is refused here by the same
+/// classification instead of emitting a plugin config that fails later.
+fn ensure_vs_request_header_not_gateway_owned(
+    object: &K8sObject,
+    field: &str,
+    name: &str,
+    removes: bool,
+) -> Result<(), K8sTranslateError> {
+    use crate::plugins::mesh_route_dispatch::{
+        GatewayOwnedRequestHeader, gateway_owned_request_transform_header,
+    };
+
+    let Some(owned) = gateway_owned_request_transform_header(name, removes) else {
+        return Ok(());
+    };
+    let (verb, reason) = match owned {
+        GatewayOwnedRequestHeader::ProxyHops => (
+            "set, add or remove",
+            "`x-ferrum-hops` is the gateway-owned proxy hop count",
+        ),
+        GatewayOwnedRequestHeader::ConsumerAssertion | GatewayOwnedRequestHeader::PathParameter => {
+            (
+                "write",
+                "the `x-path-param-*` route-capture and `x-consumer-*` consumer assertion namespaces \
+             are gateway-owned",
+            )
+        }
+    };
+    Err(invalid_resource(
+        object,
+        format!(
+            "VirtualService {field} cannot {verb} gateway-owned request header {name:?}: {reason}"
+        ),
+    ))
 }
 
 fn validate_vs_header_name(
@@ -7139,6 +7170,15 @@ fn route_rewrite_value(
         .and_then(Value::as_str)
         && !uri.is_empty()
     {
+        // The dispatch plugin refuses a relative, query-bearing or
+        // non-canonical rewrite path at construction; refusing it here keeps
+        // the failure scoped to this VirtualService.
+        if let Some(reason) = crate::plugins::mesh_route_dispatch::rewrite_uri_operand_error(uri) {
+            return Err(invalid_resource(
+                object,
+                format!("VirtualService http[].rewrite.uri {reason}"),
+            ));
+        }
         out.insert("uri".to_string(), Value::String(uri.to_string()));
     }
     let authority = rewrite
@@ -7258,6 +7298,12 @@ fn route_redirect_value(
     if let Some(scheme) = redirect.get("scheme").and_then(Value::as_str)
         && !scheme.is_empty()
     {
+        if !crate::plugins::mesh_route_dispatch::is_redirect_scheme(scheme) {
+            return Err(invalid_resource(
+                object,
+                "VirtualService http[].redirect.scheme must be `http` or `https`",
+            ));
+        }
         out.insert("scheme".to_string(), Value::String(scheme.to_string()));
     }
     if let Some(port_value) = redirect.get("port").filter(|v| !v.is_null()) {
@@ -7645,8 +7691,8 @@ pub(crate) fn cors_policy_translatable(cors: &Value) -> bool {
     // Exact `*`, opaque exact `null`, effectively universal prefixes and
     // probe-universal regexes are screened here (issue #4269). A credentialed
     // regex that only fails the host-pinning proof is projected on purpose:
-    // fail-closed `cors` construction rejects the update, so the route never
-    // loses CORS ownership. Credentialed
+    // `cors` construction refuses it, which refuses the VirtualService instead
+    // of publishing a route without CORS ownership. Credentialed
     // exact `*` stays deferred because projecting it would drop credentials;
     // credentialed opaque/universal matcher is refused at construction, so it
     // must be deferred here rather than failing plugin construction later.
@@ -7958,6 +8004,26 @@ pub(super) fn path_match(uri: &Value) -> Option<String> {
     string_field(uri, "regex").map(|pattern| format!("~{pattern}"))
 }
 
+/// Whether an Istio match entry's `ignoreUriCase: true` changes how its URI
+/// is matched.
+///
+/// The flag has no effect on an empty `exact` / `prefix` operand: there is no
+/// letter to fold. An empty prefix matches every path, so the entry is treated
+/// exactly like the same entry without the flag. The dispatch plugin refuses an
+/// empty `uri` operand, so no predicate is emitted for it either.
+pub(super) fn entry_folds_uri_case(entry: &Value) -> bool {
+    let flagged = entry
+        .get("ignoreUriCase")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    flagged
+        && entry.get("uri").is_none_or(|uri| {
+            string_field(uri, "prefix")
+                .or_else(|| string_field(uri, "exact"))
+                .is_none_or(|operand| !operand.is_empty())
+        })
+}
+
 /// Compute the listen_path that an Istio match entry contributes to.
 ///
 /// For `ignoreUriCase: false` (the default), this returns the same value as
@@ -7984,11 +8050,7 @@ pub(super) fn path_match(uri: &Value) -> Option<String> {
 /// the widened key (`~(?i:/Api.*)`).
 pub(super) fn entry_listen_path(entry: &Value) -> Option<String> {
     let uri = entry.get("uri")?;
-    let ignore_uri_case = entry
-        .get("ignoreUriCase")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    if !ignore_uri_case {
+    if !entry_folds_uri_case(entry) {
         return path_match(uri);
     }
     if let Some(prefix) = string_field(uri, "prefix") {

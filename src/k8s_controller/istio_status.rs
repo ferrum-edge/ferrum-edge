@@ -112,7 +112,8 @@ use crate::config_sources::k8s::{
 };
 use crate::k8s_controller::metrics::ControllerMetrics;
 use crate::k8s_controller::status::{
-    NAMESPACE_HELD_REASON, StatusTranslationReuse, namespace_held_detail,
+    NAMESPACE_HELD_REASON, ROUTE_CONFIGURATION_REFUSED_DETAIL, ROUTE_CONFIGURATION_REFUSED_REASON,
+    StatusTranslationReuse, namespace_held_detail,
 };
 use crate::k8s_controller::status_budget::{
     STATUS_BATCH_BUDGET, STATUS_UPDATE_BUDGET, StatusOperation, await_status_operation,
@@ -620,7 +621,7 @@ pub fn plan_istio_status_updates_budgeted(
                 object,
                 result,
                 &options.cluster_domain,
-                virtual_service_held_namespace(object, reuse),
+                virtual_service_withheld(object, reuse),
             ),
             "ServiceEntry" => service_entry_status(object, result),
             "RequestAuthentication" => request_authentication_status(object, result, &options),
@@ -1541,6 +1542,25 @@ fn virtual_service_held_namespace<'a>(
         .find(|namespace| held.contains(*namespace))
 }
 
+/// Why published configuration does not serve this VirtualService as it was
+/// translated, as a condition reason and a detail.
+fn virtual_service_withheld(
+    object: &K8sObject,
+    reuse: &StatusTranslationReuse,
+) -> Option<(&'static str, String)> {
+    if let Some(namespace) = virtual_service_held_namespace(object, reuse) {
+        return Some((NAMESPACE_HELD_REASON, namespace_held_detail(namespace)));
+    }
+    reuse
+        .refuses_route_requests(&K8sResourceKey::from_object(object), None)
+        .then(|| {
+            (
+                ROUTE_CONFIGURATION_REFUSED_REASON,
+                ROUTE_CONFIGURATION_REFUSED_DETAIL.to_string(),
+            )
+        })
+}
+
 /// Status for `VirtualService`. The translator consumes `spec.http` routes
 /// (incl. `mirror` / `rewrite` / `redirect` / `corsPolicy`) and `spec.tcp` /
 /// `spec.tls` L4 route blocks (translated to stream proxies: port / SNI
@@ -1559,7 +1579,7 @@ fn virtual_service_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
     cluster_domain: &str,
-    held_namespace: Option<&str>,
+    withheld: Option<(&'static str, String)>,
 ) -> (Value, Option<Value>) {
     let host_count = object
         .spec
@@ -1666,18 +1686,12 @@ fn virtual_service_status(
             }
             // `FerrumAccepted` is the only condition on an Istio resource, so
             // it also says when the translated routes are not published.
-            if let Some(namespace) = held_namespace {
+            if let Some((reason, withheld_detail)) = withheld {
                 let message = format!(
-                    "Ferrum translated this VirtualService but has not applied it: {}",
-                    namespace_held_detail(namespace)
+                    "Ferrum translated this VirtualService but has not applied it: \
+                     {withheld_detail}"
                 );
-                return accepted_status(
-                    object,
-                    false,
-                    NAMESPACE_HELD_REASON,
-                    &message,
-                    Some(detail),
-                );
+                return accepted_status(object, false, reason, &message, Some(detail));
             }
             accepted_status(object, true, "Accepted", &message, Some(detail))
         }
