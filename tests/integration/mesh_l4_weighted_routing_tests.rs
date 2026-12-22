@@ -134,6 +134,54 @@ fn virtual_service_tcp_weighted_split_uses_generated_upstream_weights() {
     );
 }
 
+/// A `tcp[]` or `tls[]` split dials its destinations directly.
+#[test]
+fn virtual_service_l4_splits_hold_only_targets_a_stream_proxy_dials() {
+    let destination = |host: &str| {
+        serde_json::json!({
+            "destination": { "host": host, "port": { "number": 3306 } }, "weight": 50
+        })
+    };
+    let route = [
+        destination("mysql-v1.default.svc.cluster.local"),
+        destination("mysql-v2.default.svc.cluster.local"),
+    ];
+    let result = translate_k8s_objects(
+        &[
+            vs(
+                "tcp-split",
+                serde_json::json!({
+                    "hosts": ["db.example.com"],
+                    "tcp": [{ "match": [{ "port": 3306 }], "route": route }]
+                }),
+            ),
+            vs(
+                "tls-split",
+                serde_json::json!({
+                    "hosts": ["secure.example.com"],
+                    "tls": [{
+                        "match": [{ "port": 3307, "sniHosts": ["secure.example.com"] }],
+                        "route": route
+                    }]
+                }),
+            ),
+        ],
+        options(),
+    )
+    .expect("translation succeeds");
+
+    let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&result.config);
+    assert_eq!(
+        targets.len(),
+        4,
+        "two proxies with two targets: {targets:?}"
+    );
+    assert!(
+        targets.iter().all(|(_, refusal)| refusal.is_none()),
+        "{targets:?}"
+    );
+}
+
 #[test]
 fn virtual_service_tcp_weighted_split_skips_zero_weight_and_fails_closed_on_invalid() {
     let skipped = translate_k8s_objects(

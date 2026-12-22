@@ -3,6 +3,9 @@
 //! The decision tests move the clock themselves. The listener tests relay real
 //! datagrams and read the disconnect summaries that `udp_logging` ships.
 
+// The listener tests of the target refusal share the fixtures below.
+mod target_transport_tests;
+
 use super::*;
 
 use std::net::SocketAddr;
@@ -20,7 +23,7 @@ use tokio::net::UdpSocket;
 use crate::scaffolding::clients::dtls::DtlsClient;
 use crate::scaffolding::clients::udp::UdpClient;
 use crate::scaffolding::port_registry::TestSocket;
-use crate::scaffolding::ports::{BIND_DROP_SPAWN_ATTEMPTS, reserve_udp_port};
+use crate::scaffolding::ports::{BIND_DROP_SPAWN_ATTEMPTS, reserve_port, reserve_udp_port};
 
 // ── The decision, on a clock the test moves ───────────────────────────
 
@@ -179,6 +182,51 @@ async fn a_configuration_change_that_withdraws_a_session_target_does_not_wait() 
     let mut session = OpenSession::new(&fixture, TUNNELED_PORT);
     fixture.reload_route(|_| false);
     assert_eq!(session.tick(1), Some(SessionTargetEnd::RouteWithdrawn));
+}
+
+#[tokio::test]
+async fn a_session_ends_at_the_next_check_when_its_target_needs_another_transport() {
+    let _guard = isolated().await;
+    let fixture = OpenTunnel::new().await;
+    let gateway = &fixture.gateway;
+    let plain = closed_target(TUNNELED_PORT);
+    let mut tagged = plain.clone();
+    tagged.tags.insert(
+        ferrum_edge::proxy::hbone_pool::HBONE_TARGET_TAG.to_string(),
+        "true".to_string(),
+    );
+
+    // Another entry with the same address still accepts a plain socket.
+    let mut session = OpenSession::new(&fixture, TUNNELED_PORT);
+    for targets in [
+        vec![tagged.clone(), plain.clone()],
+        vec![plain.clone(), tagged.clone()],
+    ] {
+        gateway
+            .publish_discovered("discovered", vec![targets])
+            .await;
+        assert_eq!(session.tick(1), None);
+    }
+
+    // Still listed, so this is not an absence and there is no grace.
+    gateway
+        .publish_discovered("discovered", vec![vec![tagged.clone()]])
+        .await;
+    assert_eq!(
+        session.tick(2),
+        Some(SessionTargetEnd::TargetTransportChanged)
+    );
+
+    // The same change from a reload.
+    fixture.discover(true).await;
+    let mut session = OpenSession::new(&fixture, TUNNELED_PORT);
+    let mut upstream = gateway.edited("discovered");
+    upstream.targets = vec![tagged];
+    gateway.reload(false, vec![upstream], &[]).await;
+    assert_eq!(
+        session.tick(1),
+        Some(SessionTargetEnd::TargetTransportChanged)
+    );
 }
 
 #[tokio::test]
@@ -346,6 +394,10 @@ fn a_session_and_a_connect_udp_tunnel_report_the_same_reasons() {
             SessionTargetEnd::RouteTargetPinChanged,
             SessionEnd::RouteTargetPinChanged,
         ),
+        (
+            SessionTargetEnd::TargetTransportChanged,
+            SessionEnd::TargetTransportChanged,
+        ),
     ] {
         assert_eq!(session.as_str(), tunnel.as_str());
     }
@@ -354,7 +406,7 @@ fn a_session_and_a_connect_udp_tunnel_report_the_same_reasons() {
 
 // ── Real listeners ────────────────────────────────────────────────────
 
-/// Id of the UDP route, and of its upstream when it has one.
+/// Id of the route, and of its upstream when it has one.
 const ROUTE: &str = "datagrams";
 /// Longer than any pause between two datagrams of an active test client.
 const IDLE_SECONDS: u64 = 5;
@@ -393,6 +445,48 @@ impl NamedBackend {
 
     fn target(&self) -> UpstreamTarget {
         target("127.0.0.1", self.port)
+    }
+}
+
+/// What the listener of the route accepts.
+#[derive(Clone, Copy, Debug)]
+enum Listen {
+    Tcp,
+    Udp,
+    /// DTLS that the gateway terminates.
+    Dtls,
+    /// DTLS that the gateway relays without terminating it.
+    DtlsPassthrough,
+}
+
+/// The name a client of a [`Listen::DtlsPassthrough`] route asks for.
+const SERVER_NAME: &str = "backend.test";
+
+impl Listen {
+    /// The route's own fields.
+    fn fields(self) -> Value {
+        match self {
+            Self::Tcp => json!({ "backend_scheme": "tcp" }),
+            Self::Udp => json!({ "backend_scheme": "udp" }),
+            Self::Dtls => json!({ "backend_scheme": "udp", "frontend_tls": true }),
+            Self::DtlsPassthrough => {
+                json!({ "backend_scheme": "dtls", "passthrough": true, "hosts": [SERVER_NAME] })
+            }
+        }
+    }
+
+    /// A port that was free a moment ago.
+    async fn free_port(self) -> u16 {
+        match self {
+            Self::Tcp => reserve_port()
+                .await
+                .expect("reserve listen port")
+                .drop_and_take_port(),
+            Self::Udp | Self::Dtls | Self::DtlsPassthrough => reserve_udp_port()
+                .await
+                .expect("reserve listen port")
+                .drop_and_take_port(),
+        }
     }
 }
 
@@ -435,18 +529,37 @@ impl SessionLog {
 
     /// Wait for the end of a session whose target a reload took away.
     async fn expect_withdrawn(&mut self, backend: &NamedBackend) {
+        self.expect_ended(backend, "route_withdrawn").await;
+    }
+
+    /// Wait for the end of a session that the gateway ended for `reason`.
+    async fn expect_ended(&mut self, backend: &NamedBackend, reason: &str) {
         let ended = self
             .end_on(backend, PATIENCE)
             .await
-            .expect("summary of the withdrawn session");
+            .expect("summary of the ended session");
         assert_eq!(ended["disconnect_cause"], "gateway_policy", "{ended}");
         assert_eq!(
-            ended["metadata"]["udp.termination_reason"], "route_withdrawn",
+            ended["metadata"]["udp.termination_reason"], reason,
             "{ended}"
         );
         for fault in ["connection_error", "error_class", "disconnect_direction"] {
             assert!(ended[fault].is_null(), "{ended}");
         }
+    }
+
+    /// The next summary that arrives, whatever target it names.
+    async fn next_end(&mut self) -> Value {
+        let mut buffer = vec![0u8; 65_535];
+        let received = tokio::time::timeout(PATIENCE, self.collector.recv_from(&mut buffer)).await;
+        let (len, _) = received
+            .expect("a summary in time")
+            .expect("receive summaries");
+        let batch: Vec<Value> = serde_json::from_slice(&buffer[..len]).expect("a JSON array");
+        let [ended] = &batch[..] else {
+            panic!("the collector gets one summary at a time: {batch:?}");
+        };
+        ended.clone()
     }
 
     /// How many summaries of sessions with `backend` have arrived.
@@ -488,30 +601,36 @@ impl DtlsIdentity {
 
 /// A gateway that listens for the route [`ROUTE`] and checks its sessions every
 /// second.
-struct DatagramRoute {
+struct ListeningRoute {
     gateway: UpstreamEditGateway,
     address: SocketAddr,
     log: SessionLog,
     _identity: Option<DtlsIdentity>,
 }
 
-impl DatagramRoute {
-    /// `dtls` terminates DTLS on the listener, which holds at most
-    /// `max_sessions` sessions at a time.
-    async fn start(configured: Configured<'_>, dtls: bool, max_sessions: usize) -> Self {
+impl ListeningRoute {
+    /// The listener holds at most `max_sessions` datagram sessions at a time.
+    async fn start(configured: Configured<'_>, listen: Listen, max_sessions: usize) -> Self {
+        Self::start_with(configured, listen, max_sessions, json!({})).await
+    }
+
+    /// [`Self::start`] with `extra` fields on the route.
+    async fn start_with(
+        configured: Configured<'_>,
+        listen: Listen,
+        max_sessions: usize,
+        extra: Value,
+    ) -> Self {
         let collector = UdpSocket::bind_test("127.0.0.1:0")
             .await
             .expect("bind collector");
         let collector_port = collector.local_addr().expect("collector address").port();
-        let identity = dtls.then(DtlsIdentity::write);
+        let identity = matches!(listen, Listen::Dtls).then(DtlsIdentity::write);
 
         for attempt in 1..=BIND_DROP_SPAWN_ATTEMPTS {
             // The listener binds its own socket, so another process can take
             // the port first. Every attempt uses a new one.
-            let port = reserve_udp_port()
-                .await
-                .expect("reserve listen port")
-                .drop_and_take_port();
+            let port = listen.free_port().await;
             let env = EnvConfig {
                 stream_proxy_bind_address: "127.0.0.1".to_string(),
                 udp_cleanup_interval_seconds: 1,
@@ -522,10 +641,14 @@ impl DatagramRoute {
             };
             let gateway = UpstreamEditGateway::start_with(env, |config| {
                 let mut route = json!({
-                    "id": ROUTE, "backend_scheme": "udp", "listen_port": port,
-                    "frontend_tls": dtls, "backend_host": "127.0.0.1", "backend_port": 1,
+                    "id": ROUTE, "listen_port": port,
+                    "backend_host": "127.0.0.1", "backend_port": 1,
                     "udp_idle_timeout_seconds": IDLE_SECONDS
                 });
+                for fields in [listen.fields(), extra.clone()] {
+                    let fields = fields.as_object().expect("route fields").clone();
+                    route.as_object_mut().expect("route").extend(fields);
+                }
                 match &configured {
                     Configured::Upstream(backends) => {
                         let discovered = config
@@ -622,7 +745,12 @@ impl DatagramRoute {
 
     /// Publish a discovery answer that lists exactly `backends`.
     async fn discover(&self, backends: &[&NamedBackend]) {
-        let targets = backends.iter().map(|backend| backend.target()).collect();
+        self.discover_targets(backends.iter().map(|backend| backend.target()).collect())
+            .await;
+    }
+
+    /// Publish a discovery answer with these targets.
+    async fn discover_targets(&self, targets: Vec<UpstreamTarget>) {
         self.gateway.publish_discovered(ROUTE, vec![targets]).await;
     }
 }
@@ -655,7 +783,7 @@ async fn a_configuration_change_moves_an_open_session(with_upstream: bool) {
     };
     // One session at a time: the client's next one needs the slot of the one
     // that ended.
-    let mut route = DatagramRoute::start(configured, false, 1).await;
+    let mut route = ListeningRoute::start(configured, Listen::Udp, 1).await;
     let client = UdpClient::connect(route.address).await.expect("client");
     assert!(ask(&client).await.starts_with("old "));
 
@@ -700,7 +828,7 @@ async fn a_brief_discovery_absence_keeps_an_open_udp_session() {
     let _guard = isolated().await;
     let old = NamedBackend::start("old").await;
     let new = NamedBackend::start("new").await;
-    let mut route = DatagramRoute::start(Configured::Upstream(&[]), false, 16).await;
+    let mut route = ListeningRoute::start(Configured::Upstream(&[]), Listen::Udp, 16).await;
     route.discover(&[&old]).await;
     let client = UdpClient::connect(route.address).await.expect("client");
     let first = ask(&client).await;
@@ -746,7 +874,7 @@ async fn removing_a_target_ends_a_dtls_session_and_the_next_one_uses_a_current_t
     let _guard = isolated().await;
     let old = NamedBackend::start("old").await;
     let new = NamedBackend::start("new").await;
-    let mut route = DatagramRoute::start(Configured::Upstream(&[&old]), true, 16).await;
+    let mut route = ListeningRoute::start(Configured::Upstream(&[&old]), Listen::Dtls, 16).await;
     let client = DtlsClient::connect(route.address).await.expect("handshake");
     assert!(ask_over_dtls(&client).await.starts_with("old "));
 

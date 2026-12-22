@@ -12725,6 +12725,10 @@ impl GatewayConfig {
                 }
             }
         }
+        // The swap path re-runs the `Load` scope and warns there.
+        if node_local {
+            self.warn_stream_proxies_on_mesh_discovery();
+        }
 
         // SSRF: validate literal IP backend_host / upstream target host values.
         // Skipped when the policy can never deny anything (fully open), and
@@ -12763,6 +12767,64 @@ impl GatewayConfig {
             Ok(())
         } else {
             Err(errors)
+        }
+    }
+
+    /// The TCP, UDP and DTLS proxies whose upstream gets its targets from the
+    /// `mesh` service discovery provider, as `(proxy, upstream)`.
+    ///
+    /// Every target that provider publishes requires a mesh transport, which a
+    /// stream proxy cannot provide, so such a proxy can serve only the static
+    /// targets its upstream lists beside discovery.
+    pub fn stream_proxies_on_mesh_discovery(&self) -> Vec<(&Proxy, &Upstream)> {
+        let discovered: HashMap<(&str, &str), &Upstream> = self
+            .upstreams
+            .iter()
+            .filter(|upstream| {
+                upstream
+                    .service_discovery
+                    .as_ref()
+                    .is_some_and(|discovery| discovery.provider == SdProvider::Mesh)
+            })
+            .map(|upstream| {
+                (
+                    (upstream.namespace.as_str(), upstream.id.as_str()),
+                    upstream,
+                )
+            })
+            .collect();
+        if discovered.is_empty() {
+            return Vec::new();
+        }
+        self.proxies
+            .iter()
+            .filter(|proxy| proxy.effective_scheme().is_stream())
+            .filter_map(|proxy| {
+                let key = (proxy.namespace.as_str(), proxy.upstream_id.as_deref()?);
+                Some((proxy, *discovered.get(&key)?))
+            })
+            .collect()
+    }
+
+    /// Warn on a config load about [`Self::stream_proxies_on_mesh_discovery`].
+    ///
+    /// Never an error: the reference checks refuse a whole database, control
+    /// plane or file generation, and one such proxy must not take every other
+    /// route down. The gateway refuses each connection that selects a target it
+    /// cannot dial.
+    fn warn_stream_proxies_on_mesh_discovery(&self) {
+        for (proxy, upstream) in self.stream_proxies_on_mesh_discovery() {
+            tracing::warn!(
+                proxy_id = ?proxy.id,
+                namespace = ?proxy.namespace,
+                upstream_id = ?upstream.id,
+                scheme = %proxy.effective_scheme(),
+                static_targets = upstream.targets.len(),
+                "stream proxy uses an upstream with `service_discovery.provider: mesh`; every \
+                 target that provider finds requires a mesh transport, which a TCP, UDP or DTLS \
+                 proxy cannot provide, so a connection that selects one is refused. Use another \
+                 provider or static targets for this proxy"
+            );
         }
     }
 

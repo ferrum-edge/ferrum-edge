@@ -1110,6 +1110,28 @@ fn a_dtls_service_port_materializes_a_frontend_dtls_terminating_listener() {
         .expect("a DTLS listener must also be a valid stream proxy");
 }
 
+/// Both kinds of listener dial their pods directly, whatever labels the pods
+/// carry.
+#[test]
+fn node_waypoint_udp_listeners_hold_only_targets_they_can_dial() {
+    let _env = UdpListenerEnvGuard::set(Some("true"));
+    for protocol in [AppProtocol::Udp, AppProtocol::Dtls] {
+        let transport_label = [("mesh.hbone", "true")];
+        let backend = workload_for("dns", DEFAULT_NAMESPACE, transport_label, ["10.244.3.11"]);
+        let config = prepare(
+            &node_waypoint_runtime(),
+            vec![udp_service("dns", 5353, protocol, &[&backend])],
+            vec![backend],
+        );
+        let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&config);
+        let [(target, refusal)] = &targets[..] else {
+            panic!("one listener with one target: {targets:?}");
+        };
+        assert!(target.ends_with("-> 10.244.3.11:5353"), "{target}");
+        assert_eq!(*refusal, None, "{target}");
+    }
+}
+
 #[test]
 fn node_waypoint_udp_listeners_are_off_by_default() {
     let _env = UdpListenerEnvGuard::set(None);

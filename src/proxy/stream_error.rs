@@ -17,6 +17,7 @@
 //! byte-for-byte unchanged for operators and downstream pipelines.
 
 use std::fmt;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Which side of a TLS/DTLS handshake failed.
 ///
@@ -101,6 +102,16 @@ pub enum StreamSetupKind {
     /// apply it correctly yet. Backend-side: the gateway is refusing to route
     /// with different semantics than the operator configured.
     UnsupportedStreamPolicy,
+    /// Load balancing selected a target that requires a transport this proxy
+    /// cannot provide: HBONE, sidecar mTLS, cross-cluster east-west, or a Unix
+    /// socket. A TCP, UDP or DTLS proxy has only a plain socket to dial with, so
+    /// the gateway refuses the connection or session instead of dialing.
+    ///
+    /// A gateway decision, caused by neither the client nor the backend: no
+    /// backend leg existed, so [`Self::direction`] is `Unknown` and
+    /// [`Self::disconnect_cause`] is `GatewayPolicy`, and nothing is charged to a
+    /// circuit breaker or to passive health.
+    TargetTransportRequired,
     /// The authorization lifetime of the credential that admitted this stream
     /// elapsed during post-admission setup (DNS, retry backoff, backend
     /// connect/handshake, outbound PROXY framing, inspected-prefix forwarding),
@@ -170,6 +181,7 @@ impl StreamSetupKind {
             | Self::CircuitBreakerOpen
             | Self::BackendMaxConnectionsExceeded
             | Self::UnsupportedStreamPolicy
+            | Self::TargetTransportRequired
             | Self::AuthorizationExpired
             | Self::ClientTrustWithdrawn
             | Self::SniAdmissionRefused
@@ -181,7 +193,8 @@ impl StreamSetupKind {
     /// `true` when the failure is attributable to the client (or to a
     /// gateway-policy decision applied to the client request);
     /// `false` when it represents a backend-side failure that the client did
-    /// not cause.
+    /// not cause, or a gateway decision that neither side caused
+    /// ([`Self::TargetTransportRequired`]).
     ///
     /// Used by the disconnect-cause mappers to pick
     /// [`crate::plugins::DisconnectCause::RecvError`] vs.
@@ -208,12 +221,12 @@ impl StreamSetupKind {
     ///
     /// Frontend-side failures classify as `ClientToBackend` (the client half
     /// of the relay is the originator). Backend-side failures classify as
-    /// `BackendToClient` (the backend half is the originator). Opaque-TLS
-    /// SNI admission refusals classify as `Unknown`: no backend leg existed,
-    /// so attributing either copy direction would invent a socket that was
-    /// never opened (issue #4407).
+    /// `BackendToClient` (the backend half is the originator). Refusals the
+    /// gateway decides before any backend leg exists classify as `Unknown`:
+    /// attributing either copy direction would invent a socket that was never
+    /// opened (issue #4407).
     pub fn direction(self) -> crate::plugins::Direction {
-        if self.is_listener_admission_refusal() {
+        if self.is_gateway_refusal() {
             return crate::plugins::Direction::Unknown;
         }
         if self.is_client_side() {
@@ -227,11 +240,12 @@ impl StreamSetupKind {
     ///
     /// Most client-side kinds map to `RecvError` and most backend-side kinds
     /// to `BackendError`. The listener admission refusals
-    /// ([`Self::SniAdmissionRefused`], [`Self::L4RouteRefused`]) are gateway
-    /// policy decisions with no backend, so they map to `GatewayPolicy` rather
-    /// than overloading `RecvError` (a client-socket read) or `BackendError`.
+    /// ([`Self::SniAdmissionRefused`], [`Self::L4RouteRefused`]) and
+    /// [`Self::TargetTransportRequired`] are gateway policy decisions with no
+    /// backend leg, so they map to `GatewayPolicy` rather than overloading
+    /// `RecvError` (a client-socket read) or `BackendError`.
     pub fn disconnect_cause(self) -> crate::plugins::DisconnectCause {
-        if self.is_listener_admission_refusal() {
+        if self.is_gateway_refusal() {
             return crate::plugins::DisconnectCause::GatewayPolicy;
         }
         if self.is_client_side() {
@@ -274,6 +288,9 @@ impl StreamSetupKind {
             Self::UnsupportedStreamPolicy => {
                 crate::proxy::tcp_proxy::STREAM_ERR_UNSUPPORTED_STREAM_POLICY
             }
+            Self::TargetTransportRequired => {
+                crate::proxy::tcp_proxy::STREAM_ERR_TARGET_TRANSPORT_REQUIRED
+            }
             Self::AuthorizationExpired => crate::proxy::tcp_proxy::STREAM_ERR_AUTHORIZATION_EXPIRED,
             Self::ClientTrustWithdrawn => {
                 crate::proxy::tcp_proxy::STREAM_ERR_CLIENT_TRUST_WITHDRAWN
@@ -286,11 +303,14 @@ impl StreamSetupKind {
         }
     }
 
-    /// A listener admission refusal decided before any backend leg existed
-    /// (opaque-TLS SNI or L4 `stream_match` routing): `Unknown` direction and
-    /// `GatewayPolicy` cause.
-    fn is_listener_admission_refusal(self) -> bool {
-        matches!(self, Self::SniAdmissionRefused | Self::L4RouteRefused)
+    /// A refusal the gateway decides before any backend leg exists (opaque-TLS
+    /// SNI or L4 `stream_match` routing, or a target whose transport the proxy
+    /// cannot provide): `Unknown` direction and `GatewayPolicy` cause.
+    fn is_gateway_refusal(self) -> bool {
+        matches!(
+            self,
+            Self::SniAdmissionRefused | Self::L4RouteRefused | Self::TargetTransportRequired
+        )
     }
 }
 
@@ -450,6 +470,56 @@ pub fn find_stream_setup_error(error: &anyhow::Error) -> Option<&StreamSetupErro
         .find_map(|cause| cause.downcast_ref::<StreamSetupError>())
 }
 
+/// Counts the connections or sessions one stream listener refused with
+/// [`StreamSetupKind::TargetTransportRequired`], and warns about them.
+///
+/// Every new connection or datagram meets the same refusal until the
+/// configuration changes, so the warning is emitted at most once per limiter
+/// window, with the running total and the number of records withheld since the
+/// last one.
+#[derive(Default)]
+pub(crate) struct TargetTransportRefusals {
+    limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
+    refused: AtomicU64,
+}
+
+impl TargetTransportRefusals {
+    /// Report `error` if it is such a refusal. Every other setup error has its
+    /// own report.
+    pub(crate) fn observe(
+        &self,
+        proxy: &crate::config::types::Proxy,
+        listen_port: u16,
+        error: &anyhow::Error,
+    ) {
+        if !find_stream_setup_error(error)
+            .is_some_and(|setup| setup.kind == StreamSetupKind::TargetTransportRequired)
+        {
+            return;
+        }
+        let refused = self
+            .refused
+            .fetch_add(1, Ordering::Relaxed)
+            .saturating_add(1);
+        if let Some(suppressed) = self
+            .limiter
+            .on_event(crate::socket_opts::monotonic_now_ms())
+        {
+            tracing::warn!(
+                proxy_id = %proxy.id,
+                namespace = %proxy.namespace,
+                scheme = %proxy.effective_scheme(),
+                listen_port,
+                error = %error,
+                refused,
+                suppressed,
+                "Stream proxy cannot provide the transport its selected target requires; \
+                 nothing was dialed"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -484,6 +554,7 @@ mod tests {
         assert_eq!(StreamSetupKind::AuthorizationExpired.tls_side(), None);
         assert_eq!(StreamSetupKind::ClientTrustWithdrawn.tls_side(), None);
         assert_eq!(StreamSetupKind::SniAdmissionRefused.tls_side(), None);
+        assert_eq!(StreamSetupKind::TargetTransportRequired.tls_side(), None);
     }
 
     #[test]
@@ -598,6 +669,10 @@ mod tests {
         );
         assert_eq!(StreamSetupKind::L4RouteRefused.prefix(), "stream_match");
         assert_eq!(
+            StreamSetupKind::TargetTransportRequired.prefix(),
+            "Backend target refused"
+        );
+        assert_eq!(
             StreamSetupKind::BackendFirstBytesForward.prefix(),
             "failed forwarding inspected first bytes to backend"
         );
@@ -620,6 +695,63 @@ mod tests {
             format!("{err}"),
             "SNI-routed stream listener on port 21582 refused connection (not_tls)"
         );
+    }
+
+    #[test]
+    fn a_refused_target_is_a_gateway_decision_neither_side_caused() {
+        let kind = StreamSetupKind::TargetTransportRequired;
+        assert!(
+            !kind.is_client_side(),
+            "the client did not choose the target"
+        );
+        assert_eq!(kind.direction(), crate::plugins::Direction::Unknown);
+        assert_eq!(
+            kind.disconnect_cause(),
+            crate::plugins::DisconnectCause::GatewayPolicy,
+            "no backend leg existed, so the backend must not be blamed"
+        );
+    }
+
+    #[test]
+    fn repeated_target_refusals_share_one_warning() {
+        let proxy: crate::config::types::Proxy = serde_json::from_value(serde_json::json!({
+            "id": "orders-tcp",
+            "backend_scheme": "tcp",
+            "backend_host": "",
+            "backend_port": 0,
+            "listen_port": 7000,
+            "upstream_id": "orders",
+        }))
+        .expect("proxy should deserialize");
+        let refusals = TargetTransportRefusals::default();
+        let refused = anyhow::Error::from(StreamSetupError::with_colon_detail(
+            StreamSetupKind::TargetTransportRequired,
+            "10.0.0.10:8080 of upstream orders: HBONE dispatch required for this backend target",
+        ));
+        let other = anyhow::Error::from(StreamSetupError::new(
+            StreamSetupKind::NoHealthyTargets,
+            "for upstream orders",
+        ));
+
+        let ((), logs) = crate::diagnostic_test_logs::capture_logs(|| {
+            refusals.observe(&proxy, 7000, &other);
+            for _ in 0..3 {
+                refusals.observe(&proxy, 7000, &refused);
+            }
+        });
+
+        assert_eq!(logs.lines().count(), 1, "{logs}");
+        for named in [
+            "WARN",
+            "proxy_id=orders-tcp",
+            "scheme=tcp",
+            "listen_port=7000",
+            "Backend target refused: 10.0.0.10:8080 of upstream orders: HBONE dispatch required",
+            "refused=1 suppressed=0",
+        ] {
+            assert!(logs.contains(named), "{named}: {logs}");
+        }
+        assert_eq!(refusals.refused.load(Ordering::Relaxed), 3);
     }
 
     #[test]

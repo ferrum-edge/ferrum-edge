@@ -54,7 +54,8 @@ use crate::proxy::datagram_client_address::{
     DatagramClientAddressGate, DatagramClientIdentity, DatagramMetadataError,
 };
 use crate::proxy::stream_error::{
-    StreamSetupError, StreamSetupKind, find_stream_setup_error, stream_dns_setup_error,
+    StreamSetupError, StreamSetupKind, TargetTransportRefusals, find_stream_setup_error,
+    stream_dns_setup_error,
 };
 use crate::proxy::target_presence::{SessionTarget, SessionTargetEnd, TargetLookups};
 use crate::proxy::udp_port_handoff::UdpPortHold;
@@ -173,6 +174,9 @@ struct UdpListenerWarnings {
     session_setup: UdpWarningLog,
     /// The circuit breaker of the selected backend was open.
     breaker_open: UdpWarningLog,
+    /// The selected target requires a transport a UDP or DTLS proxy cannot
+    /// provide.
+    target_transport: TargetTransportRefusals,
     /// Mesh `REGISTRY_ONLY` did not admit the selected destination.
     unregistered_destination: UdpWarningLog,
     /// The frontend socket reported an error instead of a datagram.
@@ -5692,10 +5696,15 @@ fn spawn_new_session_datagram(
         .await;
         if let Err(e) = result {
             let client_or_policy_drop = is_client_or_policy_udp_setup_drop(&e);
-            // An open breaker is reported where it rejects the session, which is
-            // where the selected proxy is known. One failure stays one record.
-            let already_reported = find_stream_setup_error(&e)
-                .is_some_and(|setup| setup.kind == StreamSetupKind::CircuitBreakerOpen);
+            // An open breaker and a refused target are reported where they reject
+            // the session, which is where the selected proxy is known. One
+            // failure stays one record.
+            let already_reported = find_stream_setup_error(&e).is_some_and(|setup| {
+                matches!(
+                    setup.kind,
+                    StreamSetupKind::CircuitBreakerOpen | StreamSetupKind::TargetTransportRequired
+                )
+            });
             if client_or_policy_drop || already_reported {
                 debug!(
                     proxy_id = %proxy_id,
@@ -5862,7 +5871,13 @@ async fn process_new_session_datagram(
             health_checker,
             &lb_hash_key,
             session_key.destination,
-        )?;
+        )
+        .inspect_err(|error| {
+            metrics
+                .warnings
+                .target_transport
+                .observe(view.proxy, listen_port, error);
+        })?;
         preselected_backend_target = Some((backend_host.clone(), backend_port));
         progress.record_backend_selection(&backend_host, backend_port);
         let protocol_label = if matches!(view.proxy.effective_scheme(), BackendScheme::Dtls) {
@@ -8808,7 +8823,13 @@ async fn handle_dtls_client_inner(
         health_checker,
         &lb_hash_key,
         None,
-    )?;
+    )
+    .inspect_err(|error| {
+        metrics
+            .warnings
+            .target_transport
+            .observe(proxy, listen_port, error);
+    })?;
     // Populate backend target as soon as it's known — even if DNS or connect fails.
     backend_info.backend_target = format!("{}:{}", backend_host, backend_port);
 
@@ -9812,7 +9833,13 @@ async fn create_session(
         health_checker,
         &lb_hash_key,
         session_key.destination,
-    )?;
+    )
+    .inspect_err(|error| {
+        metrics
+            .warnings
+            .target_transport
+            .observe(proxy, listen_port, error);
+    })?;
     // The target this session actually dials, recorded before any failure can
     // occur against it, so a setup-failure summary names the selected backend
     // rather than the proxy's configured default.
@@ -12544,6 +12571,10 @@ async fn create_session(
 /// NodeWaypoint upstreams publish every pod address, and UDP `connect()` to
 /// the other family "succeeds" then ICMP-refuses (TIMEOUT, zero backend hits).
 /// Family never bypasses health, locality, weights, or the configured algorithm.
+///
+/// A selected target that requires a transport other than a plain UDP socket is
+/// refused ([`StreamSetupKind::TargetTransportRequired`]): its host and port must
+/// not be dialed directly.
 pub(crate) fn resolve_backend_target(
     proxy: &Proxy,
     lb_snapshot: &LoadBalancerCacheInner,
@@ -12634,6 +12665,7 @@ pub(crate) fn resolve_backend_target(
             };
             StreamSetupError::new(StreamSetupKind::NoHealthyTargets, detail).into()
         })?;
+        crate::proxy::backend_dispatch::admit_stream_target(upstream_id, &selection.target)?;
         Ok((selection.target.host.clone(), selection.target.port))
     } else {
         let host = proxy.backend_host.clone();
@@ -15211,6 +15243,61 @@ listen_port: 5300
             hosts.contains("a.local") && hosts.contains("b.local"),
             "per-port UDP consistent hashing must use the session key, not a constant proxy id: {hosts:?}"
         );
+    }
+
+    #[test]
+    fn a_selected_udp_target_with_a_transport_of_its_own_is_refused() {
+        use crate::proxy::stream_error::{StreamSetupKind, find_stream_setup_error};
+        use crate::proxy::{hbone_pool, mesh_mtls_pool, unix_backend};
+
+        for (tag, value) in [
+            (hbone_pool::HBONE_TARGET_TAG, "true"),
+            (mesh_mtls_pool::MESH_MTLS_TARGET_TAG, "true"),
+            (mesh_mtls_pool::MESH_CROSS_CLUSTER_TAG, "true"),
+            (unix_backend::MESH_UNIX_SOCKET_TAG, "/run/app.sock"),
+        ] {
+            let config: GatewayConfig = serde_json::from_value(serde_json::json!({
+                "version": "1",
+                "proxies": [{
+                    "id": "udp-proxy",
+                    "backend_scheme": "udp",
+                    "backend_host": "unused.local",
+                    "backend_port": 0,
+                    "listen_port": 5300,
+                    "upstream_id": "dns",
+                }],
+                "consumers": [],
+                "plugin_configs": [],
+                "upstreams": [{
+                    "id": "dns",
+                    "targets": [{ "host": "a.local", "port": 5353, "tags": { tag: value } }]
+                }]
+            }))
+            .expect("gateway config should deserialize");
+            let cache = LoadBalancerCache::new(&config);
+
+            let refused = super::resolve_backend_target(
+                &config.proxies[0],
+                &cache.load(),
+                &HealthChecker::new(),
+                "192.0.2.10",
+                None,
+            )
+            .expect_err("a UDP proxy must not dial this target");
+
+            let setup = find_stream_setup_error(&refused).expect("typed stream setup error");
+            assert_eq!(
+                setup.kind,
+                StreamSetupKind::TargetTransportRequired,
+                "{tag}"
+            );
+            assert!(
+                refused
+                    .to_string()
+                    .starts_with("Backend target refused: a.local:5353 of upstream dns: "),
+                "{refused}"
+            );
+        }
     }
 
     #[test]

@@ -2455,18 +2455,19 @@ impl LoadBalancerCache {
 
     /// TCP/stream connect-retry variant of [`Self::select_next_target_from`].
     ///
-    /// Excludes by effective `(host, dial port, policy lane)` — the only identity
-    /// stream retry retains — rather than full sticky/routing identity.
+    /// `filter` excludes by effective `(host, dial port, policy lane)` — the only
+    /// identity stream retry retains — rather than full sticky/routing identity,
+    /// and can require more of a candidate.
     pub fn select_next_target_excluding_endpoint_lane_from(
         snapshot: &LoadBalancerCacheInner,
         namespace: &str,
         upstream_id: &str,
         ctx_key: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_endpoint_lane(ctx_key, exclude, health)
+        balancer.select_excluding_endpoint_lane(ctx_key, filter, health)
     }
 
     pub fn select_next_target_for_port_from(
@@ -2510,11 +2511,11 @@ impl LoadBalancerCache {
         upstream_id: &str,
         ctx_key: &str,
         port: u16,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_for_port_endpoint_lane(ctx_key, port, exclude, health)
+        balancer.select_excluding_for_port_endpoint_lane(ctx_key, port, filter, health)
     }
 
     pub fn select_next_target_subset_from(
@@ -2558,11 +2559,11 @@ impl LoadBalancerCache {
         upstream_id: &str,
         ctx_key: &str,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
-        balancer.select_excluding_from_subset_endpoint_lane(ctx_key, subset_name, exclude, health)
+        balancer.select_excluding_from_subset_endpoint_lane(ctx_key, subset_name, filter, health)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2614,7 +2615,7 @@ impl LoadBalancerCache {
         ctx_key: &str,
         port: u16,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         let balancer = snapshot.balancer(namespace, upstream_id)?;
@@ -2622,7 +2623,7 @@ impl LoadBalancerCache {
             ctx_key,
             port,
             subset_name,
-            exclude,
+            filter,
             health,
         )
     }
@@ -7955,12 +7956,12 @@ impl LoadBalancer {
     pub fn select_excluding_endpoint_lane(
         &self,
         ctx_key: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_with(
             ctx_key,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -8032,13 +8033,13 @@ impl LoadBalancer {
         &self,
         ctx_key: &str,
         port: u16,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_for_port_with(
             ctx_key,
             port,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -8125,13 +8126,13 @@ impl LoadBalancer {
         &self,
         ctx_key: &str,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_from_subset_with(
             ctx_key,
             subset_name,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )
@@ -8236,14 +8237,14 @@ impl LoadBalancer {
         ctx_key: &str,
         port: u16,
         subset_name: &str,
-        exclude: &UpstreamTarget,
+        filter: RetryCandidateFilter<'_>,
         health: Option<&HealthContext<'_>>,
     ) -> Option<Arc<UpstreamTarget>> {
         self.select_excluding_for_port_from_subset_with(
             ctx_key,
             port,
             subset_name,
-            RetryCandidateFilter::excluding(exclude),
+            filter,
             health,
             RetryExcludeContract::EffectiveEndpointLane,
         )

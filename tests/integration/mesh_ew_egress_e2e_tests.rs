@@ -156,6 +156,46 @@ fn east_west_gateway_materializes_local_service_proxies_for_sni_routing() {
     );
 }
 
+/// The proxies of an east-west gateway and the stream proxies of an egress
+/// gateway dial their targets directly, whatever labels the endpoints carry.
+#[test]
+fn gateway_stream_proxies_hold_only_targets_they_can_dial() {
+    let transport_label = [("mesh.hbone", "true")];
+    let workload = workload_for("reviews", DEFAULT_NAMESPACE, transport_label, ["10.0.0.5"]);
+    let service = service_for("reviews", DEFAULT_NAMESPACE, &[&workload]);
+    let east_west = gateway_config_with_mesh(
+        Vec::new(),
+        Vec::new(),
+        mesh_config_with(vec![workload], vec![service], Vec::new()),
+    );
+
+    let mut entry =
+        external_stream_service_entry("redis-ext", "redis.external.io", 6379, AppProtocol::Redis);
+    entry.resolution = Resolution::Static;
+    entry.endpoints = vec![
+        serde_json::from_value(serde_json::json!({
+            "address": "192.0.2.7", "labels": { "mesh.hbone": "true" }
+        }))
+        .expect("endpoint"),
+    ];
+    let mut mesh = mesh_config_with(Vec::new(), Vec::new(), Vec::new());
+    mesh.service_entries.push(entry);
+    let egress = gateway_config_with_mesh(Vec::new(), Vec::new(), mesh);
+
+    for (config, runtime, expected) in [
+        (east_west, east_west_runtime(), "10.0.0.5:8080"),
+        (egress, egress_runtime(), "192.0.2.7:6379"),
+    ] {
+        let prepared = prepare_gateway_config_via_mesh_slice(config, &runtime).expect("prepared");
+        let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&prepared);
+        let [(target, refusal)] = &targets[..] else {
+            panic!("one stream proxy with one target: {targets:?}");
+        };
+        assert!(target.ends_with(expected), "{target}");
+        assert_eq!(*refusal, None, "{target}");
+    }
+}
+
 /// Multi-port east-west (issue #2010 phase 3): a service with two HTTP ports
 /// materializes ONE SNI-passthrough proxy PER port, each on its deterministic
 /// `p<port>.<fqdn>` alias and backed by that port's container port. This is the

@@ -39,6 +39,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   accepted but now logs a configuration warning; set them in
   `clickhouse.insert_query_params`. A future release will refuse them.
 
+### Changed
+
+- **TCP, UDP and DTLS proxies refuse targets that need a mesh transport.** A
+  stream proxy has only a plain socket to dial with, but it dialed the host and
+  port of a target that requires HBONE, sidecar mTLS, cross-cluster or
+  Unix-socket dispatch as if it were an ordinary one. It now refuses the
+  connection or session before it opens a backend socket, as HTTP-family proxies
+  already do for a transport that they cannot provide. A TCP connect retry skips
+  these targets. The stream summary has `disconnect_cause: gateway_policy` and
+  `error_class: dispatch_policy_rejected`, nothing is charged to the circuit
+  breaker or passive health, and a rate-limited warning names the proxy. An open
+  UDP or DTLS session whose target starts to require such a transport ends with
+  `udp.termination_reason: target_transport_changed`. A stream proxy on an
+  upstream with `service_discovery.provider: mesh` still loads, with a warning,
+  and serves only the upstream's static targets. See the upgrade guide and
+  [docs/tcp_udp_proxy.md](docs/tcp_udp_proxy.md#targets-that-need-another-transport).
+
 ### Fixed
 
 - **gRPC-Web text decodes are charged to the gateway's memory budgets

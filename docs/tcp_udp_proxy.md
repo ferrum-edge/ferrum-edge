@@ -520,6 +520,42 @@ TCP, by the backend connect RTT (passive, and only while no active probes run). 
 overrides are the one exception and are refused on stream proxies — see
 [Stream-family proxies](load_balancing.md#stream-family-proxies-tcp--udp--dtls).
 
+### Targets that need another transport
+
+A TCP, UDP or DTLS proxy dials its target with a plain TCP or UDP socket. Some
+upstream targets need more than that. Their tags name the transport:
+
+| Target tag | Transport |
+| --- | --- |
+| `mesh.hbone` | HBONE |
+| `mesh.mtls` | Sidecar mTLS |
+| `mesh.cross_cluster` | Cross-cluster dispatch through an east-west gateway |
+| `mesh.unix_socket`, `mesh.unix_socket_h2c` | A Unix socket; the target's host and port are only a placeholder |
+
+The gateway sets these tags itself, for example on the targets of an upstream
+with [`service_discovery.provider: mesh`](configuration.md#service-discovery).
+When load balancing selects such a target for a stream proxy, the gateway refuses
+the connection or session before it resolves a name or opens a backend socket. It
+does not tunnel the traffic, and it does not dial the target's address directly.
+This applies to TCP (including TLS passthrough and termination), plain UDP, DTLS
+termination, and DTLS passthrough. A TCP connect retry skips these targets and
+moves to the next one that it can dial, or stops if there is none.
+
+A refusal is the gateway's own decision:
+
+- The stream summary has `disconnect_cause: gateway_policy`,
+  `disconnect_direction: unknown`, and `error_class: dispatch_policy_rejected`.
+  Its `connection_error` starts with `Backend target refused` and names the
+  target, the upstream, and the transport. `backend_target` does not name it,
+  because the gateway used no backend.
+- The circuit breaker and passive health do not change.
+- The log has a warning that names the proxy and the reason, at most one per
+  second for each listener.
+
+Loading a configuration also logs a warning for each stream proxy whose upstream
+uses `provider: mesh`. Use another discovery provider or static `targets` for
+such a proxy.
+
 ## Health Checks
 
 ### TCP Probe (`probe_type: tcp`)
@@ -1002,6 +1038,7 @@ and it ends when its route no longer uses that target:
 | --- | --- | --- |
 | A reload removes the target from the route's upstream, or points the route at another upstream, `backend_host`, or `backend_port` that is not the target | On the next check | `route_withdrawn` |
 | Service discovery leaves the target out of the upstream, or its targets are withdrawn as [stale](configuration.md#bounded-staleness-and-expiry-policy) | After 60 seconds of continuous absence | `target_withdrawn` |
+| The target is still listed but now needs [another transport](#targets-that-need-another-transport), whether a reload or service discovery changed it | On the next check | `target_transport_changed` |
 | A reload changes the route's `dns_override` | On the next check | `route_target_pin_changed` |
 
 The rules, and the 60 seconds, are those of
@@ -1507,6 +1544,7 @@ Outbound PROXY can be combined with inbound `stream_proxy_protocol: true`: Ferru
 - A TCP/TLS stream `listen_port` still collides with an HTTP-family Gateway listener on that port (whole-listener refusal). A UDP/DTLS stream may share the numeric port with an HTTP-family listener: plaintext is unaffected, and a TLS-class listener with HTTP/3 enabled keeps TCP/H1/H2 while refusing only QUIC/H3 for that port (see [gateway_api_conformance.md](gateway_api_conformance.md) and [http3.md](http3.md))
 - `stream_proxy_protocol` may only be set on stream proxies (`tcp` / `tcps` use the connection header, `udp` / `dtls` use the per-datagram envelope); setting it on an HTTP-family proxy is a validation error
 - `backend_proxy_protocol` may only be set on `tcp` / `tcps` proxies; setting it on `udp`, `dtls`, or HTTP proxies is a validation error
+- A stream proxy whose upstream uses `service_discovery.provider: mesh` loads with a warning, not an error — see [Targets that need another transport](#targets-that-need-another-transport)
 - Stream proxies are excluded from the HTTP router (routed by port, not path)
 
 ### Port Availability Enforcement

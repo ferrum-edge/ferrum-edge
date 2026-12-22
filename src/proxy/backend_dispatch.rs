@@ -30,6 +30,7 @@ use crate::plugins::{
 use crate::proxy::ProxyState;
 use crate::proxy::is_valid_websocket_key;
 use crate::proxy::request_headers::RequestHeaderLookup;
+use crate::proxy::stream_error::{StreamSetupError, StreamSetupKind};
 use crate::request_epoch::RequestEpoch;
 use crate::retry::ErrorClass;
 
@@ -267,6 +268,39 @@ pub(crate) fn h3_bridge_transport_refusal(target: Option<&UpstreamTarget>) -> Op
     target
         .is_some_and(crate::proxy::unix_backend::target_is_unix_backend)
         .then_some("Unix socket dispatch required for this backend target")
+}
+
+/// Whether a plain TCP or UDP socket cannot provide the transport a target
+/// requires: HBONE, sidecar mTLS, cross-cluster east-west, or a Unix socket.
+///
+/// Such a socket is all that a TCP, UDP or DTLS proxy and a CONNECT-UDP tunnel
+/// have. The host and port of a target with one of these transports can be a
+/// placeholder, or an endpoint that expects the transport's own handshake.
+pub(crate) fn direct_socket_transport_refusal(target: &UpstreamTarget) -> Option<&'static str> {
+    direct_http_mesh_transport_refusal(Some(target))
+        .or_else(|| h3_bridge_transport_refusal(Some(target)))
+}
+
+/// Refuse a target that load balancing selected for a TCP, UDP or DTLS proxy
+/// when [`direct_socket_transport_refusal`] rules it out.
+///
+/// Both stream resolvers call this right after selection, so a refused
+/// connection or session has no circuit-breaker admission, connection count,
+/// name resolution or socket to give back.
+pub(crate) fn admit_stream_target(
+    upstream_id: &str,
+    target: &UpstreamTarget,
+) -> Result<(), StreamSetupError> {
+    match direct_socket_transport_refusal(target) {
+        None => Ok(()),
+        Some(reason) => Err(StreamSetupError::with_colon_detail(
+            StreamSetupKind::TargetTransportRequired,
+            format_args!(
+                "{}:{} of upstream {upstream_id}: {reason}",
+                target.host, target.port
+            ),
+        )),
+    }
 }
 
 /// Select an upstream target for the given proxy using load balancing with
@@ -2091,6 +2125,50 @@ mod tests {
         assert_eq!(h3_bridge_transport_refusal(Some(&mtls)), None);
         assert!(h3_dispatch_target_eligible(&hbone));
         assert!(h3_dispatch_target_eligible(&mtls));
+    }
+
+    #[test]
+    fn a_direct_socket_refuses_every_target_with_a_transport_of_its_own() {
+        use crate::proxy::{hbone_pool, mesh_mtls_pool, unix_backend};
+
+        let hbone = "HBONE dispatch required for this backend target";
+        let sidecar = "Sidecar mTLS dispatch required for this backend target";
+        let remote = "cross-cluster mesh transport dispatch required for this backend target";
+        let unix = "Unix socket dispatch required for this backend target";
+        for (tag, value, reason) in [
+            (hbone_pool::HBONE_TARGET_TAG, "true", hbone),
+            (mesh_mtls_pool::MESH_MTLS_TARGET_TAG, "true", sidecar),
+            (mesh_mtls_pool::MESH_CROSS_CLUSTER_TAG, "true", remote),
+            (unix_backend::MESH_UNIX_SOCKET_TAG, "/run/app.sock", unix),
+        ] {
+            let target = target_with_tags(&[(tag, value)]);
+            assert_eq!(
+                direct_socket_transport_refusal(&target),
+                Some(reason),
+                "{tag}"
+            );
+            let refused = admit_stream_target("orders", &target)
+                .expect_err("a stream proxy cannot provide this transport");
+            assert_eq!(refused.kind, StreamSetupKind::TargetTransportRequired);
+            assert_eq!(
+                refused.to_string(),
+                format!("Backend target refused: 10.0.0.10:8080 of upstream orders: {reason}")
+            );
+        }
+    }
+
+    #[test]
+    fn a_direct_socket_accepts_targets_without_a_transport_tag() {
+        let untagged: [&[(&str, &str)]; 3] = [
+            &[],
+            &[("version", "v2"), ("upstream.service.name", "orders")],
+            &[(crate::proxy::hbone_pool::HBONE_TARGET_TAG, "false")],
+        ];
+        for tags in untagged {
+            let target = target_with_tags(tags);
+            assert_eq!(direct_socket_transport_refusal(&target), None, "{tags:?}");
+            assert!(admit_stream_target("orders", &target).is_ok(), "{tags:?}");
+        }
     }
 
     #[test]

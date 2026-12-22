@@ -1818,6 +1818,22 @@ fn test_classify_boxed_error_typed_sni_admission_refused() {
 }
 
 #[test]
+fn test_classify_boxed_error_typed_target_transport_required() {
+    // This Display also contains "refused", and nothing was dialed: the typed
+    // kind must win over the substring fallback here too.
+    use ferrum_edge::proxy::stream_error::{StreamSetupError, StreamSetupKind};
+    let err: Box<dyn std::error::Error + Send + Sync> =
+        Box::new(StreamSetupError::with_colon_detail(
+            StreamSetupKind::TargetTransportRequired,
+            "10.0.0.10:8080 of upstream orders: HBONE dispatch required for this backend target",
+        ));
+    assert_eq!(
+        classify_boxed_error(&*err),
+        ErrorClass::DispatchPolicyRejected
+    );
+}
+
+#[test]
 fn test_classify_boxed_error_typed_kind_survives_anyhow_context() {
     // Construction sites convert StreamSetupError to anyhow::Error via
     // .into() and may further .context(...) it before reaching the cause

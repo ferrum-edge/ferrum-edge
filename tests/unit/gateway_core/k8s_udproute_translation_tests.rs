@@ -1065,6 +1065,33 @@ fn udp_route_two_weighted_backends_materialize_one_weighted_upstream() {
     );
 }
 
+/// A `TCPRoute`, `TLSRoute` or `UDPRoute` dials its backends directly.
+#[test]
+fn weighted_l4_routes_hold_only_targets_a_stream_proxy_dials() {
+    let legs = json!([
+        {"name": "backend-a", "port": 5353, "weight": 3},
+        {"name": "backend-b", "port": 5353, "weight": 1}
+    ]);
+    let tcp = json!({"rules": [{"backendRefs": legs.clone()}]});
+    let tls = json!({
+        "hostnames": ["db.example.com"],
+        "rules": [{"backendRefs": legs.clone()}]
+    });
+    for objects in [
+        vec![l4_route("TCPRoute", "tcp", tcp)],
+        vec![l4_route("TLSRoute", "tls", tls)],
+        udp_lab(weighted_rule(legs)).to_vec(),
+    ] {
+        let result = translate_k8s_objects(&objects, options()).expect("translation succeeds");
+        let targets = ferrum_edge::_test_support::stream_proxy_targets_for_test(&result.config);
+        assert_eq!(targets.len(), 2, "one proxy with two targets: {targets:?}");
+        assert!(
+            targets.iter().all(|(_, refusal)| refusal.is_none()),
+            "{targets:?}"
+        );
+    }
+}
+
 #[test]
 fn udp_route_omitted_weights_default_to_equal_shares() {
     let spec = weighted_rule(json!([

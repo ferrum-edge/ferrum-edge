@@ -2413,6 +2413,35 @@ pub mod _test_support {
         .map_err(|err| err.to_string())
     }
 
+    /// Every configured target of an upstream that a TCP, UDP or DTLS proxy of
+    /// `config` uses, as `proxy -> host:port`, with the reason such a proxy
+    /// refuses to dial it.
+    pub fn stream_proxy_targets_for_test(
+        config: &crate::config::types::GatewayConfig,
+    ) -> Vec<(String, Option<&'static str>)> {
+        let mut targets = Vec::new();
+        for proxy in &config.proxies {
+            let Some(upstream_id) = proxy.upstream_id.as_deref() else {
+                continue;
+            };
+            if !proxy.effective_scheme().is_stream() {
+                continue;
+            }
+            for upstream in &config.upstreams {
+                if upstream.id != upstream_id || upstream.namespace != proxy.namespace {
+                    continue;
+                }
+                targets.extend(upstream.targets.iter().map(|target| {
+                    (
+                        format!("{} -> {}:{}", proxy.id, target.host, target.port),
+                        crate::proxy::backend_dispatch::direct_socket_transport_refusal(target),
+                    )
+                }));
+            }
+        }
+        targets
+    }
+
     /// Frontend-DTLS / UDP idle-expiry predicate on virtual monotonic timestamps.
     pub fn udp_idle_expired_for_test(
         now_mono_ms: u64,

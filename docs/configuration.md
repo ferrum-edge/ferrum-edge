@@ -1883,6 +1883,8 @@ upstreams:
 
 The mesh provider reads the CP-delivered `mesh.services` and `mesh.workloads` snapshot already present in gateway DP config. It converts matching workload addresses into upstream targets tagged with `mesh.spiffe_id`, `mesh.namespace`, and the destination topology's mesh transport tag — `mesh.hbone=true` for `topology: ambient` (HBONE HTTP/2 CONNECT to the peer's `:15008` listener) or `mesh.mtls=true` for `topology: sidecar` (plain SVID-mTLS HTTP/2 to the peer sidecar's `:15006` inbound listener) — so the gateway-to-mesh bridge dispatches over the transport the destination actually serves (see `docs/mesh.md` → Gateway Mesh Service Discovery). Set `topology` to match the destination mesh; a mismatch fails closed at dispatch rather than silently downgrading.
 
+Use this provider for HTTP-family proxies only. A TCP, UDP or DTLS proxy cannot provide a mesh transport, so it [refuses](tcp_udp_proxy.md#targets-that-need-another-transport) each connection or session that selects a target from this provider. The configuration still loads, with a warning that names the proxy and the upstream, because the upstream can also list static `targets`, which such a proxy dials as usual.
+
 Discovered targets are merged with any statically defined `targets`. If the provider is unreachable, the upstream keeps its last-known targets — but only for a **bounded** window.
 
 New requests and sessions stop using a target as soon as discovery withdraws it. An open [CONNECT-UDP tunnel](http3.md#when-a-destination-is-withdrawn) or [UDP or DTLS proxy session](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn) to it ends when discovery has left the target out for 60 seconds.

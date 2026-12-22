@@ -2,7 +2,7 @@
 
 use ferrum_edge::config::types::{
     ActiveHealthCheck, AuthMode, BackendScheme, BackendTlsConfig, DispatchKind, GatewayConfig,
-    HealthProbeType, MAX_TCP_IDLE_TIMEOUT, Proxy,
+    HealthProbeType, MAX_TCP_IDLE_TIMEOUT, Proxy, Upstream,
 };
 use ferrum_edge::proxy::stream_match::{
     MAX_STREAM_MATCH_ARMS, StreamMatchArm, StreamMatchCriteria,
@@ -1259,4 +1259,76 @@ fn sni_conflict_rejection_is_tier_aware() {
     // Unrelated names never conflict.
     assert!(!case(vec!["a.example.com"], vec!["b.example.com"]));
     assert!(!case(vec!["*.foo.com"], vec!["*.bar.com"]));
+}
+
+// ── A stream proxy on an upstream that the mesh discovers ─────────────
+
+fn stream_proxy_on(id: &str, scheme: BackendScheme, port: u16, upstream_id: &str) -> Proxy {
+    let mut proxy = make_stream_proxy(id, scheme, port);
+    proxy.upstream_id = Some(upstream_id.into());
+    proxy
+}
+
+fn upstream_discovered_by(id: &str, namespace: &str, discovery: serde_json::Value) -> Upstream {
+    serde_json::from_value(serde_json::json!({
+        "id": id,
+        "namespace": namespace,
+        "targets": [],
+        "service_discovery": discovery,
+    }))
+    .expect("upstream fixture")
+}
+
+#[test]
+fn stream_proxies_on_mesh_discovery_are_found_and_still_load() {
+    let namespace = ferrum_edge::config::types::default_namespace();
+    let mesh = serde_json::json!({
+        "provider": "mesh", "mesh": { "service_name": "orders", "port": 8080 }
+    });
+    let kubernetes = serde_json::json!({
+        "provider": "kubernetes", "kubernetes": { "service_name": "orders", "port_name": "tcp" }
+    });
+    let mut http = make_stream_proxy("http", BackendScheme::Http, 0);
+    http.listen_port = None;
+    http.listen_path = Some("/orders".into());
+    http.upstream_id = Some("meshed".into());
+    let config = GatewayConfig {
+        proxies: vec![
+            stream_proxy_on("tcp", BackendScheme::Tcp, 7001, "meshed"),
+            stream_proxy_on("tcps", BackendScheme::Tcps, 7002, "meshed"),
+            stream_proxy_on("udp", BackendScheme::Udp, 7003, "meshed"),
+            stream_proxy_on("dtls", BackendScheme::Dtls, 7004, "meshed"),
+            stream_proxy_on("other-provider", BackendScheme::Tcp, 7005, "pods"),
+            stream_proxy_on("same-id-elsewhere", BackendScheme::Tcp, 7006, "elsewhere"),
+            make_stream_proxy("no-upstream", BackendScheme::Tcp, 7007),
+            http,
+        ],
+        upstreams: vec![
+            upstream_discovered_by("meshed", &namespace, mesh.clone()),
+            upstream_discovered_by("pods", &namespace, kubernetes.clone()),
+            upstream_discovered_by("elsewhere", &namespace, kubernetes),
+            upstream_discovered_by("elsewhere", "other-namespace", mesh),
+        ],
+        ..Default::default()
+    };
+
+    let found: Vec<(&str, &str)> = config
+        .stream_proxies_on_mesh_discovery()
+        .into_iter()
+        .map(|(proxy, upstream)| (proxy.id.as_str(), upstream.id.as_str()))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("tcp", "meshed"),
+            ("tcps", "meshed"),
+            ("udp", "meshed"),
+            ("dtls", "meshed"),
+        ]
+    );
+
+    // The finding is a warning: one such proxy does not refuse a configuration.
+    assert_eq!(config.validate_all_fields(30), Ok(()));
+    assert_eq!(config.validate_upstream_references(), Ok(()));
+    assert_eq!(config.validate_stream_proxies(), Ok(()));
 }

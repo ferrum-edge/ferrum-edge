@@ -1098,6 +1098,33 @@ the metadata key `udp.termination_reason`. A `stream_disconnect_cause` alert on
 `gateway_policy` now counts it. See
 [When a session's target is withdrawn](tcp_udp_proxy.md#when-a-sessions-target-is-withdrawn).
 
+### TCP, UDP and DTLS proxies refuse targets that need a mesh transport
+
+A TCP, UDP or DTLS proxy now refuses a connection or session when the selected
+upstream target requires HBONE, sidecar mTLS, cross-cluster or Unix-socket
+dispatch. Before, it dialed the target's host and port directly. The gateway does
+not tunnel stream proxies over a mesh transport.
+
+**Who is affected.** A gateway with a stream proxy whose upstream uses
+`service_discovery.provider: mesh`. Every target of that provider requires a mesh
+transport, so such a proxy now serves only the static `targets` that its upstream
+also lists. HTTP-family proxies on the same upstream do not change, and neither do
+the routes that Ferrum generates from Kubernetes or mesh configuration, or the
+TCP and UDP traffic that a mesh node captures.
+
+**What to check.** After the upgrade, each such proxy logs a warning when the
+configuration loads:
+``stream proxy uses an upstream with `service_discovery.provider: mesh` ``. Give
+it an upstream with another discovery provider (`kubernetes`, `dns_sd`, or
+`consul`) or with static `targets`. The configuration still loads, so no other
+proxy is affected.
+
+A refused connection has `disconnect_cause: gateway_policy` and
+`error_class: dispatch_policy_rejected`. An open UDP or DTLS session ends with
+`udp.termination_reason: target_transport_changed` when its target starts to
+require such a transport. See
+[Targets that need another transport](tcp_udp_proxy.md#targets-that-need-another-transport).
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose

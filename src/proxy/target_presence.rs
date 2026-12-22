@@ -12,6 +12,11 @@
 //!   reload that does not change the pool neither shortens nor restarts the
 //!   wait.
 //!
+//! Both protocols also end a session whose target is still listed but now
+//! requires a transport that the session's plain UDP socket cannot provide. That
+//! happens at the next check, whether configuration or service discovery changed
+//! the target, and it is not part of [`TargetPresence`].
+//!
 //! Load-balancer health, passive ejection, and SRV priority do not change which
 //! targets a pool has, so they never end a session.
 //!
@@ -23,7 +28,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::config::types::Proxy;
-use crate::load_balancer::LoadBalancerCacheInner;
+use crate::load_balancer::{LoadBalancer, LoadBalancerCacheInner};
+use crate::proxy::backend_dispatch::direct_socket_transport_refusal;
 use crate::request_epoch::RequestEpoch;
 
 /// How long service discovery may leave a live session's target out of the
@@ -150,6 +156,9 @@ pub enum SessionTargetEnd {
     /// A reload changed the route's `dns_override`, so the address the session's
     /// socket is connected to is no longer the one the route maps the target to.
     RouteTargetPinChanged,
+    /// The target now requires a transport that the session's plain UDP socket
+    /// cannot provide, so a new session on it would be refused.
+    TargetTransportChanged,
 }
 
 impl SessionTargetEnd {
@@ -160,6 +169,7 @@ impl SessionTargetEnd {
             Self::RouteWithdrawn => "route_withdrawn",
             Self::TargetWithdrawn => "target_withdrawn",
             Self::RouteTargetPinChanged => "route_target_pin_changed",
+            Self::TargetTransportChanged => "target_transport_changed",
         }
     }
 }
@@ -215,7 +225,14 @@ impl SessionTarget {
             if standing.dns_override != self.dns_override.as_deref() {
                 return Some(SessionTargetEnd::RouteTargetPinChanged);
             }
-            let (pool, listed) = (standing.pool.clone(), standing.listed);
+            let listed = match standing.listing {
+                Listing::Dialable => true,
+                Listing::Absent => false,
+                Listing::TransportRequired => {
+                    return Some(SessionTargetEnd::TargetTransportChanged);
+                }
+            };
+            let pool = standing.pool.clone();
             if self.presence.record(epoch, pool, listed, now) {
                 return Some(SessionTargetEnd::RouteWithdrawn);
             }
@@ -226,11 +243,34 @@ impl SessionTarget {
     }
 }
 
+/// How the pool of a route lists a target.
+#[derive(Clone, Copy)]
+enum Listing {
+    Absent,
+    Dialable,
+    /// Every entry with the target's host and port requires a transport that a
+    /// plain UDP socket cannot provide.
+    TransportRequired,
+}
+
+impl Listing {
+    fn of(balancer: &LoadBalancer, host: &str, port: u16) -> Self {
+        let mut listing = Self::Absent;
+        for (_, target) in balancer.targets_named(host, port) {
+            if direct_socket_transport_refusal(target).is_none() {
+                return Self::Dialable;
+            }
+            listing = Self::TransportRequired;
+        }
+        listing
+    }
+}
+
 /// Where a target stands in one published epoch.
 struct Standing<'e> {
     dns_override: Option<&'e str>,
     pool: Option<ConfiguredPool>,
-    listed: bool,
+    listing: Listing,
 }
 
 impl<'e> Standing<'e> {
@@ -238,24 +278,23 @@ impl<'e> Standing<'e> {
     fn of(current: &'e RequestEpoch, target: &RouteTarget) -> Option<Self> {
         let route = current.proxy_by_namespaced_id(&target.namespace, &target.proxy_id)?;
         let balancers = &current.load_balancer;
-        let listed = match route.upstream_id.as_deref() {
+        let listing = match route.upstream_id.as_deref() {
             Some(upstream_id) => balancers
                 .balancer(&route.namespace, upstream_id)
-                .is_some_and(|balancer| {
-                    balancer
-                        .targets_named(&target.host, target.port)
-                        .next()
-                        .is_some()
+                .map_or(Listing::Absent, |balancer| {
+                    Listing::of(balancer, &target.host, target.port)
                 }),
-            None => {
-                route.backend_port == target.port
-                    && route.backend_host.eq_ignore_ascii_case(&target.host)
+            None if route.backend_port == target.port
+                && route.backend_host.eq_ignore_ascii_case(&target.host) =>
+            {
+                Listing::Dialable
             }
+            None => Listing::Absent,
         };
         Some(Self {
             dns_override: route.dns_override.as_deref(),
             pool: ConfiguredPool::of(route, balancers),
-            listed,
+            listing,
         })
     }
 }

@@ -743,12 +743,7 @@ pub fn admit_connect_udp_destination(
 /// a direct UDP socket cannot provide.
 fn required_transport(balancer: &LoadBalancer, host: &str, port: u16) -> Option<&'static str> {
     balancer.targets_named(host, port).find_map(|(_, target)| {
-        let target: &UpstreamTarget = target;
-        // CONNECT-UDP dials a direct UDP socket, not the HTTP mesh egress pools
-        // that made `h3_bridge_transport_refusal` Unix-only. Mesh HBONE / sidecar
-        // mTLS / cross-cluster still cannot be tunnelled.
-        crate::proxy::backend_dispatch::direct_http_mesh_transport_refusal(Some(target))
-            .or_else(|| crate::proxy::backend_dispatch::h3_bridge_transport_refusal(Some(target)))
+        crate::proxy::backend_dispatch::direct_socket_transport_refusal(target)
     })
 }
 

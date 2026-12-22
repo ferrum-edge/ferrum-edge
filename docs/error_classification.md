@@ -102,6 +102,7 @@ pub enum StreamSetupKind {
     CircuitBreakerOpen,     // per-proxy passive-health circuit breaker is open (backend-side)
     BackendMaxConnectionsExceeded, // DestinationRule connectionPool.tcp.maxConnections cap hit at backend dial (backend-side)
     UnsupportedStreamPolicy, // configured stream policy this path cannot apply yet (backend-side)
+    TargetTransportRequired, // selected target needs HBONE, mesh mTLS, cross-cluster or Unix-socket dispatch (gateway-local)
     AuthorizationExpired,   // admitting credential expired during post-admission setup (client-side, health-neutral)
     ClientTrustWithdrawn,   // frontend client-cert trust withdrawn during setup (client-side, health-neutral)
     SniAdmissionRefused,    // opaque-TLS SNI listener refused before any backend dial (gateway-local)
@@ -160,6 +161,18 @@ no breaker or passive-health charge (issue #7185). Display wording is unchanged
 (`No matching L4 stream_match proxy on port …` / `Stream proxy … stream_match
 denied connection on port …`).
 
+A TCP, UDP or DTLS proxy has only a plain socket to dial with. When load
+balancing selects a target that requires HBONE, sidecar mTLS, cross-cluster or
+Unix-socket dispatch, the setup fails as
+`StreamSetupKind::TargetTransportRequired` before circuit-breaker admission, name
+resolution, and any backend socket. The mapping is the same as for the two
+refusals above: `DispatchPolicyRejected`, `gateway_policy`, `unknown` direction,
+no breaker or passive-health charge. The Display is `Backend target refused:
+{host}:{port} of upstream {id}: {transport} dispatch required for this backend
+target`. The typed kind decides the class here too, so the word `refused` never
+matches the substring fallback's `ConnectionRefused` token. See
+[Targets that need another transport](tcp_udp_proxy.md#targets-that-need-another-transport).
+
 When a first-bytes plugin inspected a prefix on a TLS-terminating TCP
 listener, a backend that accepts the dial and then fails the prefix write is
 typed as `StreamSetupKind::BackendFirstBytesForward`: `backend_error`,
@@ -182,7 +195,8 @@ probing the session map afterwards:
   connect-time execution-trigger decisions, and the `StreamConnectionContext`
   identity/auth/SNI/metadata. The backend target is the one selection actually
   chose (load balancer or mesh preselection), not the proxy's configured
-  default.
+  default. A target that was refused because of its transport is named in
+  `connection_error` only.
 - **The published session owns** everything after that insert, including an
   error the spawned setup task observes later — even if the session has already
   been removed by idle expiry, shutdown, or reload. A removed session does not

@@ -614,10 +614,11 @@ fn classify_stream_setup_kind(kind: crate::proxy::stream_error::StreamSetupKind)
         // keep the `"refused"` substring trap on the Display string. The
         // typed kind is the only signal that yields DispatchPolicyRejected.
         // The L4 `stream_match` refusal is the same decision on an
-        // `__l4_{port}` listener (issue #7185).
-        StreamSetupKind::SniAdmissionRefused | StreamSetupKind::L4RouteRefused => {
-            ErrorClass::DispatchPolicyRejected
-        }
+        // `__l4_{port}` listener (issue #7185). A target that requires a
+        // transport the proxy cannot provide is refused before any dial too.
+        StreamSetupKind::SniAdmissionRefused
+        | StreamSetupKind::L4RouteRefused
+        | StreamSetupKind::TargetTransportRequired => ErrorClass::DispatchPolicyRejected,
         // A failed inspected-prefix write after a successful dial. The typed
         // chain walk classifies its retained io source as post-wire first;
         // this is the post-wire catch-all for a source it cannot type.

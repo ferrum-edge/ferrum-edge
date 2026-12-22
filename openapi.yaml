@@ -17494,7 +17494,11 @@ components:
         mesh:
           type: [object, "null"]
           additionalProperties: false
-          description: Ferrum mesh service configuration. Required when provider is `mesh`.
+          description: >-
+            Ferrum mesh service configuration. Required when provider is `mesh`. For
+            HTTP-family proxies: a TCP, UDP or DTLS proxy cannot provide the mesh transport
+            that every target from this provider requires, so it refuses a connection or
+            session that selects one.
           required: [service_name]
           properties:
             service_name:
