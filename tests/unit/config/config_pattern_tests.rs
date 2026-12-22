@@ -215,6 +215,23 @@ fn namespace_budget_is_separate_per_namespace_and_ignores_small_resources() {
 }
 
 #[test]
+fn charging_a_route_reports_only_an_exhausted_namespace() {
+    // Field validation refuses these patterns with its own message. Charging
+    // them must not add a second error for the same mistake.
+    let mut budgets = NamespacePatternBudgets::default();
+    for refused_elsewhere in ["(invalid[regex", r"(?:[a-z]{1000}){1000}"] {
+        assert!(config_pattern::check(refused_elsewhere).is_err());
+        assert_eq!(budgets.charge_route("tenant-a", refused_elsewhere), Ok(()));
+    }
+
+    let count = heavy_patterns_over(MAX_NAMESPACE_PATTERN_COST) + 8;
+    let error = (0..count)
+        .find_map(|_| budgets.charge_route("tenant-a", HEAVY).err())
+        .expect("the namespace total must be bounded");
+    assert!(error.contains("in this namespace"), "{error}");
+}
+
+#[test]
 fn schema_patterns_are_charged_wherever_they_appear() {
     let build = |schema: Value| {
         config_pattern::build_schema_validator(jsonschema::options(), &schema).map(|_| ())

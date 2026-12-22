@@ -339,6 +339,16 @@ impl NamespacePatternBudgets {
         let result = work();
         scope.finish(result)
     }
+
+    /// Charge `namespace` for a route pattern that the route table compiles
+    /// later. Reports only an exhausted namespace: field validation refuses an
+    /// invalid or oversized pattern itself, and one mistake is one error.
+    pub fn charge_route(&mut self, namespace: &str, pattern: &str) -> Result<(), String> {
+        self.run(namespace, || {
+            let _ = charge_deferred(pattern);
+            Ok(())
+        })
+    }
 }
 
 // ---- Cost ----

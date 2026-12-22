@@ -57,7 +57,7 @@ use crate::admin::backup::{
     validate_backup_api_specs_resource_filter, validate_backup_resources_allowlist,
 };
 use crate::admin::jwt_auth::{AdminRole, JwtError, JwtManager};
-use crate::config::config_pattern::{self, NamespacePatternBudgets};
+use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     AtomicBatchGraph, BatchConfigWriteMode, DatabaseBackend, FullConfigLoadPurpose,
     LiveApplyTopologyPins, MTLS_DNS_ADMISSION_UNAVAILABLE_MESSAGE, NamespaceResourceCounts,
@@ -10523,9 +10523,7 @@ pub(crate) fn collect_plugin_config_admission_errors_with(
     let mut pattern_budgets = NamespacePatternBudgets::default();
     for route in routes {
         if let Some(pattern) = route.anchored_regex_listen_path()
-            && let Err(err) = pattern_budgets.run(&route.namespace, || {
-                config_pattern::charge_deferred(&pattern).map_err(|error| error.to_string())
-            })
+            && let Err(err) = pattern_budgets.charge_route(&route.namespace, &pattern)
         {
             validation_errors.push(format!("Proxy '{}': listen_path: {}", route.id, err));
         }

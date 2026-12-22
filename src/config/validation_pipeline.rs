@@ -1,5 +1,5 @@
 use crate::config::BackendEgressPolicy;
-use crate::config::config_pattern::{self, NamespacePatternBudgets};
+use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::types::{CountryMmdbValidationGeneration, GatewayConfig};
 use crate::startup::sanitize_startup_cause;
 use tracing::{error, warn};
@@ -364,9 +364,7 @@ pub(crate) fn collect_rejecting_runtime_config_errors_with_cluster_domain(
     // patterns, so both draw on one budget per namespace.
     let mut pattern_budgets = NamespacePatternBudgets::default();
     for (proxy, pattern) in config.regex_listen_paths() {
-        if let Err(error) = pattern_budgets.run(&proxy.namespace, || {
-            config_pattern::charge_deferred(&pattern).map_err(|error| error.to_string())
-        }) {
+        if let Err(error) = pattern_budgets.charge_route(&proxy.namespace, &pattern) {
             errors.push(format!("Proxy {:?}: listen_path: {error}", proxy.id));
         }
     }
