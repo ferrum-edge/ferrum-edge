@@ -38,8 +38,9 @@ use super::{
 // writer; status owned by other controllers must not influence translation or
 // session-persistence projection.
 use super::backend_tls_policy::MAX_POLICY_ANCESTORS;
+use super::route_resource_admission::admit_route_resources;
 use crate::config::db_backend::NamespacedResourceId;
-use crate::config::types::{HashOnCookieConfig, PluginConfig, Proxy};
+use crate::config::types::{HashOnCookieConfig, PluginConfig, Proxy, Upstream};
 
 // Gateway API GAMMA: HTTPRoute / GRPCRoute with `Service` parentRefs (issue
 // #7538). A child module so it reuses this translator's private rule, filter
@@ -386,7 +387,14 @@ pub(super) fn translate(
                     return Ok(true);
                 }
             }
+            let upstreams_before = acc.config.upstreams.len();
             let (proxies, plugins) = http_route_resources(object, acc)?;
+            admit_route_resources(
+                acc,
+                object,
+                &plugins,
+                upstreams_since(acc, upstreams_before),
+            )?;
             upsert_http_route_resources(acc, object, proxies, plugins, &object.kind);
             Ok(true)
         }
@@ -7357,16 +7365,14 @@ pub(crate) fn parse_gateway_api_duration_ms(value: &str) -> Option<u64> {
 /// punch a hole in the proxy boundary; the route is refused rather than
 /// silently dropping that one entry.
 ///
-/// Request-side `set` / `add` refuse the gateway-owned `x-consumer-*` consumer
-/// assertion namespace ([`crate::proxy::headers::is_consumer_assertion_header`],
-/// which also treats `_` as `-`). `mesh_route_dispatch` refuses the same
-/// destination when it is constructed, so admitting it here would emit a
-/// plugin config that fails the whole plugin-cache build instead of refusing
-/// this one route. `remove` stays allowed: the client value is already gone.
-/// The router's `x-path-param-*` route-capture namespace
-/// ([`crate::proxy::headers::is_path_param_assertion_header`], same folding)
-/// is refused for the same reason: `mesh_route_dispatch` refuses it at
-/// construction too.
+/// Request-side entries refuse the header names the gateway owns, with `_`
+/// treated as `-`: `set` / `add` of the `x-consumer-*` consumer assertion
+/// namespace and of the router's `x-path-param-*` route-capture namespace, and
+/// `set` / `add` / `remove` of the `x-ferrum-hops` hop count. The generated
+/// `mesh_route_dispatch` plugin refuses the same names when it is constructed,
+/// so both use one classification (see
+/// [`ensure_not_gateway_owned_request_header`]). `remove` of an assertion name
+/// stays allowed: the client value is already gone.
 ///
 /// Response-side `set` / `add` / `remove` also refuse the gRPC terminal status
 /// fields ([`GRPC_TERMINAL_STATUS_FIELDS`]). In a Trailers-Only response —
@@ -7424,24 +7430,15 @@ fn ensure_header_modifier_filter(
                     ),
                 ));
             }
-            if !response_side && crate::proxy::headers::is_consumer_assertion_header(name) {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{where_}.name {UNSUPPORTED_SHAPE_MARKER}: the `x-consumer-*` request-header namespace is gateway-owned consumer assertion metadata and cannot be set by a route filter"
-                    ),
-                ));
-            }
-            if !response_side && crate::proxy::headers::is_path_param_assertion_header(name) {
-                return Err(invalid_resource(
-                    object,
-                    format!(
-                        "{where_}.name {UNSUPPORTED_SHAPE_MARKER}: the `x-path-param-*` request-header namespace carries the router's path captures and cannot be set by a route filter"
-                    ),
-                ));
-            }
             if response_side {
                 ensure_not_grpc_terminal_status_field(object, &format!("{where_}.name"), name)?;
+            } else {
+                ensure_not_gateway_owned_request_header(
+                    object,
+                    &format!("{where_}.name"),
+                    name,
+                    false,
+                )?;
             }
         }
     }
@@ -7465,9 +7462,45 @@ fn ensure_header_modifier_filter(
         ensure_valid_header_name(object, &where_, name)?;
         if response_side {
             ensure_not_grpc_terminal_status_field(object, &where_, name)?;
+        } else {
+            ensure_not_gateway_owned_request_header(object, &where_, name, true)?;
         }
     }
     Ok(())
+}
+
+/// Refuse a request-side header filter entry that names a header the gateway
+/// owns. The classification is the generated `mesh_route_dispatch` plugin's
+/// own ([`gateway_owned_request_transform_header`]), so the two cannot
+/// disagree about which names a route may use.
+///
+/// [`gateway_owned_request_transform_header`]: crate::plugins::mesh_route_dispatch::gateway_owned_request_transform_header
+fn ensure_not_gateway_owned_request_header(
+    object: &K8sObject,
+    where_: &str,
+    name: &str,
+    removes: bool,
+) -> Result<(), K8sTranslateError> {
+    use crate::plugins::mesh_route_dispatch::{
+        GatewayOwnedRequestHeader, gateway_owned_request_transform_header,
+    };
+
+    let reason = match gateway_owned_request_transform_header(name, removes) {
+        None => return Ok(()),
+        Some(GatewayOwnedRequestHeader::ProxyHops) => {
+            "the `x-ferrum-hops` request header is the gateway-owned proxy hop count and cannot be set or removed by a route filter"
+        }
+        Some(GatewayOwnedRequestHeader::ConsumerAssertion) => {
+            "the `x-consumer-*` request-header namespace is gateway-owned consumer assertion metadata and cannot be set by a route filter"
+        }
+        Some(GatewayOwnedRequestHeader::PathParameter) => {
+            "the `x-path-param-*` request-header namespace carries the router's path captures and cannot be set by a route filter"
+        }
+    };
+    Err(invalid_resource(
+        object,
+        format!("{where_} {UNSUPPORTED_SHAPE_MARKER}: {reason}"),
+    ))
 }
 
 /// gRPC terminal status fields a response-side route filter may not touch.
@@ -7737,13 +7770,14 @@ fn ensure_path_modifier(
     Ok(())
 }
 
-/// Reject a rewrite or redirect replacement Ferrum cannot emit verbatim. For
-/// `URLRewrite` the dispatch plugin applies the same absolute/canonical/CRLF
-/// rules at construction, so catching them here turns a plugin-build failure
-/// into a route-scoped `Accepted=False` with a field-specific message. For
-/// `RequestRedirect` this is the only gate: a relative or dot-segment
-/// replacement would otherwise compose a corrupted `Location` (or a `400` on
-/// every matching request).
+/// Reject a rewrite or redirect replacement Ferrum cannot emit verbatim.
+///
+/// The checks are the generated `mesh_route_dispatch` plugin's own operand
+/// checks, so catching a bad value here turns a plugin-build failure into a
+/// route-scoped `Accepted=False` with a field-specific message. Both filters
+/// need an absolute, canonical path without a query or fragment. A
+/// `RequestRedirect` replacement also becomes the `Location` header value, so
+/// it may carry printable ASCII only.
 fn ensure_rewrite_replacement_path(
     object: &K8sObject,
     location: &str,
@@ -7751,22 +7785,21 @@ fn ensure_rewrite_replacement_path(
     field: &str,
     replacement: &str,
 ) -> Result<(), K8sTranslateError> {
-    let payload = modifier.payload();
-    if !replacement.starts_with('/')
-        || replacement.contains(['?', '#'])
-        || replacement.contains(['\r', '\n'])
-    {
+    use crate::plugins::mesh_route_dispatch::{
+        redirect_uri_operand_error, rewrite_uri_operand_error,
+    };
+
+    let reason = rewrite_uri_operand_error(replacement).or_else(|| match modifier {
+        PathModifierFilter::UrlRewrite => None,
+        PathModifierFilter::RequestRedirect => {
+            redirect_uri_operand_error(replacement, field == "replacePrefixMatch")
+        }
+    });
+    if let Some(reason) = reason {
+        let payload = modifier.payload();
         return Err(invalid_resource(
             object,
-            format!(
-                "{location}.{payload}.path.{field} must be an absolute path without a query or fragment"
-            ),
-        ));
-    }
-    if let Some(reason) = crate::policy_path::non_canonical_policy_path_reason(replacement) {
-        return Err(invalid_resource(
-            object,
-            format!("{location}.{payload}.path.{field} is not canonical: {reason}"),
+            format!("{location}.{payload}.path.{field} {reason}"),
         ));
     }
     Ok(())
@@ -9953,6 +9986,7 @@ fn l4_route_proxies(
     } else {
         route_materialization_namespaces(object, acc)
     };
+    let upstreams_before = acc.config.upstreams.len();
     let mut proxies = Vec::new();
     for config_namespace in &config_namespaces {
         if !scheme.is_udp()
@@ -9973,7 +10007,13 @@ fn l4_route_proxies(
             namespace_suffix.as_deref(),
         )?);
     }
+    admit_route_resources(acc, object, &[], upstreams_since(acc, upstreams_before))?;
     Ok(proxies)
+}
+
+/// The upstreams added to the translation since it held `count` of them.
+fn upstreams_since(acc: &K8sAccumulator, count: usize) -> &[Upstream] {
+    acc.config.upstreams.get(count..).unwrap_or_default()
 }
 
 fn l4_route_proxies_for_namespace(

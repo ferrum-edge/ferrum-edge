@@ -1765,6 +1765,38 @@ plane logs an error starting with `Kubernetes configuration rejected` that
 names the failed check. Fix that resource; the next reconcile publishes the
 namespace and clears the condition.
 
+### Kubernetes routes with values the data plane refuses are refused one by one
+
+**What changed.** The controller accepted some route values that the plugin
+configuration generated from them does not, which stopped configuration updates
+for the whole namespace. It now refuses the route itself. Newly refused:
+
+- `RequestRedirect` replacement paths with whitespace, control characters or
+  characters outside ASCII (`Accepted=False`, reason `Invalid`).
+- `RequestHeaderModifier` entries that set, add or remove `X-Ferrum-Hops`
+  (`Accepted=False`, reason `UnsupportedValue`), and the same operations in a
+  VirtualService's `headers.request` (`FerrumAccepted=False`, reason
+  `Invalid`).
+- VirtualService `rewrite.uri` values that are not an absolute, canonical path,
+  and `redirect.scheme` values other than `http` and `https`.
+- A VirtualService whose credentialed `corsPolicy` has an origin regex that
+  does not pin a host.
+- Any other route that generates a configuration a data plane cannot load.
+
+If a generated configuration still fails when it is published, only the route
+proxy it belongs to answers `500`. Its routes report `Programmed=False`, or
+`FerrumAccepted=False` on a VirtualService, with reason
+`RouteConfigurationRefused`.
+
+**Who is affected.** Clusters with such a route. It did not work before: its
+namespace kept serving its last accepted configuration, or nothing after a
+control plane restart.
+
+**How to check.** Look for `Accepted=False` or `FerrumAccepted=False` on routes
+after the upgrade. The message names the field or quotes the failed check.
+
+**How to fix.** Correct the value the message names.
+
 ## Upgrading to 1.1.1
 
 1.1.1 is a patch release on the 1.1 line. The frozen `V001` core database

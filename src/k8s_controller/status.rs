@@ -40,6 +40,7 @@ use crate::k8s_controller::status_budget::{
 use crate::k8s_controller::status_plan::{
     StatusPlanBudget, fair_work_window_iter, select_fair_work_window,
 };
+use crate::modes::mesh::config::is_gamma_http_route_proxy_id;
 use crate::udp_amplification::{
     UDP_AMPLIFICATION_POLICY_KIND, UDP_AMPLIFICATION_POLICY_PLURAL,
     UDP_AMPLIFICATION_POLICY_VERSION,
@@ -482,6 +483,12 @@ pub struct StatusTranslationReuse {
     /// Kubernetes configuration there, so status must not report the current
     /// one as programmed.
     pub held_namespaces: BTreeSet<String>,
+    /// Routes behind the route proxies the publication gate took out of
+    /// service, with the namespace of each such proxy.
+    refused_routes: HashMap<K8sResourceKey, BTreeSet<String>>,
+    /// The same for routes attached to a mesh Service (GAMMA), whose proxy
+    /// serves in the route's own namespace.
+    refused_service_routes: HashSet<K8sResourceKey>,
 }
 
 impl StatusTranslationReuse {
@@ -493,6 +500,8 @@ impl StatusTranslationReuse {
             translation: Arc::new(translation),
             errors: Arc::new(errors),
             held_namespaces: BTreeSet::new(),
+            refused_routes: HashMap::new(),
+            refused_service_routes: HashSet::new(),
         }
     }
 
@@ -500,6 +509,37 @@ impl StatusTranslationReuse {
     pub fn with_held_namespaces(mut self, held_namespaces: BTreeSet<String>) -> Self {
         self.held_namespaces = held_namespaces;
         self
+    }
+
+    /// Record the route proxies, by `(namespace, id)`, whose requests the
+    /// published configuration answers with a 500.
+    pub fn with_refused_route_proxies(mut self, proxies: &BTreeSet<(String, String)>) -> Self {
+        for proxy in proxies {
+            let owners = self.translation.route_proxy_owners.get(proxy);
+            for route in owners.into_iter().flatten().cloned() {
+                if is_gamma_http_route_proxy_id(&proxy.1) {
+                    self.refused_service_routes.insert(route);
+                } else {
+                    self.refused_routes
+                        .entry(route)
+                        .or_default()
+                        .insert(proxy.0.clone());
+                }
+            }
+        }
+        self
+    }
+
+    /// Whether the published configuration refuses requests of `route` in
+    /// `namespace`, or in any namespace when it is `None`.
+    pub(crate) fn refuses_route_requests(
+        &self,
+        route: &K8sResourceKey,
+        namespace: Option<&str>,
+    ) -> bool {
+        self.refused_routes
+            .get(route)
+            .is_some_and(|namespaces| namespace.is_none_or(|name| namespaces.contains(name)))
     }
 
     /// Look up the primary translate outcome for a live object.
@@ -544,6 +584,18 @@ pub(crate) fn namespace_held_detail(namespace: &str) -> String {
          controller refused to publish the current one, and its log names the failed check"
     )
 }
+
+/// Condition reason for a route whose generated configuration the publication
+/// gate took out of service on its own.
+pub(crate) const ROUTE_CONFIGURATION_REFUSED_REASON: &str = "RouteConfigurationRefused";
+
+/// Why requests of a route are refused although it was translated. Like
+/// [`namespace_held_detail`], it leaves the failed check to the log: the
+/// configuration can combine rules of several routes.
+pub(crate) const ROUTE_CONFIGURATION_REFUSED_DETAIL: &str = "requests for at least one of \
+     its hosts and paths are answered with 500, because the configuration generated for them, \
+     from this route and any other route that shares them, failed a data-plane check; the \
+     controller log names the check";
 
 /// Whether data planes serve what a Gateway or ListenerSet currently declares,
 /// and the `Programmed=False` reason when they do not.
@@ -1100,7 +1152,7 @@ pub fn plan_gateway_api_status_updates_budgeted(
                 indexes: &indexes,
                 status_context: &status_context,
                 translation_result,
-                held_namespaces: &reuse.held_namespaces,
+                reuse,
                 route_conflicts: &object_conflicts,
                 route_keys: &route_keys,
                 managed_parent_refs: &managed_parent_refs,
@@ -1146,7 +1198,7 @@ struct DesiredStatusForObject<'a> {
     indexes: &'a GatewayApiStatusIndexes<'a>,
     status_context: &'a GatewayApiStatusContext,
     translation_result: Result<&'a K8sTranslation, &'a K8sTranslateError>,
-    held_namespaces: &'a BTreeSet<String>,
+    reuse: &'a StatusTranslationReuse,
     route_conflicts: &'a [&'a GatewayApiRouteConflict],
     route_keys: &'a [GatewayApiRouteConflictKey],
     managed_parent_refs: &'a [&'a Value],
@@ -1164,13 +1216,13 @@ fn desired_status_for_object(object: &K8sObject, ctx: &DesiredStatusForObject<'_
             ctx.indexes,
             ctx.translation_result,
             ctx.status_context,
-            ctx.held_namespaces,
+            &ctx.reuse.held_namespaces,
         ),
         "HTTPRoute" | "GRPCRoute" | "TCPRoute" | "TLSRoute" | "UDPRoute" => route_status(
             object,
             ctx.indexes,
             ctx.translation_result,
-            ctx.held_namespaces,
+            ctx.reuse,
             ctx.managed_parent_refs,
             ctx.route_conflicts,
             ctx.route_keys,
@@ -1190,7 +1242,7 @@ fn desired_status_for_object(object: &K8sObject, ctx: &DesiredStatusForObject<'_
             ctx.indexes,
             ctx.translation_result,
             ctx.status_context,
-            ctx.held_namespaces,
+            &ctx.reuse.held_namespaces,
         ),
         _ => Value::Object(Default::default()),
     }
@@ -2820,11 +2872,12 @@ fn route_status(
     object: &K8sObject,
     indexes: &GatewayApiStatusIndexes<'_>,
     result: Result<&crate::config_sources::k8s::K8sTranslation, &K8sTranslateError>,
-    held_namespaces: &BTreeSet<String>,
+    reuse: &StatusTranslationReuse,
     managed_parent_refs: &[&Value],
     route_conflicts: &[&GatewayApiRouteConflict],
     route_keys: &[GatewayApiRouteConflictKey],
 ) -> Value {
+    let route_key = K8sResourceKey::from_object(object);
     // The translator records this typed route -> parentRef relationship at
     // the point where it emits HTTP, gRPC, TCP, or TLS proxies. Keep that
     // forward mapping authoritative here: proxy IDs are operational names,
@@ -3078,16 +3131,29 @@ fn route_status(
         // now. `Accepted` stays: the route itself is valid and attached, and
         // consumers such as DNS controllers withdraw a route that loses it
         // while its last accepted form still serves.
-        let held_detail = materialized_for_parent
+        // The same goes for a claim it took out of service on its own.
+        let withheld = materialized_for_parent
             .then(|| route_parent_serving_namespace(object, parent_ref, indexes))
-            .filter(|namespace| held_namespaces.contains(*namespace))
-            .map(namespace_held_detail);
-        let held_accepted_message = held_detail
+            .and_then(|namespace| {
+                if reuse.held_namespaces.contains(namespace) {
+                    Some((NAMESPACE_HELD_REASON, namespace_held_detail(namespace)))
+                } else {
+                    reuse
+                        .refuses_route_requests(&route_key, Some(namespace))
+                        .then(|| {
+                            (
+                                ROUTE_CONFIGURATION_REFUSED_REASON,
+                                ROUTE_CONFIGURATION_REFUSED_DETAIL.to_string(),
+                            )
+                        })
+                }
+            });
+        let withheld_accepted_message = withheld
             .as_ref()
-            .map(|detail| format!("Ferrum accepted this route, but {detail}"));
-        let held_programmed_message = held_detail
+            .map(|(_, detail)| format!("Ferrum accepted this route, but {detail}"));
+        let withheld_programmed_message = withheld
             .as_ref()
-            .map(|detail| format!("Ferrum did not program this route: {detail}"));
+            .map(|(_, detail)| format!("Ferrum did not program this route: {detail}"));
         let accepted_message = if conflict_rejects_acceptance {
             conflict_message.as_deref().unwrap_or(&message)
         } else if not_allowed_by_listener {
@@ -3099,13 +3165,13 @@ fn route_status(
         } else if udp_fully_shadowed {
             "Ferrum accepted this route attachment"
         } else {
-            held_accepted_message.as_deref().unwrap_or(&message)
+            withheld_accepted_message.as_deref().unwrap_or(&message)
         };
-        let programmed_for_parent = materialized_for_parent && held_detail.is_none();
+        let programmed_for_parent = materialized_for_parent && withheld.is_none();
         let programmed_reason = if programmed_for_parent {
             "Programmed"
-        } else if held_detail.is_some() {
-            NAMESPACE_HELD_REASON
+        } else if let Some((reason, _)) = withheld.as_ref() {
+            *reason
         } else if parent_programming_conflicted {
             "Conflicted"
         } else if not_allowed_by_listener {
@@ -3125,7 +3191,7 @@ fn route_status(
         };
         let programmed_message = if programmed_for_parent {
             "Ferrum programmed this route"
-        } else if let Some(message) = held_programmed_message.as_deref() {
+        } else if let Some(message) = withheld_programmed_message.as_deref() {
             message
         } else if parent_programming_conflicted {
             conflict_message.as_deref().unwrap_or(&message)
@@ -3188,9 +3254,8 @@ fn route_status(
             ),
         ];
         if object.kind == "UDPRoute" {
-            let route_key = K8sResourceKey::from_object(object);
             let posture = match result {
-                Ok(translation) if held_detail.is_none() => lookup_route_posture(
+                Ok(translation) if withheld.is_none() => lookup_route_posture(
                     &translation.udp_amplification_route_postures,
                     &route_key,
                     &parent_ref_key,
@@ -3244,12 +3309,7 @@ fn route_status(
             .filter(|parent_ref| parent_ref_is_service(parent_ref))
         {
             parents.push(gamma_service_parent_status(
-                object,
-                parent_ref,
-                result,
-                held_namespaces,
-                &verdict,
-                indexes,
+                object, parent_ref, result, reuse, &verdict, indexes,
             ));
         }
     }
@@ -3915,7 +3975,7 @@ fn gamma_service_parent_status(
     object: &K8sObject,
     parent_ref: &Value,
     result: Result<&K8sTranslation, &K8sTranslateError>,
-    held_namespaces: &BTreeSet<String>,
+    reuse: &StatusTranslationReuse,
     verdict: &GammaRouteVerdict<'_>,
     indexes: &GatewayApiStatusIndexes<'_>,
 ) -> Value {
@@ -4091,20 +4151,33 @@ fn gamma_service_parent_status(
         },
     };
     // GAMMA routes serve in the route's own namespace. See `route_status` for
-    // why a held namespace leaves `Accepted` alone.
-    let (programmed, programmed_reason, programmed_message) =
-        if programmed && held_namespaces.contains(&object.metadata.namespace) {
-            (
-                false,
-                NAMESPACE_HELD_REASON.to_string(),
-                format!(
-                    "Ferrum did not program this route: {}",
-                    namespace_held_detail(&object.metadata.namespace)
-                ),
-            )
-        } else {
-            (programmed, programmed_reason, programmed_message)
-        };
+    // why what the publication gate withheld leaves `Accepted` alone.
+    let withheld = if !programmed {
+        None
+    } else if reuse.held_namespaces.contains(&object.metadata.namespace) {
+        Some((
+            NAMESPACE_HELD_REASON,
+            namespace_held_detail(&object.metadata.namespace),
+        ))
+    } else {
+        reuse
+            .refused_service_routes
+            .contains(&K8sResourceKey::from_object(object))
+            .then(|| {
+                (
+                    ROUTE_CONFIGURATION_REFUSED_REASON,
+                    ROUTE_CONFIGURATION_REFUSED_DETAIL.to_string(),
+                )
+            })
+    };
+    let (programmed, programmed_reason, programmed_message) = match withheld {
+        Some((reason, detail)) => (
+            false,
+            reason.to_string(),
+            format!("Ferrum did not program this route: {detail}"),
+        ),
+        None => (programmed, programmed_reason, programmed_message),
+    };
     let resolved_refs_message = if resolved_refs {
         "All backendRefs accepted by Ferrum".to_string()
     } else if result.is_ok() {

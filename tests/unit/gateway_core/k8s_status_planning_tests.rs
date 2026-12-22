@@ -733,11 +733,8 @@ fn planners_report_the_published_refusals_without_translating_again() {
             )
         })
         .collect();
-    let reuse = StatusTranslationReuse {
-        translation: Arc::clone(&clean.translation),
-        errors: Arc::new(refusals),
-        held_namespaces: Default::default(),
-    };
+    let mut reuse = clean.clone();
+    reuse.errors = Arc::new(refusals);
 
     let routes = plan_gateway_api_status_updates_budgeted(
         &objects,

@@ -147,6 +147,7 @@ mod k8s_discovery_auth_docs_tests;
 mod k8s_discovery_cluster_ca_tests;
 mod k8s_gamma_route_translation_tests;
 mod k8s_gateway_status_ssa_cas_tests;
+mod k8s_generated_plugin_admission_tests;
 mod k8s_headless_service_dns_fallback_tests;
 mod k8s_held_namespace_status_tests;
 mod k8s_http_route_redirect_filters_tests;
