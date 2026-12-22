@@ -1735,6 +1735,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Node-agent: the hostNetwork enrollment-skip `WARN` is logged once per pod.** It repeated on every watch event and every relist, and fired for hostNetwork system pods that never opted in. It is now a single `WARN` per opted-in pod (`ferrum.io/mesh` / `ferrum.io/inject`) until the pod is deleted; repeats and pods that never opted in log at `debug!`. (#7818)
 
+- **TLSRoutes that different data planes serve no longer compete for one SNI
+  hostname.** Gateway API `TLSRoute` conflicts were decided per listen port
+  over the whole cluster, so two Gateways in different namespaces that used the
+  same port and hostname left only one of the two routes programmed, although
+  each namespace has its own data plane. Conflicts are now decided per listen
+  port of a serving namespace. Routes that one data plane serves, through a
+  Gateway or a ListenerSet of another namespace, are still arbitrated: the more
+  specific listener hostname wins, then the older route.
+
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
   `ServiceMonitor` in `metrics-servicemonitor.yaml` followed a right-trimmed
