@@ -186,7 +186,7 @@ thread_local! {
 /// reconstructs namespace / upstream / subset strings. The effective
 /// DestinationRule policy port is appended at acquire time (multi-port
 /// upstreams select it per target).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BackendPendingScopeBase {
     /// Length-prefixed identity prefix ending with `|` so a port can be
     /// appended without delimiter ambiguity.

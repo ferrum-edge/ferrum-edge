@@ -275,12 +275,12 @@ fn compile_cidr_list(entries: &[String], field: &str) -> Result<CidrSet, String>
 }
 
 /// Hot-path matcher compiled at config load / normalize time.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CompiledStreamMatch {
     arms: Vec<CompiledStreamMatchArm>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CompiledStreamMatchArm {
     source_labels: BTreeMap<String, String>,
     source_namespace: Option<String>,

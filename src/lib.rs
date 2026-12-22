@@ -2805,6 +2805,22 @@ pub mod _test_support {
         crate::proxy::plugin_rebuild_targets_for_incremental_stage(current, candidate, &delta)
     }
 
+    /// Timestamp-neutral route-table change detection for HTTP-family proxies.
+    pub fn projected_route_proxy_content_changed_for_test(
+        old: &crate::config::types::GatewayConfig,
+        new: &crate::config::types::GatewayConfig,
+    ) -> bool {
+        crate::proxy::ProxyState::projected_route_proxy_content_changed(old, new)
+    }
+
+    /// Timestamp-neutral load-balancer change detection for upstreams.
+    pub fn projected_dr_dispatch_changed_upstreams_for_test(
+        old: &crate::config::types::GatewayConfig,
+        new: &crate::config::types::GatewayConfig,
+    ) -> Vec<crate::config::types::Upstream> {
+        crate::proxy::ProxyState::projected_dr_dispatch_changed_upstreams(old, new)
+    }
+
     /// Whether the published plugin cache still holds a proxy plugin list for
     /// `(namespace, id)`.
     pub fn plugin_cache_contains_proxy_for_test(

@@ -23,12 +23,12 @@
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
 /// A parsed set of CIDRs / bare IPs for efficient membership testing.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CidrSet {
     entries: Vec<CidrEntry>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 struct CidrEntry {
     network: IpAddr,
     prefix_len: u8,

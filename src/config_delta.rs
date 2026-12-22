@@ -283,11 +283,20 @@ trait HasNamespacedIdAndTimestamp {
 /// A serialization failure counts as changed: a reload must never silently
 /// retain revoked credentials or superseded policy because the comparison
 /// itself could not be made.
+///
+/// Serializing both rows is what made an apply scale with the whole
+/// configuration, so equal rows return first. Only the "equal" answer is used:
+/// these types derive `PartialEq` over every field, so `==` implies the same
+/// serialized value. Rows that differ, even only in timestamps or
+/// `#[serde(skip)]` state, still go through the serialized comparison.
 fn timestamp_neutral_content_changed<T, F>(old: &T, new: &T, neutralize_timestamps: F) -> bool
 where
-    T: Clone + serde::Serialize,
+    T: Clone + PartialEq + serde::Serialize,
     F: Fn(&mut T),
 {
+    if old == new {
+        return false;
+    }
     let mut old_normalized = old.clone();
     let mut new_normalized = new.clone();
     neutralize_timestamps(&mut old_normalized);

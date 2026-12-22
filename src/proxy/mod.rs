@@ -14880,7 +14880,7 @@ impl ProxyState {
     /// while the route table's stored `Arc<Proxy>` needs to carry new dispatch
     /// policy. Callers must consult this helper from both the non-empty delta
     /// path and the empty-delta publish path (#3243).
-    fn projected_route_proxy_content_changed(
+    pub(crate) fn projected_route_proxy_content_changed(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> bool {
@@ -14959,11 +14959,16 @@ impl ProxyState {
     /// upstream index current. Compare normalized serialized content plus every
     /// skipped field consumed by dispatch, then rebuild only those upstreams so
     /// unrelated RR/WRR/latency state survives a DR-only reload.
-    fn projected_dr_dispatch_changed_upstreams(
+    pub(crate) fn projected_dr_dispatch_changed_upstreams(
         old_config: &GatewayConfig,
         new_config: &GatewayConfig,
     ) -> Vec<Upstream> {
         fn content_eq(a: &Upstream, b: &Upstream) -> bool {
+            // Same shortcut as `proxy_content_eq`.
+            if a == b {
+                return true;
+            }
+
             // Authored target tags (mesh.mtls / mesh.hbone / SPIFFE pins / …) are
             // ordinary serialized fields, but compare them explicitly here so a
             // same-timestamp tag-only rewrite cannot depend solely on HashMap
@@ -15177,7 +15182,14 @@ impl ProxyState {
     /// fields are skipped by serde and therefore compared explicitly for every
     /// value that can alter dispatch, including LB fields used to decide whether
     /// stream-family mesh relays enter a per-port selection lane.
+    ///
+    /// Equality over every field implies equality here, so it answers for the
+    /// unchanged rows of a large configuration without serializing them.
     fn proxy_content_eq(a: &Proxy, b: &Proxy) -> bool {
+        if a == b {
+            return true;
+        }
+
         if a.resolved_tls != b.resolved_tls {
             return false;
         }
