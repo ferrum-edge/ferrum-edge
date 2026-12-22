@@ -1758,6 +1758,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `mesh_authz.deny_policy=hbone_unauthenticated_peer`, and the answer no longer
   tells an unauthenticated peer whether the destination carries policy.
 
+- **AI response plugins read the results of tools a Responses API provider
+  runs.** `ai_semantic_firewall` and `ai_response_guard` now read the `output` and
+  `error` of an MCP or shell call, the `outputs` of a code interpreter call and
+  the `results` of a file search, and the `action`, `operation` or `queries` such
+  a call is run with, in a buffered response and in a stream. In a stream, the
+  firewall also evaluates a finished copy of a text that differs from its
+  fragments, and no longer sends a copy that repeats them to the embedding
+  provider. The new extraction path is `$.output[*].output`. See the
+  [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-hosted-tool-results-of-the-responses-api).
+
 - **Security: a response-header timeout on a request whose upload the client
   has not finished is no longer charged to the backend.** When
   `backend_read_timeout_ms` expires before response headers while the backend

@@ -101,6 +101,7 @@ mod unit {
         mod response_size_limiting_tests;
         mod response_stream_chain_tests;
         mod response_transformer_tests;
+        mod responses_finished_tests;
         mod route_header_finalization_tests;
         mod security_headers_tests;
         mod serverless_function_tests;

@@ -11,6 +11,7 @@ use crate::fips::approved::Sha256;
 use async_trait::async_trait;
 use bytes::Bytes;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
@@ -19,10 +20,10 @@ use tokio::sync::OnceCell;
 use url::{Host, Url};
 
 use super::utils::ai_response_shapes::{
-    JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, RESPONSES_TOOL_INPUT_MEMBERS,
-    RecordTextAssembler, cohere_v1_event_type, is_json_records_media_type,
-    is_model_response_document, looks_like_json, parse_json_records, stream_frame_array,
-    strip_json_bom, visit_message_side_texts,
+    JsonRecords, MESSAGE_TOOL_PLAN, MessageSideText, OutputItemField, RecordTextAssembler,
+    cohere_v1_event_type, is_json_records_media_type, is_model_response_document,
+    is_responses_event, looks_like_json, parse_json_records, stream_frame_array, strip_json_bom,
+    visit_message_side_texts, visit_output_item_fields,
 };
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
@@ -30,6 +31,7 @@ use super::utils::body_transform::{
 use super::utils::json_sniff;
 use super::utils::plugin_secret_env::{resolve_plugin_secret_env, validate_plugin_secret_env_name};
 use super::utils::response_body::read_response_body_bounded;
+use super::utils::responses_finished::{KnownTexts, visit_finished_texts};
 use super::utils::socket_host::is_loopback_ip_literal_endpoint;
 use super::utils::sse::{
     SseEventName, SseForwardedPrefix, SseReassembler, SseText, SseTextKind, UTF8_BOM,
@@ -135,6 +137,8 @@ pub(crate) const DEFAULT_RESPONSE_JSON_PATHS: &[&str] = &[
     "$.output[*].summary[*].text",
     "$.output[*].name",
     "$.output[*].arguments",
+    // What a tool the provider ran returned to the client beside the answer.
+    "$.output[*].output",
     // Google Gemini / Vertex `generateContent` — a buffered response, and the
     // document a streamed `streamGenerateContent?alt=sse` response is
     // reassembled into by `SseReassembler`.
@@ -4273,6 +4277,8 @@ fn extract_response_segments_from_json(
 ///    non-incremental paths; streamed `choices[].text` and `delta.*` paths are
 ///    excluded here because pass (1) already covers them and per-frame extraction
 ///    would re-introduce the per-fragment segments reassembly exists to avoid.
+///    The finished copies of a Responses API stream are read here too, see
+///    [`extract_sse_frame_segments`].
 ///
 /// Only fragments whose canonical JSON path is enabled in `response_json_paths`
 /// are kept, preserving operator extraction overrides.
@@ -4303,11 +4309,8 @@ fn reassemble_sse_response_segments(
     let fully_inspectable = parsed.fully_parsed
         && !reassembler.provider_stream_uninspectable()
         && !parsed.frames.iter().any(frame_has_no_stream_model);
-    let mut segments: Vec<TextSegment> = reassembler
-        .into_texts()
-        .into_iter()
-        .filter_map(|text| sse_text_to_segment(text, extraction))
-        .collect();
+    // Read before `into_texts` consumes the reassembler, reported after its texts.
+    let mut frame_segments = Vec::new();
 
     let non_delta_paths: Vec<String> = extraction
         .response_json_paths
@@ -4320,17 +4323,74 @@ fn reassemble_sse_response_segments(
             request_json_paths: Vec::new(),
             response_json_paths: non_delta_paths,
         };
-        for (index, frame) in parsed.frames.iter().enumerate() {
-            extract_response_segments_from_json(
-                frame,
-                &non_delta_extraction,
-                Some(format!("sse[{index}]")),
-                &mut segments,
-            );
-        }
+        extract_sse_frame_segments(
+            parsed.frames.iter(),
+            reassembler.known_texts(),
+            &non_delta_extraction,
+            &mut frame_segments,
+        );
     }
+    let mut segments: Vec<TextSegment> = reassembler
+        .into_texts()
+        .into_iter()
+        .filter_map(|text| sse_text_to_segment(text, extraction))
+        .collect();
+    segments.append(&mut frame_segments);
 
     (dedupe_segments(segments), fully_inspectable)
+}
+
+/// Push what the events of a stream carry whole, beside the fragments that
+/// [`SseReassembler`] joins: the non-incremental response paths of each frame,
+/// and the finished output of a Responses API stream.
+///
+/// A finished text that repeats a `known` one, or an earlier one in `frames`,
+/// is left out. One that says something else is a text of its own, so a client
+/// that keeps the finished copy gets nothing that was not evaluated, and a tool
+/// result, which has no fragments, is read once.
+fn extract_sse_frame_segments<'a>(
+    frames: impl Iterator<Item = &'a Value>,
+    known: &KnownTexts,
+    extraction: &ExtractionConfig,
+    segments: &mut Vec<TextSegment>,
+) {
+    // `$.text` is the root text of a Cohere v1 answer. The root text of a
+    // Responses API event is a finished text, read as one when its own path is
+    // configured.
+    let reads_responses_text = extraction
+        .response_json_paths
+        .iter()
+        .any(|path| path == "$.output[*].content[*].text" || path == "$.output_text");
+    let mut seen: HashSet<(SseTextKind, Cow<'a, str>)> = HashSet::new();
+    for (index, frame) in frames.enumerate() {
+        let prefix = format!("sse[{index}]");
+        let finished_root_text = reads_responses_text && is_responses_event(frame);
+        for path in &extraction.response_json_paths {
+            if finished_root_text && path == "$.text" {
+                continue;
+            }
+            extract_known_path(
+                frame,
+                Direction::Response,
+                path,
+                Some(prefix.as_str()),
+                segments,
+            );
+        }
+        visit_finished_texts(frame, &mut |finished| {
+            if known.contains(finished.kind, &finished.text)
+                || !seen.insert((finished.kind, finished.text.clone()))
+            {
+                return;
+            }
+            let text = SseText {
+                kind: finished.kind,
+                json_path: prefixed_json_path(Some(prefix.as_str()), finished.json_path()),
+                text: finished.text.into_owned(),
+            };
+            segments.extend(sse_text_to_segment(text, extraction));
+        });
+    }
 }
 
 /// Reassemble a buffered JSON ARRAY of streamed provider frames (Gemini
@@ -5470,6 +5530,15 @@ impl StreamWindowEngine {
             if !ev.raw.is_empty() {
                 out.extend_from_slice(&ev.raw);
             }
+            // A later event may repeat what this one handed over finished.
+            let known = self.reassembler.known_texts_mut();
+            for frame in &ev.frames {
+                visit_finished_texts(frame, &mut |finished| {
+                    if !known.contains(finished.kind, &finished.text) {
+                        known.insert(finished.kind, &finished.text);
+                    }
+                });
+            }
         }
 
         // Split the aggregate overlap budget when tool state is present so prose
@@ -5584,6 +5653,12 @@ impl StreamWindowEngine {
         ceil_char_boundary(prose, keep_from)
     }
 
+    /// Forget which texts were read. Called when a window leaves without a
+    /// verdict, so that a finished copy of its text is still evaluated.
+    fn forget_known_texts(&mut self) {
+        self.reassembler.known_texts_mut().clear();
+    }
+
     /// Drop the pending window without releasing it (called on a policy cut).
     fn discard_pending(&mut self) {
         self.pending_clears_to = None;
@@ -5611,7 +5686,9 @@ impl StreamWindowEngine {
             // Reuse `release()` so the cleared-offset rebase and overlap draining
             // stay in exactly one place.
             self.pending_clears_to = Some(last.content_len_after);
-            self.release()
+            let out = self.release();
+            self.forget_known_texts();
+            out
         } else {
             self.discard_pending();
             Vec::new()
@@ -6400,6 +6477,14 @@ impl StreamInspector {
         ResponseStreamAction::Forward(Bytes::from(released))
     }
 
+    /// As [`Self::release_clean`], for a window that no verdict covers.
+    fn release_uninspected(&mut self, reason: &'static str) -> ResponseStreamAction {
+        self.log_forward_uninspected_once(reason);
+        let action = self.release_clean();
+        self.window.forget_known_texts();
+        action
+    }
+
     /// Whether the hold deadline has already expired with nothing left to wait
     /// for. Cheap field read on the unbounded path.
     fn hold_expired(&self) -> bool {
@@ -6455,8 +6540,7 @@ impl StreamInspector {
     fn terminate_unless_dry_run(&mut self, reason: &'static str) -> ResponseStreamAction {
         if self.engine.mode == EnforcementMode::DryRun {
             self.log_dry_run_would_cut_once(reason);
-            self.log_forward_uninspected_once(reason);
-            return self.release_clean();
+            return self.release_uninspected(reason);
         }
         self.terminate()
     }
@@ -6468,7 +6552,8 @@ impl StreamInspector {
     /// to the enabled extraction paths via [`sse_text_to_segment`]. Also extracts
     /// per-frame NON-delta response paths from the retained frames, so a backend
     /// cannot bypass inspection by placing content in a `message.content` /
-    /// `output_text` field of a streamed event (the buffered path inspects these).
+    /// `output_text` field of a streamed event (the buffered path inspects these),
+    /// and the finished output of a Responses API stream.
     fn window_segments(&self) -> Vec<TextSegment> {
         let mut segments: Vec<TextSegment> = self
             .window
@@ -6477,14 +6562,12 @@ impl StreamInspector {
             .filter_map(|text| sse_text_to_segment(text, &self.engine.extraction))
             .collect();
         if let Some(non_delta_extraction) = &self.non_delta_extraction {
-            for (index, frame) in self.window.retained_frames().enumerate() {
-                extract_response_segments_from_json(
-                    frame,
-                    non_delta_extraction,
-                    Some(format!("sse[{index}]")),
-                    &mut segments,
-                );
-            }
+            extract_sse_frame_segments(
+                self.window.retained_frames(),
+                self.window.reassembler.known_texts(),
+                non_delta_extraction,
+                &mut segments,
+            );
         }
         segments
     }
@@ -6512,8 +6595,7 @@ impl StreamInspector {
                 return if self.engine.on_error == OnErrorAction::Reject {
                     self.terminate_unless_dry_run("unmapped_provider_stream")
                 } else {
-                    self.log_forward_uninspected_once("unmapped_provider_stream");
-                    self.release_clean()
+                    self.release_uninspected("unmapped_provider_stream")
                 };
             }
             return self.release_clean();
@@ -6526,8 +6608,7 @@ impl StreamInspector {
             return if self.engine.on_error == OnErrorAction::Reject {
                 self.terminate_unless_dry_run("max_inspections_reached")
             } else {
-                self.log_forward_uninspected_once("max_inspections_reached");
-                self.release_clean()
+                self.release_uninspected("max_inspections_reached")
             };
         }
         // The hold budget covers ALL time this window's bytes have been held —
@@ -6581,8 +6662,7 @@ impl StreamInspector {
             return if self.engine.on_error == OnErrorAction::Reject {
                 self.terminate_unless_dry_run("provider_error")
             } else {
-                self.log_forward_uninspected_once("provider_error");
-                self.release_clean()
+                self.release_uninspected("provider_error")
             };
         }
 
@@ -7039,6 +7119,7 @@ fn sse_text_to_segment(text: SseText, extraction: &ExtractionConfig) -> Option<T
             SegmentKind::AssistantMessage,
         ),
         SseTextKind::ResponsesArguments => (&["$.output[*].arguments"], SegmentKind::ToolArguments),
+        SseTextKind::ResponsesToolResult => (&["$.output[*].output"], SegmentKind::GenericText),
         SseTextKind::ResponsesToolName => (&["$.output[*].name"], SegmentKind::ToolCall),
         SseTextKind::ResponsesRefusal => (
             &["$.output[*].content[*].refusal"],
@@ -7639,7 +7720,7 @@ fn extract_known_path(
             json,
             direction,
             SegmentKind::ToolCall,
-            &["name"],
+            OutputItemField::ToolName,
             prefix,
             segments,
         ),
@@ -7647,7 +7728,15 @@ fn extract_known_path(
             json,
             direction,
             SegmentKind::ToolArguments,
-            RESPONSES_TOOL_INPUT_MEMBERS,
+            OutputItemField::ToolInput,
+            prefix,
+            segments,
+        ),
+        "$.output[*].output" => extract_output_item_fields(
+            json,
+            direction,
+            SegmentKind::GenericText,
+            OutputItemField::ToolResult,
             prefix,
             segments,
         ),
@@ -8374,12 +8463,12 @@ fn extract_choice_side_texts(
     }
 }
 
-/// Push the named `fields` of each Responses-API `output[]` item.
+/// Push the members of each Responses-API `output[]` item that hold `field`.
 fn extract_output_item_fields(
     json: &Value,
     direction: Direction,
     kind: SegmentKind,
-    fields: &[&str],
+    field: OutputItemField,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
@@ -8387,19 +8476,24 @@ fn extract_output_item_fields(
         return;
     };
     for (output_index, item) in output.iter().enumerate() {
-        for field in fields {
-            extract_text_value(
-                item.get(*field),
-                direction,
-                kind,
-                Some("assistant".to_string()),
-                Some(prefixed_json_path(
-                    prefix,
-                    format!("$.output[{output_index}].{field}"),
-                )),
-                segments,
-            );
-        }
+        visit_output_item_fields(item, &mut |found, name, value| {
+            if found != field {
+                return;
+            }
+            if let Some(text) = field.text(value) {
+                push_segment(
+                    direction,
+                    kind,
+                    Some("assistant".to_string()),
+                    Some(prefixed_json_path(
+                        prefix,
+                        format!("$.output[{output_index}].{name}"),
+                    )),
+                    &text,
+                    segments,
+                );
+            }
+        });
     }
 }
 
