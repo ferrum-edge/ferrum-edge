@@ -966,9 +966,14 @@ fn apply_scoped_dtls_socket_options(
 ///   observed. But a policy whose ENTIRE TLS 1.2 selection is `ECDHE-RSA-*`
 ///   while TLS 1.2 is enabled WOULD silently lose DTLS 1.2, so that is a
 ///   startup error naming the suites and the surface.
-/// * **Key-exchange groups.** `FERRUM_TLS_KEY_EXCHANGE_GROUPS` parses to exactly X25519,
-///   secp256r1 and secp384r1, which are exactly the three groups dimpl
-///   implements, so the mapping is faithful and is applied.
+/// * **Key-exchange groups.** X25519, secp256r1 and secp384r1 are exactly the
+///   three groups dimpl implements, so they map one-for-one.
+/// * **`X25519MLKEM768`.** dimpl has no post-quantum group, so the hybrid is
+///   inapplicable to DTLS. One list serves every TLS and DTLS surface, and
+///   refusing the hybrid here would keep a gateway with any DTLS listener from
+///   using it on TCP and QUIC. Beside a classical group it is therefore skipped,
+///   and the gap is logged once per process. Alone it would leave DTLS with no
+///   key exchange at all, so that is refused.
 ///
 /// Anything else — a suite this build learns to parse later that has no DTLS
 /// counterpart, or a policy that leaves every enabled DTLS version with no
@@ -1083,6 +1088,7 @@ impl DtlsSuitePolicy {
         }
 
         let mut kx_groups: Vec<dimpl::crypto::NamedGroup> = Vec::new();
+        let mut skipped_hybrid = false;
         for group in &policy.crypto_provider.kx_groups {
             match group.name() {
                 rustls::NamedGroup::X25519 => kx_groups.push(dimpl::crypto::NamedGroup::X25519),
@@ -1092,6 +1098,7 @@ impl DtlsSuitePolicy {
                 rustls::NamedGroup::secp384r1 => {
                     kx_groups.push(dimpl::crypto::NamedGroup::Secp384r1)
                 }
+                rustls::NamedGroup::X25519MLKEM768 => skipped_hybrid = true,
                 other => {
                     return Err(anyhow::anyhow!(
                         "Key-exchange group {:?} selected by FERRUM_TLS_KEY_EXCHANGE_GROUPS has no DTLS \
@@ -1102,11 +1109,22 @@ impl DtlsSuitePolicy {
                 }
             }
         }
+        if kx_groups.is_empty() && skipped_hybrid {
+            return Err(anyhow::anyhow!(
+                "FERRUM_TLS_KEY_EXCHANGE_GROUPS selects only X25519MLKEM768, which the DTLS stack \
+                 does not implement, so the {} would have no key-exchange group. Add X25519, \
+                 secp256r1, or secp384r1 to the list, or stop terminating/originating DTLS.",
+                surface
+            ));
+        }
         if kx_groups.is_empty() {
             return Err(anyhow::anyhow!(
                 "The configured TLS policy leaves the {} with no usable key-exchange group.",
                 surface
             ));
+        }
+        if skipped_hybrid {
+            log_hybrid_skipped_for_dtls();
         }
 
         Ok(Self {
@@ -1138,6 +1156,47 @@ impl DtlsSuitePolicy {
             .dtls13_cipher_suites(self.dtls13_cipher_suites())
             .kx_groups(self.kx_groups())
     }
+}
+
+/// Tell the operator, once per process, that DTLS does not get the hybrid group
+/// their list names.
+///
+/// The mapping runs for every DTLS listener, reload and backend configuration,
+/// and the answer is the same each time, so repeating it would only be noise.
+/// The message states a fact about the whole process and names no surface.
+fn log_hybrid_skipped_for_dtls() {
+    static LOGGED: std::sync::Once = std::sync::Once::new();
+    LOGGED.call_once(|| {
+        warn!(
+            group = %crate::secrets::report_env_field(
+                "FERRUM_TLS_KEY_EXCHANGE_GROUPS",
+                "X25519MLKEM768",
+            ),
+            "DTLS does not implement the post-quantum group in FERRUM_TLS_KEY_EXCHANGE_GROUPS; \
+             every DTLS listener and DTLS backend uses only the classical groups in that list and \
+             has no post-quantum key exchange"
+        );
+    });
+}
+
+/// Refuse a TLS policy that `proxy`'s DTLS backend could not be dialled with.
+///
+/// The mapping otherwise runs when a session first builds the backend
+/// configuration, so a list with no DTLS group would start cleanly and then fail
+/// every session. The stream listener and `ferrum-edge validate` both ask here,
+/// before serving. A proxy that originates no DTLS always passes.
+pub fn check_backend_dtls_policy(
+    proxy: &Proxy,
+    tls_policy: &crate::tls::TlsPolicy,
+) -> Result<(), anyhow::Error> {
+    if proxy.effective_scheme() != crate::config::types::BackendScheme::Dtls || proxy.passthrough {
+        return Ok(());
+    }
+    DtlsSuitePolicy::from_tls_policy(tls_policy, &backend_dtls_surface(proxy)).map(|_| ())
+}
+
+fn backend_dtls_surface(proxy: &Proxy) -> String {
+    format!("backend DTLS client for proxy '{}'", proxy.id)
 }
 
 /// Start a dimpl `ConfigBuilder` already carrying the gateway TLS policy.
@@ -1237,7 +1296,7 @@ pub fn build_backend_dtls_config(
     let config = Arc::new(
         dtls_client_config_builder(policy_config_builder(
             tls_policy,
-            &format!("backend DTLS client for proxy '{}'", proxy.id),
+            &backend_dtls_surface(proxy),
         )?)
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build backend DTLS config: {}", e))?,

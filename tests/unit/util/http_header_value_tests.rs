@@ -70,26 +70,89 @@ fn reqwest_builder_accepts_obs_text_passed_as_bytes() {
     );
 }
 
-/// Spellings that convert a `str` to a `HeaderValue` through http's string
-/// path, which is visible-ASCII only from http 1.6.
-fn string_conversion_spelling(line: &str) -> Option<&'static str> {
-    if line.contains("HeaderValue::from_str(") {
-        return Some("HeaderValue::from_str(");
+/// The spelling, if any, by which `statement` converts text to a `HeaderValue`
+/// through http's string path, which is visible-ASCII only from http 1.6.
+///
+/// `statement` has its whitespace removed, so a call split over several lines
+/// reads like a one-line call. `returns_header_value` marks the first statement
+/// of a block whose return type names `HeaderValue`.
+fn string_conversion_spelling(statement: &str, returns_header_value: bool) -> Option<&'static str> {
+    // No `(`, so passing the function as a value is found too.
+    const NAMED: [&str; 2] = ["HeaderValue::from_str", "HeaderValue::try_from"];
+    // Conversions whose target type is inferred or named elsewhere in the
+    // statement.
+    const INFERRED: [&str; 11] = [
+        ".parse()",
+        "str::parse(",
+        ".try_into()",
+        "FromStr::from_str",
+        "FromStr>::from_str",
+        "TryFrom::try_from",
+        "TryFrom::<",
+        "TryFrom<",
+        "TryInto::try_into",
+        "TryInto::<",
+        "TryInto<",
+    ];
+
+    if let Some(spelling) = NAMED.into_iter().find(|name| statement.contains(name)) {
+        return Some(spelling);
     }
-    if line.contains("HeaderValue::try_from(") {
-        return Some("HeaderValue::try_from(");
+    let parses_to_header_value = statement.split("parse::<").skip(1).any(|after| {
+        after
+            .split_once('>')
+            .is_some_and(|(target, _)| target.trim_end_matches(',').ends_with("HeaderValue"))
+    });
+    if parses_to_header_value {
+        return Some("parse::<HeaderValue>()");
     }
-    let mut rest = line;
-    while let Some(start) = rest.find("parse::<") {
-        let after = &rest[start + "parse::<".len()..];
-        if let Some(end) = after.find('>')
-            && after[..end].ends_with("HeaderValue")
-        {
-            return Some("parse::<HeaderValue>()");
-        }
-        rest = after;
+    // A `let` under a `HeaderValue` return type has a type of its own.
+    let targets_header_value = statement.contains("HeaderValue")
+        || (returns_header_value && !statement.starts_with("let"));
+    if targets_header_value {
+        return INFERRED.into_iter().find(|name| statement.contains(name));
     }
     None
+}
+
+/// Every string conversion to a `HeaderValue` in `source`, with the 1-based
+/// line its statement starts on.
+///
+/// This reads text, not types: it splits on `;`, `{` and `}` and skips `//`
+/// comments. It cannot see an inferred conversion whose statement does not name
+/// `HeaderValue`, such as `headers.insert(NAME, text.parse()?)`. Clippy's
+/// `disallowed-methods` would not help there: it matches the trait method, so it
+/// would refuse `parse` and `try_into` for every type.
+fn string_conversions(source: &str) -> Vec<(usize, &'static str)> {
+    let mut found = Vec::new();
+    let mut statement = String::new();
+    let mut first_line = 1;
+    let mut returns_header_value = false;
+    for (index, line) in source.lines().enumerate() {
+        if line.trim_start().starts_with("//") {
+            continue;
+        }
+        // The leading space keeps `http://` in a string literal intact.
+        let code = line.split(" //").next().unwrap_or(line);
+        for ch in code.chars().filter(|ch| !ch.is_whitespace()) {
+            if !matches!(ch, ';' | '{' | '}') {
+                if statement.is_empty() {
+                    first_line = index + 1;
+                }
+                statement.push(ch);
+                continue;
+            }
+            if let Some(spelling) = string_conversion_spelling(&statement, returns_header_value) {
+                found.push((first_line, spelling));
+            }
+            returns_header_value = ch == '{'
+                && statement
+                    .rsplit_once("->")
+                    .is_some_and(|(_, output)| output.contains("HeaderValue"));
+            statement.clear();
+        }
+    }
+    found
 }
 
 fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -122,17 +185,11 @@ fn no_code_under_src_builds_a_header_value_through_the_string_path() {
         }
         let text = std::fs::read_to_string(&path)
             .unwrap_or_else(|error| panic!("read {}: {error}", path.display()));
-        for (index, line) in text.lines().enumerate() {
-            if line.trim_start().starts_with("//") {
-                continue;
-            }
-            if let Some(spelling) = string_conversion_spelling(line) {
-                offenders.push(format!(
-                    "{}:{}: {spelling}",
-                    path.strip_prefix(&src_root).unwrap_or(&path).display(),
-                    index + 1
-                ));
-            }
+        for (line, spelling) in string_conversions(&text) {
+            offenders.push(format!(
+                "{}:{line}: {spelling}",
+                path.strip_prefix(&src_root).unwrap_or(&path).display(),
+            ));
         }
     }
     assert!(
@@ -145,19 +202,48 @@ fn no_code_under_src_builds_a_header_value_through_the_string_path() {
 
 #[test]
 fn the_guard_recognizes_every_string_spelling() {
-    for line in [
+    for source in [
         "let v = http::HeaderValue::from_str(s)?;",
         "let v = hyper::header::HeaderValue::try_from(s)?;",
+        "let v = text.map(http::HeaderValue::from_str);",
         "let v = s.parse::<http::HeaderValue>()?;",
         "let v = s.parse::<HeaderValue>()?;",
+        "let v = s\n    .parse::<\n        http::header::HeaderValue,\n    >()?;",
+        "let v: http::HeaderValue = s.parse()?;",
+        "let v: Option<HeaderValue> = s\n    .parse()\n    .ok();",
+        "let v: http::HeaderValue = s.try_into()?;",
+        "let v: HeaderValue = std::str::FromStr::from_str(s)?;",
+        "let v: HeaderValue = TryFrom::try_from(s)?;",
+        "let v: HeaderValue = TryFrom::<String>::try_from(s)?;",
+        "let v: HeaderValue = TryInto::try_into(s)?;",
+        "let v = <http::HeaderValue as core::str::FromStr>::from_str(s)?;",
+        "let v = <HeaderValue as TryFrom<String>>::try_from(s)?;",
+        "let v = <&str as TryInto<http::HeaderValue>>::try_into(s)?;",
+        "fn f(s: &str) -> Result<HeaderValue, E> { s.parse() }",
+        "fn f(s: &str) -> Result<HeaderValue, E> { s.try_into() }",
     ] {
-        assert!(string_conversion_spelling(line).is_some(), "{line}");
+        assert!(!string_conversions(source).is_empty(), "{source}");
     }
-    for line in [
+    for source in [
         "let v = http::HeaderValue::from_bytes(s.as_bytes())?;",
+        "let v = http::HeaderValue::from_static(\"ok\");",
         "let n = s.parse::<u16>()?;",
+        "let n: u16 = s.parse()?;",
         "let n = s.parse::<http::HeaderName>()?;",
+        "let v = u64::try_from(n).map(http::HeaderValue::from)?;",
+        "// let v = http::HeaderValue::from_str(s)?;",
+        "let n: u16 = s.parse()?; // not a HeaderValue",
+        "let v: HeaderValue = fallback; let n: u16 = s.parse()?;",
+        "fn f(s: &str) -> Result<HeaderValue, E> { let n: u16 = s.parse()?; build(n) }",
     ] {
-        assert!(string_conversion_spelling(line).is_none(), "{line}");
+        assert!(string_conversions(source).is_empty(), "{source}");
     }
+}
+
+#[test]
+fn the_guard_reports_the_line_a_statement_starts_on() {
+    assert_eq!(
+        string_conversions("let n = 1;\n\nlet v: HeaderValue = s\n    .parse()?;\n"),
+        vec![(3, ".parse()")]
+    );
 }
