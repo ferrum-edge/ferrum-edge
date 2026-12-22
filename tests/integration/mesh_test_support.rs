@@ -71,6 +71,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::Sidecar,
+        stream_gateway_ref: Some("mesh".into()),
         inbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         outbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         hbone_listen_addr: "127.0.0.1:0".parse().expect("addr"),
@@ -94,6 +95,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),
         workload_labels: HashMap::new(),
+        workload_ports: None,
         dns_enabled: false,
         dns_listen_addr: "127.0.0.1:15053".parse().expect("addr"),
         dns_upstream_addr: "127.0.0.53:53".parse().expect("addr"),
@@ -120,6 +122,8 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
 pub fn runtime_for_topology(topology: MeshTopology) -> MeshRuntimeConfig {
     MeshRuntimeConfig {
         topology,
+        // As `EnvConfig::stream_gateway_ref`: only a Sidecar is bound implicitly.
+        stream_gateway_ref: (topology == MeshTopology::Sidecar).then(|| "mesh".into()),
         ..default_mesh_runtime()
     }
 }
@@ -515,6 +519,7 @@ pub fn gateway_config_with_mesh(
         node_waypoint_udp_steer_destinations: Vec::new(),
         node_waypoint_udp_destination_routes: Vec::new(),
         k8s_mesh_overlay: Default::default(),
+        k8s_granted_references: Default::default(),
         validated_country_mmdb_generation: None,
         plugin_configs_before_local_injection: None,
         gateway_trust_bundles: Vec::new(),

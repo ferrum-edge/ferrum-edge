@@ -2060,15 +2060,41 @@ async fn gateway_fixture_with_cutoff(
     advertise: bool,
     response_buffer_cutoff_bytes: usize,
 ) -> GatewayFixture {
+    gateway_fixture_with(
+        behaviour,
+        advertise,
+        response_buffer_cutoff_bytes,
+        true,
+        serde_json::json!([]),
+    )
+    .await
+}
+
+/// `pin_peer: false` is a target that declares no peer identity, verified by
+/// trust domain only.
+async fn gateway_fixture_with(
+    behaviour: AppBehaviour,
+    advertise: bool,
+    response_buffer_cutoff_bytes: usize,
+    pin_peer: bool,
+    plugin_configs: serde_json::Value,
+) -> GatewayFixture {
     let _ = crate::ring_provider::provider().install_default();
     let ids = gateway_identities();
     let app = start_app(behaviour).await;
     let peer = start_peer(ids.peer_slot, app.addr, advertise).await;
+    let mut tags = serde_json::json!({
+        "mesh.hbone": "true",
+        "mesh.hbone_port": peer.addr.port().to_string()
+    });
+    if pin_peer {
+        tags["mesh.spiffe_id"] = ids.peer_id.as_str().into();
+    }
 
     let mut config: GatewayConfig = serde_json::from_value(serde_json::json!({
         "version": "1",
         "consumers": [],
-        "plugin_configs": [],
+        "plugin_configs": plugin_configs,
         "proxies": [{
             "id": PROXY_ID,
             "hosts": ["orders.local"],
@@ -2086,11 +2112,7 @@ async fn gateway_fixture_with_cutoff(
             "targets": [{
                 "host": "127.0.0.1",
                 "port": app.addr.port(),
-                "tags": {
-                    "mesh.hbone": "true",
-                    "mesh.hbone_port": peer.addr.port().to_string(),
-                    "mesh.spiffe_id": ids.peer_id.as_str()
-                }
+                "tags": tags
             }]
         }]
     }))
@@ -2181,6 +2203,75 @@ async fn the_production_dispatch_reuses_one_inner_connection_across_requests() {
     let stats = fx.inner_pool().stats();
     assert_eq!(stats.h1_misses, 1);
     assert_eq!(stats.h1_hits, 2);
+}
+
+/// Issue #8094 on the HBONE caller: a target that declares no identity reports
+/// the peer its tunnel verified, on the fresh connection and on the reused
+/// inner lease alike. No other test in this file loads the metric plugins, so
+/// the route's series belong to this one.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_unpinned_hbone_target_reports_the_verified_peer_on_fresh_and_reused_leases() {
+    let fx = gateway_fixture_with(
+        AppBehaviour::Ok,
+        true,
+        65_536,
+        false,
+        serde_json::json!([
+            {
+                "id": "hbone-peer-workload",
+                "plugin_name": "workload_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {
+                    "namespace": "default",
+                    "workload_spiffe_id": format!("spiffe://{TRUST_DOMAIN}/{GATEWAY_SPIFFE}"),
+                    "span_reporting_disabled": true
+                }
+            },
+            {
+                "id": "hbone-peer-prometheus",
+                "plugin_name": "prometheus_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {}
+            }
+        ]),
+    )
+    .await;
+    for _ in 0..2 {
+        assert_eq!(fx.get("/").await.0, StatusCode::OK);
+        wait_for_pooled(fx.inner_pool(), 1).await;
+    }
+    assert_eq!(fx.inner_pool().stats().h1_hits, 1, "the second is a reuse");
+
+    let service = format!("destination_service=\"{PROXY_ID}\"");
+    let series = || -> Vec<String> {
+        ferrum_edge::plugins::prometheus_metrics::global_registry()
+            .render_uncached()
+            .lines()
+            .filter(|line| {
+                line.starts_with("ferrum_mesh_requests_total{") && line.contains(&service)
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    let counted = |lines: &[String]| {
+        lines
+            .iter()
+            .filter_map(|line| line.rsplit_once(' ')?.1.parse::<u64>().ok())
+            .sum::<u64>()
+    };
+    tokio::time::timeout(DEADLINE, async {
+        while counted(&series()) < 2 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("both requests are counted");
+    let lines = series();
+    assert_eq!(lines.len(), 1, "one label set: {lines:?}");
+    let principal = format!("destination_principal=\"spiffe://{TRUST_DOMAIN}/{PEER_SPIFFE}\"");
+    assert!(lines[0].contains(&principal), "{lines:?}");
 }
 
 #[tokio::test(flavor = "multi_thread")]

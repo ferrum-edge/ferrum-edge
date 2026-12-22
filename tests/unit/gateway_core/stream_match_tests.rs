@@ -1,9 +1,10 @@
 //! External tests for VirtualService L4 `Proxy.stream_match` predicates.
 
 use ferrum_edge::proxy::stream_match::{
-    CompiledStreamMatch, StreamMatchArm, StreamMatchCriteria, StreamMatchEvidence,
-    canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch, source_namespace_from_spiffe,
-    trustworthy_source_labels, validate_canonical_gateway_ref,
+    CompiledStreamMatch, OtherGatewayRouteLog, StreamMatchArm, StreamMatchCriteria,
+    StreamMatchEvidence, canonicalize_gateway_name, resolve_shared_stream_proxy_in_epoch,
+    source_namespace_from_spiffe, stream_route_applies_to_gateway, trustworthy_source_labels,
+    validate_canonical_gateway_ref,
 };
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -397,5 +398,58 @@ fn configured_but_uncompiled_passthrough_matcher_fails_closed() {
             true,
         )
         .is_none()
+    );
+}
+
+#[test]
+fn a_stream_route_applies_only_where_an_arm_can_match_the_binding() {
+    let arm = |gateways: &[&str]| StreamMatchArm {
+        gateways: gateways.iter().map(|name| name.to_string()).collect(),
+        ..Default::default()
+    };
+    let bindings = [None, Some("mesh"), Some("infra/edge")];
+    for (arms, expected) in [
+        (vec![arm(&["mesh"])], [false, true, false]),
+        (vec![arm(&["infra/edge"])], [false, false, true]),
+        (
+            vec![arm(&["mesh"]), arm(&["infra/edge"])],
+            [false, true, true],
+        ),
+        // A route that names no gateway applies everywhere.
+        (vec![arm(&[])], [true, true, true]),
+        (vec![], [true, true, true]),
+    ] {
+        let proxy = passthrough_proxy("route", StreamMatchCriteria { arms: arms.clone() });
+        assert_eq!(
+            bindings.map(|binding| stream_route_applies_to_gateway(&proxy, binding)),
+            expected,
+            "{arms:?}"
+        );
+    }
+    let mut unmatched = passthrough_proxy("operator", StreamMatchCriteria::default());
+    unmatched.stream_match = None;
+    assert_eq!(
+        bindings.map(|binding| stream_route_applies_to_gateway(&unmatched, binding)),
+        [true, true, true]
+    );
+}
+
+/// The same configuration is prepared again and again; the routes left out of
+/// it are logged when their set changes, not each time.
+#[test]
+fn routes_of_other_gateways_are_logged_once_per_change() {
+    let log = OtherGatewayRouteLog::new();
+    assert!(!log.report(&mut []), "nothing left out, nothing to say");
+    assert!(log.report(&mut [("default", "a"), ("default", "b")]));
+    assert!(
+        !log.report(&mut [("default", "b"), ("default", "a")]),
+        "the order of the routes is not a change"
+    );
+    assert!(log.report(&mut [("default", "a")]));
+    assert!(log.report(&mut [("infra", "a")]));
+    assert!(!log.report(&mut []));
+    assert!(
+        log.report(&mut [("infra", "a")]),
+        "a route that comes back is a change"
     );
 }

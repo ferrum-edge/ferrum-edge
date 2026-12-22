@@ -28,9 +28,12 @@ pub enum AckOutcome {
 ///
 /// xDS ACK state is intentionally not global: a NACK for RDS must not poison
 /// an LDS update on the same node, and two nodes must never share nonce state.
+/// Nonces are also scoped to one stream, so the ADS server passes a key unique
+/// to the stream as `node_id`: two concurrent streams of one node must not make
+/// each other's ACKs stale (issue #8088).
 #[derive(Default)]
 pub struct XdsNonceTracker {
-    // ADS is opt-in and nonce state is one entry per active `(node, type_url)`.
+    // ADS is opt-in and nonce state is one entry per active `(stream, type_url)`.
     // Default DashMap sharding keeps Phase B small; revisit for very large mesh
     // fleets if this becomes an operator-visible pressure point.
     states: DashMap<NonceKey, NonceState>,
@@ -113,7 +116,7 @@ impl XdsNonceTracker {
     }
 
     pub fn remove_node(&self, node_id: &str) {
-        // Phase B cardinality is tiny: one entry per active `(node, type_url)`
+        // Phase B cardinality is tiny: one entry per active `(stream, type_url)`
         // and xDS is gated off by default. Before large-fleet deployment,
         // replace this O(n) retain with a per-node key index or hierarchical
         // map so stream teardown does not scan unrelated nodes.

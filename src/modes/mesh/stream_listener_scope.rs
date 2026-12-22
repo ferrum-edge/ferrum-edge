@@ -8,24 +8,33 @@
 //! out of the prepared configuration and reported, so that it does not refuse
 //! the rest of the slice or stop startup.
 //!
+//! A Sidecar opens the `mesh` routes of its namespace for the application beside
+//! it. It leaves that application's ports alone ([`workload_served_ports`]) and
+//! binds the route listeners to loopback. A process bound to a named gateway
+//! (`FERRUM_STREAM_GATEWAY_REF`) is itself the workload behind its Service, so
+//! neither rule applies to it.
+//!
 //! This module covers what can be known while a slice is prepared. A port
 //! something else holds only shows when the socket is opened;
 //! [`StreamListenerReadinessScope`](crate::proxy::stream_listener::StreamListenerReadinessScope)
 //! keeps that failure to its own route.
 
-use std::collections::HashSet;
-use std::sync::Arc;
+use std::collections::{HashMap, HashSet};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use arc_swap::ArcSwapOption;
-use tracing::{debug, warn};
+use tracing::{info, warn};
 
 use super::config::MtlsMode;
 use super::slice::MeshSlice;
+use super::workload_ports::workload_served_ports;
 use super::{MeshRuntimeConfig, MeshTopology};
 use crate::config::EnvConfig;
-use crate::config::types::{GatewayConfig, Proxy};
-use crate::proxy::stream_match::{ISTIO_VS_L4_UPSTREAM_ID_PREFIX, is_istio_vs_l4_proxy_id};
+use crate::config::types::{DispatchKind, GatewayConfig, Proxy, validate_resource_id};
+use crate::proxy::stream_match::{
+    ISTIO_VS_L4_UPSTREAM_ID_PREFIX, MESH_GATEWAY_TOKEN, OtherGatewayRouteLog,
+    is_istio_vs_l4_proxy_id, stream_route_applies_to_gateway,
+};
 use crate::startup::{sanitize_k8s_identifier, sanitize_resource_identifier};
 
 /// Why a data plane opened no stream listener for a route.
@@ -37,16 +46,24 @@ pub enum StreamListenerRefusalReason {
     WorkloadPort,
     /// Another source's stream listener already serves the port.
     SharedPort,
+    /// A `tcp[]` and a `tls[]` route ask for one port, and the other kind came
+    /// first.
+    MixedKinds,
+    /// Validation would refuse the whole generation over the route, or its
+    /// listener could never select it.
+    InvalidRoute,
     /// The listener would terminate DTLS with an identity, client CA or
     /// authentication mode this node cannot serve.
     DtlsUnservable,
 }
 
 impl StreamListenerRefusalReason {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 6] = [
         Self::OwnPort,
         Self::WorkloadPort,
         Self::SharedPort,
+        Self::MixedKinds,
+        Self::InvalidRoute,
         Self::DtlsUnservable,
     ];
 
@@ -56,6 +73,8 @@ impl StreamListenerRefusalReason {
             Self::OwnPort => "own_port",
             Self::WorkloadPort => "workload_port",
             Self::SharedPort => "shared_port",
+            Self::MixedKinds => "mixed_kinds",
+            Self::InvalidRoute => "invalid_route",
             Self::DtlsUnservable => "dtls_unservable",
         }
     }
@@ -66,6 +85,13 @@ impl StreamListenerRefusalReason {
             Self::WorkloadPort => "the port belongs to the application this sidecar serves",
             Self::SharedPort => {
                 "another stream listener of this data plane already serves the port"
+            }
+            Self::MixedKinds => {
+                "a tcp route and a tls route cannot share a port, and the first one keeps it"
+            }
+            Self::InvalidRoute => {
+                "its id, port, TLS settings or match are not ones a VirtualService L4 route can \
+                 have"
             }
             Self::DtlsUnservable => {
                 "the node has no DTLS server identity (FERRUM_DTLS_CERT_PATH / \
@@ -81,18 +107,9 @@ impl StreamListenerRefusalReason {
 pub struct StreamListenerRefusal {
     pub namespace: String,
     pub proxy_id: String,
+    /// `0` for an [`StreamListenerRefusalReason::InvalidRoute`] that names none.
     pub listen_port: u16,
     pub reason: StreamListenerRefusalReason,
-}
-
-/// The gateway binding (`FERRUM_STREAM_GATEWAY_REF`) this process serves,
-/// published by mesh startup from the `EnvConfig` its stream listeners use.
-/// Unset until then, so a read-only caller keeps every route.
-static STREAM_GATEWAY_BINDING: ArcSwapOption<Option<Arc<str>>> = ArcSwapOption::const_empty();
-
-/// Publish the process's `FERRUM_STREAM_GATEWAY_REF` binding.
-pub(super) fn publish_stream_gateway_binding(binding: Option<Arc<str>>) {
-    STREAM_GATEWAY_BINDING.store(Some(Arc::new(binding)));
 }
 
 /// Every port this data plane listens on for itself, or that its stream-proxy
@@ -119,122 +136,158 @@ pub fn own_listener_ports(
     ports
 }
 
-/// The ports the application behind this Sidecar uses: its declared container
-/// ports, the ports its Services forward to, and its `Sidecar` `ingress[]`
-/// listeners. Empty when the slice does not identify the local workload.
-fn sidecar_workload_ports(runtime: &MeshRuntimeConfig, mesh_slice: &MeshSlice) -> HashSet<u16> {
-    let mut ports = HashSet::new();
-    for listener in &mesh_slice.local_ingress_listeners {
-        ports.insert(listener.port);
-        if listener.endpoint_unix_path.is_none() {
-            ports.insert(listener.endpoint_port);
-        }
-    }
-    if let Some(local_spiffe) = runtime.workload_spiffe_id.as_deref() {
-        let (workloads, services) = match mesh_slice.local_inbound_workloads.as_deref() {
-            Some(local) => (local, mesh_slice.local_inbound_services.as_slice()),
-            None => (
-                mesh_slice.workloads.as_slice(),
-                mesh_slice.services.as_slice(),
-            ),
-        };
-        let local_cluster = mesh_slice
-            .multi_cluster
-            .as_ref()
-            .and_then(|multi_cluster| multi_cluster.local_cluster.as_deref());
-        for workload in super::slice::resolve_local_workloads(
-            workloads,
-            local_spiffe,
-            &mesh_slice.labels,
-            mesh_slice.labels_ambiguous,
-            services,
-            local_cluster,
-        ) {
-            ports.extend(workload.ports.iter().map(|port| port.port));
-            ports.extend(
-                services
-                    .iter()
-                    .filter(|service| {
-                        service.name == workload.service_name
-                            && service.namespace == workload.attached_service_namespace()
-                    })
-                    .flat_map(|service| &service.ports)
-                    .filter_map(|port| port.backend_port_for(&workload.ports)),
-            );
-        }
-    }
-    ports.remove(&0);
-    ports
+/// Whether the VirtualService L4 routes here are the `mesh` routes of one
+/// Sidecar: their listeners share a network namespace with the application they
+/// serve. A process bound to a named gateway is the application itself, and its
+/// own Service normally forwards to the very ports its routes listen on.
+fn serves_mesh_routes_beside_an_application(runtime: &MeshRuntimeConfig) -> bool {
+    runtime.topology == MeshTopology::Sidecar
+        && runtime.stream_gateway_ref.as_deref() == Some(MESH_GATEWAY_TOKEN)
 }
 
-/// Scope the slice's VirtualService L4 routes to this data plane before
-/// anything else is materialized beside them.
+fn has_virtual_service_l4_route(config: &GatewayConfig) -> bool {
+    config
+        .proxies
+        .iter()
+        .any(|proxy| is_istio_vs_l4_proxy_id(&proxy.id))
+}
+
+/// Admit the slice's VirtualService L4 routes: only those for this process's
+/// gateway binding, and only those a stream listener can serve. Leaving one out
+/// here keeps it from failing the validation of the complete configuration,
+/// so this runs before any of that validation.
 ///
 /// Runs on every preparation and starts the generation's refusal list.
-pub(super) fn scope_virtual_service_l4_routes(
+pub(super) fn admit_virtual_service_l4_routes(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
-    mesh_slice: &MeshSlice,
 ) {
     if let Some(mesh) = config.mesh.as_deref_mut() {
         mesh.stream_listener_refusals.clear();
+        mesh.virtual_service_l4_binds.clear();
     }
-    if let Some(binding) = STREAM_GATEWAY_BINDING.load_full() {
-        drop_routes_of_other_gateways(config, binding.as_deref());
-    }
-    refuse_workload_port_routes(config, runtime, mesh_slice);
+    drop_routes_of_other_gateways(config, runtime.stream_gateway_ref.as_deref());
+    refuse_listeners(config, |proxy| {
+        (is_istio_vs_l4_proxy_id(&proxy.id) && !is_servable_route(proxy))
+            .then_some(StreamListenerRefusalReason::InvalidRoute)
+    });
+}
+
+/// Whether `proxy` has the shape of every translated VirtualService L4 route: a
+/// plain TCP listener with a compiled match, which passes TLS through exactly
+/// when it names SNI hosts. Of several routes with this shape, stream
+/// validation refuses only a `tcp[]` route beside a `tls[]` route on one port.
+///
+/// The control plane normally refuses a VirtualService that would give anything
+/// else, so such a route comes from an older one or another slice source.
+fn is_servable_route(proxy: &Proxy) -> bool {
+    validate_resource_id(&proxy.id).is_ok()
+        && proxy
+            .upstream_id
+            .as_deref()
+            .is_none_or(|id| validate_resource_id(id).is_ok())
+        && proxy.upstream_subset.is_none()
+        && proxy.plugins.is_empty()
+        && proxy.dispatch_kind == DispatchKind::TcpRaw
+        && proxy.listen_port.is_some_and(|port| port != 0)
+        && !proxy.frontend_tls
+        && proxy.stream_proxy_protocol != Some(true)
+        && proxy.passthrough != proxy.hosts.is_empty()
+        && proxy.compiled_stream_match.is_some()
 }
 
 /// Drop the VirtualService L4 routes whose `gateways` can never match a
 /// listener of this process, so they hold no port here.
-#[doc(hidden)]
-pub fn drop_routes_of_other_gateways(config: &mut GatewayConfig, binding: Option<&str>) {
-    let before = config.proxies.len();
-    config.proxies.retain(|proxy| {
-        !is_istio_vs_l4_proxy_id(&proxy.id)
-            || proxy
-                .stream_match
-                .as_ref()
-                .is_none_or(|criteria| criteria.applies_to_gateway(binding))
-    });
-    let dropped = before - config.proxies.len();
-    if dropped > 0 {
+fn drop_routes_of_other_gateways(config: &mut GatewayConfig, binding: Option<&str>) {
+    static LOG: OtherGatewayRouteLog = OtherGatewayRouteLog::new();
+    let applies = |proxy: &Proxy| {
+        !is_istio_vs_l4_proxy_id(&proxy.id) || stream_route_applies_to_gateway(proxy, binding)
+    };
+    let mut dropped: Vec<(&str, &str)> = config
+        .proxies
+        .iter()
+        .filter(|proxy| !applies(proxy))
+        .map(|proxy| (proxy.namespace.as_str(), proxy.id.as_str()))
+        .collect();
+    LOG.report(&mut dropped);
+    if !dropped.is_empty() {
+        config.proxies.retain(applies);
         drop_unreferenced_route_upstreams(config);
-        debug!(
-            dropped,
-            "Mesh slice carries VirtualService L4 routes for gateways this data plane does not \
-             serve; opening no listener for them"
-        );
     }
 }
 
-/// On a Sidecar, refuse the VirtualService L4 routes on a port of the
-/// application it serves. Such a listener would take the port from the
-/// application, or keep its inbound routes from being built.
-#[doc(hidden)]
-pub fn refuse_workload_port_routes(
+/// On a Sidecar, refuse the `mesh` routes on a port of the application it
+/// serves. Such a listener would take the port from the application, or keep
+/// its inbound routes from being built.
+///
+/// Runs before anything else is materialized beside the routes. `own_ports` is
+/// [`own_listener_ports`].
+pub(super) fn refuse_workload_port_routes(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
     mesh_slice: &MeshSlice,
+    own_ports: &HashSet<u16>,
 ) {
-    if runtime.topology != MeshTopology::Sidecar
-        || !config
-            .proxies
-            .iter()
-            .any(|proxy| is_istio_vs_l4_proxy_id(&proxy.id))
-    {
+    /// Set while the application's ports are unknown, to report it once.
+    static UNKNOWN: AtomicBool = AtomicBool::new(false);
+
+    if !serves_mesh_routes_beside_an_application(runtime) || !has_virtual_service_l4_route(config) {
         return;
     }
-    let workload_ports = sidecar_workload_ports(runtime, mesh_slice);
-    refuse_listeners(config, |proxy, port| {
-        (is_istio_vs_l4_proxy_id(&proxy.id) && workload_ports.contains(&port))
-            .then_some(StreamListenerRefusalReason::WorkloadPort)
+    let Some(workload_ports) = workload_served_ports(runtime, mesh_slice, own_ports) else {
+        if !UNKNOWN.swap(true, Ordering::Relaxed) {
+            info!(
+                "Nothing describes the ports of the workload behind this sidecar, so the listener \
+                 of a VirtualService tcp or tls route can take a port the application needs. Set \
+                 FERRUM_MESH_WORKLOAD_PORTS to the ports the application serves"
+            );
+        }
+        return;
+    };
+    UNKNOWN.store(false, Ordering::Relaxed);
+    refuse_listeners(config, |proxy| {
+        let port = stream_listen_port(proxy)?;
+        if !is_istio_vs_l4_proxy_id(&proxy.id) || !workload_ports.contains(&port) {
+            None
+        } else if own_ports.contains(&port) {
+            Some(StreamListenerRefusalReason::OwnPort)
+        } else {
+            Some(StreamListenerRefusalReason::WorkloadPort)
+        }
     });
+}
+
+/// Record that the `mesh` route listeners of a Sidecar bind to loopback.
+///
+/// Such a listener serves the application beside it, which reaches it over
+/// loopback. On any other address it would also relay for other pods, from this
+/// pod's address. Runs once the routes that keep their listener are known.
+pub(super) fn bind_sidecar_routes_to_loopback(
+    config: &mut GatewayConfig,
+    runtime: &MeshRuntimeConfig,
+) {
+    if !serves_mesh_routes_beside_an_application(runtime) {
+        return;
+    }
+    if let Some(mesh) = config.mesh.as_deref_mut() {
+        mesh.virtual_service_l4_binds = config
+            .proxies
+            .iter()
+            .filter(|proxy| is_istio_vs_l4_proxy_id(&proxy.id))
+            .filter_map(|proxy| proxy.listen_port)
+            .map(|port| (port, IpAddr::V4(Ipv4Addr::LOCALHOST)))
+            .collect();
+    }
 }
 
 /// Refuse every stream route on a port this data plane uses itself, and every
 /// VirtualService L4 route that shares a port with a listener from another
-/// source. Runs once everything that creates a stream route has run.
+/// source, or with an earlier VirtualService L4 route of the other kind. Runs
+/// once everything that creates a stream route has run.
+///
+/// A listener reads the first bytes before it selects a route, so one port
+/// serves either `tcp[]` or `tls[]` routes; the first route in configuration
+/// order decides.
 ///
 /// An east-west gateway's own passthrough routes are left alone: they are the
 /// listener on that port, and an operator who gives the gateway a reserved port
@@ -247,13 +300,19 @@ pub fn refuse_conflicting_stream_listeners(config: &mut GatewayConfig, own_ports
         .filter(|proxy| proxy.dispatch_kind.is_stream() && !is_istio_vs_l4_proxy_id(&proxy.id))
         .filter_map(|proxy| proxy.listen_port)
         .collect();
-    refuse_listeners(config, |proxy, port| {
+    let mut passes_tls_through: HashMap<u16, bool> = HashMap::new();
+    refuse_listeners(config, |proxy| {
+        let port = stream_listen_port(proxy)?;
         if own_ports.contains(&port) {
             (!super::is_east_west_gateway_proxy_id(&proxy.id))
                 .then_some(StreamListenerRefusalReason::OwnPort)
+        } else if !is_istio_vs_l4_proxy_id(&proxy.id) {
+            None
+        } else if other_sources.contains(&port) {
+            Some(StreamListenerRefusalReason::SharedPort)
         } else {
-            (is_istio_vs_l4_proxy_id(&proxy.id) && other_sources.contains(&port))
-                .then_some(StreamListenerRefusalReason::SharedPort)
+            let kind = *passes_tls_through.entry(port).or_insert(proxy.passthrough);
+            (kind != proxy.passthrough).then_some(StreamListenerRefusalReason::MixedKinds)
         }
     });
 }
@@ -311,33 +370,35 @@ pub fn refuse_unservable_node_waypoint_dtls_listeners(
             }
         }
     }
-    refuse_listeners(config, |proxy, _| {
+    refuse_listeners(config, |proxy| {
         (is_generated_dtls(proxy) && !servable.contains(&proxy.id))
             .then_some(StreamListenerRefusalReason::DtlsUnservable)
     });
 }
 
-/// Remove each stream route `refusal` answers a reason for, with everything
-/// that exists only for it, and record why.
+/// The port `proxy` opens a stream listener on.
+fn stream_listen_port(proxy: &Proxy) -> Option<u16> {
+    proxy
+        .listen_port
+        .filter(|_| proxy.dispatch_kind.is_stream())
+}
+
+/// Remove each route `refusal` answers a reason for, with everything that
+/// exists only for it, and record why. `refusal` sees the routes in
+/// configuration order.
 fn refuse_listeners(
     config: &mut GatewayConfig,
-    refusal: impl Fn(&Proxy, u16) -> Option<StreamListenerRefusalReason>,
+    mut refusal: impl FnMut(&Proxy) -> Option<StreamListenerRefusalReason>,
 ) {
     let mut refused: Vec<StreamListenerRefusal> = Vec::new();
     config.proxies.retain(|proxy| {
-        let Some(listen_port) = proxy
-            .listen_port
-            .filter(|_| proxy.dispatch_kind.is_stream())
-        else {
-            return true;
-        };
-        let Some(reason) = refusal(proxy, listen_port) else {
+        let Some(reason) = refusal(proxy) else {
             return true;
         };
         refused.push(StreamListenerRefusal {
             namespace: proxy.namespace.clone(),
             proxy_id: proxy.id.clone(),
-            listen_port,
+            listen_port: proxy.listen_port.unwrap_or_default(),
             reason,
         });
         false

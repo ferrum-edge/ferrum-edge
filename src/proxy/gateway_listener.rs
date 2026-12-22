@@ -170,6 +170,7 @@ use crate::proxy::gateway_listener_status::{
     GatewayListenerFailureCategory, GatewayListenerFailureObservation, GatewayListenerProtocolHalf,
     GatewayListenerStatus, GatewayListenerTransientEvent,
 };
+use crate::proxy::stream_match::stream_route_applies_to_gateway;
 use crate::proxy::udp_port_handoff::{
     ReleasedUdpPorts, UDP_PORT_HANDOFF_BUDGET, UdpPortHandoff, UdpPortHandoffBackoff, UdpPortOwner,
 };
@@ -489,12 +490,17 @@ impl GatewayListenerPlan {
     ///
     /// `http3_enabled` makes TLS-class listeners reserve their QUIC UDP port in
     /// addition to the HTTP TCP port.
+    ///
+    /// `stream_gateway_ref` is the binding the stream listeners answer for. The
+    /// stream listener manager opens nothing for a route that can never match
+    /// it, so such a route claims no port here either.
     pub fn from_config(
         config: &GatewayConfig,
         reserved: &std::collections::HashSet<u16>,
         existing_frontends: &BTreeMap<u16, GatewayListenerClass>,
         default_bind_addr: IpAddr,
         http3_enabled: bool,
+        stream_gateway_ref: Option<&str>,
     ) -> Self {
         // TCP/TLS raw-stream claims collide with every HTTP-family TCP listener.
         // UDP/DTLS claims collide only with TLS-class listeners when HTTP/3 adds
@@ -502,6 +508,9 @@ impl GatewayListenerPlan {
         let mut tcp_stream_ports: BTreeSet<u16> = BTreeSet::new();
         let mut udp_stream_ports: BTreeSet<u16> = BTreeSet::new();
         for proxy in &config.proxies {
+            if !stream_route_applies_to_gateway(proxy, stream_gateway_ref) {
+                continue;
+            }
             if matches!(
                 proxy.dispatch_kind,
                 DispatchKind::TcpRaw | DispatchKind::TcpTls
@@ -714,6 +723,7 @@ pub(crate) struct GatewayListenerPlanner {
     existing_frontends: BTreeMap<u16, GatewayListenerClass>,
     default_bind_addr: IpAddr,
     http3_enabled: bool,
+    stream_gateway_ref: Option<Arc<str>>,
 }
 
 impl GatewayListenerPlanner {
@@ -724,6 +734,7 @@ impl GatewayListenerPlanner {
             &self.existing_frontends,
             self.default_bind_addr,
             self.http3_enabled,
+            self.stream_gateway_ref.as_deref(),
         )
     }
 }
@@ -1660,6 +1671,7 @@ impl GatewayListenerManager {
             existing_frontends: self.existing_frontends.clone(),
             default_bind_addr: self.bind_addr,
             http3_enabled: self.http3.is_some(),
+            stream_gateway_ref: self.state.env_config.stream_gateway_ref.clone(),
         }
     }
 
@@ -4040,6 +4052,7 @@ mod tests {
             &existing,
             IpAddr::from([0, 0, 0, 0]),
             false,
+            None,
         );
         assert!(
             !plan.already_served.contains_key(&port),
@@ -4105,6 +4118,7 @@ mod tests {
             existing_frontends: BTreeMap::from([(CARRY_GLOBAL, GatewayListenerClass::Plaintext)]),
             default_bind_addr: IpAddr::from([0, 0, 0, 0]),
             http3_enabled: false,
+            stream_gateway_ref: None,
         }
     }
 

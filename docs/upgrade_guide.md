@@ -115,6 +115,23 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -297,6 +314,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `graphql` accepts only a UTF-8 JSON body
+
+**Behavior change.** On a route with the `graphql` plugin, these `POST` requests
+now get HTTP 400 with a GraphQL-style error:
+
+- a URL query that names `query`, `operationName`, `variables` or `extensions`,
+  in any ASCII case or percent-encoding, including a bracketed form such as
+  `variables[id]`. Servers disagree on whether the URL or the body wins, so the
+  body alone does not say which operation runs. A parameter name with a broken
+  percent-encoding is refused too;
+- a `Content-Type` other than `application/json` or a `+json` type. The plugin
+  used to accept any value that contained `json`, such as `text/json` or
+  `application/x-json`;
+- `application/json` with a charset other than UTF-8.
+
+The checks also apply after `request_transformer` and other plugins have changed
+the request, so a rule that adds one of these query parameters or rewrites
+`Content-Type` on such a route makes every request fail.
+
+**What to do.** Send the whole GraphQL request in the body with
+`Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
+are unaffected.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -404,6 +444,16 @@ now applies:
 A route to a destination in another namespace is unaffected; what matters is
 where the clients are. `http[]` routes are unaffected.
 
+A Sidecar now binds the listener of a `mesh` route to `127.0.0.1` instead of
+`FERRUM_STREAM_PROXY_BIND_ADDRESS`, because it serves the application in its own
+pod:
+
+- an application that dials its own pod IP, or another pod that dials this
+  listener, no longer reaches it. Dial `127.0.0.1:<port>` from the application;
+- `sourceSubnets` on such a route is matched against `127.0.0.1`.
+
+A process bound to a named gateway keeps the configured bind address.
+
 A stream route that cannot be served no longer affects the rest of a mesh data
 plane. These routes are left out one by one, where 1.1.1 refused the complete
 configuration or did not start:
@@ -412,10 +462,16 @@ configuration or did not start:
   `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
   `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
   `FERRUM_ADMIN_HTTPS_PORT`;
-- a VirtualService route on a port of the sidecar's own workload, on that
-  workload's sidecar only. A `mysql:3306` route keeps working from every other
-  pod of the namespace and no longer competes with mysql for its port;
-- a VirtualService route on a port another listener of the data plane serves;
+- a `mesh` VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. The other sidecars of the namespace still open a route
+  on `3306` for their applications, and it no longer competes with mysql for its
+  port. The injector now tells the sidecar its workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because the mesh configuration describes a pod
+  only once it is Ready;
+- a VirtualService route on a port another listener of the data plane serves,
+  a `tcp[]` route beside a `tls[]` route on one port included;
+- a VirtualService route no listener can serve, such as one that an older
+  control plane published with an id over the length limit;
 - a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
   its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
   listener that was running for it stops;
@@ -430,8 +486,9 @@ A route whose `gateways` do not include the process's
 now opens none, in every mode.
 
 **Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
-routes and clients in another namespace, and monitoring that relied on a mesh
-pod being unready while a stream port could not be opened.
+routes and clients in another namespace, or clients that reach a sidecar's route
+listener at a pod IP; sidecars that the injector does not manage; and monitoring
+that relied on a mesh pod being unready while a stream port could not be opened.
 
 **How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
 `spec.tls` and look for clients in other namespaces. After it,
@@ -441,9 +498,13 @@ pod being unready while a stream port could not be opened.
 plane opens no listener for; each is named in its log.
 
 **How to fix.** Create the VirtualService in each namespace whose workloads use
-the route. Declare your workloads' `containerPort`s, so that their sidecars know
-which ports are theirs. Move a route that is refused with `own_port` to another
-port.
+the route. Declare your workloads' `containerPort`s and restart injected
+workloads, so that their sidecars know which ports are theirs. Set
+`FERRUM_MESH_WORKLOAD_PORTS` yourself on a sidecar the injector does not manage
+(`none` when its workload serves no port). Move a route that is refused with
+`own_port` to another port. Where several workloads share a service account, or
+a client needs a route before it is Ready, see
+[which ports are the workload's own](mesh.md#routes-on-a-port-that-is-taken).
 
 **Upgrade order.** Where a route applies is decided by the control plane, so
 that part changes when the control plane is upgraded. Leaving out a route that
@@ -606,7 +667,8 @@ path in the same namespace: the older route (oldest `creationTimestamp`, then
 reported `Conflicted=True` for that claim only. A route that served a
 hostnamed port alone in 1.1.1 can therefore lose that path to an older
 hostless route on the same Gateway, and a GRPCRoute on such a listener can
-lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule). Two
+lose it to an older hostless HTTPRoute (the Gateway API cross-kind rule), as
+long as that HTTPRoute still serves something on the listener (#8091). Two
 routes of one kind making the same match on one listener now contend whatever
 their parentRef spelling (whole Gateway or `sectionName`): the older one keeps
 it, where 1.1.1 could merge them. To keep a route off a listener, give its
@@ -777,6 +839,17 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
+
+`metadata.grpc_message` of a buffered response translated by the `grpc_web`
+plugin is now the `grpc-message` of the trailer frame the client receives,
+recorded together with `metadata.grpc_status`. Before, it was absent or held an
+earlier message that did not belong to that status.
+
+**Operator action:** none, unless backend `grpc-message` text must not reach
+your log sinks. In that case drop the `grpc_message` metadata key in the log
+pipeline.
+
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
 The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and
@@ -812,6 +885,30 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### Sidecar admin and probe listeners serve both address families
+
+Inbound capture leaves out the ports the sidecar itself answers on: the
+application-probe port (15020), and the admin port (9000) when the opt-in
+metrics scrape is on. The sidecar now owns those ports in every address family
+that is left out:
+
+- `FERRUM_ADMIN_BIND_ADDRESS=::` in a mesh Sidecar accepts IPv4 and IPv6 even
+  where the pod sets `net.ipv6.bindv6only=1`. Before, that sysctl limited it to
+  IPv6. Other modes and topologies still follow the sysctl.
+- The application-probe listener falls back to `0.0.0.0` only on a host without
+  IPv6. When another socket holds the port in one address family, the sidecar
+  now stops with the bind error; before, it served IPv4 only.
+- Builds from `main` that already had the scrape setting: port 9000 is left out
+  of `iptables` or `ip6tables` only for the families of the allowed ranges. A
+  scrape over a family with no listed range was never admitted, so no scrape
+  configuration changes.
+
+**Operator action:** if a manually configured Sidecar relied on
+`net.ipv6.bindv6only=1` to keep admin off IPv4, bind a specific IPv6 address or
+set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
+the application container that binds it to another port. Re-create injected pods
+to apply the new capture rules.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -892,8 +989,12 @@ routes a data plane would refuse, instead of publishing them:
   `tcp[]` route and another VirtualService's passthrough `tls[]` route on one
   port, and to a VirtualService `tcp[]`/`tls[]` route and a TCPRoute or
   TLSRoute on one port (a refused route reports `Accepted=False`).
-- Of two TCPRoutes on one TCP Gateway listener, the newer one stays attached
-  but opens nothing there: `Programmed=False` / `Conflicted`.
+- Of two TCPRoutes on one listen port of a serving namespace, the newer one
+  stays attached but opens nothing there: `Programmed=False` / `Conflicted`.
+  This applies to one TCP Gateway listener and to listeners of two Gateways that
+  declare the same port, and the newer route's listeners on other ports keep
+  serving (#8085). Two UDPRoutes on one Gateway listener were already
+  arbitrated this way; two on one port of different Gateways now are too.
 - A TCPRoute with more than one rule on a Gateway listener is refused with
   `Accepted=False` / `UnsupportedValue`.
 
@@ -950,7 +1051,11 @@ validation:
   refused with `Accepted=False` / `UnsupportedValue`; on a GAMMA Service where
   GEP-1294 `GRPCRoute` port precedence and the 1 MiB budget form a cycle, the
   cycle is broken deterministically by refusing the cycling `GRPCRoute`(s) on
-  those ports.
+  those ports. A refused route no longer keeps other routes off a host and
+  path, so refusing one can uncover another. The controller follows that for
+  five rounds in one reconcile. In the fifth it decides everything that is
+  left: claims that conflicted with a route refused there stay withdrawn, with
+  `Conflicted=True`, until the refused route is fixed or removed.
 
 **What changed.** Previously, oversized upstreams and merged
 `mesh_route_dispatch` configs bypassed per-route translation admission and

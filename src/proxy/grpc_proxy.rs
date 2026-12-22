@@ -3490,7 +3490,7 @@ pub(crate) fn grpc_admission_status_from_maps(
 /// logical status line into the parse of a single joined field. This parse is
 /// looser than the gRPC-Web trailer frame, which also refuses non-printable
 /// occurrences: a translated gRPC-Web response records the frame's own status
-/// ([`crate::plugins::grpc_web::translated_trailer_frame_grpc_status`]), #7811.
+/// ([`crate::plugins::grpc_web::translated_trailer_frame_terminal`]), #7811.
 pub(crate) fn grpc_status_from_maps(
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
@@ -3538,14 +3538,18 @@ fn parse_grpc_status_joined_value(status: &str) -> u32 {
 /// Response hooks can rewrite or remove terminal metadata after the backend
 /// status was captured for health accounting. Missing terminal status is
 /// gRPC UNKNOWN for the client, so it must not leave a stale backend status in
-/// Prometheus/log metadata.
+/// Prometheus/log metadata. A recorded `grpc_message` described the previous
+/// status, so it is dropped when the status changes (#8099).
 pub(crate) fn refresh_grpc_status_metadata<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
     trailers: &HashMap<String, String>,
     headers: &HashMap<String, String>,
 ) {
     let status = grpc_status_from_maps(trailers, headers).unwrap_or(grpc_status::UNKNOWN);
-    metadata.insert("grpc_status".to_string(), status.to_string());
+    let previous = metadata.insert("grpc_status".to_string(), status.to_string());
+    if previous.and_then(|recorded| recorded.parse::<u32>().ok()) != Some(status) {
+        metadata.remove("grpc_message");
+    }
 }
 
 /// [`refresh_grpc_status_metadata`] for a buffered response whose terminal
@@ -7960,10 +7964,21 @@ mod tests {
 
     #[test]
     fn final_grpc_status_metadata_tracks_rewrites_and_missing_status() {
-        let mut metadata = HashMap::from([("grpc_status".to_string(), "14".to_string())]);
+        let mut metadata = HashMap::from([
+            ("grpc_status".to_string(), "14".to_string()),
+            ("grpc_message".to_string(), "unavailable".to_string()),
+        ]);
+        let unchanged = HashMap::from([("grpc-status".to_string(), "14".to_string())]);
+        refresh_grpc_status_metadata(&mut metadata, &unchanged, &HashMap::new());
+        assert_eq!(
+            metadata.get("grpc_message").map(String::as_str),
+            Some("unavailable")
+        );
+
         let rewritten = HashMap::from([("grpc-status".to_string(), "7".to_string())]);
         refresh_grpc_status_metadata(&mut metadata, &rewritten, &HashMap::new());
         assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("7"));
+        assert!(!metadata.contains_key("grpc_message"));
 
         refresh_grpc_status_metadata(&mut metadata, &HashMap::new(), &HashMap::new());
         assert_eq!(metadata.get("grpc_status").map(String::as_str), Some("2"));

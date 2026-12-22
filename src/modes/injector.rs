@@ -3,7 +3,7 @@
 //! The serving path is a narrow AdmissionReview webhook. It only produces JSON
 //! patches; all mesh runtime work remains in `FERRUM_MODE=mesh`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,6 +38,9 @@ use crate::modes::mesh::app_probe::{
     APP_PROBE_PORT_ENV, APP_PROBES_ENV, AppProbeGrpc, AppProbeHeader, AppProbeHttpGet,
     AppProbeScheme, AppProbeSpec, AppProbeTcpSocket, DEFAULT_APP_PROBE_PORT,
     DEFAULT_PROBE_TIMEOUT_SECONDS, app_probe_key, app_probe_path, validate_probe_container_name,
+};
+use crate::modes::mesh::workload_ports::{
+    WORKLOAD_PORTS_ENV, format_workload_ports, parse_workload_ports,
 };
 use crate::tls::{self, TlsPolicy};
 use crate::util::body_limit::is_length_limit_error;
@@ -204,7 +207,8 @@ pub struct InjectorConfig {
     /// listener binds the pod address, admits only the configured sources plus
     /// loopback (the exec health probe), grants them the metrics tier, declares
     /// the `ferrum-admin` container port, leaves that port out of iptables
-    /// inbound capture, and labels the pod with [`SIDECAR_METRICS_LABEL`].
+    /// inbound capture for the address families of the configured sources, and
+    /// labels the pod with [`SIDECAR_METRICS_LABEL`].
     pub sidecar_metrics: Option<SidecarMetricsConfig>,
     pub trust_domain: String,
     pub tls_cert_path: Option<String>,
@@ -568,31 +572,40 @@ pub fn parse_sidecar_metrics_allowed_cidrs(raw: Option<&str>) -> Result<Vec<Stri
 struct SidecarMetricsScrape {
     bind_address: &'static str,
     /// The loopback address the exec health probes dial: one the bind always
-    /// serves, whatever the pod's `net.ipv6.bindv6only`.
+    /// serves.
     probe_host: &'static str,
     admin_allowed_cidrs: String,
     metrics_allowed_cidrs: String,
+    /// Whether a listed source is IPv4, so the scrape needs
+    /// [`SIDECAR_ADMIN_PORT`] left out of `iptables` inbound capture.
+    ipv4_sources: bool,
+    /// Whether a listed source is IPv6, so the scrape needs
+    /// [`SIDECAR_ADMIN_PORT`] left out of `ip6tables` inbound capture.
+    ipv6_sources: bool,
 }
 
 fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrape> {
     let metrics = config.sidecar_metrics.as_ref()?;
     // The family is read the way the sidecar's allowlist parser reads it: an
     // IPv4-mapped IPv6 network (`::ffff:10.42.0.0/112`) is an IPv4 range.
-    let ipv6 = metrics.allowed_cidrs.iter().any(|cidr| {
+    let mut ipv4_sources = false;
+    let mut ipv6_sources = false;
+    for network in metrics.allowed_cidrs.iter().filter_map(|cidr| {
         cidr.split_once('/')
             .and_then(|(addr, _)| addr.trim().parse::<std::net::IpAddr>().ok())
-            .is_some_and(|addr| match addr {
-                std::net::IpAddr::V6(v6) => v6.to_ipv4_mapped().is_none(),
-                std::net::IpAddr::V4(_) => false,
-            })
-    });
-    // An IPv6 source needs the IPv6 wildcard, which also accepts IPv4 on a
-    // dual-stack pod; an IPv4-only list keeps the IPv4 wildcard so a pod without
-    // IPv6 never fails to bind. Loopback stays admitted for the exec health
-    // probe. The admin listener leaves `IPV6_V6ONLY` to the pod's
-    // `net.ipv6.bindv6only`, so with that set the `::` wildcard refuses
-    // 127.0.0.1: the probe then dials `::1`, which `::` always serves.
-    let (bind_address, probe_host, loopback) = if ipv6 {
+    }) {
+        match network.to_canonical() {
+            std::net::IpAddr::V4(_) => ipv4_sources = true,
+            std::net::IpAddr::V6(_) => ipv6_sources = true,
+        }
+    }
+    // An IPv6 source needs the IPv6 wildcard. A Sidecar binds it with
+    // `IPV6_V6ONLY` off (`bind_mesh_admin_listener`), so it owns the IPv4 half
+    // of the port too, whatever the pod's `net.ipv6.bindv6only`. An IPv4-only
+    // list keeps the IPv4 wildcard so a pod without IPv6 never fails to bind;
+    // the IPv6 half of the port then belongs to no sidecar socket and must stay
+    // captured. Loopback stays admitted for the exec health probe.
+    let (bind_address, probe_host, loopback) = if ipv6_sources {
         ("::", "::1", "127.0.0.1/32,::1/128")
     } else {
         ("0.0.0.0", SIDECAR_PROBE_LOOPBACK_HOST, "127.0.0.1/32")
@@ -603,6 +616,8 @@ fn sidecar_metrics_scrape(config: &InjectorConfig) -> Option<SidecarMetricsScrap
         probe_host,
         admin_allowed_cidrs: format!("{loopback},{metrics_allowed_cidrs}"),
         metrics_allowed_cidrs,
+        ipv4_sources,
+        ipv6_sources,
     })
 }
 
@@ -2110,6 +2125,7 @@ fn sidecar_env(
         json!({"name": "FERRUM_MESH_TOPOLOGY", "value": "sidecar"}),
         json!({"name": "FERRUM_MESH_CAPTURE_MODE", "value": format!("{:?}", config.capture_mode).to_ascii_lowercase()}),
         json!({"name": "FERRUM_MESH_WORKLOAD_SPIFFE_ID", "value": workload_spiffe_id(config, pod, namespace)}),
+        json!({"name": WORKLOAD_PORTS_ENV, "value": workload_ports_env_value(pod, app_probes)}),
     ];
     // Identity source (issue #7860). The SPIFFE ID above is only the identity
     // the sidecar must hold; without an identity source mesh startup refuses to
@@ -2445,17 +2461,33 @@ fn capture_config(config: &InjectorConfig, pod: &Value) -> Result<CaptureConfig,
     // that merely LOOKS rewritten with no recorded original is not served, so
     // its port stays captured: an application could otherwise bind 15020 and
     // sit outside mesh mTLS / `mesh_authz`. The exclusion is TCP-only; the
-    // probe server speaks no UDP.
+    // probe server speaks no UDP. It covers both address families because the
+    // probe listener owns both (`bind_app_probe_listener`).
     if rewrite_app_probes_enabled(pod) && !app_probe_rewrite_for_pod(pod)?.probes.is_empty() {
         capture
-            .exclude_inbound_tcp_ports
+            .exclude_inbound_tcp_ports_v4
+            .push(DEFAULT_APP_PROBE_PORT);
+        capture
+            .exclude_inbound_tcp_ports_v6
             .push(DEFAULT_APP_PROBE_PORT);
     }
     // An opted-in sidecar scrape (issue #8057) terminates on the sidecar's own
     // admin listener, which admits only the configured sources; inbound capture
-    // would otherwise redirect the scrape into the mesh mTLS listener.
-    if sidecar_metrics_scrape(config).is_some() {
-        capture.exclude_inbound_tcp_ports.push(SIDECAR_ADMIN_PORT);
+    // would otherwise redirect the scrape into the mesh mTLS listener. Only the
+    // address families the scrape uses are excluded: with an IPv4-only list the
+    // sidecar binds `0.0.0.0` and owns no IPv6 socket on the port, so IPv6 stays
+    // captured like any other port.
+    if let Some(scrape) = sidecar_metrics_scrape(config) {
+        if scrape.ipv4_sources {
+            capture
+                .exclude_inbound_tcp_ports_v4
+                .push(SIDECAR_ADMIN_PORT);
+        }
+        if scrape.ipv6_sources {
+            capture
+                .exclude_inbound_tcp_ports_v6
+                .push(SIDECAR_ADMIN_PORT);
+        }
     }
     capture.ip6tables_mode = config.ip6tables_mode;
     // UDP TPROXY capture (F3 §3.3 Stage 2), flag-gated default-off. When off the
@@ -2698,22 +2730,63 @@ fn app_probe_rewrite_for_pod(pod: &Value) -> Result<AppProbeRewrite, String> {
 /// unparseable value yields an empty map, which leaves those probes untouched
 /// rather than silently pointing them somewhere else.
 fn recorded_app_probes(pod: &Value) -> BTreeMap<String, AppProbeSpec> {
-    let Some(sidecar) = named_container(pod, "/spec/initContainers", SIDECAR_CONTAINER_NAME) else {
-        return BTreeMap::new();
-    };
-    let Some(env) = sidecar.get("env").and_then(Value::as_array) else {
-        return BTreeMap::new();
-    };
-    for entry in env {
-        if entry.get("name").and_then(Value::as_str) != Some(APP_PROBES_ENV) {
-            continue;
-        }
-        let Some(raw) = entry.get("value").and_then(Value::as_str) else {
-            return BTreeMap::new();
-        };
-        return crate::modes::mesh::app_probe::parse_app_probes(raw).unwrap_or_default();
+    recorded_sidecar_env(pod, APP_PROBES_ENV)
+        .and_then(|raw| crate::modes::mesh::app_probe::parse_app_probes(raw).ok())
+        .unwrap_or_default()
+}
+
+/// The literal value of `name` on an already-injected pod's sidecar.
+fn recorded_sidecar_env<'a>(pod: &'a Value, name: &str) -> Option<&'a str> {
+    named_container(pod, "/spec/initContainers", SIDECAR_CONTAINER_NAME)?
+        .get("env")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))?
+        .get("value")
+        .and_then(Value::as_str)
+}
+
+/// The ports the application serves, for [`WORKLOAD_PORTS_ENV`].
+///
+/// They are the container ports the control plane reads for the pod's workload
+/// record (application containers and native sidecars), plus the original port
+/// of every probe this webhook rewrote, which the application serves whether or
+/// not it declares it.
+///
+/// A value already recorded on this pod is kept, so a webhook reinvocation
+/// computes the same sidecar container even if another webhook added a
+/// container in between.
+fn workload_ports_env_value(pod: &Value, app_probes: &BTreeMap<String, AppProbeSpec>) -> String {
+    if let Ok(Some(recorded)) = parse_workload_ports(recorded_sidecar_env(pod, WORKLOAD_PORTS_ENV))
+    {
+        return format_workload_ports(&recorded);
     }
-    BTreeMap::new()
+    let containers = |pointer: &str| {
+        pod.pointer(pointer)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let native_sidecars = containers("/spec/initContainers").filter(|container| {
+        container.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+            && !matches!(
+                container_display_name(container),
+                SIDECAR_CONTAINER_NAME | INIT_CONTAINER_NAME
+            )
+    });
+    let mut ports: BTreeSet<u16> = containers("/spec/containers")
+        .chain(native_sidecars)
+        .filter_map(|container| container.get("ports").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|port| port.get("containerPort").and_then(json_value_port_number))
+        .collect();
+    for probe in app_probes.values() {
+        ports.extend(probe.http_get.as_ref().map(|handler| handler.port));
+        ports.extend(probe.tcp_socket.as_ref().map(|handler| handler.port));
+        ports.extend(probe.grpc.as_ref().map(|handler| handler.port));
+    }
+    ports.remove(&0);
+    format_workload_ports(&ports)
 }
 
 /// Whether this probe already carries the shape this webhook emits.

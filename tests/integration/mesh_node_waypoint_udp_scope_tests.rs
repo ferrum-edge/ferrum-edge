@@ -1912,6 +1912,76 @@ fn a_udp_port_already_claimed_by_a_stream_proxy_is_refused() {
     );
 }
 
+/// A UDP Service keeps its port next to a VirtualService L4 route on the same
+/// number: the route yields to every other source, and a route for another
+/// gateway holds no port at all.
+#[test]
+fn a_udp_service_keeps_its_port_next_to_a_virtual_service_l4_route() {
+    use ferrum_edge::modes::mesh::stream_listener_scope::StreamListenerRefusalReason;
+
+    let _env = UdpListenerEnvGuard::set(Some("true"));
+    let mut backend = workload_for("dns", DEFAULT_NAMESPACE, [("app", "udp")], ["10.244.3.11"]);
+    attach_local_node_waypoint(std::slice::from_mut(&mut backend));
+    for (binding, refused) in [
+        (None, vec![]),
+        (
+            Some("infra/edge"),
+            vec![(5353, StreamListenerRefusalReason::SharedPort)],
+        ),
+    ] {
+        let mut runtime = node_waypoint_runtime();
+        runtime.stream_gateway_ref = binding.map(Into::into);
+        let mut slice = mesh_slice_with(
+            &runtime,
+            vec![backend.clone()],
+            vec![udp_service("dns", 5353, AppProtocol::Udp, &[&backend])],
+            Vec::new(),
+        );
+        slice.virtual_service_l4_proxies = vec![serde_json::json!({
+            "id": "istio-vs-l4_tcp__default__db__0-0",
+            "namespace": DEFAULT_NAMESPACE,
+            "backend_scheme": "tcp",
+            "backend_host": "127.0.0.1",
+            "backend_port": 9,
+            "listen_port": 5353,
+            "stream_match": {"arms": [{"gateways": ["infra/edge"]}]}
+        })];
+        let config = prepare_gateway_config_from_mesh_slice(&slice, &runtime)
+            .expect("mesh slice preparation must succeed");
+
+        assert_eq!(
+            udp_listeners(&config)
+                .iter()
+                .map(|proxy| proxy.listen_port)
+                .collect::<Vec<_>>(),
+            vec![Some(5353)],
+            "{binding:?}"
+        );
+        assert!(
+            config
+                .proxies
+                .iter()
+                .all(|proxy| !proxy.id.starts_with("istio-vs-l4_")),
+            "{binding:?}"
+        );
+        assert_eq!(
+            config
+                .mesh
+                .as_deref()
+                .expect("prepared mesh config")
+                .stream_listener_refusals
+                .iter()
+                .map(|refusal| (refusal.listen_port, refusal.reason))
+                .collect::<Vec<_>>(),
+            refused,
+            "{binding:?}"
+        );
+        config
+            .validate_stream_proxies()
+            .expect("the slice stays valid");
+    }
+}
+
 /// Issue #7855: a UDP Service on a port the stream-proxy validator reserves for
 /// the gateway's own listeners (default proxy HTTPS 8443, admin HTTPS 9443, …)
 /// was materialized and then failed validation, rejecting the WHOLE slice. It

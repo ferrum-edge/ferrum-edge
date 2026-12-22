@@ -14,10 +14,14 @@
 //! never match by absence or client-controlled headers.
 
 use crate::identity::spiffe::SpiffeId;
+use crate::startup::{sanitize_k8s_identifier, sanitize_resource_identifier};
 use crate::util::cidr::CidrSet;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use tracing::info;
 
 /// Reserved Istio gateway token meaning "apply on the mesh / sidecar".
 pub const MESH_GATEWAY_TOKEN: &str = "mesh";
@@ -30,6 +34,59 @@ pub const ISTIO_VS_L4_PROXY_ID_PREFIX: &str = "istio-vs-l4_";
 /// Whether a proxy was translated from a VirtualService `tcp[]`/`tls[]` route.
 pub fn is_istio_vs_l4_proxy_id(id: &str) -> bool {
     id.starts_with(ISTIO_VS_L4_PROXY_ID_PREFIX)
+}
+
+/// Whether a listener of a process bound to `binding`
+/// (`FERRUM_STREAM_GATEWAY_REF`, or none) can ever select `proxy`.
+///
+/// The binding is fixed for the life of the process. A route this answers
+/// `false` for opens no listener, so it must not hold its port here either.
+pub fn stream_route_applies_to_gateway(
+    proxy: &crate::config::types::Proxy,
+    binding: Option<&str>,
+) -> bool {
+    proxy
+        .stream_match
+        .as_ref()
+        .is_none_or(|criteria| criteria.applies_to_gateway(binding))
+}
+
+/// Logs the routes a process opens no listener for because they name other
+/// gateways, once per change of that set. The same configuration is prepared
+/// and reconciled many times.
+#[derive(Debug, Default)]
+pub struct OtherGatewayRouteLog(AtomicU64);
+
+impl OtherGatewayRouteLog {
+    pub const fn new() -> Self {
+        Self(AtomicU64::new(0))
+    }
+
+    /// Report `routes`, given as `(namespace, proxy id)`. Returns whether the
+    /// set changed since the last call and was logged. An empty set is not
+    /// logged.
+    pub fn report(&self, routes: &mut [(&str, &str)]) -> bool {
+        routes.sort_unstable();
+        let fingerprint = if routes.is_empty() {
+            0
+        } else {
+            let mut hasher = DefaultHasher::new();
+            routes.hash(&mut hasher);
+            hasher.finish()
+        };
+        let changed = self.0.swap(fingerprint, Ordering::Relaxed) != fingerprint;
+        let Some((namespace, route)) = routes.first().filter(|_| changed) else {
+            return false;
+        };
+        info!(
+            routes = routes.len(),
+            first_namespace = %sanitize_k8s_identifier(namespace),
+            first_route = %sanitize_resource_identifier(route),
+            "Opening no listener for stream routes whose gateways do not include this process's \
+             FERRUM_STREAM_GATEWAY_REF binding"
+        );
+        true
+    }
 }
 
 /// Managed upstream-id prefix for the weighted backend set generated for an
@@ -113,9 +170,6 @@ impl StreamMatchCriteria {
 
     /// Whether any arm can match on a listener bound to `binding`
     /// (`FERRUM_STREAM_GATEWAY_REF`, or none).
-    ///
-    /// The binding is fixed for the life of the process, so a route this
-    /// answers `false` for can never be selected here and must not hold a port.
     pub fn applies_to_gateway(&self, binding: Option<&str>) -> bool {
         self.arms.is_empty() || self.arms.iter().any(|arm| arm.applies_to_gateway(binding))
     }

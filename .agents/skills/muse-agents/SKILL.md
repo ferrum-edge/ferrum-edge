@@ -68,6 +68,21 @@ worker in the orchestrator's checkout or another worker's worktree.
 Include the absolute worktree path, branch, base branch, and current head SHA in every prompt.
 Worktree isolation prevents git collisions; it is not a host sandbox.
 
+### Keep worktree configuration out
+
+The launcher never passes `--trust-workspace` or `--yolo`, so project rules and skills from the
+worktree stay off. The bundled brief tells the worker which files to read, so keep that step in
+every prompt.
+
+The launcher also compares the worktree with the commit where it left `origin/main` and exits 2 when
+the worktree adds or changes a file an agent CLI can load at startup: anything under `.agent/`,
+`.agents/`, `.claude/` (except `.claude/rules/**/*.md`), `.codex/`, `.gemini/`, `.muse/` or
+`.opencode/`, or a root `.mcp.json`, `opencode.json` or `opencode.jsonc`. Fetch `origin` first so
+that the comparison is current, and run the launcher from your own checkout, never from the worker's
+worktree. When it refuses, read the listed files. Pass `--allow-agent-config-changes` only for a
+branch you wrote yourself or have fully reviewed, such as your own change to these skills. The flag
+skips only this comparison.
+
 ## Dispatch with the exact model contract
 
 Read the appropriate bundled references before constructing the task prompt:

@@ -28,6 +28,7 @@ pub mod service_waypoint_l7;
 pub mod slice;
 pub mod stream_listener_scope;
 pub mod validate;
+pub mod workload_ports;
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
@@ -539,6 +540,11 @@ pub struct MeshRuntimeConfig {
     /// typed mesh model.
     pub stock_xds_limits: crate::xds::stock::StockXdsLimits,
     pub topology: MeshTopology,
+    /// The gateway this process's stream listeners answer for
+    /// ([`EnvConfig::stream_gateway_ref`], `FERRUM_STREAM_GATEWAY_REF`): `mesh`,
+    /// `namespace/name`, or none. A VirtualService L4 route that names no such
+    /// gateway opens no listener here.
+    pub stream_gateway_ref: Option<Arc<str>>,
     pub inbound_listen_addr: SocketAddr,
     pub outbound_listen_addr: SocketAddr,
     pub hbone_listen_addr: SocketAddr,
@@ -616,6 +622,10 @@ pub struct MeshRuntimeConfig {
     /// (`key1=val1,key2=val2`); empty when unset. The Kubernetes injector
     /// (Phase D) can populate this from pod labels via the downward API.
     pub workload_labels: std::collections::HashMap<String, String>,
+    /// The ports the workload behind this Sidecar serves, as stated in
+    /// `FERRUM_MESH_WORKLOAD_PORTS`; the injector fills it from the pod spec.
+    /// `None` when not stated, an empty set when the workload serves none.
+    pub workload_ports: Option<BTreeSet<u16>>,
     /// Workload X.509-SVID certificate chain used for mesh-originated backend
     /// mTLS when DestinationRule `ISTIO_MUTUAL` is projected onto an upstream.
     /// Sourced from `FERRUM_GATEWAY_SVID_CERT_PATH`.
@@ -919,6 +929,9 @@ impl MeshRuntimeConfig {
         )?;
         let workload_labels =
             parse_workload_labels(resolve_ferrum_var("FERRUM_MESH_WORKLOAD_LABELS").as_deref())?;
+        let workload_ports = workload_ports::parse_workload_ports(
+            resolve_ferrum_var(workload_ports::WORKLOAD_PORTS_ENV).as_deref(),
+        )?;
 
         let trust_domain_aliases = env_config
             .mesh_trust_domain_aliases
@@ -1048,6 +1061,7 @@ impl MeshRuntimeConfig {
             stock_xds_allow_plaintext,
             stock_xds_limits,
             topology,
+            stream_gateway_ref: env_config.stream_gateway_ref.clone(),
             inbound_listen_addr,
             outbound_listen_addr,
             hbone_listen_addr,
@@ -1067,6 +1081,7 @@ impl MeshRuntimeConfig {
             unix_socket_allowed_roots,
             unix_socket_allowed_uids,
             workload_labels,
+            workload_ports,
             workload_svid_cert_path,
             workload_svid_key_path,
             workload_svid_trust_bundle_path,
@@ -1800,6 +1815,8 @@ fn prepare_normalized_gateway_config_for_mesh(
     mesh_slice
         .validate_node_waypoint_capture_inventory()
         .map_err(|error| anyhow::anyhow!("Mesh slice validation failed: {error}"))?;
+    // Before any check below can refuse the slice for one of these routes.
+    stream_listener_scope::admit_virtual_service_l4_routes(&mut config, runtime);
     // This is the untrusted/operator boundary. Reserved mesh IDs are invalid
     // here exactly like every other leading-underscore ID. Only after this
     // strict gate succeeds may the trusted materializers below create reserved
@@ -1847,9 +1864,16 @@ fn prepare_normalized_gateway_config_for_mesh(
     warn_connection_sni_bare_service_fqdn(mesh_slice, &runtime.cluster_domain);
     materialize_sidecar_l4_source_selectors(&mut config, runtime, mesh_slice);
     // Before anything is materialized beside the carried VirtualService L4
-    // routes: a route that cannot be served here must not claim a port from an
-    // inbound route, a Sidecar `ingress[]` bind, or a Service listener.
-    stream_listener_scope::scope_virtual_service_l4_routes(&mut config, runtime, mesh_slice);
+    // routes: a route on a port of the application must not claim it from an
+    // inbound route or a Sidecar `ingress[]` bind.
+    let own_listener_ports =
+        stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load());
+    stream_listener_scope::refuse_workload_port_routes(
+        &mut config,
+        runtime,
+        mesh_slice,
+        &own_listener_ports,
+    );
     inject_mesh_global_plugins(&mut config, runtime, mesh_slice);
     embed_cross_namespace_destination_workloads_in_authz(
         &mut config,
@@ -1910,10 +1934,8 @@ fn prepare_normalized_gateway_config_for_mesh(
     // Every source of a stream listener has run. A listener on a port this
     // data plane uses itself fails validation of the whole configuration, or
     // its bind; leave out that route only.
-    stream_listener_scope::refuse_conflicting_stream_listeners(
-        &mut config,
-        &stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load()),
-    );
+    stream_listener_scope::refuse_conflicting_stream_listeners(&mut config, &own_listener_ports);
+    stream_listener_scope::bind_sidecar_routes_to_loopback(&mut config, runtime);
     // A cross-namespace destination clone (issue #7499) stays in place while
     // rules apply, but rule matching skips it (it takes its policy from the
     // destination source it is refreshed from below, which rules match as the
@@ -3152,7 +3174,8 @@ fn node_waypoint_udp_resource_id(
 /// - a port the stream-proxy validator reserves for the gateway's own
 ///   proxy/admin/CP gRPC listeners (`publish_gateway_reserved_ports`, issue
 ///   #7855): materializing it would fail validation for the whole slice,
-/// - a port already claimed by another stream proxy in this generation,
+/// - a port already claimed by another stream proxy in this generation, except a
+///   VirtualService L4 route, which yields the port instead,
 /// - a port whose claimants disagree on frontend posture (`udp` beside `dtls`):
 ///   a shared socket is built from ONE posture before any route can be
 ///   selected, so EVERY claimant on that port is refused rather than letting
@@ -3241,11 +3264,14 @@ fn materialize_node_waypoint_udp_listeners(
     // only that claimant keeps the rest of the slice applying.
     let mut reserved_ports =
         stream_listener_scope::own_listener_ports(runtime, &GATEWAY_RESERVED_PORTS.load());
-    // Ports already claimed by a stream proxy in THIS generation (VirtualService
-    // L4 routes, sidecar ingress binds, …). Those were materialized earlier and
-    // win; a datagram listener never shares a port with them.
+    // Ports already claimed by a stream proxy in THIS generation (sidecar
+    // ingress binds, …). Those were materialized earlier and win; a datagram
+    // listener never shares a port with them. A VirtualService L4 route is the
+    // exception: it yields its port to every other source
+    // (`refuse_conflicting_stream_listeners`).
     for proxy in &config.proxies {
         if proxy.dispatch_kind.is_stream()
+            && !crate::proxy::stream_match::is_istio_vs_l4_proxy_id(&proxy.id)
             && let Some(port) = proxy.listen_port
             && port != 0
         {
@@ -22260,9 +22286,6 @@ pub async fn run(
     // the proxy's stream-proxy validator reserves, or one Service on such a
     // port fails validation for the whole slice.
     publish_gateway_reserved_ports(env_config.reserved_gateway_ports());
-    // The same `EnvConfig` binds the stream listeners, so a carried route is
-    // dropped here exactly when no listener of this process could match it.
-    stream_listener_scope::publish_stream_gateway_binding(env_config.stream_gateway_ref.clone());
 
     // Issue #4249: arm the authoritative node-local enrolled-pod registry
     // BEFORE the bootstrap config is built, so the very first applied
@@ -23655,6 +23678,7 @@ async fn arm_mesh_runtime_startup(
         startup_signals: admin_startup_signals,
     } = start_mesh_admin_listeners(
         env_config,
+        runtime.topology,
         &shutdown_tx,
         proxy_state.clone(),
         mesh_state.clone(),
@@ -24513,9 +24537,49 @@ struct MeshServingSignals {
     listener_failures: Arc<crate::startup::ServingListenerFailures>,
 }
 
+/// Accept backlog of a mesh admin listener bound here, the value
+/// `tokio::net::TcpListener::bind` uses.
+const MESH_ADMIN_LISTEN_BACKLOG: i32 = 1024;
+
+/// Bind one mesh admin listener and signal `started_tx` once it is bound.
+///
+/// A Sidecar shares its network namespace with the application containers, and
+/// an opted-in metrics scrape leaves the admin port out of inbound capture
+/// (issue #8057), so the sidecar has to own that port in every address family
+/// its wildcard bind stands for. A `::` bind therefore turns `IPV6_V6ONLY` off
+/// explicitly: inheriting `net.ipv6.bindv6only=1` would leave the IPv4 half of
+/// the port unowned. A conflict in either family fails the bind; it never
+/// degrades to one family. Every other address and topology keeps the ordinary
+/// bind.
+pub async fn bind_mesh_admin_listener(
+    addr: SocketAddr,
+    topology: MeshTopology,
+    started_tx: tokio::sync::oneshot::Sender<()>,
+) -> Result<tokio::net::TcpListener, anyhow::Error> {
+    let listener = if topology == MeshTopology::Sidecar
+        && addr.ip() == std::net::IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED)
+    {
+        proxy::create_proxy_socket(
+            addr,
+            MESH_ADMIN_LISTEN_BACKLOG,
+            None,
+            proxy::ProxyListenerBind {
+                transparent: false,
+                dual_stack: true,
+            },
+        )?
+    } else {
+        tokio::net::TcpListener::bind(addr).await?
+    };
+    info!("Admin API listener started on {}", addr);
+    let _ = started_tx.send(());
+    Ok(listener)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn start_mesh_admin_listeners(
     env_config: &EnvConfig,
+    topology: MeshTopology,
     shutdown_tx: &crate::overload::ShutdownSender,
     proxy_state: ProxyState,
     mesh_state: MeshRuntimeState,
@@ -24655,16 +24719,20 @@ fn start_mesh_admin_listeners(
                     &admin_http_addr.to_string()
                 ))
             );
-            if let Err(err) = admin::start_admin_listener_with_tls_and_signal(
-                admin_http_addr,
-                admin_state,
-                shutdown,
-                None,
-                Some(started_tx),
-                admin_http_limiter,
-            )
-            .await
-            {
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_http_addr, topology, started_tx).await?;
+                admin::serve_admin_on_listener(
+                    listener,
+                    admin_state,
+                    shutdown,
+                    None,
+                    admin_http_limiter,
+                )
+                .await
+            }
+            .await;
+            if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
                     &admin_serving_degraded,
@@ -24705,27 +24773,30 @@ fn start_mesh_admin_listeners(
                     &admin_https_addr.to_string()
                 ))
             );
-            let result = if let Some(slot) = admin_tls_slot {
-                admin::start_admin_listener_with_dynamic_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    slot,
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            } else {
-                admin::start_admin_listener_with_tls_and_signal(
-                    admin_https_addr,
-                    admin_state_for_https,
-                    shutdown,
-                    Some(admin_tls_config),
-                    Some(started_tx),
-                    admin_https_limiter,
-                )
-                .await
-            };
+            let result = async {
+                let listener =
+                    bind_mesh_admin_listener(admin_https_addr, topology, started_tx).await?;
+                if let Some(slot) = admin_tls_slot {
+                    admin::serve_admin_on_listener_with_dynamic_tls(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        slot,
+                        admin_https_limiter,
+                    )
+                    .await
+                } else {
+                    admin::serve_admin_on_listener(
+                        listener,
+                        admin_state_for_https,
+                        shutdown,
+                        Some(admin_tls_config),
+                        admin_https_limiter,
+                    )
+                    .await
+                }
+            }
+            .await;
             if let Err(err) = result {
                 crate::startup::record_post_start_listener_failure(
                     &admin_startup_ready,
@@ -29213,6 +29284,7 @@ pub mod startup_rollback_test_seams {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -29232,6 +29304,7 @@ pub mod startup_rollback_test_seams {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,
@@ -31252,6 +31325,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31271,6 +31345,7 @@ mod tests {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,
@@ -31381,6 +31456,7 @@ mod tests {
             stock_xds_allow_plaintext: false,
             stock_xds_limits: crate::xds::stock::StockXdsLimits::default(),
             topology: MeshTopology::Sidecar,
+            stream_gateway_ref: Some("mesh".into()),
             inbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             outbound_listen_addr: "127.0.0.1:0".parse().unwrap(),
             hbone_listen_addr: "127.0.0.1:0".parse().unwrap(),
@@ -31400,6 +31476,7 @@ mod tests {
             unix_socket_allowed_roots: Vec::new(),
             unix_socket_allowed_uids: Vec::new(),
             workload_labels: HashMap::new(),
+            workload_ports: None,
             workload_svid_cert_path: None,
             workload_svid_key_path: None,
             workload_svid_trust_bundle_path: None,

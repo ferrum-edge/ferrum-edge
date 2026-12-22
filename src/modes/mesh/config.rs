@@ -6077,6 +6077,11 @@ pub struct MeshConfig {
     #[serde(skip)]
     pub stream_listener_refusals:
         Vec<crate::modes::mesh::stream_listener_scope::StreamListenerRefusal>,
+    /// Runtime-only: the address the listener of a VirtualService L4 route
+    /// binds, by port, where it differs from the configured stream bind
+    /// address. Rebuilt on every preparation. `serde(skip)`.
+    #[serde(skip)]
+    pub virtual_service_l4_binds: std::collections::BTreeMap<u16, std::net::IpAddr>,
 }
 
 /// One destination the authenticated inbound CONNECT terminator may relay to,
@@ -7312,6 +7317,7 @@ impl Default for MeshConfig {
             service_waypoint_l7_inventory: Default::default(),
             service_waypoint_authoritative_service_identities: std::collections::BTreeSet::new(),
             stream_listener_refusals: Vec::new(),
+            virtual_service_l4_binds: std::collections::BTreeMap::new(),
         }
     }
 }
@@ -7321,6 +7327,14 @@ impl MeshConfig {
     /// (issue #3266), if materialization claimed one.
     pub fn sidecar_ingress_bind_override(&self, port: u16) -> Option<std::net::IpAddr> {
         self.sidecar_ingress_bind_overrides.get(&port).copied()
+    }
+
+    /// The address a stream listener on `port` binds instead of the configured
+    /// one, if any: a dedicated Sidecar ingress bind, else the bind of a
+    /// VirtualService L4 route.
+    pub fn stream_bind_override(&self, port: u16) -> Option<std::net::IpAddr> {
+        self.sidecar_ingress_bind_override(port)
+            .or_else(|| self.virtual_service_l4_binds.get(&port).copied())
     }
 }
 
