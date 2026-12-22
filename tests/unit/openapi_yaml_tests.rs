@@ -19127,6 +19127,7 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
         "mistral",
         "bedrock",
         "tgi",
+        "ollama",
     ];
     for supported in &enum_values {
         let config = json!({ "token_limit": 100000, "provider": supported });
@@ -19139,7 +19140,7 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
     }
 
     // Normalized spellings the constructor admits must validate too.
-    for normalized in &[" OPENAI ", "OpenAi", "\tTgi\n", "  bedrock"] {
+    for normalized in &[" OPENAI ", "OpenAi", "\tTgi\n", "  bedrock", "Ollama"] {
         let config = json!({ "token_limit": 100000, "provider": normalized });
         assert!(
             validator.validate(&config).is_ok(),
@@ -19184,6 +19185,10 @@ fn ai_rate_limiter_provider_enum_matches_runtime() {
     assert!(
         section.contains("`tgi`"),
         "docs must enumerate tgi as an accepted provider (GHSA-rxj9-f483-g53f)"
+    );
+    assert!(
+        section.contains("`ollama`"),
+        "docs must enumerate ollama as an accepted provider"
     );
 }
 

@@ -2226,6 +2226,9 @@ pub struct DtlsServer {
     /// suppressed. Reported on every warning so the withheld volume stays
     /// visible without one record per peer.
     handshake_timeouts: Arc<AtomicU64>,
+    /// Counts and rate-limits this listener's warnings about handshakes that
+    /// failed, shared with every spawned session driver.
+    handshake_failures: Arc<DtlsHandshakeFailureLogs>,
     /// The owning stream listener's claim on this server's UDP port in the
     /// in-process UDP port ledger (issue #5843). Every session driver keeps a
     /// clone next to its clone of `socket`, so the claim is released only once
@@ -2419,6 +2422,49 @@ fn record_dtls_handshake_timeout(
         "DTLS handshake timed out"
     );
     Some(suppressed)
+}
+
+/// The ways a frontend handshake can fail before the session is accepted. Each has
+/// its own [`DtlsHandshakeFailureLog`], so that many failures of one kind do not
+/// hide the first one of another.
+#[derive(Default)]
+struct DtlsHandshakeFailureLogs {
+    /// The engine could not use the datagram that opened the session.
+    opening_packet: DtlsHandshakeFailureLog,
+    /// The server's first flight could not be sent.
+    opening_flight: DtlsHandshakeFailureLog,
+    /// The client sent no certificate, or one that does not verify.
+    client_certificate: DtlsHandshakeFailureLog,
+}
+
+/// How often one kind of handshake failure happened, and the limiter for its warning.
+///
+/// The session ends with the failure and frees its slots right away, so neither the
+/// session limit nor the per-source limit bounds how often a client can cause one.
+/// The warning is therefore emitted at most once per limiter window, with the
+/// listener's running total and the number of records withheld since the last one.
+/// The peer address rides only on the records that are emitted.
+#[derive(Default)]
+struct DtlsHandshakeFailureLog {
+    limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
+    failures: AtomicU64,
+}
+
+impl DtlsHandshakeFailureLog {
+    /// Count one failure and warn about it unless the limiter withholds the record.
+    /// `what` is only formatted for a record that is emitted.
+    fn record(&self, peer_addr: SocketAddr, what: std::fmt::Arguments<'_>) {
+        let failures = self.failures.fetch_add(1, Ordering::Relaxed) + 1;
+        let now_ms = crate::proxy::udp_proxy::coarse_epoch_millis();
+        if let Some(suppressed) = self.limiter.on_event(now_ms) {
+            warn!(
+                client = %crate::util::client_identity::canonical_socket_addr(peer_addr),
+                failures = failures,
+                suppressed = suppressed,
+                "{what}"
+            );
+        }
+    }
 }
 
 /// Regression harness for the DTLS refusal diagnostic (issue #3289): every
@@ -2643,6 +2689,73 @@ pub(crate) async fn dtls_pre_handshake_per_source_ip_admission_for_test(
         second,
         server.per_source_ip_rejections.load(Ordering::Relaxed),
     ))
+}
+
+/// Regression harness for the opening-packet diagnostic: opens `sessions` sessions,
+/// each from its own source port, with a ClientHello whose only cipher suite does not
+/// exist. The engine refuses it, so every session driver ends right away.
+///
+/// Drives [`DtlsServer::spawn_session`] and the real session driver. The caller
+/// captures the log; the returned count is what the listener recorded.
+#[allow(dead_code)] // used through library `_test_support`
+pub(crate) async fn dtls_unusable_client_hello_failures_for_test(
+    sessions: u16,
+) -> Result<u64, String> {
+    let mut body = vec![0xFE, 0xFD];
+    body.extend_from_slice(&[0x42; 32]);
+    // Empty session id and cookie, one unknown cipher suite, null compression.
+    body.extend_from_slice(&[0, 0, 0, 2, 0, 1, 1, 0]);
+    let body_len = [0, 0, body.len() as u8];
+    let mut hello = vec![0x16, 0xFE, 0xFD, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    hello.push(12 + body.len() as u8);
+    hello.push(1);
+    hello.extend_from_slice(&body_len);
+    hello.extend_from_slice(&[0; 5]); // message_seq and fragment_offset
+    hello.extend_from_slice(&body_len);
+    hello.extend_from_slice(&body);
+    if !dtls_datagram_opens_session(&hello) {
+        return Err("the datagram must open a session".into());
+    }
+
+    let socket = UdpSocket::bind("127.0.0.1:0")
+        .await
+        .map_err(|e| format!("bind DTLS test socket: {e}"))?;
+    let config = Config::builder()
+        .build()
+        .map_err(|e| format!("build DTLS config: {e}"))?;
+    let certificate = dimpl::certificate::generate_self_signed_certificate()
+        .map_err(|e| format!("generate server certificate: {e}"))?;
+    let server = DtlsServer::from_socket_with_limits(
+        socket,
+        FrontendDtlsConfig {
+            dimpl_config: Arc::new(config),
+            certificate: certificate.into(),
+            client_cert_verifier: None,
+            client_trust: None,
+        },
+        DtlsServerLimits::default(),
+    )
+    .map_err(|e| format!("construct DTLS test server: {e}"))?;
+
+    for index in 0..sessions {
+        let peer = SocketAddr::from(([203, 0, 113, 20], 40_000u16.wrapping_add(index)));
+        server.spawn_session(peer, hello.clone(), None, None);
+        // Let the driver end, as it does between two datagrams from the socket.
+        tokio::task::yield_now().await;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
+    while server.active_session_count() > 0 {
+        if tokio::time::Instant::now() >= deadline {
+            return Err("a session driver did not end".into());
+        }
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+
+    Ok(server
+        .handshake_failures
+        .opening_packet
+        .failures
+        .load(Ordering::Relaxed))
 }
 
 /// Remove the demux entry for `peer_addr` only when it still belongs to
@@ -2988,6 +3101,7 @@ impl DtlsServer {
                 crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter::new(),
             ),
             handshake_timeouts: Arc::new(AtomicU64::new(0)),
+            handshake_failures: Arc::new(DtlsHandshakeFailureLogs::default()),
             udp_port_hold: None,
         }
     }
@@ -3569,6 +3683,7 @@ impl DtlsServer {
             .map(|timeout| tokio::time::Instant::now() + timeout);
         let handshake_timeout_warn = self.handshake_timeout_warn.clone();
         let handshake_timeouts = self.handshake_timeouts.clone();
+        let handshake_failures = self.handshake_failures.clone();
         let udp_port_hold = self.udp_port_hold.clone();
         let server_shutdown_rx = self.shutdown_tx.subscribe();
 
@@ -3634,7 +3749,9 @@ impl DtlsServer {
 
             // Process the initial ClientHello packet
             if let Err(e) = dtls.handle_packet(&initial_packet) {
-                warn!(client = %peer_addr, "DTLS initial packet error: {}", e);
+                handshake_failures
+                    .opening_packet
+                    .record(peer_addr, format_args!("DTLS initial packet error: {e}"));
                 return;
             }
 
@@ -3651,7 +3768,9 @@ impl DtlsServer {
             {
                 Ok(_) => {}
                 Err(e) => {
-                    warn!(client = %peer_addr, "DTLS initial drain error: {}", e);
+                    handshake_failures
+                        .opening_flight
+                        .record(peer_addr, format_args!("DTLS initial drain error: {e}"));
                     return;
                 }
             }
@@ -3957,9 +4076,9 @@ impl DtlsServer {
                                 // with `tls_client_cert_der = None`, bypassing DTLS
                                 // frontend mTLS. Refuse to deliver such a session.
                                 if client_cert_verifier.is_some() && !verified_peer_cert {
-                                    warn!(
-                                        client = %peer_addr,
-                                        "DTLS frontend mTLS required but client presented no verified certificate; dropping session"
+                                    handshake_failures.client_certificate.record(
+                                        peer_addr,
+                                        format_args!("DTLS frontend mTLS required but client presented no verified certificate; dropping session"),
                                     );
                                     refuse_dtls_handshake(
                                         &mut dtls,
@@ -4060,7 +4179,10 @@ impl DtlsServer {
                             Output::PeerCertChain(chain) => {
                                 if let Some(verifier) = client_cert_verifier.as_deref() {
                                     if let Err(e) = validate_client_cert(&chain, verifier) {
-                                        warn!(client = %peer_addr, "Client cert validation failed: {}", e);
+                                        handshake_failures.client_certificate.record(
+                                            peer_addr,
+                                            format_args!("Client cert validation failed: {e}"),
+                                        );
                                         refuse_dtls_handshake(
                                             &mut dtls,
                                             socket.as_ref(),

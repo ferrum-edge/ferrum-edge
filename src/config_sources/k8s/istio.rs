@@ -24,6 +24,7 @@ use crate::modes::mesh::metric_tag_cel::{
     parse_metric_tag_cel_expression, validate_metric_tag_cel_for_families,
 };
 
+use super::gateway_api::{compare_creation_timestamps, parse_k8s_timestamp};
 use super::{
     K8sAccumulator, K8sObject, K8sTranslateError, K8sTranslationOptions,
     MeshRouteDispatchDestination, MeshRouteDispatchPolicy, ProxyUpsert, RouteBackend,
@@ -49,6 +50,7 @@ use crate::config::types::{
 };
 use crate::plugins::mesh::workload_metrics::validate_istio_telemetry_config;
 use crate::startup::sanitize_startup_cause;
+use crate::time_compat::UtcTimestamp;
 
 const URI_LESS_MATCH_LISTEN_PATH: &str = "~.*";
 
@@ -3684,6 +3686,49 @@ fn mtls_mode(value: &str) -> Result<MtlsMode, String> {
             "unsupported value {other:?} (expected one of UNSET, DISABLE, PERMISSIVE, STRICT)"
         )),
     }
+}
+
+/// List the translated ServiceEntries oldest `creationTimestamp` first, then by
+/// `namespace/name`: the order every Gateway API conflict uses.
+///
+/// `MeshConfig.service_entries` is a precedence list
+/// (`service_entries_by_precedence`): when two entries need the same external
+/// host, TCP port or UDP destination, the earlier one supplies it. Objects
+/// arrive sorted by namespace, so without this step the namespace's name would
+/// decide, and a new entry could displace one that is already in use. Slices
+/// and carriers keep the order, so data planes reach the same answer.
+pub(super) fn order_service_entries_by_age(acc: &mut K8sAccumulator, objects: &[&K8sObject]) {
+    if acc.mesh.service_entries.len() < 2 {
+        return;
+    }
+    let created_at: HashMap<(&str, &str), Option<UtcTimestamp>> = objects
+        .iter()
+        .filter(|object| object.kind == "ServiceEntry")
+        .map(|object| {
+            let created = object
+                .metadata
+                .creation_timestamp
+                .as_deref()
+                .and_then(parse_k8s_timestamp);
+            (
+                (
+                    object.metadata.namespace.as_str(),
+                    object.metadata.name.as_str(),
+                ),
+                created,
+            )
+        })
+        .collect();
+    let created = |entry: &ServiceEntry| {
+        created_at
+            .get(&(entry.namespace.as_str(), entry.name.as_str()))
+            .copied()
+            .flatten()
+    };
+    acc.mesh.service_entries.sort_by(|left, right| {
+        compare_creation_timestamps(&created(left), &created(right))
+            .then_with(|| (&left.namespace, &left.name).cmp(&(&right.namespace, &right.name)))
+    });
 }
 
 fn service_entry(object: &K8sObject) -> Result<ServiceEntry, K8sTranslateError> {

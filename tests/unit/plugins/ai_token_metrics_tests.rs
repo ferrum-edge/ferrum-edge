@@ -293,6 +293,7 @@ async fn every_admitted_provider_exports_usage_to_prometheus() {
             AiProvider::Tgi => {
                 json!({"details": {"generated_tokens": 7, "prefill": vec![json!({"id": 0}); 11]}})
             }
+            AiProvider::Ollama => json!({"prompt_eval_count": 11, "eval_count": 7}),
         };
         let plugin = AiTokenMetrics::new(&json!({
             "provider": name,
@@ -2363,6 +2364,124 @@ async fn ineligible_streams_attach_no_observer() {
         encoded.metadata["ai_unmetered_reason"],
         "stream_not_inspected"
     );
+}
+
+/// Newline-delimited records are metered live, and from the collected body when
+/// another plugin buffered them or the server labelled them as plain JSON.
+#[tokio::test]
+async fn json_record_streams_are_metered_live_and_collected() {
+    let ollama = concat!(
+        "{\"model\":\"m\",\"message\":{\"content\":\"he\"},\"done\":false}\n",
+        "{\"model\":\"m\",\"done\":true,\"prompt_eval_count\":11,\"eval_count\":7}\n",
+    );
+    let cohere = concat!(
+        "{\"event_type\":\"text-generation\",\"text\":\"he\"}\n",
+        "{\"event_type\":\"stream-end\",\"response\":{\"meta\":",
+        "{\"tokens\":{\"input_tokens\":11,\"output_tokens\":7}}}}\n",
+    );
+    for (provider, content_type, body) in [
+        ("ollama", "application/x-ndjson", ollama),
+        ("cohere", "application/stream+json", cohere),
+    ] {
+        let plugin = priced_streaming_plugin(json!({}));
+        let mut ctx = create_test_context();
+        assert!(!plugin.should_buffer_response_body_for_content_type(
+            &ctx,
+            Some(content_type),
+            200,
+            &HashMap::new()
+        ));
+        let (first, rest) = body.as_bytes().split_at(body.len() / 2);
+        let forwarded =
+            drive_token_stream(&plugin, &mut ctx, 200, content_type, &[first, rest], true)
+                .await
+                .expect("the usage observer attaches to a record stream");
+        assert_eq!(forwarded.concat(), body.as_bytes(), "{content_type}");
+        assert_eq!(ctx.metadata["ai_streaming"], "true", "{content_type}");
+        assert_usage_and_metrics(&ctx, provider, Some(11), 7, Some(18), "0.000025");
+
+        for collected_type in [content_type, "application/json"] {
+            let mut ctx = create_test_context();
+            let mut headers =
+                HashMap::from([("content-type".to_string(), collected_type.to_string())]);
+            assert_continue(
+                plugin
+                    .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+                    .await,
+            );
+            assert_eq!(ctx.metadata["ai_streaming"], "true", "{collected_type}");
+            assert_usage_and_metrics(&ctx, provider, Some(11), 7, Some(18), "0.000025");
+        }
+    }
+}
+
+/// The same v1 terminal event over SSE, on the live and the buffered path.
+#[tokio::test]
+async fn cohere_v1_stream_end_is_metered_over_sse() {
+    let body = concat!(
+        "data: {\"event_type\":\"text-generation\",\"text\":\"he\"}\n\n",
+        "data: {\"event_type\":\"stream-end\",\"response\":{\"meta\":",
+        "{\"tokens\":{\"input_tokens\":11,\"output_tokens\":7}}}}\n\n",
+    )
+    .as_bytes();
+    let plugin = priced_streaming_plugin(json!({"buffer_streaming_responses": true}));
+    let mut live = create_test_context();
+    drive_token_stream(&plugin, &mut live, 200, "text/event-stream", &[body], true)
+        .await
+        .expect("observer attaches");
+    let mut collected = create_test_context();
+    let mut headers =
+        HashMap::from([("content-type".to_string(), "text/event-stream".to_string())]);
+    assert_continue(
+        plugin
+            .on_response_body(&mut collected, 200, &mut headers, body)
+            .await,
+    );
+    for ctx in [&live, &collected] {
+        assert_usage_and_metrics(ctx, "cohere", Some(11), 7, Some(18), "0.000025");
+    }
+}
+
+/// Gemini's stream without `alt=sse` is one JSON array of stream frames. Any
+/// other array keeps the reason an unreadable document has.
+#[tokio::test]
+async fn a_json_array_of_stream_frames_is_metered_as_a_stream() {
+    let frames = json!([
+        {"candidates": [{"content": {"parts": [{"text": "he"}]}}],
+            "usageMetadata": {"promptTokenCount": 11, "totalTokenCount": 11}},
+        {"candidates": [{"content": {"parts": [{"text": "y"}]}}],
+            "usageMetadata": {"promptTokenCount": 11, "candidatesTokenCount": 7,
+                "totalTokenCount": 18}}
+    ])
+    .to_string();
+    for provider in ["auto", "google"] {
+        let plugin = priced_streaming_plugin(json!({"provider": provider}));
+        let mut ctx = create_test_context();
+        assert_continue(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut json_headers(), frames.as_bytes())
+                .await,
+        );
+        assert_eq!(ctx.metadata["ai_streaming"], "true");
+        assert_usage_and_metrics(&ctx, "google", Some(11), 7, Some(18), "0.000025");
+    }
+
+    for (provider, body, reason) in [
+        ("auto", r#"[{"candidates":[]}]"#, "no_usage"),
+        ("auto", r#"[{"id":1},{"id":2}]"#, "provider_undetected"),
+        ("openai", r#"[{"id":1},{"id":2}]"#, "no_usage"),
+        ("auto", "[]", "provider_undetected"),
+    ] {
+        let plugin = priced_streaming_plugin(json!({"provider": provider}));
+        let mut ctx = create_test_context();
+        assert_continue(
+            plugin
+                .on_response_body(&mut ctx, 200, &mut json_headers(), body.as_bytes())
+                .await,
+        );
+        assert_eq!(ctx.metadata["ai_unmetered_reason"], reason, "{body}");
+        assert!(!ctx.metadata.contains_key("ai_streaming"), "{body}");
+    }
 }
 
 /// ai_token_metrics-claude-5: a stream that ends without any usage report is
