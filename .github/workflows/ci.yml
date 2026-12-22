@@ -7245,7 +7245,9 @@ jobs:
 
       # Best-effort, additive swap headroom (matching fips-clippy / fips-test-build):
       # gives `--all-targets` clippy paging headroom against future crate growth
-      # without making swap creation a hard prerequisite for Lint.
+      # without making swap creation a hard prerequisite for Lint. The file is
+      # added after setup-rust-ci, so this step prepares it for snapshot-root
+      # runners itself.
       - name: Extend runner swap for the all-targets clippy lint
         run: |
           set -uo pipefail
@@ -7253,7 +7255,8 @@ jobs:
           if sudo fallocate -l 12G "$ferrum_swap" \
             && sudo chmod 600 "$ferrum_swap" \
             && sudo mkswap "$ferrum_swap" \
-            && sudo swapon "$ferrum_swap"; then
+            && sudo swapon "$ferrum_swap" \
+            && bash .github/scripts/prewrite_snapshot_swap.sh; then
             echo "Runner swap enlarged for Lint (additive 12 GiB Ferrum swapfile)."
           else
             echo "::warning::could not enlarge runner swap; continuing on image swap with CARGO_BUILD_JOBS=1" >&2

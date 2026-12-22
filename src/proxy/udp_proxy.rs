@@ -188,28 +188,29 @@ struct UdpListenerWarnings {
 }
 
 /// How often one condition happened on a listener, and the limiter for its warning.
+/// The frontend DTLS server uses it for its own conditions.
 ///
-/// A failed setup frees its session slots right away, so no session limit bounds how
-/// often it can happen. The warning is therefore emitted at most once per limiter
-/// window, with the running total and the number of records withheld since the last
-/// one. The client address rides only on the records that are emitted.
+/// A failed setup or handshake frees its session slots right away, so no session limit
+/// bounds how often it can happen. The warning is therefore emitted at most once per
+/// limiter window, with the running total and the number of records withheld since the
+/// last one. The client address rides only on the records that are emitted.
 #[derive(Default)]
-struct UdpWarningLog {
+pub(crate) struct UdpWarningLog {
     limiter: crate::util::atomic_log_rate_limiter::AtomicLogRateLimiter,
-    events: AtomicU64,
+    pub(crate) events: AtomicU64,
 }
 
 /// The accounting an emitted record carries.
-struct UdpWarningDue {
+pub(crate) struct UdpWarningDue {
     /// Events of this kind on the listener so far, including this one.
-    total: u64,
+    pub(crate) total: u64,
     /// Events since the previous record that were counted but not logged.
-    suppressed: u64,
+    pub(crate) suppressed: u64,
 }
 
 impl UdpWarningLog {
     /// Count one event. `Some` when the caller should log it.
-    fn on_event(&self) -> Option<UdpWarningDue> {
+    pub(crate) fn on_event(&self) -> Option<UdpWarningDue> {
         let total = self
             .events
             .fetch_add(1, Ordering::Relaxed)
