@@ -1254,6 +1254,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **Request header and query rules cover every spelling of a name.** A
+  `request_transformer` header rule, a route-level request header transform, and
+  a header returned by a `pre_proxy` `serverless_function` now also remove
+  request headers that differ only in `_` versus `-`, which CGI-style backends
+  read as the same field. Query `remove`, `update`, and `rename` rules cover a
+  parameter behind a raw `;` and a `+` in a name. A `pre_proxy` function no longer
+  runs when a `forward_headers` name also arrives in another spelling; the
+  request is rejected with `ambiguous_header_spelling`.
+
 - **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
   logged with the status the client received (#7824).** When the HTTP/3 to
   gRPC bridge answered a refused, timed-out or deadline-expired backend call
