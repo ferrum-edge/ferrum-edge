@@ -26,8 +26,8 @@
 //! * Composition with Sidecar egress scope.
 //! * Target-service OWNERSHIP: a ServiceEntry's declaring namespace is the
 //!   service tier for its external host; an unrelated namespace cannot become
-//!   one by publishing a rule; contested ownership disables the tier instead
-//!   of guessing an owner; and the admission resolver never disagrees with
+//!   one by publishing a rule or by declaring the host again; and the
+//!   admission resolver never disagrees with
 //!   `destination_rule_host_specificity` in a direction that invents a tier.
 //! * CP/DP agreement on that ownership for a MACHINE-SYNTHESIZED upstream: an
 //!   EgressGateway upstream is stamped with the gateway's own namespace, so the
@@ -1160,9 +1160,9 @@ fn export_to_does_not_override_sidecar_egress_scope() {
 //
 // The service tier is a security boundary — it names the third-party namespace
 // that may write traffic policy for a destination. These cases pin that it is
-// granted only on evidence of ownership, and that an unresolvable or contested
-// owner DISABLES the tier rather than defaulting to the rule's own namespace
-// (which would let any namespace vouch for itself).
+// granted only on evidence of ownership, and that an unresolvable owner
+// DISABLES the tier rather than defaulting to the rule's own namespace (which
+// would let any namespace vouch for itself).
 
 const EXTERNAL_HOST: &str = "api.example.com";
 
@@ -1373,83 +1373,101 @@ fn client_then_service_entry_owner_then_root_resolve_in_order_for_an_external_ho
     );
 }
 
-/// Contested ownership is refused, not guessed.
+/// A host declared in several namespaces has ONE owner: the namespace whose
+/// ServiceEntry comes first, which is also the entry an EgressGateway routes
+/// the host to.
 ///
-/// Two visible ServiceEntries in DIFFERENT namespaces declare one host, so
-/// there is no single owner. The fail-closed contract is that the SERVICE TIER
-/// is disabled for that host: neither claimant may write policy for it, and
-/// only the client and root namespaces can. Picking either claimant would hand
-/// one of two mutually untrusting namespaces policy control over the other's
-/// clients; picking by iteration order would reintroduce exactly the
-/// spelling-dependent precedence #2469 removes.
+/// `service_entries` is a precedence list (the Kubernetes translator lists the
+/// oldest entry first), so the first declaration keeps the SERVICE TIER. A
+/// later declaration in another namespace neither gains policy control over
+/// the owner's clients nor switches the owner's policy off, and the namespaces'
+/// spelling decides nothing (#2469).
 #[test]
-fn ambiguous_service_entry_ownership_does_not_widen_policy_admission() {
-    let entries = vec![
-        external_service_entry("beta", "external-api", EXTERNAL_HOST),
-        external_service_entry("gamma", "external-api", EXTERNAL_HOST),
-    ];
-
-    for claimant in ["beta", "gamma"] {
+fn a_later_service_entry_neither_takes_nor_disables_the_owners_service_tier() {
+    for (owner, later) in [("beta", "gamma"), ("gamma", "beta")] {
+        let entries = vec![
+            external_service_entry(owner, "external-api", EXTERNAL_HOST),
+            external_service_entry(later, "external-api", EXTERNAL_HOST),
+        ];
         let mesh = external_host_mesh(
             entries.clone(),
-            vec![rule(
-                claimant,
-                "claimant-policy",
-                EXTERNAL_HOST,
-                2222,
-                &["*"],
-            )],
-        );
-        assert!(
-            admitted_rule_names(&mesh, "alpha").is_empty(),
-            "{claimant}: with ownership contested, neither claimant is the \
-             service tier"
+            vec![
+                rule(owner, "owner-policy", EXTERNAL_HOST, 2222, &["*"]),
+                rule(later, "later-policy", EXTERNAL_HOST, 4444, &["*"]),
+            ],
         );
         assert_eq!(
-            materialized_external_connect_timeout(mesh, "alpha", claimant).0,
+            admitted_rule_names(&mesh, "alpha"),
+            vec!["owner-policy".to_string()],
+            "{owner} declared the host first and owns it"
+        );
+        assert_eq!(
+            materialized_external_connect_timeout(mesh, "alpha", owner).0,
+            2222,
+            "{owner}: the owner's rule reaches the materialized upstream"
+        );
+
+        let later_only = external_host_mesh(
+            entries.clone(),
+            vec![rule(later, "later-policy", EXTERNAL_HOST, 4444, &["*"])],
+        );
+        assert!(
+            admitted_rule_names(&later_only, "alpha").is_empty(),
+            "{later} does not own the host, so its rule is refused"
+        );
+        assert_eq!(
+            materialized_external_connect_timeout(later_only, "alpha", owner).0,
             materialized_external_connect_timeout(
                 external_host_mesh(entries.clone(), Vec::new()),
                 "alpha",
-                claimant,
+                owner,
             )
             .0,
-            "{claimant}: and nothing reaches the materialized upstream"
+            "{later}: and nothing of it reaches the materialized upstream"
+        );
+
+        let client_and_root = external_host_mesh(
+            entries,
+            vec![
+                rule("alpha", "client-override", EXTERNAL_HOST, 1111, &["*"]),
+                rule(owner, "owner-policy", EXTERNAL_HOST, 2222, &["*"]),
+                rule("istio-system", "mesh-default", EXTERNAL_HOST, 3333, &["*"]),
+            ],
+        );
+        assert_eq!(
+            admitted_rule_names(&client_and_root, "alpha"),
+            vec!["client-override".to_string()],
+            "the client still outranks the owner and the root"
         );
     }
+}
 
-    let client_and_root = external_host_mesh(
-        entries.clone(),
+/// The client's own namespace, then the mesh root namespace, come before the
+/// listed order, on the control plane and on the data plane alike.
+#[test]
+fn the_client_and_root_namespaces_own_a_host_before_any_other_declaration() {
+    let entries = |second: &str| {
         vec![
-            rule("alpha", "client-override", EXTERNAL_HOST, 1111, &["*"]),
-            rule("istio-system", "mesh-default", EXTERNAL_HOST, 3333, &["*"]),
-        ],
-    );
+            external_service_entry("beta", "external-api", EXTERNAL_HOST),
+            external_service_entry(second, "external-api", EXTERNAL_HOST),
+        ]
+    };
+    let policy = || vec![rule("beta", "beta-policy", EXTERNAL_HOST, 2222, &["*"])];
+    for owner in ["alpha", "istio-system"] {
+        let mesh = external_host_mesh(entries(owner), policy());
+        assert!(
+            admitted_rule_names(&mesh, "alpha").is_empty(),
+            "{owner} owns the host for this client, so `beta` has no service tier"
+        );
+    }
+    let mesh = external_host_mesh(entries("gamma"), policy());
     assert_eq!(
-        admitted_rule_names(&client_and_root, "alpha"),
-        vec!["client-override".to_string()],
-        "the client and root tiers are unaffected by contested ownership, and \
-         the client still outranks the root"
-    );
-
-    let root_only = external_host_mesh(
-        entries,
-        vec![rule(
-            "istio-system",
-            "mesh-default",
-            EXTERNAL_HOST,
-            3333,
-            &["*"],
-        )],
-    );
-    assert_eq!(
-        admitted_rule_names(&root_only, "alpha"),
-        vec!["mesh-default".to_string()],
-        "and the root namespace remains the fallback"
+        admitted_rule_names(&mesh, "alpha"),
+        vec!["beta-policy".to_string()]
     );
 }
 
-/// Duplicates WITHIN one namespace are still a single owner — Istio merges
-/// those, so this must not be mistaken for contested ownership.
+/// Duplicates WITHIN one namespace are a single owner (Istio merges those).
 #[test]
 fn duplicate_service_entries_in_one_namespace_are_still_a_single_owner() {
     let mesh = external_host_mesh(

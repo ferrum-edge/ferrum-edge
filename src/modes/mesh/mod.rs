@@ -64,7 +64,7 @@ use crate::modes::mesh::config::{
     MeshOutlierDetection, MeshPolicy, MeshRequestAuthentication, MeshSimpleLb, MeshTelemetryConfig,
     MeshTrafficPolicy, MeshTrafficPolicyTls, MtlsMode, PolicyScope, Resolution, ServiceEntry,
     ServiceEntryLocation, destination_rule_exported_to_namespace, destination_rule_lookup_tier,
-    resolve_target_port, service_entry_exported_to_namespace,
+    resolve_target_port, service_entries_by_precedence, service_entry_exported_to_namespace,
 };
 use crate::modes::mesh::config_consumer::native_client::NativeMeshClientConfig;
 use crate::modes::mesh::config_consumer::stock_xds_client::StockXdsClientConfig;
@@ -14173,6 +14173,10 @@ pub(crate) fn mesh_external_udp_relay_proxy(
 /// `hosts[]`. An entry the gateway half refuses outright can never admit the
 /// source's CONNECT, so materializing a route for it would only manufacture a
 /// guaranteed black hole.
+///
+/// When two entries declare one address and port, the first in
+/// [`service_entries_by_precedence`] order supplies the route, as on the
+/// gateway.
 fn materialize_mesh_external_udp_egress_upstreams(
     config: &mut GatewayConfig,
     runtime: &MeshRuntimeConfig,
@@ -14204,7 +14208,11 @@ fn materialize_mesh_external_udp_egress_upstreams(
     let now = crate::time_compat::UtcTimestamp::now();
     let mut upstreams: Vec<Upstream> = Vec::new();
 
-    'service_entries: for entry in &mesh_slice.service_entries {
+    'service_entries: for entry in service_entries_by_precedence(
+        &mesh_slice.service_entries,
+        &runtime.namespace,
+        &mesh_slice.istio_root_namespace,
+    ) {
         if entry.location != ServiceEntryLocation::MeshExternal {
             continue;
         }
@@ -16450,8 +16458,11 @@ pub(crate) fn apply_destination_rules_with_tenant_file_roots(
         .iter()
         .filter(|entry| service_entry_exported_to_namespace(entry, client_namespace))
         .collect();
-    let service_entry_hosts =
-        index_service_entry_host_owners(visible_service_entries.iter().copied());
+    let service_entry_hosts = index_service_entry_host_owners(
+        visible_service_entries.iter().copied(),
+        client_namespace,
+        &mesh_slice.istio_root_namespace,
+    );
 
     // Istio resolves the DestinationRule for a destination HOST, so tier
     // arbitration is per destination host, not per upstream. Arbitrating per
@@ -18664,7 +18675,11 @@ fn materialize_egress_gateway_proxies(
     mesh_reserved_ports.insert(runtime.egress_listen_addr.port());
 
     let (proxies, upstreams, udp_destinations) = build_egress_proxies_and_upstreams(
-        service_entries,
+        service_entries_by_precedence(
+            service_entries,
+            &runtime.namespace,
+            &mesh_slice.istio_root_namespace,
+        ),
         &runtime.namespace,
         &mesh_reserved_ports,
         runtime.egress_stream_enabled,
@@ -18743,6 +18758,12 @@ fn materialize_egress_gateway_proxies(
 /// `(authority host, service port)` pairs a `udp`-marked CONNECT may name, with
 /// the resolved `targetPort` the gateway's local socket dials.
 ///
+/// Two entries that need the same host route, listen port or UDP destination
+/// cannot both have it: the first one in `service_entries` does, and the later
+/// one is skipped with a warning. The caller passes the entries in
+/// [`service_entries_by_precedence`] order. [`service_entry_egress_conflicts`]
+/// reports the same outcome in the losing entry's status.
+///
 /// Only entries with `location == MeshExternal` are materialized. For each
 /// qualifying entry, one upstream per port is created (keyed by host + port
 /// number). DNS-resolution entries use the ServiceEntry hosts as backend
@@ -18770,8 +18791,8 @@ fn materialize_egress_gateway_proxies(
 /// the mesh-inbound `ServerConfig` slot) and run `mesh_authz` at accept — the
 /// same authn/z as HTTP egress — unless `egress_stream_allow_plaintext` is set,
 /// which restores the legacy plaintext + unauthenticated posture.
-fn build_egress_proxies_and_upstreams(
-    service_entries: &[ServiceEntry],
+fn build_egress_proxies_and_upstreams<'a>(
+    service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
     namespace: &str,
     mesh_reserved_ports: &std::collections::HashSet<u16>,
     egress_stream_enabled: bool,
@@ -19583,6 +19604,216 @@ fn egress_health_checks() -> Option<HealthCheckConfig> {
         active: None,
         passive: Some(PassiveHealthCheck::default()),
     })
+}
+
+/// Something an EgressGateway takes from exactly one ServiceEntry.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum EgressClaim {
+    /// The route of an HTTP-family host. Routes are chosen by host alone, so
+    /// one host has one route whatever the declared port or protocol.
+    HttpHost(String),
+    /// The listener of a stream-family port. A raw stream names no host, so
+    /// one port has one listener whatever the declared host.
+    StreamPort(u16),
+    /// A UDP destination, matched as an exact authority host and port.
+    UdpDestination(String, u16),
+}
+
+impl std::fmt::Display for EgressClaim {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::HttpHost(host) => write!(f, "HTTP host {host}"),
+            Self::StreamPort(port) => write!(f, "TCP port {port}"),
+            Self::UdpDestination(host, port) => write!(f, "UDP destination {host} port {port}"),
+        }
+    }
+}
+
+/// What an EgressGateway materializes from `entry` when no other entry
+/// competes with it, by the same rules as [`build_egress_proxies_and_upstreams`].
+/// A host or port the materializer skips claims nothing.
+fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
+    let mut claims = HashSet::new();
+    if entry.location != ServiceEntryLocation::MeshExternal {
+        return claims;
+    }
+    let canonical = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let active_endpoints = || entry.endpoints.iter().filter(|ep| ep.weight != Some(0));
+    for port_spec in &entry.ports {
+        if port_spec.port == 0 {
+            continue;
+        }
+        if matches!(port_spec.protocol, AppProtocol::Udp) {
+            let endpoint_ips: Vec<String> = if entry.resolution == Resolution::Static {
+                active_endpoints()
+                    .filter_map(|ep| ep.address.trim().parse::<std::net::IpAddr>().ok())
+                    .map(|ip| ip.to_string())
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            if entry.resolution == Resolution::Static && endpoint_ips.is_empty() {
+                continue;
+            }
+            let exact_hosts = entry
+                .hosts
+                .iter()
+                .map(|host| host.trim().to_ascii_lowercase())
+                .filter(|host| !host.is_empty() && !host.contains('*'));
+            claims.extend(
+                exact_hosts
+                    .chain(endpoint_ips)
+                    .map(|host| EgressClaim::UdpDestination(host, port_spec.port)),
+            );
+            continue;
+        }
+        if egress_backend_scheme(port_spec.protocol).is_none() {
+            continue;
+        }
+        let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+        let resolves_a_target = |host: &str| {
+            !build_egress_upstream_targets(
+                entry,
+                host,
+                port_spec.port,
+                numeric_target_port.unwrap_or(port_spec.port),
+                numeric_target_port,
+                crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
+                service_port_has_named_target_port(port_spec),
+            )
+            .is_empty()
+        };
+        if egress_is_stream_protocol(port_spec.protocol) {
+            if let Some(host) = entry.hosts.first()
+                && !crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
+                    host,
+                    entry.resolution,
+                    active_endpoints().count(),
+                )
+                && resolves_a_target(host)
+            {
+                claims.insert(EgressClaim::StreamPort(port_spec.port));
+            }
+            continue;
+        }
+        claims.extend(
+            entry
+                .hosts
+                .iter()
+                .filter(|host| resolves_a_target(host))
+                .map(|host| EgressClaim::HttpHost(canonical(host))),
+        );
+    }
+    claims
+}
+
+/// One claim a ServiceEntry makes that an earlier ServiceEntry already holds.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ServiceEntryEgressConflict {
+    /// The contested host, port or destination, ready to print.
+    pub claim: String,
+    pub holder_namespace: String,
+    pub holder_name: String,
+}
+
+/// The claims each ServiceEntry loses to an earlier one, keyed by
+/// `(namespace, name)`, for the Istio status writer.
+///
+/// Entries compete when at least one namespace sees both. The order is
+/// [`service_entries_by_precedence`] as every namespace that declares neither
+/// entry sees it: the mesh root namespace first, then the listed (oldest
+/// first) order. An EgressGateway in the losing entry's own namespace still
+/// prefers that entry, which the status message says.
+pub(crate) fn service_entry_egress_conflicts(
+    service_entries: &[ServiceEntry],
+    root_namespace: &str,
+) -> HashMap<(String, String), Vec<ServiceEntryEgressConflict>> {
+    let mut holders: HashMap<EgressClaim, EgressClaimHolders<'_>> = HashMap::new();
+    let mut conflicts: HashMap<(String, String), Vec<ServiceEntryEgressConflict>> = HashMap::new();
+    for (position, entry) in
+        service_entries_by_precedence(service_entries, root_namespace, root_namespace)
+            .into_iter()
+            .enumerate()
+    {
+        let visible_in = service_entry_visible_namespaces(entry);
+        for claim in egress_claims(entry) {
+            let rendered = claim.to_string();
+            let claimants = holders.entry(claim).or_default();
+            if let Some((_, holder)) = claimants.first_seen_with(visible_in.as_deref()) {
+                conflicts
+                    .entry((entry.namespace.clone(), entry.name.clone()))
+                    .or_default()
+                    .push(ServiceEntryEgressConflict {
+                        claim: rendered,
+                        holder_namespace: holder.namespace.clone(),
+                        holder_name: holder.name.clone(),
+                    });
+            }
+            claimants.add(position, entry, visible_in.as_deref());
+        }
+    }
+    for lost in conflicts.values_mut() {
+        lost.sort_by(|left, right| left.claim.cmp(&right.claim));
+    }
+    conflicts
+}
+
+/// The first claimant of one [`EgressClaim`] per audience, with its position
+/// in precedence order. Indexed so that many private entries on one port cost
+/// one lookup each.
+#[derive(Default)]
+struct EgressClaimHolders<'a> {
+    /// The first claimant of all.
+    first: Option<(usize, &'a ServiceEntry)>,
+    /// The first claimant every namespace sees.
+    public: Option<(usize, &'a ServiceEntry)>,
+    /// The first claimant each named namespace sees.
+    by_namespace: HashMap<&'a str, (usize, &'a ServiceEntry)>,
+}
+
+impl<'a> EgressClaimHolders<'a> {
+    /// The first claimant that some namespace sees together with an entry
+    /// visible in `visible_in` (`None`: everywhere).
+    fn first_seen_with(&self, visible_in: Option<&[&str]>) -> Option<(usize, &'a ServiceEntry)> {
+        let Some(namespaces) = visible_in else {
+            return self.first;
+        };
+        namespaces
+            .iter()
+            .filter_map(|namespace| self.by_namespace.get(*namespace).copied())
+            .chain(self.public)
+            .min_by_key(|(position, _)| *position)
+    }
+
+    fn add(&mut self, position: usize, entry: &'a ServiceEntry, visible_in: Option<&[&'a str]>) {
+        let claimant = (position, entry);
+        self.first.get_or_insert(claimant);
+        let Some(namespaces) = visible_in else {
+            self.public.get_or_insert(claimant);
+            return;
+        };
+        for namespace in namespaces {
+            self.by_namespace.entry(*namespace).or_insert(claimant);
+        }
+    }
+}
+
+/// The namespaces that see `entry` under its `exportTo`, or `None` when all of
+/// them do. The inverse of [`service_entry_exported_to_namespace`].
+fn service_entry_visible_namespaces(entry: &ServiceEntry) -> Option<Vec<&str>> {
+    let declaring_namespace = entry.namespace.trim();
+    if entry.export_to.is_empty() {
+        return Some(vec![declaring_namespace]);
+    }
+    entry
+        .export_to
+        .iter()
+        .map(|target| match target.as_str() {
+            "*" => None,
+            "." => Some(declaring_namespace),
+            namespace => Some(namespace),
+        })
+        .collect()
 }
 
 /// Whether the EgressGateway refuses a wildcard host of this translated

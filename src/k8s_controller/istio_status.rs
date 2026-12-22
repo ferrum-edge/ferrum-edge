@@ -118,6 +118,7 @@ use crate::k8s_controller::status_budget::{
 use crate::k8s_controller::status_plan::{
     StatusPlanBudget, fair_work_window_iter, select_fair_work_window,
 };
+use crate::modes::mesh::{ServiceEntryEgressConflict, service_entry_egress_conflicts};
 
 const ISTIO_STATUS_PATCH_MAX_ATTEMPTS: usize = 5;
 const ISTIO_STATUS_PATCH_RETRY_BASE_MS: u64 = 10;
@@ -599,6 +600,18 @@ pub fn plan_istio_status_updates_budgeted(
     });
 
     let window = select_fair_work_window(eligible.len(), budget);
+    // One pass over the translated ServiceEntries for the whole plan: which
+    // external hosts, ports and destinations each entry loses to an earlier one.
+    let service_entry_conflicts = reuse
+        .translation
+        .config
+        .mesh
+        .as_deref()
+        .filter(|_| eligible.iter().any(|object| object.kind == "ServiceEntry"))
+        .map(|mesh| {
+            service_entry_egress_conflicts(&mesh.service_entries, &mesh.istio_root_namespace)
+        })
+        .unwrap_or_default();
     let mut updates = Vec::new();
     for (_, object) in fair_work_window_iter(&eligible, window) {
         let result = reuse.result_for(object);
@@ -615,7 +628,16 @@ pub fn plan_istio_status_updates_budgeted(
             }
             "DestinationRule" => destination_rule_status(object, result),
             "VirtualService" => virtual_service_status(object, result, &options.cluster_domain),
-            "ServiceEntry" => service_entry_status(object, result),
+            "ServiceEntry" => {
+                let conflicts = service_entry_conflicts
+                    .get(&(
+                        object.metadata.namespace.clone(),
+                        object.metadata.name.clone(),
+                    ))
+                    .map(Vec::as_slice)
+                    .unwrap_or_default();
+                service_entry_status(object, result, conflicts)
+            }
             "RequestAuthentication" => request_authentication_status(object, result, &options),
             "WorkloadEntry" => workload_entry_status(object, result, &options.cluster_domain),
             "Sidecar" => sidecar_status(
@@ -1856,6 +1878,10 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
     }
 }
 
+/// How many conflicting declarations one ServiceEntry's status lists. The
+/// total is always reported.
+const MAX_REPORTED_SERVICE_ENTRY_CONFLICTS: usize = 10;
+
 /// Status for `ServiceEntry`. Reports the resolved `resolution`/`location`
 /// (both default when omitted, matching Istio) and host/endpoint/port
 /// counts so operators can confirm Ferrum's view of an external service.
@@ -1880,6 +1906,12 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 /// wrapper over the materializer's own predicate, so the report and the skip
 /// stay in lock-step.
 ///
+/// `conflicts` lists the external hosts, TCP ports and UDP destinations this
+/// entry declares that an earlier ServiceEntry already supplies
+/// (`service_entry_egress_conflicts`). The entry stays accepted, because the
+/// rest of it is still served, with the reason `Conflicted` and the entry that
+/// holds each claim.
+///
 /// Two more wildcard refusals are reported the same way (issue #7805): any
 /// wildcard host on a UDP/DTLS port (the datagram materializer refuses every
 /// wildcard, so the "conditional" UDP note is kept only for exact hosts), and
@@ -1888,6 +1920,7 @@ fn virtual_service_clamped_fields(spec: &Value) -> Vec<&'static str> {
 fn service_entry_status(
     object: &K8sObject,
     result: Result<&K8sTranslation, &K8sTranslateError>,
+    conflicts: &[ServiceEntryEgressConflict],
 ) -> (Value, Option<Value>) {
     let resolution = object
         .spec
@@ -2079,18 +2112,14 @@ fn service_entry_status(
 
     match result {
         Ok(_translation) => {
-            let message = if deferred.is_empty() {
-                format!(
-                    "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, location: {location})"
-                )
-            } else {
-                format!(
-                    "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, \
-                     location: {location}); deferred fields: {}",
-                    deferred.join(", ")
-                )
-            };
-            let detail = json!({
+            let mut message = format!(
+                "Ferrum accepted this ServiceEntry ({host_count} host(s), resolution: {resolution}, location: {location})"
+            );
+            if !deferred.is_empty() {
+                message.push_str("; deferred fields: ");
+                message.push_str(&deferred.join(", "));
+            }
+            let mut detail = json!({
                 "translation": {
                     "hosts": host_count,
                     "endpoints": endpoint_count,
@@ -2100,7 +2129,44 @@ fn service_entry_status(
                     "deferred_fields": deferred,
                 }
             });
-            accepted_status(object, true, "Accepted", &message, Some(detail))
+            if conflicts.is_empty() {
+                return accepted_status(object, true, "Accepted", &message, Some(detail));
+            }
+            // Bounded: one entry may declare any number of hosts.
+            let reported = &conflicts[..conflicts.len().min(MAX_REPORTED_SERVICE_ENTRY_CONFLICTS)];
+            let rendered: Vec<String> = reported
+                .iter()
+                .map(|conflict| {
+                    format!(
+                        "{} (ServiceEntry {}/{})",
+                        conflict.claim, conflict.holder_namespace, conflict.holder_name
+                    )
+                })
+                .collect();
+            message.push_str(&format!(
+                "; an EgressGateway takes {} declaration(s) from another ServiceEntry that comes \
+                 first (the gateway's own namespace, then the mesh root namespace, then the \
+                 oldest ServiceEntry): {}",
+                conflicts.len(),
+                rendered.join(", ")
+            ));
+            if reported.len() < conflicts.len() {
+                message.push_str(", ...");
+            }
+            detail["translation"]["conflict_count"] = json!(conflicts.len());
+            detail["translation"]["conflicts"] = reported
+                .iter()
+                .map(|conflict| {
+                    json!({
+                        "claim": conflict.claim,
+                        "service_entry": format!(
+                            "{}/{}",
+                            conflict.holder_namespace, conflict.holder_name
+                        ),
+                    })
+                })
+                .collect();
+            accepted_status(object, true, "Conflicted", &message, Some(detail))
         }
         Err(error) => {
             let message = format!("Ferrum rejected this ServiceEntry: {error}");

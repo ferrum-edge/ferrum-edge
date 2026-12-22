@@ -2717,6 +2717,9 @@ where
         return Err(first);
     }
 
+    // Every ServiceEntry is translated: list them in precedence order.
+    istio::order_service_entries_by_age(&mut acc, &included_objects);
+
     // Resolve `ServiceEntry.workloadSelector` unconditionally before
     // `core::finalize` appends Service/identity-only Pod workloads into
     // `acc.mesh.workloads`. When pod discovery is enabled this selects from

@@ -17,7 +17,7 @@ use crate::modes::mesh::config::{
     destination_rule_is_namespace_private, destination_rule_lookup_tier, is_false, is_zero_usize,
     policy_scope_applies_to_workload, policy_scope_applies_with_waypoint,
     policy_target_attachment_applies_to_service, proxy_config_applies_to_workload,
-    scope_applies_to_workload, service_entry_applies_to_workload,
+    scope_applies_to_workload, service_entries_by_precedence, service_entry_applies_to_workload,
     virtual_service_cors_policy_exported_to_namespace,
     virtual_service_http_routes_exported_to_namespace, workload_selector_matches,
 };
@@ -4834,13 +4834,13 @@ pub(crate) fn mesh_service_identities(services: &[MeshService]) -> BTreeSet<(Str
 /// not own.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ServiceEntryHostOwner {
-    /// Exactly one namespace declares this host across every visible
-    /// ServiceEntry.
+    /// The namespace of the ServiceEntry that holds the host: the first to
+    /// declare it in precedence order.
     Owned(String),
-    /// Two or more namespaces declare it. There is no single owner, so the
-    /// service tier is refused outright for this host — see
+    /// The ServiceEntry that holds the host names no declaring namespace, so
+    /// nobody owns it and the service tier is refused for this host. See
     /// [`PolicyHostScope`].
-    Ambiguous,
+    Unowned,
 }
 
 /// Index the hosts of every ServiceEntry visible to this workload by their
@@ -4850,23 +4850,23 @@ fn visible_service_entry_hosts(
     mesh: &MeshConfig,
     workload_namespace: &str,
 ) -> BTreeMap<String, ServiceEntryHostOwner> {
-    let visible: Vec<&ServiceEntry> = mesh
+    let visible = mesh
         .service_entries
         .iter()
-        .filter(|entry| service_entry_applies_to_workload(entry, workload_namespace))
-        .collect();
-    index_service_entry_host_owners(visible)
+        .filter(|entry| service_entry_applies_to_workload(entry, workload_namespace));
+    index_service_entry_host_owners(visible, workload_namespace, &mesh.istio_root_namespace)
 }
 
-/// Index an ALREADY-VISIBLE set of ServiceEntries by the namespace that
-/// declares each host.
+/// Index an ALREADY-VISIBLE set of ServiceEntries by the namespace that owns
+/// each host for a mesh node in `namespace`.
 ///
-/// Duplicate declarations WITHIN one namespace are still a single owner —
-/// Istio merges those. Duplicates ACROSS namespaces are
-/// [`Ambiguous`](ServiceEntryHostOwner::Ambiguous): picking either owner would
-/// hand one of two mutually untrusting namespaces a policy tier over the
-/// other's clients, and picking by iteration order would make the winner
-/// depend on resource spelling — the exact defect #2469 exists to remove.
+/// When several entries declare one host, the first in
+/// [`service_entries_by_precedence`] order owns it: the node's own namespace,
+/// then the mesh root namespace, then the oldest entry. That is the entry whose
+/// route the EgressGateway materializes, so a host's route and its
+/// DestinationRules come from the same owner, and a later declaration in another
+/// namespace neither takes the host over nor switches off its owner's policy.
+/// Resource spelling never decides (#2469).
 ///
 /// Split out from [`visible_service_entry_hosts`] so the data-plane
 /// materialization pass — which consumes `MeshSlice.service_entries`, a set the
@@ -4875,9 +4875,11 @@ fn visible_service_entry_hosts(
 /// an external host by construction, not by two parallel implementations.
 pub(crate) fn index_service_entry_host_owners<'a>(
     service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
+    namespace: &str,
+    root_namespace: &str,
 ) -> BTreeMap<String, ServiceEntryHostOwner> {
     let mut hosts: BTreeMap<String, ServiceEntryHostOwner> = BTreeMap::new();
-    for entry in service_entries {
+    for entry in service_entries_by_precedence(service_entries, namespace, root_namespace) {
         let owner = entry
             .namespace
             .trim()
@@ -4888,26 +4890,15 @@ pub(crate) fn index_service_entry_host_owners<'a>(
             if host.is_empty() {
                 continue;
             }
-            // A ServiceEntry with no declaring namespace cannot vouch for an
-            // owner, so it poisons the host rather than claiming it.
-            if owner.is_empty() {
-                hosts.insert(host, ServiceEntryHostOwner::Ambiguous);
-                continue;
-            }
-            match hosts.entry(host) {
-                std::collections::btree_map::Entry::Vacant(slot) => {
-                    slot.insert(ServiceEntryHostOwner::Owned(owner.clone()));
+            hosts.entry(host).or_insert_with(|| {
+                // A ServiceEntry with no declaring namespace cannot vouch for
+                // an owner.
+                if owner.is_empty() {
+                    ServiceEntryHostOwner::Unowned
+                } else {
+                    ServiceEntryHostOwner::Owned(owner.clone())
                 }
-                std::collections::btree_map::Entry::Occupied(mut slot) => {
-                    let same_owner = matches!(
-                        slot.get(),
-                        ServiceEntryHostOwner::Owned(existing) if *existing == owner
-                    );
-                    if !same_owner {
-                        slot.insert(ServiceEntryHostOwner::Ambiguous);
-                    }
-                }
-            }
+            });
         }
     }
     hosts
@@ -4918,8 +4909,8 @@ pub(crate) fn index_service_entry_host_owners<'a>(
 /// `.svc`-qualified syntax and the service inventory have both declined, so a
 /// ServiceEntry can never claim a Kubernetes host by declaring the same string.
 ///
-/// `None` for a host no visible ServiceEntry declares and for a contested one
-/// ([`Ambiguous`](ServiceEntryHostOwner::Ambiguous)): with no single owner the
+/// `None` for a host no visible ServiceEntry declares and for an
+/// [`Unowned`](ServiceEntryHostOwner::Unowned) one: without an owner the
 /// service tier is REFUSED for that host, never guessed. Host normalization
 /// lives here so every caller keys the index the same way — the index is built
 /// from trimmed, lowercased hosts, while callers hold anything from a rule's
@@ -4931,7 +4922,7 @@ fn service_entry_host_owner<'a>(
     let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
     match service_entry_hosts.get(&host) {
         Some(ServiceEntryHostOwner::Owned(namespace)) => Some(namespace.as_str()),
-        Some(ServiceEntryHostOwner::Ambiguous) | None => None,
+        Some(ServiceEntryHostOwner::Unowned) | None => None,
     }
 }
 
@@ -7746,12 +7737,11 @@ type DestinationRuleGroupKey = (Option<String>, String);
 /// admitted at the service tier only when it names a registry destination its
 /// own namespace owns (`wildcard_destination_rule_admitted_destination`,
 /// issue #7395). A host whose owner cannot be established —
-/// an external host with no visible ServiceEntry, one claimed by ServiceEntries
-/// in two different namespaces, or an unqualified two-label host absent from
-/// the service inventory — has NO service tier, so only the client namespace
-/// and the configured root namespace may write policy for it. That is the
-/// fail-closed direction: it narrows admission, and an unrelated namespace can
-/// never nominate itself as the owner of a host it does not own.
+/// an external host with no visible ServiceEntry, or an unqualified two-label
+/// host absent from the service inventory — has NO service tier, so only the
+/// client namespace and the configured root namespace may write policy for it.
+/// That is the fail-closed direction: it narrows admission, and an unrelated
+/// namespace can never nominate itself as the owner of a host it does not own.
 ///
 /// Tier resolution groups by the RESOLVED destination — owning namespace plus
 /// canonical host — and keeps only the most specific tier present in each
@@ -7913,12 +7903,12 @@ fn is_wildcard_destination_rule_host(host: &str) -> bool {
 /// `owner` when it is `Some` (the service-tier question: does the rule's own
 /// namespace own something it covers?).
 ///
-/// Destinations are the in-cluster Services and the ServiceEntry hosts with a
-/// single owner, wildcard ServiceEntry hosts included. Ownership comes from
+/// Destinations are the in-cluster Services and the ServiceEntry hosts,
+/// wildcard ServiceEntry hosts included. Ownership comes from
 /// the same evidence, in the same order, as every other service-tier decision
 /// ([`destination_host_owner`]): an in-cluster Service is owned by its
-/// namespace, an external host by the single namespace whose visible
-/// ServiceEntry declares it. It is NEVER inferred from the rule's declaring
+/// namespace, an external host by the namespace whose visible ServiceEntry
+/// holds it. It is NEVER inferred from the rule's declaring
 /// namespace alone. Each matched destination is offered to the caller's gate
 /// (`extra_admits`) as that destination (its owning namespace and host
 /// aliases), so the Sidecar egress scope judges the concrete host.
@@ -8185,10 +8175,10 @@ fn destination_rule_host_scope(
 pub(crate) struct PolicyHostScope {
     /// The namespace that owns the target service, when it is established by
     /// evidence: the service inventory, the host's own `*.svc[.domain]`
-    /// structure, an unambiguously-declared visible ServiceEntry, or Istio
+    /// structure, the visible ServiceEntry that holds the host, or Istio
     /// short-name resolution against the policy's own namespace.
     ///
-    /// `None` means ownership is UNKNOWN or AMBIGUOUS, which disables the
+    /// `None` means ownership is UNKNOWN, which disables the
     /// service tier entirely — only the client namespace and the configured
     /// root namespace may then write policy for this host. It is never
     /// back-filled with the policy's own namespace: that is precisely how an
@@ -8336,7 +8326,7 @@ fn policy_target_service_ref(
 pub(crate) enum DestinationHostOwner {
     /// An in-cluster Kubernetes Service.
     ClusterService { name: String, namespace: String },
-    /// An external host owned by exactly one visible ServiceEntry.
+    /// An external host held by a visible ServiceEntry.
     ExternalHost { namespace: String },
 }
 
@@ -8363,9 +8353,9 @@ impl DestinationHostOwner {
 ///    two-label external DNS name (`example.com` must not nominate a namespace
 ///    `com`), and a cluster Service outranks any ServiceEntry declaring the
 ///    same string.
-/// 3. an external host declared by a ServiceEntry the consumer can see.
-///    Contested ownership resolves to `None`, NOT to a guess — refusing narrows
-///    admission, guessing would widen it.
+/// 3. an external host declared by a ServiceEntry the consumer can see. When
+///    several namespaces declare it, the one whose entry comes first in
+///    `service_entries_by_precedence` order owns it.
 ///
 /// Istio's short-name self-scoping (`reviews` authored in `beta` IS
 /// `beta/reviews`) is deliberately NOT here: it reads the POLICY's own
@@ -8402,7 +8392,7 @@ pub(crate) fn destination_host_owner(
     }
     // A wildcard host is never a Kubernetes Service; the only destination it
     // can name is a registered wildcard ServiceEntry host (`*.example.com`),
-    // owned like any external host by the single namespace that declares it
+    // owned like any external host by the namespace whose entry holds it
     // (issue #7395). Checked before the syntax arms, which would otherwise
     // read `*.beta.svc` as a Service named `*`.
     if host.contains('*') {
@@ -8448,7 +8438,7 @@ pub(crate) fn destination_host_owner(
         });
     }
 
-    // An exact ServiceEntry host decides (a contested one owns nothing).
+    // An exact ServiceEntry host decides.
     // Otherwise the concrete host is a member of the most specific registered
     // wildcard ServiceEntry host covering it (issue #7395): `api.one.example.com`
     // under `*.example.com` belongs to the namespace that declares that
@@ -8465,7 +8455,7 @@ pub(crate) fn destination_host_owner(
 
 /// The owner of the most specific registered wildcard ServiceEntry host
 /// (`*.example.com`) covering concrete `host` (already canonical), or `None`
-/// when none covers it or the most specific one is contested. `*.example.com`
+/// when none covers it or the most specific one is unowned. `*.example.com`
 /// covers `api.example.com` and `a.b.example.com`, never `example.com`.
 fn wildcard_service_entry_host_owner<'a>(
     service_entry_hosts: &'a BTreeMap<String, ServiceEntryHostOwner>,
@@ -8489,7 +8479,7 @@ fn wildcard_service_entry_host_owner<'a>(
     }
     match best?.1 {
         ServiceEntryHostOwner::Owned(namespace) => Some(namespace.as_str()),
-        ServiceEntryHostOwner::Ambiguous => None,
+        ServiceEntryHostOwner::Unowned => None,
     }
 }
 

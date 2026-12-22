@@ -763,6 +763,32 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### The oldest ServiceEntry supplies a contested external host
+
+An EgressGateway has one route per HTTP-family host, one listener per TCP port
+and one admission per UDP `(host, port)`. When ServiceEntries in several
+namespaces declared the same one, the gateway took the entry whose namespace
+sorts first. It now uses this order:
+
+1. an entry in the gateway's own namespace;
+2. an entry in the mesh root namespace (`istio-system` by default);
+3. the oldest entry (`metadata.creationTimestamp`, then `namespace/name`; file
+   and native configuration use the listed order).
+
+The entry that comes first also owns the host for DestinationRule lookup. A
+host declared in two namespaces used to have no owner, so a rule from either
+namespace was ignored; the first entry's namespace now keeps its rules, and the
+other namespace's rules stay ignored.
+
+**How to check.** Look for ServiceEntries with the `FerrumAccepted` reason
+`Conflicted`. `status.ferrum.translation.conflicts` names each contested
+declaration and the entry that supplies it. A host whose entries sit in several
+namespaces may be routed to a different entry's endpoints after the upgrade.
+
+**How to fix.** Keep one entry per external host and TCP port, or declare it in
+the gateway's own namespace or the mesh root namespace. Restrict
+`spec.exportTo` on entries that only one team uses.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

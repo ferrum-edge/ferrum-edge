@@ -3073,6 +3073,44 @@ pub fn service_entry_exported_to_namespace(entry: &ServiceEntry, workload_namesp
     export_visibility_admits(&entry.export_to, &entry.namespace, workload_namespace)
 }
 
+/// The order in which a mesh node in `namespace` settles competing
+/// ServiceEntries. The first entry to make a claim holds it.
+///
+/// ServiceEntries compete when only one of them can supply something: the
+/// route of an external host on an EgressGateway, a TCP egress port, a UDP
+/// `(host, port)`, or the namespace whose DestinationRules govern a host.
+/// Every one of those decisions walks the entries in this order, on the
+/// control plane and on the data plane, so the entry that supplies a host's
+/// route is also the entry whose namespace may shape it:
+///
+/// 1. entries in the node's own namespace;
+/// 2. entries in the mesh root namespace;
+/// 3. all other entries, in the order the configuration lists them. The
+///    Kubernetes translator lists them oldest first, and slices and carriers keep
+///    that order, so a namespace's name never decides and a newer entry never
+///    displaces an older one.
+pub(crate) fn service_entries_by_precedence<'a>(
+    service_entries: impl IntoIterator<Item = &'a ServiceEntry>,
+    namespace: &str,
+    root_namespace: &str,
+) -> Vec<&'a ServiceEntry> {
+    let namespace = namespace.trim();
+    let root_namespace = root_namespace.trim();
+    let mut ordered: Vec<&'a ServiceEntry> = service_entries.into_iter().collect();
+    // `sort_by_key` is stable: entries of one rank keep their listed order.
+    ordered.sort_by_key(|entry| {
+        let declaring_namespace = entry.namespace.trim();
+        if declaring_namespace == namespace {
+            0u8
+        } else if declaring_namespace == root_namespace {
+            1
+        } else {
+            2
+        }
+    });
+    ordered
+}
+
 /// The ONE `exportTo` visibility evaluator, shared by ServiceEntry,
 /// DestinationRule, and VirtualService-derived CORS policy so the three can
 /// never drift apart.
