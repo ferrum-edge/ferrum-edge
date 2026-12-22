@@ -350,6 +350,13 @@ fn the_owners_destination_rule_stays_in_force_on_a_contested_host() {
     }
 }
 
+fn status_for<'a>(updates: &'a [IstioStatusUpdate], namespace: &str) -> &'a IstioStatusUpdate {
+    updates
+        .iter()
+        .find(|update| update.namespace == namespace)
+        .unwrap_or_else(|| panic!("status for {namespace}"))
+}
+
 fn accepted_condition(update: &IstioStatusUpdate) -> (&str, &str, &str) {
     let condition = update.status["conditions"]
         .as_array()
@@ -411,15 +418,9 @@ fn a_service_entry_reports_the_declarations_another_one_supplies() {
     right.spec["exportTo"] = json!(["."]);
 
     let updates = plan_istio_status_updates(&[newer, left, owner, right, private], options());
-    let update = |namespace: &str| {
-        updates
-            .iter()
-            .find(|update| update.namespace == namespace)
-            .unwrap_or_else(|| panic!("status for {namespace}"))
-    };
 
     for namespace in ["apps-dev", "tools"] {
-        let update = update(namespace);
+        let update = status_for(&updates, namespace);
         let (status, reason, message) = accepted_condition(update);
         assert_eq!((status, reason), ("True", "Conflicted"), "{message}");
         assert!(message.contains("payments/api"), "{message}");
@@ -432,10 +433,177 @@ fn a_service_entry_reports_the_declarations_another_one_supplies() {
         );
     }
     for namespace in ["payments", "left", "right"] {
-        let update = update(namespace);
+        let update = status_for(&updates, namespace);
         let (status, reason, message) = accepted_condition(update);
         assert_eq!((status, reason), ("True", "Accepted"), "{message}");
         let detail = update.ferrum_detail.as_ref().expect("translation detail");
         assert!(detail["translation"].get("conflicts").is_none());
     }
+}
+
+/// An entry at the sizes the Istio CRD allows, with `exportTo` at its limit of
+/// 64 names: `<namespace>-1` to `<namespace>-63` and `last_export`.
+///
+/// None of its first 249 HTTP ports resolves on an endpoint, so its hosts are
+/// served from the last one.
+fn large_service_entry(namespace: &str, created: &str, last_export: &str) -> K8sObject {
+    let hosts: Vec<String> = (0..256).map(|n| format!("h{n}.example.com")).collect();
+    let mut ports: Vec<Value> = (1..250)
+        .map(|n| json!({"number": n, "name": format!("unmapped-{n}"), "protocol": "HTTP"}))
+        .collect();
+    ports.push(json!({"number": 443, "name": "web", "protocol": "HTTPS"}));
+    ports.push(json!({"number": 5432, "name": "db", "protocol": "TCP"}));
+    ports.extend(
+        (5001..5006).map(|n| json!({"number": n, "name": format!("udp-{n}"), "protocol": "UDP"})),
+    );
+    let endpoints: Vec<Value> = (0..4096)
+        .map(|n| {
+            json!({
+                "address": format!("10.0.{}.{}", n / 256, n % 256),
+                "ports": {"web": 8443, "db": 5432}
+            })
+        })
+        .collect();
+    let mut export_to: Vec<String> = (1..64).map(|n| format!("{namespace}-{n}")).collect();
+    export_to.push(last_export.to_string());
+    object(
+        "ServiceEntry",
+        namespace,
+        "api",
+        created,
+        json!({
+            "hosts": hosts,
+            "location": "MESH_EXTERNAL",
+            "resolution": "STATIC",
+            "ports": ports,
+            "endpoints": endpoints,
+            "exportTo": export_to
+        }),
+    )
+}
+
+/// The report runs on the control plane over every namespace's entries, so
+/// its cost must not multiply an entry's lists with each other. The counts
+/// below show how much one entry can claim: 256 hosts on 5 UDP ports and 4096
+/// endpoint addresses are still at most the 256 destinations a gateway admits.
+#[test]
+fn large_service_entries_report_their_conflicts() {
+    let mut small = service_entry(
+        "small",
+        NEWER,
+        "h255.example.com",
+        (443, "HTTPS"),
+        OTHER_ENDPOINT,
+    );
+    small.spec["hosts"] = json!(["h255.example.com", "free.example.com"]);
+    small.spec["ports"] = json!([
+        {"number": 443, "name": "web", "protocol": "HTTPS"},
+        {"number": 5432, "name": "db", "protocol": "TCP"},
+        {"number": 5001, "name": "udp-first", "protocol": "UDP"},
+        {"number": 5005, "name": "udp-last", "protocol": "UDP"}
+    ]);
+    small.spec["exportTo"] = json!([GATEWAY_NAMESPACE]);
+
+    let updates = plan_istio_status_updates(
+        &[
+            large_service_entry("payments", OLDER, GATEWAY_NAMESPACE),
+            large_service_entry("apps-dev", NEWER, GATEWAY_NAMESPACE),
+            // The same declarations where no namespace sees the others.
+            large_service_entry("apart", NEWER, "elsewhere"),
+            small,
+        ],
+        options(),
+    );
+
+    let apps = status_for(&updates, "apps-dev");
+    let (status, reason, message) = accepted_condition(apps);
+    assert_eq!((status, reason), ("True", "Conflicted"), "{message}");
+    let detail = apps.ferrum_detail.as_ref().expect("translation detail");
+    assert_eq!(
+        detail["translation"]["conflict_count"],
+        256 + 1 + 256,
+        "every HTTP host, the TCP port and the UDP destinations a gateway admits"
+    );
+    assert!(
+        detail["translation"]["conflicts"]
+            .as_array()
+            .expect("conflicts")
+            .iter()
+            .all(|conflict| conflict["service_entry"] == "payments/api")
+    );
+
+    // The large entry's UDP destinations are used up by its first UDP port.
+    let small = status_for(&updates, "small");
+    let detail = small.ferrum_detail.as_ref().expect("translation detail");
+    assert_eq!(
+        detail["translation"]["conflicts"],
+        json!([
+            {"claim": "HTTP host h255.example.com", "service_entry": "payments/api"},
+            {"claim": "TCP port 5432", "service_entry": "payments/api"},
+            {"claim": "UDP destination h255.example.com port 5001", "service_entry": "payments/api"}
+        ])
+    );
+
+    for namespace in ["payments", "apart"] {
+        let (status, reason, message) = accepted_condition(status_for(&updates, namespace));
+        assert_eq!((status, reason), ("True", "Accepted"), "{message}");
+    }
+}
+
+/// What the gateway skips in the older entry it takes from the newer one, so
+/// the newer entry has no conflict to report.
+#[test]
+fn a_declaration_the_gateway_skips_holds_nothing() {
+    let _env = EnvGuard::new(&[]);
+    let host = "pay.example.com";
+    let accepted = |objects: &[K8sObject], case: &str| {
+        let updates = plan_istio_status_updates(objects, options());
+        let (status, reason, message) = accepted_condition(status_for(&updates, "apps-dev"));
+        assert_eq!((status, reason), ("True", "Accepted"), "{case}: {message}");
+    };
+
+    // No endpoint maps the port's name.
+    let mut unresolved = service_entry("payments", OLDER, host, (443, "HTTPS"), OWNER_ENDPOINT);
+    unresolved.spec["endpoints"] = json!([{"address": OWNER_ENDPOINT, "ports": {"other": 8443}}]);
+    // The generated proxy and upstream ids would be too long.
+    let mut long_name = service_entry("payments", OLDER, host, (443, "HTTPS"), OWNER_ENDPOINT);
+    long_name.metadata.name = "a".repeat(240);
+    for (older, case) in [(unresolved, "unresolved port"), (long_name, "long name")] {
+        let objects = vec![
+            older,
+            service_entry("apps-dev", NEWER, host, (443, "HTTPS"), OTHER_ENDPOINT),
+        ];
+        accepted(&objects, case);
+        let gateway = egress_gateway(objects);
+        assert_eq!(
+            target_hosts(&gateway, proxy_for_host(&gateway, host)),
+            vec![OTHER_ENDPOINT.to_string()],
+            "{case}"
+        );
+    }
+
+    // A UDP destination dials at most 64 endpoints, so the 65th address is
+    // still free.
+    let mut many = service_entry("payments", OLDER, host, (5353, "UDP"), OWNER_ENDPOINT);
+    many.spec["endpoints"] = (1..=65)
+        .map(|n| json!({"address": format!("198.51.100.{n}")}))
+        .collect();
+    let objects = vec![
+        many,
+        service_entry(
+            "apps-dev",
+            NEWER,
+            "resolver.example.com",
+            (5353, "UDP"),
+            "198.51.100.65",
+        ),
+    ];
+    accepted(&objects, "address past the endpoint limit");
+    let gateway = egress_gateway(objects);
+    let destination = mesh(&gateway)
+        .egress_udp_destinations
+        .iter()
+        .find(|destination| destination.host == "198.51.100.65")
+        .expect("the address is admitted");
+    assert_eq!(destination.namespace, "apps-dev");
 }

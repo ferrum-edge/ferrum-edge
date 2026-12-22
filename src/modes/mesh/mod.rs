@@ -19167,23 +19167,7 @@ fn resolve_static_udp_dial_endpoints(
             );
             continue;
         };
-        let has_named_target_port = matches!(
-            port_spec.target_port.as_ref(),
-            Some(crate::modes::mesh::config::ServiceTargetPort::Name(name)) if !name.is_empty()
-        );
-        let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
-        let Some(port) = (match (numeric_target_port, lookup_key, has_named_target_port) {
-            (Some(numeric), _, _) => Some(numeric),
-            // When a named `target_port` was declared, an absent endpoint port
-            // mapping means the target failed to resolve (or was transport-
-            // incompatible) — exclude this endpoint rather than silently
-            // dialing the service port.
-            (None, Some(key), true) => endpoint.ports.get(key).copied(),
-            (None, Some(key), false) => {
-                Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
-            }
-            (None, None, _) => Some(port_spec.port),
-        }) else {
+        let Some(port) = udp_endpoint_dial_port(endpoint, port_spec, numeric_target_port) else {
             continue;
         };
         if port == 0 {
@@ -19218,6 +19202,29 @@ fn resolve_static_udp_dial_endpoints(
         endpoints.push(MeshEgressUdpDialEndpoint { host, port });
     }
     endpoints
+}
+
+/// The port a UDP egress port dials on one declared endpoint, or `None` when
+/// the endpoint does not resolve it.
+fn udp_endpoint_dial_port(
+    endpoint: &crate::modes::mesh::config::MeshEndpoint,
+    port_spec: &crate::modes::mesh::config::ServicePort,
+    numeric_target_port: Option<u16>,
+) -> Option<u16> {
+    let lookup_key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+    let has_named_target_port = service_port_has_named_target_port(port_spec);
+    match (numeric_target_port, lookup_key, has_named_target_port) {
+        (Some(numeric), _, _) => Some(numeric),
+        // When a named `target_port` was declared, an absent endpoint port
+        // mapping means the target failed to resolve (or was transport-
+        // incompatible) — exclude this endpoint rather than silently
+        // dialing the service port.
+        (None, Some(key), true) => endpoint.ports.get(key).copied(),
+        (None, Some(key), false) => {
+            Some(endpoint.ports.get(key).copied().unwrap_or(port_spec.port))
+        }
+        (None, None, _) => Some(port_spec.port),
+    }
 }
 
 /// Insert one `(host, port)` admission with its precomputed dial endpoints,
@@ -19632,77 +19639,103 @@ impl std::fmt::Display for EgressClaim {
 /// What an EgressGateway materializes from `entry` when no other entry
 /// competes with it, by the same rules as [`build_egress_proxies_and_upstreams`].
 /// A host or port the materializer skips claims nothing.
+///
+/// The control plane asks this about every ServiceEntry in the cluster, so the
+/// work and the result stay linear in the size of the entry: each port is
+/// resolved at most once, HTTP-family ports are done once one of them has
+/// claimed the hosts, and an entry claims no more UDP destinations than one
+/// gateway admits.
 fn egress_claims(entry: &ServiceEntry) -> HashSet<EgressClaim> {
     let mut claims = HashSet::new();
     if entry.location != ServiceEntryLocation::MeshExternal {
         return claims;
     }
-    let canonical = |host: &str| host.trim().trim_end_matches('.').to_ascii_lowercase();
-    let active_endpoints = || entry.endpoints.iter().filter(|ep| ep.weight != Some(0));
+    let targets = EgressTargetResolution::new(entry);
+    let is_static = entry.resolution == Resolution::Static;
+
+    let stream_host_is_served = entry.hosts.first().is_some_and(|host| {
+        !crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
+            host,
+            entry.resolution,
+            targets.active_endpoints,
+        ) && egress_resource_ids_fit_every_port(entry, host)
+    });
+    let mut http_hosts_are_claimed = false;
+
+    // Only the first destinations and endpoints fit a gateway's caps, so the
+    // rest of an oversized entry is never served and claims nothing. Each UDP
+    // port repeats the host, so one longer than a DNS name can be (253) is left
+    // out as well.
+    let udp_hosts: Vec<String> = entry
+        .hosts
+        .iter()
+        .map(|host| host.trim().to_ascii_lowercase())
+        .filter(|host| (1..=253).contains(&host.len()) && !host.contains('*'))
+        .take(MAX_EGRESS_UDP_DESTINATIONS)
+        .collect();
+    let udp_endpoints: Vec<_> = entry
+        .endpoints
+        .iter()
+        .filter(|endpoint| is_static && endpoint.weight != Some(0))
+        .filter_map(|endpoint| {
+            let ip: std::net::IpAddr = endpoint.address.trim().parse().ok()?;
+            Some((ip.to_string(), endpoint))
+        })
+        .take(MAX_EGRESS_UDP_DIAL_ENDPOINTS)
+        .collect();
+    let mut udp_claims = 0usize;
+
     for port_spec in &entry.ports {
         if port_spec.port == 0 {
             continue;
         }
         if matches!(port_spec.protocol, AppProtocol::Udp) {
-            let endpoint_ips: Vec<String> = if entry.resolution == Resolution::Static {
-                active_endpoints()
-                    .filter_map(|ep| ep.address.trim().parse::<std::net::IpAddr>().ok())
-                    .map(|ip| ip.to_string())
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if entry.resolution == Resolution::Static && endpoint_ips.is_empty() {
+            let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
+            let dialed_ips: Vec<&String> = udp_endpoints
+                .iter()
+                .filter(|(_, endpoint)| {
+                    udp_endpoint_dial_port(endpoint, port_spec, numeric_target_port)
+                        .is_some_and(|port| port != 0)
+                })
+                .map(|(ip, _)| ip)
+                .collect();
+            if is_static && dialed_ips.is_empty() {
                 continue;
             }
-            let exact_hosts = entry
-                .hosts
-                .iter()
-                .map(|host| host.trim().to_ascii_lowercase())
-                .filter(|host| !host.is_empty() && !host.contains('*'));
-            claims.extend(
-                exact_hosts
-                    .chain(endpoint_ips)
-                    .map(|host| EgressClaim::UdpDestination(host, port_spec.port)),
-            );
+            for host in udp_hosts.iter().chain(dialed_ips) {
+                if udp_claims >= MAX_EGRESS_UDP_DESTINATIONS {
+                    break;
+                }
+                if claims.insert(EgressClaim::UdpDestination(host.clone(), port_spec.port)) {
+                    udp_claims += 1;
+                }
+            }
             continue;
         }
         if egress_backend_scheme(port_spec.protocol).is_none() {
             continue;
         }
-        let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
-        let resolves_a_target = |host: &str| {
-            !build_egress_upstream_targets(
-                entry,
-                host,
-                port_spec.port,
-                numeric_target_port.unwrap_or(port_spec.port),
-                numeric_target_port,
-                crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
-                service_port_has_named_target_port(port_spec),
-            )
-            .is_empty()
-        };
         if egress_is_stream_protocol(port_spec.protocol) {
-            if let Some(host) = entry.hosts.first()
-                && !crate::modes::mesh::config::egress_host_is_unresolvable_wildcard(
-                    host,
-                    entry.resolution,
-                    active_endpoints().count(),
-                )
-                && resolves_a_target(host)
-            {
+            if stream_host_is_served && targets.resolves(port_spec) {
                 claims.insert(EgressClaim::StreamPort(port_spec.port));
             }
             continue;
         }
-        claims.extend(
-            entry
-                .hosts
-                .iter()
-                .filter(|host| resolves_a_target(host))
-                .map(|host| EgressClaim::HttpHost(canonical(host))),
-        );
+        // Whether a port resolves does not depend on the host, so the first
+        // one that does claims all of them.
+        if !http_hosts_are_claimed && targets.resolves(port_spec) {
+            http_hosts_are_claimed = true;
+            claims.extend(
+                entry
+                    .hosts
+                    .iter()
+                    .filter(|host| egress_resource_ids_fit_every_port(entry, host))
+                    .map(|host| {
+                        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+                        EgressClaim::HttpHost(host)
+                    }),
+            );
+        }
     }
     claims
 }
@@ -19728,82 +19761,117 @@ pub(crate) fn service_entry_egress_conflicts(
     service_entries: &[ServiceEntry],
     root_namespace: &str,
 ) -> HashMap<(String, String), Vec<ServiceEntryEgressConflict>> {
-    let mut holders: HashMap<EgressClaim, EgressClaimHolders<'_>> = HashMap::new();
-    let mut conflicts: HashMap<(String, String), Vec<ServiceEntryEgressConflict>> = HashMap::new();
-    for (position, entry) in
+    let claimants: Vec<EgressClaimant<'_>> =
         service_entries_by_precedence(service_entries, root_namespace, root_namespace)
             .into_iter()
             .enumerate()
-    {
-        let visible_in = service_entry_visible_namespaces(entry);
-        for claim in egress_claims(entry) {
-            let rendered = claim.to_string();
-            let claimants = holders.entry(claim).or_default();
-            if let Some((_, holder)) = claimants.first_seen_with(visible_in.as_deref()) {
-                conflicts
-                    .entry((entry.namespace.clone(), entry.name.clone()))
-                    .or_default()
-                    .push(ServiceEntryEgressConflict {
-                        claim: rendered,
-                        holder_namespace: holder.namespace.clone(),
-                        holder_name: holder.name.clone(),
-                    });
+            .map(|(position, entry)| EgressClaimant {
+                position,
+                entry,
+                visible_in: service_entry_visible_namespaces(entry),
+            })
+            .collect();
+    let mut holders: HashMap<EgressClaim, EgressClaimHolders<'_>> = HashMap::new();
+    let mut conflicts = HashMap::new();
+    for claimant in &claimants {
+        // Two entries often contest many claims; whether they meet in some
+        // namespace is worked out once.
+        let mut met: HashMap<usize, bool> = HashMap::new();
+        let mut lost = Vec::new();
+        for claim in egress_claims(claimant.entry) {
+            let holder = holders.get(&claim).and_then(|held| {
+                held.first_met(|earlier| {
+                    *met.entry(earlier.position)
+                        .or_insert_with(|| earlier.meets(claimant))
+                })
+            });
+            if let Some(holder) = holder {
+                lost.push(ServiceEntryEgressConflict {
+                    claim: claim.to_string(),
+                    holder_namespace: holder.entry.namespace.clone(),
+                    holder_name: holder.entry.name.clone(),
+                });
             }
-            claimants.add(position, entry, visible_in.as_deref());
+            holders.entry(claim).or_default().add(claimant);
         }
-    }
-    for lost in conflicts.values_mut() {
-        lost.sort_by(|left, right| left.claim.cmp(&right.claim));
+        if !lost.is_empty() {
+            lost.sort_by(|left, right| left.claim.cmp(&right.claim));
+            let entry = claimant.entry;
+            conflicts.insert((entry.namespace.clone(), entry.name.clone()), lost);
+        }
     }
     conflicts
 }
 
-/// The first claimant of one [`EgressClaim`] per audience, with its position
-/// in precedence order. Indexed so that many private entries on one port cost
-/// one lookup each.
+/// How many ServiceEntries with a limited `exportTo` each [`EgressClaim`]
+/// remembers. The report compares the audiences of two entries one pair at a
+/// time, so the number of pairs per claim needs a bound. Past it a conflict
+/// between two such entries can go unreported, or name a later public entry as
+/// the holder; an entry that is alone in its namespaces is never reported.
+const MAX_LIMITED_EGRESS_CLAIMANTS: usize = 128;
+
+/// A ServiceEntry in the walk of [`service_entry_egress_conflicts`].
+struct EgressClaimant<'a> {
+    position: usize,
+    entry: &'a ServiceEntry,
+    /// See [`service_entry_visible_namespaces`]. Kept per entry rather than per
+    /// claim, so the sizes of the two lists do not multiply.
+    visible_in: Option<HashSet<&'a str>>,
+}
+
+impl EgressClaimant<'_> {
+    /// Whether some namespace sees both entries.
+    fn meets(&self, other: &EgressClaimant<'_>) -> bool {
+        match (&self.visible_in, &other.visible_in) {
+            (Some(left), Some(right)) => !left.is_disjoint(right),
+            _ => true,
+        }
+    }
+}
+
+/// The entries that make one [`EgressClaim`], as far as a later one can lose
+/// to them.
 #[derive(Default)]
 struct EgressClaimHolders<'a> {
-    /// The first claimant of all.
-    first: Option<(usize, &'a ServiceEntry)>,
-    /// The first claimant every namespace sees.
-    public: Option<(usize, &'a ServiceEntry)>,
-    /// The first claimant each named namespace sees.
-    by_namespace: HashMap<&'a str, (usize, &'a ServiceEntry)>,
+    /// Entries with a limited `exportTo` ahead of the first public one, in
+    /// precedence order, at most [`MAX_LIMITED_EGRESS_CLAIMANTS`].
+    limited: Vec<&'a EgressClaimant<'a>>,
+    /// The first entry every namespace sees. It meets every later entry, so
+    /// nothing after it is recorded.
+    public: Option<&'a EgressClaimant<'a>>,
 }
 
 impl<'a> EgressClaimHolders<'a> {
-    /// The first claimant that some namespace sees together with an entry
-    /// visible in `visible_in` (`None`: everywhere).
-    fn first_seen_with(&self, visible_in: Option<&[&str]>) -> Option<(usize, &'a ServiceEntry)> {
-        let Some(namespaces) = visible_in else {
-            return self.first;
-        };
-        namespaces
+    /// The first entry for which `meets` holds.
+    fn first_met(
+        &self,
+        mut meets: impl FnMut(&EgressClaimant<'a>) -> bool,
+    ) -> Option<&'a EgressClaimant<'a>> {
+        self.limited
             .iter()
-            .filter_map(|namespace| self.by_namespace.get(*namespace).copied())
-            .chain(self.public)
-            .min_by_key(|(position, _)| *position)
+            .copied()
+            .find(|claimant| meets(claimant))
+            .or(self.public)
     }
 
-    fn add(&mut self, position: usize, entry: &'a ServiceEntry, visible_in: Option<&[&'a str]>) {
-        let claimant = (position, entry);
-        self.first.get_or_insert(claimant);
-        let Some(namespaces) = visible_in else {
-            self.public.get_or_insert(claimant);
+    fn add(&mut self, claimant: &'a EgressClaimant<'a>) {
+        if self.public.is_some() {
             return;
-        };
-        for namespace in namespaces {
-            self.by_namespace.entry(*namespace).or_insert(claimant);
+        }
+        if claimant.visible_in.is_none() {
+            self.public = Some(claimant);
+        } else if self.limited.len() < MAX_LIMITED_EGRESS_CLAIMANTS {
+            self.limited.push(claimant);
         }
     }
 }
 
 /// The namespaces that see `entry` under its `exportTo`, or `None` when all of
 /// them do. The inverse of [`service_entry_exported_to_namespace`].
-fn service_entry_visible_namespaces(entry: &ServiceEntry) -> Option<Vec<&str>> {
+fn service_entry_visible_namespaces(entry: &ServiceEntry) -> Option<HashSet<&str>> {
     let declaring_namespace = entry.namespace.trim();
     if entry.export_to.is_empty() {
-        return Some(vec![declaring_namespace]);
+        return Some(HashSet::from([declaring_namespace]));
     }
     entry
         .export_to
@@ -19820,8 +19888,8 @@ fn service_entry_visible_namespaces(entry: &ServiceEntry) -> Option<Vec<&str>> {
 /// `resolution: STATIC` ServiceEntry on at least one HTTP-family port because
 /// that port resolves no dial target (issue #7805).
 ///
-/// Runs the SAME target resolution the HTTP-family builder runs
-/// (`build_http_egress_for_entry` → [`build_egress_upstream_targets`]), so the
+/// Asks [`EgressTargetResolution`], which follows the rule the HTTP-family
+/// builder resolves its targets by ([`EgressDialPort`]), so the
 /// Istio status writer reports exactly the ports the materializer skips:
 /// no endpoints, only drained endpoints, or endpoints whose `ports` map does
 /// not resolve the port. Stream, UDP and DTLS ports are reported elsewhere.
@@ -19829,28 +19897,14 @@ pub(crate) fn egress_static_http_wildcard_host_is_refused(entry: &ServiceEntry) 
     if entry.resolution != Resolution::Static {
         return false;
     }
-    let Some(host) = entry.hosts.iter().find(|host| host.contains('*')) else {
+    if !entry.hosts.iter().any(|host| host.contains('*')) {
         return false;
-    };
+    }
+    let targets = EgressTargetResolution::new(entry);
     entry.ports.iter().any(|port_spec| {
-        if matches!(port_spec.protocol, AppProtocol::Udp)
-            || egress_is_stream_protocol(port_spec.protocol)
-            || egress_backend_scheme(port_spec.protocol).is_none()
-        {
-            return false;
-        }
-        let numeric_target_port = resolve_target_port(port_spec.target_port.as_ref(), &[]);
-        let backend_port = numeric_target_port.unwrap_or(port_spec.port);
-        build_egress_upstream_targets(
-            entry,
-            host,
-            port_spec.port,
-            backend_port,
-            numeric_target_port,
-            crate::modes::mesh::config::service_port_endpoint_map_key(port_spec),
-            service_port_has_named_target_port(port_spec),
-        )
-        .is_empty()
+        egress_backend_scheme(port_spec.protocol).is_some()
+            && !egress_is_stream_protocol(port_spec.protocol)
+            && !targets.resolves(port_spec)
     })
 }
 
@@ -19895,37 +19949,17 @@ fn build_egress_upstream_targets(
                 == 1
         });
         let empty_map_dials_service_port = lookup_key_is_unique && !named_target_port;
+        let dial_port = EgressDialPort::new(
+            backend_port,
+            numeric_target_port,
+            port_lookup_key,
+            empty_map_dials_service_port,
+        );
         entry
             .endpoints
             .iter()
             .filter_map(|ep| {
-                // Respect Ferrum's explicit `weight: 0` drain convention.
-                if ep.weight == Some(0) {
-                    return None;
-                }
-                // A numeric `targetPort` wins over per-endpoint named port maps
-                // for explicit `endpoints[]` ServiceEntries (1.1.1 behavior).
-                // Workload-selected ServiceEntries already resolved per-workload
-                // overrides into `ep.ports[key]` and cleared numeric `target_port`.
-                // When no numeric `targetPort` is declared, a named endpoint
-                // port is looked up in the endpoint's `ports` map. An endpoint
-                // with NO map at all dials the service port, as in Istio
-                // (`WorkloadEntry.ports` is optional; issue #7849). A map that
-                // lacks the key, a named `targetPort` (unresolved for this
-                // endpoint), or a key shared by two declared ports stays
-                // unresolved, so partial/unresolved maps never route to an
-                // unrelated port.
-                let target_port = match (numeric_target_port, port_lookup_key) {
-                    (Some(numeric), _) => Some(numeric),
-                    (None, Some(key)) => match ep.ports.get(key) {
-                        Some(port) => Some(*port),
-                        None if ep.ports.is_empty() && empty_map_dials_service_port => {
-                            Some(backend_port)
-                        }
-                        None => None,
-                    },
-                    (None, None) => Some(backend_port),
-                }?;
+                let target_port = dial_port.on(ep)?;
 
                 // Copy the ServiceEntry endpoint's operator-authored labels as
                 // target tags, but STRIP the reserved `mesh.*` namespace first so a
@@ -19967,6 +20001,125 @@ fn build_egress_upstream_targets(
             locality: None,
             path: None,
         }]
+    }
+}
+
+/// How an HTTP- or stream-family ServiceEntry port finds the port it dials on
+/// a declared endpoint.
+///
+/// A numeric `targetPort` wins over per-endpoint named port maps for explicit
+/// `endpoints[]` ServiceEntries (1.1.1 behavior). Workload-selected
+/// ServiceEntries already resolved per-workload overrides into `ep.ports[key]`
+/// and cleared numeric `target_port`. When no numeric `targetPort` is declared,
+/// a named endpoint port is looked up in the endpoint's `ports` map. An
+/// endpoint with NO map at all dials the service port, as in Istio
+/// (`WorkloadEntry.ports` is optional; issue #7849). A map that lacks the key,
+/// a named `targetPort` (unresolved for this endpoint), or a key shared by two
+/// declared ports stays unresolved, so partial/unresolved maps never route to
+/// an unrelated port.
+#[derive(Debug, Clone, Copy)]
+enum EgressDialPort<'a> {
+    /// The same port on every endpoint.
+    Fixed(u16),
+    /// The endpoint's own `ports[key]`; `without_map` when it has no map.
+    FromEndpoint {
+        key: &'a str,
+        without_map: Option<u16>,
+    },
+}
+
+impl<'a> EgressDialPort<'a> {
+    fn new(
+        backend_port: u16,
+        numeric_target_port: Option<u16>,
+        port_lookup_key: Option<&'a str>,
+        empty_map_dials_service_port: bool,
+    ) -> Self {
+        match (numeric_target_port, port_lookup_key) {
+            (Some(numeric), _) => Self::Fixed(numeric),
+            (None, Some(key)) => Self::FromEndpoint {
+                key,
+                without_map: empty_map_dials_service_port.then_some(backend_port),
+            },
+            (None, None) => Self::Fixed(backend_port),
+        }
+    }
+
+    /// The port to dial on `endpoint`, or `None` when it is no target.
+    fn on(self, endpoint: &crate::modes::mesh::config::MeshEndpoint) -> Option<u16> {
+        // Respect Ferrum's explicit `weight: 0` drain convention.
+        if endpoint.weight == Some(0) {
+            return None;
+        }
+        match self {
+            Self::Fixed(port) => Some(port),
+            Self::FromEndpoint { key, without_map } => match endpoint.ports.get(key) {
+                Some(port) => Some(*port),
+                None if endpoint.ports.is_empty() => without_map,
+                None => None,
+            },
+        }
+    }
+}
+
+/// Which ports of one ServiceEntry [`build_egress_upstream_targets`] finds a
+/// target for, without building the targets. One pass over the entry gathers
+/// what [`EgressDialPort::on`] looks at, so asking about every port stays
+/// linear in the size of the entry.
+struct EgressTargetResolution<'a> {
+    /// `false`: each host is its own target, so every port has one.
+    dials_declared_endpoints: bool,
+    /// How many of the entry's ports use each endpoint map key.
+    port_keys: HashMap<&'a str, usize>,
+    /// Endpoints that are not drained. The next two describe only these.
+    active_endpoints: usize,
+    any_endpoint_without_map: bool,
+    endpoint_map_keys: HashSet<&'a str>,
+}
+
+impl<'a> EgressTargetResolution<'a> {
+    fn new(entry: &'a ServiceEntry) -> Self {
+        let mut port_keys: HashMap<&str, usize> = HashMap::new();
+        for port_spec in &entry.ports {
+            if let Some(key) = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec)
+            {
+                *port_keys.entry(key).or_default() += 1;
+            }
+        }
+        let active = || entry.endpoints.iter().filter(|ep| ep.weight != Some(0));
+        Self {
+            dials_declared_endpoints: entry.resolution == Resolution::Static,
+            port_keys,
+            active_endpoints: active().count(),
+            any_endpoint_without_map: active().any(|ep| ep.ports.is_empty()),
+            endpoint_map_keys: active()
+                .flat_map(|ep| ep.ports.keys())
+                .map(String::as_str)
+                .collect(),
+        }
+    }
+
+    /// Whether an HTTP- or stream-family port of the entry has a target. The
+    /// answer is the same for every host.
+    fn resolves(&self, port_spec: &crate::modes::mesh::config::ServicePort) -> bool {
+        if !self.dials_declared_endpoints {
+            return true;
+        }
+        let key = crate::modes::mesh::config::service_port_endpoint_map_key(port_spec);
+        let key_is_unique = key.is_some_and(|key| self.port_keys.get(key) == Some(&1));
+        let dial_port = EgressDialPort::new(
+            port_spec.port,
+            resolve_target_port(port_spec.target_port.as_ref(), &[]),
+            key,
+            key_is_unique && !service_port_has_named_target_port(port_spec),
+        );
+        match dial_port {
+            EgressDialPort::Fixed(_) => self.active_endpoints > 0,
+            EgressDialPort::FromEndpoint { key, without_map } => {
+                self.endpoint_map_keys.contains(key)
+                    || (without_map.is_some() && self.any_endpoint_without_map)
+            }
+        }
     }
 }
 
@@ -20426,6 +20579,19 @@ fn mesh_egress_upstream_id(namespace: &str, name: &str, host: &str, port: u16) -
         sanitize_egress_host_id_part(name),
         sanitize_egress_host_id_part(host)
     )
+}
+
+/// Whether [`egress_resource_ids_fit`] holds for `host` whatever the port, for
+/// a caller that asks once per host and does not warn. The ids end in the port
+/// number, so within four characters of the limit this answers `false` for a
+/// host that still fits a shorter one.
+fn egress_resource_ids_fit_every_port(entry: &ServiceEntry, host: &str) -> bool {
+    [
+        mesh_egress_proxy_id(&entry.namespace, &entry.name, host, u16::MAX),
+        mesh_egress_upstream_id(&entry.namespace, &entry.name, host, u16::MAX),
+    ]
+    .iter()
+    .all(|id| id.len() <= crate::config::types::MAX_ID_LENGTH)
 }
 
 /// INJECTIVE encoder for the namespace / name / host parts of an egress
