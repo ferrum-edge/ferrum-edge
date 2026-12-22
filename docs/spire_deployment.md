@@ -717,12 +717,17 @@ example, two SPIRE servers transitionally issuing under both `legacy.example`
 and `us-east-1.prod.example.com`), set:
 
 ```bash
-FERRUM_MESH_TRUST_DOMAIN_ALIASES=legacy.example,us-east-1.prod.example.com
+FERRUM_MESH_TRUST_DOMAIN_ALIASES=legacy.example
 ```
 
-This relaxes the strict same-trust-domain check on HBONE baggage
-`source.principal` — it does not change peer-cert verification, which still
-needs a matching root in the federated bundle set.
+The aliases and the local trust domain (`us-east-1.prod.example.com` here)
+count as one for HBONE baggage `source.principal`: a waypoint or ztunnel in one
+of them may assert identities of the other. `eu-west-1.prod.example.com` is
+federated but not an alias, so its waypoints assert identities of their own
+trust domain only. Do not list a trust domain that someone else issues for.
+
+Aliases do not change peer-cert verification, which still needs a matching root
+in the federated bundle set.
 
 ### 4. Verify
 

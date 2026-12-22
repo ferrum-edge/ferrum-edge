@@ -585,11 +585,11 @@ pub struct MeshRuntimeConfig {
     /// Mesh xDS client connect timeout in seconds. `0` disables tonic's
     /// explicit connect timeout.
     pub xds_connect_timeout_seconds: u64,
-    /// Operator-configured trust-domain aliases — additional SPIFFE trust
-    /// domains accepted as equivalent to the peer cert's trust domain when
-    /// validating HBONE baggage `source.principal`. Default empty: strict
-    /// same-trust-domain match. Mirror of Istio
-    /// `MeshConfig.trustDomainAliases`.
+    /// Operator-configured trust-domain aliases — SPIFFE trust domains
+    /// equivalent to this data plane's own when validating HBONE baggage
+    /// `source.principal`. A peer outside that set may assert identities of
+    /// its own trust domain only. Default empty: strict same-trust-domain
+    /// match. Mirror of Istio `MeshConfig.trustDomainAliases`.
     pub trust_domain_aliases: Vec<crate::identity::TrustDomain>,
     /// Identity-asserting infrastructure SVIDs trusted to rewrite the authz
     /// principal via HBONE baggage `source.principal`. Empty means
@@ -20296,6 +20296,26 @@ fn node_waypoint_assertor_entries(mesh_slice: &MeshSlice) -> Vec<serde_json::Val
         .collect()
 }
 
+/// The trust domain this data plane belongs to: the one `trust_domain_aliases`
+/// are equivalent to. Taken from its own SPIFFE identity, else from the slice's
+/// local trust bundle.
+fn mesh_local_trust_domain(runtime: &MeshRuntimeConfig, mesh_slice: &MeshSlice) -> Option<String> {
+    [
+        runtime.workload_spiffe_id.as_deref(),
+        mesh_slice.workload_spiffe_id.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|raw| crate::identity::SpiffeId::new(raw.trim()).ok())
+    .map(|identity| identity.trust_domain().as_str().to_string())
+    .or_else(|| {
+        mesh_slice
+            .trust_bundles
+            .as_ref()
+            .map(|bundles| bundles.local.trust_domain.as_str().to_string())
+    })
+}
+
 fn mesh_managed_trusted_hbone_assertors(
     runtime: &MeshRuntimeConfig,
     mesh_slice: &MeshSlice,
@@ -20323,9 +20343,9 @@ fn mesh_managed_trusted_hbone_assertors(
 /// the rest of the authz config (slice, policies, route upstreams).
 fn mesh_authz_baggage_gate_config(config: &serde_json::Value) -> serde_json::Value {
     let mut gate = serde_json::Map::new();
-    for key in ["trusted_hbone_assertors", "trust_domain_aliases"] {
-        if let Some(value) = config.get(key) {
-            gate.insert(key.to_string(), value.clone());
+    for key in crate::plugins::mesh::workload_metrics::EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS {
+        if let Some(value) = config.get(*key) {
+            gate.insert((*key).to_string(), value.clone());
         }
     }
     serde_json::Value::Object(gate)
@@ -20338,9 +20358,9 @@ fn mirror_mesh_authz_baggage_gate_fields(target: &mut serde_json::Value, gate: &
     let Some(target) = target.as_object_mut() else {
         return;
     };
-    for key in ["trusted_hbone_assertors", "trust_domain_aliases"] {
-        if let Some(value) = gate.get(key) {
-            target.insert(key.to_string(), value.clone());
+    for key in crate::plugins::mesh::workload_metrics::EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATE_KEYS {
+        if let Some(value) = gate.get(*key) {
+            target.insert((*key).to_string(), value.clone());
         }
     }
 }
@@ -20420,6 +20440,7 @@ fn inject_mesh_global_plugins(
         .iter()
         .map(|td| td.as_str().to_string())
         .collect();
+    let local_trust_domain = mesh_local_trust_domain(runtime, mesh_slice);
     let mesh_managed_trusted_assertors = mesh_managed_trusted_hbone_assertors(runtime, mesh_slice);
     let mut mesh_authz_config = serde_json::json!({
         "mesh_slice": mesh_slice,
@@ -20428,6 +20449,9 @@ fn inject_mesh_global_plugins(
         "per_pod_policy_scoping": runtime.topology == MeshTopology::NodeWaypoint,
         "ambient_udp_source_scoping": runtime.topology.uses_ambient_udp_source_scoping(),
     });
+    if let Some(local_trust_domain) = &local_trust_domain {
+        mesh_authz_config["local_trust_domain"] = serde_json::json!(local_trust_domain);
+    }
     // The carried HTTP routes (issue #7233) are materialized as ordinary
     // proxies, upstreams and plugin configs; authorization reads them through
     // `node_waypoint_route_upstreams`. Their route plugin configs (header
@@ -20542,6 +20566,9 @@ fn inject_mesh_global_plugins(
     // under workload_metrics admission, including for mesh-managed instances.
     if let Some(workload_spiffe_id) = &mesh_slice.workload_spiffe_id {
         workload_metrics_config["workload_spiffe_id"] = serde_json::json!(workload_spiffe_id);
+    }
+    if let Some(local_trust_domain) = &local_trust_domain {
+        workload_metrics_config["local_trust_domain"] = serde_json::json!(local_trust_domain);
     }
     // Mirror EVERY enabled global mesh_authz baggage gate PluginCache will
     // execute (issue #4274). Capture-on force-injects reserved `__mesh_authz`

@@ -4269,8 +4269,8 @@ fn host_matches_admitted_service(host: &str, admitted_hosts: &BTreeSet<String>) 
 /// or use `inferred_workload_labels_for_request`, which runs before narrowing.
 ///
 /// Inbound mTLS peer validation uses `slice.trust_bundles`, and HBONE
-/// `source.principal` baggage uses peer-cert trust-domain matching plus
-/// `FERRUM_MESH_TRUST_DOMAIN_ALIASES`, so neither depends on this list.
+/// `source.principal` baggage compares the peer cert's trust domain, the local
+/// one and `FERRUM_MESH_TRUST_DOMAIN_ALIASES`, so neither depends on this list.
 fn narrow_workload_identities(
     workloads: Vec<Workload>,
     admitted_services: &[MeshService],

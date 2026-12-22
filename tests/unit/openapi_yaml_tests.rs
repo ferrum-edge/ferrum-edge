@@ -21178,6 +21178,8 @@ fn mesh_authz_component_matches_runtime_admission() {
         json!({}),
         json!({"trust_domain_aliases": null}),
         json!({"trust_domain_aliases": ["cluster.local"]}),
+        json!({"local_trust_domain": null}),
+        json!({"local_trust_domain": "cluster.local"}),
         json!({"trusted_hbone_assertors": null}),
         json!({"trusted_hbone_assertors": []}),
         json!({"trusted_hbone_assertors": ["ztunnel", "waypoint"]}),
@@ -21245,6 +21247,8 @@ fn mesh_authz_component_matches_runtime_admission() {
         json!({"trusted_hbone_assertors": [{"assertor": "waypoint", "scope": "mesh_wide"}]}),
         // Trust-domain grammar.
         json!({"trust_domain_aliases": ["not/a/domain"]}),
+        json!({"local_trust_domain": "not/a/domain"}),
+        json!({"local_trust_domain": ["cluster.local"]}),
         // uint16 has a numeric ceiling, not just a format hint.
         json!({"node_waypoint_route_upstreams": [
             {"id": "u", "namespace": "default", "targets": [{"host": "h", "port": 65536}]}
@@ -21423,6 +21427,7 @@ fn mesh_authz_public_guide_documents_its_configuration_contract() {
         "labels",
         "per_pod_policy_scoping",
         "ambient_udp_source_scoping",
+        "local_trust_domain",
         "trust_domain_aliases",
         "trusted_hbone_assertors",
         "cluster_domain",

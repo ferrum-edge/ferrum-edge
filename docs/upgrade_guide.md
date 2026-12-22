@@ -763,6 +763,27 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### Trust-domain aliases apply only between equivalent trust domains
+
+`FERRUM_MESH_TRUST_DOMAIN_ALIASES` now joins the listed trust domains and the
+data plane's own into one set. A trusted HBONE assertor (`ztunnel`, `waypoint`,
+or an entry of `FERRUM_MESH_TRUSTED_HBONE_ASSERTORS`) may assert a
+`source.principal` of another trust domain only when its own trust domain and
+the asserted one are both in the set. Before, only the asserted trust domain was
+checked. Assertions within one trust domain do not change, and nothing changes
+when no aliases are set.
+
+**How to check.** Assertions that are no longer honored are logged with
+`mesh_authz.ignored_baggage=trust_domain_mismatch`, and the request is
+authorized as the peer itself.
+
+**How to fix.** List every trust domain your own mesh issues under. The local
+one is taken from `FERRUM_MESH_WORKLOAD_SPIFFE_ID`, or from the local trust
+bundle. A `mesh_authz` or `workload_metrics` instance you configure yourself
+needs the new `local_trust_domain` key, or every member of the set in
+`trust_domain_aliases`: a single alias with no `local_trust_domain` joins
+nothing.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's

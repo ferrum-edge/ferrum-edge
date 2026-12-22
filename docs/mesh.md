@@ -2609,7 +2609,11 @@ An HTTP/1.1 sender returns to the idle set **only** after a clean, fully consume
 
 ### Trust Domain Aliasing
 
-`FERRUM_MESH_TRUST_DOMAIN_ALIASES` configures additional trust domains accepted as equivalent to the peer certificate's trust domain when validating HBONE baggage `source.principal`. By default (empty), strict same-trust-domain matching applies. This mirrors Istio's `MeshConfig.trustDomainAliases`.
+`FERRUM_MESH_TRUST_DOMAIN_ALIASES` lists trust domains that are equivalent to this data plane's own when validating HBONE baggage `source.principal`, for example while workloads move from one trust domain to another. This mirrors Istio's `MeshConfig.trustDomainAliases`.
+
+The local trust domain and the aliases form one set. A [trusted assertor](#trusted-hbone-assertors) may assert an identity of another trust domain only when **both** its own trust domain and the asserted one are in that set. A peer from any other federated trust domain may assert identities of its own trust domain only, whatever aliases are configured. By default (empty), every trust domain stands alone.
+
+The local trust domain is the one in `FERRUM_MESH_WORKLOAD_SPIFFE_ID`, or the local trust bundle's when that is unset. Listing it among the aliases too is harmless. A `mesh_authz` or `workload_metrics` instance you configure yourself takes it from `local_trust_domain`; without that key, `trust_domain_aliases` must name every member of the set.
 
 ### Trusted HBONE Assertors
 
@@ -2657,7 +2661,7 @@ namespace segment may assert only itself.
 The relation is evaluated in this order, and the first failing gate wins:
 
 1. Peer matches no entry → `untrusted_assertor`.
-2. Baggage trust domain is neither the peer's nor a `FERRUM_MESH_TRUST_DOMAIN_ALIASES` alias → `trust_domain_mismatch`.
+2. Baggage trust domain is not the peer's, and the two are not [equivalent](#trust-domain-aliasing) → `trust_domain_mismatch`.
 3. No matched entry's grant covers the asserted identity → `assertion_out_of_scope`.
 4. Otherwise the baggage identity is honored.
 
@@ -2748,7 +2752,7 @@ FERRUM_MESH_TRUSTED_HBONE_ASSERTORS="ztunnel,default-waypoint,spiffe://cluster.l
 
 When the env var is unset or empty, mesh injection usually uses the defaults. The exception is identity-backed `NodeWaypoint`: when the runtime has file SVID material or a mesh CA backend, Ferrum derives the trusted assertor allow-list from the CP-derived `node_waypoint_assertors` inventory, built from destination-visible, CP-scope-authorized, and bearer-`ns`-authorized `Workload.node_waypoint.spiffe_id` values before namespace/service slice narrowing, each entry carrying the exact workload identities that NodeWaypoint fronts. If no NodeWaypoint assertor metadata is present, the generated allow-list is empty so HBONE baggage rewrites fail closed instead of falling back to the bare `waypoint` service-account default. To lock down baggage rewriting entirely (no peer can rewrite the authz principal), configure a `mesh_authz` global plugin override with an explicit empty list (`trusted_hbone_assertors: []`).
 
-`FERRUM_MESH_TRUST_DOMAIN_ALIASES` continues to gate the baggage identity's trust domain — both checks apply to a baggage rewrite.
+[Trust-domain equivalence](#trust-domain-aliasing) is checked as well — both checks apply to a baggage rewrite, also for an entry that names an exact assertor.
 
 **Observability**: when baggage is dropped because the peer is not a trusted assertor, transaction logs surface `mesh_authz.ignored_baggage=untrusted_assertor` and `mesh_authz.ignored_baggage.untrusted_assertor=true`. If the resulting authz decision is a DENY, `mesh_authz.deny_policy` is stamped as `untrusted_assertor`. Trust-domain-mismatch diagnostics use the `trust_domain_mismatch` reason. Baggage dropped because a trusted assertor is not authorized for the claimed identity uses the parallel reason `assertion_out_of_scope` (`mesh_authz.ignored_baggage.assertion_out_of_scope=true`, `mesh_authz.deny_policy=assertion_out_of_scope`, `mesh.ignored_baggage=assertion_out_of_scope` on `workload_metrics`), and NodeWaypoint ADR counters carry the matching `reason="assertion_out_of_scope"` label plus the `rejected_assertion_out_of_scope` field on the authenticated `/health` snapshot.
 
@@ -3516,7 +3520,7 @@ The local workload identity is still preserved separately on `MeshSlice::workloa
 
 Before enabling Sidecar enforcement, confirm admitted `MeshService.workloads[]` lists are populated in a few representative slices. Empty workload refs on admitted services cause the second pass to remove every workload identity from `slice.workloads`; this usually indicates EndpointSlice reconciliation lag in Kubernetes-derived config or a file-mode service typo.
 
-Inbound mTLS peer validation continues to use the trust bundle carried in the slice, not the `workloads` list. HBONE `source.principal` baggage continues to be accepted or rejected by peer-cert trust-domain matching plus `FERRUM_MESH_TRUST_DOMAIN_ALIASES`, not by checking whether the source identity appears in the narrowed workload list.
+Inbound mTLS peer validation continues to use the trust bundle carried in the slice, not the `workloads` list. HBONE `source.principal` baggage continues to be accepted or rejected by the peer cert's trust domain and `FERRUM_MESH_TRUST_DOMAIN_ALIASES`, not by checking whether the source identity appears in the narrowed workload list.
 
 ### Migration Notes
 

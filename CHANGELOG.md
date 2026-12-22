@@ -39,6 +39,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **Trust-domain aliases apply only between equivalent trust domains.**
+  `FERRUM_MESH_TRUST_DOMAIN_ALIASES` was compared with the trust domain of the
+  identity in HBONE baggage only, so the aliases also applied to peers from
+  federated trust domains that are not listed. The aliases and the data plane's
+  own trust domain now form one set, and an assertor may assert an identity of
+  another trust domain only when both are in it. `mesh_authz` and
+  `workload_metrics` take the local trust domain from the new
+  `local_trust_domain` key, which mesh injection sets. See the
+  [upgrade guide](docs/upgrade_guide.md).
 - **The `ferrum-gateway` chart grants a data plane only the listener Secrets it
   is told about (#8095).** An enabled `gatewayApi.secretReaderRbac` entry with
   no `resourceNames` rendered a Role that could read every Secret in the

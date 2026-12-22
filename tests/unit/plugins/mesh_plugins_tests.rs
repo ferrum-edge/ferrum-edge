@@ -2307,11 +2307,12 @@ async fn mesh_authz_trusted_hbone_assertors_exact_spiffe_id_rejects_other_trust_
 #[tokio::test]
 async fn mesh_authz_trusted_assertor_honors_trust_domain_alias() {
     // A trusted assertor in an aliased trust domain may still assert a
-    // baggage identity from the local trust domain. The trust_domain_aliases
-    // check remains in force alongside the trusted-assertor gate.
+    // baggage identity from the local trust domain. The trust-domain check
+    // remains in force alongside the trusted-assertor gate.
     let plugin = MeshAuthz::new(&json!({
         "mesh_policies": [allow_client_policy(PolicyAction::Allow)],
-        "trust_domain_aliases": ["cluster.local"],
+        "local_trust_domain": "cluster.local",
+        "trust_domain_aliases": ["partner.local"],
     }))
     .expect("plugin config");
     let mut ctx = request_context(Some("spiffe://partner.local/ns/default/sa/ztunnel"));
@@ -3982,7 +3983,8 @@ async fn mesh_authz_drops_baggage_with_mismatched_trust_domain() {
 async fn mesh_authz_accepts_baggage_in_aliased_trust_domain() {
     let plugin = MeshAuthz::new(&json!({
         "mesh_policies": [allow_client_policy(PolicyAction::Allow)],
-        "trust_domain_aliases": ["cluster.local"]
+        // Without `local_trust_domain`, the aliases are the whole set.
+        "trust_domain_aliases": ["cluster.local", "partner.local"]
     }))
     .expect("plugin config");
     let mut ctx = request_context(Some("spiffe://partner.local/ns/default/sa/ztunnel"));
@@ -4003,6 +4005,100 @@ async fn mesh_authz_accepts_baggage_in_aliased_trust_domain() {
     assert!(!ctx.metadata.contains_key("mesh_authz.ignored_baggage"));
 }
 
+/// Trust-domain equivalence is a set: an assertor may cross trust domains only
+/// between two members of it. Authorization and telemetry decide alike.
+#[tokio::test]
+async fn hbone_baggage_crosses_trust_domains_only_within_the_equivalence_set() {
+    const LOCAL_AND_ALIASES: &str = "local_and_aliases";
+    const ALIASES_ONLY: &str = "aliases_only";
+    const NO_ALIASES: &str = "no_aliases";
+    let gate = |shape: &str| match shape {
+        LOCAL_AND_ALIASES => json!({
+            "local_trust_domain": "a.example",
+            "trust_domain_aliases": ["legacy.example"]
+        }),
+        ALIASES_ONLY => json!({"trust_domain_aliases": ["legacy.example", "a.example"]}),
+        _ => json!({"local_trust_domain": "a.example"}),
+    };
+
+    for (shape, peer_domain, asserted_domain, honored) in [
+        // The peer is in the set.
+        (LOCAL_AND_ALIASES, "legacy.example", "a.example", true),
+        (LOCAL_AND_ALIASES, "a.example", "legacy.example", true),
+        (ALIASES_ONLY, "legacy.example", "a.example", true),
+        (ALIASES_ONLY, "a.example", "legacy.example", true),
+        // The peer is not: it speaks for its own trust domain only.
+        (LOCAL_AND_ALIASES, "partner.example", "a.example", false),
+        (
+            LOCAL_AND_ALIASES,
+            "partner.example",
+            "legacy.example",
+            false,
+        ),
+        (ALIASES_ONLY, "partner.example", "a.example", false),
+        (
+            LOCAL_AND_ALIASES,
+            "partner.example",
+            "partner.example",
+            true,
+        ),
+        // The asserted identity is not.
+        (LOCAL_AND_ALIASES, "a.example", "partner.example", false),
+        // No aliases: every trust domain stands alone.
+        (NO_ALIASES, "a.example", "a.example", true),
+        (NO_ALIASES, "a.example", "legacy.example", false),
+        (NO_ALIASES, "legacy.example", "a.example", false),
+    ] {
+        let case = format!("{shape}: {peer_domain} asserts {asserted_domain}");
+        let peer = format!("spiffe://{peer_domain}/ns/prod/sa/waypoint");
+        let asserted = format!("spiffe://{asserted_domain}/ns/prod/sa/client");
+
+        let mut policy = allow_client_policy(PolicyAction::Allow);
+        policy.rules[0].from = vec![PrincipalMatch {
+            spiffe_id_pattern: Some(asserted.clone()),
+            ..PrincipalMatch::default()
+        }];
+        let mut config = gate(shape);
+        config["mesh_policies"] = json!([policy]);
+        let authz = MeshAuthz::new(&config).expect("mesh_authz config");
+        let mut ctx = request_context(Some(&peer));
+        ctx.metadata
+            .insert("request_protocol".to_string(), "hbone".to_string());
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            "baggage",
+            format!("source.principal={asserted}")
+                .parse()
+                .expect("header value"),
+        );
+        ctx.set_raw_headers(headers);
+        let result = authz.authorize(&mut ctx).await;
+        assert_eq!(
+            matches!(result, PluginResult::Continue),
+            honored,
+            "{case}: {result:?}"
+        );
+        let mismatch = (!honored).then_some("trust_domain_mismatch");
+        assert_eq!(
+            ctx.metadata
+                .get("mesh_authz.ignored_baggage")
+                .map(String::as_str),
+            mismatch,
+            "{case}"
+        );
+
+        let expected_principal = if honored { &asserted } else { &peer };
+        for metrics in [
+            WorkloadMetrics::new(&gate(shape)).expect("workload_metrics config"),
+            metrics_with_effective_gates(json!([gate(shape)])),
+        ] {
+            let (principal, reason) = metrics_baggage_outcome(&metrics, &peer, &asserted).await;
+            assert_eq!(&principal, expected_principal, "{case}");
+            assert_eq!(reason.as_deref(), mismatch, "{case}");
+        }
+    }
+}
+
 #[tokio::test]
 async fn mesh_authz_hbone_alias_lookup_does_not_require_source_in_slice_workloads() {
     let plugin = MeshAuthz::new(&json!({
@@ -4013,7 +4109,8 @@ async fn mesh_authz_hbone_alias_lookup_does_not_require_source_in_slice_workload
             "workloads": [],
             "mesh_policies": [allow_client_policy(PolicyAction::Allow)]
         },
-        "trust_domain_aliases": ["cluster.local"]
+        "local_trust_domain": "cluster.local",
+        "trust_domain_aliases": ["partner.local"]
     }))
     .expect("plugin config");
     let mut ctx = request_context(Some("spiffe://partner.local/ns/default/sa/ztunnel"));
@@ -4271,7 +4368,8 @@ async fn workload_metrics_on_stream_connect_adds_source_identity_metadata() {
 #[tokio::test]
 async fn workload_metrics_accepts_baggage_in_aliased_trust_domain() {
     let plugin = WorkloadMetrics::new(&json!({
-        "trust_domain_aliases": ["cluster.local"]
+        "local_trust_domain": "cluster.local",
+        "trust_domain_aliases": ["partner.local"]
     }))
     .expect("plugin config");
     let mut ctx = request_context(Some("spiffe://partner.local/ns/default/sa/ztunnel"));
@@ -4448,6 +4546,7 @@ async fn workload_metrics_per_gate_trust_domain_aliases_do_not_widen_sibling() {
         { "trusted_hbone_assertors": ["waypoint"] },
         {
             "trusted_hbone_assertors": ["waypoint"],
+            "local_trust_domain": "cluster.local",
             "trust_domain_aliases": ["partner.local"]
         }
     ]));
@@ -10296,7 +10395,7 @@ fn mesh_authz_rejects_a_misspelled_trusted_hbone_assertors_key() {
 fn mesh_authz_accepts_every_allowlisted_key() {
     use ferrum_edge::plugins::mesh::authz::MESH_AUTHZ_CONFIG_KEYS;
 
-    // A config exercising all 14 allowlisted keys at once: an over-narrow
+    // A config exercising every allowlisted key at once: an over-narrow
     // allowlist fails here rather than failing mesh slice apply in production.
     let config = json!({
         "mesh_slice": MeshSlice::default(),
@@ -10305,7 +10404,8 @@ fn mesh_authz_accepts_every_allowlisted_key() {
         "labels": { "app": "reviews" },
         "per_pod_policy_scoping": false,
         "ambient_udp_source_scoping": false,
-        "trust_domain_aliases": ["cluster.local"],
+        "local_trust_domain": "cluster.local",
+        "trust_domain_aliases": ["old.cluster.local"],
         "trusted_hbone_assertors": [],
         "cluster_domain": "cluster.local",
         "cluster_domains": ["cluster.local"],
@@ -10352,7 +10452,8 @@ fn workload_metrics_accepts_every_allowlisted_key() {
         "namespace": "default",
         "workload_spiffe_id": "spiffe://cluster.local/ns/default/sa/reviews",
         "labels": { "app": "reviews" },
-        "trust_domain_aliases": ["cluster.local"],
+        "local_trust_domain": "cluster.local",
+        "trust_domain_aliases": ["old.cluster.local"],
         "trusted_hbone_assertors": [],
         EFFECTIVE_MESH_AUTHZ_BAGGAGE_GATES_KEY: [{ "trusted_hbone_assertors": [] }],
         "sampling_percentage": 50.0,
@@ -11635,6 +11736,16 @@ fn mesh_shared_trust_diagnostics_withhold_values_and_preserve_fields() {
         (
             json!({"trust_domain_aliases": [8675309]}),
             "trust_domain_aliases[0]",
+            "string",
+        ),
+        (
+            json!({"local_trust_domain": hostile}),
+            "local_trust_domain",
+            "valid trust domain",
+        ),
+        (
+            json!({"local_trust_domain": 8675309}),
+            "local_trust_domain",
             "string",
         ),
         (
