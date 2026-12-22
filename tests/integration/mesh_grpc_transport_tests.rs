@@ -659,6 +659,43 @@ async fn start_mesh_mtls_resetting_http_server(server_slot: SharedSvidBundle) ->
     addr
 }
 
+/// A real SVID-mTLS Sidecar peer whose authorization denies every request.
+/// Counts accepted connections so a test can prove pooled reuse.
+async fn start_mesh_mtls_denying_server(
+    server_slot: SharedSvidBundle,
+) -> (SocketAddr, Arc<AtomicU64>) {
+    let listener = TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind denying mesh mtls server");
+    let addr = listener.local_addr().expect("listener addr");
+    let accepted = Arc::new(AtomicU64::new(0));
+    let connections = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        let inbound = build_spiffe_inbound_config(server_slot, true, Arc::new(Vec::new()))
+            .expect("server config");
+        let acceptor = TlsAcceptor::from(inbound);
+        while let Ok((tcp, _)) = listener.accept().await {
+            connections.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                let Ok(tls) = acceptor.accept(tcp).await else {
+                    return;
+                };
+                let service = service_fn(|request: Request<Incoming>| async move {
+                    let _ = request.into_body().collect().await;
+                    let mut denied = Response::new(Full::new(Bytes::from_static(b"denied")));
+                    *denied.status_mut() = StatusCode::FORBIDDEN;
+                    Ok::<_, std::convert::Infallible>(denied)
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+        }
+    });
+    (addr, accepted)
+}
+
 async fn start_http_test_gateway(state: ProxyState) -> (SocketAddr, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
@@ -2068,6 +2105,175 @@ async fn http_mesh_mtls_peer_reset_of_the_upload_is_not_a_write_timeout() {
         response.status(),
         StatusCode::BAD_GATEWAY,
         "a backend-initiated reset of the upload is a backend failure"
+    );
+
+    for handle in handles {
+        handle.abort();
+    }
+    gateway_handle.abort();
+}
+
+/// Issue #8094: a cross-cluster Sidecar target carries no `mesh.spiffe_id`, so
+/// the caller must take `destination_principal` from the certificate the remote
+/// workload proved. The label then equals the one the destination stamps on its
+/// own sample of the denial, which is what lets an `on (destination_principal,
+/// ...)` match deduplicate the two reporters. Covers the fresh dial and the
+/// pooled reuse.
+#[tokio::test]
+async fn cross_cluster_sidecar_denial_carries_the_destination_side_principal() {
+    const SERVICE: &str = "reviews-cross-cluster-denial";
+    let files = mesh_identities_on_disk();
+    let (peer_addr, connections) =
+        start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
+
+    let mut config: GatewayConfig = serde_json::from_value(json!({
+        "version": "1",
+        "consumers": [],
+        "plugin_configs": [
+            {
+                "id": "cross-cluster-denial-workload",
+                "plugin_name": "workload_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {
+                    "namespace": "default",
+                    "workload_spiffe_id": "spiffe://cluster.local/ns/default/sa/gateway",
+                    "span_reporting_disabled": true
+                }
+            },
+            {
+                "id": "cross-cluster-denial-prometheus",
+                "plugin_name": "prometheus_metrics",
+                "scope": "global",
+                "enabled": true,
+                "config": {}
+            }
+        ],
+        "proxies": [{
+            "id": SERVICE,
+            "name": SERVICE,
+            "hosts": ["reviews.example.com"],
+            "listen_path": "/",
+            "backend_scheme": "http",
+            "backend_host": "127.0.0.1",
+            "backend_port": APP_PORT,
+            "upstream_id": "reviews-remote",
+            "preserve_host_header": false
+        }],
+        "upstreams": [{
+            "id": "reviews-remote",
+            "targets": [{
+                "host": "127.0.0.1",
+                "port": APP_PORT,
+                "tags": {
+                    MESH_MTLS_TARGET_TAG: "true",
+                    MESH_MTLS_PORT_TAG: peer_addr.port().to_string(),
+                    "mesh.mtls_dial_host": "127.0.0.1",
+                    "mesh.mtls_authority_host": "reviews.default.svc.cluster.local",
+                    MESH_CROSS_CLUSTER_TAG: "true",
+                    MESH_EASTWEST_SNI_TAG: "reviews.default.svc.cluster.local",
+                    MESH_TRUST_DOMAIN_TAG: "cluster.local"
+                }
+            }]
+        }]
+    }))
+    .expect("test config should deserialize");
+    config.normalize_fields();
+
+    let env_config = EnvConfig {
+        gateway_svid_cert_path: Some(files.cert_path.clone()),
+        gateway_svid_key_path: Some(files.key_path.clone()),
+        gateway_svid_trust_bundle_path: Some(files.trust_bundle_path.clone()),
+        ..Default::default()
+    };
+    let (state, handles) = ProxyState::new(
+        config,
+        DnsCache::new(DnsConfig::default()),
+        env_config,
+        None,
+        None,
+    )
+    .expect("proxy state");
+    let (gateway_addr, gateway_handle) = start_http_test_gateway(state).await;
+
+    let stream = TcpStream::connect(gateway_addr)
+        .await
+        .expect("connect to test gateway");
+    let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(stream))
+        .await
+        .expect("h1 handshake");
+    tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    for _ in 0..2 {
+        sender.ready().await.expect("client connection ready");
+        let request = Request::builder()
+            .uri("/")
+            .header("host", "reviews.example.com")
+            .body(Full::new(Bytes::new()))
+            .expect("client request");
+        let response = sender
+            .send_request(request)
+            .await
+            .expect("gateway response");
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let body = response.into_body().collect().await.expect("response body");
+        assert_eq!(body.to_bytes().as_ref(), b"denied");
+    }
+    assert_eq!(
+        connections.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the second denial rides the pooled connection"
+    );
+
+    // The destination's own label for the same denial: what its sidecar's
+    // `workload_metrics` stamps on inbound traffic.
+    let destination = ferrum_edge::plugins::mesh::workload_metrics::WorkloadMetrics::new(&json!({
+        "namespace": "default",
+        "workload_spiffe_id": files.identities.peer_id.as_str(),
+    }))
+    .expect("destination workload_metrics");
+    let mut inbound = ferrum_edge::plugins::RequestContext::new(
+        "127.0.0.1".to_string(),
+        "GET".to_string(),
+        "/".to_string(),
+    );
+    inbound.mesh_direction = Some(ferrum_edge::modes::mesh::MeshTrafficDirection::Inbound);
+    ferrum_edge::plugins::Plugin::on_request_received(&destination, &mut inbound).await;
+    let destination_principal = inbound
+        .metadata
+        .get("mesh.destination.principal")
+        .cloned()
+        .expect("the destination names itself");
+    assert_eq!(destination_principal, files.identities.peer_id.as_str());
+
+    let service_label = format!("destination_service=\"{SERVICE}\"");
+    let series = || -> Vec<String> {
+        ferrum_edge::plugins::prometheus_metrics::global_registry()
+            .render_uncached()
+            .lines()
+            .filter(|line| {
+                line.starts_with("ferrum_mesh_requests_total{") && line.contains(&service_label)
+            })
+            .map(str::to_string)
+            .collect()
+    };
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // Accounting may finish just after the client reads the last byte.
+        while !series().iter().any(|line| line.ends_with(" 2")) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("both denials share one series: {:?}", series()));
+    let lines = series();
+    assert_eq!(lines.len(), 1, "one label set: {lines:?}");
+    assert!(lines[0].contains("response_code=\"403\""), "{lines:?}");
+    assert!(
+        lines[0].contains(&format!(
+            "destination_principal=\"{destination_principal}\""
+        )),
+        "caller and destination must agree: {lines:?}"
     );
 
     for handle in handles {

@@ -294,6 +294,16 @@ reload, which rebuilds through the same constructor.
   (ECDH over Curve25519 is not an approved SP 800-56A scheme). An explicitly
   configured non-approved suite or group is rejected with a bounded diagnostic
   naming it — never silently dropped from the list.
+- The `X25519MLKEM768` post-quantum hybrid is opt-in for the TLS policy, whose
+  FIPS defaults are `secp256r1` and `secp384r1`. Select it with
+  `FERRUM_TLS_KEY_EXCHANGE_GROUPS`, for example `X25519MLKEM768,secp256r1` (this
+  build has no `X25519` group to pair it with). **`enforce` accepting the hybrid
+  is not evidence that a certificate covers ML-KEM.** rustls reports the group as
+  approved whenever the linked module runs in FIPS mode, and its source notes
+  that ML-KEM in the AWS-LC FIPS 3.0 module was still pending validation when
+  that rule was written. Before you enable it, check that the security policy of
+  the certificate you rely on lists ML-KEM-768 and allows the hybrid
+  construction. If it does not, keep the defaults.
 - The base provider (`fips::base_crypto_provider`, also the process default)
   offers the module's approved groups in a pinned order: `secp256r1`,
   `secp384r1`, then the `X25519MLKEM768` hybrid. rustls 0.23.48 made the
@@ -302,7 +312,13 @@ reload, which rebuilds through the same constructor.
   key share a FIPS ClientHello leads with. The order no longer depends on
   optional features either: before the pin, building with `secrets-aws` (or
   `cloud-secrets`) enabled rustls's `prefer-post-quantum` through the AWS SDK
-  and put the hybrid first in that combination only.
+  and put the hybrid first in that combination only. PostgreSQL and MySQL TLS
+  use this process default, and a `fips` build refuses the connection if the
+  installed default is not a FIPS provider. The MongoDB driver never reads the
+  process default: with FIPS mode off its TLS still runs in the AWS-LC FIPS
+  module, but in rustls's own group order, and `FERRUM_FIPS_MODE=enforce`
+  refuses MongoDB config stores altogether
+  ([details](database_tls.md#rustls-cryptoprovider-and-key-exchange-order)).
 - Peer certificate verification cannot be disabled on any surface; see
   §"Peer verification" below for the complete list.
 

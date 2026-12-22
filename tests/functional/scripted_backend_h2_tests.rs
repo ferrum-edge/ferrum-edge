@@ -7248,6 +7248,143 @@ async fn direct_h2_unpumped_client_stalled_upload_is_not_charged_to_the_backend(
     direct_h2_client_stalled_upload_is_not_charged_to_the_backend(true, 0).await;
 }
 
+/// Issue #8096: a backend that allows one stream, with that stream held by
+/// another request, leaves an upload queued in hyper's HTTP/2 client: never
+/// polled, and not dropped until a stream frees up. The gateway's `504` must
+/// still release the client body, so the HTTP/1.1 client connection closes
+/// after the response instead of waiting for backend capacity.
+///
+/// The two requests use two proxies so only the queued one times out. Proxies
+/// with the same backend share the pool's one connection.
+async fn direct_h2_upload_queued_for_a_stream_releases_the_client_connection(
+    size_limited: bool,
+    write_timeout_ms: u64,
+) {
+    let case = format!("size_limited={size_limited} write_timeout_ms={write_timeout_ms}");
+    let ca = TestCa::new("h2-upload-stream-capacity").expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let reservation = reserve_port().await.expect("reserve port");
+    let backend_port = reservation.port;
+    let backend = ScriptedH2Backend::builder_tls(reservation.into_listener(), &cert, &key)
+        .expect("h2 tls backend")
+        .with_settings(ConnectionSettings {
+            max_concurrent_streams: Some(1),
+            ..ConnectionSettings::default()
+        })
+        .repeat_script(true)
+        .steps(vec![
+            H2Step::ExpectHeaders(MatchHeaders::any()),
+            H2Step::AwaitTestSignal,
+            H2Step::RespondHeaders(vec![
+                (":status", "200".into()),
+                ("content-type", "text/plain".into()),
+            ]),
+            H2Step::RespondData {
+                data: Bytes::from_static(b"held"),
+                end_stream: true,
+            },
+        ])
+        .spawn()
+        .expect("spawn backend");
+
+    let proxy = |id: &str, listen_path: &str, read_timeout_ms: u64| {
+        json!({
+            "id": id,
+            "listen_path": listen_path,
+            "backend_scheme": "https",
+            "backend_host": "localhost",
+            "backend_port": backend_port,
+            "backend_tls_verify_server_cert": false,
+            "pool_enable_http2": true,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": read_timeout_ms,
+            "backend_write_timeout_ms": write_timeout_ms,
+        })
+    };
+    let yaml = to_file_mode_yaml(&json!({
+        "version": "1",
+        "proxies": [proxy("holder", "/holder", 60_000), proxy("queued", "/api", 1_000)],
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [],
+    }));
+    let max_request_body_bytes = if size_limited { "1048576" } else { "0" };
+    let harness = GatewayHarness::builder()
+        .file_config(yaml)
+        .pool_warmup_enabled(true)
+        .env("FERRUM_MAX_REQUEST_BODY_SIZE_BYTES", max_request_body_bytes)
+        .env("FERRUM_POOL_HTTP2_CONNECTIONS_PER_HOST", "1")
+        .spawn()
+        .await
+        .expect("spawn gateway");
+    let _ = wait_for_h2_tls_supported(&harness, Duration::from_secs(15))
+        .await
+        .expect("backend must be classified h2_tls=supported for the direct-H2 arm");
+
+    // Take the backend's only stream and keep it.
+    let holder_url = harness.proxy_url("/holder/first");
+    let holder = tokio::spawn(async move { reqwest::Client::new().get(holder_url).send().await });
+    wait_for_backend_holding_stalled_stream(&backend).await;
+
+    let proxy_addr = harness.proxy_base_url().trim_start_matches("http://");
+    let (response, closed_after) = super::scripted_backend_tests::stalled_upload_exchange(
+        proxy_addr,
+        false,
+        Duration::from_secs(15),
+    )
+    .await;
+    let text = String::from_utf8_lossy(&response).to_ascii_lowercase();
+    assert!(
+        text.starts_with("http/1.1 504 "),
+        "{case}: an upload the backend had no stream for is the backend's timeout: {text}"
+    );
+    let head = text.split("\r\n\r\n").next().unwrap_or_default();
+    assert!(
+        head.lines().any(|line| line == "connection: close"),
+        "{case}: the response must announce the close: {head}"
+    );
+    let closed_after = closed_after.unwrap_or_else(|| {
+        panic!("{case}: the client connection stayed open, waiting for a backend stream")
+    });
+    assert!(
+        closed_after <= Duration::from_secs(5),
+        "{case}: the client connection must close promptly after the response, took {closed_after:?}"
+    );
+    // It closed while the backend still had no capacity for the request.
+    assert_eq!(
+        (
+            backend.received_stream_count(),
+            backend.awaiting_test_signal()
+        ),
+        (1, 1),
+        "{case}: the first request must have held the backend's only stream throughout"
+    );
+
+    backend.release_test_signal();
+    let held = tokio::time::timeout(Duration::from_secs(10), holder)
+        .await
+        .unwrap_or_else(|_| panic!("{case}: the first request must finish once released"))
+        .expect("holder task")
+        .unwrap_or_else(|error| panic!("{case}: first request: {error}"));
+    assert_eq!(held.status(), StatusCode::OK, "{case}");
+}
+
+/// The passthrough arm has no gateway-owned pump whatever the write timeout
+/// is, so this one runs with the timeout on.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_passthrough_upload_queued_for_a_stream_releases_the_client_connection() {
+    direct_h2_upload_queued_for_a_stream_releases_the_client_connection(false, 5_000).await;
+}
+
+/// The size-limited arm is unpumped only with `backend_write_timeout_ms: 0`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn direct_h2_unpumped_upload_queued_for_a_stream_releases_the_client_connection() {
+    direct_h2_upload_queued_for_a_stream_releases_the_client_connection(true, 0).await;
+}
+
 /// Native gRPC RPC whose request stream is still OPEN when the response-header
 /// bound fires: the client sends one complete message without END_STREAM and
 /// waits, the backend reads it and never answers. The gateway cannot tell a

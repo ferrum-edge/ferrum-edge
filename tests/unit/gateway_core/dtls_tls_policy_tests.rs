@@ -13,7 +13,8 @@
 
 use dimpl::crypto::{Dtls12CipherSuite, Dtls13CipherSuite, NamedGroup};
 use ferrum_edge::config::env_config::EnvConfig;
-use ferrum_edge::dtls::{DtlsSuitePolicy, build_frontend_dtls_config};
+use ferrum_edge::config::types::{BackendScheme, Proxy};
+use ferrum_edge::dtls::{DtlsSuitePolicy, build_frontend_dtls_config, check_backend_dtls_policy};
 use ferrum_edge::tls::TlsPolicy;
 
 fn policy(min: &str, max: &str, suites: Option<&str>) -> TlsPolicy {
@@ -29,6 +30,14 @@ fn policy(min: &str, max: &str, suites: Option<&str>) -> TlsPolicy {
 fn map(min: &str, max: &str, suites: Option<&str>) -> DtlsSuitePolicy {
     DtlsSuitePolicy::from_tls_policy(&policy(min, max, suites), "frontend DTLS listener")
         .expect("policy must map onto the DTLS stack")
+}
+
+fn policy_with_groups(groups: &str) -> TlsPolicy {
+    let env = EnvConfig {
+        tls_curves: Some(groups.to_string()),
+        ..EnvConfig::default()
+    };
+    TlsPolicy::from_env_config(&env).expect("policy must parse")
 }
 
 /// An ECDSA P-256 server identity written to disk, the only key type the DTLS
@@ -260,5 +269,149 @@ fn an_unpoliced_build_keeps_the_dtls_stack_defaults() {
         built.dimpl_config.dtls12_cipher_suites().count() > 0
             && built.dimpl_config.dtls13_cipher_suites().count() > 0,
         "no policy means the DTLS stack's own defaults, unchanged"
+    );
+}
+
+// ── The post-quantum hybrid group (issue #8097) ─────────────────────────────
+
+#[test]
+fn the_hybrid_group_is_skipped_beside_classical_groups() {
+    let mapped = DtlsSuitePolicy::from_tls_policy(
+        &policy_with_groups("X25519MLKEM768,secp384r1,X25519"),
+        "frontend DTLS listener",
+    )
+    .expect("the classical groups keep DTLS usable");
+    assert_eq!(
+        mapped.kx_groups().to_vec(),
+        vec![NamedGroup::Secp384r1, NamedGroup::X25519],
+        "the classical groups keep the configured order"
+    );
+
+    let identity = dtls_identity();
+    build_frontend_dtls_config(
+        &identity.cert_path,
+        &identity.key_path,
+        None,
+        &[],
+        Some(&policy_with_groups("X25519MLKEM768,X25519")),
+    )
+    .expect("a DTLS listener must build beside a hybrid-enabled TLS policy");
+}
+
+#[test]
+fn a_hybrid_only_list_is_refused_for_dtls() {
+    let error = DtlsSuitePolicy::from_tls_policy(
+        &policy_with_groups("X25519MLKEM768"),
+        "frontend DTLS listener",
+    )
+    .expect_err("DTLS would have no key exchange left")
+    .to_string();
+    for expected in [
+        "FERRUM_TLS_KEY_EXCHANGE_GROUPS",
+        "X25519MLKEM768",
+        "frontend DTLS listener",
+        "secp256r1",
+    ] {
+        assert!(error.contains(expected), "{error}");
+    }
+}
+
+#[test]
+fn only_a_proxy_that_originates_dtls_is_held_to_the_dtls_mapping() {
+    let hybrid_only = policy_with_groups("X25519MLKEM768");
+    let proxy = |scheme: &str, passthrough: bool| -> Proxy {
+        serde_json::from_value(serde_json::json!({
+            "id": "game",
+            "listen_port": 5684,
+            "backend_scheme": scheme,
+            "backend_host": "127.0.0.1",
+            "backend_port": 5685,
+            "passthrough": passthrough,
+        }))
+        .expect("stream proxy")
+    };
+
+    let dtls = proxy("dtls", false);
+    assert_eq!(dtls.effective_scheme(), BackendScheme::Dtls);
+    let error = check_backend_dtls_policy(&dtls, &hybrid_only)
+        .expect_err("the DTLS backend could never be dialled")
+        .to_string();
+    assert!(
+        error.contains("backend DTLS client for proxy 'game'"),
+        "{error}"
+    );
+
+    check_backend_dtls_policy(&dtls, &policy_with_groups("X25519MLKEM768,X25519"))
+        .expect("a classical group remains");
+    check_backend_dtls_policy(&proxy("dtls", true), &hybrid_only)
+        .expect("passthrough relays the client's own DTLS");
+    check_backend_dtls_policy(&proxy("udp", false), &hybrid_only).expect("no DTLS backend");
+    check_backend_dtls_policy(&proxy("tcps", false), &hybrid_only).expect("not a DTLS backend");
+}
+
+#[test]
+fn the_skipped_hybrid_group_is_logged_once_per_process() {
+    // The once-guard is process-wide and sibling tests trip it, so observe it
+    // in a child process that runs only this test.
+    const CHILD: &str = "UNIT_TEST_DTLS_HYBRID_LOG_CHILD";
+    const TEST_NAME: &str = "unit::gateway_core::dtls_tls_policy_tests::\
+         the_skipped_hybrid_group_is_logged_once_per_process";
+    if std::env::var_os(CHILD).is_none() {
+        let output = std::process::Command::new(
+            std::env::current_exe().expect("resolve unit test executable"),
+        )
+        .env(CHILD, "1")
+        .args(["--exact", TEST_NAME, "--nocapture"])
+        .output()
+        .expect("run the isolated test");
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(
+            output.status.success() && stdout.contains("1 passed"),
+            "{output:?}"
+        );
+        return;
+    }
+
+    #[derive(Clone, Default)]
+    struct Logs(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for Logs {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let classical = policy_with_groups("X25519,secp256r1");
+    let hybrid = policy_with_groups("X25519MLKEM768,X25519");
+    let logs = Logs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .json()
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    let lines = || {
+        String::from_utf8(logs.0.lock().unwrap().clone())
+            .unwrap()
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    tracing::subscriber::with_default(subscriber, || {
+        DtlsSuitePolicy::from_tls_policy(&classical, "frontend DTLS listener").expect("maps");
+        assert!(lines().is_empty(), "nothing was skipped: {:?}", lines());
+        for surface in ["frontend DTLS listener", "backend DTLS client", "reload"] {
+            DtlsSuitePolicy::from_tls_policy(&hybrid, surface).expect("maps");
+        }
+    });
+    let lines = lines();
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(
+        lines[0].contains("X25519MLKEM768") && lines[0].contains("FERRUM_TLS_KEY_EXCHANGE_GROUPS"),
+        "{lines:?}"
     );
 }
