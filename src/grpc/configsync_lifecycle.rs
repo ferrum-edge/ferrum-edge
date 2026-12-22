@@ -32,6 +32,12 @@ pub const CONFIGSYNC_HEARTBEAT_INTERVAL_SECS: u64 = 60;
 /// this bound. Sized above the application heartbeat so healthy idle streams
 /// are not treated as dead.
 pub const CONFIGSYNC_MAX_SILENCE_SECS: u64 = 150;
+/// Give up on a CP that has not answered `ConfigSync.Subscribe` within this
+/// bound. The answer is the response head only; the snapshot follows as a
+/// stream message under [`CONFIGSYNC_MAX_SILENCE_SECS`]. The CP builds the
+/// snapshot before it answers, so this leaves room for a large configuration
+/// and for many data planes reconnecting at once.
+pub const CONFIGSYNC_SUBSCRIBE_ANSWER_TIMEOUT_SECS: u64 = 30;
 /// While every configured CP reports an unavailable configuration source, a
 /// multi-CP DP stays on one of them and re-probes the others this often
 /// (issue #7639).
@@ -52,6 +58,8 @@ pub struct ConfigSyncStreamTimings {
     /// Reconnect when a stream delivers no message (config or heartbeat) for
     /// this long.
     pub max_silence: std::time::Duration,
+    /// End the attempt when the CP has not answered `Subscribe` for this long.
+    pub subscribe_answer: std::time::Duration,
     /// How long a multi-CP DP stays on a CP whose configuration source is
     /// unavailable, once every CP has reported the same, before it looks for a
     /// CP whose source has recovered (issue #7639).
@@ -63,6 +71,9 @@ impl ConfigSyncStreamTimings {
     pub const fn production() -> Self {
         Self {
             max_silence: std::time::Duration::from_secs(CONFIGSYNC_MAX_SILENCE_SECS),
+            subscribe_answer: std::time::Duration::from_secs(
+                CONFIGSYNC_SUBSCRIBE_ANSWER_TIMEOUT_SECS,
+            ),
             source_reprobe: std::time::Duration::from_secs(CONFIGSYNC_SOURCE_REPROBE_SECS),
         }
     }

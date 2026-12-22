@@ -244,6 +244,9 @@ text. Governance lives in [dependency-policy.md](dependency-policy.md).
 - 012 — [stop re-polling the HTTP/1 write side once the dispatcher is closing](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/README.md)
   (upstream [hyperium/hyper#4086](https://github.com/hyperium/hyper/pull/4086),
   [patch](upstream-hyper-patches/012-h1-closing-dispatcher-releases-body/hyper-h1-closing-dispatcher-releases-body.patch))
+- 013 — [cancel queued HTTP/2 requests before the client dispatcher ends](upstream-hyper-patches/013-h2-drain-dispatch-on-close/README.md)
+  (upstream [hyperium/hyper#4242](https://github.com/hyperium/hyper/pull/4242),
+  [patch](upstream-hyper-patches/013-h2-drain-dispatch-on-close/hyper-h2-drain-dispatch-on-close.patch))
 
 ### h2
 

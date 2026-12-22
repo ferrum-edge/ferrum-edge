@@ -15,6 +15,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   planes use the compose network and are unaffected. To connect a data plane
   from another host, configure TLS on the control plane and publish the port
   explicitly.
+- **A request sent while its HTTP/2 connection closes no longer waits for a
+  timeout.** In a narrow race the connection could end just as a request was
+  handed to it, and nothing then answered that request:
+  - A data plane that reconnected over a path that accepts connections and
+    closes them (a load balancer or port forward without a control plane behind
+    it) could wait 150 seconds for the answer to `Subscribe` before it tried
+    again or failed over. It kept serving its last configuration meanwhile.
+  - A proxied HTTP/2 or gRPC request could wait for `backend_read_timeout_ms`,
+    or without a limit when that is `0`.
+
+  Such a request now fails at once as a request that never reached the peer. The
+  data plane reconnects on its normal backoff, and a proxied request whose body
+  can be sent again falls under the route's `retry_on_connect_failure`. The fix
+  is a backport of
+  [hyperium/hyper#4242](https://github.com/hyperium/hyper/pull/4242) to the
+  vendored hyper.
+
+  A data plane now also waits at most 30 seconds, not 150, for a control plane
+  that accepts the connection and never answers `Subscribe`. The bound is fixed
+  and covers building the snapshot, not transferring it.
 
 ## [1.2.0] - 2026-12-22
 
