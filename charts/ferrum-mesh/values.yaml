@@ -690,8 +690,9 @@ observability:
         # sets FERRUM_INJECTOR_SIDECAR_METRICS_ALLOWED_CIDRS on the injector,
         # so pods injected from then on bind admin on the pod address, admit
         # only `allowedCidrs` plus loopback, serve `/metrics` to those sources
-        # without a token, declare a `ferrum-admin` port, and leave that port
-        # out of iptables inbound capture, and label the pod
+        # without a token, declare a `ferrum-admin` port, leave that port out
+        # of iptables inbound capture (only in the address families of
+        # `allowedCidrs`), and label the pod
         # `ferrum.io/sidecar-metrics` with this release's owner value. With
         # observability.enabled the chart also renders a PodMonitor that
         # scrapes that port on pods carrying this release's label, in every

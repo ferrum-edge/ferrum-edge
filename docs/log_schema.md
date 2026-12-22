@@ -566,6 +566,15 @@ rename targets naming it are rejected at compile time. The response-side
 counterpart `grpc_web_shadowed_trailers` remains in the sensitive-substring
 list and serializes as `[REDACTED]`.
 
+## Shortened Records
+
+A record over the sink's size limit is written in a shortened form that ends
+with a `truncated_fields` list (see
+[Long records](plugins.md#long-records)). The list uses the output names of the
+schema, after `rename:` and the `flatten` prefix. The marker is not a schema
+field: it cannot be renamed or omitted, and in a shortened record it takes the
+place of a schema, static, or metadata field of the same name.
+
 ## Per-Plugin Notes
 
 | Plugin | Schema-aware output | Notes |

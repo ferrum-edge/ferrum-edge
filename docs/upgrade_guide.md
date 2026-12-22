@@ -115,6 +115,23 @@ the injected pods. The chart's Sidecar PodMonitor selects pods by the
 value, so pods injected before the setting was enabled are not scraped until
 they are re-created.
 
+### Cross-cluster callers name the destination principal (#8094)
+
+A caller used to record `destination_principal="unknown"` for a call to a mesh
+target that carries no `mesh.spiffe_id`, which is every cross-cluster target.
+It now records the SPIFFE ID the remote workload proved in the mTLS handshake,
+on the request families and on the captured-egress TCP families, and
+`GET /mesh/service-graph` shows that edge under the same ID.
+
+**Who is affected.** Anyone with queries, recording rules or alerts that select
+`destination_principal="unknown"` to find cross-cluster calls. Each such series
+becomes one series per remote service account the caller reached.
+
+**What to do.** Select cross-cluster calls by the remote trust domain or by
+`destination_service` instead. The bundled dashboards and alerts need no change:
+a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
+both clusters.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -297,6 +314,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `graphql` accepts only a UTF-8 JSON body
+
+**Behavior change.** On a route with the `graphql` plugin, these `POST` requests
+now get HTTP 400 with a GraphQL-style error:
+
+- a URL query that names `query`, `operationName`, `variables` or `extensions`,
+  in any ASCII case or percent-encoding, including a bracketed form such as
+  `variables[id]`. Servers disagree on whether the URL or the body wins, so the
+  body alone does not say which operation runs. A parameter name with a broken
+  percent-encoding is refused too;
+- a `Content-Type` other than `application/json` or a `+json` type. The plugin
+  used to accept any value that contained `json`, such as `text/json` or
+  `application/x-json`;
+- `application/json` with a charset other than UTF-8.
+
+The checks also apply after `request_transformer` and other plugins have changed
+the request, so a rule that adds one of these query parameters or rewrites
+`Content-Type` on such a route makes every request fail.
+
+**What to do.** Send the whole GraphQL request in the body with
+`Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
+are unaffected.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
@@ -343,6 +383,12 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### `a2a_gateway` decides gRPC methods on the backend path
+
+**Change.** The A2A method of a gRPC request is now the last two path segments, so a listen prefix in front of `/<service>/<method>` no longer keeps the request out of method policy and Agent Card rewriting. The decision is repeated on the path the backend receives, after `strip_listen_path`, route rewrites, `backend_path` and the target's path. A call that is an Agent Card call on only one of the two paths is refused while `discovery.rewrite_agent_card_urls` is on.
+
+**Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
@@ -385,6 +431,22 @@ affinity for unequal-weight upstreams, expect one remap at the upgrade, or
 set equal weights before upgrading and shift them afterwards. To keep a
 discovered endpoint in rotation for new keys, publish a positive weight for it
 instead of `0`.
+
+### More metadata addresses are refused as backends by default
+
+**Who is affected:** a gateway that uses `168.63.129.16` (Azure), or one of the
+IPv6 metadata or credential hosts of Google Cloud, Oracle Cloud, Scaleway,
+Akamai or the EKS Pod Identity Agent, as a backend. One example is a UDP or TCP
+proxy that forwards DNS to `168.63.129.16`.
+
+**What changes on upgrade:** `FERRUM_BACKEND_BLOCK_DANGEROUS_RANGES` (on by
+default) refuses these exact addresses, as it already refused the AWS and
+Alibaba Cloud ones. `FERRUM_BACKEND_ALLOW_IPS=public` treats `168.63.129.16` as
+private. Neighbouring addresses are not affected. The list is in
+[Backend Egress / SSRF Protection](configuration.md#backend-egress--ssrf-protection).
+
+**How to prepare:** if you need such a backend, add its exact address to
+`FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
 
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
@@ -598,6 +660,25 @@ instance there), or move the download paths to a proxy that does not carry the b
 rules. Header-only
 `response_transformer` instances are not affected.
 
+### mTLS listeners do a full handshake on every connection
+
+A listener that verifies client certificates no longer resumes TLS sessions. A
+resumed session restores the client certificate without running the certificate
+checks. Every new connection is now a full handshake that runs all of them,
+including the certificate's validity period, so a client whose certificate has
+expired is refused when it reconnects. Listeners with a CRL, frontend TLS live
+reload or a SPIFFE verifier already worked this way.
+
+**Who is affected.** Frontend HTTPS and HTTP/2, terminated TCP+TLS, HTTP/3,
+admin HTTPS, control-plane gRPC and mesh inbound listeners that have a client CA
+configured. Listeners without client certificates keep resuming sessions.
+
+**Operator action:** renew client certificates before they expire. If mTLS
+clients open many short connections, let them keep connections open (HTTP
+keep-alive, HTTP/2 or HTTP/3), because each new connection now costs a full
+handshake. See
+[Session Resumption](frontend_tls.md#session-resumption).
+
 ### Inbound HBONE tunnels end at the authenticated-stream maximum lifetime (#7764)
 
 **Behaviour change.** `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS`
@@ -623,6 +704,49 @@ A steady rate means tunnels are reaching the maximum.
 `FERRUM_AUTHENTICATED_STREAM_MAX_LIFETIME_SECONDS` (up to `86400`). The
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
+
+### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
+
+**Behaviour change.** A client request field named `content_type` or
+`content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
+HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
+only `content_type` now reaches plugins and the backend with no content type.
+
+**Who is affected.** Only a client that sends one of these two underscore names
+and a backend that reads it. `Content-Type` and `Content-Encoding`, including
+repeated `Content-Encoding` lines, and all other underscore fields
+(`X_Request_Id`, `content_digest`) are forwarded as before. Headers that an
+operator's own rules add to the backend request are not changed.
+
+**How to fix:** send `Content-Type` and `Content-Encoding`. There is no setting
+that restores the old behaviour.
+
+### Any `Early-Data` field marks an HTTP/1.1 or HTTP/2 request as early data
+
+**Behaviour change, only with `FERRUM_TLS_EARLY_DATA_METHODS` set.** On HTTP/1.1
+and HTTP/2 the gateway learns about 0-RTT from the `Early-Data` field an
+upstream proxy or CDN adds. It used to recognize only a first field line whose
+value was exactly `1`. Now the presence of the field decides: `Early-Data: 0`, an
+empty value, a comma-joined list, repeated lines and the spelling `early_data`
+all mean early data. `1` is the only valid value, and RFC 8470 section 5.1 has a
+server read several instances or an invalid one as `1`. Such a request with a
+method outside the list is answered `425 Too Early`; an admitted one reaches the
+backend with exactly one `Early-Data: 1`.
+
+A `Connection` header that lists `Early-Data` no longer removes the field,
+whether or not the setting is on. Without the setting, the field is otherwise
+forwarded as the client sent it, as before.
+
+**Who is affected.** A client or upstream proxy that sends `Early-Data: 0` to
+say that a request is *not* early data. RFC 8470 has no such form: a request
+that is not early data carries no `Early-Data` field.
+
+**How to fix:** make the upstream omit the field on requests that did not arrive
+in early data, or add the method to `FERRUM_TLS_EARLY_DATA_METHODS` if it is
+safe to replay.
 
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
@@ -705,6 +829,30 @@ pins: it attaches its own links next to them and never releases them, and the
 two stacked capture hooks break the enrolled pods' outbound connections. After
 rolling back, delete `/sys/fs/bpf/ferrum/pods` on each node (restarting the
 enrolled workloads also restores outbound, but leaves the stale pins behind).
+
+### Sidecar admin and probe listeners serve both address families
+
+Inbound capture leaves out the ports the sidecar itself answers on: the
+application-probe port (15020), and the admin port (9000) when the opt-in
+metrics scrape is on. The sidecar now owns those ports in every address family
+that is left out:
+
+- `FERRUM_ADMIN_BIND_ADDRESS=::` in a mesh Sidecar accepts IPv4 and IPv6 even
+  where the pod sets `net.ipv6.bindv6only=1`. Before, that sysctl limited it to
+  IPv6. Other modes and topologies still follow the sysctl.
+- The application-probe listener falls back to `0.0.0.0` only on a host without
+  IPv6. When another socket holds the port in one address family, the sidecar
+  now stops with the bind error; before, it served IPv4 only.
+- Builds from `main` that already had the scrape setting: port 9000 is left out
+  of `iptables` or `ip6tables` only for the families of the allowed ranges. A
+  scrape over a family with no listed range was never admitted, so no scrape
+  configuration changes.
+
+**Operator action:** if a manually configured Sidecar relied on
+`net.ipv6.bindv6only=1` to keep admin off IPv4, bind a specific IPv6 address or
+set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
+the application container that binds it to another port. Re-create injected pods
+to apply the new capture rules.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
@@ -814,6 +962,12 @@ errors containing `Kubernetes configuration rejected for namespace`.
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
 
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
 The Kubernetes translator now refuses individual routes that exceed Ferrum's
@@ -870,6 +1024,26 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Idle pooled HTTP/2 connections are pinged
+
+HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
+now also runs on idle pooled backend connections, so a peer that disappeared is
+detected before a request is sent to it. Each idle connection costs one PING and
+one acknowledgement per interval until it is evicted.
+
+**Who is affected.** Deployments with a very large number of idle backend
+connections, and backends that close a connection for receiving PINGs while no
+stream is open. Some gRPC servers do this with `ENHANCE_YOUR_CALM`
+(`too_many_pings`), but with the default 90 s idle timeout the gateway evicts
+the connection before it reaches their usual limit.
+
+**What to do.** Usually nothing. If you raised the pool idle timeout for such a
+backend, raise `pool_http2_keep_alive_interval_seconds` on its proxies as well,
+or permit keep-alive without calls on the server. An interval of `0`
+(`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
+connection. See
+[connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
 ### Kubernetes status reports a namespace the controller did not publish (#8102)
 

@@ -3895,6 +3895,11 @@ pub struct RequestContext {
     /// path. Replacing the path resets the router strip offset; ordinary
     /// rewrites still compose with the selected backend base path.
     pub route_override_path: Option<String>,
+    /// The request path as the client addressed it, kept when
+    /// `rebase_route_override_path` first replaces `path` with a route's rewrite.
+    /// `None` while `path` is still the client's own. Read through
+    /// [`RequestContext::client_request_path`].
+    path_before_route_rewrite: Option<String>,
     /// Backend-effective path that successfully passed the final route policy
     /// boundary. Not exposed through the public plugin API, so custom plugins
     /// cannot forge the path consumed by security-sensitive deferred work such
@@ -4919,6 +4924,17 @@ impl RequestContext {
         crate::plugins::mesh::telemetry_facts::apply_gateway_destination_overlay(shadow, tags);
     }
 
+    /// Record the verified peer of the connection that carried this request as
+    /// its destination principal, for a mesh target that declares none (issue
+    /// #8094). Shares the connection's string; allocates nothing for it.
+    pub(crate) fn record_mesh_gateway_destination_principal(&mut self, principal: &Arc<str>) {
+        let shadow = self.mesh_labels.get_or_insert_with(Default::default);
+        shadow.set_arc(
+            crate::plugins::mesh::telemetry_facts::MeshLabel::DestinationPrincipal,
+            principal,
+        );
+    }
+
     /// Attach the frontend's diagnostic-reference slot (issue #5767).
     pub(crate) fn set_diagnostic_slot(
         &mut self,
@@ -5251,6 +5267,7 @@ impl RequestContext {
             route_override_response_transform: None,
             route_override_response_transform_published: false,
             route_override_path: None,
+            path_before_route_rewrite: None,
             authorized_backend_path: None,
             route_override_path_is_absolute: false,
             route_override_authority: None,
@@ -6425,6 +6442,24 @@ impl RequestContext {
         self.origin_http_response_status
     }
 
+    /// Replace `path` with a route's rewrite and keep the client's own path. A
+    /// later rewrite of the same request keeps the first, client one.
+    pub(crate) fn rewrite_path_for_route(&mut self, rewritten: String) {
+        let previous = std::mem::replace(&mut self.path, rewritten);
+        if self.path_before_route_rewrite.is_none() {
+            self.path_before_route_rewrite = Some(previous);
+        }
+    }
+
+    /// The path the client addressed, which the pre-routing hooks saw. Unlike
+    /// `path`, a route rewrite does not change it, so a hook that runs after the
+    /// rewrite can decide its scope exactly as `before_proxy` did.
+    pub(crate) fn client_request_path(&self) -> &str {
+        self.path_before_route_rewrite
+            .as_deref()
+            .unwrap_or(&self.path)
+    }
+
     pub(crate) fn bind_authorized_backend_path(&mut self, path: String) {
         self.authorized_backend_path = Some(path);
     }
@@ -7187,6 +7222,7 @@ impl RequestContext {
             route_override_response_transform_published: self
                 .route_override_response_transform_published,
             route_override_path: self.route_override_path.clone(),
+            path_before_route_rewrite: self.path_before_route_rewrite.clone(),
             authorized_backend_path: self.authorized_backend_path.clone(),
             route_override_path_is_absolute: self.route_override_path_is_absolute,
             route_override_authority: self.route_override_authority.clone(),

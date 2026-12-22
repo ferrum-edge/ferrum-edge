@@ -1294,11 +1294,16 @@ fn gateway_hbone_mtls_observed(error_class: Option<retry::ErrorClass>) -> bool {
 /// Stamp mesh transport metadata for an outbound mesh-mTLS-secured dispatch.
 /// `transport` is `Some("hbone")` for Ambient HBONE and `Some("mtls")` for
 /// Sidecar SVID-mTLS; `None` (non-mesh dispatch) stamps nothing.
+///
+/// `verified_peer_principal` is the destination principal of a target that
+/// declares none, as [`hbone_pool::undeclared_destination_principal`] read it
+/// from the connection that carried the attempt (issue #8094).
 pub(crate) fn annotate_gateway_mesh_metadata(
     ctx: &mut RequestContext,
     target: Option<&UpstreamTarget>,
     transport: Option<&'static str>,
     error_class: Option<retry::ErrorClass>,
+    verified_peer_principal: Option<&Arc<str>>,
 ) {
     let Some(transport) = transport else {
         return;
@@ -1331,6 +1336,12 @@ pub(crate) fn annotate_gateway_mesh_metadata(
                 ctx.metadata.insert(metadata_key.to_string(), value.clone());
             }
         }
+        if let Some(principal) = verified_peer_principal {
+            ctx.metadata.insert(
+                "mesh.destination.principal".to_string(),
+                principal.to_string(),
+            );
+        }
         // The selected target pins the destination workload: report it, not
         // the generated route the request matched (issue #7768).
         if let Some((workload, app)) =
@@ -1348,6 +1359,9 @@ pub(crate) fn annotate_gateway_mesh_metadata(
     // carries, so mesh metrics built from it report the dispatched peer
     // (issue #6793).
     ctx.record_mesh_gateway_destination_overlay(&target.tags);
+    if let Some(principal) = verified_peer_principal {
+        ctx.record_mesh_gateway_destination_principal(principal);
+    }
 }
 
 /// Strip reserved identity baggage plus any configured egress prefixes from a
@@ -8110,7 +8124,7 @@ pub(crate) fn rebase_route_override_path(
     // equal the original path. Backend base-path composition is independent.
     *strip_len = 0;
     ctx.matched_path_strip_len = 0;
-    ctx.path.clone_from(&rewritten);
+    ctx.rewrite_path_for_route(rewritten.clone());
     rewritten
 }
 
@@ -38721,6 +38735,7 @@ pub mod request_stack_test_support {
             &'a RequestContext,
             &'a mut Instant,
             &'a BackendAttemptHandoff,
+            &'a mut Option<Arc<str>>,
         ) -> F,
     ) -> usize {
         std::mem::size_of::<F>()
@@ -38769,7 +38784,7 @@ pub mod request_stack_test_support {
                     client_abort,
                 )
             }),
-            dispatch_size(|req, state, proxy, ctx, started, handoff| {
+            dispatch_size(|req, state, proxy, ctx, started, handoff, peer| {
                 proxy_to_backend(
                     state,
                     proxy,
@@ -38798,6 +38813,7 @@ pub mod request_stack_test_support {
                     hyper::Version::HTTP_11,
                     started,
                     handoff,
+                    peer,
                     None,
                 )
             }),
@@ -39651,6 +39667,16 @@ async fn handle_proxy_request_inner(
         req.headers_mut(),
         state.env_config.real_ip_header.as_deref(),
     );
+    // Keep one spelling of the fields that describe the request body, so the
+    // body plugins and the backend read the same `Content-Type` and
+    // `Content-Encoding`.
+    headers_mod::drop_request_representation_header_aliases(req.headers_mut());
+    // Classify RFC 8470 early data on the stored block, so the method gate below
+    // and every later consumer read one normalized field. The refusal itself
+    // waits for the protocol checks.
+    if !state.early_data_methods.is_empty() {
+        ctx.is_early_data = headers_mod::own_upstream_early_data_request_header(req.headers_mut());
+    }
     // Store raw headers for deferred materialization. The clone is a single
     // contiguous allocation (HeaderMap's internal Vec) — much cheaper than
     // N individual String allocations from the previous eager conversion.
@@ -39926,40 +39952,33 @@ async fn handle_proxy_request_inner(
     }
 
     // TLS 1.3 0-RTT early data enforcement (RFC 8470).
-    // On the HTTPS path, we detect early data via the `Early-Data: 1` header
-    // that upstream proxies/CDNs add per RFC 8470. Direct-client 0-RTT detection
-    // is not possible with the current rustls+tokio-rustls API (the early data
-    // state is consumed during the handshake and not exposed afterwards).
+    // On the HTTPS path, early data is known only from the `Early-Data` field an
+    // upstream proxy or CDN relays (classified at ingress above, by presence and
+    // not by value). Direct-client 0-RTT detection is not possible with the
+    // current rustls+tokio-rustls API (the early data state is consumed during
+    // the handshake and not exposed afterwards).
     // HTTP/3 0-RTT is detected natively via quinn's into_0rtt() in the H3 path.
-    if !state.early_data_methods.is_empty() {
-        // Raw byte comparison avoids UTF-8 validation on the hot path.
-        let is_early_data = req
-            .headers()
-            .get("early-data")
-            .is_some_and(|v| v.as_bytes() == b"1");
-        if is_early_data {
-            ctx.is_early_data = true;
-            // Gate the wire method, not the policy method. An RFC 8441
-            // WebSocket was normalized to `GET` above, but the replayable
-            // request is a `CONNECT` stream; HTTP/3 gates its RFC 9220
-            // WebSocket on `CONNECT` before the same rewrite.
-            let wire_method = req.method().as_str();
-            if !state.early_data_methods.contains(wire_method) {
-                warn!(
-                    "Rejected 0-RTT request: method {} not in allowed early data methods",
-                    wire_method
-                );
-                ctx.terminal_record.mark_counted();
-                record_request(&state, 425);
-                return Ok(pre_routing_refusal_response(
-                    grpc_web_response_content_type,
-                    request_uses_grpc_content_type,
-                    StatusCode::TOO_EARLY,
-                    r#"{"error":"Method not allowed in 0-RTT early data"}"#,
-                    grpc_proxy::grpc_status::UNAVAILABLE,
-                    "Method not allowed in 0-RTT early data",
-                ));
-            }
+    if ctx.is_early_data {
+        // Gate the wire method, not the policy method. An RFC 8441 WebSocket
+        // was normalized to `GET` above, but the replayable request is a
+        // `CONNECT` stream; HTTP/3 gates its RFC 9220 WebSocket on `CONNECT`
+        // before the same rewrite.
+        let wire_method = req.method().as_str();
+        if !state.early_data_methods.contains(wire_method) {
+            warn!(
+                "Rejected 0-RTT request: method {} not in allowed early data methods",
+                wire_method
+            );
+            ctx.terminal_record.mark_counted();
+            record_request(&state, 425);
+            return Ok(pre_routing_refusal_response(
+                grpc_web_response_content_type,
+                request_uses_grpc_content_type,
+                StatusCode::TOO_EARLY,
+                r#"{"error":"Method not allowed in 0-RTT early data"}"#,
+                grpc_proxy::grpc_status::UNAVAILABLE,
+                "Method not allowed in 0-RTT early data",
+            ));
         }
     }
 
@@ -49461,6 +49480,13 @@ async fn handle_proxy_request_inner(
     // `final_backend_url` is set after a retry dispatch; `None` while the
     // initial attempt's transport stands (issue #7159).
     let mut final_dispatch_transport: Option<Option<&'static str>> = None;
+    // The verified peer of the connection that carried the attempt behind the
+    // final result, for a mesh target that declares no destination principal
+    // (issue #8094). The dispatch writes it as it sends the request, so an
+    // attempt that never reached a connection leaves it `None`. Cleared before
+    // every retry and for every refused rotation: it must never name the peer
+    // of an earlier attempt.
+    let mut final_mesh_peer_principal: Option<Arc<str>> = None;
     let (mut backend_resp, final_cb_target_key, final_upstream_target) = if let Some(retry_config) =
         retry_config
     {
@@ -49527,6 +49553,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &initial_attempt_handoff,
+                        &mut final_mesh_peer_principal,
                         None,
                     )
                 }),
@@ -49946,6 +49973,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
+                final_mesh_peer_principal = None;
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50021,6 +50049,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
+                final_mesh_peer_principal = None;
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 // No backend attempt was made for the rotated target. Keep the
@@ -50076,6 +50105,7 @@ async fn handle_proxy_request_inner(
                 };
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
+                final_mesh_peer_principal = None;
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50101,6 +50131,7 @@ async fn handle_proxy_request_inner(
                 );
                 final_upstream_target = current_target.clone();
                 final_backend_url = Some(current_url.clone());
+                final_mesh_peer_principal = None;
                 sticky_dispatch_refused = true;
                 backend_admission_started_at = Instant::now();
                 skip_final_cb_record = true;
@@ -50216,6 +50247,7 @@ async fn handle_proxy_request_inner(
             );
             let retry_attempt_headers =
                 retry_attempt_span.headers_view(ctx.request_headers_view(owned_proxy_headers_ref));
+            final_mesh_peer_principal = None;
             let attempt_result = if retry_dispatch_hbone || retry_dispatch_mesh_mtls {
                 let retry_attempt_header_map = retry_attempt_headers.to_map();
                 match await_backend_attempt_route_deadline(
@@ -50241,6 +50273,7 @@ async fn handle_proxy_request_inner(
                             ctx.request_is_secure,
                             &bytes_sent_observed,
                             inbound_version,
+                            &mut final_mesh_peer_principal,
                         )
                     }),
                 )
@@ -50431,6 +50464,7 @@ async fn handle_proxy_request_inner(
                         inbound_version,
                         &mut backend_admission_started_at,
                         &dispatch_attempt_handoff,
+                        &mut final_mesh_peer_principal,
                         native_grpc_streaming_prefix,
                     )
                 }),
@@ -50663,6 +50697,7 @@ async fn handle_proxy_request_inner(
             None
         }),
         backend_error_class,
+        final_mesh_peer_principal.as_ref(),
     );
 
     debug!(
@@ -54733,6 +54768,8 @@ async fn proxy_to_backend_mesh_retry(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
+    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
+    mesh_peer_principal: &mut Option<Arc<str>>,
 ) -> (
     retry::BackendResponse,
     Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -54859,6 +54896,7 @@ async fn proxy_to_backend_mesh_retry(
             route_request_body_limit,
             route_response_body_limit,
             inbound_version,
+            mesh_peer_principal,
         )
     } else {
         boxed_proxy_to_backend_mesh_mtls(
@@ -54882,6 +54920,7 @@ async fn proxy_to_backend_mesh_retry(
             route_response_body_limit,
             None,
             inbound_version,
+            mesh_peer_principal,
         )
     };
     let (response, _, request_body_exceeded) = mesh_dispatch.await;
@@ -54989,6 +55028,7 @@ fn boxed_proxy_to_backend_hbone<'a>(
     route_request_body_limit: Option<usize>,
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone(
@@ -55011,6 +55051,7 @@ fn boxed_proxy_to_backend_hbone<'a>(
             route_request_body_limit,
             route_response_body_limit,
             inbound_version,
+            mesh_peer_principal,
         )
         .await
     })
@@ -55104,6 +55145,7 @@ fn boxed_proxy_to_backend_mesh_mtls<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls(
@@ -55127,6 +55169,7 @@ fn boxed_proxy_to_backend_mesh_mtls<'a>(
             route_response_body_limit,
             unix_socket_path,
             inbound_version,
+            mesh_peer_principal,
         )
         .await
     })
@@ -55239,6 +55282,7 @@ fn boxed_proxy_to_backend_mesh_retry<'a>(
     request_is_secure: bool,
     ctx_bytes_sent_observed: &'a Arc<std::sync::atomic::AtomicU64>,
     inbound_version: hyper::Version,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedMeshRetryDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_retry(
         state,
@@ -55258,6 +55302,7 @@ fn boxed_proxy_to_backend_mesh_retry<'a>(
         request_is_secure,
         ctx_bytes_sent_observed,
         inbound_version,
+        mesh_peer_principal,
     ))
 }
 
@@ -55350,6 +55395,8 @@ pub(crate) async fn proxy_h3_plain_http_mesh_buffered(
         &request_ctx.bytes_sent_observed,
         // The client spoke HTTP/3, as on every other H3 bridge (issue #7165).
         hyper::Version::HTTP_3,
+        // The HTTP/3 frontend stamps no mesh destination labels at all.
+        &mut None,
     )
     .await;
     h3_mesh_buffered_retry_response(response, request_body_exceeded)
@@ -56432,6 +56479,7 @@ fn boxed_proxy_to_backend_unix_h2c<'a>(
     route_response_body_limit: Option<usize>,
     unix_socket_path: Option<&'a str>,
     inbound_version: hyper::Version,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedBackendDispatchFuture<'a> {
     Box::pin(proxy_to_backend_mesh_mtls(
         state,
@@ -56454,6 +56502,7 @@ fn boxed_proxy_to_backend_unix_h2c<'a>(
         route_response_body_limit,
         unix_socket_path,
         inbound_version,
+        mesh_peer_principal,
     ))
 }
 
@@ -56529,6 +56578,11 @@ async fn proxy_to_backend(
     // with it so a retry can replay it after the budget cancels this future.
     // Left unmarked on paths that answer without a backend.
     backend_attempt_handoff: &BackendAttemptHandoff,
+    // Out-parameter for the mesh transports: the destination principal of a
+    // target that declares none, taken from the connection this attempt was
+    // sent on (`hbone_pool::undeclared_destination_principal`). It outlives a
+    // route deadline that cancels the attempt after the send.
+    mesh_peer_principal: &mut Option<Arc<str>>,
     // Optional peeked native-gRPC prefix/trailers and incremental framing
     // validation state for the mesh-mTLS / Unix-socket h2c streaming path.
     native_grpc_streaming_prefix: Option<Box<grpc_proxy::GrpcStreamingPrefixOptions>>,
@@ -56873,6 +56927,7 @@ async fn proxy_to_backend(
                 route_response_body_limit,
                 Some(socket_path),
                 inbound_version,
+                mesh_peer_principal,
             )
             .await
         } else {
@@ -56985,6 +57040,7 @@ async fn proxy_to_backend(
                 route_request_body_limit,
                 route_response_body_limit,
                 inbound_version,
+                mesh_peer_principal,
             )
         })
         .await;
@@ -57137,6 +57193,7 @@ async fn proxy_to_backend(
                 // SVID-mTLS transport, not a unix socket.
                 None,
                 inbound_version,
+                mesh_peer_principal,
             )
         })
         .await;
@@ -66299,6 +66356,7 @@ async fn open_hbone_inner_h1(
     // thing it decides is whether this connection may be held open across
     // requests.
     let peer_advertises_fence = tunnel.peer_advertises_inner_reuse();
+    let peer_spiffe_id = tunnel.verified_peer_spiffe_id().cloned();
     // The source material must still be the material this dial started under,
     // exactly as `get_tunnel_via` requires of the OUTER transport it just
     // pooled (issue #5042 step 2 review). A rotation that landed mid-dial
@@ -66317,7 +66375,7 @@ async fn open_hbone_inner_h1(
             debug!("hbone_pool: tunneled HTTP/1 connection closed: {}", e);
         }
     });
-    Ok(match plan {
+    let checkout = match plan {
         Some(plan) => state.hbone_pool.inner_pool().fresh_h1(
             &plan.key_parts(hbone_inner_pool::HboneInnerProtocol::Http1),
             sender,
@@ -66327,7 +66385,8 @@ async fn open_hbone_inner_h1(
             drain_generation,
         ),
         None => hbone_inner_pool::HboneInnerConnectionPool::unpooled_h1(sender),
-    })
+    };
+    Ok(checkout.with_verified_peer_spiffe_id(peer_spiffe_id))
 }
 
 type BoxedHboneInnerH1OpenFuture<'a> = std::pin::Pin<
@@ -66422,6 +66481,8 @@ async fn proxy_to_backend_hbone(
     // (`GHSA-xrfj-852f-645j`).
     route_response_body_limit: Option<usize>,
     inbound_version: hyper::Version,
+    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
+    mesh_peer_principal: &mut Option<Arc<str>>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -66797,6 +66858,7 @@ async fn proxy_to_backend_hbone(
         inner_plan.as_ref(),
         inbound_version,
         upload_auth,
+        mesh_peer_principal,
     )
     .await
 }
@@ -66834,6 +66896,7 @@ fn boxed_proxy_to_backend_hbone_after_ready<'a>(
     inner_plan: Option<&'a HboneInnerDispatchPlan<'a>>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_hbone_after_ready(
@@ -66860,6 +66923,7 @@ fn boxed_proxy_to_backend_hbone_after_ready<'a>(
             inner_plan,
             inbound_version,
             upload_auth,
+            mesh_peer_principal,
         )
         .await
     })
@@ -66891,6 +66955,8 @@ async fn proxy_to_backend_hbone_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
+    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
+    mesh_peer_principal: &mut Option<Arc<str>>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -67213,6 +67279,10 @@ async fn proxy_to_backend_hbone_after_ready(
             }
         };
         let reused = checkout.reused();
+        *mesh_peer_principal = hbone_pool::undeclared_destination_principal(
+            target,
+            checkout.verified_peer_spiffe_id(),
+        );
         // The response wait OWNS the lease (issue #5720). If the inner
         // connection stops reading requests while this one may still be queued
         // on it — the destination reset or closed it at the moment tokio's
@@ -67375,6 +67445,9 @@ async fn proxy_to_backend_hbone_after_ready(
                 {
                     replayed_idle_race = true;
                     backend_req = unsent;
+                    // That connection never carried the request; the replacement
+                    // can reach a different peer.
+                    *mesh_peer_principal = None;
                     checkout = match boxed_open_hbone_inner_h1(
                         state,
                         proxy,
@@ -69065,6 +69138,8 @@ async fn proxy_to_backend_mesh_mtls(
     // identity boundary instead.
     unix_socket_path: Option<&str>,
     inbound_version: hyper::Version,
+    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
+    mesh_peer_principal: &mut Option<Arc<str>>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -69604,6 +69679,7 @@ async fn proxy_to_backend_mesh_mtls(
         inbound_version,
         // The plan derived once for this dispatch (issue #7166).
         checkout_auth,
+        mesh_peer_principal,
     )
     .await
 }
@@ -69667,6 +69743,7 @@ fn boxed_proxy_to_backend_mesh_mtls_after_ready<'a>(
     client_grpc_deadline_at: Option<tokio::time::Instant>,
     inbound_version: hyper::Version,
     upload_auth: Option<RequestAuthLifetimePlan>,
+    mesh_peer_principal: &'a mut Option<Arc<str>>,
 ) -> BoxedMeshTransportDispatchFuture<'a> {
     Box::pin(async move {
         proxy_to_backend_mesh_mtls_after_ready(
@@ -69696,6 +69773,7 @@ fn boxed_proxy_to_backend_mesh_mtls_after_ready<'a>(
             client_grpc_deadline_at,
             inbound_version,
             upload_auth,
+            mesh_peer_principal,
         )
         .await
     })
@@ -69730,6 +69808,8 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     inbound_version: hyper::Version,
     // The plan the outer dispatcher derived once (issue #7166).
     upload_auth: Option<RequestAuthLifetimePlan>,
+    // Out-parameter: see `hbone_pool::undeclared_destination_principal`.
+    mesh_peer_principal: &mut Option<Arc<str>>,
 ) -> (
     retry::BackendResponse,
     Option<Bytes>,
@@ -70187,7 +70267,13 @@ async fn proxy_to_backend_mesh_mtls_after_ready(
     let mut unpumped_upload_release =
         upload_pump::UnpumpedUploadRelease::arm(unpumped_upload_wait.as_ref(), Some(request_ctx));
     let send_fut = match sender.send_request(backend_req) {
-        Ok(fut) => fut,
+        Ok(fut) => {
+            *mesh_peer_principal = hbone_pool::undeclared_destination_principal(
+                target,
+                sender.verified_peer_spiffe_id(),
+            );
+            fut
+        }
         Err(err) => {
             if is_grpc_flavored {
                 error!(
@@ -78577,6 +78663,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut backend_start,
             &BackendAttemptHandoff::default(),
+            &mut None,
             None,
         )
         .await;
@@ -78646,6 +78733,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                &mut None,
                 None,
             )
             .await;
@@ -78773,6 +78861,7 @@ mod tests {
                 hyper::Version::HTTP_11,
                 &mut std::time::Instant::now(),
                 &BackendAttemptHandoff::default(),
+                &mut None,
                 None,
             )
             .await;
@@ -78952,6 +79041,7 @@ mod tests {
             hyper::Version::HTTP_11,
             &mut std::time::Instant::now(),
             &BackendAttemptHandoff::default(),
+            &mut None,
             None,
         )
         .await;
@@ -84086,7 +84176,7 @@ mod tests {
             "edge-proxy-default".to_string(),
         );
 
-        annotate_gateway_mesh_metadata(&mut ctx, Some(&target), Some("hbone"), None);
+        annotate_gateway_mesh_metadata(&mut ctx, Some(&target), Some("hbone"), None, None);
 
         assert_eq!(
             ctx.metadata
@@ -84124,6 +84214,7 @@ mod tests {
             None,
             Some("hbone"),
             Some(retry::ErrorClass::TlsError),
+            None,
         );
 
         assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
@@ -84140,6 +84231,7 @@ mod tests {
             None,
             Some("hbone"),
             Some(retry::ErrorClass::RequestError),
+            None,
         );
 
         assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
@@ -84156,6 +84248,7 @@ mod tests {
             None,
             Some("hbone"),
             Some(retry::ErrorClass::RequestBodyTooLarge),
+            None,
         );
 
         assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
@@ -84172,6 +84265,7 @@ mod tests {
             None,
             Some("hbone"),
             Some(retry::ErrorClass::ProtocolError),
+            None,
         );
 
         assert!(!ctx.metadata.contains_key("mesh.connection_security_policy"));
@@ -84874,6 +84968,7 @@ mod tests {
             node_waypoint_udp_steer_destinations: Vec::new(),
             node_waypoint_udp_destination_routes: Vec::new(),
             k8s_mesh_overlay: Default::default(),
+            k8s_granted_references: Default::default(),
             validated_country_mmdb_generation: None,
             plugin_configs_before_local_injection: None,
             gateway_trust_bundles: Vec::new(),
