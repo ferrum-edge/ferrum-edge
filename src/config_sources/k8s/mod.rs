@@ -9,6 +9,7 @@ pub(crate) mod backend_tls_policy;
 mod core;
 mod gateway_api;
 mod gateway_class;
+mod granted_references;
 mod istio;
 pub(crate) mod listenerset;
 mod mesh_config;
@@ -29,6 +30,9 @@ pub(crate) use gateway_api::{
 pub use gateway_class::{
     FERRUM_GATEWAY_CONTROLLER_NAME, FERRUM_MESH_CONTROLLER_NAME, GatewayClassAuthority,
 };
+pub use granted_references::K8sGrantedReferences;
+pub(crate) use granted_references::withdraw_revoked_references;
+use granted_references::{GrantedReferenceRecorder, ReferenceGrantPermission};
 // Issue #7538: the Gateway API status writer reports each GAMMA `Service`
 // parentRef from the outcome translation recorded under the same key.
 pub(crate) use gateway_api::gamma::{
@@ -1158,6 +1162,9 @@ pub(crate) struct K8sAccumulator {
     pub mesh: MeshConfig,
     pub warnings: Vec<String>,
     reference_grants: HashSet<ReferenceGrantPermission>,
+    /// Granted cross-namespace references found so far, for the record
+    /// `finish()` puts on the translation.
+    granted_references: GrantedReferenceRecorder,
     /// Ownership / precedence map keyed by Ferrum `(namespace, id)`.
     /// Bare IDs are only unique within a namespace, and generated K8s IDs are
     /// lossy across dashed namespace/name components, so a multi-namespace
@@ -1234,6 +1241,10 @@ pub(crate) struct K8sAccumulator {
     /// keep separate `listen_port` identities and must not collapse across
     /// kinds even when they share hosts+path.
     pub(crate) gateway_api_route_proxy_kinds: HashMap<NamespacedResourceId, String>,
+    /// The route whose default backend a merged HTTP/gRPC route proxy serves,
+    /// where that is not the route the proxy id belongs to.
+    pub(crate) gateway_api_route_proxy_default_owners:
+        HashMap<NamespacedResourceId, K8sResourceKey>,
     /// The exact Gateway API listener each materialized route proxy was
     /// admitted on. `None` is reserved for the deliberately parentless legacy
     /// shape (a port-agnostic claim). Declared Gateway parents that resolve no
@@ -1383,6 +1394,7 @@ impl K8sAccumulator {
             mesh,
             warnings: Vec::new(),
             reference_grants: HashSet::new(),
+            granted_references: GrantedReferenceRecorder::default(),
             proxy_sources: HashMap::new(),
             known_namespaces: HashSet::new(),
             service_port_names: HashMap::new(),
@@ -1406,6 +1418,7 @@ impl K8sAccumulator {
             explicit_service_entries: HashSet::new(),
             gateway_api_conflict_losers: HashMap::new(),
             gateway_api_route_proxy_kinds: HashMap::new(),
+            gateway_api_route_proxy_default_owners: HashMap::new(),
             gateway_api_route_proxy_listeners: HashMap::new(),
             gateway_api_refused_route_slots: HashSet::new(),
             gateway_api_route_proxy_attachments: HashMap::new(),
@@ -1748,16 +1761,15 @@ impl K8sAccumulator {
         to_name: Option<&str>,
     ) -> bool {
         self.reference_grants.iter().any(|grant| {
-            grant.from_namespace == from_namespace
-                && grant.from_group == from_group
-                && grant.from_kind == from_kind
-                && grant.to_namespace == to_namespace
-                && grant.to_group == to_group
-                && grant.to_kind == to_kind
-                && grant
-                    .to_name
-                    .as_deref()
-                    .is_none_or(|name| Some(name) == to_name)
+            grant.permits(
+                from_namespace,
+                from_group,
+                from_kind,
+                to_namespace,
+                to_group,
+                to_kind,
+                to_name,
+            )
         })
     }
 
@@ -1828,6 +1840,7 @@ impl K8sAccumulator {
         if let Some(key) = namespaced_resource_key(namespace, id) {
             self.proxy_sources.remove(&key);
             self.gateway_api_route_proxy_kinds.remove(&key);
+            self.gateway_api_route_proxy_default_owners.remove(&key);
             self.gateway_api_route_proxy_listeners.remove(&key);
             self.gateway_api_dispatch_proxy_contributions.remove(&key);
             self.gateway_api_transport_refusal_targets.remove(&key);
@@ -2122,7 +2135,10 @@ impl K8sAccumulator {
                     .to_string();
             }
         }
-        gateway_api::finalize_dispatch_plugin_precedence(&mut self.config.plugin_configs);
+        gateway_api::sort_dispatch_plugins(&mut self.config.plugin_configs);
+        // Rules have their final order here and still name their source route.
+        self.config.k8s_granted_references = self.take_granted_references();
+        gateway_api::strip_dispatch_plugin_precedence(&mut self.config.plugin_configs);
         debug_assert!(
             !gateway_api::dispatch_rule_internal_metadata_present(&self.config.plugin_configs),
             "internal Gateway API dispatch precedence metadata must be stripped before translation output"
@@ -2225,17 +2241,6 @@ fn parse_udp_amplification_parameters_ref(spec: &Value) -> Option<(String, Strin
         return None;
     }
     Some((namespace.to_string(), name.to_string()))
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct ReferenceGrantPermission {
-    from_namespace: String,
-    from_group: String,
-    from_kind: String,
-    to_namespace: String,
-    to_group: String,
-    to_kind: String,
-    to_name: Option<String>,
 }
 
 pub fn translate_k8s_objects(
