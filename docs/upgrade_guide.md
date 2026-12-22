@@ -360,6 +360,16 @@ the request, so a rule that adds one of these query parameters or rewrites
 `Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
 are unaffected.
 
+### `request_transformer` body rules refuse a JSON body they cannot read
+
+**Change.** An instance with `target: "body"` rules used to forward a body unchanged when it could not parse it. It now answers `400` when the body's `Content-Type` is JSON or absent and the body has a `Content-Encoding` other than `identity`, declares a charset other than UTF-8, or does not parse as one UTF-8 JSON document. Bytes with no `Content-Type` that are not JSON-shaped, bodies with a declared non-JSON type, empty bodies and genuine gRPC frames are still forwarded. Instances with only header or query rules are not affected.
+
+Request body rules now also apply to the labels `text/json` and `application/x-json`. Such a body used to be forwarded unchanged.
+
+A request is also refused when its JSON has a member that differs from the path of a `remove`, `update` or `rename` rule only in letter case, such as `Role` with a rule for `role`. The rule used to leave that member in place.
+
+**Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
+
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
 **Who is affected:** every `database`, `file` or `dp` deployment that sets
