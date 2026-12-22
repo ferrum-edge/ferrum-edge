@@ -26,6 +26,12 @@ pub(crate) mod diagnostic_test_interest;
 #[path = "support/ring_provider.rs"]
 pub(crate) mod ring_provider;
 
+// A TLS server that reports session reuse, for clients a library builds (see
+// tests/support/session_ticket_server.rs).
+#[allow(dead_code)]
+#[path = "support/session_ticket_server.rs"]
+pub(crate) mod session_ticket_server;
+
 #[path = "common/isolated_audit_fallback.rs"]
 mod isolated_audit_fallback;
 pub use isolated_audit_fallback::isolated_audit_fallback_dir;

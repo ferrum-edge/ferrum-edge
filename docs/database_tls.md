@@ -406,6 +406,19 @@ export FERRUM_DB_TLS_MODE=require
 
 `require` still enables TLS, but intentionally skips CA and hostname verification. Use it only for testing or separately authenticated private networks; production MongoDB deployments should use `verify-full`.
 
+#### Server Certificate Expiration
+
+Under `verify-full`, the driver verifies a server's certificate on its first
+connection to that server. Later connections to the same server can resume the
+earlier TLS session when the server supports it, and a resumed session does not
+check the certificate again. The driver has no setting for this. A server
+certificate that expires while the gateway runs can therefore go unnoticed until
+the gateway creates a new client: at a restart, a failover to another configured
+URL, or a [live reload](#live-reload) of changed TLS material. Renew MongoDB
+server certificates before they expire, and monitor their expiration on the
+server. PostgreSQL and MySQL are not affected: in `verify-full` mode every
+connection verifies the server certificate.
+
 ### Using Connection String Options
 
 TLS can also be configured directly in the MongoDB connection string. Configure MongoDB TLS in exactly one source: either the `FERRUM_DB_TLS_*` environment variables **or** connection-string TLS options — not both. If `FERRUM_DB_TLS_MODE` is set and any configured MongoDB URI (`FERRUM_DB_URL` or a `FERRUM_DB_FAILOVER_URLS` entry) also carries TLS options (a `tls`/`ssl` query parameter or the implicit-TLS `mongodb+srv://` scheme), the gateway fails startup with a conflict error rather than silently letting one source win. Unset `FERRUM_DB_TLS_MODE` when you want the connection string to be authoritative.
