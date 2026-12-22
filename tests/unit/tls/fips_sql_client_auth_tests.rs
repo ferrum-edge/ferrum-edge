@@ -12,10 +12,11 @@ use std::sync::{Arc, Mutex};
 
 use ferrum_edge::cli::{ValidateArgs, execute_validate};
 use ferrum_edge::config::env_config::{DbTlsMode, EnvConfig};
+use ferrum_edge::config::sql_store_url::{SqlDriver, UnreadableUrl};
 use ferrum_edge::fips::inventory;
 use ferrum_edge::fips::policy::check_env_config_enforced;
 use ferrum_edge::fips::sql_client_auth::{
-    PasswordSource, SqlDriver, UnreadableUrl, password_source, without_ambient_password,
+    PasswordSource, password_source, without_ambient_password,
 };
 
 use crate::unit::env_lock::EnvGuard;
@@ -505,7 +506,11 @@ fn startup_and_validate_reach_the_same_verdict_under_enforcement() {
     }
 
     let with_password = |url: &str| url.replacen("ferrum@", &format!("ferrum:{SECRET}@"), 1);
-    let without_key = |url: &str| url.replacen("key=", "charset=", 1);
+    let without_key = |url: &str| {
+        let (rest, key) = url.rsplit_once('&').expect("the key is the last parameter");
+        assert!(key.contains("key="), "{key}");
+        rest.to_string()
+    };
     env.unset("FERRUM_DB_FAILOVER_URLS");
     env.unset("FERRUM_DB_READ_REPLICA_URL");
     for (db_type, url, reason) in [

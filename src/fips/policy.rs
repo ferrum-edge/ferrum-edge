@@ -27,7 +27,8 @@
 
 use std::fmt::Write as _;
 
-use crate::config::env_config::{DbTlsMode, EnvConfig, SqlUrlTlsPeerAuth};
+use crate::config::env_config::{DbTlsMode, EnvConfig};
+use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, effective_tls_mode};
 use crate::config::types::{BackendScheme, GatewayConfig, PluginConfig};
 
 /// Maximum number of individual offending entries named in one diagnostic.
@@ -378,33 +379,27 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
         );
     }
 
-    // SQL modes that do not authenticate the config-database peer must not be
-    // admitted into the enforced boundary. `verify-ca` and `verify-full` are
-    // the only explicit modes that validate the server certificate chain.
-    // When `FERRUM_DB_TLS_MODE` is unset, peer authentication must be selected
-    // by URL-owned parameters on every configured SQL URL (primary, failover,
-    // and read replica); otherwise the same unauthenticated-peer exposure is
-    // reachable by omitting the env var rather than setting a weak one.
-    let sql_config_store = env_config.db_type.as_deref().is_some_and(|db_type| {
-        db_type.eq_ignore_ascii_case("postgres") || db_type.eq_ignore_ascii_case("mysql")
-    });
-    if sql_config_store {
-        let dialect = if env_config
-            .db_type
-            .as_deref()
-            .is_some_and(|db_type| db_type.eq_ignore_ascii_case("postgres"))
-        {
-            "postgres"
+    // A SQL connection that does not authenticate the config database must not
+    // be admitted into the enforced boundary. `verify-ca` and `verify-full` are
+    // the only modes that validate the server certificate chain. An explicit
+    // weaker mode is refused by name; after that every configured URL (primary,
+    // failover, and read replica) is held to the same rule, as the driver reads
+    // it, so omitting the setting cannot admit what setting it would not.
+    if let Some(db_type) = env_config.db_type.as_deref() {
+        let dialect = if db_type.eq_ignore_ascii_case("postgres") {
+            Some(SqlDriver::Postgres)
+        } else if db_type.eq_ignore_ascii_case("mysql") {
+            Some(SqlDriver::MySql)
         } else {
-            "mysql"
+            None
         };
-        if let Some(mode) = env_config.db_tls_mode {
+        if let Some(dialect) = dialect {
             // Exhaustive on purpose: a future `DbTlsMode` variant must be an
             // explicit decision here, and until it is made it falls into the
             // refusal arm rather than being silently admitted.
-            match mode {
-                DbTlsMode::VerifyCa | DbTlsMode::VerifyFull => {}
-                unverified => {
+            match env_config.db_tls_mode {
+                None | Some(DbTlsMode::VerifyCa | DbTlsMode::VerifyFull) => {}
+                Some(unverified) => {
                     return Err(format!(
                         "FERRUM_DB_TLS_MODE={unverified} does not authenticate the SQL \
                          config-database peer and is refused while FIPS mode is enforced; use \
@@ -412,18 +407,15 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
                     ));
                 }
             }
-        } else {
-            refuse_unverified_sql_url_tls(env_config, dialect)?;
+            refuse_unverified_sql_url_tls(env_config, db_type, dialect)?;
         }
-    }
 
-    // The SQL drivers hash passwords themselves, outside the module, so each
-    // store must be opened with a client certificate and without a password.
-    // This runs for every `FERRUM_DB_TYPE`, not only the two above: the pool
-    // picks its driver from the URL scheme.
-    if let Some(db_type) = env_config.db_type.as_deref() {
-        for (setting, url) in sql_config_store_urls(env_config) {
-            let url = env_config.append_db_tls_params_to_url(url, db_type)?;
+        // The SQL drivers hash passwords themselves, outside the module, so
+        // each store must be opened with a client certificate and without a
+        // password. This runs for every `FERRUM_DB_TYPE`, not only the two
+        // above: the pool picks its driver from the URL scheme.
+        for (setting, url) in env_config.sql_store_urls() {
+            let url = env_config.append_db_tls_params_to_url(&setting, url, db_type)?;
             super::sql_client_auth::check_store_url(&setting, &url, db_type)?;
         }
     }
@@ -576,61 +568,53 @@ pub fn check_env_config_enforced(env_config: &EnvConfig) -> Result<(), String> {
     Ok(())
 }
 
-/// Every configured config-store URL with the setting it comes from:
-/// `FERRUM_DB_URL`, each `FERRUM_DB_FAILOVER_URLS` entry and
-/// `FERRUM_DB_READ_REPLICA_URL`. Blank values are not configured.
-fn sql_config_store_urls(env_config: &EnvConfig) -> Vec<(String, &str)> {
-    let primary = env_config
-        .db_url
-        .as_deref()
-        .map(|url| ("FERRUM_DB_URL".to_string(), url));
-    let failover = env_config
-        .db_failover_urls
-        .iter()
-        .enumerate()
-        .map(|(index, url)| {
-            (
-                format!("FERRUM_DB_FAILOVER_URLS[#{}]", index + 1),
-                url.as_str(),
-            )
-        });
-    let replica = env_config
-        .db_read_replica_url
-        .as_deref()
-        .map(|url| ("FERRUM_DB_READ_REPLICA_URL".to_string(), url));
-    primary
-        .into_iter()
-        .chain(failover)
-        .chain(replica)
-        .filter(|(_, url)| !url.trim().is_empty())
-        .collect()
-}
-
-/// Refuse SQL config-database URLs that do not demonstrably authenticate the
-/// peer when `FERRUM_DB_TLS_MODE` is unset.
+/// Refuse a SQL config-store URL whose driver would not authenticate the server.
 ///
 /// Checks `FERRUM_DB_URL`, every `FERRUM_DB_FAILOVER_URLS` entry, and
-/// `FERRUM_DB_READ_REPLICA_URL`. Diagnostics name the env setting and the
-/// offending query-parameter key only — never the URL or its credentials.
-fn refuse_unverified_sql_url_tls(env_config: &EnvConfig, dialect: &str) -> Result<(), String> {
-    for (label, url) in sql_config_store_urls(env_config) {
-        match EnvConfig::sql_url_tls_peer_auth(url, dialect) {
-            SqlUrlTlsPeerAuth::Verified => {}
-            SqlUrlTlsPeerAuth::Absent { expected_param } => {
-                return Err(format!(
-                    "{label} does not set `{expected_param}` to a peer-authenticating value and is \
-                     refused while FIPS mode is enforced with FERRUM_DB_TLS_MODE unset; embed a \
-                     verifying `{expected_param}` in the URL (`verify-ca`/`verify-full` for \
-                     PostgreSQL, `VERIFY_CA`/`VERIFY_IDENTITY` for MySQL) or set \
-                     FERRUM_DB_TLS_MODE to `verify-ca` or `verify-full`."
-                ));
-            }
-            SqlUrlTlsPeerAuth::Unverified { param } => {
+/// `FERRUM_DB_READ_REPLICA_URL`, each as the pool opens it: with the
+/// `FERRUM_DB_TLS_*` parameters, and with the TLS mode the driver itself reads
+/// from it. A mode that comes from `PGSSLMODE` does not count. It is not part
+/// of the gateway's configuration, so the URL has to say it. Diagnostics name
+/// the setting and the query parameter, never the URL or its credentials.
+fn refuse_unverified_sql_url_tls(
+    env_config: &EnvConfig,
+    db_type: &str,
+    dialect: SqlDriver,
+) -> Result<(), String> {
+    for (label, url) in env_config.sql_store_urls() {
+        let url = env_config.append_db_tls_params_to_url(&label, url, db_type)?;
+        let Some(driver) = SqlDriver::for_url(&url) else {
+            return Err(format!(
+                "{label} is not a {} URL, so it cannot be shown to authenticate the config \
+                 database. It is refused while FIPS mode is enforced.",
+                dialect.name()
+            ));
+        };
+        let effective = effective_tls_mode(driver, &url).map_err(|UnreadableUrl| {
+            format!(
+                "{label} cannot be read by the {} driver, so whether it authenticates the config \
+                 database cannot be checked. It is refused while FIPS mode is enforced.",
+                driver.name()
+            )
+        })?;
+        match effective.parameter {
+            Some(_) if effective.mode.authenticates_server() => {}
+            Some(param) => {
                 return Err(format!(
                     "{label} query parameter `{param}` does not authenticate the SQL \
                      config-database peer and is refused while FIPS mode is enforced with \
                      FERRUM_DB_TLS_MODE unset; use a verifying mode (`verify-ca`/`verify-full` \
                      for PostgreSQL, `VERIFY_CA`/`VERIFY_IDENTITY` for MySQL) or set \
+                     FERRUM_DB_TLS_MODE to `verify-ca` or `verify-full`."
+                ));
+            }
+            None => {
+                let expected = driver.tls_parameter_name(TlsParameter::Mode);
+                return Err(format!(
+                    "{label} does not set `{expected}` to a peer-authenticating value and is \
+                     refused while FIPS mode is enforced with FERRUM_DB_TLS_MODE unset; embed a \
+                     verifying `{expected}` in the URL (`verify-ca`/`verify-full` for \
+                     PostgreSQL, `VERIFY_CA`/`VERIFY_IDENTITY` for MySQL) or set \
                      FERRUM_DB_TLS_MODE to `verify-ca` or `verify-full`."
                 ));
             }

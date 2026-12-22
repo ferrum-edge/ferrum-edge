@@ -257,9 +257,14 @@ fn database_tls_snapshot_and_reload_cover_all_sql_consumers() {
     }
     assert!(source("src/modes/db_tls_reload.rs").contains("db.reconnect_tls("));
     let env = source("src/config/env_config.rs");
-    let source_value = item_body(&env, "fn db_tls_source_param_value(", "\n    }");
-    assert!(!source_value.contains("load_material"));
-    assert!(!source_value.contains("tempfile"));
+    for derivation in [
+        "pub(crate) fn append_db_tls_params_to_url(",
+        "fn db_tls_params(",
+    ] {
+        let body = item_body(&env, derivation, "\n    }");
+        assert!(!body.contains("load_material"), "{derivation}");
+        assert!(!body.contains("tempfile"), "{derivation}");
+    }
     let secondary = item_body(&env, "pub async fn connect_lazy(", "\n    }");
     assert!(secondary.contains("SqlTlsSnapshot::load_detached("));
     assert!(secondary.contains("snapshot.pin(options)"));

@@ -11,6 +11,7 @@
 
 use super::conf_file::ConfFile;
 use super::db_backend::redact_url;
+use super::sql_store_url::{self, SqlDriver, TlsParameter};
 use crate::ebpf::NodeAgentProxyMode;
 use crate::k8s_controller::watcher::{
     K8S_WATCH_IDLE_RELIST_SECS_DEFAULT, K8S_WATCH_IDLE_RELIST_SECS_MAX,
@@ -1259,6 +1260,11 @@ impl DbTlsMode {
     pub fn allows_invalid_certificates(self) -> bool {
         matches!(self, Self::Require)
     }
+
+    /// Whether a connection in this mode checks the server's certificate chain.
+    pub fn authenticates_server(self) -> bool {
+        matches!(self, Self::VerifyCa | Self::VerifyFull)
+    }
 }
 
 impl std::fmt::Display for DbTlsMode {
@@ -1272,32 +1278,6 @@ impl std::fmt::Display for DbTlsMode {
             Self::VerifyFull => "verify-full",
         })
     }
-}
-
-/// Result of inspecting a PostgreSQL/MySQL URL for a peer-authenticating TLS
-/// mode parameter (`sslmode` / `ssl-mode`).
-///
-/// Used by the FIPS admission gate when `FERRUM_DB_TLS_MODE` is unset so
-/// URL-owned verifying modes remain valid while absent or weaker parameters
-/// are refused. Diagnostics name the parameter only; the URL and credentials
-/// are never carried.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum SqlUrlTlsPeerAuth {
-    /// At least one mode parameter is present and every one authenticates the
-    /// peer (`verify-ca` / `verify-full`, or MySQL `VERIFY_CA` /
-    /// `VERIFY_IDENTITY`).
-    Verified,
-    /// A mode-selecting parameter is present but does not authenticate the peer.
-    Unverified {
-        /// Canonical parameter name from [`EnvConfig::db_tls_mode_url_param_names`].
-        param: &'static str,
-    },
-    /// No mode-selecting TLS parameter is present, or the URL is unparseable
-    /// so verification cannot be demonstrated.
-    Absent {
-        /// Canonical parameter an operator should set.
-        expected_param: &'static str,
-    },
 }
 
 fn validate_k8s_namespace(ns: &str) -> Result<(), String> {
@@ -1979,6 +1959,14 @@ fn resolve_tls_source_override(
         }
         None => path_value,
     }
+}
+
+const DB_URL_SETTING: &str = "FERRUM_DB_URL";
+const DB_READ_REPLICA_URL_SETTING: &str = "FERRUM_DB_READ_REPLICA_URL";
+
+/// How diagnostics name one entry of `FERRUM_DB_FAILOVER_URLS`.
+fn db_failover_url_setting(index: usize) -> String {
+    format!("FERRUM_DB_FAILOVER_URLS[#{}]", index + 1)
 }
 
 /// Resolve the same source-over-path contract through the process-wide
@@ -7170,147 +7158,163 @@ impl EnvConfig {
         ports
     }
 
+    /// Every configured SQL config-store URL with the setting it comes from:
+    /// `FERRUM_DB_URL`, each `FERRUM_DB_FAILOVER_URLS` entry and
+    /// `FERRUM_DB_READ_REPLICA_URL`. Blank values are not configured. Empty for
+    /// MongoDB, whose URLs follow other rules.
+    pub(crate) fn sql_store_urls(&self) -> Vec<(String, &str)> {
+        if self.db_type.as_deref() == Some("mongodb") {
+            return Vec::new();
+        }
+        let primary = self
+            .db_url
+            .as_deref()
+            .map(|url| (DB_URL_SETTING.to_string(), url));
+        let failover = self
+            .db_failover_urls
+            .iter()
+            .enumerate()
+            .map(|(index, url)| (db_failover_url_setting(index), url.as_str()));
+        let replica = self
+            .db_read_replica_url
+            .as_deref()
+            .map(|url| (DB_READ_REPLICA_URL_SETTING.to_string(), url));
+        primary
+            .into_iter()
+            .chain(failover)
+            .chain(replica)
+            .filter(|(_, url)| !url.trim().is_empty())
+            .collect()
+    }
+
     /// The URL a config store is opened with: `base_url`, the canonical
     /// `FERRUM_DB_TLS_*` parameters and, while FIPS mode is enforced, a guard
     /// against a PostgreSQL password that turns up after admission.
-    fn config_store_url(&self, base_url: &str, db_type: &str) -> Result<String, String> {
-        let url = self.append_db_tls_params_to_url(base_url, db_type)?;
+    ///
+    /// `setting` names where `base_url` comes from, for diagnostics.
+    fn config_store_url(
+        &self,
+        setting: &str,
+        base_url: &str,
+        db_type: &str,
+    ) -> Result<String, String> {
+        let url = self.append_db_tls_params_to_url(setting, base_url, db_type)?;
         if crate::fips::is_enforcing() {
             return Ok(crate::fips::sql_client_auth::without_ambient_password(url));
         }
         Ok(url)
     }
 
+    /// `base_url` with the canonical `FERRUM_DB_TLS_*` parameters.
+    ///
+    /// For PostgreSQL and MySQL the result is refused if part of the URL would
+    /// be ignored, or if the driver would open it with another TLS mode than
+    /// `FERRUM_DB_TLS_MODE`. Every SQL store is opened with a URL from here.
     pub(crate) fn append_db_tls_params_to_url(
         &self,
+        setting: &str,
         base_url: &str,
         db_type: &str,
     ) -> Result<String, String> {
+        if db_type == "mongodb" {
+            if self.db_tls_mode.is_some()
+                && let Some(source) = Self::mongodb_uri_tls_source(base_url)
+            {
+                return Err(format!(
+                    "FERRUM_DB_TLS_MODE conflicts with MongoDB URI TLS settings ({source}) in {}. Configure MongoDB TLS in exactly one source",
+                    redact_url(base_url)
+                ));
+            }
+            return Ok(base_url.to_string());
+        }
+
+        sql_store_url::refuse_ignored_parts(setting, base_url)?;
+
         let Some(mode) = self.db_tls_mode else {
             return Ok(base_url.to_string());
         };
-
-        if db_type == "mongodb"
-            && let Some(source) = Self::mongodb_uri_tls_source(base_url)
-        {
-            return Err(format!(
-                "FERRUM_DB_TLS_MODE conflicts with MongoDB URI TLS settings ({source}) in {}. Configure MongoDB TLS in exactly one source",
-                redact_url(base_url)
-            ));
-        }
-
-        Self::warn_on_existing_db_tls_url_params(base_url, db_type);
-
-        let Some(params) = self.db_tls_params(db_type, mode)? else {
+        let Some(driver) = SqlDriver::for_store(setting, base_url, db_type)? else {
             return Ok(base_url.to_string());
         };
-
-        if params.is_empty() {
-            return Ok(base_url.to_string());
-        }
-
-        let separator = if base_url.contains('?') { "&" } else { "?" };
-        Ok(format!("{}{}{}", base_url, separator, params.join("&")))
-    }
-
-    fn db_tls_params(&self, db_type: &str, mode: DbTlsMode) -> Result<Option<Vec<String>>, String> {
-        let mut params = Vec::new();
-
-        match db_type {
-            "postgres" => {
-                params.push(format!("sslmode={}", mode.postgres_value()));
-                if mode.enables_tls() {
-                    if matches!(mode, DbTlsMode::VerifyCa | DbTlsMode::VerifyFull)
-                        && let Some(ref cert) = self.db_tls_ca_cert_path
-                    {
-                        params.push(format!(
-                            "sslrootcert={}",
-                            Self::db_tls_source_param_value(cert)
-                        ));
-                    }
-                    if let Some(ref cert) = self.db_tls_client_cert_path {
-                        params.push(format!("sslcert={}", Self::db_tls_source_param_value(cert)));
-                    }
-                    if let Some(ref key) = self.db_tls_client_key_path {
-                        params.push(format!("sslkey={}", Self::db_tls_source_param_value(key)));
-                    }
-                }
+        let params = self.db_tls_params(driver, mode)?;
+        let mut url = url::Url::parse(base_url)
+            .map_err(|_| format!("{setting} is not a valid database URL."))?;
+        {
+            // Appended last, so these win over the same parameter in the URL.
+            let mut query = url.query_pairs_mut();
+            for (name, value) in params {
+                query.append_pair(name, value);
             }
-            "mysql" => {
-                let mysql_mode = mode.mysql_value()?;
-                params.push(format!("ssl-mode={}", mysql_mode));
-                if mode.enables_tls() {
-                    if matches!(mode, DbTlsMode::VerifyCa | DbTlsMode::VerifyFull)
-                        && let Some(ref cert) = self.db_tls_ca_cert_path
-                    {
-                        params.push(format!("ssl-ca={}", Self::db_tls_source_param_value(cert)));
-                    }
-                    if let Some(ref cert) = self.db_tls_client_cert_path {
-                        params.push(format!(
-                            "ssl-cert={}",
-                            Self::db_tls_source_param_value(cert)
-                        ));
-                    }
-                    if let Some(ref key) = self.db_tls_client_key_path {
-                        params.push(format!("ssl-key={}", Self::db_tls_source_param_value(key)));
-                    }
-                }
-            }
-            _ => return Ok(None),
         }
-
-        Ok(Some(params))
+        let url = String::from(url);
+        sql_store_url::require_tls_mode(setting, &url, driver, mode)?;
+        Ok(url)
     }
 
-    /// Encode a source reference, never resolve it or create an unowned PEM.
-    /// Pool construction resolves these values through `SqlTlsSnapshot`.
-    fn db_tls_source_param_value(source_value: &str) -> String {
-        // Query delimiters (including '+' and '%') must round-trip literally:
-        // provider selectors and inline PEM must not become extra SQL options.
-        // Preserve ordinary path separators for readable file-backed URLs.
-        url::form_urlencoded::byte_serialize(source_value.as_bytes())
-            .collect::<String>()
-            .replace("%2F", "/")
-            .replace("%3A", ":")
+    /// The `FERRUM_DB_TLS_*` settings as query parameters of `driver`.
+    ///
+    /// Certificate values stay source references. They are never resolved here,
+    /// and no temporary file is created: pool construction does that through
+    /// `SqlTlsSnapshot`.
+    fn db_tls_params(
+        &self,
+        driver: SqlDriver,
+        mode: DbTlsMode,
+    ) -> Result<Vec<(&'static str, &str)>, String> {
+        let mode_value = match driver {
+            SqlDriver::Postgres => mode.postgres_value(),
+            SqlDriver::MySql => mode.mysql_value()?,
+        };
+        let mut params = vec![(driver.tls_parameter_name(TlsParameter::Mode), mode_value)];
+        if !mode.enables_tls() {
+            return Ok(params);
+        }
+        let ca_cert = self
+            .db_tls_ca_cert_path
+            .as_deref()
+            .filter(|_| mode.authenticates_server());
+        for (parameter, value) in [
+            (TlsParameter::CaCert, ca_cert),
+            (
+                TlsParameter::ClientCert,
+                self.db_tls_client_cert_path.as_deref(),
+            ),
+            (
+                TlsParameter::ClientKey,
+                self.db_tls_client_key_path.as_deref(),
+            ),
+        ] {
+            if let Some(value) = value {
+                params.push((driver.tls_parameter_name(parameter), value));
+            }
+        }
+        Ok(params)
     }
 
-    fn warn_on_existing_db_tls_url_params(base_url: &str, db_type: &str) {
-        let existing = Self::existing_db_tls_url_params(base_url, db_type);
-        if existing.is_empty() {
+    /// Startup warnings about SQL store URLs that validation accepts. They name
+    /// the setting and the parameters, never a value.
+    fn warn_on_sql_store_url_parameters(&self) {
+        if self.db_type.is_none() {
             return;
         }
-
-        let existing_tls_params = existing.join(",");
-        let redacted_url = redact_url(base_url);
-        match db_type {
-            "postgres" | "mysql" => tracing::warn!(
-                db_type,
-                url = %crate::startup::sanitize_startup_cause(format!("{redacted_url:?}"), &[]),
-                existing_tls_params = %existing_tls_params,
-                "FERRUM_DB_TLS_MODE is set but the database URL already contains potentially TLS-related query parameters; env-derived TLS parameters will be appended and duplicate or overlapping driver options can be ambiguous. Remove URL TLS parameters or unset FERRUM_DB_TLS_MODE"
-            ),
-            _ => {}
-        }
-    }
-
-    fn existing_db_tls_url_params(base_url: &str, db_type: &str) -> Vec<String> {
-        let tls_param_names = Self::db_tls_url_param_names(db_type);
-        if tls_param_names.is_empty() {
-            return Vec::new();
-        }
-
-        let Ok(parsed) = url::Url::parse(base_url) else {
-            return Vec::new();
-        };
-
-        let mut existing = Vec::new();
-        for (name, _) in parsed.query_pairs() {
-            let name = name.to_ascii_lowercase();
-            if tls_param_names.iter().any(|known| name == *known) && !existing.contains(&name) {
-                existing.push(name);
+        for (setting, url) in self.sql_store_urls() {
+            let own_tls = sql_store_url::tls_parameters(url);
+            if self.db_tls_mode.is_some() && !own_tls.is_empty() {
+                tracing::warn!(
+                    setting = %setting,
+                    parameters = %own_tls.join(", "),
+                    "FERRUM_DB_TLS_MODE is set and the database URL has TLS query parameters of its own. Where both set the same thing, FERRUM_DB_TLS_* wins. Remove the URL parameters or unset FERRUM_DB_TLS_MODE"
+                );
+            }
+            let skipped = sql_store_url::skipped_parameters(url);
+            if !skipped.is_empty() {
+                tracing::warn!(
+                    setting = %setting,
+                    parameters = %skipped.join(", "),
+                    "The PostgreSQL driver does not read these query parameters of the database URL, so they have no effect"
+                );
             }
         }
-        existing
     }
 
     fn mongodb_uri_tls_source(base_url: &str) -> Option<String> {
@@ -7333,7 +7337,17 @@ impl EnvConfig {
     /// unparseable and would silently miss the TLS option. Only the query
     /// portion is inspected, so no credential/authority material is retained.
     fn mongodb_uri_tls_query_params(base_url: &str) -> Vec<String> {
-        let tls_param_names = Self::db_tls_url_param_names("mongodb");
+        const TLS_PARAM_NAMES: &[&str] = &[
+            "tls",
+            "ssl",
+            "tlsinsecure",
+            "tlsallowinvalidcertificates",
+            "tlsallowinvalidhostnames",
+            "tlscafile",
+            "tlscertificatekeyfile",
+            "tlscertificatekeyfilepassword",
+            "tlsdisableocspendpointcheck",
+        ];
         let Some((_, query)) = base_url.rsplit_once('?') else {
             return Vec::new();
         };
@@ -7346,95 +7360,11 @@ impl EnvConfig {
                 continue;
             };
             let name = name.trim().to_ascii_lowercase();
-            if tls_param_names.iter().any(|known| name == *known) && !existing.contains(&name) {
+            if TLS_PARAM_NAMES.contains(&name.as_str()) && !existing.contains(&name) {
                 existing.push(name);
             }
         }
         existing
-    }
-
-    fn db_tls_url_param_names(db_type: &str) -> &'static [&'static str] {
-        match db_type {
-            "postgres" => &["sslmode", "sslrootcert", "sslcert", "sslkey", "tls", "ssl"],
-            "mysql" => &[
-                "ssl-mode", "ssl_mode", "ssl-ca", "ssl_ca", "ssl-cert", "ssl_cert", "ssl-key",
-                "ssl_key", "tls", "ssl",
-            ],
-            "mongodb" => &[
-                "tls",
-                "ssl",
-                "tlsinsecure",
-                "tlsallowinvalidcertificates",
-                "tlsallowinvalidhostnames",
-                "tlscafile",
-                "tlscertificatekeyfile",
-                "tlscertificatekeyfilepassword",
-                "tlsdisableocspendpointcheck",
-            ],
-            _ => &[],
-        }
-    }
-
-    /// Mode-selecting TLS query parameter names for a SQL dialect.
-    ///
-    /// Subset of [`Self::db_tls_url_param_names`] that chooses the TLS
-    /// verification policy (`sslmode` for PostgreSQL; `ssl-mode` / `ssl_mode`
-    /// for MySQL). Kept adjacent to the full vocabulary so the FIPS gate and
-    /// URL-append path agree on which keys name the mode.
-    pub(crate) fn db_tls_mode_url_param_names(db_type: &str) -> &'static [&'static str] {
-        match db_type {
-            "postgres" => &["sslmode"],
-            "mysql" => &["ssl-mode", "ssl_mode"],
-            _ => &[],
-        }
-    }
-
-    /// Whether `value` is a peer-authenticating TLS mode for `db_type`.
-    fn sql_url_tls_mode_is_verifying(db_type: &str, value: &str) -> bool {
-        match db_type {
-            "postgres" => {
-                value.eq_ignore_ascii_case("verify-ca") || value.eq_ignore_ascii_case("verify-full")
-            }
-            "mysql" => {
-                value.eq_ignore_ascii_case("VERIFY_CA")
-                    || value.eq_ignore_ascii_case("VERIFY_IDENTITY")
-            }
-            _ => false,
-        }
-    }
-
-    /// Inspect a PostgreSQL/MySQL URL for a peer-authenticating TLS mode.
-    ///
-    /// Admits only when every recognized mode-selecting query parameter is a
-    /// verifying value and at least one is present. Unparseable URLs fail
-    /// closed as [`SqlUrlTlsPeerAuth::Absent`] — verification cannot be
-    /// demonstrated. Never retains the URL or credentials.
-    pub(crate) fn sql_url_tls_peer_auth(base_url: &str, db_type: &str) -> SqlUrlTlsPeerAuth {
-        let mode_params = Self::db_tls_mode_url_param_names(db_type);
-        let expected_param = mode_params.first().copied().unwrap_or("sslmode");
-
-        let Ok(parsed) = url::Url::parse(base_url) else {
-            return SqlUrlTlsPeerAuth::Absent { expected_param };
-        };
-
-        let mut found: Vec<(&'static str, String)> = Vec::new();
-        for (name, value) in parsed.query_pairs() {
-            let name = name.to_ascii_lowercase();
-            if let Some(&canonical) = mode_params.iter().find(|known| name == **known) {
-                found.push((canonical, value.into_owned()));
-            }
-        }
-
-        if found.is_empty() {
-            return SqlUrlTlsPeerAuth::Absent { expected_param };
-        }
-
-        for (param, value) in &found {
-            if !Self::sql_url_tls_mode_is_verifying(db_type, value) {
-                return SqlUrlTlsPeerAuth::Unverified { param };
-            }
-        }
-        SqlUrlTlsPeerAuth::Verified
     }
 
     pub fn db_tls_enabled(&self) -> bool {
@@ -7496,7 +7426,8 @@ impl EnvConfig {
             return Ok(None);
         };
         let db_type = self.db_type.as_deref().unwrap_or("");
-        self.config_store_url(base_url, db_type).map(Some)
+        self.config_store_url(DB_URL_SETTING, base_url, db_type)
+            .map(Some)
     }
 
     /// Resolve the gateway SQL backend for secondary SQL consumers that must
@@ -7606,7 +7537,8 @@ impl EnvConfig {
         let Some(base_url) = self.db_read_replica_url.as_ref() else {
             return Ok(None);
         };
-        self.config_store_url(base_url, db_type).map(Some)
+        self.config_store_url(DB_READ_REPLICA_URL_SETTING, base_url, db_type)
+            .map(Some)
     }
 
     /// Returns the failover database URLs with database TLS query parameters appended,
@@ -7616,7 +7548,10 @@ impl EnvConfig {
 
         self.db_failover_urls
             .iter()
-            .map(|base_url| self.config_store_url(base_url, db_type))
+            .enumerate()
+            .map(|(index, base_url)| {
+                self.config_store_url(&db_failover_url_setting(index), base_url, db_type)
+            })
             .collect()
     }
 
@@ -7656,7 +7591,7 @@ impl EnvConfig {
                         .into(),
                 );
             }
-            return Ok(());
+            return self.validate_sql_store_urls(db_type);
         };
 
         if matches!(mode, DbTlsMode::Disable) && has_tls_material {
@@ -7750,6 +7685,15 @@ impl EnvConfig {
             );
         }
 
+        self.validate_sql_store_urls(db_type)
+    }
+
+    /// Build every SQL store URL once, so that a URL the gateway would refuse to
+    /// open later is refused at startup and by `validate`.
+    fn validate_sql_store_urls(&self, db_type: &str) -> Result<(), String> {
+        for (setting, url) in self.sql_store_urls() {
+            self.append_db_tls_params_to_url(&setting, url, db_type)?;
+        }
         Ok(())
     }
 
@@ -8537,6 +8481,7 @@ impl EnvConfig {
         }
 
         self.validate_db_tls_config()?;
+        self.warn_on_sql_store_url_parameters();
 
         // Validate namespace
         crate::config::types::validate_namespace(&self.namespace)
@@ -10116,47 +10061,6 @@ pub(crate) fn resolve_real_ip_header() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn existing_db_tls_url_params_detects_sql_tls_options_case_insensitively() {
-        assert_eq!(
-            EnvConfig::existing_db_tls_url_params(
-                "postgres://localhost/ferrum?connect_timeout=10&SSLMode=verify-full&TLS=true",
-                "postgres",
-            ),
-            vec!["sslmode".to_string(), "tls".to_string()]
-        );
-
-        assert_eq!(
-            EnvConfig::existing_db_tls_url_params(
-                "mysql://localhost/ferrum?ssl_mode=VERIFY_IDENTITY&ssl-ca=/certs/ca.pem",
-                "mysql",
-            ),
-            vec!["ssl_mode".to_string(), "ssl-ca".to_string()]
-        );
-    }
-
-    #[test]
-    fn existing_db_tls_url_params_detects_mongodb_uri_tls_options() {
-        assert_eq!(
-            EnvConfig::existing_db_tls_url_params(
-                "mongodb://localhost/ferrum?tls=true&tlsAllowInvalidCertificates=true",
-                "mongodb",
-            ),
-            vec!["tls".to_string(), "tlsallowinvalidcertificates".to_string()]
-        );
-    }
-
-    #[test]
-    fn existing_db_tls_url_params_ignores_unparseable_urls() {
-        assert!(
-            EnvConfig::existing_db_tls_url_params(
-                "mysql://user:pass@[::1/ferrum?ssl-mode=VERIFY_IDENTITY",
-                "mysql",
-            )
-            .is_empty()
-        );
-    }
 
     fn file_mode_config() -> EnvConfig {
         EnvConfig {

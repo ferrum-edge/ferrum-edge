@@ -88,6 +88,7 @@ mod sidecar_ingress_stream_tests;
 mod sidecar_outbound_policy_tests;
 mod sidecar_workload_labels_deployment_tests;
 mod sql_dialect_tests;
+mod sql_store_url_tests;
 mod stable_file_tests;
 mod store_policy_tests;
 mod stream_proxy_config_tests;

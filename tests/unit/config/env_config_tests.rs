@@ -5571,7 +5571,7 @@ fn test_effective_db_url_postgres_all_tls_params() {
             let config = EnvConfig::from_env().unwrap();
             assert_eq!(
                 config.effective_db_url().unwrap().unwrap(),
-                "postgres://user:pass@db.example.com/ferrum?sslmode=verify-full&sslrootcert=/certs/ca.pem&sslcert=/certs/client.pem&sslkey=/certs/client-key.pem"
+                "postgres://user:pass@db.example.com/ferrum?sslmode=verify-full&sslrootcert=%2Fcerts%2Fca.pem&sslcert=%2Fcerts%2Fclient.pem&sslkey=%2Fcerts%2Fclient-key.pem"
             );
         },
     );
@@ -5667,7 +5667,7 @@ fn test_effective_db_url_mysql_verify_ca() {
             let config = EnvConfig::from_env().unwrap();
             assert_eq!(
                 config.effective_db_url().unwrap().unwrap(),
-                "mysql://localhost/ferrum?ssl-mode=VERIFY_CA&ssl-ca=/certs/ca.pem"
+                "mysql://localhost/ferrum?ssl-mode=VERIFY_CA&ssl-ca=%2Fcerts%2Fca.pem"
             );
         },
     );
@@ -5693,7 +5693,7 @@ fn test_effective_db_url_mysql_all_tls_params() {
             let config = EnvConfig::from_env().unwrap();
             assert_eq!(
                 config.effective_db_url().unwrap().unwrap(),
-                "mysql://user:pass@db.example.com/ferrum?ssl-mode=VERIFY_IDENTITY&ssl-ca=/certs/ca.pem&ssl-cert=/certs/client.pem&ssl-key=/certs/client-key.pem"
+                "mysql://user:pass@db.example.com/ferrum?ssl-mode=VERIFY_IDENTITY&ssl-ca=%2Fcerts%2Fca.pem&ssl-cert=%2Fcerts%2Fclient.pem&ssl-key=%2Fcerts%2Fclient-key.pem"
             );
         },
     );
@@ -5816,7 +5816,7 @@ fn test_env_config_db_tls_accepts_verify_ca_with_a_source_override_only() {
             let config = EnvConfig::from_env().unwrap();
             assert_eq!(
                 config.effective_db_url().unwrap().unwrap(),
-                "postgres://localhost/ferrum?sslmode=verify-ca&sslrootcert=/certs/source-ca.pem"
+                "postgres://localhost/ferrum?sslmode=verify-ca&sslrootcert=%2Fcerts%2Fsource-ca.pem"
             );
         },
     );
@@ -6521,7 +6521,7 @@ fn test_db_read_replica_url_with_tls_params() {
             let config = EnvConfig::from_env().unwrap();
             let effective = config.effective_db_read_replica_url().unwrap().unwrap();
             assert!(effective.contains("sslmode=verify-ca"));
-            assert!(effective.contains("sslrootcert=/path/to/ca.pem"));
+            assert!(effective.contains("sslrootcert=%2Fpath%2Fto%2Fca.pem"));
         },
     );
 }
