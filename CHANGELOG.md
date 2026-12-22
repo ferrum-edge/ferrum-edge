@@ -878,6 +878,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with gRPC-Web framing now ends in `INTERNAL` after the frames ahead of its
   trailer frame, and the streaming paths count that as a backend failure.
 
+- **Regular expressions in configuration share a compile budget.** Each
+  pattern was compiled under the engine's own limit only, so a small config
+  could still ask for a very large amount of compile work. Every configured
+  pattern, including `~regex` listen paths and patterns inside configured JSON
+  Schemas, is now sized before it is compiled and refused when it is over 4 MiB
+  compiled, or when the patterns of its plugin config (32 MiB) or namespace
+  (128 MiB) together are. The admin API validates plugin configs on a bounded
+  number of blocking threads instead of the async workers that carry requests,
+  and a control-plane delta validates only the namespaces it changes.
+  `ai_transcript_audit` refuses a repeated `redaction.builtins` name. See the
+  upgrade guide.
 - **Resource string limits are reported and documented in UTF-8 bytes
   (#7666).** Names, paths, hosts, usernames, tags and similar fields are
   enforced in UTF-8 bytes, but the error said "characters" and

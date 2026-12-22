@@ -152,6 +152,7 @@ use super::utils::fault_delay::{
 };
 use super::utils::fault_roll::MAX_FAULT_DELAY_MS;
 use super::{Plugin, PluginResult, RequestContext};
+use crate::config::config_pattern;
 
 /// Every accepted top-level configuration property.
 pub const RESPONSE_MOCK_CONFIG_KEYS: &[&str] = &["rules", "passthrough_on_no_match"];
@@ -377,7 +378,7 @@ impl ResponseMock {
                     ));
                 }
                 let anchored = crate::config::types::anchor_regex_pattern(pattern);
-                let re = Regex::new(&anchored).map_err(|_| {
+                let re = config_pattern::compile(&anchored).map_err(|_| {
                     format!(
                         "response_mock: `rule[{i}].path`: invalid regex or complexity limit exceeded"
                     )
@@ -488,7 +489,7 @@ impl ResponseMock {
         }
 
         let regex_set = if regex_patterns.len() >= 2 {
-            RegexSet::new(&regex_patterns).ok()
+            config_pattern::compile_set(&regex_patterns).ok()
         } else {
             None
         };

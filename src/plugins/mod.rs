@@ -15607,6 +15607,19 @@ pub fn create_plugin_with_http_client_and_config_id(
     http_client: PluginHttpClient,
     plugin_config_id: Option<&str>,
 ) -> Result<Option<Arc<dyn Plugin>>, String> {
+    crate::config::config_pattern::with_plugin_budget(name, || {
+        construct_plugin(name, config, http_client, plugin_config_id)
+    })
+}
+
+/// The constructor table behind [`create_plugin_with_http_client_and_config_id`],
+/// which opens the budget for the patterns a constructor compiles.
+fn construct_plugin(
+    name: &str,
+    config: &Value,
+    http_client: PluginHttpClient,
+    plugin_config_id: Option<&str>,
+) -> Result<Option<Arc<dyn Plugin>>, String> {
     // Fail CLOSED before constructing plugins with literal endpoints. LDAP uses
     // a dedicated fresh, policy-screened dial resolver; kafka_logging and
     // ws_logging dial through their own clients. JWKS uses the shared client but
@@ -16050,6 +16063,18 @@ pub fn validate_plugin_config(name: &str, config: &Value) -> Result<(), String> 
 /// shape-only here so admin validation and config admission cannot leak retry
 /// tasks that outlive the temporary instance.
 pub(crate) fn validate_plugin_config_with_http_client(
+    name: &str,
+    config: &Value,
+    http_client: PluginHttpClient,
+) -> Result<(), String> {
+    crate::config::config_pattern::with_plugin_budget(name, || {
+        validate_plugin_shape(name, config, http_client)
+    })
+}
+
+/// The validator table behind [`validate_plugin_config_with_http_client`],
+/// which opens the budget for the patterns a validator compiles.
+fn validate_plugin_shape(
     name: &str,
     config: &Value,
     http_client: PluginHttpClient,

@@ -304,6 +304,7 @@ pub(crate) fn admit_restore_payload(
     super::collect_plugin_config_admission_errors_with(
         &http_client,
         &policy.backend_allow_ips,
+        &candidate.proxies,
         &candidate.plugin_configs,
         &mut validation_errors,
     );

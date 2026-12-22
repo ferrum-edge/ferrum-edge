@@ -967,11 +967,11 @@ fn compile_string_match(
     // bound both the compiled program and the lazy-DFA cache so a hostile
     // pattern cannot turn one config write into unbounded memory.
     let anchored = format!("^(?:{pattern})$");
-    let compiled = regex::RegexBuilder::new(&anchored)
+    let compiled = crate::config::config_pattern::ConfigPattern::new(&anchored)
         .case_insensitive(value.case_insensitive)
         .size_limit(MAX_TRIGGER_REGEX_SIZE_BYTES)
         .dfa_size_limit(MAX_TRIGGER_REGEX_DFA_BYTES)
-        .build()
+        .compile()
         .map_err(|_| format!("trigger: `{label}` regex is invalid or too large"))?;
     Ok(CompiledStringMatch::Regex(compiled))
 }

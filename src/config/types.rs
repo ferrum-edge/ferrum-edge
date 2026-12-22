@@ -10,6 +10,7 @@
 //! - **Control character rejection**: Resource IDs, hostnames, and paths reject
 //!   control characters to prevent log injection attacks.
 
+use crate::config::config_pattern;
 use crate::config::plugin_trigger::PluginTrigger;
 use crate::startup::sanitize_startup_cause;
 use crate::time_compat::UtcTimestamp;
@@ -4426,9 +4427,12 @@ pub fn anchor_regex_pattern(pattern: &str) -> String {
     // get the newline (which would otherwise be a literal `\n` that breaks
     // matching). A genuinely invalid pattern still fails both and is rejected
     // by the caller's compile check.
-    if Regex::new(&wrapped).is_err() {
+    //
+    // A parse answers that; compiling here would only repeat the work of the
+    // caller's own (budgeted) compile.
+    if !config_pattern::parses(&wrapped) {
         let newline_wrapped = format!("^(?:{}\n)$", core);
-        if Regex::new(&newline_wrapped).is_ok() {
+        if config_pattern::parses(&newline_wrapped) {
             return newline_wrapped;
         }
     }
@@ -4548,7 +4552,7 @@ pub(crate) fn listen_path_field_errors(path: &str, allow_path_parameters: bool) 
 }
 
 /// Why a `~regex` `listen_path` would be refused by
-/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it compiles
+/// [`GatewayConfig::validate_regex_listen_paths`], or `None` when it is valid
 /// (or is not a regex path). Shared with translators for the same reason as
 /// [`listen_path_field_errors`].
 pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
@@ -4557,7 +4561,7 @@ pub(crate) fn regex_listen_path_error(path: &str) -> Option<&'static str> {
         return Some("regex listen_path `~` has empty pattern");
     }
     let anchored = anchor_regex_pattern(pattern);
-    if Regex::new(&anchored).is_err() {
+    if config_pattern::check(&anchored).is_err() {
         return Some("invalid regex listen_path or complexity limit exceeded");
     }
     None
@@ -5074,6 +5078,14 @@ impl GatewayConfig {
         } else {
             Err(errors)
         }
+    }
+
+    /// Every proxy with a regex `listen_path` the route table compiles, with the
+    /// anchored pattern it compiles.
+    pub(crate) fn regex_listen_paths(&self) -> impl Iterator<Item = (&Proxy, String)> {
+        self.proxies
+            .iter()
+            .filter_map(|proxy| Some((proxy, proxy.anchored_regex_listen_path()?)))
     }
 
     /// Validate that regex listen_paths compile correctly.
@@ -9198,6 +9210,16 @@ fn validate_status_codes(field_name: &str, codes: &[u16]) -> Result<(), String> 
 }
 
 impl Proxy {
+    /// The anchored pattern the route table compiles for a regex
+    /// `listen_path`, or `None` for every other proxy.
+    pub(crate) fn anchored_regex_listen_path(&self) -> Option<String> {
+        if self.dispatch_kind.is_stream() {
+            return None;
+        }
+        let pattern = self.listen_path.as_deref()?.strip_prefix('~')?;
+        (!pattern.is_empty()).then(|| anchor_regex_pattern(pattern))
+    }
+
     /// Resolve the pre-computed dispatch classification and canonicalize the
     /// stored backend scheme when HTTP-family defaults apply.
     fn resolve_dispatch_kind_fields(&mut self) {

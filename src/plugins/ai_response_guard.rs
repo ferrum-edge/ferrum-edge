@@ -25,6 +25,7 @@
 //! closed for enforcing actions. Methods that were never enrolled are never
 //! inspected opportunistically and never forced onto the buffered path.
 
+use crate::config::config_pattern::{self, PatternSet};
 use crate::fips::approved::Sha256;
 use async_trait::async_trait;
 use flate2::bufread::GzDecoder;
@@ -335,11 +336,11 @@ fn parse_allowlist(config: &Value) -> Result<PiiAllowlist, String> {
                     "ai_response_guard: `allowlist.patterns[{idx}]` must be a non-empty string"
                 ));
             };
-            // Compile the operator text on its own first, so it cannot close the
+            // Parse the operator text on its own first, so it cannot close the
             // anchoring group (`a)|(b`) and turn a whole-match rule into a
             // substring rule.
             let source = format!("^(?:{pattern})$");
-            if Regex::new(pattern).is_err() || Regex::new(&source).is_err() {
+            if config_pattern::check(pattern).is_err() || config_pattern::check(&source).is_err() {
                 return Err(format!(
                     "ai_response_guard: `allowlist.patterns[{idx}]` is invalid or too complex"
                 ));
@@ -347,7 +348,7 @@ fn parse_allowlist(config: &Value) -> Result<PiiAllowlist, String> {
             anchored.push(source);
         }
         if !anchored.is_empty() {
-            allowlist.patterns = Some(RegexSet::new(anchored).map_err(|_| {
+            allowlist.patterns = Some(config_pattern::compile_set(&anchored).map_err(|_| {
                 "ai_response_guard: `allowlist.patterns` set is invalid or too complex".to_string()
             })?);
         }
@@ -841,7 +842,7 @@ impl AiResponseGuard {
 
         for name in &pii_pattern_names {
             if let Some(regex_str) = builtin_pii_pattern(name) {
-                match Regex::new(regex_str) {
+                match config_pattern::compile_builtin(regex_str) {
                     Ok(regex) => {
                         let full_name = format!("pii:{}", name);
                         let placeholder = render_placeholder(&redaction_template, &full_name)?;
@@ -895,7 +896,7 @@ impl AiResponseGuard {
                 check_custom_pattern_name("custom_pii_patterns", idx, name)?;
                 let regex_str =
                     required_non_empty_string(entry, "custom_pii_patterns", idx, "regex")?;
-                match Regex::new(regex_str) {
+                match config_pattern::compile(regex_str) {
                     Ok(regex) => {
                         // A pattern that matches the empty string inserts its
                         // placeholder at every position (redact) or matches
@@ -942,7 +943,7 @@ impl AiResponseGuard {
                 }
                 // Treat as case-insensitive literal match
                 let escaped = regex::escape(phrase_str);
-                match Regex::new(&format!("(?i){}", escaped)) {
+                match config_pattern::compile(&format!("(?i){}", escaped)) {
                     Ok(regex) => {
                         // Never derive a public identifier from the literal: the
                         // identifier appears in placeholders, metadata, logs,
@@ -991,7 +992,7 @@ impl AiResponseGuard {
                 let name = required_non_empty_string(entry, "blocked_patterns", idx, "name")?;
                 check_custom_pattern_name("blocked_patterns", idx, name)?;
                 let regex_str = required_non_empty_string(entry, "blocked_patterns", idx, "regex")?;
-                match Regex::new(regex_str) {
+                match config_pattern::compile(regex_str) {
                     Ok(regex) => {
                         if regex.is_match("") {
                             return Err(format!(
@@ -1083,13 +1084,16 @@ impl AiResponseGuard {
             .iter()
             .chain(blocked_phrases.iter())
             .any(|pattern| pattern.needs_confirmation(&allowlist));
-        let detection_set = RegexSet::new(
-            pii_patterns
-                .iter()
-                .chain(blocked_phrases.iter())
-                .map(|p| p.regex.as_str()),
-        )
-        .map_err(|_| {
+        let detection_sources: Vec<&str> = pii_patterns
+            .iter()
+            .chain(blocked_phrases.iter())
+            .map(|p| p.regex.as_str())
+            .collect();
+        // The built-ins come first, one source each.
+        let detection_set = PatternSet::new(&detection_sources)
+            .builtin(&vec![true; pii_pattern_names.len()])
+            .compile()
+            .map_err(|_| {
             "ai_response_guard: `pii_patterns` / `custom_pii_patterns` / `blocked_phrases` / `blocked_patterns` detection set is invalid or too complex"
                 .to_string()
         })?;

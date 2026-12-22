@@ -20,6 +20,7 @@ use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::config::db_backend::{
     NamespacedResourceId, namespaced_runtime_key, write_namespaced_runtime_key,
 };
@@ -5583,12 +5584,16 @@ pub(crate) fn validate_plugin_security_composition_candidate(
     let country_mmdb_load_session = CountryMmdbLoadSession::default();
     let current_tcp_throttle_states = TcpConnectionThrottleInstanceMap::new();
     let mut staged_tcp_throttle_states = TcpConnectionThrottleInstanceMap::new();
+    let mut pattern_budgets = NamespacePatternBudgets::default();
 
     for plugin_config in plugin_configs_in_canonical_order(&config.plugin_configs) {
         let has_trigger = plugin_config.trigger.is_some();
         if !plugin_config.enabled {
             continue;
         }
+        // Every instance built here is kept until the sweep ends, so the
+        // patterns they compile are bounded per namespace as they accumulate.
+        let pattern_scope = pattern_budgets.enter(&plugin_config.namespace);
         // A trigger's composition safety depends on the concrete plugin's
         // contextless hooks and generation-folded capabilities. Construct every
         // triggered instance through the production factory even when ordinary
@@ -5699,7 +5704,7 @@ pub(crate) fn validate_plugin_security_composition_candidate(
                 &mut staged_tcp_throttle_states,
             )
         };
-        match created {
+        match pattern_scope.finish(created) {
             Ok(Some(plugin)) if plugin_config.scope == PluginScope::Global => {
                 global_plugins.push(plugin);
             }

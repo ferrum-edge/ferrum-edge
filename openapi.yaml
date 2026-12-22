@@ -39297,10 +39297,11 @@ components:
           properties:
             builtins:
               type: [array, "null"]
+              uniqueItems: true
               items:
                 type: string
                 enum: [ssn, credit_card, email, phone_us, api_key, aws_key, ip_address, iban]
-              description: "Built-in PII patterns, shared with ai_prompt_shield/ai_response_guard. Omit or null for the default set; an explicit empty array with no custom_patterns is refused in redacted_body/metadata_only, and under privacy.path_mode: redact in every mode."
+              description: "Built-in PII patterns, shared with ai_prompt_shield/ai_response_guard. Each name at most once. Omit or null for the default set; an explicit empty array with no custom_patterns is refused in redacted_body/metadata_only, and under privacy.path_mode: redact in every mode."
             custom_patterns:
               type: array
               items:

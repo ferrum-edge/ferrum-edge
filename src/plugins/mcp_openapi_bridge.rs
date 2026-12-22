@@ -1106,7 +1106,9 @@ fn parse_operation(value: &Value, index: usize) -> Result<BridgeOperation, Strin
     let input_schema = Value::Object(input_schema);
     super::mcp_gateway::audit_bridge_tool_schema(&input_schema)
         .map_err(|reason| format!("mcp_gateway: `{position}` inputSchema: {reason}"))?;
-    if jsonschema::validator_for(&input_schema).is_err() {
+    if crate::config::config_pattern::build_schema_validator(jsonschema::options(), &input_schema)
+        .is_err()
+    {
         return Err(format!(
             "mcp_gateway: `{position}` produces an inputSchema that is not a valid JSON Schema"
         ));

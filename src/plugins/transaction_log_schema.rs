@@ -32,6 +32,7 @@ use serde_json::Value;
 use tracing::warn;
 
 use super::Plugin;
+use crate::config::config_pattern::NamespacePatternBudgets;
 use crate::plugins::utils::log_schema::{
     SchemaCapabilities, SummarySchema, registry, resolve_schema,
 };
@@ -187,6 +188,7 @@ pub(crate) fn validate_config_graph(
         .map(|plugin| plugin.namespace.as_str())
         .collect();
     let mut errors = Vec::new();
+    let mut pattern_budgets = NamespacePatternBudgets::default();
 
     for namespace in namespaces {
         // The guard only matters if a constructor below unwinds: the explicit
@@ -245,11 +247,13 @@ pub(crate) fn validate_config_graph(
                 ));
                 continue;
             }
-            if let Err(error) = super::validate_plugin_config_with_http_client(
-                &plugin.plugin_name,
-                &plugin.config,
-                http_client.clone(),
-            ) {
+            if let Err(error) = pattern_budgets.run(namespace, || {
+                super::validate_plugin_config_with_http_client(
+                    &plugin.plugin_name,
+                    &plugin.config,
+                    http_client.clone(),
+                )
+            }) {
                 let message = format!(
                     "Plugin {:?} (`id`={:?}, `namespace`={:?}): {}",
                     plugin.plugin_name, plugin.id, namespace, error

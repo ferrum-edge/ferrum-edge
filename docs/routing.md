@@ -266,6 +266,7 @@ proxies:
 - Patterns are **auto-anchored for full-path matching**: the operator pattern is wrapped in a non-capturing group and matched as `^(?:pattern)$`. This means the pattern must match the **entire** request path, not just a prefix — preventing ambiguous overlaps between regex routes while preserving top-level alternation such as `/api|/admin`
 - To allow sub-path matching (prefix-style regex), end your pattern with `.*` (e.g., `~/api/v[0-9]+/.*`)
 - Patterns are **pre-compiled** at config load time using the Rust `regex` crate — invalid patterns are caught during config validation, not at request time
+- Patterns count against the same [size limits](plugins.md#regular-expression-budgets) as the regular expressions in plugin configs
 - Named capture groups use `(?P<name>pattern)` syntax
 
 ### Named Capture Extraction

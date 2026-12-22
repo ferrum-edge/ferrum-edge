@@ -730,13 +730,13 @@ fn build_route_resources(
 }
 
 /// Validate any regex matcher in a GAMMA dispatch rule's match criteria using
-/// the dispatcher's own full-match compiler so an invalid or over-complex
+/// the dispatcher's own full-match check so an invalid or over-complex
 /// regex is rejected on its own route attachment instead of poisoning the
 /// receiving mesh slice.
 fn invalid_gamma_match_regex(criteria: &serde_json::Map<String, Value>) -> Option<&'static str> {
     let check_regex = |pattern: &str| {
         !pattern.is_empty()
-            && crate::plugins::mesh_route_dispatch::compile_full_match_regex(pattern).is_ok()
+            && crate::plugins::mesh_route_dispatch::check_full_match_regex(pattern).is_ok()
     };
     if let Some(pattern) = criteria
         .get("uri")

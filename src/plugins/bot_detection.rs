@@ -26,11 +26,12 @@
 //! - Rejection statuses are restricted to body-capable 4xx and 5xx responses.
 
 use async_trait::async_trait;
-use regex::{RegexSet, RegexSetBuilder};
+use regex::RegexSet;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
 use super::{Plugin, PluginResult, RequestContext};
+use crate::config::config_pattern::PatternSet;
 
 const FORBIDDEN_BODY: &str = r#"{"error":"Forbidden"}"#;
 const USER_AGENT: &str = "user-agent";
@@ -171,12 +172,21 @@ fn compile_literal_pattern_set(key: &str, patterns: &[String]) -> Result<Option<
         return Ok(None);
     }
 
-    let escaped_patterns = patterns.iter().map(|pattern| regex::escape(pattern));
-    let mut builder = RegexSetBuilder::new(escaped_patterns);
-    builder.case_insensitive(true);
-    builder.build().map(Some).map_err(|_| {
-        format!("bot_detection: failed to compile `{key}` patterns (complexity limit exceeded)")
-    })
+    let escaped_patterns: Vec<String> = patterns
+        .iter()
+        .map(|pattern| regex::escape(pattern))
+        .collect();
+    compile_user_agent_set(key, &escaped_patterns)
+}
+
+fn compile_user_agent_set(key: &str, patterns: &[String]) -> Result<Option<RegexSet>, String> {
+    PatternSet::new(patterns)
+        .case_insensitive(true)
+        .compile()
+        .map(Some)
+        .map_err(|_| {
+            format!("bot_detection: failed to compile `{key}` patterns (complexity limit exceeded)")
+        })
 }
 
 /// Compile allow-list patterns with word-boundary anchors (`\b…\b`).
@@ -218,11 +228,7 @@ fn compile_word_boundary_pattern_set(
         };
         format!("{lead}{}{trail}", regex::escape(pattern))
     });
-    let mut builder = RegexSetBuilder::new(anchored_patterns);
-    builder.case_insensitive(true);
-    builder.build().map(Some).map_err(|_| {
-        format!("bot_detection: failed to compile `{key}` patterns (complexity limit exceeded)")
-    })
+    compile_user_agent_set(key, &anchored_patterns.collect::<Vec<_>>())
 }
 
 fn parse_response_code(config: &Map<String, Value>) -> Result<u16, String> {

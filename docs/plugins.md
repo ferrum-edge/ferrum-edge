@@ -56,6 +56,32 @@ is no previous cache to keep. Node-local dependency checks (files, descriptor
 sets, TLS material) and [composition admission](#composition-admission) are
 separate gates from this constructor policy.
 
+### Regular-expression budgets
+
+Compiling a regular expression costs far more memory and CPU than its text
+suggests: `\w` alone expands to hundreds of character ranges, and `{200}`
+repeats that expansion 200 times. Every regular expression in configuration,
+including the `pattern` and `patternProperties` entries of a configured JSON
+Schema and a `~regex` `listen_path`, is therefore sized before it is compiled.
+The size is an estimate, in bytes, of the compiled form:
+
+| Bound | Limit |
+|---|---|
+| One pattern | 4 MiB compiled, 64 KiB of text |
+| All patterns of one plugin config | 32 MiB compiled |
+| All patterns of one namespace | 128 MiB compiled; the first 64 KiB of each plugin config and route is not counted |
+
+A few fields keep a tighter limit of their own (for example CORS origin
+patterns and plugin triggers). Patterns that ship with the gateway, such as the
+default WAF rules and the built-in PII patterns, are not counted. The limits are
+fixed. A config over one of them is refused like any other invalid config, and
+the error names the limit. An admin write that lowers the size of a namespace
+already over its limit is accepted, so it can be brought back step by step.
+
+To make a pattern smaller, prefer an ASCII class to a Unicode one
+(`[A-Za-z0-9_]{1,200}` instead of `\w{1,200}`), and an unbounded repetition to a
+large counted one where the exact count does not matter.
+
 ## Scope
 
 - **Global** plugins (`scope: "global"`) apply to all proxies automatically. `proxy_id` must be null.
