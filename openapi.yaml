@@ -12329,7 +12329,7 @@ components:
           format: uint64
           minimum: 1
           maximum: 86400
-          description: HTTP/2 PING interval in seconds (overrides global)
+          description: HTTP/2 PING interval in seconds, on active and idle pooled connections (overrides global)
         pool_http2_keep_alive_timeout_seconds:
           type: [integer, "null"]
           format: uint64
@@ -25840,7 +25840,9 @@ components:
         `TransactionSummary.error_class` / `StreamTransactionSummary.error_class`
         and used by alert rules. `graceful_remote_close` is the HTTP/3 backend's
         spec-legal teardown signal (RFC 9114 §8.1) — the request still 502s but
-        the connection stays H3-capable. `dispatch_policy_rejected` covers
+        the connection stays H3-capable. `connection_pool_error` also covers a
+        request an HTTP/3 backend refused without processing it
+        (`H3_REQUEST_REJECTED`). `dispatch_policy_rejected` covers
         terminal gateway decisions taken before any backend dial (for example
         an unsupportable backend TLS SNI override) and is intentionally not a
         connection error, so retry policies do not fire.

@@ -15962,6 +15962,15 @@ pub mod _test_support {
         }
     }
 
+    /// The error class of a native-H3 request whose stream the backend ended
+    /// with `code` before the response head, and whether that class is evidence
+    /// against the backend's cached HTTP/3 capability.
+    pub fn h3_stream_termination_for_test(code: u64) -> (crate::retry::ErrorClass, bool) {
+        let class =
+            crate::http3::client::h3_stream_termination_error_class(h3::error::Code::from(code));
+        (class, crate::proxy::is_h3_transport_error_class(class))
+    }
+
     /// The slice size each buffered native-H3 `send_data` write is bounded at
     /// (issue #4055).
     pub fn h3_buffered_send_chunk_bytes() -> usize {

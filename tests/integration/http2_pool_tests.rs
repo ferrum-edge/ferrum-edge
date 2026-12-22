@@ -1596,6 +1596,209 @@ async fn test_http2_pool_capability_probe_never_widens() {
     assert_eq!(accepted.load(Ordering::Relaxed), 1);
 }
 
+/// A backend whose first connection can be drained while a request is open on
+/// it. Every request is held until `release` is set.
+struct DrainableH2Backend {
+    port: u16,
+    accepted: Arc<AtomicUsize>,
+    requests: Arc<AtomicUsize>,
+    /// Sends `GOAWAY` on the first connection, as a rolling restart does.
+    drain_first: Arc<tokio::sync::Notify>,
+    release: tokio::sync::watch::Sender<bool>,
+}
+
+impl DrainableH2Backend {
+    async fn wait_for_requests(&self, expected: usize) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while self.requests.load(Ordering::Relaxed) < expected {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the backend received the request");
+    }
+}
+
+/// `tls`: ALPN `h2` over TLS, else cleartext HTTP/2 (h2c).
+async fn start_drainable_h2_backend(tls: bool) -> DrainableH2Backend {
+    let listener = tokio::net::TcpListener::bind_test("127.0.0.1:0")
+        .await
+        .expect("bind drainable h2 backend");
+    let port = listener.local_addr().expect("backend addr").port();
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let drain_first = Arc::new(tokio::sync::Notify::new());
+    let (release, _) = tokio::sync::watch::channel(false);
+
+    let acceptor = tls.then(test_h2_tls_acceptor);
+    let task_accepted = Arc::clone(&accepted);
+    let task_requests = Arc::clone(&requests);
+    let task_drain = Arc::clone(&drain_first);
+    let task_release = release.clone();
+    tokio::spawn(async move {
+        while let Ok((socket, _)) = listener.accept().await {
+            let drain = (task_accepted.fetch_add(1, Ordering::Relaxed) == 0)
+                .then(|| Arc::clone(&task_drain));
+            let requests = Arc::clone(&task_requests);
+            let release = task_release.clone();
+            let acceptor = acceptor.clone();
+            tokio::spawn(async move {
+                match acceptor {
+                    Some(acceptor) => {
+                        if let Ok(stream) = acceptor.accept(socket).await {
+                            serve_drainable_h2(stream, drain, requests, release).await;
+                        }
+                    }
+                    None => serve_drainable_h2(socket, drain, requests, release).await,
+                }
+            });
+        }
+    });
+    DrainableH2Backend {
+        port,
+        accepted,
+        requests,
+        drain_first,
+        release,
+    }
+}
+
+async fn serve_drainable_h2<I>(
+    io: I,
+    drain: Option<Arc<tokio::sync::Notify>>,
+    requests: Arc<AtomicUsize>,
+    release: tokio::sync::watch::Sender<bool>,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+{
+    let service = service_fn(move |_req: Request<Incoming>| {
+        requests.fetch_add(1, Ordering::Relaxed);
+        let mut released = release.subscribe();
+        async move {
+            let _ = released.wait_for(|released| *released).await;
+            Ok::<_, hyper::Error>(Response::new(Full::new(Bytes::from_static(b"ok"))))
+        }
+    });
+    let connection = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+        .serve_connection(TokioIo::new(io), service);
+    tokio::pin!(connection);
+    if let Some(drain) = drain {
+        tokio::select! {
+            _ = connection.as_mut() => return,
+            _ = drain.notified() => {}
+        }
+        connection.as_mut().graceful_shutdown();
+    }
+    let _ = connection.await;
+}
+
+/// A connection that got a `GOAWAY` while a request was open on it stays open
+/// and its sender keeps reporting ready. It is no proof that the backend still
+/// takes HTTP/2 requests, so the capability probe must not settle on it.
+#[tokio::test]
+async fn test_http2_pool_capability_probe_replaces_a_draining_connection() {
+    use ferrum_edge::proxy::body::DirectH2RequestBody;
+
+    let backend = start_drainable_h2_backend(true).await;
+    let pool = direct_h2_pool(1);
+    let proxy = direct_h2_proxy(backend.port);
+
+    let mut sender = pool
+        .get_sender_for_capability_probe(&proxy)
+        .await
+        .expect("first probe sender");
+    let request = Request::get("https://127.0.0.1/")
+        .body(DirectH2RequestBody::Empty)
+        .expect("request");
+    let in_flight = tokio::spawn(async move { sender.send_request(request).await });
+    backend.wait_for_requests(1).await;
+
+    // A healthy connection is reused, and checking it sends no request.
+    for _ in 0..4 {
+        pool.get_sender_for_capability_probe(&proxy)
+            .await
+            .expect("probe on the healthy connection");
+    }
+    assert_eq!(backend.accepted.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
+
+    // The GOAWAY takes a moment to arrive; the probe after it must dial.
+    backend.drain_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while backend.accepted.load(Ordering::Relaxed) < 2 {
+            let sender = pool
+                .get_sender_for_capability_probe(&proxy)
+                .await
+                .expect("probe while the backend drains");
+            assert!(!sender.is_closed());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the probe must replace the draining connection");
+    assert_eq!(pool.pool_size(), 1);
+    assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
+
+    // The request open on the draining connection was left alone.
+    backend.release.send_replace(true);
+    let response = tokio::time::timeout(Duration::from_secs(5), in_flight)
+        .await
+        .expect("in-flight request finished")
+        .expect("in-flight task")
+        .expect("in-flight response");
+    assert_eq!(response.status(), 200);
+}
+
+/// The h2c probe through the gRPC pool follows the same rule.
+#[tokio::test]
+async fn test_grpc_pool_capability_probe_replaces_a_draining_connection() {
+    let backend = start_drainable_h2_backend(false).await;
+    let pool = affinity_grpc_pool(1);
+    let proxy = h2c_proxy_with_max_connections(backend.port, None);
+
+    let mut sender = pool
+        .get_sender_for_capability_probe(&proxy)
+        .await
+        .expect("first probe sender");
+    let request = Request::post("http://127.0.0.1/")
+        .body(GrpcBody::Buffered(Full::new(Bytes::new())))
+        .expect("request");
+    let in_flight = tokio::spawn(async move { sender.send_request(request).await });
+    backend.wait_for_requests(1).await;
+
+    for _ in 0..4 {
+        pool.get_sender_for_capability_probe(&proxy)
+            .await
+            .expect("probe on the healthy connection");
+    }
+    assert_eq!(backend.accepted.load(Ordering::Relaxed), 1);
+    assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
+
+    backend.drain_first.notify_one();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while backend.accepted.load(Ordering::Relaxed) < 2 {
+            let sender = pool
+                .get_sender_for_capability_probe(&proxy)
+                .await
+                .expect("probe while the backend drains");
+            assert!(!sender.is_closed());
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the probe must replace the draining connection");
+    assert_eq!(pool.pool_size(), 1);
+    assert_eq!(backend.requests.load(Ordering::Relaxed), 1);
+
+    backend.release.send_replace(true);
+    let response = tokio::time::timeout(Duration::from_secs(5), in_flight)
+        .await
+        .expect("in-flight request finished")
+        .expect("in-flight task")
+        .expect("in-flight response");
+    assert_eq!(response.status(), 200);
+}
+
 #[tokio::test]
 async fn test_http2_pool_keeps_a_frontend_connection_on_its_own_shard() {
     use ferrum_edge::proxy::frontend_affinity::FrontendConnectionAffinity;
