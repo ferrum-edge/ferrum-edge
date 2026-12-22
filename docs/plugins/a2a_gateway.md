@@ -92,10 +92,7 @@ run after the arrival-time classification, so the policy is re-decided in the
 final request-body phase over the exact representation that will be dispatched.
 A method a later transformer substituted is refused there, with the same
 response shape the arrival-time refusal uses. REST and gRPC carry the operation
-in the request path and are unaffected. The endpoint is matched on the path the
-client addressed, so a route that rewrites the path for the backend keeps this
-final check; a request that a route rewrites onto `endpoint.path` is checked
-there too. An observability-only configuration — no
+in the request path and are unaffected. An observability-only configuration — no
 `deny` anywhere — takes no enforcement decision and does not claim the finalized
 representation.
 
@@ -130,6 +127,10 @@ a JSON media type and, when it was present at arrival, the version header; a
 header-only change to either re-runs the full check where classification is
 required (a metadata-only instance keeps the plain byte-identity shortcut). An instance with no deny rule, no
 card rewriting, and no metadata skips the final-body hook entirely.
+
+The final phase matches `endpoint.path` against the path the client addressed,
+so a route that rewrites the path for the backend keeps this check. A request
+that a route rewrites onto `endpoint.path` is checked there too.
 
 **Per-consumer method grants.** An `allow` entry in `policy.methods` may carry
 `allowed_groups` and/or `denied_groups`, matched against the request's
