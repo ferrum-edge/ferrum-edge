@@ -976,6 +976,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ferrum-mesh chart: turning CNI off with `helm upgrade` now removes the chain.** Setting `nodeAgent.cni.enabled=false` on an existing release removed the installer and the node-agent's CNI socket but left the Ferrum conflist on every node, so every new pod there failed CNI ADD. While CNI is off, the node-agent now runs `ferrum-cni uninstall` (this release's artifacts only) as the `ferrum-cni-disabled-cleanup` init container, and the `helm uninstall` hook stays rendered. New `nodeAgent.cni.cleanupWhenDisabled` (`auto` default: only when the installed DaemonSet had CNI or this cleanup; `always`; `never`). (#7853)
 
+- **CONNECT-UDP routes stay inside their upstream subset and port lane.**
+  Destination admission now uses the load balancer's own pool for the route: the
+  targets of its `upstream_subset` and, when a port override governs the route,
+  the targets on that port. Any other target gets the same `403` as one that is
+  not configured, and a subset with no healthy member admits none.
+  An open tunnel ends when a reload moves its target out of the route's subset
+  or pins the route to another one. See the
+  [upgrade guide](docs/upgrade_guide.md#connect-udp-routes-stay-inside-their-upstream-subset-and-port-lane).
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's

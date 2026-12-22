@@ -27,7 +27,9 @@ use ferrum_edge::http3::connect_udp::{
     receive_half_halt_code, reconcile_authorization_teardown, resolve_send_half_close_command,
     strip_forbidden_capsule_protocol_response_fields, validate_connect_udp_request_shape,
 };
-use ferrum_edge::load_balancer::{HealthContext, LoadBalancerCache, LoadBalancerCacheInner};
+use ferrum_edge::load_balancer::{
+    HealthContext, LoadBalancerCache, LoadBalancerCacheInner, target_key,
+};
 use ferrum_edge::plugins::RequestContext;
 use ferrum_edge::proxy::auth_lifetime::{
     ComposedAuthBound, StreamAuthDeadline, StreamAuthProtocolFamily, StreamAuthTermination,
@@ -572,6 +574,384 @@ fn untagged_upstream_is_unaffected_by_srv_priority_admission() {
             "{host} remains configured for the live re-check"
         );
     }
+}
+
+// ---------------------------------------------------------------------------
+// Route pool scoping
+//
+// A client-named destination is judged against the pool ordinary requests on
+// the same route are balanced over: the route's `upstream_subset`, and the
+// per-port lane a live port override confines the route to.
+// ---------------------------------------------------------------------------
+
+/// One upstream split into subsets `public` and `internal`, plus subset
+/// `empty`, whose labels match no target.
+fn tiered_upstream(targets: &[(&str, &str)]) -> Upstream {
+    let targets: Vec<serde_json::Value> = targets
+        .iter()
+        .map(|(host, tier)| {
+            serde_json::json!({ "host": host, "port": 5353, "tags": { "tier": tier } })
+        })
+        .collect();
+    upstream_from_json(serde_json::json!({
+        "id": "tiered-pool",
+        "targets": targets,
+        "subsets": [
+            { "name": "public", "labels": { "tier": "public" } },
+            { "name": "internal", "labels": { "tier": "internal" } },
+            { "name": "empty", "labels": { "tier": "retired" } }
+        ]
+    }))
+}
+
+fn subset_proxy(upstream_id: &str, subset: &str) -> Proxy {
+    let mut proxy = upstream_proxy(upstream_id);
+    proxy.upstream_subset = Some(subset.to_string());
+    proxy
+}
+
+/// Assert that admission (with health) and the live re-check (without) agree on
+/// whether `proxy` may reach `host:port`, and that a refusal is the ordinary
+/// "not a configured destination" one.
+fn assert_reach(proxy: &Proxy, lb: &LoadBalancerCacheInner, host: &str, port: u16, reached: bool) {
+    let active = ActiveUnhealthyTargets::new();
+    let health = all_healthy(&active);
+    match admit_connect_udp_destination(proxy, lb, host, port, Some(&health)) {
+        Ok(admitted) => {
+            assert!(reached, "{host}:{port} must be refused");
+            let target = admitted
+                .matched_upstream_target()
+                .expect("an upstream route admits an upstream target");
+            assert_eq!((target.host.as_str(), target.port), (host, port));
+        }
+        Err(refusal) => {
+            assert!(!reached, "{host}:{port} must be admitted, got {refusal:?}");
+            assert_eq!(refusal, ConnectUdpDestinationRefusal::NotConfigured);
+        }
+    }
+    assert_eq!(
+        destination_is_configured(proxy, lb, host, port, None),
+        reached,
+        "the live re-check must apply the same pool to {host}:{port}"
+    );
+}
+
+#[test]
+fn a_subset_route_admits_only_the_targets_of_its_subset() {
+    let cache = lb_cache(vec![tiered_upstream(&[
+        ("public.internal", "public"),
+        ("private.internal", "internal"),
+    ])]);
+    let lb = cache.load();
+
+    let public = subset_proxy("tiered-pool", "public");
+    assert_reach(&public, &lb, "public.internal", 5353, true);
+    assert_reach(&public, &lb, "private.internal", 5353, false);
+    assert_reach(&public, &lb, "unlisted.internal", 5353, false);
+    assert_reach(&public, &lb, "public.internal", 53, false);
+
+    let internal = subset_proxy("tiered-pool", "internal");
+    assert_reach(&internal, &lb, "private.internal", 5353, true);
+    assert_reach(&internal, &lb, "public.internal", 5353, false);
+
+    // Without a subset the route still reaches every target of the upstream.
+    let unscoped = upstream_proxy("tiered-pool");
+    assert_reach(&unscoped, &lb, "public.internal", 5353, true);
+    assert_reach(&unscoped, &lb, "private.internal", 5353, true);
+    assert_reach(&unscoped, &lb, "unlisted.internal", 5353, false);
+}
+
+#[test]
+fn an_unknown_or_empty_subset_admits_nothing() {
+    let cache = lb_cache(vec![
+        tiered_upstream(&[
+            ("public.internal", "public"),
+            ("private.internal", "internal"),
+        ]),
+        upstream_with_targets("plain-pool", &[("plain.internal", 5353)]),
+    ]);
+    let lb = cache.load();
+
+    for subset in ["no-such-subset", "empty"] {
+        let proxy = subset_proxy("tiered-pool", subset);
+        assert_reach(&proxy, &lb, "public.internal", 5353, false);
+        assert_reach(&proxy, &lb, "private.internal", 5353, false);
+    }
+    // An upstream that defines no subsets at all.
+    let proxy = subset_proxy("plain-pool", "public");
+    assert_reach(&proxy, &lb, "plain.internal", 5353, false);
+    assert_reach(
+        &upstream_proxy("plain-pool"),
+        &lb,
+        "plain.internal",
+        5353,
+        true,
+    );
+}
+
+#[test]
+fn an_endpoint_listed_in_two_subsets_is_reachable_from_both() {
+    let cache = lb_cache(vec![tiered_upstream(&[
+        ("shared.internal", "internal"),
+        ("private.internal", "internal"),
+        ("shared.internal", "public"),
+    ])]);
+    let lb = cache.load();
+
+    for (subset, tier) in [("public", "public"), ("internal", "internal")] {
+        let proxy = subset_proxy("tiered-pool", subset);
+        assert_reach(&proxy, &lb, "shared.internal", 5353, true);
+        // The admitted entry is the route's own listing of the endpoint, not
+        // the first one in the upstream.
+        let admitted = admit_connect_udp_destination(&proxy, &lb, "shared.internal", 5353, None)
+            .expect("the shared endpoint is in this subset");
+        let target = admitted.matched_upstream_target().expect("upstream target");
+        assert_eq!(target.tags.get("tier").map(String::as_str), Some(tier));
+    }
+    // Sharing one endpoint does not open the rest of the other subset.
+    assert_reach(
+        &subset_proxy("tiered-pool", "public"),
+        &lb,
+        "private.internal",
+        5353,
+        false,
+    );
+}
+
+#[test]
+fn subset_scoping_holds_above_the_bitset_target_bound() {
+    // More than 128 targets takes the balancer's index-list path.
+    let hosts: Vec<String> = (0..200).map(|i| format!("relay-{i}.internal")).collect();
+    let targets: Vec<(&str, &str)> = hosts
+        .iter()
+        .enumerate()
+        .map(|(i, host)| {
+            let tier = if i % 2 == 0 { "public" } else { "internal" };
+            (host.as_str(), tier)
+        })
+        .collect();
+    let cache = lb_cache(vec![tiered_upstream(&targets)]);
+    let lb = cache.load();
+    let proxy = subset_proxy("tiered-pool", "public");
+
+    assert_reach(&proxy, &lb, "relay-0.internal", 5353, true);
+    assert_reach(&proxy, &lb, "relay-198.internal", 5353, true);
+    assert_reach(&proxy, &lb, "relay-1.internal", 5353, false);
+    assert_reach(&proxy, &lb, "relay-199.internal", 5353, false);
+}
+
+#[test]
+fn a_reload_withdraws_a_destination_that_left_the_route_subset() {
+    let admitted = lb_cache(vec![tiered_upstream(&[
+        ("relay-a.internal", "public"),
+        ("relay-b.internal", "internal"),
+    ])]);
+    let public = subset_proxy("tiered-pool", "public");
+    let recheck = |cache: &LoadBalancerCache, proxy: &Proxy| {
+        destination_is_configured(proxy, &cache.load(), "relay-a.internal", 5353, None)
+    };
+    assert!(recheck(&admitted, &public));
+
+    // Unrelated: another upstream appears and a sibling target is added.
+    let unrelated = lb_cache(vec![
+        tiered_upstream(&[
+            ("relay-a.internal", "public"),
+            ("relay-b.internal", "internal"),
+            ("relay-c.internal", "public"),
+        ]),
+        upstream_with_targets("other-pool", &[("other.internal", 5353)]),
+    ]);
+    assert!(recheck(&unrelated, &public));
+
+    // The target is still in the upstream, but in the other subset.
+    let moved = lb_cache(vec![tiered_upstream(&[
+        ("relay-a.internal", "internal"),
+        ("relay-b.internal", "public"),
+    ])]);
+    assert!(!recheck(&moved, &public));
+
+    // The upstream is unchanged, but the route is pinned to the other subset.
+    assert!(!recheck(
+        &admitted,
+        &subset_proxy("tiered-pool", "internal")
+    ));
+    // Dropping the pin widens the route, so the destination stays.
+    assert!(recheck(&admitted, &upstream_proxy("tiered-pool")));
+}
+
+#[test]
+fn a_transport_constrained_twin_in_another_subset_still_refuses_the_endpoint() {
+    let upstream = upstream_from_json(serde_json::json!({
+        "id": "twin-pool",
+        "targets": [
+            { "host": "relay.internal", "port": 5353, "tags": { "tier": "public" } },
+            {
+                "host": "relay.internal",
+                "port": 5353,
+                "tags": { "tier": "internal", (HBONE_TARGET_TAG): "true" }
+            },
+            {
+                "host": "mesh-only.internal",
+                "port": 5353,
+                "tags": { "tier": "internal", (HBONE_TARGET_TAG): "true" }
+            }
+        ],
+        "subsets": [{ "name": "public", "labels": { "tier": "public" } }]
+    }));
+    let cache = lb_cache(vec![upstream]);
+    let lb = cache.load();
+    let proxy = subset_proxy("twin-pool", "public");
+
+    assert!(matches!(
+        admit_connect_udp_destination(&proxy, &lb, "relay.internal", 5353, None),
+        Err(ConnectUdpDestinationRefusal::TransportRequired(_))
+    ));
+    // Outside the subset the endpoint is simply not one of this route's.
+    assert_eq!(
+        admit_connect_udp_destination(&proxy, &lb, "mesh-only.internal", 5353, None).unwrap_err(),
+        ConnectUdpDestinationRefusal::NotConfigured
+    );
+}
+
+#[test]
+fn srv_tiers_are_judged_inside_the_route_subset() {
+    let priority_tag = ferrum_edge::_test_support::srv_priority_tag_for_test();
+    let upstream = upstream_from_json(serde_json::json!({
+        "id": "tiered-pool",
+        "targets": [
+            {
+                "host": "relay.internal",
+                "port": 5353,
+                "tags": { "tier": "internal", (priority_tag): "10" }
+            },
+            {
+                "host": "public-primary.internal",
+                "port": 5353,
+                "tags": { "tier": "public", (priority_tag): "20" }
+            },
+            {
+                "host": "relay.internal",
+                "port": 5353,
+                "tags": { "tier": "public", (priority_tag): "30" }
+            }
+        ],
+        "subsets": [{ "name": "public", "labels": { "tier": "public" } }]
+    }));
+    let cache = lb_cache(vec![upstream]);
+    let lb = cache.load();
+    let proxy = subset_proxy("tiered-pool", "public");
+    let active = ActiveUnhealthyTargets::new();
+    let health = all_healthy(&active);
+
+    // Tier 20 is the subset's primary, although the upstream has a tier 10.
+    assert!(
+        admit_connect_udp_destination(&proxy, &lb, "public-primary.internal", 5353, Some(&health),)
+            .is_ok()
+    );
+    // Inside the subset `relay.internal` is the standby; its tier-10 listing
+    // belongs to another subset and does not count for this route.
+    assert_eq!(
+        admit_connect_udp_destination(&proxy, &lb, "relay.internal", 5353, Some(&health))
+            .unwrap_err(),
+        ConnectUdpDestinationRefusal::SrvPriorityTierNotActive
+    );
+    // Without a subset the tier-10 listing is the upstream's primary.
+    assert!(
+        admit_connect_udp_destination(
+            &upstream_proxy("tiered-pool"),
+            &lb,
+            "relay.internal",
+            5353,
+            Some(&health),
+        )
+        .is_ok()
+    );
+}
+
+#[test]
+fn a_subset_without_a_healthy_member_admits_nothing_until_it_recovers() {
+    let upstream = tiered_upstream(&[
+        ("public.internal", "public"),
+        ("private.internal", "internal"),
+    ]);
+    let public_key = target_key("ferrum|tiered-pool", &upstream.targets[0]);
+    let private_key = target_key("ferrum|tiered-pool", &upstream.targets[1]);
+    let cache = lb_cache(vec![upstream]);
+    let lb = cache.load();
+    let active = ActiveUnhealthyTargets::new();
+    let health = all_healthy(&active);
+    let proxy = subset_proxy("tiered-pool", "public");
+    let unscoped = upstream_proxy("tiered-pool");
+    let admit = |proxy: &Proxy| {
+        admit_connect_udp_destination(proxy, &lb, "public.internal", 5353, Some(&health))
+    };
+
+    assert!(admit(&proxy).is_ok());
+
+    // Ordinary selection returns no target for a subset outage, so no tunnel is
+    // admitted either. An established one is not withdrawn by health.
+    active.insert(public_key, 1);
+    assert_eq!(
+        admit(&proxy).unwrap_err(),
+        ConnectUdpDestinationRefusal::SrvPriorityTierNotActive
+    );
+    assert!(destination_is_configured(
+        &proxy,
+        &lb,
+        "public.internal",
+        5353,
+        None,
+    ));
+
+    // An unscoped route keeps the all-unhealthy fallback over every target.
+    active.insert(private_key, 1);
+    assert!(admit(&proxy).is_err());
+    assert!(admit(&unscoped).is_ok());
+}
+
+#[test]
+fn a_per_port_override_lane_confines_the_named_target_too() {
+    // Ordinary requests on a route whose `backend_port` has a live port
+    // override are balanced over that port's targets only.
+    let upstream = upstream_from_json(serde_json::json!({
+        "id": "port-pool",
+        "targets": [
+            { "host": "relay-a.internal", "port": 5353, "tags": { "tier": "public" } },
+            { "host": "relay-b.internal", "port": 5353, "tags": { "tier": "internal" } },
+            { "host": "relay-a.internal", "port": 9000, "tags": { "tier": "public" } }
+        ],
+        "subsets": [{ "name": "public", "labels": { "tier": "public" } }],
+        "port_overrides": { "5353": { "connect_timeout_ms": 1000 } }
+    }));
+    let resolve = |backend_port: u16, subset: Option<&str>| -> Proxy {
+        let mut proxy = upstream_proxy("port-pool");
+        proxy.backend_port = backend_port;
+        proxy.upstream_subset = subset.map(str::to_string);
+        let mut config = GatewayConfig {
+            proxies: vec![proxy],
+            upstreams: vec![upstream.clone()],
+            ..GatewayConfig::default()
+        };
+        config.resolve_dispatch_port_overrides();
+        config.proxies.remove(0)
+    };
+    let cache = lb_cache(vec![upstream.clone()]);
+    let lb = cache.load();
+
+    let lane = resolve(5353, None);
+    assert_reach(&lane, &lb, "relay-a.internal", 5353, true);
+    assert_reach(&lane, &lb, "relay-b.internal", 5353, true);
+    assert_reach(&lane, &lb, "relay-a.internal", 9000, false);
+
+    let lane_and_subset = resolve(5353, Some("public"));
+    assert_reach(&lane_and_subset, &lb, "relay-a.internal", 5353, true);
+    assert_reach(&lane_and_subset, &lb, "relay-b.internal", 5353, false);
+    assert_reach(&lane_and_subset, &lb, "relay-a.internal", 9000, false);
+
+    // A route outside the override's port is balanced over every target.
+    let no_lane = resolve(1, None);
+    assert_reach(&no_lane, &lb, "relay-a.internal", 5353, true);
+    assert_reach(&no_lane, &lb, "relay-a.internal", 9000, true);
 }
 
 #[test]
