@@ -1034,14 +1034,19 @@ async fn test_expose_headers_on_success_request_to_backend() {
     assert_continue(result);
 
     // before_proxy should inject headers into request to backend
-    let mut request_headers: HashMap<String, String> = HashMap::new();
+    let mut request_headers: HashMap<String, String> = HashMap::from([
+        ("x-ratelimit-identity".to_string(), "client".to_string()),
+        ("x_ratelimit_identity".to_string(), "client".to_string()),
+    ]);
     let result = plugin.before_proxy(&mut ctx, &mut request_headers).await;
     assert_continue(result);
 
     assert_eq!(request_headers.get("x-ratelimit-limit").unwrap(), "5");
     assert_eq!(request_headers.get("x-ratelimit-remaining").unwrap(), "4");
-    // The limiter identity is no longer exposed on the upstream request either.
+    // The limiter identity is no longer exposed on the upstream request either,
+    // and a client copy is dropped in every spelling a backend reads as it.
     assert!(!request_headers.contains_key("x-ratelimit-identity"));
+    assert!(!request_headers.contains_key("x_ratelimit_identity"));
 }
 
 #[tokio::test]

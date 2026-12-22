@@ -18425,7 +18425,13 @@ async fn configured_server_headers_authenticate_every_upstream_request_and_clien
         ("proxy-authorization", "Basic Y2xpZW50"),
         ("x-api-key", "client-api-key"),
         ("X-Upstream-Key", "client-forged"),
+        // The spellings a CGI-style upstream reads as the same fields.
+        ("proxy_authorization", "Basic Y2xpZW50"),
+        ("x_api_key", "client-api-key"),
+        ("x_upstream_key", "client-forged"),
+        ("mcp_session_id", "client-session"),
         ("x-trace-tag", "kept"),
+        ("x_trace_tag", "kept"),
     ] {
         headers.insert(name.to_string(), value.to_string());
     }
@@ -18437,7 +18443,11 @@ async fn configured_server_headers_authenticate_every_upstream_request_and_clien
         "authorization",
         "cookie",
         "proxy-authorization",
+        "proxy_authorization",
         "x-api-key",
+        "x_api_key",
+        "x_upstream_key",
+        "mcp_session_id",
     ] {
         assert!(
             !headers
@@ -18457,6 +18467,7 @@ async fn configured_server_headers_authenticate_every_upstream_request_and_clien
         "the configured value replaces every client spelling"
     );
     assert_eq!(headers.get("x-trace-tag").map(String::as_str), Some("kept"));
+    assert_eq!(headers.get("x_trace_tag").map(String::as_str), Some("kept"));
 
     let mut delete_ctx = create_test_context();
     delete_ctx.method = "DELETE".to_string();
@@ -18556,6 +18567,7 @@ fn server_header_admission_refuses_gateway_owned_names_and_unsafe_values() {
         "forwarded",
         "x-consumer-id",
         "Mcp-Session-Id",
+        "mcp_session_id",
     ] {
         let error = rejected(json!({ (name): "MCP_HEADER_VALUE_SECRET" }));
         assert!(
@@ -18564,6 +18576,8 @@ fn server_header_admission_refuses_gateway_owned_names_and_unsafe_values() {
         );
     }
     let error = rejected(json!({ "x-key": "a", "X-Key": "b" }));
+    assert!(error.contains("more than once"), "{error}");
+    let error = rejected(json!({ "x-key": "a", "x_key": "b" }));
     assert!(error.contains("more than once"), "{error}");
     let error = rejected(json!({ "x-key": "line\r\nbreak" }));
     assert!(error.contains("not a valid HTTP header value"), "{error}");
