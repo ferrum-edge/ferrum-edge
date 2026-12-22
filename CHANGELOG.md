@@ -1889,6 +1889,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
   uses the gateway's admin port. See `docs/upgrade_guide.md`.
 
+- **Applications in an enrolled pod can no longer take the outbound capture port
+  (eBPF capture).** The node-agent redirects a pod's outbound TCP to a port
+  inside the pod, `15001` by default. An application that bound the port first
+  kept the proxy's listener from opening there. The node-agent now also attaches
+  `bind4` and `bind6` hooks that refuse a TCP bind to that port with `EPERM`,
+  before the redirect becomes active and also while the proxy or the node-agent
+  restarts. This extends the rule of #8115 to eBPF capture. The gauge
+  `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` shows pods in which
+  another socket already holds the port. **Breaking** for an application that
+  listens on the capture port in an enrolled pod. See the upgrade guide.
+
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
 
 - **Concurrent xDS streams of one node no longer take over each other's
