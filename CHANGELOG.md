@@ -377,6 +377,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   written at once instead of when the backend frees a stream. A backend
   response that arrives first, complete or not, is still delivered.
 
+- **Regular expressions in configuration share a compile budget.** Each
+  pattern was compiled under the engine's own limit only, so a small config
+  could still ask for a very large amount of compile work. Every configured
+  pattern, including `~regex` listen paths and patterns inside configured JSON
+  Schemas, is now sized before it is compiled and refused when it is over 4 MiB
+  compiled, or when the patterns of its plugin config (32 MiB) or namespace
+  (128 MiB) together are. The admin API validates plugin configs on a bounded
+  number of blocking threads instead of the async workers that carry requests,
+  and a control-plane delta validates only the namespaces it changes.
+  `ai_transcript_audit` refuses a repeated `redaction.builtins` name. See the
+  upgrade guide.
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the

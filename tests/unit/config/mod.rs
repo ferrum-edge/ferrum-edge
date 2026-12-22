@@ -18,6 +18,7 @@ mod config_backup_tests;
 mod config_change_watch_tests;
 mod config_file_loader_tests;
 mod config_migration_tests;
+mod config_pattern_tests;
 mod config_types_tests;
 mod config_validation_tests;
 mod cp_grpc_conn_limit_tests;

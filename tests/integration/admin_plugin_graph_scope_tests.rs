@@ -513,6 +513,62 @@ async fn unrelated_write_is_admitted_beside_a_stored_conflict_outside_its_neighb
     );
 }
 
+/// The regular expressions of a namespace share one compile budget. It is a
+/// property of the whole namespace, so a write that names one route is weighed
+/// with the routes it does not name.
+#[tokio::test]
+async fn regex_routes_are_weighed_with_the_whole_namespace() {
+    use ferrum_edge::config::config_pattern::{self, MAX_NAMESPACE_PATTERN_COST};
+
+    const HEAVY: &str = r"\w{40}";
+    let tmp = TempDir::new().unwrap();
+    let (base, _shutdown) = start_admin(Arc::new(make_store(&tmp).await)).await;
+    let namespace = "scope-patterns";
+    let route = |index: usize| {
+        let mut proxy = http_proxy(&format!("route-{index}"), &[]);
+        proxy["listen_path"] = json!(format!("~/{index:03}/{HEAVY}"));
+        proxy
+    };
+
+    // Fill the namespace to just under its budget.
+    let cost = config_pattern::check(&format!("^(?:/000/{HEAVY})$")).expect("route pattern");
+    let fitting =
+        usize::try_from(MAX_NAMESPACE_PATTERN_COST / config_pattern::namespace_share(cost))
+            .expect("route count");
+    let (status, body) = post(
+        &base,
+        "/batch",
+        namespace,
+        &json!({ "proxies": (0..fitting - 1).map(route).collect::<Vec<_>>() }),
+    )
+    .await;
+    assert_eq!(status, 201, "routes under the budget: {body}");
+
+    // The remaining room holds one more route, not two.
+    let (status, body) = post(
+        &base,
+        "/batch",
+        namespace,
+        &json!({ "proxies": [route(900), route(901)] }),
+    )
+    .await;
+    assert_eq!(status, 400, "over-budget batch admitted: {body}");
+    assert!(
+        errors_text(&body).contains("in this namespace are together too large"),
+        "unexpected rejection: {body}"
+    );
+    let (status, body) = post(&base, "/proxies", namespace, &route(900)).await;
+    assert_eq!(status, 201, "the last fitting route: {body}");
+    let (status, body) = post(&base, "/proxies", namespace, &route(901)).await;
+    assert_eq!(status, 400, "over-budget route admitted: {body}");
+
+    // Ordinary writes and other namespaces are unaffected.
+    let (status, body) = post(&base, "/proxies", namespace, &http_proxy("plain", &[])).await;
+    assert_eq!(status, 201, "ordinary route: {body}");
+    let (status, body) = post(&base, "/proxies", "scope-patterns-b", &route(901)).await;
+    assert_eq!(status, 201, "another namespace: {body}");
+}
+
 fn sorted_graph(mut graph: GatewayConfig) -> (Vec<Proxy>, Vec<PluginConfig>) {
     for proxy in &mut graph.proxies {
         proxy

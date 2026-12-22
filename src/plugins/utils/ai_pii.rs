@@ -15,6 +15,7 @@
 
 use std::sync::OnceLock;
 
+use crate::config::config_pattern::{self, PatternSet};
 use crate::fips::approved::{HmacSha256, HmacSha256Key};
 use crate::fips::backend::rand::SecureRandom;
 use regex::{Regex, RegexSet};
@@ -246,6 +247,13 @@ impl PiiRedactor {
         hash_secret: Option<&str>,
         plugin_name: &str,
     ) -> Result<Self, String> {
+        // Refuse duplicates before anything is compiled: with unknown names
+        // already fatal, this bounds the list by the built-in catalog.
+        crate::plugins::ai_response_guard::reject_duplicate_names(
+            builtins,
+            plugin_name,
+            "redaction.builtins",
+        )?;
         let mut patterns = Vec::with_capacity(builtins.len() + custom.len());
 
         for name in builtins {
@@ -254,7 +262,7 @@ impl PiiRedactor {
                     "{plugin_name}: `redaction.builtins` unknown built-in redaction pattern {name:?}"
                 ));
             };
-            let regex = Regex::new(regex_str).map_err(|_| {
+            let regex = config_pattern::compile_builtin(regex_str).map_err(|_| {
                 format!(
                     "{plugin_name}: `redaction.builtins` failed to compile built-in redaction pattern {name:?} (invalid regex or complexity limit exceeded)"
                 )
@@ -268,7 +276,7 @@ impl PiiRedactor {
         }
 
         for (index, (name, regex_str)) in custom.iter().enumerate() {
-            let regex = Regex::new(regex_str).map_err(|_| {
+            let regex = config_pattern::compile(regex_str).map_err(|_| {
                 format!(
                     "{plugin_name}: `redaction.custom_patterns[{index}].regex` failed to compile custom redaction pattern {name:?} (invalid regex or complexity limit exceeded)"
                 )
@@ -281,12 +289,19 @@ impl PiiRedactor {
             });
         }
 
-        let detection_set = RegexSet::new(patterns.iter().map(|pattern| pattern.regex.as_str()))
+        let sources: Vec<&str> = patterns
+            .iter()
+            .map(|pattern| pattern.regex.as_str())
+            .collect();
+        // The built-ins come first, one source each.
+        let detection_set = PatternSet::new(&sources)
+            .builtin(&vec![true; builtins.len()])
+            .compile()
             .map_err(|_| {
-                format!(
-                    "{plugin_name}: `redaction.builtins` / `redaction.custom_patterns` detection set is invalid or too complex"
-                )
-            })?;
+            format!(
+                "{plugin_name}: `redaction.builtins` / `redaction.custom_patterns` detection set is invalid or too complex"
+            )
+        })?;
 
         let key: &[u8] = match hash_secret {
             Some(secret) => secret.as_bytes(),

@@ -161,6 +161,7 @@ use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::debug;
 
+use crate::config::config_pattern::{self, PatternSet};
 use crate::plugins::utils::log_sampling::warn_sampled;
 use crate::proxy::backend_dispatch::is_native_grpc_content_type;
 
@@ -795,7 +796,7 @@ impl AiPromptShield {
         // losing PII coverage.
         for name in &pattern_names {
             if let Some(regex_str) = builtin_pattern(name) {
-                match Regex::new(regex_str) {
+                match config_pattern::compile_builtin(regex_str) {
                     Ok(regex) => {
                         let placeholder = render_placeholder(redaction_template, name)?;
                         patterns.push(PiiPattern {
@@ -854,7 +855,7 @@ impl AiPromptShield {
                     .get("regex")
                     .and_then(Value::as_str)
                     .ok_or("ai_prompt_shield: `custom_patterns` entries require string `regex`")?;
-                match Regex::new(regex_str) {
+                match config_pattern::compile(regex_str) {
                     Ok(regex) => {
                         // A pattern that matches the empty string inserts its
                         // placeholder at every position, turning a bounded body
@@ -895,11 +896,15 @@ impl AiPromptShield {
         // Each pattern was already validated above (compiled as a Regex), so
         // RegexSet construction will not fail for pattern syntax — but we
         // propagate any error defensively.
-        let detection_set =
-            RegexSet::new(patterns.iter().map(|p| p.regex.as_str())).map_err(|_| {
-                "ai_prompt_shield: `patterns` / `custom_patterns` detection set is invalid or too complex"
-                    .to_string()
-            })?;
+        let sources: Vec<&str> = patterns.iter().map(|p| p.regex.as_str()).collect();
+        // The built-ins come first, one source each.
+        let detection_set = PatternSet::new(&sources)
+            .builtin(&vec![true; pattern_names.len()])
+            .compile()
+            .map_err(|_| {
+            "ai_prompt_shield: `patterns` / `custom_patterns` detection set is invalid or too complex"
+                .to_string()
+        })?;
         let marker_id = DEFERRED_MARKER_COUNTER.fetch_add(1, Ordering::Relaxed);
         let deferred_compressed_marker = format!("{DEFERRED_COMPRESSED_MARKER_PREFIX}{marker_id}");
 

@@ -4745,7 +4745,7 @@ fn authority_value_has_supported_predicate(value: &Value) -> bool {
     if raw.is_empty() {
         return false;
     }
-    if key == "regex" && regex::Regex::new(raw).is_err() {
+    if key == "regex" && crate::plugins::mesh_route_dispatch::check_full_match_regex(raw).is_err() {
         return false;
     }
     true
@@ -4792,7 +4792,10 @@ fn string_match_operand_is_compilable(value: &Value, allow_presence: bool) -> bo
     match key.as_str() {
         "exact" => true,
         "prefix" => !operand.is_empty(),
-        "regex" => !operand.is_empty() && regex::Regex::new(&format!(r"\A(?:{operand})\z")).is_ok(),
+        "regex" => {
+            !operand.is_empty()
+                && crate::plugins::mesh_route_dispatch::check_full_match_regex(operand).is_ok()
+        }
         _ => false,
     }
 }

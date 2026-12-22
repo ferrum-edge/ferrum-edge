@@ -36,6 +36,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use crate::config::config_pattern;
 use crate::config::types::OPENAPI_VALIDATOR_DEFAULT_CONTENT_TYPES;
 use crate::proxy::response_buffer_budget::{
     BudgetRef, REQUEST_DECODE_OVERLOAD_BODY, REQUEST_DECODE_OVERLOAD_STATUS,
@@ -534,7 +535,7 @@ impl ConversionPlan {
         if let Some(patterns) = schema.get("patternProperties").and_then(Value::as_object) {
             let mut compiled = Vec::with_capacity(patterns.len());
             for (pattern, child) in patterns {
-                let regex = Regex::new(pattern).map_err(|_| {
+                let regex = config_pattern::compile(pattern).map_err(|_| {
                     "invalid patternProperties regex or complexity limit exceeded".to_string()
                 })?;
                 let child = Arc::new(child.clone());
@@ -947,8 +948,11 @@ impl OpenapiValidator {
                     .cmp(&left.literal_segments)
                     .then_with(|| right.literal_segment_flags.cmp(&left.literal_segment_flags))
             });
-            let patterns = entries.iter().map(|(pattern, _)| pattern.as_str());
-            let path_regexes = RegexSet::new(patterns).map_err(|_| {
+            let patterns: Vec<&str> = entries
+                .iter()
+                .map(|(pattern, _)| pattern.as_str())
+                .collect();
+            let path_regexes = config_pattern::compile_set(&patterns).map_err(|_| {
                 format!(
                     "openapi_validator: path regex set for {method:?} exceeds complexity limits"
                 )
@@ -2089,7 +2093,9 @@ fn parse_operation(
     // alternation `a|b` becomes `^(?:a|b)$` (every branch anchored) rather than
     // `^a|b$` (only the first branch anchored).
     let path_regex_anchored = anchor_path_regex(path_regex_raw);
-    Regex::new(&path_regex_anchored).map_err(|_| {
+    // Checked here so the error names the operation; compiled once, in the
+    // per-method set.
+    config_pattern::check(&path_regex_anchored).map_err(|_| {
         format!("openapi_validator: `operations[{index}].path_regex` is invalid or too complex")
     })?;
     let operation_label = optional_string(object, "operation_label")?
@@ -2381,7 +2387,7 @@ fn path_template_capture(path_template: &str) -> Result<(Regex, Vec<String>), St
     }
     pattern.push_str(&regex::escape(&literal));
     pattern.push('$');
-    let regex = Regex::new(&pattern)
+    let regex = config_pattern::compile(&pattern)
         .map_err(|_| "cannot be compiled into a path parameter matcher".to_string())?;
     Ok((regex, names))
 }
@@ -3013,9 +3019,7 @@ fn compile_schema(
         SchemaDraft::Draft7 => jsonschema::draft7::options(),
         SchemaDraft::Draft202012 => jsonschema::draft202012::options(),
     };
-    options
-        .should_validate_formats(true)
-        .build(schema)
+    config_pattern::build_schema_validator(options.should_validate_formats(true), schema)
         .map_err(|_| "invalid JSON Schema".to_string())
 }
 
@@ -7347,9 +7351,13 @@ fn parse_regex_set(value: Option<&Value>, field: &'static str) -> Result<Option<
         }
         patterns.push(pattern.to_string());
     }
-    RegexSet::new(patterns).map(Some).map_err(|_| {
-        format!("openapi_validator: `{field}` contains invalid regex or exceeds complexity limits")
-    })
+    config_pattern::compile_set(&patterns)
+        .map(Some)
+        .map_err(|_| {
+            format!(
+                "openapi_validator: `{field}` contains invalid regex or exceeds complexity limits"
+            )
+        })
 }
 
 fn parse_header_present(value: Option<&Value>) -> Result<HashMap<String, String>, String> {

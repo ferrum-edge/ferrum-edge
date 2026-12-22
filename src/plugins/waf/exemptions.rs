@@ -1,7 +1,8 @@
-use regex::{RegexSet, RegexSetBuilder};
+use regex::RegexSet;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
+use crate::config::config_pattern;
 use crate::plugins::RequestContext;
 use crate::plugins::utils::auth_flow::constant_time_eq;
 use crate::plugins::utils::principal;
@@ -95,8 +96,8 @@ impl CompiledExemptions {
         let path_set = if paths.is_empty() {
             None
         } else {
-            RegexSetBuilder::new(paths.into_iter().map(exemption_path_pattern))
-                .build()
+            let patterns: Vec<String> = paths.into_iter().map(exemption_path_pattern).collect();
+            config_pattern::compile_set(&patterns)
                 .map(Some)
                 .map_err(|_| {
                     "waf: `global_exemptions.paths` pattern set is invalid or too complex"
@@ -137,7 +138,7 @@ impl CompiledExemptions {
         let fp_capture_filters = if fp_filters.is_empty() {
             None
         } else {
-            RegexSet::new(fp_filters).map(Some).map_err(|_| {
+            config_pattern::compile_set(&fp_filters).map(Some).map_err(|_| {
                 "waf: `global_exemptions.fp_capture_filters` pattern set is invalid or too complex"
                     .to_string()
             })?

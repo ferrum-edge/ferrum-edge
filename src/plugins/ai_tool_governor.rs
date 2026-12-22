@@ -116,6 +116,7 @@
 //! trusted upstream alias; final arguments are still re-evaluated, and any
 //! unrelated name change fails closed.
 
+use crate::config::config_pattern;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use async_trait::async_trait;
@@ -8859,7 +8860,7 @@ fn parse_tool_policy(name: &str, spec: &Value) -> Result<ToolPolicy, String> {
                         "ai_tool_governor: tool {name:?} `blocked_arg_patterns[{idx}].regex` is required"
                     )
                 })?;
-            let regex = Regex::new(regex_str).map_err(|_| {
+            let regex = config_pattern::compile(regex_str).map_err(|_| {
                 format!(
                     "ai_tool_governor: tool {name:?} `blocked_arg_patterns[{idx}]` invalid regex or complexity limit exceeded"
                 )
@@ -8891,9 +8892,15 @@ fn parse_tool_policy(name: &str, spec: &Value) -> Result<ToolPolicy, String> {
                     "ai_tool_governor: tool {name:?} `json_schema` must be an object"
                 ));
             }
-            Some(jsonschema::validator_for(schema).map_err(|_| {
-                format!("ai_tool_governor: tool {name:?} `json_schema` is not a valid JSON Schema")
-            })?)
+            Some(
+                config_pattern::build_schema_validator(jsonschema::options(), schema).map_err(
+                    |_| {
+                        format!(
+                            "ai_tool_governor: tool {name:?} `json_schema` is not a valid JSON Schema"
+                        )
+                    },
+                )?,
+            )
         }
     };
 

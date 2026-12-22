@@ -616,6 +616,26 @@ With a deny default, an allowed template no longer allows a value that leads out
 of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
 resource it names, or a template that covers it, if clients need it.
 
+### Configured regular expressions have size limits
+
+**Who is affected:** a configuration with very large regular expressions, for
+example a long counted repetition of a Unicode class (`\w{200}`), or very many
+large ones in one plugin config or namespace. Ordinary patterns are far below
+every limit. Up to 1.1.1 only the regex engine's own limit on a single pattern
+applied.
+
+**What changes on upgrade:** such a pattern, plugin config or namespace is
+refused by the Admin API, `ferrum-edge validate` and every config load, with an
+error that names the limit. The same limits apply to `~regex` listen paths and
+to the patterns inside configured JSON Schemas. `ai_transcript_audit` also
+refuses a name listed twice in `redaction.builtins`, as `ai_prompt_shield` and
+`ai_response_guard` already did for their lists.
+
+**How to prepare:** run `ferrum-edge validate` (or `validate --backup`) with the
+new binary before upgrading. Replace Unicode classes in large repetitions with
+ASCII ones; see
+[Regular-expression budgets](plugins.md#regular-expression-budgets).
+
 ### Invalid TLS store limits and instance ids stop startup (#7710)
 
 **Who is affected:** a deployment in any mode that sets one of these keys (in

@@ -25,6 +25,7 @@ use std::collections::HashSet;
 
 use super::config_values::{optional_bool, optional_string, parse_severity};
 use super::rules::{RuleAction, Severity, parse_rule_action};
+use crate::config::config_pattern::{self, PatternSet};
 use crate::util::unknown_keys::reject_unknown_keys;
 
 /// Fixed-shape `stream` block keys.
@@ -209,9 +210,9 @@ fn compile_stream_signatures(
                 }
                 let pattern = optional_string(obj, "pattern")?
                     .ok_or_else(|| format!("waf: stream signature {id:?} requires `pattern`"))?;
-                // Compile each pattern individually first so the error names the
+                // Check each pattern individually first so the error names the
                 // offending signature rather than a combined-set position.
-                regex::bytes::Regex::new(&pattern).map_err(|_| {
+                config_pattern::check_bytes(&pattern).map_err(|_| {
                     format!(
                         "waf: `stream.signatures[{idx}].pattern` (signature {id:?}) is invalid \
                          or too complex"
@@ -250,7 +251,7 @@ fn compile_stream_signatures(
 
     // `RegexSet::new` over an empty pattern list yields a set that matches
     // nothing, which is exactly what we want when only `tcp_require_tls` is set.
-    let set = BytesRegexSet::new(&patterns).map_err(|_| {
+    let set = PatternSet::new(&patterns).compile_bytes().map_err(|_| {
         "waf: `stream.signatures` pattern set is invalid or too complex".to_string()
     })?;
 

@@ -5265,10 +5265,10 @@ fn grpc_route_method_plan(method: &Value) -> Result<GrpcRouteMatchPlan, String> 
                 // single-segment wildcard, so the pattern cannot cross a `/`.
                 (None, Some(name)) => {
                     let pattern = format!("/{GRPC_PATH_SEGMENT_PATTERN}/{}", regex::escape(name));
-                    // Compile exactly the way `mesh_route_dispatch` will, so an
+                    // Check exactly the way `mesh_route_dispatch` will, so an
                     // unusable pattern is refused during translation rather
                     // than failing the plugin build on the data plane.
-                    compile_grpc_uri_regex(&pattern).map_err(|_| {
+                    check_grpc_uri_regex(&pattern).map_err(|_| {
                         "matches[].method.method is not usable as a URI predicate".to_string()
                     })?;
                     Ok(GrpcRouteMatchPlan::UriRegex { pattern })
@@ -5367,11 +5367,11 @@ fn validate_grpc_method_literal(value: &str) -> Result<&str, String> {
     Ok(value)
 }
 
-/// Compile a candidate URI regex exactly the way `mesh_route_dispatch` will at
+/// Check a candidate URI regex exactly the way `mesh_route_dispatch` will at
 /// plugin-construction time (`\A(?:…)\z`), so an unusable pattern is refused
 /// during translation instead of failing the plugin build on the data plane.
-fn compile_grpc_uri_regex(pattern: &str) -> Result<regex::Regex, regex::Error> {
-    regex::Regex::new(&format!(r"\A(?:{pattern})\z"))
+fn check_grpc_uri_regex(pattern: &str) -> Result<(), crate::config::config_pattern::PatternError> {
+    crate::plugins::mesh_route_dispatch::check_full_match_regex(pattern)
 }
 
 /// Stable identity for a parsed gRPC match, used both for descriptor dedup and
@@ -16104,7 +16104,9 @@ mod tests {
             "a pathless gRPC predicate must be gated on the gRPC content type"
         );
 
-        let compiled = compile_grpc_uri_regex(pattern).expect("emitted pattern compiles");
+        check_grpc_uri_regex(pattern).expect("emitted pattern is admitted");
+        let compiled =
+            regex::Regex::new(&format!(r"\A(?:{pattern})\z")).expect("emitted pattern compiles");
         assert!(compiled.is_match("/helloworld.Greeter/SayHello"));
         assert!(compiled.is_match("/other.Svc/SayHello"));
         assert!(!compiled.is_match("/helloworld.Greeter/SayHelloAgain"));

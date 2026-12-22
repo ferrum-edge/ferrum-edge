@@ -42,6 +42,7 @@
 //! HBONE tunnel is a transparent TCP relay — inner H2 frames are not
 //! re-classified per stream, mirroring the post-upgrade WebSocket pinning.
 
+use crate::config::config_pattern::{self, PatternError};
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use std::collections::HashMap;
@@ -1667,8 +1668,18 @@ impl UriMatcher {
 /// `Regex::find`, which may be a shorter prefix even when a later alternative
 /// spans the whole input. The operator pattern stays in its own non-capturing
 /// group so inline flags and alternation retain their original semantics.
-pub(crate) fn compile_full_match_regex(pattern: &str) -> Result<Regex, regex::Error> {
-    Regex::new(&format!(r"\A(?:{pattern})\z"))
+fn compile_full_match_regex(pattern: &str) -> Result<Regex, PatternError> {
+    config_pattern::compile(&full_match_pattern(pattern))
+}
+
+/// The check [`compile_full_match_regex`] applies, for translators that emit
+/// this plugin's config: same anchoring and same size bound, nothing compiled.
+pub(crate) fn check_full_match_regex(pattern: &str) -> Result<(), PatternError> {
+    config_pattern::check(&full_match_pattern(pattern)).map(|_| ())
+}
+
+fn full_match_pattern(pattern: &str) -> String {
+    format!(r"\A(?:{pattern})\z")
 }
 
 /// Allocation-free byte-level case-insensitive `starts_with`. ASCII fold

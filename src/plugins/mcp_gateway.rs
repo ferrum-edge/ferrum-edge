@@ -5,6 +5,7 @@
 //! discovery catalogs in aggregate-router mode, and routes namespaced MCP tool,
 //! resource, and prompt calls to configured upstream MCP servers.
 
+use crate::config::config_pattern;
 use crate::plugins::utils::log_sampling::warn_sampled;
 
 use crate::fips::approved::Sha256;
@@ -9861,11 +9862,12 @@ pub(crate) fn compile_tool_output_schema(
         return Err("outputSchema must be a JSON Schema object or boolean".to_string());
     }
     audit_tool_schema(schema, "outputSchema")?;
-    jsonschema::draft202012::options()
-        .should_validate_formats(true)
-        .build(schema)
-        .map(Arc::new)
-        .map_err(|error| format!("outputSchema is not a valid JSON Schema: {error}"))
+    config_pattern::build_schema_validator(
+        jsonschema::draft202012::options().should_validate_formats(true),
+        schema,
+    )
+    .map(Arc::new)
+    .map_err(|error| format!("outputSchema is not a valid JSON Schema: {error}"))
 }
 
 /// Audit a generated OpenAPI bridge tool schema under the same depth, node,
@@ -10631,18 +10633,19 @@ fn tool_definition_parts(
         );
         return None;
     }
-    let input_validator = match jsonschema::validator_for(&input_schema) {
-        Ok(validator) => Arc::new(validator),
-        Err(error) => {
-            warn!(
-                server_id = %server.server_id,
-                tool = %name,
-                error = %error,
-                "Skipping MCP tool with invalid inputSchema"
-            );
-            return None;
-        }
-    };
+    let input_validator =
+        match config_pattern::build_schema_validator(jsonschema::options(), &input_schema) {
+            Ok(validator) => Arc::new(validator),
+            Err(error) => {
+                warn!(
+                    server_id = %server.server_id,
+                    tool = %name,
+                    error = %error,
+                    "Skipping MCP tool with invalid inputSchema"
+                );
+                return None;
+            }
+        };
     let output_validator = if validate_tool_results {
         match output_schema.as_ref() {
             Some(schema) => match compile_tool_output_schema(schema) {
@@ -10918,7 +10921,7 @@ fn uri_template_regex(uri_template: &str) -> Result<Regex, String> {
     }
     pattern.push_str(&regex::escape(&uri_template[index..]));
     pattern.push('$');
-    Regex::new(&pattern).map_err(|error| error.to_string())
+    config_pattern::compile(&pattern).map_err(|error| error.to_string())
 }
 
 fn resource_template_route(catalog: &McpCatalog, public_uri: &str) -> Option<(String, String)> {

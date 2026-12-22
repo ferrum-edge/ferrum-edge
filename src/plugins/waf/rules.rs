@@ -1,4 +1,4 @@
-use regex::{Regex, RegexSet, RegexSetBuilder, bytes::RegexSet as BytesRegexSet};
+use regex::{Regex, RegexSet, bytes::RegexSet as BytesRegexSet};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -7,6 +7,7 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use super::config_values::{
     optional_string, optional_string_vec, optional_u8, optional_u32, parse_severity,
 };
+use crate::config::config_pattern::{self, PatternSet};
 use crate::plugins::RequestContext;
 use crate::plugins::utils::principal;
 use crate::util::unknown_keys::reject_unknown_keys;
@@ -239,10 +240,12 @@ impl CompiledConditions {
                     // still apply to normal paths like `/api/v1` and
                     // `/v1/api-keys`. Global exemptions use separate anchored
                     // semantics because they short-circuit the entire WAF.
-                    Regex::new(regex).map(PathMatcher::Regex).map_err(|_| {
-                        "waf: invalid conditions.paths regex or complexity limit exceeded"
-                            .to_string()
-                    })
+                    config_pattern::compile(regex)
+                        .map(PathMatcher::Regex)
+                        .map_err(|_| {
+                            "waf: invalid conditions.paths regex or complexity limit exceeded"
+                                .to_string()
+                        })
                 } else if let Some(prefix) = pattern.strip_suffix('*') {
                     Ok(PathMatcher::Prefix(prefix.to_string()))
                 } else {
@@ -777,7 +780,13 @@ pub(super) fn compile_rules(
                 RuleTarget::FullUrl,
                 MatchKind::Regex | MatchKind::Literal | MatchKind::Contains | MatchKind::Equals,
             ) if !exclusions.query_params.is_empty() => {
-                Some(Regex::new(&rule_pattern(&rule)).map_err(|_| {
+                let pattern = rule_pattern(&rule);
+                let compiled = if is_default {
+                    config_pattern::compile_builtin(&pattern)
+                } else {
+                    config_pattern::compile(&pattern)
+                };
+                Some(compiled.map_err(|_| {
                     with_rule_context(format!(
                         "waf: rule {:?} pattern is invalid or too complex",
                         rule.id
@@ -804,7 +813,7 @@ pub(super) fn compile_rules(
             url_recheck,
         };
         builders
-            .add_rule(rule_index, &rule)
+            .add_rule(rule_index, &rule, is_default)
             .map_err(with_rule_context)?;
         compiled_rules.push(compiled);
     }
@@ -926,12 +935,14 @@ fn compile_fp_filters(rule: &WafRule) -> Result<Option<RegexSet>, String> {
     if rule.fp_filters.is_empty() {
         return Ok(None);
     }
-    RegexSet::new(&rule.fp_filters).map(Some).map_err(|_| {
-        format!(
-            "waf: `fp_filters` for rule {:?} is invalid or too complex",
-            rule.id
-        )
-    })
+    config_pattern::compile_set(&rule.fp_filters)
+        .map(Some)
+        .map_err(|_| {
+            format!(
+                "waf: `fp_filters` for rule {:?} is invalid or too complex",
+                rule.id
+            )
+        })
 }
 
 #[derive(Default)]
@@ -963,7 +974,12 @@ struct RuleSetBuilders {
 }
 
 impl RuleSetBuilders {
-    fn add_rule(&mut self, rule_index: usize, rule: &WafRule) -> Result<(), String> {
+    fn add_rule(
+        &mut self,
+        rule_index: usize,
+        rule: &WafRule,
+        is_default: bool,
+    ) -> Result<(), String> {
         self.request_body_rules_active |= rule.target.is_request_body();
         self.request_body_text_rules_active |= matches!(&rule.target, RuleTarget::BodyText);
         self.request_cheap_rules_active |= rule.target.is_request_cheap();
@@ -973,7 +989,7 @@ impl RuleSetBuilders {
 
         if let RuleTarget::BodyJsonPath(path) = &rule.target {
             self.body_json_paths
-                .push(compile_json_path_rule(rule_index, rule, path)?);
+                .push(compile_json_path_rule(rule_index, rule, path, is_default)?);
             return Ok(());
         }
 
@@ -1013,25 +1029,29 @@ impl RuleSetBuilders {
             },
         };
         match &rule.target {
-            RuleTarget::HeaderNames => self.header_names.push(pattern, rule_ref),
-            RuleTarget::HeaderValues(_) => self.header_values.push(pattern, rule_ref),
-            RuleTarget::QueryKeys => self.query_keys.push(pattern, rule_ref),
-            RuleTarget::QueryValues => self.query_values.push(pattern, rule_ref),
-            RuleTarget::Cookies => self.cookies.push(pattern, rule_ref),
-            RuleTarget::UrlPath => self.url_path.push(pattern, rule_ref),
+            RuleTarget::HeaderNames => self.header_names.push(pattern, rule_ref, is_default),
+            RuleTarget::HeaderValues(_) => self.header_values.push(pattern, rule_ref, is_default),
+            RuleTarget::QueryKeys => self.query_keys.push(pattern, rule_ref, is_default),
+            RuleTarget::QueryValues => self.query_values.push(pattern, rule_ref, is_default),
+            RuleTarget::Cookies => self.cookies.push(pattern, rule_ref, is_default),
+            RuleTarget::UrlPath => self.url_path.push(pattern, rule_ref, is_default),
             RuleTarget::FullUrl => {
                 if rule.query_scan_mirror == QueryScanMirror::CanonicalQueryValues {
                     self.canonical_query_values
-                        .push(pattern.clone(), rule_ref.clone());
+                        .push(pattern.clone(), rule_ref.clone(), is_default);
                 }
-                self.full_url.push(pattern, rule_ref);
+                self.full_url.push(pattern, rule_ref, is_default);
             }
-            RuleTarget::Method => self.method.push(pattern, rule_ref),
+            RuleTarget::Method => self.method.push(pattern, rule_ref, is_default),
             RuleTarget::BodyText | RuleTarget::BodyJsonPath(_) => {
-                self.body_bytes.push(pattern, rule_ref)
+                self.body_bytes.push(pattern, rule_ref, is_default)
             }
-            RuleTarget::ResponseHeaders => self.response_headers.push(pattern, rule_ref),
-            RuleTarget::ResponseBody => self.response_body_bytes.push(pattern, rule_ref),
+            RuleTarget::ResponseHeaders => {
+                self.response_headers.push(pattern, rule_ref, is_default)
+            }
+            RuleTarget::ResponseBody => {
+                self.response_body_bytes.push(pattern, rule_ref, is_default)
+            }
         }
         Ok(())
     }
@@ -1082,12 +1102,15 @@ impl RuleSetBuilders {
 #[derive(Default)]
 struct PatternBuilder {
     patterns: Vec<String>,
+    /// By position in `patterns`: whether the rule ships with the gateway.
+    builtin: Vec<bool>,
     refs: Vec<RuleRef>,
 }
 
 impl PatternBuilder {
-    fn push(&mut self, pattern: String, rule_ref: RuleRef) {
+    fn push(&mut self, pattern: String, rule_ref: RuleRef, is_default: bool) {
         self.patterns.push(pattern);
+        self.builtin.push(is_default);
         self.refs.push(rule_ref);
     }
 
@@ -1095,8 +1118,9 @@ impl PatternBuilder {
         if self.patterns.is_empty() {
             return Ok(None);
         }
-        let set = RegexSetBuilder::new(&self.patterns)
-            .build()
+        let set = PatternSet::new(&self.patterns)
+            .builtin(&self.builtin)
+            .compile()
             .map_err(|_| self.rejection(label))?;
         Ok(Some(TextRuleSet {
             set,
@@ -1108,7 +1132,10 @@ impl PatternBuilder {
         if self.patterns.is_empty() {
             return Ok(None);
         }
-        let set = BytesRegexSet::new(&self.patterns).map_err(|_| self.rejection(label))?;
+        let set = PatternSet::new(&self.patterns)
+            .builtin(&self.builtin)
+            .compile_bytes()
+            .map_err(|_| self.rejection(label))?;
         Ok(Some(BytesRuleSet {
             set,
             refs: self.refs,
@@ -1140,20 +1167,24 @@ fn compile_json_path_rule(
     rule_index: usize,
     rule: &WafRule,
     path: &str,
+    is_default: bool,
 ) -> Result<JsonPathRule, String> {
     let path = compile_json_path(path, &rule.id)?;
     let matcher = match rule.match_kind {
         MatchKind::Regex | MatchKind::Literal | MatchKind::Contains | MatchKind::Equals => {
             let pattern = rule_pattern(rule);
-            Regex::new(&pattern)
-                .map(JsonPathMatcher::Regex)
-                .map_err(|_| {
-                    format!(
-                        "waf: failed to compile body_json_path pattern for rule {:?} \
+            let compiled = if is_default {
+                config_pattern::compile_builtin(&pattern)
+            } else {
+                config_pattern::compile(&pattern)
+            };
+            compiled.map(JsonPathMatcher::Regex).map_err(|_| {
+                format!(
+                    "waf: failed to compile body_json_path pattern for rule {:?} \
                          (invalid regex or complexity limit exceeded)",
-                        rule.id
-                    )
-                })?
+                    rule.id
+                )
+            })?
         }
         MatchKind::Luhn => JsonPathMatcher::Luhn,
         MatchKind::Cidr => JsonPathMatcher::Cidr,
