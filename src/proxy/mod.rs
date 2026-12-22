@@ -64594,7 +64594,10 @@ impl UnpumpedUploadWaitAdapter for body::CountingIncoming {
 /// frame. A dispatcher whose response-header bound fires reads that through
 /// [`upload_pump::client_upload_stalled_at_header_bound`], exactly as it reads
 /// a pump's evidence, so a client that stalls its own upload is never charged
-/// to the backend. `None`, at no cost, for a body that has already ended.
+/// to the backend. The wait also takes custody of the client body, so the
+/// dispatcher's [`upload_pump::UnpumpedUploadRelease`] can drop it whatever the
+/// transport is doing (issue #8096). `None`, at no cost, for a body that has
+/// already ended.
 fn attach_unpumped_upload_wait<B: UnpumpedUploadWaitAdapter>(
     body: B,
 ) -> (B, Option<Arc<upload_pump::UnpumpedUploadWait>>) {
@@ -71205,11 +71208,6 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
-            if http_body::Body::is_end_stream(&body) {
-                // Nothing to forward, so nothing the release guard may
-                // release (issue #8062).
-                latch.upload_wait().record_end();
-            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -71220,9 +71218,21 @@ async fn proxy_to_backend_http2(
                     Duration::from_millis(proxy.backend_write_timeout_ms),
                 ));
             }
+            let unpolled_body = if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+                Some(body)
+            } else {
+                // Until hyper's pipe first polls it, the body waits where the
+                // release guard can drop it: a backend with no stream capacity
+                // leaves this request queued and unpolled (issue #8096).
+                latch.upload_wait().hold_client_body(body);
+                None
+            };
             (
                 body::DirectH2RequestBody::Passthrough {
-                    inner: body,
+                    inner: unpolled_body,
                     cancel: Some(cancel_rx),
                     seen: 0,
                     observed: Arc::clone(ctx_bytes_sent_observed),
@@ -71439,8 +71449,10 @@ async fn proxy_to_backend_http2(
         );
     }
     // Every exit below that is not the backend's own response records the
-    // released upload (issue #8062). The cancel channel already resets it;
-    // the guard makes the HTTP/1.1 frontend close the connection.
+    // released upload (issue #8062). The cancel channel already resets one
+    // that hyper's pipe is forwarding; the guard drops one still queued for a
+    // backend stream (issue #8096) and makes the HTTP/1.1 frontend close the
+    // connection.
     let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
         unpumped_upload_wait.as_ref(),
         passthrough_upload_latch.as_ref(),

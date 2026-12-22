@@ -308,6 +308,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   fails keeps its last accepted Kubernetes resources while the others
   publish. See the [upgrade guide](docs/upgrade_guide.md).
 
+- **A stuck backend no longer keeps an unfinished HTTP/1.1 upload's client
+  connection open after the gateway's response (#8096).** When the gateway
+  answers before the backend did, it releases the client's upload so the
+  client connection can close. That release still depended on the backend
+  transport in two cases, and the client connection stayed open until the
+  backend moved: a TLS HTTP/1.1 backend that stopped reading (with
+  `backend_write_timeout_ms: 0`), whose connection could not finish closing,
+  and an HTTP/2 backend with no free stream, which left the request queued and
+  never read. The gateway now drops the client's upload itself. With no
+  request-size limit, the transaction log of such a queued request is also
+  written at once instead of when the backend frees a stream. A backend
+  response that arrives first, complete or not, is still delivered.
+
 - **`ai_token_metrics` publishes the same model and cost whether an SSE
   response is buffered or observed live (#7733).** A collected SSE body
   (`buffer_streaming_responses: true`, or any sibling that buffers the
