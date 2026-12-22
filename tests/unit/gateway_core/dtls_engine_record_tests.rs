@@ -442,7 +442,9 @@ fn only_authenticated_application_data_is_delivered() {
 
 #[test]
 fn plaintext_records_after_the_handshake_do_not_affect_the_session() {
-    let kinds: [(&str, fn(u64) -> Vec<u8>); 6] = [
+    /// Builds one plaintext record with the given sequence number.
+    type BuildRecord = fn(u64) -> Vec<u8>;
+    let kinds: [(&str, BuildRecord); 6] = [
         ("ChangeCipherSpec", |sequence| {
             record(CHANGE_CIPHER_SPEC, 0, sequence, &[1])
         }),
