@@ -1071,6 +1071,53 @@ covers.
 upstream from compressing streams. `on_unmetered_response: warn` still charges
 reported usage only.
 
+### Injected sidecars capture IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods.** With `iptables` capture the
+injector rendered IPv6 rules only when a capture include or exclude range was
+IPv6. Now it always does:
+
+- Inbound IPv6 TCP, and UDP when UDP capture is on, is captured like IPv4,
+  whatever the outbound ranges say. A `STRICT` pod refuses plaintext on its IPv6
+  address too, and `mesh_authz` applies there.
+- With no include range configured, outbound IPv6 is captured as well
+  (`0.0.0.0/0` and `::/0`). An explicit IPv4-only list still leaves outbound
+  IPv6 alone.
+- `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address. If the pod has one and the rules cannot be installed,
+  the init container fails and says why. Ambient per-pod UDP capture applies the
+  same test when one of its ranges is IPv6.
+- `FERRUM_MESH_IP6TABLES_ENABLED=true` now needs working `ip6tables` for every
+  iptables-captured pod, not only for those with an IPv6 range.
+
+Pods and nodes without IPv6 keep starting under the default `auto`.
+
+**Who is affected.**
+
+- Clients that reach an injected pod in plaintext over IPv6: under `STRICT` they
+  are refused, and under `PERMISSIVE` the pod's authorization policies now apply
+  to them.
+- Injected pods that call out over IPv6: the sidecar now applies its outbound
+  policy, so `outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside
+  the registry.
+- Clusters that give pods IPv6 addresses on nodes whose kernel has no IPv6 `nat`
+  table: injected pods stay in init until it is available.
+- Hand-rolled sidecars that set `FERRUM_MESH_CAPTURE_MODE=iptables`: they now
+  serve captured IPv6 without an IPv6 range. If
+  `FERRUM_MESH_INBOUND_LISTEN_ADDR` or `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is a
+  specific address (neither a wildcard nor loopback), or
+  `FERRUM_MESH_CAPTURE_IPV6_ENABLED=false` is set, startup fails until you change
+  it or opt out. The rules you install yourself are not changed: add the
+  `ip6tables` half.
+
+**Operator action:** re-create injected pods to apply the new rules. To keep only
+outbound IPv6 uncaptured, set `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS=0.0.0.0/0` on the
+injector. To opt out of IPv6 capture entirely, set
+`FERRUM_MESH_IP6TABLES_ENABLED=false` on the injector (and on hand-rolled
+sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
+authorization, so do this only where pods have no routable IPv6 address or
+another control covers it.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`

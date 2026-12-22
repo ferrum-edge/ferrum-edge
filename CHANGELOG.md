@@ -806,6 +806,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **Injected sidecars capture IPv6 by default.** The injector rendered
+  `ip6tables` rules only when a capture include or exclude range was IPv6, so
+  with the default ranges a dual-stack pod was captured on IPv4 alone. Inbound
+  capture is now the same in both address families and no longer depends on the
+  outbound ranges, and the default outbound range is `0.0.0.0/0` plus `::/0`; an
+  explicit IPv4-only list still leaves outbound IPv6 alone.
+  `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address, and otherwise fails the init container when they
+  cannot be installed. A sidecar with `FERRUM_MESH_CAPTURE_MODE=iptables` plans
+  listeners for both families. **Breaking** for dual-stack and IPv6-only pods;
+  `FERRUM_MESH_IP6TABLES_ENABLED=false` opts out. See the upgrade guide.
+
 - **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
   L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
   guard drops non-relay traffic to an enrolled pod, so the client got `504`
