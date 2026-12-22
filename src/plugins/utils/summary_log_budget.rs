@@ -2,15 +2,17 @@
 //!
 //! HTTP/TCP/UDP logging sinks reserve a channel slot and a provisional
 //! `max_entry_bytes` lease before cloning or serializing attacker-shaped
-//! summary fields. Oversized or saturated records fail closed without
-//! enqueueing an unbounded owned payload.
+//! summary fields. A record over `max_entry_bytes` is shortened to fit; a
+//! saturated sink fails closed without enqueueing an unbounded owned payload.
 
 use std::sync::Arc;
 
 use serde::Serialize;
 
 use super::batching_logger::{BatchingLoggerPermit, DeferredBatchingLogger};
-use super::byte_budget::{BoundedJsonWriter, ByteBudget, ByteLease, accounted_summary_bytes};
+use super::byte_budget::{
+    ByteBudget, ByteLease, accounted_summary_bytes, serialize_bounded_record,
+};
 use super::log_schema::{SchemaView, SummarySchema};
 use super::sink_loss::SinkLossReason;
 use crate::plugins::{StreamTransactionSummary, TransactionSummary};
@@ -28,40 +30,35 @@ impl QueuedSummaryPayload {
     }
 }
 
-/// Serialize `value` under `max_entry_bytes`, shrink the provisional lease, and
-/// return a queueable payload. Returns `None` after recording a budget drop.
+/// Serialize `value` within `max_entry_bytes` (shortened when it is larger),
+/// shrink the provisional lease, and return a queueable payload. Returns `None`
+/// after recording a budget drop.
 pub fn serialize_under_byte_budget<T: Serialize + ?Sized>(
     budget: &ByteBudget,
     max_entry_bytes: usize,
     value: &T,
 ) -> Option<QueuedSummaryPayload> {
     let lease = budget.try_acquire(accounted_summary_bytes(max_entry_bytes))?;
-    let mut writer = BoundedJsonWriter::new(max_entry_bytes);
-    if let Err(error) = serde_json::to_writer(&mut writer, value) {
-        if writer.limit_exceeded {
+    let bytes = match serialize_bounded_record(value, max_entry_bytes) {
+        Ok(Some(bytes)) => bytes,
+        Ok(None) => {
             budget.record_drop(
                 SinkLossReason::RecordTooLarge,
-                "serialized entry exceeded max_entry_bytes",
+                "shortened entry exceeded max_entry_bytes",
             );
-        } else {
+            return None;
+        }
+        Err(error) => {
             tracing::warn!(
                 plugin = "summary_log_budget",
                 "failed to serialize observability entry: {error}"
             );
             budget.record_drop(SinkLossReason::SinkError, "serialization failed");
+            return None;
         }
-        return None;
-    }
-    let retained = writer.bytes.len();
-    if retained > max_entry_bytes {
-        budget.record_drop(
-            SinkLossReason::RecordTooLarge,
-            "serialized entry exceeded max_entry_bytes",
-        );
-        return None;
-    }
-    lease.shrink_to(accounted_summary_bytes(retained));
-    let json = match String::from_utf8(writer.bytes) {
+    };
+    lease.shrink_to(accounted_summary_bytes(bytes.len()));
+    let json = match String::from_utf8(bytes) {
         Ok(line) => Arc::<str>::from(line),
         Err(_) => {
             budget.record_drop(SinkLossReason::SinkError, "serialized entry was not UTF-8");
