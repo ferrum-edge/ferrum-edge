@@ -1939,24 +1939,51 @@ fn buffered_grpc_web_recorded_status_matches_the_synced_frame_status() {
         }
     }
 
+    // `translated_trailer_frame_terminal` also keeps `grpc-message`
+    // aligned with what `TrailerFramePlan::write` actually emits (#8099).
+    let (status, message) = ferrum_edge::_test_support::translated_trailer_frame_terminal(
+        &HashMap::from([
+            ("grpc-status".to_string(), "\t13\n7".to_string()),
+            (
+                "grpc-message".to_string(),
+                "\tinvalid\npermission denied".to_string(),
+            ),
+        ]),
+        Some(200),
+    );
+    assert_eq!(status, 7);
+    assert_eq!(message.as_deref(), Some("permission denied"));
+    let (status, message) = ferrum_edge::_test_support::translated_trailer_frame_terminal(
+        &HashMap::from([
+            ("grpc-status".to_string(), "13".to_string()),
+            ("grpc-message".to_string(), "has\rcr".to_string()),
+        ]),
+        Some(200),
+    );
+    assert_eq!(status, 13);
+    assert_eq!(
+        message, None,
+        "a CR-bearing grpc-message is not emitted into the trailer frame"
+    );
+
     // The direct gRPC and H3 bridge buffered reframes record the frame's
-    // status, after the map refresh.
+    // status and message, after the map refresh.
     let proxy = include_str!("../../../src/proxy/mod.rs");
     let bridge = include_str!("../../../src/http3/cross_protocol.rs");
     assert_eq!(
         proxy
-            .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
+            .matches("crate::plugins::grpc_web::translated_trailer_frame_terminal(")
             .count(),
         2,
         "the direct gRPC buffered reframe and the mesh-mTLS translated reframe \
-         (#8060) record the frame status"
+         (#8060, #8099) record the frame status and message"
     );
     assert_eq!(
         bridge
-            .matches("crate::plugins::grpc_web::translated_trailer_frame_grpc_status(")
+            .matches("crate::plugins::grpc_web::translated_trailer_frame_terminal(")
             .count(),
         1,
-        "the H3 bridge's buffered reframe records the frame status"
+        "the H3 bridge's buffered reframe records the frame status and message"
     );
     for (name, source, refresh) in [
         (
@@ -1974,11 +2001,11 @@ fn buffered_grpc_web_recorded_status_matches_the_synced_frame_status() {
             .find(refresh)
             .unwrap_or_else(|| panic!("{name}: buffered gRPC refresh call"));
         let record_at = source
-            .find("if let Some(status) = translated_frame_grpc_status {")
-            .unwrap_or_else(|| panic!("{name}: frame status record"));
+            .find("if let Some(emitted) = translated_frame_terminal {")
+            .unwrap_or_else(|| panic!("{name}: frame terminal record"));
         assert!(
             record_at > refresh_at,
-            "{name}: the frame status must be recorded after the map refresh"
+            "{name}: the frame terminal must be recorded after the map refresh"
         );
     }
 }
