@@ -31,12 +31,15 @@ mod unit {
         mod ai_rate_limiter_tests;
         mod ai_request_guard_tests;
         mod ai_request_schemas_tests;
+        mod ai_response_guard_shape_tests;
         mod ai_response_guard_tests;
+        mod ai_response_shapes_tests;
         mod ai_semantic_cache_tests;
         mod ai_semantic_firewall_tests;
         mod ai_stream_router_adapter_tests;
         mod ai_stream_router_tests;
         mod ai_token_metrics_tests;
+        mod ai_tool_governor_record_stream_tests;
         mod ai_tool_governor_tests;
         mod ai_transcript_audit_tests;
         mod ai_translation_parity_tests;

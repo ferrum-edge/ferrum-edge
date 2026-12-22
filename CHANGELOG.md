@@ -202,6 +202,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway terminal replaces that response (the gateway deadline, the final
   authorization gate, or a response-phase plugin rejection), logs and metrics
   now record the replacement's status instead of the replaced response's.
+- **The AI response plugins read the same provider responses and streams.**
+  `ai_response_guard`, `ai_semantic_firewall` and `ai_tool_governor` each kept a
+  list of response shapes of their own. The framing and message fields they read
+  now come from one shared module. `ai_response_guard` reads Cohere v2 and Ollama
+  `/api/chat` messages, Cohere v1 tool calls, Bedrock `generation` /
+  `outputs[]` / `generations[]`, newline-delimited JSON, and the JSON array that
+  Gemini `streamGenerateContent` sends without `alt=sse`, including a value split
+  across records or frames, and `redact` rewrites the events that repeat finished
+  output. `ai_tool_governor` governs the tool calls in newline-delimited JSON
+  (Ollama streams it by default) and in that array under either response setting.
+  A stream these plugins cannot read to its end, and a completion whose text is
+  in a shape the guard does not know, is refused or reported instead of passing
+  as clean. See the [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-more-provider-shapes-and-streams).
+
 - **CP: a multi-namespace full reload that refreshes no namespace now marks the
   namespaces that failed to load as stale (#8059).** When one namespace was
   rejected by validation and the others failed to load (or their change
@@ -829,6 +843,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   traffic splits are unchanged. Headless and selector-less Services now expand
   onto the TCP Service port when a UDP or SCTP port shares its number, and a
   Service port with an empty name matches the slice's single unnamed port.
+
+- **`ai_semantic_firewall` evaluates the text a model response carries beside its
+  answer.** Its response paths covered the answer and most tool calls. Refusals,
+  reasoning in every spelling OpenAI-compatible servers use, audio transcripts,
+  Responses API reasoning summaries and tool names, Anthropic `thinking` blocks,
+  Bedrock Converse `toolUse` and reasoning, Cohere v1 tool calls, and the Bedrock
+  Llama, Bedrock Mistral, Cohere `/generate` and single TGI documents are now
+  evaluated by default, each apart from the answer. OpenAI-compatible and
+  Responses API streams are covered like the documents. `ai_response_guard` reads
+  those streams through the same code and gains `reasoning_details[]` and the
+  input of every Responses API tool kind. See the
+  [upgrade guide](docs/upgrade_guide.md#ai_semantic_firewall-evaluates-the-text-beside-the-answer).
 
 - **A failed Vault read names why it failed (#7711).** Every `_VAULT` /
   `vault://` transport failure reported the client's outer text, "An error
@@ -1819,6 +1845,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   only gRPC-Web clients (and native HTTP/3 routes with a `retry` block) got
   them, so a browser on HTTP/3 saw a gateway error as an opaque CORS failure.
   Status, body and `X-Gateway-Error` are unchanged.
+
+- **Kubernetes API connections and AWS credential refreshes verify the server
+  certificate every time.** Both used clients that a library sets up and that
+  kept TLS sessions for as long as they lived. A resumed session does not check
+  the certificate again, so a certificate that expired while the gateway ran
+  could go unnoticed. Every new connection to a Kubernetes API server, and every
+  request of the AWS default credential chain
+  (`aws_credentials: default_chain`), now does a full handshake; an expired
+  certificate is refused, and a renewed one is accepted. The ACME client follows
+  the same expiration rule as backend connections. A kubeconfig that names a
+  cluster proxy, which was never supported, is refused with an error that no
+  longer prints the proxy URL. See
+  [Session resumption](docs/backend_mtls.md#session-resumption); for MongoDB see
+  [Server Certificate Expiration](docs/database_tls.md#server-certificate-expiration).
 
 - **Security: client-sent underscore spellings of the forwarding headers no longer reach
   the backend.** The always-on strip of `X-Forwarded-For`,

@@ -79,6 +79,13 @@
 //! embeddings/moderations payloads, content-only completions) are out of scope
 //! in both settings.
 //!
+//! A stream need not be SSE. Newline-delimited JSON (the Ollama API, which
+//! streams by default) and one JSON array of frames (Gemini
+//! `streamGenerateContent` without `alt=sse`) are governed record by record
+//! under either response setting, whether or not the request asked for a
+//! stream. They are delivered whole and cannot be rewritten, so a `redact_args`
+//! match fails closed, as does a record stream that cannot be read to its end.
+//!
 //! Request and response policy is evaluated in `before_proxy` / `on_response_body`
 //! and then re-evaluated on the FINAL backend-/client-visible body in
 //! `on_final_request_body` / `on_final_response_body`, because `request_transformer`
@@ -147,6 +154,10 @@ use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
 use super::utils::ai_request_schemas::{
     NestedTool, ReplayedTools, SYSTEM_TOOL, ToolList, built_in_tools, is_cache_point, nested_tools,
     replaces_request_members, replayed_tool_lists, tool_lists,
+};
+use super::utils::ai_response_shapes::{
+    is_json_record_stream, is_json_records_media_type, looks_like_json, parse_json_records,
+    stream_frame_array, strip_json_bom,
 };
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -361,6 +372,10 @@ const UNRECOGNIZED_SHAPE_OBSERVATION: &str = "unrecognized_tool_call_shape";
 /// tool call inside it was never evaluated: uninspectable, not "no calls".
 /// Malformed bytes keep the documented forward-on-parse-failure posture.
 const UNMATERIALIZABLE_RESPONSE_JSON: &str = "response body is well-formed JSON that exceeds the inspection parser's nesting or numeric limits and cannot be policy-checked";
+/// Fixed reason for a stream of JSON records (newline-delimited JSON) part of
+/// which is not a JSON document: a client that skips what it cannot parse still
+/// acts on the rest.
+const UNREADABLE_RESPONSE_RECORDS: &str = "response body is a stream of JSON records that cannot be read in full and cannot be policy-checked";
 /// Metadata key for [`AMBIGUITY_OBSERVATION_REASON`]. Kept separate from
 /// `decision` so dry-run can record the observation as `decision=dry_run`
 /// without claiming enforcement via `decision=deny`.
@@ -2414,6 +2429,20 @@ impl AiToolGovernor {
             || (self.inspect.streaming_response_tool_calls && request_is_streaming(ctx))
     }
 
+    /// [`Self::governs_buffered_json`], extended to a body that is itself a
+    /// stream. A stream of JSON records is the streaming surface of a provider
+    /// that does not use SSE, and the request need not have asked for it (the
+    /// Ollama API streams by default), so a streaming-only config governs it
+    /// whatever the request said. `body` is the decoded representation when the
+    /// caller has one.
+    fn governs_json_body(&self, ctx: &RequestContext, content_type: &str, body: &[u8]) -> bool {
+        self.governs_buffered_json(ctx)
+            || (self.inspect.streaming_response_tool_calls
+                && (is_json_records_media_type(content_type)
+                    || (body.len() <= MAX_PARSE_BYTES
+                        && is_json_record_stream(content_type, body))))
+    }
+
     fn response_hash<'a>(&self, ctx: &'a RequestContext) -> Option<&'a str> {
         ctx.plugin_state()
             .and_then(|state| {
@@ -2713,12 +2742,7 @@ impl AiToolGovernor {
         // "unparseable JSON response is forwarded" limitation uses. When calls
         // WERE extracted, the backstop still covers a marker in a location no
         // extractor read (a second call a normalizing client may honor).
-        let carries_unread_marker = if extract.calls.is_empty() {
-            body_carries_tool_call_marker(json)
-        } else {
-            body_carries_unclaimed_tool_call_marker(json)
-        };
-        if !carries_unread_marker {
+        if !extract.leaves_marker_unread(json) {
             return None;
         }
         Self::write_unrecognized_shape_observation_into(&self.engine, &mut ctx.metadata);
@@ -3390,6 +3414,10 @@ impl AiToolGovernor {
     /// is not available here — the redaction transform already ran — so a
     /// `redact_args` match fails closed (`redaction_unavailable = true`).
     async fn govern_final_response(&self, ctx: &mut RequestContext, json: &Value) -> PluginResult {
+        if let Some(frames) = stream_frame_array(json) {
+            let extracted = extract_record_tool_calls(frames);
+            return self.govern_stream_extract(ctx, None, extracted).await;
+        }
         let extract = extract_response_tool_calls(json);
         // Parity with the streaming finalizer and the buffered-SSE path: an
         // entry the extractor cannot policy-check (a missing or non-string
@@ -3491,6 +3519,63 @@ impl AiToolGovernor {
             );
         }
         let extracted = extract_sse_tool_calls(body);
+        self.govern_stream_extract(ctx, Some(body), extracted).await
+    }
+
+    /// Govern a JSON-labeled or JSON-shaped body that is not ONE document:
+    /// newline-delimited JSON (Ollama, Cohere v1) and any other sequence of
+    /// JSON documents. Each record is governed like a stream frame, with the
+    /// same outcomes as buffered SSE. `decoded` says the bytes came out of a
+    /// `Content-Encoding`.
+    ///
+    /// Malformed bytes that hold no JSON record at all yield no governable call
+    /// anywhere and keep the long-standing forward semantics. A record stream
+    /// that cannot be read to its end does not: the client may act on the rest.
+    async fn govern_json_records(
+        &self,
+        ctx: &mut RequestContext,
+        content_type: &str,
+        body: &[u8],
+        decoded: bool,
+    ) -> PluginResult {
+        const UNDECODED: &str = "response body could not be inspected after decoding";
+        if body.len() > MAX_PARSE_BYTES {
+            return self.uninspectable_governed_response(ctx, UNDECODED);
+        }
+        // A complete, well-formed document `serde_json` merely cannot
+        // materialize (nesting past its recursion limit) is read by other
+        // parsers, so a tool call inside it was never evaluated.
+        if is_well_formed_json(body) {
+            return self.uninspectable_governed_response(ctx, UNMATERIALIZABLE_RESPONSE_JSON);
+        }
+        let Some(parsed) = parse_json_records(body, is_json_records_media_type(content_type))
+        else {
+            return if decoded {
+                self.uninspectable_governed_response(ctx, UNDECODED)
+            } else {
+                PluginResult::Continue
+            };
+        };
+        if parsed.ambiguous {
+            return self.uninspectable_governed_response(ctx, AMBIGUOUS_RESPONSE_JSON);
+        }
+        if !parsed.complete {
+            return self.uninspectable_governed_response(ctx, UNREADABLE_RESPONSE_RECORDS);
+        }
+        let extracted = extract_record_tool_calls(&parsed.records);
+        self.govern_stream_extract(ctx, Some(body), extracted).await
+    }
+
+    /// Govern the tool calls extracted from a fully-buffered stream, whatever
+    /// its framing (SSE, JSON records, a JSON array of frames). `inspected` is
+    /// the representation whose hash lets the final re-check skip an unchanged
+    /// body; `None` when the caller is that re-check.
+    async fn govern_stream_extract(
+        &self,
+        ctx: &mut RequestContext,
+        inspected: Option<&[u8]>,
+        extracted: BufferedSseExtract,
+    ) -> PluginResult {
         // Mirror the live streaming finalizer: a buffered SSE tool call that
         // cannot be policy-checked (missing `function.name` or non-string
         // `function.arguments`) is ungovernable. Fail closed in enforce, forward
@@ -3521,16 +3606,18 @@ impl AiToolGovernor {
                 return self.uninspectable_governed_response(ctx, UNRECOGNIZED_RESPONSE_SHAPE);
             }
         }
-        // Record the hash of the SSE body governed here so the post-transform
-        // `on_final_response_body` re-check (which routes SSE-labeled/shaped
-        // bodies back through this path) can skip an unchanged body instead of
+        // Record the hash of the body governed here so the post-transform
+        // `on_final_response_body` re-check (which routes the same bodies back
+        // through this path) can skip an unchanged body instead of
         // re-governing it — for `require_approval` policies that would mean a
         // duplicate approval webhook call. Stored on the non-serialized
         // per-instance `ai_tool_governor_response_hashes` map so this body-derived hash never
         // reaches transaction logs. Staged only after the ungovernable screen
         // so governable responses (including empty-call bodies) keep
         // no-duplicate-approval skip behavior.
-        self.set_response_hash(ctx, sha256_hex_bytes(body));
+        if let Some(body) = inspected {
+            self.set_response_hash(ctx, sha256_hex_bytes(body));
+        }
         if extracted.calls.is_empty() {
             return PluginResult::Continue;
         }
@@ -4294,7 +4381,7 @@ impl Plugin for AiToolGovernor {
                     // redact-unavailable final-response path; the decoded hash
                     // is recorded so an unchanged final body is not
                     // re-governed.
-                    if !self.governs_buffered_json(ctx) {
+                    if !self.governs_json_body(ctx, content_type, &decoded) {
                         return PluginResult::Continue;
                     }
                     // Same duplicate-member screen the other decoded JSON paths
@@ -4311,13 +4398,12 @@ impl Plugin for AiToolGovernor {
                     {
                         return self.uninspectable_governed_response(ctx, AMBIGUOUS_RESPONSE_JSON);
                     }
-                    self.set_response_hash(ctx, sha256_hex_bytes(&decoded));
                     let Some(json) = parse_json_within_limit(&decoded) else {
-                        return self.uninspectable_governed_response(
-                            ctx,
-                            "response body could not be inspected after decoding",
-                        );
+                        return self
+                            .govern_json_records(ctx, content_type, &decoded, true)
+                            .await;
                     };
+                    self.set_response_hash(ctx, sha256_hex_bytes(&decoded));
                     return self.govern_final_response(ctx, &json).await;
                 }
                 return self.govern_buffered_sse(ctx, &decoded).await;
@@ -4334,12 +4420,16 @@ impl Plugin for AiToolGovernor {
         // hook and can remove/relabel `Content-Type: application/json` while
         // leaving the Chat Completions JSON intact, so also inspect a JSON-shaped
         // body even when the header no longer says JSON.
-        if !is_json_content_type(content_type) && !looks_like_json(body) {
+        if !is_json_content_type(content_type)
+            && !is_json_records_media_type(content_type)
+            && !looks_like_json(body)
+        {
             return PluginResult::Continue;
         }
         // A streaming-only config governs a buffered JSON body only for a
-        // streaming request's SSE fallback, never an ordinary JSON response.
-        if !self.governs_buffered_json(ctx) {
+        // streaming request's SSE fallback or a body that is itself a stream of
+        // JSON records, never an ordinary JSON response.
+        if !self.governs_json_body(ctx, content_type, body) {
             return PluginResult::Continue;
         }
         if body.is_empty() {
@@ -4397,18 +4487,12 @@ impl Plugin for AiToolGovernor {
                 // cap); rejecting before the decode attempt would 502
                 // legitimate compressed responses.
                 let Some(encoding) = wire_encoding else {
-                    // Unencoded but unparseable despite the JSON label/shape.
-                    // A complete, well-formed document `serde_json` merely
-                    // cannot materialize (nesting past its recursion limit)
-                    // is read by other parsers, so a tool call inside it was
-                    // never evaluated: uninspectable. Malformed bytes yield no
-                    // governable calls anywhere and keep the long-standing
-                    // forward semantics.
-                    if is_well_formed_json(body) {
-                        return self
-                            .uninspectable_governed_response(ctx, UNMATERIALIZABLE_RESPONSE_JSON);
-                    }
-                    return PluginResult::Continue;
+                    // Unencoded and not one JSON document despite the JSON
+                    // label/shape: a stream of JSON records, a document past
+                    // the parser's limits, or malformed bytes.
+                    return self
+                        .govern_json_records(ctx, content_type, body, false)
+                        .await;
                 };
                 let Some(decoded) = decompress_within_limit(encoding, body) else {
                     return self.uninspectable_governed_response(
@@ -4442,13 +4526,12 @@ impl Plugin for AiToolGovernor {
                 // own decode against this, so a compression-only final body
                 // is hash-skipped instead of re-governed (no duplicate
                 // approval webhook).
-                self.set_response_hash(ctx, sha256_hex_bytes(&decoded));
                 let Some(json) = parse_json_within_limit(&decoded) else {
-                    return self.uninspectable_governed_response(
-                        ctx,
-                        "response body could not be inspected after decoding",
-                    );
+                    return self
+                        .govern_json_records(ctx, content_type, &decoded, true)
+                        .await;
                 };
+                self.set_response_hash(ctx, sha256_hex_bytes(&decoded));
                 // The in-place redaction transform sees the still-encoded
                 // bytes and cannot rewrite them, so a decoded-governed
                 // encoded body rides the redaction-unavailable final-response
@@ -4457,6 +4540,13 @@ impl Plugin for AiToolGovernor {
                 return self.govern_final_response(ctx, &json).await;
             }
         };
+
+        // One JSON array of stream frames (Gemini `streamGenerateContent`
+        // without `alt=sse`) is a stream, not a completion document.
+        if let Some(frames) = stream_frame_array(&json) {
+            let extracted = extract_record_tool_calls(frames);
+            return self.govern_stream_extract(ctx, Some(body), extracted).await;
+        }
 
         // Record the hash of the raw backend body governed here so the
         // post-transform `on_final_response_body` re-check can skip an unchanged
@@ -4495,7 +4585,12 @@ impl Plugin for AiToolGovernor {
                 &corr,
                 &calls,
                 &ctx.plugin_http_call_ns,
-                !super::response_body_rewrite_allowed(response_status),
+                // The redaction transform has the narrower `governs_buffered_json`
+                // gate: it never rewrites a body governed only because it is
+                // labelled as a stream of JSON records. A match in one has to be
+                // refused, also when the stream holds a single record.
+                !super::response_body_rewrite_allowed(response_status)
+                    || !self.governs_buffered_json(ctx),
             )
             .await;
         self.write_metadata(ctx, &batch);
@@ -4788,7 +4883,8 @@ impl Plugin for AiToolGovernor {
         if is_framed_grpc_content_type(content_type) {
             return PluginResult::Continue;
         }
-        let json_ct = is_json_content_type(content_type);
+        let json_ct =
+            is_json_content_type(content_type) || is_json_records_media_type(content_type);
 
         // Same opaque/event-stream posture as `on_response_body`, for a final
         // body that hook never judged: a synthetic response, or a transform or
@@ -4895,10 +4991,12 @@ impl Plugin for AiToolGovernor {
 
         // Mirror `on_response_body`'s post-SSE gate: a streaming-only config
         // re-checks a buffered JSON body (and the encoded-body decode below)
-        // only for a streaming request's SSE fallback, never an ordinary
-        // non-streaming JSON response. The SSE-shaped/labelled branches above are
-        // deliberately NOT gated by this, matching `on_response_body`.
-        if !self.governs_buffered_json(ctx) {
+        // only for a streaming request's SSE fallback or a stream of JSON
+        // records, never an ordinary non-streaming JSON response. The
+        // SSE-shaped/labelled branches above are deliberately NOT gated by
+        // this, matching `on_response_body`.
+        let plaintext = decoded_encoded.as_deref().unwrap_or(body);
+        if !self.governs_json_body(ctx, content_type, plaintext) {
             return PluginResult::Continue;
         }
 
@@ -4989,12 +5087,11 @@ impl Plugin for AiToolGovernor {
                 return self.uninspectable_governed_response(ctx, AMBIGUOUS_RESPONSE_JSON);
             }
             let Some(json) = parse_json_within_limit(&decoded) else {
-                // Decoded but oversized or not parseable JSON: cannot verify a
-                // transform did not inject a governed call.
-                return self.uninspectable_governed_response(
-                    ctx,
-                    "response body could not be inspected after decoding",
-                );
+                // Decoded but not one JSON document. Unless it is a readable
+                // record stream, a transform may have injected a governed call.
+                return self
+                    .govern_json_records(ctx, content_type, &decoded, true)
+                    .await;
             };
             return self.govern_final_response(ctx, &json).await;
         }
@@ -5014,15 +5111,12 @@ impl Plugin for AiToolGovernor {
                 "response body exceeds the inspectable size limit after transforms",
             );
         }
-        // JSON-labeled/shaped but unparseable plaintext within the limit:
-        // forward, mirroring `on_response_body` (rejecting every unparseable
-        // JSON-labeled response on a shared proxy would break unrelated routes)
-        // — unless it is well-formed JSON the parser merely cannot
-        // materialize, which is uninspectable rather than call-free.
-        if is_well_formed_json(body) {
-            return self.uninspectable_governed_response(ctx, UNMATERIALIZABLE_RESPONSE_JSON);
-        }
-        PluginResult::Continue
+        // JSON-labeled/shaped plaintext within the limit that is not one
+        // document: the same outcomes as `on_response_body`. Malformed bytes
+        // are forwarded, because rejecting every unparseable JSON-labeled
+        // response on a shared proxy would break unrelated routes.
+        self.govern_json_records(ctx, content_type, body, false)
+            .await
     }
 
     // --- Streaming response path ------------------------------------------
@@ -6341,13 +6435,30 @@ impl ToolCallStreamInspector {
         ResponseStreamAction::Forward(Bytes::from(out))
     }
 
+    /// A held JSON body with duplicate object member names: enforce cuts the
+    /// stream before any held byte is released, dry-run records the finding and
+    /// forwards it unchanged.
+    fn release_or_cut_ambiguous_json(&mut self, body: Vec<u8>) -> ResponseStreamAction {
+        if self.engine.mode == Mode::Enforce {
+            self.record_uninspectable_metadata();
+            warn_sampled!(
+                target: "ai_tool_governor",
+                "JSON-shaped stream contains duplicate JSON object member names; cutting stream"
+            );
+            return self.terminate(Vec::new());
+        }
+        self.record_ambiguity_observation();
+        ResponseStreamAction::Forward(Bytes::from(body))
+    }
+
     /// Govern a fully-held JSON-shaped stream at end-of-stream, mirroring the
-    /// buffered JSON path: extract `choices[].message.tool_calls[]` /
-    /// `function_call`, fail closed on ungovernable entries and blocked calls
-    /// (redaction is impossible on a stream), and release the body bytes
-    /// unchanged when policy clears them. An unparseable JSON-shaped body is
-    /// released, mirroring the buffered path's treatment of unparseable
-    /// JSON-shaped plaintext within the size cap.
+    /// buffered JSON path: extract the tool calls of the one document, of each
+    /// record of a JSON record stream, or of each frame of a JSON array of
+    /// frames, fail closed on ungovernable entries and blocked calls (redaction
+    /// is impossible on a stream), and release the body bytes unchanged when
+    /// policy clears them. A malformed JSON-shaped body holding no JSON record
+    /// is released, mirroring the buffered path's treatment of it within the
+    /// size cap.
     async fn finalize_json_body(&mut self) -> ResponseStreamAction {
         let body = std::mem::take(&mut self.carry);
         // An UNPARSEABLE JSON-shaped body is released (documented above); an
@@ -6357,33 +6468,50 @@ impl ToolCallStreamInspector {
         // (advisory `GHSA-c78j-5w9p-cpq6`). Enforce cuts the stream before any
         // held byte is released; dry-run forwards unchanged.
         if json_dup_keys::slice_ambiguity(strip_json_bom(&body)).is_some() {
-            if self.engine.mode == Mode::Enforce {
-                self.record_uninspectable_metadata();
-                warn_sampled!(
-                    target: "ai_tool_governor",
-                    "JSON-shaped stream contains duplicate JSON object member names; cutting stream"
-                );
-                return self.terminate(Vec::new());
-            }
-            self.record_ambiguity_observation();
-            return ResponseStreamAction::Forward(Bytes::from(body));
+            return self.release_or_cut_ambiguous_json(body);
         }
-        let Ok(json) = serde_json::from_slice::<Value>(strip_json_bom(&body)) else {
+        let extracted = match serde_json::from_slice::<Value>(strip_json_bom(&body)) {
+            Ok(json) => match stream_frame_array(&json) {
+                Some(frames) => extract_record_tool_calls(frames),
+                None => BufferedSseExtract::from_document(&json),
+            },
             // Well-formed JSON the parser cannot materialize (nesting past its
-            // recursion limit) was never inspected; malformed bytes carry no
-            // governable call and keep the forward posture.
-            if self.engine.mode == Mode::Enforce && is_well_formed_json(&body) {
-                self.record_uninspectable_metadata();
-                warn_sampled!(
-                    target: "ai_tool_governor",
-                    "JSON-shaped stream exceeds the inspection parser's limits; cutting stream"
-                );
-                return self.terminate(Vec::new());
+            // recursion limit) was never inspected.
+            Err(_) if is_well_formed_json(&body) => {
+                if self.engine.mode == Mode::Enforce {
+                    self.record_uninspectable_metadata();
+                    warn_sampled!(
+                        target: "ai_tool_governor",
+                        "JSON-shaped stream exceeds the inspection parser's limits; cutting stream"
+                    );
+                    return self.terminate(Vec::new());
+                }
+                return ResponseStreamAction::Forward(Bytes::from(body));
             }
-            return ResponseStreamAction::Forward(Bytes::from(body));
+            // Not one document: a stream of JSON records, or malformed bytes.
+            // The latter carry no governable call and keep the forward posture.
+            Err(_) => {
+                let Some(parsed) = parse_json_records(&body, false) else {
+                    return ResponseStreamAction::Forward(Bytes::from(body));
+                };
+                if parsed.ambiguous {
+                    return self.release_or_cut_ambiguous_json(body);
+                }
+                if !parsed.complete {
+                    if self.engine.mode == Mode::Enforce {
+                        self.record_uninspectable_metadata();
+                        warn_sampled!(
+                            target: "ai_tool_governor",
+                            "stream of JSON records cannot be read in full; cutting stream"
+                        );
+                        return self.terminate(Vec::new());
+                    }
+                    return ResponseStreamAction::Forward(Bytes::from(body));
+                }
+                extract_record_tool_calls(&parsed.records)
+            }
         };
-        let extract = extract_response_tool_calls(&json);
-        if extract.ungovernable {
+        if extracted.ungovernable {
             if self.engine.mode == Mode::Enforce {
                 self.record_uninspectable_metadata();
                 warn_sampled!(
@@ -6392,7 +6520,7 @@ impl ToolCallStreamInspector {
                 );
                 return self.terminate(Vec::new());
             }
-            if extract.args_ambiguous() {
+            if extracted.ambiguous {
                 self.record_ambiguity_observation();
             }
             return ResponseStreamAction::Forward(Bytes::from(body));
@@ -6402,12 +6530,7 @@ impl ToolCallStreamInspector {
         // sanitized observation in BOTH postures, then cut in enforce (default
         // `unknown_shape_action: deny`) or release under the documented
         // `allow` opt-out.
-        let carries_unread_marker = if extract.calls.is_empty() {
-            body_carries_tool_call_marker(&json)
-        } else {
-            body_carries_unclaimed_tool_call_marker(&json)
-        };
-        if carries_unread_marker {
+        if extracted.unreadable_shape {
             self.record_unrecognized_shape_observation();
             if self.engine.unknown_shape_action == UnknownShapeAction::Deny
                 && self.engine.mode == Mode::Enforce
@@ -6422,20 +6545,17 @@ impl ToolCallStreamInspector {
             // The opt-out (or dry-run) forwards the unread location only; any
             // readable call beside it is still governed below.
         }
-        let calls = extract.calls;
+        let calls = extracted.calls;
         if calls.is_empty() {
             return ResponseStreamAction::Forward(Bytes::from(body));
         }
         // Same fill-if-absent correlation the SSE frame path uses, sourced
         // from the JSON body itself.
         if self.corr.model.is_none() {
-            self.corr.model = json
-                .get("model")
-                .and_then(Value::as_str)
-                .map(str::to_string);
+            self.corr.model = extracted.model;
         }
         if self.corr.provider.is_none() {
-            self.corr.provider = detect_response_provider(&json).map(|p| p.as_str().to_string());
+            self.corr.provider = extracted.provider;
         }
         let batch = self
             .engine
@@ -7264,7 +7384,7 @@ fn gemini_frame_has_tool_calls(frame: &Value) -> bool {
 // ---------------------------------------------------------------------------
 
 /// Tool calls (plus frame-derived correlation context) extracted from a
-/// fully-buffered SSE body.
+/// fully-buffered stream: SSE, JSON records, or a JSON array of frames.
 struct BufferedSseExtract {
     calls: Vec<ToolCall>,
     /// A call that cannot be policy-checked was present (missing
@@ -7287,6 +7407,24 @@ struct BufferedSseExtract {
     model: Option<String>,
     /// First provider detected from a frame's shape (same mirror).
     provider: Option<String>,
+}
+
+impl BufferedSseExtract {
+    /// What one complete response document carries.
+    fn from_document(json: &Value) -> Self {
+        let extract = extract_response_tool_calls(json);
+        Self {
+            ungovernable: extract.ungovernable,
+            ambiguous: extract.args_ambiguous(),
+            unreadable_shape: extract.leaves_marker_unread(json),
+            model: json
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            provider: detect_response_provider(json).map(|p| p.as_str().to_string()),
+            calls: extract.calls,
+        }
+    }
 }
 
 /// Per-batch accumulation state for [`extract_sse_tool_calls`], mirroring the
@@ -7343,38 +7481,70 @@ impl BufferedSseBatches {
         self.saw_tool_calls = false;
     }
 
+    /// Fold one stream frame.
+    fn on_frame(&mut self, frame: &Value) {
+        if self.extract.model.is_none()
+            && let Some(m) = stream_frame_model(frame)
+        {
+            self.extract.model = Some(m.to_string());
+        }
+        if self.extract.provider.is_none()
+            && let Some(p) = stream_frame_provider(frame)
+        {
+            self.extract.provider = Some(p);
+        }
+        if frame_has_tool_calls(frame) {
+            self.saw_tool_calls = true;
+            self.acc.push_frame(frame);
+            if frame_carries_unclaimed_tool_call_marker(frame) {
+                self.extract.unreadable_shape = true;
+            }
+        } else if body_carries_tool_call_marker(frame) {
+            // Buffered mirror of the live inspector's unreadable-shape cut: a
+            // tool-call marker no provider accumulator claimed cannot be
+            // extracted from.
+            self.extract.unreadable_shape = true;
+        }
+        self.close_finished_batch(frame);
+    }
+
+    /// Seal the batch once every choice holding tool-call deltas has finished
+    /// (the live inspector's `batch_complete`).
+    fn close_finished_batch(&mut self, frame: &Value) {
+        collect_finished_choices(frame, &self.acc, &mut self.finished);
+        if self.saw_tool_calls && self.acc.choices_finished(&self.finished) {
+            self.seal_batch();
+        }
+    }
+
+    /// Fold one record of a JSON record stream or element of a frame array.
+    ///
+    /// A record in a stream-frame shape (a Gemini chunk, an OpenAI delta) goes
+    /// through the accumulator. Any other is a document that carries its calls
+    /// whole (an Ollama `message.tool_calls[]`) and is read by the buffered
+    /// extractors, under the rules one complete response document is.
+    fn on_record(&mut self, record: &Value) {
+        if frame_has_tool_calls(record) {
+            self.on_frame(record);
+            return;
+        }
+        let document = BufferedSseExtract::from_document(record);
+        self.extract.ungovernable |= document.ungovernable;
+        self.extract.ambiguous |= document.ambiguous;
+        self.extract.unreadable_shape |= document.unreadable_shape;
+        self.extract.calls.extend(document.calls);
+        if self.extract.model.is_none() {
+            self.extract.model = document.model;
+        }
+        if self.extract.provider.is_none() {
+            self.extract.provider = document.provider;
+        }
+        self.close_finished_batch(record);
+    }
+
     fn on_event(&mut self, event: &[u8]) {
         match classify_event(event) {
-            SseEvent::Frame(frame) => {
-                if self.extract.model.is_none()
-                    && let Some(m) = stream_frame_model(&frame)
-                {
-                    self.extract.model = Some(m.to_string());
-                }
-                if self.extract.provider.is_none()
-                    && let Some(p) = stream_frame_provider(&frame)
-                {
-                    self.extract.provider = Some(p);
-                }
-                if frame_has_tool_calls(&frame) {
-                    self.saw_tool_calls = true;
-                    self.acc.push_frame(&frame);
-                    if frame_carries_unclaimed_tool_call_marker(&frame) {
-                        self.extract.unreadable_shape = true;
-                    }
-                } else if body_carries_tool_call_marker(&frame) {
-                    // Buffered mirror of the live inspector's
-                    // unreadable-shape cut: a tool-call marker no provider
-                    // accumulator claimed cannot be extracted from.
-                    self.extract.unreadable_shape = true;
-                }
-                collect_finished_choices(&frame, &self.acc, &mut self.finished);
-                // Every choice holding tool-call deltas has finished: the
-                // batch is complete (the live inspector's `batch_complete`).
-                if self.saw_tool_calls && self.acc.choices_finished(&self.finished) {
-                    self.seal_batch();
-                }
-            }
+            SseEvent::Frame(frame) => self.on_frame(&frame),
             // `[DONE]` is a definitive batch boundary even when no
             // `finish_reason` frame arrived.
             SseEvent::Done => self.seal_batch(),
@@ -7433,6 +7603,17 @@ fn extract_sse_tool_calls(body: &[u8]) -> BufferedSseExtract {
     batches.extract
 }
 
+/// Accumulate the complete tool calls from a stream delivered as JSON records
+/// (newline-delimited JSON) or as one JSON array of frames.
+fn extract_record_tool_calls(records: &[Value]) -> BufferedSseExtract {
+    let mut batches = BufferedSseBatches::new();
+    for record in records {
+        batches.on_record(record);
+    }
+    batches.seal_batch();
+    batches.extract
+}
+
 fn tool_call_from(name: &str, args: Option<&Value>) -> ToolCall {
     // A JSON STRING argument payload is a second, independently parsed document
     // that the enclosing body's duplicate-member screen could not see into, so
@@ -7485,6 +7666,17 @@ impl ResponseToolCallExtract {
         }
     }
 
+    /// Whether `json`, the document this was extracted from, carries a live
+    /// tool-call marker no extractor read. When calls WERE extracted, only a
+    /// marker outside the locations they were read from counts.
+    fn leaves_marker_unread(&self, json: &Value) -> bool {
+        if self.calls.is_empty() {
+            body_carries_tool_call_marker(json)
+        } else {
+            body_carries_unclaimed_tool_call_marker(json)
+        }
+    }
+
     /// Whether any extracted call carried duplicate-member argument bytes, so
     /// callers can pick the ambiguity-specific fixed reason.
     fn args_ambiguous(&self) -> bool {
@@ -7506,6 +7698,9 @@ const TOOL_CALL_MARKER_KEYS: &[&str] = &[
     "functionCall",
     "function_calls",
     "functionCalls",
+    // Cohere v1 streams a call's arguments under this name before the event
+    // that carries the complete `tool_calls`.
+    "tool_call_delta",
 ];
 
 /// `"type"` discriminator values that tag a block as a tool/function call.
@@ -7799,7 +7994,8 @@ fn tool_call_marker_is_live(value: &Value) -> bool {
 /// - **Anthropic Messages** — `content[]` blocks of `type: "tool_use"`.
 /// - **Amazon Bedrock Converse** — `output.message.content[].toolUse`.
 /// - **Google Gemini** — `candidates[].content.parts[].functionCall`.
-/// - **Cohere v2 chat** — `message.tool_calls[].function`.
+/// - **Cohere v2 chat** and **Ollama `/api/chat`** —
+///   `message.tool_calls[].function` (Ollama `arguments` is an object).
 ///
 /// Returns [`ResponseToolCallExtract`], bringing every provider path to the
 /// same parity the OpenAI path already had with [`extract_sse_tool_calls`] /
@@ -8018,9 +8214,9 @@ fn gemini_function_call(part: &Value) -> Option<&Value> {
         .filter(|call| call.is_object())
 }
 
-/// Cohere v2 `/v2/chat`: a top-level `message` object carrying
-/// `tool_calls[].function.{name, arguments}` (arguments is a JSON string, as
-/// in the OpenAI shape).
+/// Cohere v2 `/v2/chat` and Ollama `/api/chat`: a top-level `message` object
+/// carrying `tool_calls[].function.{name, arguments}` (a JSON string from
+/// Cohere, as in the OpenAI shape; an object from Ollama).
 fn extract_cohere_tool_calls(json: &Value, extract: &mut ResponseToolCallExtract) {
     let Some(message) = json.get("message").filter(|message| message.is_object()) else {
         return;
@@ -8708,39 +8904,6 @@ fn tool_glob_specificity_order(a: &str, b: &str) -> std::cmp::Ordering {
         .cmp(&literal_bytes(a))
         .then_with(|| wildcards(a).cmp(&wildcards(b)))
         .then_with(|| a.cmp(b))
-}
-
-/// Strip a single leading UTF-8 BOM (`EF BB BF`) so JSON parsing/shape checks
-/// see the document itself. `serde_json` rejects a BOM-prefixed body, so a
-/// backend (or a `response_transformer`) that emits `\u{feff}{...}` would make
-/// `on_response_body`/`on_final_response_body` fail to parse and — with no
-/// `Content-Encoding` — forward a denied `choices[].message.tool_calls[]`
-/// ungoverned. The SSE parser already strips the BOM (`classify_event`,
-/// `looks_like_sse`); this is the JSON-path counterpart, applied on every
-/// JSON parse in this plugin so the two paths cannot diverge again. Only the
-/// PARSE/SHAPE view is stripped — the governed-response hash still covers the
-/// RAW bytes on both `on_response_body` and the final re-check, so the
-/// hash-skip stays consistent.
-fn strip_json_bom(body: &[u8]) -> &[u8] {
-    body.strip_prefix(b"\xEF\xBB\xBF".as_slice())
-        .unwrap_or(body)
-}
-
-/// Whether a body's first non-whitespace byte starts a JSON object/array. Used
-/// so a `request_transformer`/`response_transformer` that removes or rewrites the
-/// `Content-Type` header cannot disable governance while leaving the JSON body
-/// intact — a JSON-shaped body is still inspected. Bounds the extra parse to
-/// bodies that actually look like JSON. BOM-tolerant (mirrors `looks_like_sse`)
-/// so a BOM-prefixed JSON body a header rule relabeled still routes into the
-/// JSON parse rather than being skipped by the content-type/shape gate.
-fn looks_like_json(body: &[u8]) -> bool {
-    matches!(
-        strip_json_bom(body)
-            .iter()
-            .copied()
-            .find(|b| !b.is_ascii_whitespace()),
-        Some(b'{') | Some(b'[')
-    )
 }
 
 /// Whether `body` opens with a structurally valid AWS event-stream prelude:

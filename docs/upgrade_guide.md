@@ -491,6 +491,36 @@ place until the acme build has renewed each certificate (see
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
 
+### AI response plugins read more provider shapes and streams
+
+**Behavior change.** `ai_response_guard`, `ai_semantic_firewall` and
+`ai_tool_governor` now share one description of provider responses, so
+responses that one of them passed without reading are now inspected, and one it
+cannot read is refused by an enforcing configuration.
+
+- `ai_response_guard` in content mode reads Cohere v2 and Ollama `/api/chat`
+  messages, Ollama `thinking`, Cohere v1 tool calls, Bedrock InvokeModel
+  results, newline-delimited JSON, and the JSON array of frames that Gemini
+  `streamGenerateContent` sends without `alt=sse`. `max_completion_length`
+  counts the assembled text of such a stream. A match in newline-delimited JSON
+  cannot be redacted in content mode and answers `502`.
+- `ai_response_guard` answers `502` under `reject` and `redact` for a completion
+  that holds text in a shape it does not know. The recorded reason is
+  `unrecognized_completion_shape`; `warn` records it and passes the response.
+- `ai_tool_governor` governs newline-delimited JSON and Gemini's JSON array under
+  either `response_tool_calls` or `streaming_response_tool_calls`, whether or not
+  the request asked for a stream. In `enforce`, such a stream that cannot be
+  read to its end answers `502`.
+- `ai_semantic_firewall` treats a Cohere v1 event stream as uninspectable, as it
+  already did the newline-delimited form.
+
+**What to do.** Nothing if your backends answer in these shapes and your rules
+should apply to them. To see what a rule now matches before it refuses anything,
+run `ai_response_guard` with `action: warn` or `ai_tool_governor` with
+`mode: dry_run` and read the plugin's metadata in the transaction log. Scope the
+plugins to AI routes: a governed route that also serves newline-delimited JSON
+of another kind now has that body inspected.
+
 ### Backend TLS sessions end with the server certificate
 
 **Behaviour change.** A TLS session with a backend is now reused only until the
@@ -633,6 +663,34 @@ grep -nE 'FERRUM_TLS_(STORE_MAX_DOCUMENT_BYTES|MANAGED_MAX_RECORDS|ACME_MAX_CERT
 **How to fix:** remove the key to use its default, or set a valid value (see
 the rows in [configuration.md](configuration.md)). A set-but-empty variable
 counts as set: unset it rather than exporting it empty.
+
+### `ai_semantic_firewall` evaluates the text beside the answer
+
+**Behavior change.** With response inspection on, the default
+`extraction.response_json_paths` now also cover:
+
+- refusals, reasoning, and audio transcripts of OpenAI-compatible, Responses API,
+  Anthropic, Bedrock Converse, Ollama, and Cohere v2 responses;
+- the name and input of a Bedrock Converse `toolUse` block, a Cohere v1 tool
+  call, and every Responses API tool kind;
+- the Bedrock InvokeModel `generation` and `outputs[].text`, Cohere
+  `generations[].text`, and single Hugging Face TGI `generated_text` documents.
+
+Streams are covered like documents. A rule such as `response_leakage` can
+therefore match in reasoning that the answer does not repeat, and a response with
+long reasoning sends more text to the embedding provider. A stream of
+`generation`, `outputs[]`, or `generations[]` fragments cannot be joined and
+follows `on_error`.
+
+**What to do.** Nothing if your rules should apply to this text. To see what they
+match first, run the plugin with `mode: dry_run`. To leave a kind of text out,
+list `extraction.response_json_paths` without its path; the
+[path table](plugins/ai_semantic_firewall.md) names one path per kind. A
+configuration that already sets `response_json_paths` keeps exactly the paths it
+lists, so add the new ones there if you want them. On a proxy that also serves
+other JSON, note that `generation`, `generated_text`, `outputs[].text`,
+`generations[].text`, `output[].name`, and `tool_calls[]` are read whatever the
+rest of the document looks like.
 
 ### Request header and query rules cover every spelling of a name
 

@@ -549,6 +549,17 @@ Enforced CRLs disable resumption altogether ([Backend CRL Policy](#backend-crl-p
 With verification turned off there is no certificate check to repeat, and
 sessions are reused for as long as the backend accepts them.
 
+Clients whose TLS a library sets up:
+
+- **Kubernetes API and AWS default credential chain:** sessions are never
+  reused; every new connection verifies the server in full.
+- **PostgreSQL and MySQL:** every pooled connection has its own TLS
+  configuration, so there is no earlier session to reuse.
+- **ACME:** the rule above applies. A client also serves only one step of an
+  order.
+- **MongoDB:** the driver has no setting for session reuse, so the rule does not
+  apply; see [Database TLS](database_tls.md#server-certificate-expiration).
+
 Established connections are never closed by an expiration.
 
 ### Server-name override (SNI) transport

@@ -9,6 +9,7 @@ pub mod ai_output_caps;
 pub mod ai_pii;
 pub mod ai_providers;
 pub mod ai_request_schemas;
+pub mod ai_response_shapes;
 pub mod ai_translation;
 pub mod ai_usage_stream;
 pub mod ambient_cloud_credentials;
