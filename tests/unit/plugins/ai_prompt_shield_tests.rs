@@ -5592,8 +5592,14 @@ async fn mcp_arguments_mode_follows_the_mcp_gateway_media_types() {
     for (content_type, expected) in [
         ("application/json-rpc", true),
         ("application/vnd.mcp+json", true),
-        ("text/plain", false),
         ("application/grpc-web+json", true),
+        // Any other label is sniffed: it does not say what the server reads.
+        ("text/plain", true),
+        ("application/octet-stream", true),
+        // A `+json` label declares JSON, whatever comes before the suffix.
+        ("application/grpc+json", true),
+        ("application/grpc", false),
+        ("application/grpc+proto", false),
     ] {
         ctx.headers
             .insert("content-type".to_string(), content_type.to_string());
@@ -5632,6 +5638,180 @@ async fn mcp_arguments_mode_follows_the_mcp_gateway_media_types() {
         "application/grpc-web+json".to_string(),
     )]);
     assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+}
+
+/// An MCP server may read the body whatever its `Content-Type` says, so tool
+/// arguments are scanned under every label, by both hooks.
+#[tokio::test]
+async fn mcp_arguments_mode_scans_tool_calls_under_every_label() {
+    let call = mcp_tool_call(1, json!({"ssn": "123-45-6789"}));
+    let clean = mcp_tool_call(2, json!({"q": "weather"}));
+    for label in [
+        "text/plain",
+        "text/plain; x=application/json",
+        "application/octet-stream",
+        "application/x-www-form-urlencoded",
+        "multipart/form-data; boundary=x",
+        "text/plain, application/json",
+    ] {
+        let plugin = mcp_shield("reject");
+        let mut ctx = make_post_ctx(&call);
+        let mut headers = content_type_headers(label);
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+        assert_eq!(
+            shield_metadata(&ctx, "ai_shield_rejected"),
+            Some("ssn"),
+            "{label}"
+        );
+
+        let mut ctx = make_post_ctx(&clean);
+        let mut headers = content_type_headers(label);
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        let raw = call.to_string();
+        assert!(
+            plugin.enforces_final_request_body_policy(&ctx, &headers, raw.as_bytes()),
+            "{label}"
+        );
+        assert_reject(
+            plugin
+                .on_final_request_body_with_context(&mut ctx, &headers, raw.as_bytes())
+                .await,
+            Some(400),
+        );
+
+        // A call the shield cannot read exactly is refused like a declared one.
+        let bom_call = format!("\u{feff}{clean}");
+        let mut ctx = make_post_ctx_with_raw_body(&bom_call);
+        let mut headers = content_type_headers(label);
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+        assert_eq!(
+            shield_metadata(&ctx, "ai_shield_rejected"),
+            Some("jsonrpc_request_unparseable"),
+            "{label}"
+        );
+    }
+
+    // Under another charset the arguments may be spelled in other bytes.
+    for (label, body) in [
+        ("text/plain; charset=utf-7", clean.to_string()),
+        (
+            "text/plain; charset=utf-7",
+            "+AHsAIg-method+ACI-".to_string(),
+        ),
+        ("text/plain; charset=iso-8859-1", clean.to_string()),
+    ] {
+        let plugin = mcp_shield("reject");
+        let mut ctx = make_post_ctx_with_raw_body(&body);
+        let mut headers = content_type_headers(label);
+        assert_reject(plugin.before_proxy(&mut ctx, &mut headers).await, Some(400));
+        assert_eq!(
+            shield_metadata(&ctx, "ai_shield_rejected"),
+            Some("unsupported_charset"),
+            "{label}"
+        );
+    }
+
+    // `redact` rewrites the arguments under any label too.
+    let plugin = mcp_shield("redact");
+    let mut ctx = make_post_ctx(&call);
+    let mut headers = content_type_headers("text/plain");
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+    assert_eq!(shield_metadata(&ctx, "ai_shield_redacted"), Some("ssn"));
+    let raw = call.to_string();
+    let rewritten = plugin
+        .transform_request_body_with_context(&mut ctx, raw.as_bytes(), Some("text/plain"), &headers)
+        .await
+        .expect("a redacted document replaces the wire body");
+    assert!(!String::from_utf8_lossy(&rewritten).contains("123-45-6789"));
+}
+
+/// Everything that cannot be a tool call passes under a non-JSON label, PII
+/// or not: `mcp_arguments` governs tool arguments alone.
+#[tokio::test]
+async fn mcp_arguments_mode_leaves_other_undeclared_bodies_alone() {
+    let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).to_string();
+    for (label, body) in [
+        ("text/plain", &b"tools/call for alice@example.com"[..]),
+        (
+            "application/x-www-form-urlencoded",
+            &b"ssn=123-45-6789&method=tools/call"[..],
+        ),
+        ("text/markdown", &b"# Notes\n\nalice@example.com"[..]),
+        ("application/json; charset=utf-8", list.as_bytes()),
+        ("text/plain", list.as_bytes()),
+        ("image/png", &b"\x89PNG\r\n\x1A\n\x00\x00\x00\x0DIHDR"[..]),
+        ("text/plain; charset=iso-8859-1", &b"caf\xE9 au lait"[..]),
+    ] {
+        for action in ["reject", "redact", "warn"] {
+            let plugin = mcp_shield(action);
+            let mut ctx = create_test_context();
+            ctx.method = "POST".to_string();
+            ctx.metadata.insert(
+                "request_body_size_bytes".to_string(),
+                body.len().to_string(),
+            );
+            if let Ok(text) = std::str::from_utf8(body) {
+                ctx.metadata
+                    .insert("request_body".to_string(), text.to_string());
+            }
+            let mut headers = content_type_headers(label);
+            assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+            assert_continue(
+                plugin
+                    .on_final_request_body_with_context(&mut ctx, &headers, body)
+                    .await,
+            );
+            assert_eq!(
+                shield_metadata(&ctx, "ai_shield_rejected"),
+                None,
+                "{action} {label}"
+            );
+            assert_eq!(
+                shield_metadata(&ctx, "ai_shield_warnings"),
+                None,
+                "{action} {label}"
+            );
+        }
+    }
+}
+
+/// A coded body under a non-JSON label is judged from its plaintext; one under
+/// a JSON label keeps its refusal in `before_proxy`.
+#[tokio::test]
+async fn mcp_arguments_mode_reads_coded_undeclared_bodies_from_their_plaintext() {
+    let plugin = mcp_shield("reject");
+    let coded = b"\x1F\x8Bcoded";
+    for (plaintext, expect_reject) in [
+        (
+            mcp_tool_call(1, json!({"ssn": "123-45-6789"})).to_string(),
+            true,
+        ),
+        (mcp_tool_call(1, json!({"q": "weather"})).to_string(), false),
+        ("ssn 123-45-6789".to_string(), false),
+    ] {
+        let mut ctx = create_test_context();
+        ctx.method = "POST".to_string();
+        ctx.metadata.insert(
+            "request_body_size_bytes".to_string(),
+            coded.len().to_string(),
+        );
+        let mut headers = content_type_headers("text/plain");
+        headers.insert("content-encoding".to_string(), "gzip".to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+        assert!(plugin.enforces_final_request_body_policy(&ctx, &headers, coded));
+        ferrum_edge::_test_support::stage_final_request_body_plaintext(
+            &mut ctx,
+            plaintext.clone().into_bytes(),
+        );
+        let result = plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, coded)
+            .await;
+        if expect_reject {
+            assert_reject(result, Some(400));
+        } else {
+            assert_continue(result);
+        }
+    }
 }
 
 #[tokio::test]

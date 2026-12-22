@@ -920,6 +920,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `model_mapping` count and key errors, and missing versus out-of-range
   (1-128 bytes) tool-call ids are now reported separately.
 
+- **AI and MCP request policies read a body by its bytes and its charset, not
+  by its label.** `rate_limiting` (`mcp_tool_calls`), `ai_prompt_shield`
+  (`scan_fields: mcp_arguments`) and `ai_tool_governor` now read a `tools/call`
+  or tool definition sent under a non-JSON `Content-Type`, and
+  `ai_request_guard` no longer skips upload media types. `ai_rate_limiter`
+  counts a JSON prompt it cannot read as UTF-8 (UTF-16, UTF-32) against the
+  budget whatever its label. A JSON body whose `Content-Type` declares a
+  `charset` other than UTF-8 is uninspectable to `ai_request_guard`,
+  `ai_semantic_firewall`, `ai_tool_governor`, `ai_rate_limiter`, `a2a_gateway`
+  and a fail-closed `ai_transcript_audit`, and `ai_semantic_cache` does not
+  cache it. Enforcing instances also decode a `Content-Encoding`d body under a
+  non-JSON label before they judge it, and refuse a coding the gateway cannot
+  decode with `400`. **Breaking:** send JSON as UTF-8, and keep these plugins
+  off routes that carry large or `zstd`-coded uploads; see the
+  [upgrade guide](docs/upgrade_guide.md#ai-request-policies-judge-json-sent-without-a-json-content-type).
+
 - **Security: an injected sidecar now adopts the stricter inbound mTLS
   posture its own workload's policies select, once, when that workload is
   published.** Without `FERRUM_MESH_PEER_AUTH_LIVE_RELOAD_ENABLED`, a sidecar
