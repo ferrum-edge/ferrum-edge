@@ -56,6 +56,7 @@ mod k8s_mesh_overlay_withdrawal_tests;
 mod k8s_mesh_revision_binding_tests;
 mod k8s_overlay_data_plane_admission_tests;
 mod k8s_resource_id_length_tests;
+mod k8s_service_entry_precedence_tests;
 mod l4_route_cross_namespace_parentref_tests;
 mod list_query_tests;
 mod mesh_authz_l4_request_principal_tests;

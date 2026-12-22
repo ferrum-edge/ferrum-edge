@@ -53,6 +53,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **A new ServiceEntry no longer displaces an older one for the same external
+  host, TCP port or UDP destination.** An EgressGateway has one route per HTTP
+  host, one listener per TCP port and one admission per UDP `(host, port)`, and
+  took each from the entry whose namespace sorts first. It now takes it from an
+  entry in its own namespace, then from one in the mesh root namespace, then
+  from the oldest entry (`creationTimestamp`, then `namespace/name`), and
+  source-side external UDP routes follow the same order. The same entry's
+  namespace now owns the host for DestinationRule lookup, so a second
+  declaration in another namespace no longer turns the owner's rule off. An
+  entry that loses a declaration reports it with the `FerrumAccepted` reason
+  `Conflicted`. See the [upgrade guide](docs/upgrade_guide.md).
 - **One invalid mesh object no longer holds back every other object.** A mesh
   data plane validates its slice as one unit, so a translated Istio object that
   failed those checks (for example a ServiceEntry with `endpoints[]` under a
