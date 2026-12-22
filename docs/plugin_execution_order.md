@@ -544,10 +544,10 @@ H3, the H3 cross-protocol bridge) — one shared gate establishes the plaintext 
 final request-body policy is entitled to inspect (`GHSA-3973-47g5-4mcx`).
 
 Plugins and backends read the type and the coding of a request body from the
-same two fields, `Content-Type` and `Content-Encoding`. CGI-style backends also
-read `content_type` and `content_encoding` as these fields, so every frontend
-removes those spellings from the client's header block before the first plugin
-runs. No plugin, mirror, retry or WebSocket handshake sees them. Other header
+same two fields, `Content-Type` and `Content-Encoding`. CGI-style backends can
+also read `content_type` and `content_encoding` as these fields, so every
+frontend removes those spellings from the client's header block before the first
+plugin runs. No plugin, mirror, retry or WebSocket handshake sees them. Other header
 names with an underscore are kept.
 
 A plugin opts in by returning `true` from `enforces_final_request_body_policy`

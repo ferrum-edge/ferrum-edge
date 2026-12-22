@@ -40,12 +40,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
 - **A request has one `Content-Type` and one `Content-Encoding` spelling, for
-  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) read
-  `content_type` and `Content-Type` as the same field, while the gateway reads
-  only the hyphenated name. Every frontend now removes the underscore spellings
-  of these two fields before the first plugin runs, so the gateway and the
-  backend describe the request body by the same fields. The hyphenated fields
-  and every other header with an underscore are forwarded unchanged. See the
+  plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
+  read `content_encoding` and `Content-Encoding` as the same field, while the
+  gateway reads only the hyphenated name. Every frontend now removes the
+  underscore spellings of these two fields before the first plugin runs, so the
+  gateway and the backend describe the request body by the same fields. The
+  hyphenated fields and every other header with an underscore are forwarded
+  unchanged. See the
   [upgrade guide](docs/upgrade_guide.md#underscore-spellings-of-content-type-and-content-encoding-are-no-longer-forwarded).
 - **The HTTP/1.1 and HTTP/2 early-data gate reads every form of `Early-Data`.**
   With `FERRUM_TLS_EARLY_DATA_METHODS` set, only a first field line of exactly

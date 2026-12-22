@@ -2,9 +2,9 @@
 //! client header block is stored on the request context.
 //!
 //! - `Content-Type` and `Content-Encoding` describe the request body. A
-//!   CGI-style backend reads `content_type` as the same variable as
-//!   `Content-Type`, while the gateway reads only the canonical name, so the
-//!   alternate spellings are dropped
+//!   CGI-style backend can read `content_encoding` as `Content-Encoding`, while
+//!   the gateway reads only the canonical name, so the alternate spellings are
+//!   dropped
 //!   (`proxy::headers::drop_request_representation_header_aliases`).
 //! - `Early-Data` marks a request an upstream proxy received in TLS 0-RTT. RFC
 //!   8470 section 5.1 gives it one valid value and tells a server to read
@@ -45,7 +45,7 @@ fn values<'a>(headers: &'a HeaderMap, name: &str) -> Vec<&'a [u8]> {
         .collect()
 }
 
-/// Every name in `headers` a folding backend reads as a representation field.
+/// Every name in `headers` a folding backend can read as a representation field.
 fn representation_names(headers: &HeaderMap) -> Vec<&str> {
     let mut names: Vec<&str> = headers
         .keys()

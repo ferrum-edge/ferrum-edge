@@ -428,7 +428,7 @@ define_header_name_set! {
     /// gRPC classification read them by these exact names.
     pub const REQUEST_REPRESENTATION_HEADER_NAMES;
     /// Returns `true` for any spelling of a request representation field that a
-    /// backend would read as it: ASCII case-insensitive, with `_` read as `-`
+    /// backend can read as it: ASCII case-insensitive, with `_` read as `-`
     /// ([`field_names_equivalent_for_backends`]).
     pub fn is_request_representation_header;
     backend_folded ["content-encoding", "content-type"]

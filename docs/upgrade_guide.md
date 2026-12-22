@@ -584,10 +584,9 @@ those as well. There is no setting that leaves HBONE tunnels unbounded.
 **Behaviour change.** A client request field named `content_type` or
 `content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
 HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
-backends (Rack, WSGI, PHP-FPM) read these names as the same variables as
-`Content-Type` and `Content-Encoding`, while the gateway and its plugins read
-only the hyphenated names, so the two could describe one request body
-differently. The value is not moved to the hyphenated field: a request that sent
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
 only `content_type` now reaches plugins and the backend with no content type.
 
 **Who is affected.** Only a client that sends one of these two underscore names
