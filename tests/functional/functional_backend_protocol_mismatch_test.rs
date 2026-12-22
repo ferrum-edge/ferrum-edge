@@ -319,6 +319,36 @@ async fn wait_for_proven_h2c(gateway: &TestGateway, port: u16) {
 
 /// The proxy's breaker state from a freshly built metrics snapshot.
 async fn breaker_state(gateway: &TestGateway, proxy_id: &str) -> String {
+    let metrics = fresh_metrics(gateway).await;
+    state_of(&metrics, |breaker| breaker["proxy_id"] == proxy_id)
+}
+
+fn state_of(metrics: &Value, matches: impl Fn(&Value) -> bool) -> String {
+    metrics["circuit_breakers"]
+        .as_array()
+        .and_then(|breakers| breakers.iter().find(|breaker| matches(breaker)))
+        .and_then(|breaker| breaker["state"].as_str())
+        .unwrap_or_else(|| panic!("no such breaker: {metrics}"))
+        .to_string()
+}
+
+/// The breaker state of one upstream target, and whether passive health has
+/// ejected it.
+async fn target_health(gateway: &TestGateway, proxy_id: &str, port: u16) -> (String, bool) {
+    let metrics = fresh_metrics(gateway).await;
+    let target = format!("127.0.0.1:{port}");
+    let state = state_of(&metrics, |breaker| {
+        breaker["proxy_id"] == proxy_id && breaker["target"] == target.as_str()
+    });
+    let ejected = metrics["health_check"]["unhealthy_targets"]
+        .as_array()
+        .expect("unhealthy targets")
+        .iter()
+        .any(|entry| entry["proxy_id"] == proxy_id && entry["target"] == target.as_str());
+    (state, ejected)
+}
+
+async fn fresh_metrics(gateway: &TestGateway) -> Value {
     let client = reqwest::Client::new();
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -334,16 +364,7 @@ async fn breaker_state(gateway: &TestGateway, proxy_id: &str) -> String {
             .is_some_and(|value| value == "miss");
         let metrics: Value = response.json().await.expect("metrics JSON");
         if fresh {
-            return metrics["circuit_breakers"]
-                .as_array()
-                .and_then(|breakers| {
-                    breakers
-                        .iter()
-                        .find(|breaker| breaker["proxy_id"] == proxy_id)
-                })
-                .and_then(|breaker| breaker["state"].as_str())
-                .expect("breaker state")
-                .to_string();
+            return metrics;
         }
         assert!(Instant::now() < deadline, "no fresh metrics snapshot");
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -713,12 +734,20 @@ async fn upstream_targets_stay_healthy_and_retries_rotate_h1_h2_h3() {
     let second = Backend::plaintext(Speaks::Http1).await;
     let mixed_http1 = Backend::plaintext(Speaks::Http1).await;
     let mixed_grpc = Backend::plaintext(Speaks::Http2).await;
+    let refused = reserve_refused_tcp_port().expect("refused port");
     let gateway = spawn_gateway(
         config(
-            vec![upstream_route("same", 3), upstream_route("mixed", 3)],
+            vec![
+                upstream_route("same", 3),
+                upstream_route("mixed", 3),
+                upstream_route("mixed-h3", 3),
+                upstream_route("refused-h3", 3),
+            ],
             vec![
                 upstream("same", &[first.port, second.port]),
                 upstream("mixed", &[mixed_http1.port, mixed_grpc.port]),
+                upstream("mixed-h3", &[mixed_http1.port, mixed_grpc.port]),
+                upstream("refused-h3", &[refused.port, mixed_grpc.port]),
             ],
         ),
         &[],
@@ -752,14 +781,36 @@ async fn upstream_targets_stay_healthy_and_retries_rotate_h1_h2_h3() {
     for _ in 0..6 {
         assert_eq!(clients.unary("/mixed/pkg.Svc/Call").await, Some(0));
     }
-    let before = mixed_grpc.served();
-    for _ in 0..4 {
-        let answer = clients
-            .grpc(Frontend::Http3, "/mixed/pkg.Svc/Call", "application/grpc")
-            .await;
-        assert_eq!(answer.rpc_status(), Some(0), "{answer:?}");
+    assert_eq!(
+        target_health(&gateway, "mixed", mixed_http1.port).await,
+        ("closed".to_string(), false)
+    );
+
+    // The same over HTTP/3, on routes that no other frontend has used. The
+    // attempt that is left behind counts against its target only when the
+    // target failed: a refused connection does, another protocol does not.
+    for (id, left_behind, health) in [
+        ("mixed-h3", mixed_http1.port, ("closed".to_string(), false)),
+        ("refused-h3", refused.port, ("open".to_string(), true)),
+    ] {
+        let before = mixed_grpc.served();
+        for _ in 0..4 {
+            let answer = clients
+                .grpc(
+                    Frontend::Http3,
+                    &format!("/{id}/pkg.Svc/Call"),
+                    "application/grpc",
+                )
+                .await;
+            assert_eq!(answer.rpc_status(), Some(0), "{id}: {answer:?}");
+        }
+        assert_eq!(mixed_grpc.served(), before + 4, "{id}");
+        assert_eq!(
+            target_health(&gateway, id, left_behind).await,
+            health,
+            "{id}"
+        );
     }
-    assert_eq!(mixed_grpc.served(), before + 4);
 }
 
 // ── Half-open breaker ─────────────────────────────────────────────────────

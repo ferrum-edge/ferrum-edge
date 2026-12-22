@@ -25,14 +25,15 @@ use crate::dns::DnsCache;
 use crate::health_check::HealthChecker;
 use crate::load_balancer::{LoadBalancerCache, target_host_port_key};
 use crate::plugins::PluginHttpClient;
+use crate::proxy::backend_capabilities::BackendCapabilityRegistry;
 use crate::request_epoch::RequestEpochStore;
 use dashmap::DashMap;
 use health::{
     DiscoveryFailureReason, DiscoveryStaleness, FencedPublish, FencedWithdrawal, WithdrawalAttempt,
 };
 use std::net::IpAddr;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
@@ -438,6 +439,10 @@ pub struct ServiceDiscoveryManager {
     /// state (issue #4516). Without it, SD churn accumulates dead entries
     /// until the admission ceiling silently disables circuit breaking.
     circuit_breaker_cache: Arc<CircuitBreakerCache>,
+    /// Capability registry, so a publication that retires targets also
+    /// retires what request dials proved about them. Attached once, before the
+    /// tasks start; empty in tests that drive discovery alone.
+    backend_capabilities: OnceLock<Arc<BackendCapabilityRegistry>>,
     /// Shared HTTP client for Kubernetes and Consul discovery calls.
     /// Inherits the gateway's pool config, DNS cache, trust store, and
     /// `FERRUM_TLS_NO_VERIFY` setting.
@@ -467,6 +472,7 @@ impl ServiceDiscoveryManager {
             dns_cache,
             health_checker,
             circuit_breaker_cache,
+            backend_capabilities: OnceLock::new(),
             k8s_cluster_ca: kubernetes::KubernetesClusterCa::new(
                 http_client.clone(),
                 kubernetes::DEFAULT_SERVICE_ACCOUNT_CA_PATH.to_string(),
@@ -474,6 +480,11 @@ impl ServiceDiscoveryManager {
             http_client,
             next_generation: AtomicU64::new(1),
         }
+    }
+
+    /// Share the capability registry with the tasks started from now on.
+    pub fn attach_backend_capabilities(&self, registry: Arc<BackendCapabilityRegistry>) {
+        let _ = self.backend_capabilities.set(registry);
     }
 
     /// Start service discovery tasks for all upstreams in the config that have
@@ -808,6 +819,7 @@ impl ServiceDiscoveryManager {
             dns_cache: self.dns_cache.clone(),
             health_checker: self.health_checker.clone(),
             circuit_breaker_cache: self.circuit_breaker_cache.clone(),
+            backend_capabilities: self.backend_capabilities.get().cloned(),
             poll_interval_seconds: poll_interval,
             staleness: spec.staleness,
         });
@@ -881,6 +893,7 @@ pub(crate) struct DiscoveryTaskContext {
     dns_cache: DnsCache,
     health_checker: Arc<HealthChecker>,
     circuit_breaker_cache: Arc<CircuitBreakerCache>,
+    backend_capabilities: Option<Arc<BackendCapabilityRegistry>>,
     poll_interval_seconds: u64,
     staleness: DiscoveryStaleness,
 }
@@ -1125,6 +1138,7 @@ pub fn spawn_supervised_discovery_task_for_test(
         dns_cache,
         health_checker,
         circuit_breaker_cache,
+        backend_capabilities: None,
         poll_interval_seconds,
         staleness,
     });
@@ -1180,6 +1194,13 @@ impl StalenessExpiryProbeForTest {
         self.state.snapshot_installed = true;
     }
 
+    /// Attach the capability registry a gateway wires into every task.
+    pub fn attach_backend_capabilities(&mut self, registry: Arc<BackendCapabilityRegistry>) {
+        if let Some(ctx) = Arc::get_mut(&mut self.ctx) {
+            ctx.backend_capabilities = Some(registry);
+        }
+    }
+
     /// Run the production expiry application once.
     pub fn apply_expiry(&mut self) -> StalenessExpiryOutcome {
         apply_staleness_expiry(
@@ -1228,6 +1249,7 @@ pub fn staleness_expiry_probe_for_test(
         dns_cache,
         health_checker,
         circuit_breaker_cache,
+        backend_capabilities: None,
         poll_interval_seconds,
         staleness,
     });
@@ -2068,6 +2090,7 @@ pub(crate) async fn apply_discovered_snapshot(
                 hash_on,
                 health_checker,
                 circuit_breaker_cache,
+                supervised.and_then(|ctx| ctx.backend_capabilities.as_deref()),
             ) {
                 Ok(()) => FencedInstall::Published,
                 Err(error) => FencedInstall::Failed(error),
@@ -2132,8 +2155,9 @@ pub(crate) async fn apply_discovered_snapshot(
 }
 
 /// Publish a merged target set and prune the per-target state that no longer
-/// applies: active/passive health, and the circuit breakers for every proxy
-/// that routes to this upstream.
+/// applies: active/passive health, the circuit breakers for every proxy
+/// that routes to this upstream, and the gRPC proof of addresses that no
+/// upstream and no route serves any more.
 ///
 /// Shared by ordinary snapshot publication and by staleness withdrawal so both
 /// paths install through the same epoch/load-balancer contract. Withdrawal
@@ -2150,7 +2174,9 @@ fn install_merged_targets(
     hash_on: &Option<String>,
     health_checker: &HealthChecker,
     circuit_breaker_cache: &CircuitBreakerCache,
+    backend_capabilities: Option<&BackendCapabilityRegistry>,
 ) -> Result<(), String> {
+    let replaced = lb_cache.load_inner();
     if let Some(epoch_store) = request_epoch {
         let _published = epoch_store.update_load_balancer(
             |current| {
@@ -2199,6 +2225,24 @@ fn install_merged_targets(
                 merged,
             );
         }
+    }
+    if let Some(registry) = backend_capabilities {
+        let published = lb_cache.load_inner();
+        let epoch = request_epoch.as_ref().map(|store| store.load());
+        let direct_backends = epoch
+            .iter()
+            .flat_map(|epoch| epoch.config.proxies.iter())
+            .filter(|proxy| proxy.upstream_id.is_none())
+            .map(|proxy| (proxy.backend_host.as_str(), proxy.backend_port));
+        registry.forget_withdrawn_grpc_targets(
+            replaced
+                .selectable_targets_of(upstream_namespace, upstream_id)
+                .map(|target| (target.host.as_str(), target.port)),
+            published
+                .selectable_targets()
+                .map(|target| (target.host.as_str(), target.port))
+                .chain(direct_backends),
+        );
     }
     Ok(())
 }
@@ -2462,6 +2506,7 @@ fn apply_staleness_expiry(
             &ctx.hash_on,
             &ctx.health_checker,
             &ctx.circuit_breaker_cache,
+            ctx.backend_capabilities.as_deref(),
         ) {
             Ok(()) => WithdrawalAttempt::Published,
             Err(error) => WithdrawalAttempt::Failed(error),

@@ -1024,6 +1024,9 @@ where
     }
 }
 
+/// Settle the breaker for an attempt that will be retried. A failure the
+/// backend did not cause settles neutrally, as in the other retry loops, and
+/// still returns a half-open probe slot.
 #[allow(clippy::too_many_arguments)]
 fn record_cross_protocol_retry_failure(
     state: &ProxyState,
@@ -1032,6 +1035,7 @@ fn record_cross_protocol_retry_failure(
     cb_target_key: Option<&str>,
     response_status: u16,
     connection_error: bool,
+    error_class: Option<ErrorClass>,
     cb_probe: &crate::proxy::HalfOpenProbeGuard,
 ) {
     // The failed attempt's connection ends now, not after the retry backoff.
@@ -1043,13 +1047,16 @@ fn record_cross_protocol_retry_failure(
         &proxy.id,
         cb_target_key,
     ) {
-        cb.settle(
-            cb_probe.take_slot(),
+        let outcome = if crate::proxy::backend_dispatch::client_side_no_backend_signal(error_class)
+        {
+            crate::circuit_breaker::BreakerOutcome::Neutral
+        } else {
             crate::circuit_breaker::BreakerOutcome::Failure {
                 status_code: response_status,
                 connection_error,
-            },
-        );
+            }
+        };
+        cb.settle(cb_probe.take_slot(), outcome);
     }
 }
 

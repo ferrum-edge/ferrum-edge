@@ -603,8 +603,11 @@ passive health, adaptive concurrency or load balancing.
   `{"error":"Backend does not support HTTP/1.1"}`, and is not retried.
 - WebSocket connections to a TLS backend now offer ALPN `http/1.1`.
 
-A backend proven to speak HTTP/2 is still charged when it stops doing so.
-Refused, reset and timed-out connections and TLS failures still count.
+A backend proven to speak HTTP/2 is still charged when it stops doing so. A gRPC
+backend that has never completed HTTP/2 since the gateway started is no longer
+charged for connections it resets, closes or leaves silent, only for refused and
+unreachable connections and TLS failures. HTTP/1.1 requests are still charged for
+all of these.
 
 **Operator action:** none for traffic. Update alerts that relied on
 `connection_refused` to find a gRPC route pointing at an HTTP/1.1 backend; use

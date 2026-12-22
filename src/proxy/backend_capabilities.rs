@@ -7,6 +7,7 @@
 
 use dashmap::DashMap;
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt::{self, Write};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -160,6 +161,56 @@ pub const GRPC_PROTOCOL_CHANGE_GRACE: Duration = Duration::from_secs(60);
 /// answers were too far apart to show one lasting change, so the grace period
 /// starts again.
 pub const GRPC_PROTOCOL_CHANGE_WINDOW: Duration = Duration::from_secs(600);
+
+/// Most proofs held for targets without a record. A target beyond it stays
+/// unproven, so its failed handshakes count against nobody.
+const MAX_GRPC_PROOFS: usize = 65_536;
+
+/// Which HTTP/2 transports a target without a record has completed.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct GrpcTransportProof {
+    h2_tls: bool,
+    h2c: bool,
+}
+
+impl GrpcTransportProof {
+    fn holds(self, transport: GrpcTransport) -> bool {
+        match transport {
+            GrpcTransport::H2Tls => self.h2_tls,
+            GrpcTransport::H2c => self.h2c,
+        }
+    }
+
+    fn set(&mut self, transport: GrpcTransport, proven: bool) {
+        match transport {
+            GrpcTransport::H2Tls => self.h2_tls = proven,
+            GrpcTransport::H2c => self.h2c = proven,
+        }
+    }
+
+    fn is_empty(self) -> bool {
+        !self.h2_tls && !self.h2c
+    }
+}
+
+/// The `host|port` part of a capability key. The host cannot contain a raw
+/// `|`: [`append_pool_key_component`] escapes it.
+fn capability_key_address(key: &str) -> &str {
+    let after_scheme = key.split_once('|').map_or(key, |(_, rest)| rest);
+    let end = after_scheme
+        .match_indices('|')
+        .nth(1)
+        .map_or(after_scheme.len(), |(index, _)| index);
+    &after_scheme[..end]
+}
+
+/// `host` and `port` as [`capability_key_address`] returns them.
+fn capability_address(host: &str, port: u16) -> String {
+    let mut address = String::with_capacity(host.len() + 6);
+    append_pool_key_component(&mut address, host);
+    let _ = write!(address, "|{port}");
+    address
+}
 
 /// `last_probe_error` text of a request-path gRPC downgrade.
 const GRPC_TRANSPORT_DOWNGRADE_REASON: &str =
@@ -512,6 +563,15 @@ pub struct BackendCapabilityRegistry {
     /// observation that changes no verdict does not invalidate an in-flight
     /// probe. Empty in normal operation.
     grpc_contradictions: DashMap<String, Instant>,
+    /// Transports that a completed gRPC request dial proved for a target
+    /// without a record: a discovered target, or any other that is not
+    /// enrolled for probing. Consulted wherever the record holds no verdict.
+    /// Kept out of `entries` because an inserted record would make the
+    /// target's first full probe lose its commit.
+    ///
+    /// Bounded by the targets in use ([`Self::drop_unserved_grpc_proofs`],
+    /// [`Self::forget_withdrawn_grpc_targets`]) and by [`MAX_GRPC_PROOFS`].
+    grpc_proofs: DashMap<String, GrpcTransportProof>,
 }
 
 impl Default for BackendCapabilityRegistry {
@@ -519,6 +579,7 @@ impl Default for BackendCapabilityRegistry {
         Self {
             entries: DashMap::new(),
             grpc_contradictions: DashMap::new(),
+            grpc_proofs: DashMap::new(),
         }
     }
 }
@@ -532,6 +593,7 @@ impl BackendCapabilityRegistry {
         Self {
             entries: DashMap::with_shard_amount(shard_amount),
             grpc_contradictions: DashMap::new(),
+            grpc_proofs: DashMap::new(),
         }
     }
 
@@ -778,22 +840,47 @@ impl BackendCapabilityRegistry {
         }
     }
 
+    /// The verdict `record` holds for `transport`, or `Supported` when it holds
+    /// none and a completed dial has proven the target (`grpc_proofs`).
+    ///
+    /// A capability probe passes the record its commit is compared with.
+    pub fn grpc_verdict(
+        &self,
+        record: Option<&BackendCapabilityRecord>,
+        key: &str,
+        transport: GrpcTransport,
+    ) -> ProtocolSupport {
+        let recorded = record.map_or(ProtocolSupport::Unknown, |record| {
+            record.grpc_transport.verdict(transport)
+        });
+        if matches!(recorded, ProtocolSupport::Unknown)
+            && self
+                .grpc_proofs
+                .get(key)
+                .is_some_and(|proof| proof.holds(transport))
+        {
+            return ProtocolSupport::Supported;
+        }
+        recorded
+    }
+
     /// Whether the target behind `key` is proven to speak `transport`.
     ///
     /// Cold path: read only after a gRPC dial failed. `false` for a target
-    /// that is recorded `Unsupported`, still `Unknown`, or not recorded yet.
+    /// that is recorded `Unsupported`, or that no probe and no completed dial
+    /// has classified yet.
     pub fn grpc_transport_is_proven(&self, key: &str, transport: GrpcTransport) -> bool {
-        self.entries
-            .get(key)
-            .is_some_and(|entry| entry.grpc_transport.verdict(transport).is_supported())
+        let record = self.get_by_key(key);
+        self.grpc_verdict(record.as_deref(), key, transport)
+            .is_supported()
     }
 
     /// Record that a gRPC request dial completed HTTP/2 with the target.
     ///
     /// Cold path: once per established gRPC connection. This is what lets a
     /// target recover from an old `Unsupported` or `Unknown` verdict without
-    /// waiting for the next refresh. A vacant key stays vacant: inserting one
-    /// would make the target's first full probe lose its commit.
+    /// waiting for the next refresh, and what proves a target that no probe
+    /// covers. A vacant key stays vacant and gets a proof of its own instead.
     pub fn confirm_grpc_transport(&self, key: &str, transport: GrpcTransport) {
         if !self.grpc_contradictions.is_empty() {
             self.grpc_contradictions.remove(key);
@@ -801,9 +888,10 @@ impl BackendCapabilityRegistry {
         if self.grpc_transport_is_proven(key, transport) {
             return;
         }
-        if let Some(mut entry) = self.entries.get_mut(key)
-            && !entry.grpc_transport.verdict(transport).is_supported()
-        {
+        if let Some(mut entry) = self.entries.get_mut(key) {
+            if entry.grpc_transport.verdict(transport).is_supported() {
+                return;
+            }
             let mut new_record = (**entry).clone();
             new_record
                 .grpc_transport
@@ -813,6 +901,28 @@ impl BackendCapabilityRegistry {
                 new_record.last_probe_error = None;
             }
             *entry = Arc::new(new_record);
+            return;
+        }
+        self.set_grpc_proof(key, transport, true);
+    }
+
+    fn set_grpc_proof(&self, key: &str, transport: GrpcTransport, proven: bool) {
+        if !proven {
+            self.grpc_proofs.remove_if_mut(key, |_, proof| {
+                proof.set(transport, false);
+                proof.is_empty()
+            });
+            return;
+        }
+        if let Some(mut proof) = self.grpc_proofs.get_mut(key) {
+            proof.set(transport, true);
+            return;
+        }
+        if self.grpc_proofs.len() < MAX_GRPC_PROOFS {
+            self.grpc_proofs
+                .entry(key.to_string())
+                .or_default()
+                .set(transport, true);
         }
     }
 
@@ -851,6 +961,7 @@ impl BackendCapabilityRegistry {
             }
         }
         self.grpc_contradictions.remove(key);
+        self.set_grpc_proof(key, transport, false);
         if let Some(mut entry) = self.entries.get_mut(key) {
             let mut new_record = (**entry).clone();
             new_record
@@ -891,10 +1002,105 @@ impl BackendCapabilityRegistry {
         }
     }
 
-    pub fn retain_keys(&self, active_keys: &std::collections::HashSet<String>) {
-        self.entries.retain(|key, _| active_keys.contains(key));
+    /// Drop the record of every target that is no longer enrolled for probing.
+    ///
+    /// A target can leave the probe set and stay in use, as when service
+    /// discovery takes over an authored target, so a gRPC verdict it earned
+    /// outlives the record. [`Self::drop_unserved_grpc_proofs`] then drops the
+    /// proofs of targets that are not in use.
+    pub fn retain_keys(&self, active_keys: &HashSet<String>) {
+        self.entries.retain(|key, record| {
+            if active_keys.contains(key) {
+                return true;
+            }
+            for transport in [GrpcTransport::H2Tls, GrpcTransport::H2c] {
+                match record.grpc_transport.verdict(transport) {
+                    ProtocolSupport::Supported => self.set_grpc_proof(key, transport, true),
+                    ProtocolSupport::Unsupported => self.set_grpc_proof(key, transport, false),
+                    ProtocolSupport::Unknown => {}
+                }
+            }
+            false
+        });
+    }
+
+    /// Drop the gRPC proofs of targets that are neither enrolled for probing
+    /// (`active_keys`) nor among `served`, the addresses that requests can
+    /// currently be sent to. Runs with every capability refresh.
+    pub fn drop_unserved_grpc_proofs<'a>(
+        &self,
+        active_keys: &HashSet<String>,
+        served: impl Iterator<Item = (&'a str, u16)>,
+    ) {
+        if !self.grpc_proofs.is_empty() {
+            let enrolled: HashSet<&str> = active_keys
+                .iter()
+                .map(|key| capability_key_address(key))
+                .collect();
+            let served: HashSet<String> = served
+                .map(|(host, port)| capability_address(host, port))
+                .collect();
+            self.grpc_proofs.retain(|key, _| {
+                let address = capability_key_address(key);
+                enrolled.contains(address) || served.contains(address)
+            });
+        }
+        self.drop_orphaned_grpc_contradictions();
+    }
+
+    /// Forget that `withdrawn` targets speak HTTP/2, except those that are
+    /// also in `served`. Service discovery calls this when it publishes a
+    /// target set, so an address that is handed to another workload later
+    /// starts unproven.
+    pub fn forget_withdrawn_grpc_targets<'a>(
+        &self,
+        withdrawn: impl Iterator<Item = (&'a str, u16)>,
+        served: impl Iterator<Item = (&'a str, u16)>,
+    ) {
+        let mut gone: HashSet<(&str, u16)> = withdrawn.collect();
+        for address in served {
+            if gone.is_empty() {
+                break;
+            }
+            gone.remove(&address);
+        }
+        if gone.is_empty() {
+            return;
+        }
+        let gone: HashSet<String> = gone
+            .into_iter()
+            .map(|(host, port)| capability_address(host, port))
+            .collect();
+        let is_gone = |key: &str| gone.contains(capability_key_address(key));
+
+        self.grpc_proofs.retain(|key, _| !is_gone(key));
+        // A target outside the probe set still gets a record when a request
+        // downgrades its HBONE or HTTP/2 verdict. Only the gRPC verdict goes:
+        // the next refresh decides about the record.
+        let recorded: Vec<String> = self
+            .entries
+            .iter()
+            .filter(|entry| is_gone(entry.key()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for key in recorded {
+            if let Some(mut entry) = self.entries.get_mut(&key)
+                && (entry.grpc_transport.h2_tls.is_supported()
+                    || entry.grpc_transport.h2c.is_supported())
+            {
+                let mut new_record = (**entry).clone();
+                new_record.grpc_transport = GrpcTransportCapabilities::default();
+                *entry = Arc::new(new_record);
+            }
+        }
+        self.drop_orphaned_grpc_contradictions();
+    }
+
+    /// A contradiction only means something while its target is recorded or
+    /// proven.
+    fn drop_orphaned_grpc_contradictions(&self) {
         self.grpc_contradictions
-            .retain(|key, _| active_keys.contains(key));
+            .retain(|key, _| self.entries.contains_key(key) || self.grpc_proofs.contains_key(key));
     }
 
     /// Snapshot of every registry entry as `(key, record)` pairs.

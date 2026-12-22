@@ -51,7 +51,8 @@ use crate::plugins::{BufferedInitialResponseHeaderPolicyState, Plugin};
 use crate::pool::shard_fill::{ShardCreateBackoff, ShardCreateGuard, ShardFill, ShardRing};
 use crate::pool::{CoalescedCreateAttempt, GenericPool, PoolCreateCaller, PoolManager};
 use crate::proxy::backend_capabilities::{
-    BackendCapabilityRegistry, GrpcTransport, capability_key, capability_key_for_proxy_target,
+    BackendCapabilityRegistry, GrpcTransport, ProtocolSupport, capability_key,
+    capability_key_for_proxy_target,
 };
 use crate::proxy::client_abort::CLIENT_CLOSED_REQUEST_STATUS;
 use crate::proxy::hbone_pool::HbonePoolError;
@@ -2576,6 +2577,36 @@ pub fn attribute_grpc_establishment_failure(
         kind,
         message,
         source,
+    }
+}
+
+/// The h2c verdict that a failed capability probe records for a target whose
+/// verdict was `previous`.
+///
+/// * An answer in another protocol is the only evidence that the target does
+///   not speak HTTP/2, so only that downgrades a proven target.
+/// * A connection closed, reset or cut off before SETTINGS is what an HTTP/1.1
+///   server does with the preface, and also what a proven gRPC backend does
+///   while it is failing. It classifies a target as `Unsupported` only when
+///   nothing has proven it.
+/// * After SETTINGS arrived ([`GrpcBackendUnavailableKind::H2cHandshake`]) the
+///   peer speaks HTTP/2 but did not complete the handshake. That proves neither
+///   verdict, so the previous one stays.
+/// * A probe that never reached the protocol (DNS, refused connection, the
+///   gateway's own `maxConnections`) keeps the previous verdict too.
+pub fn h2c_verdict_after_failed_probe(
+    previous: ProtocolSupport,
+    error: &GrpcProxyError,
+) -> ProtocolSupport {
+    let GrpcProxyError::BackendUnavailable { kind, .. } = error else {
+        return previous;
+    };
+    match kind {
+        GrpcBackendUnavailableKind::ProtocolMismatch => ProtocolSupport::Unsupported,
+        GrpcBackendUnavailableKind::ProtocolUnproven if !previous.is_supported() => {
+            ProtocolSupport::Unsupported
+        }
+        _ => previous,
     }
 }
 

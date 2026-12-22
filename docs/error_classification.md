@@ -257,7 +257,13 @@ The gateway chooses the backend protocol of a request from the request itself: a
 | Accepts the connection, then closes, resets or stays silent before SETTINGS | neutral, `ProtocolUnproven` | charged |
 | Fails after its SETTINGS arrived | charged | charged |
 
-A verdict never stops a dial, so it cannot make a target unreachable: a gRPC dial that completes HTTP/2 sets the verdict to `supported` at once, and the periodic refresh re-probes every target. Two contradicting answers 10 minutes or more apart do not add up; the 60 seconds start again.
+A verdict never stops a dial, so it cannot make a target unreachable: a gRPC dial that completes HTTP/2 sets the verdict to `supported` at once, and the periodic refresh re-probes every configured target. Two contradicting answers 10 minutes or more apart do not add up; the 60 seconds start again.
+
+Service-discovered targets and cross-cluster HBONE targets are not probed, so they have no registry entry. A completed gRPC dial proves them in the same way. The proof survives config reloads and capability refreshes for as long as a load balancer can select the target, and is dropped when discovery withdraws it.
+
+A refresh that runs during an outage does not take the proof away. Only an answer in another protocol (no ALPN `h2` over TLS) changes `supported` to `unsupported`. A probe connection that is refused, times out, or is closed or reset before SETTINGS keeps `supported`; a target that nothing has proven becomes `unsupported` when it closes or resets a plaintext probe. A plaintext probe that fails after the target's SETTINGS arrived keeps the previous verdict, whatever it was: the target does speak HTTP/2, but did not complete the handshake.
+
+A close, reset or silence therefore never ends a proof. A proven gRPC backend that is replaced, at the same address, by a server that silently closes connections opening with the HTTP/2 preface stays charged for gRPC requests until it answers one in its own protocol, discovery withdraws it, or the gateway restarts. Nothing distinguishes it from a gRPC backend that is failing.
 
 The client gets gRPC status `UNIMPLEMENTED` with "Backend does not support HTTP/2, which gRPC requires", or `UNAVAILABLE` with "Backend did not establish HTTP/2, which gRPC requires", in gRPC or gRPC-Web form.
 

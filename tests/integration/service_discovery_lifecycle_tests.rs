@@ -1734,6 +1734,64 @@ async fn a_canceled_generation_neither_withdraws_nor_claims_its_expiry_episode()
 }
 
 #[tokio::test]
+async fn a_withdrawn_target_loses_its_grpc_proof_unless_another_upstream_serves_it() {
+    use ferrum_edge::proxy::backend_capabilities::{BackendCapabilityRegistry, GrpcTransport};
+
+    let _guard = isolated().await;
+
+    const STATIC: &str = "http|static.local|9000|";
+    const WITHDRAWN: &str = "http|discovered.local|8080|";
+    const SHARED: &str = "http|shared.local|8080|";
+
+    let statics = vec![target("static.local", 9000)];
+    let config = config_with(vec![
+        upstream_with_sd("withdrawn-proof", statics.clone(), None),
+        upstream_with_sd("other", vec![target("shared.local", 8080)], None),
+    ]);
+    let lb_cache = Arc::new(LoadBalancerCache::new(&config));
+    let discovered = vec![
+        target("discovered.local", 8080),
+        target("shared.local", 8080),
+    ];
+    let mut published = statics.clone();
+    published.extend(discovered.clone());
+    lb_cache.update_targets(
+        &default_namespace(),
+        "withdrawn-proof",
+        published,
+        LoadBalancerAlgorithm::RoundRobin,
+        None,
+    );
+
+    let registry = Arc::new(BackendCapabilityRegistry::new());
+    for key in [STATIC, WITHDRAWN, SHARED] {
+        registry.confirm_grpc_transport(key, GrpcTransport::H2c);
+    }
+    let mut probe = expiry_probe(
+        "withdrawn-proof",
+        Arc::clone(&lb_cache),
+        statics,
+        SdStalePolicy::Withdraw,
+        1,
+    );
+    probe.attach_backend_capabilities(Arc::clone(&registry));
+    probe.set_installed_discovered(discovered);
+
+    assert_eq!(
+        probe.apply_expiry(),
+        ferrum_edge::service_discovery::StalenessExpiryOutcome::Applied
+    );
+    assert_eq!(lb_hosts(&lb_cache, "withdrawn-proof"), ["static.local"]);
+    for (key, proven) in [(STATIC, true), (WITHDRAWN, false), (SHARED, true)] {
+        assert_eq!(
+            registry.grpc_transport_is_proven(key, GrpcTransport::H2c),
+            proven,
+            "{key}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn a_shutting_down_generation_does_not_claim_a_retain_policy_expiry() {
     let _guard = isolated().await;
 

@@ -918,10 +918,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     `502` with `{"error":"Backend does not support HTTP/1.1"}`;
   - the same target is not retried; a gRPC request may still move to another
     upstream target;
-  - refused, reset and timed-out connections, TLS failures, and a backend
-    proven to speak HTTP/2 that stops doing so still count. A target that keeps
-    answering in another protocol for 60 seconds is reclassified, and one gRPC
-    request that completes HTTP/2 restores it;
+  - refused and unreachable connections, TLS failures, and a backend proven to
+    speak HTTP/2 that stops doing so still count. One gRPC request that
+    completes HTTP/2 proves a target, discovered targets included; a target that
+    then keeps answering in another protocol for 60 seconds is reclassified, and
+    a capability refresh during an outage no longer removes the proof;
   - WebSocket connections to TLS backends now offer ALPN `http/1.1`.
 
 - **A client `grpc-timeout` no longer replaces `backend_read_timeout_ms` on

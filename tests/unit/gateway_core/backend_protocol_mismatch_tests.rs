@@ -2,20 +2,27 @@
 //! failed HTTP/2 establishment counts against, how the capability verdict it
 //! rests on changes over time, and which retries are allowed.
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::scaffolding::port_registry::TestSocket;
-use ferrum_edge::config::types::Proxy;
+use ferrum_edge::config::EnvConfig;
+use ferrum_edge::config::types::{
+    GatewayConfig, LoadBalancerAlgorithm, Proxy, Upstream, UpstreamTarget, default_namespace,
+};
+use ferrum_edge::dns::{DnsCache, DnsConfig};
+use ferrum_edge::load_balancer::LoadBalancerCache;
 use ferrum_edge::pool::ShareablePoolCreateError;
+use ferrum_edge::proxy::ProxyState;
 use ferrum_edge::proxy::backend_capabilities::{
     BackendCapabilityRecord, BackendCapabilityRegistry, GRPC_PROTOCOL_CHANGE_GRACE,
     GRPC_PROTOCOL_CHANGE_WINDOW, GrpcTransport, GrpcTransportCapabilities, PlainHttpCapabilities,
-    ProtocolSupport, capability_key,
+    ProtocolSupport, capability_key, capability_key_for_proxy_target,
 };
 use ferrum_edge::proxy::grpc_proxy::{
     GrpcBackendUnavailableKind as Kind, GrpcConnectionPool, GrpcProxyError,
-    attribute_grpc_establishment_failure, grpc_status,
+    attribute_grpc_establishment_failure, grpc_status, h2c_verdict_after_failed_probe,
 };
 use ferrum_edge::proxy::http2_pool::{
     BackendUnavailableSource, Http2PoolError, classify_http2_pool_error,
@@ -185,8 +192,14 @@ fn a_completed_dial_proves_a_recorded_target_and_creates_no_record() {
     // An inserted record would make the target's first full probe lose its
     // commit.
     let empty = BackendCapabilityRegistry::new();
+    let mut first_probe = empty.begin_probe_commit(KEY);
     empty.confirm_grpc_transport(KEY, GrpcTransport::H2c);
     assert!(empty.get_by_key(KEY).is_none());
+    assert!(first_probe.commit(record(UNSUPPORTED)).is_committed());
+    assert!(
+        !empty.grpc_transport_is_proven(KEY, GrpcTransport::H2c),
+        "a recorded verdict takes precedence over an older proof"
+    );
 }
 
 #[test]
@@ -194,7 +207,8 @@ fn a_removed_target_leaves_no_contradiction_behind() {
     let registry = registry(KEY, SUPPORTED);
     let start = Instant::now();
     assert!(registry.grpc_protocol_change_is_charged(KEY, GrpcTransport::H2c, start));
-    registry.retain_keys(&Default::default());
+    registry.retain_keys(&HashSet::new());
+    registry.drop_unserved_grpc_proofs(&HashSet::new(), std::iter::empty());
     assert!(registry.get_by_key(KEY).is_none());
 
     // The same target, configured again, starts with a full grace period.
@@ -204,6 +218,154 @@ fn a_removed_target_leaves_no_contradiction_behind() {
         GrpcTransport::H2c,
         start + GRPC_PROTOCOL_CHANGE_GRACE
     ));
+}
+
+// ── Targets without a record ──────────────────────────────────────────────
+
+const ADDRESS: (&str, u16) = ("backend.test", 80);
+
+fn proven_without_record() -> BackendCapabilityRegistry {
+    let registry = BackendCapabilityRegistry::new();
+    registry.confirm_grpc_transport(KEY, GrpcTransport::H2c);
+    assert!(registry.get_by_key(KEY).is_none());
+    registry
+}
+
+fn is_proven(registry: &BackendCapabilityRegistry) -> bool {
+    registry.grpc_transport_is_proven(KEY, GrpcTransport::H2c)
+}
+
+#[test]
+fn a_target_without_a_record_is_charged_and_downgraded_like_a_recorded_one() {
+    let registry = proven_without_record();
+    assert!(is_proven(&registry));
+    assert!(
+        !registry.grpc_transport_is_proven(KEY, GrpcTransport::H2Tls),
+        "only the transport that completed is proven"
+    );
+
+    let start = Instant::now();
+    let charged = |after: Duration| {
+        registry.grpc_protocol_change_is_charged(KEY, GrpcTransport::H2c, start + after)
+    };
+    assert!(charged(Duration::ZERO));
+    assert!(!charged(GRPC_PROTOCOL_CHANGE_GRACE));
+    assert!(!is_proven(&registry), "the target changed protocol");
+    assert!(registry.get_by_key(KEY).is_none());
+
+    registry.confirm_grpc_transport(KEY, GrpcTransport::H2c);
+    assert!(is_proven(&registry), "and can prove itself again");
+}
+
+#[test]
+fn a_proof_lasts_as_long_as_the_target_is_served() {
+    let registry = proven_without_record();
+    // Every capability refresh, so every config reload, runs both steps.
+    let refresh = |enrolled: &[&str], served: &[(&str, u16)]| {
+        let enrolled: HashSet<String> = enrolled.iter().map(|key| key.to_string()).collect();
+        registry.retain_keys(&enrolled);
+        registry.drop_unserved_grpc_proofs(&enrolled, served.iter().copied());
+    };
+
+    refresh(&[], &[("other.test", 80), ADDRESS]);
+    assert!(is_proven(&registry), "a discovered target in the balancer");
+    refresh(&[KEY], &[]);
+    assert!(is_proven(&registry), "an enrolled target not probed yet");
+    refresh(&[], &[("backend.test", 81), ("other.test", 80)]);
+    assert!(!is_proven(&registry), "a target that nothing serves");
+}
+
+#[test]
+fn a_verdict_outlives_the_record_of_a_target_that_stays_in_use() {
+    for (verdict, proven) in [(SUPPORTED, true), (UNSUPPORTED, false), (UNKNOWN, true)] {
+        // The older proof must not come back behind a recorded `Unsupported`.
+        let registry = proven_without_record();
+        registry.upsert(KEY.to_string(), record(verdict));
+        registry.retain_keys(&HashSet::new());
+        registry.drop_unserved_grpc_proofs(&HashSet::new(), std::iter::once(ADDRESS));
+        assert!(registry.get_by_key(KEY).is_none());
+        assert_eq!(is_proven(&registry), proven, "{verdict:?}");
+    }
+}
+
+#[test]
+fn a_withdrawn_target_loses_its_proof_unless_it_is_still_served() {
+    let withdraw = |registry: &BackendCapabilityRegistry, served: &[(&str, u16)]| {
+        registry.forget_withdrawn_grpc_targets(std::iter::once(ADDRESS), served.iter().copied());
+    };
+
+    let registry = proven_without_record();
+    withdraw(&registry, &[("other.test", 80), ADDRESS]);
+    assert!(is_proven(&registry));
+    withdraw(&registry, &[("other.test", 80)]);
+    assert!(!is_proven(&registry));
+
+    // A request-path downgrade of another protocol can have left a record.
+    let registry = self::registry(KEY, SUPPORTED);
+    withdraw(&registry, &[]);
+    assert!(!is_proven(&registry));
+    let kept = registry.get_by_key(KEY).expect("the record stays");
+    assert_eq!(kept.plain_http.h2_tls, SUPPORTED);
+}
+
+fn target(host: &str, port: u16, tags: &[(&str, &str)]) -> UpstreamTarget {
+    UpstreamTarget {
+        host: host.to_string(),
+        port,
+        service_port_policy_key: None,
+        weight: 1,
+        tags: tags
+            .iter()
+            .map(|(name, value)| (name.to_string(), value.to_string()))
+            .collect::<HashMap<_, _>>(),
+        locality: None,
+        path: None,
+    }
+}
+
+fn upstream(id: &str, ports: &[u16]) -> Upstream {
+    serde_json::from_value(json!({
+        "id": id,
+        "algorithm": "round_robin",
+        "targets": ports
+            .iter()
+            .map(|port| json!({"host": "127.0.0.1", "port": port}))
+            .collect::<Vec<_>>(),
+    }))
+    .expect("valid upstream")
+}
+
+#[test]
+fn a_config_reload_keeps_discovered_targets_among_the_selectable_ones() {
+    let config = GatewayConfig {
+        upstreams: vec![upstream("discovered", &[1]), upstream("edited", &[2])],
+        ..GatewayConfig::default()
+    };
+    let cache = LoadBalancerCache::new(&config);
+    cache.update_targets(
+        &default_namespace(),
+        "discovered",
+        vec![target("127.0.0.1", 1, &[]), target("10.0.0.9", 8080, &[])],
+        LoadBalancerAlgorithm::RoundRobin,
+        None,
+    );
+    // Another upstream changed, so the authored targets are applied again.
+    let edited = upstream("edited", &[3]);
+    let reloaded = GatewayConfig {
+        upstreams: vec![upstream("discovered", &[1]), edited.clone()],
+        ..GatewayConfig::default()
+    };
+    cache.apply_delta(&reloaded, &[], &[], &[edited]);
+
+    let snapshot = cache.load();
+    let selectable: HashSet<(&str, u16)> = snapshot
+        .selectable_targets()
+        .map(|target| (target.host.as_str(), target.port))
+        .collect();
+    assert_eq!(
+        selectable,
+        HashSet::from([("127.0.0.1", 1), ("10.0.0.9", 8080), ("127.0.0.1", 3)])
+    );
 }
 
 #[test]
@@ -358,17 +520,25 @@ fn a_mismatch_retries_only_on_a_target_not_yet_found_mismatched() {
 enum Peer {
     Http1,
     Closes,
+    Resets,
     Silent,
     Http2,
 }
 
 async fn spawn_peer(peer: Peer) -> u16 {
+    spawn_changing_peer(peer).await.0
+}
+
+/// A peer that behaves as the sender last said, per accepted connection.
+async fn spawn_changing_peer(peer: Peer) -> (u16, tokio::sync::watch::Sender<Peer>) {
+    let (behavior, current) = tokio::sync::watch::channel(peer);
     let listener = TcpListener::bind_test("127.0.0.1:0")
         .await
         .expect("bind peer");
     let port = listener.local_addr().expect("peer address").port();
     tokio::spawn(async move {
         while let Ok((mut stream, _)) = listener.accept().await {
+            let peer = *current.borrow();
             tokio::spawn(async move {
                 let mut sink = [0u8; 1024];
                 match peer {
@@ -379,6 +549,10 @@ async fn spawn_peer(peer: Peer) -> u16 {
                     }
                     Peer::Closes => {
                         let _ = stream.read(&mut sink).await;
+                    }
+                    Peer::Resets => {
+                        let _ = stream.read(&mut sink).await;
+                        let _ = socket2::SockRef::from(&stream).set_linger(Some(Duration::ZERO));
                     }
                     Peer::Silent => {
                         while matches!(stream.read(&mut sink).await, Ok(len) if len > 0) {}
@@ -392,7 +566,7 @@ async fn spawn_peer(peer: Peer) -> u16 {
             });
         }
     });
-    port
+    (port, behavior)
 }
 
 async fn dial(verdict: ProtocolSupport, port: u16) -> (Option<GrpcProxyError>, ProtocolSupport) {
@@ -452,4 +626,191 @@ async fn a_refused_connection_is_charged_whatever_the_verdict() {
         assert_eq!(kind_of(&error), Some(Kind::Connect), "{error}");
         assert_eq!(after, verdict);
     }
+}
+
+/// A request dial on a pool of its own, so no earlier connection is reused.
+async fn dial_with(registry: &Arc<BackendCapabilityRegistry>, port: u16) -> Option<GrpcProxyError> {
+    let pool = GrpcConnectionPool::default();
+    pool.attach_backend_capabilities(Arc::clone(registry));
+    pool.get_sender(&proxy("http", port)).await.err()
+}
+
+#[tokio::test]
+async fn a_completed_dial_makes_a_target_without_a_record_accountable() {
+    for broken in [Peer::Resets, Peer::Closes, Peer::Silent] {
+        let (port, behavior) = spawn_changing_peer(broken).await;
+        let registry = Arc::new(BackendCapabilityRegistry::new());
+
+        let error = dial_with(&registry, port).await.expect("no HTTP/2 yet");
+        assert_eq!(kind_of(&error), Some(Kind::ProtocolUnproven), "{error}");
+
+        behavior.send_replace(Peer::Http2);
+        assert!(dial_with(&registry, port).await.is_none());
+
+        // A reload while the target is still served.
+        registry.retain_keys(&HashSet::new());
+        registry.drop_unserved_grpc_proofs(&HashSet::new(), std::iter::once(("127.0.0.1", port)));
+
+        behavior.send_replace(broken);
+        let error = dial_with(&registry, port).await.expect("broken again");
+        assert_ne!(
+            classify_grpc_proxy_error(&error),
+            ErrorClass::DispatchPolicyRejected,
+            "a proven target that stops completing HTTP/2 has failed: {error}"
+        );
+    }
+}
+
+// ── Capability probes ─────────────────────────────────────────────────────
+
+#[test]
+fn only_an_answer_in_another_protocol_downgrades_a_proven_target() {
+    let failed = |kind| GrpcProxyError::backend_unavailable(kind, "failed".into());
+    for previous in [SUPPORTED, UNSUPPORTED, UNKNOWN] {
+        assert_eq!(
+            h2c_verdict_after_failed_probe(previous, &failed(Kind::ProtocolMismatch)),
+            UNSUPPORTED
+        );
+        // The peer sent SETTINGS, or was never reached: no evidence either way.
+        for kind in [Kind::H2cHandshake, Kind::Connect, Kind::DnsResolution] {
+            assert_eq!(
+                h2c_verdict_after_failed_probe(previous, &failed(kind)),
+                previous,
+                "{kind:?}"
+            );
+        }
+    }
+    for (previous, expected) in [
+        (SUPPORTED, SUPPORTED),
+        (UNSUPPORTED, UNSUPPORTED),
+        (UNKNOWN, UNSUPPORTED),
+    ] {
+        assert_eq!(
+            h2c_verdict_after_failed_probe(previous, &failed(Kind::ProtocolUnproven)),
+            expected
+        );
+    }
+}
+
+/// A gateway with one direct route to `port` and a route to an upstream whose
+/// only authored target is the same address.
+fn gateway_state(port: u16) -> ProxyState {
+    let _ = crate::ring_provider::provider().install_default();
+    let mut config: GatewayConfig = serde_json::from_value(json!({
+        "version": "1",
+        "proxies": [
+            {
+                "id": "direct",
+                "listen_path": "/direct",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": port,
+                "backend_connect_timeout_ms": 2000,
+            },
+            {
+                "id": "discovered",
+                "listen_path": "/discovered",
+                "backend_scheme": "http",
+                "backend_host": "127.0.0.1",
+                "backend_port": port,
+                "backend_connect_timeout_ms": 2000,
+                "upstream_id": "discovered",
+            },
+        ],
+        "consumers": [],
+        "upstreams": [{
+            "id": "discovered",
+            "algorithm": "round_robin",
+            "targets": [{"host": "127.0.0.1", "port": port}],
+        }],
+        "plugin_configs": [],
+    }))
+    .expect("gateway config");
+    config.normalize_fields();
+    let env = EnvConfig {
+        pool_warmup_enabled: false,
+        ..EnvConfig::default()
+    };
+    // `ProxyState::new` starts no capability refresh; the test owns it.
+    ProxyState::new(config, DnsCache::new(DnsConfig::default()), env, None, None)
+        .expect("proxy state")
+        .0
+}
+
+#[tokio::test]
+async fn a_refresh_during_an_outage_keeps_the_proof() {
+    for (peer, earlier, expected) in [
+        (Peer::Closes, Some(SUPPORTED), SUPPORTED),
+        (Peer::Resets, Some(SUPPORTED), SUPPORTED),
+        (Peer::Http1, Some(SUPPORTED), UNSUPPORTED),
+        (Peer::Closes, None, UNSUPPORTED),
+        (Peer::Http2, Some(UNSUPPORTED), SUPPORTED),
+    ] {
+        let state = gateway_state(spawn_peer(peer).await);
+        let registry = &state.backend_capabilities;
+        let key = capability_key(&state.config.load().proxies[0]);
+        if let Some(earlier) = earlier {
+            registry.upsert(key.clone(), record(earlier));
+        }
+        state.refresh_backend_capabilities().await;
+        assert_eq!(h2c_verdict(registry, &key), expected);
+    }
+}
+
+#[tokio::test]
+async fn a_first_probe_during_an_outage_keeps_what_a_request_dial_proved() {
+    let state = gateway_state(spawn_peer(Peer::Resets).await);
+    let registry = &state.backend_capabilities;
+    let key = capability_key(&state.config.load().proxies[0]);
+    registry.confirm_grpc_transport(&key, GrpcTransport::H2c);
+    assert!(registry.get_by_key(&key).is_none());
+
+    state.refresh_backend_capabilities().await;
+    assert_eq!(h2c_verdict(registry, &key), SUPPORTED);
+}
+
+#[tokio::test]
+async fn a_refresh_keeps_the_proof_of_served_targets_it_does_not_probe() {
+    let port = spawn_peer(Peer::Http1).await;
+    let state = gateway_state(port);
+    let registry = &state.backend_capabilities;
+    let proxy = state.config.load().proxies[1].clone();
+
+    let authored = target("127.0.0.1", port, &[]);
+    let discovered = target("10.0.0.9", 8080, &[]);
+    let cross_cluster = target(
+        "10.0.0.10",
+        8080,
+        &[("mesh.hbone", "true"), ("mesh.cross_cluster", "true")],
+    );
+    let publish = |targets: Vec<UpstreamTarget>| {
+        state.load_balancer_cache.update_targets(
+            &default_namespace(),
+            "discovered",
+            targets,
+            LoadBalancerAlgorithm::RoundRobin,
+            None,
+        );
+    };
+    let unprobed = [discovered.clone(), cross_cluster.clone()]
+        .map(|target| capability_key_for_proxy_target(&proxy, Some(&target)));
+    let proven = || {
+        unprobed
+            .each_ref()
+            .map(|key| registry.grpc_transport_is_proven(key, GrpcTransport::H2c))
+    };
+
+    publish(vec![authored.clone(), discovered, cross_cluster]);
+    for key in &unprobed {
+        registry.confirm_grpc_transport(key, GrpcTransport::H2c);
+    }
+    state.refresh_backend_capabilities().await;
+    assert_eq!(proven(), [true, true]);
+    for key in &unprobed {
+        assert!(registry.get_by_key(key).is_none(), "{key} was probed");
+    }
+
+    publish(vec![authored]);
+    state.refresh_backend_capabilities().await;
+    assert_eq!(proven(), [false, false]);
 }

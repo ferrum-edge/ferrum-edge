@@ -246,9 +246,9 @@ use crate::util::http_headers::{
 
 use self::backend_capabilities::{
     BackendCapabilityProbeTarget, BackendCapabilityRecord, BackendCapabilityRefreshOutcome,
-    BackendCapabilityRegistry, CapabilityCommitOutcome, ProtocolSupport, RefreshCoalescer,
-    RefreshRole, RefreshRunnerGuard, SharedBackendCapabilityRegistry, SharedRefreshCoalescer,
-    StagedProbeCommit,
+    BackendCapabilityRegistry, CapabilityCommitOutcome, GrpcTransport, ProtocolSupport,
+    RefreshCoalescer, RefreshRole, RefreshRunnerGuard, SharedBackendCapabilityRegistry,
+    SharedRefreshCoalescer, StagedProbeCommit,
 };
 pub use self::body::ProxyBody;
 use self::grpc_proxy::{
@@ -1060,7 +1060,7 @@ struct H2TlsProbeTarget<'a> {
     host: &'a str,
     port: u16,
     previous_h2_tls: Option<ProtocolSupport>,
-    previous_grpc_h2_tls: Option<ProtocolSupport>,
+    previous_grpc_h2_tls: ProtocolSupport,
     previous_h1: Option<ProtocolSupport>,
     /// The previous record's `plain_http.tcp_verdict_unconfirmed`, carried
     /// over a probe refused by the gateway's own `maxConnections` ceiling,
@@ -12223,6 +12223,7 @@ impl ProxyState {
             plugin_http_client,
             Some(request_epoch.clone()),
         ));
+        service_discovery_manager.attach_backend_capabilities(backend_capabilities.clone());
 
         let config_arc = Arc::new(ArcSwap::new(Arc::new(config)));
         health_check_handles.push(spawn_backend_svid_rotation_task(
@@ -12934,6 +12935,16 @@ impl ProxyState {
         );
 
         self.backend_capabilities.retain_keys(&seen);
+        // Discovered targets and cross-cluster HBONE targets are served but
+        // not enrolled above. A gRPC proof they earned lasts as long as the
+        // live balancers can select them.
+        self.backend_capabilities.drop_unserved_grpc_proofs(
+            &seen,
+            self.load_balancer_cache
+                .load_inner()
+                .selectable_targets()
+                .map(|target| (target.host.as_str(), target.port)),
+        );
 
         // Screen denied-literal probe targets: capability classification dials
         // backends with reqwest/H2/H3 probes that skip the DnsCacheResolver for
@@ -13362,7 +13373,13 @@ impl ProxyState {
         let previous = commit.expected().previous();
         let previous_hbone = previous.map(|record| record.hbone);
         let previous_h2_tls = previous.map(|record| record.plain_http.h2_tls);
-        let previous_grpc_h2_tls = previous.map(|record| record.grpc_transport.h2_tls);
+        // The snapshot's gRPC verdict, completed by what a request dial proved
+        // while the target had no record.
+        let previous_grpc = |transport| {
+            self.backend_capabilities
+                .grpc_verdict(previous, &target.key, transport)
+        };
+        let previous_grpc_h2_tls = previous_grpc(GrpcTransport::H2Tls);
         let previous_h1 = previous.map(|record| record.plain_http.h1);
         let previous_tcp_verdict_unconfirmed =
             previous.map(|record| record.plain_http.tcp_verdict_unconfirmed);
@@ -13375,7 +13392,7 @@ impl ProxyState {
                 // flavor, not a scheme), so configuration cannot prove h2c is
                 // inapplicable. Probe with explicit capability-probe context
                 // so only the expected HTTP/1.1 classification miss is quiet.
-                let previous_h2c = previous.map(|record| record.grpc_transport.h2c);
+                let previous_h2c = previous_grpc(GrpcTransport::H2c);
                 self.probe_h2c(
                     &probe_proxy,
                     probe_timeout,
@@ -13539,24 +13556,20 @@ impl ProxyState {
     /// Probe dial timeouts, port exhaustion, and unexpected candidate
     /// connection/handshake failures keep their WARN/ERROR diagnostics.
     ///
-    /// A target that accepted the connection and did not establish HTTP/2
-    /// classifies as `Unsupported`. A probe that never got that far (DNS,
-    /// refused connection, timeout, the gateway's own `maxConnections`) says
-    /// nothing about the protocol, so it keeps the previous verdict. That
-    /// matters for more than display: the verdict decides whether a later
-    /// failed gRPC dial counts as a backend failure, so an outage during a
-    /// refresh must not turn a proven gRPC backend into one that is never
-    /// charged.
+    /// [`grpc_proxy::h2c_verdict_after_failed_probe`] decides what a failed
+    /// probe records. That matters for more than display: the verdict decides
+    /// whether a later failed gRPC dial counts as a backend failure, so an
+    /// outage during a refresh must not turn a proven gRPC backend into one
+    /// that is never charged.
     async fn probe_h2c(
         &self,
         probe_proxy: &Proxy,
         probe_timeout: Duration,
         host: &str,
         port: u16,
-        previous_h2c: Option<ProtocolSupport>,
+        previous_h2c: ProtocolSupport,
         record: &mut BackendCapabilityRecord,
     ) {
-        use grpc_proxy::{GrpcBackendUnavailableKind, GrpcProxyError};
         match tokio::time::timeout(
             probe_timeout,
             self.grpc_pool.get_sender_for_capability_probe(probe_proxy),
@@ -13566,31 +13579,16 @@ impl ProxyState {
             Ok(Ok(_)) => {
                 record.grpc_transport.h2c = ProtocolSupport::Supported;
             }
-            Ok(Err(
-                err @ GrpcProxyError::BackendUnavailable {
-                    kind:
-                        GrpcBackendUnavailableKind::H2cHandshake
-                        | GrpcBackendUnavailableKind::ProtocolMismatch
-                        | GrpcBackendUnavailableKind::ProtocolUnproven,
-                    ..
-                },
-            )) => {
-                record.grpc_transport.h2c = ProtocolSupport::Unsupported;
-                debug!(
-                    "h2c probe for {}:{} classified unsupported: {}",
-                    host, port, err
-                );
-            }
             Ok(Err(err)) => {
-                record.grpc_transport.h2c = previous_h2c.unwrap_or(ProtocolSupport::Unknown);
+                let verdict = grpc_proxy::h2c_verdict_after_failed_probe(previous_h2c, &err);
+                record.grpc_transport.h2c = verdict;
                 debug!(
-                    "h2c probe for {}:{} did not reach the protocol; keeping the previous \
-                     classification: {}",
-                    host, port, err
+                    "h2c probe for {}:{} failed; classified {:?} (previously {:?}): {}",
+                    host, port, verdict, previous_h2c, err
                 );
             }
             Err(_) => {
-                record.grpc_transport.h2c = previous_h2c.unwrap_or(ProtocolSupport::Unknown);
+                record.grpc_transport.h2c = previous_h2c;
                 debug!(
                     "h2c probe for {}:{} timed out after {}ms; keeping the previous \
                      classification",
@@ -13664,11 +13662,14 @@ impl ProxyState {
                         ProtocolSupport::Unknown,
                         preserve,
                     );
+                // A proven gRPC target loses its verdict only to an answer in
+                // another protocol (the ALPN arm above), whatever else failed:
+                // the verdict decides whether this outage is charged to it.
                 record.grpc_transport.h2_tls =
                     backend_capabilities::merge_protocol_probe_classification(
-                        previous_grpc_h2_tls,
+                        Some(previous_grpc_h2_tls),
                         ProtocolSupport::Unknown,
-                        preserve,
+                        preserve || previous_grpc_h2_tls.is_supported(),
                     );
                 record.plain_http.h1 = backend_capabilities::merge_protocol_probe_classification(
                     previous_h1,
@@ -13702,7 +13703,7 @@ impl ProxyState {
                     );
                 record.grpc_transport.h2_tls =
                     backend_capabilities::merge_protocol_probe_classification(
-                        previous_grpc_h2_tls,
+                        Some(previous_grpc_h2_tls),
                         ProtocolSupport::Unknown,
                         true,
                     );
