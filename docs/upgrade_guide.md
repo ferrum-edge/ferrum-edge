@@ -659,6 +659,17 @@ upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
 
+### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
+
+`metadata.grpc_message` of a buffered response translated by the `grpc_web`
+plugin is now the `grpc-message` of the trailer frame the client receives,
+recorded together with `metadata.grpc_status`. Before, it was absent or held an
+earlier message that did not belong to that status.
+
+**Operator action:** none, unless backend `grpc-message` text must not reach
+your log sinks. In that case drop the `grpc_message` metadata key in the log
+pipeline.
+
 ### eBPF node-agent: per-pod capture and guard survive the node-agent (GHSA-7q68-vc4h-r27x)
 
 The eBPF node-agent now pins each enrolled pod's cgroup capture hooks and

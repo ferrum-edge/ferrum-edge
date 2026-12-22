@@ -328,6 +328,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
 
+- **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
+  same trailer frame (#8099).** The status was read from the final trailer
+  frame, but a message recorded earlier could stay beside it. Both now come
+  from the frame the client receives, and an absent message clears the earlier
+  one. This also means the backend's `grpc-message` is now logged for a
+  buffered translated response. A gRPC-Web rejection whose trailer frame cannot
+  be read records `grpc_status_unreadable`, and one without a trailer frame
+  records no status; neither falls back to a `grpc-status` header the client
+  never sees.
+
 - **The AI body policies share one check for JSON sent without a JSON
   `Content-Type`.** `ai_prompt_shield`, `ai_request_guard`,
   `ai_semantic_firewall`, `ai_tool_governor`, `ai_transcript_audit` and the
