@@ -22,6 +22,7 @@ mod unit {
         mod adaptive_concurrency_tests;
         mod ai_auth_error_envelope_tests;
         mod ai_federation_tests;
+        mod ai_message_shapes_tests;
         mod ai_prompt_compressor_tests;
         mod ai_prompt_shield_tests;
         mod ai_provider_response_shape_parity_tests;

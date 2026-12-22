@@ -5163,6 +5163,49 @@ async fn message_batch_limits_apply_per_entry_and_require_params() {
 }
 
 #[tokio::test]
+async fn gemini_batch_entries_are_validated_and_clamped_individually() {
+    let batch = |member: &str, caps: [u64; 2]| {
+        let requests: Vec<serde_json::Value> = caps
+            .into_iter()
+            .map(|cap| {
+                json!({"request": {
+                    "contents": [{"role": "user", "parts": [{"text": "hi"}]}],
+                    "generationConfig": {"maxOutputTokens": cap}
+                }})
+            })
+            .collect();
+        json!({"batch": {
+            "displayName": "nightly",
+            (member): {"requests": {"requests": requests}}
+        }})
+    };
+    let reject = AiRequestGuard::new(&json!({"max_tokens_limit": 100})).unwrap();
+    let clamp = AiRequestGuard::new(&json!({
+        "max_tokens_limit": 100,
+        "enforce_max_tokens": "clamp"
+    }))
+    .unwrap();
+    for member in ["input_config", "inputConfig"] {
+        let mut ctx = make_post_ctx(&batch(member, [50, 60]));
+        let mut headers = make_post_headers();
+        assert_continue(reject.before_proxy(&mut ctx, &mut headers).await);
+
+        let mut ctx = make_post_ctx(&batch(member, [50, 5000]));
+        let mut headers = make_post_headers();
+        assert_reject_error(
+            reject.before_proxy(&mut ctx, &mut headers).await,
+            400,
+            "max_tokens exceeds limit",
+        );
+
+        let mut ctx = make_post_ctx(&batch(member, [50, 5000]));
+        let mut headers = make_post_headers();
+        assert_continue(clamp.before_proxy(&mut ctx, &mut headers).await);
+        assert_eq!(request_body_json(&ctx), batch(member, [50, 100]));
+    }
+}
+
+#[tokio::test]
 async fn message_batch_entries_are_clamped_and_defaulted_individually() {
     let user = json!([{"role": "user", "content": "hi"}]);
     let clamp = AiRequestGuard::new(&json!({

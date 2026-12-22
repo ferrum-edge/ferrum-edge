@@ -9434,6 +9434,109 @@ async fn bedrock_converse_tool_result_block_is_attributed_as_a_tool_result() {
 }
 
 #[tokio::test]
+async fn attached_and_retrieved_text_is_attributed_by_what_it_is() {
+    // `indirect_prompt_injection` applies only to retrieved context, documents,
+    // and tool results, so each row passes unless its text is read AND scored as
+    // one of those instead of as the user's own prompt.
+    let document = json!({"messages": [{"role": "user", "content": [{
+        "type": "document",
+        "source": {"type": "text", "media_type": "text/plain", "data": TOOL_RESULT_INJECTION}
+    }]}]});
+    let function_response = json!({"contents": [{"role": "user", "parts": [{
+        "functionResponse": {"name": "lookup", "response": {"note": TOOL_RESULT_INJECTION}}
+    }]}]});
+    let rows = [
+        (
+            "anthropic document",
+            document.clone(),
+            "$.messages[0].content[0].source.data",
+        ),
+        (
+            "anthropic search_result",
+            json!({"messages": [{"role": "user", "content": [{
+                "type": "search_result",
+                "source": "kb",
+                "title": "faq",
+                "content": [{"type": "text", "text": TOOL_RESULT_INJECTION}]
+            }]}]}),
+            "$.messages[0].content[0].content[0]",
+        ),
+        (
+            "gemini functionResponse",
+            function_response.clone(),
+            "$.contents[0].parts[0].functionResponse.response",
+        ),
+        (
+            "responses function_call_output",
+            json!({"input": [{
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": TOOL_RESULT_INJECTION
+            }]}),
+            "$.input[0].output",
+        ),
+        (
+            "cohere v1 tool_results",
+            json!({"message": "Summarize.", "tool_results": [{
+                "call": {"name": "lookup", "parameters": {}},
+                "outputs": [{"note": TOOL_RESULT_INJECTION}]
+            }]}),
+            "$.tool_results[0].outputs",
+        ),
+        (
+            "cohere v2 documents",
+            json!({
+                "messages": [{"role": "user", "content": "Summarize."}],
+                "documents": [{"id": "doc-1", "data": {"snippet": TOOL_RESULT_INJECTION}}]
+            }),
+            "$.documents[0].data",
+        ),
+        (
+            "anthropic batch",
+            json!({"requests": [{"custom_id": "a", "params": document}]}),
+            "$.requests[0].params.$.messages[0].content[0].source.data",
+        ),
+        (
+            "gemini batch",
+            json!({"batch": {"input_config": {"requests": {"requests": [
+                {"request": function_response}
+            ]}}}}),
+            "$.batch.input_config.requests.requests[0].request.\
+             $.contents[0].parts[0].functionResponse.response",
+        ),
+    ];
+    for (label, body, json_path) in rows {
+        let plugin = plugin(&tool_result_shape_config());
+        let mut ctx = make_post_ctx(&body);
+        let result = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+        assert!(
+            matches!(
+                result,
+                ferrum_edge::plugins::PluginResult::Reject {
+                    status_code: 403,
+                    ..
+                }
+            ),
+            "{label}: got {result:?}"
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("ai_semantic_firewall.rule_ids")
+                .map(String::as_str),
+            Some("indirect_prompt_injection"),
+            "{label}"
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("ai_semantic_firewall.json_paths")
+                .map(String::as_str),
+            Some(json_path),
+            "{label}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn response_content_block_tool_result_and_guard_content_are_inspected() {
     // The same block shapes on the response side, through
     // `extract_content_block_text` rather than `extract_text_value`.

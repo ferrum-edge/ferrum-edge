@@ -10030,6 +10030,301 @@ async fn budget_refusals_carry_retry_after() {
     }
 }
 
+// ─── Batch envelopes ─────────────────────────────────────────────────────
+
+fn anthropic_batch(requests: &[serde_json::Value]) -> serde_json::Value {
+    let requests: Vec<serde_json::Value> = requests
+        .iter()
+        .enumerate()
+        .map(|(index, params)| json!({"custom_id": index.to_string(), "params": params}))
+        .collect();
+    json!({"requests": requests})
+}
+
+fn gemini_batch(requests: &[serde_json::Value]) -> serde_json::Value {
+    let requests: Vec<serde_json::Value> = requests
+        .iter()
+        .map(|request| json!({"request": request}))
+        .collect();
+    json!({"batch": {"input_config": {"requests": {"requests": requests}}}})
+}
+
+fn chat_request(model: &str, max_tokens: u64) -> serde_json::Value {
+    json!({
+        "model": model,
+        "messages": [{"role": "user", "content": "Summarize this text."}],
+        "max_tokens": max_tokens
+    })
+}
+
+/// What a provider answers to the creation of a batch.
+fn batch_accepted_response() -> Vec<u8> {
+    json!({
+        "id": "msgbatch_1",
+        "type": "message_batch",
+        "processing_status": "in_progress",
+        "request_counts": {"processing": 2, "succeeded": 0, "errored": 0}
+    })
+    .to_string()
+    .into_bytes()
+}
+
+async fn admitted_reservation(plugin: &AiRateLimiter, body: &serde_json::Value) -> u64 {
+    let mut ctx = post_ctx_with_body(&body.to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    reserved_tokens(&ctx)
+}
+
+#[tokio::test]
+async fn a_batch_reserves_the_sum_of_its_requests() {
+    for count_mode in ["total_tokens", "prompt_tokens", "completion_tokens"] {
+        let plugin = local_limiter(1_000_000, count_mode, "ip");
+
+        let requests = [chat_request("one", 100), chat_request("two", 250)];
+        let mut sum = 0;
+        for request in &requests {
+            sum += admitted_reservation(&plugin, request).await;
+        }
+        assert!(sum > 0);
+        assert_eq!(
+            admitted_reservation(&plugin, &anthropic_batch(&requests)).await,
+            sum,
+            "{count_mode}"
+        );
+
+        let requests = [100, 250].map(|cap| {
+            json!({
+                "contents": [{"parts": [{"text": "Summarize this text."}]}],
+                "generationConfig": {"maxOutputTokens": cap}
+            })
+        });
+        let mut sum = 0;
+        for request in &requests {
+            sum += admitted_reservation(&plugin, request).await;
+        }
+        assert!(sum > 0);
+        assert_eq!(
+            admitted_reservation(&plugin, &gemini_batch(&requests)).await,
+            sum,
+            "{count_mode}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_batch_larger_than_the_limit_is_refused() {
+    let plugin = local_limiter(1_000, "total_tokens", "ip");
+    let request = chat_request("one", 600);
+    let mut ctx = post_ctx_with_body(&anthropic_batch(&[request.clone(), request]).to_string());
+    match plugin.before_proxy(&mut ctx, &mut json_headers()).await {
+        PluginResult::Reject {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 400);
+            assert!(body.contains("limit of 1000 tokens"), "{body}");
+        }
+        other => panic!("an oversized batch must be refused, got {other:?}"),
+    }
+}
+
+/// The answer to a batch creation carries no usage, so its reservation is the
+/// only charge it can have, whatever the policy for a usage-less response.
+#[tokio::test]
+async fn an_accepted_batch_keeps_its_reservation_charged() {
+    let batch = anthropic_batch(&[chat_request("one", 100), chat_request("two", 250)]);
+    for policy in ["charge_estimate", "warn", "reject"] {
+        let limiter = || {
+            AiRateLimiter::new(
+                &json!({
+                    "token_limit": 100_000,
+                    "window_seconds": 60,
+                    "limit_by": "ip",
+                    "on_unmetered_response": policy,
+                    "expose_headers": true
+                }),
+                PluginHttpClient::default(),
+            )
+            .unwrap()
+        };
+
+        let plugin = limiter();
+        let mut ctx = post_ctx_with_body(&batch.to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+        let reserved = reserved_tokens(&ctx);
+        assert!(reserved >= 350, "{policy}: {reserved}");
+        assert_continue(
+            plugin
+                .on_response_body(
+                    &mut ctx,
+                    200,
+                    &mut json_headers(),
+                    &batch_accepted_response(),
+                )
+                .await,
+        );
+        assert_eq!(observed_usage(&plugin).await, reserved, "{policy}");
+
+        // A batch the provider refused costs nothing.
+        let plugin = limiter();
+        let mut ctx = post_ctx_with_body(&batch.to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+        assert_continue(
+            plugin
+                .on_response_body(&mut ctx, 400, &mut json_headers(), br#"{"type":"error"}"#)
+                .await,
+        );
+        assert_eq!(observed_usage(&plugin).await, 0, "{policy}");
+    }
+}
+
+/// Without a reservation there is nothing to keep, so the policy applies.
+#[tokio::test]
+async fn a_batch_without_an_estimate_follows_the_unmetered_policy() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 1000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "count_mode": "completion_tokens",
+            "on_unmetered_response": "reject"
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let batch = gemini_batch(&[json!({"contents": [{"parts": [{"text": "hi"}]}]})]);
+    let mut ctx = post_ctx_with_body(&batch.to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    assert_eq!(reserved_tokens(&ctx), 0);
+    assert_reject(
+        plugin
+            .on_response_body(
+                &mut ctx,
+                200,
+                &mut json_headers(),
+                br#"{"name":"batches/1"}"#,
+            )
+            .await,
+        Some(502),
+    );
+}
+
+#[tokio::test]
+async fn a_batch_is_charged_to_the_one_model_budget_of_its_requests() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "model_limits": {"o1": 1000}
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    for (models, budget_model) in [(["o1", "o1"], Some("o1")), (["cheap", "cheaper"], None)] {
+        let batch = anthropic_batch(&models.map(|model| chat_request(model, 10)));
+        let mut ctx = post_ctx_with_body(&batch.to_string());
+        assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+        assert_eq!(
+            scoped_meta(&ctx, "ai_ratelimit_budget_model").map(String::as_str),
+            budget_model
+        );
+    }
+
+    let mixed = anthropic_batch(&["o1", "cheap"].map(|model| chat_request(model, 10))).to_string();
+    let assert_refused = |result: PluginResult| match result {
+        PluginResult::Reject {
+            status_code, body, ..
+        } => {
+            assert_eq!(status_code, 400);
+            assert!(body.contains("one token budget"), "{body}");
+        }
+        other => panic!("a batch over several budgets must be refused, got {other:?}"),
+    };
+    let mut ctx = post_ctx_with_body(&mixed);
+    assert_refused(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+
+    // A later transform cannot introduce the mix either.
+    let mut ctx = post_ctx_with_body(&chat_request("cheap", 10).to_string());
+    assert_continue(plugin.before_proxy(&mut ctx, &mut json_headers()).await);
+    assert_refused(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &json_headers(), mixed.as_bytes())
+            .await,
+    );
+}
+
+/// A decoded body that is classified only in the final hook reserves nothing
+/// for an ordinary call, whose response is charged. A batch has no such charge.
+#[tokio::test]
+async fn a_batch_classified_in_the_final_hook_reserves_its_estimate() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "on_unmetered_response": "reject",
+            "expose_headers": true
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let mut ctx = create_test_context();
+    ctx.method = "POST".to_string();
+    ctx.metadata.insert(
+        "compression:request_encoding".to_string(),
+        "gzip".to_string(),
+    );
+    let mut headers = json_headers();
+    assert_continue(plugin.before_proxy(&mut ctx, &mut headers).await);
+
+    let batch = anthropic_batch(&[chat_request("one", 100), chat_request("two", 250)]);
+    assert_continue(
+        plugin
+            .on_final_request_body_with_context(&mut ctx, &headers, batch.to_string().as_bytes())
+            .await,
+    );
+    let reserved = reserved_tokens(&ctx);
+    assert!(reserved >= 350, "{reserved}");
+    assert_continue(
+        plugin
+            .on_response_body(
+                &mut ctx,
+                200,
+                &mut json_headers(),
+                &batch_accepted_response(),
+            )
+            .await,
+    );
+    assert_eq!(observed_usage(&plugin).await, reserved);
+}
+
+/// Gemini takes a bare object for a list of one.
+#[tokio::test]
+async fn gemini_lists_of_one_are_estimated_like_lists() {
+    let plugin = AiRateLimiter::new(
+        &json!({
+            "token_limit": 100_000,
+            "window_seconds": 60,
+            "limit_by": "ip",
+            "media_token_estimate": 1000
+        }),
+        PluginHttpClient::default(),
+    )
+    .unwrap();
+    let image = json!({"inline_data": {
+        "mime_type": "image/png",
+        "data": base64::engine::general_purpose::STANDARD.encode([7_u8; 9000])
+    }});
+    let list = json!({"contents": [{"role": "user", "parts": [image]}]});
+    let bare = json!({"contents": {"role": "user", "parts": image}});
+    let reserved = admitted_reservation(&plugin, &list).await;
+    assert!((1000..2000).contains(&reserved), "{reserved}");
+    assert_eq!(admitted_reservation(&plugin, &bare).await, reserved);
+
+    let embed = json!({"content": {"parts": {"text": "Summarize this text."}}});
+    assert!(admitted_reservation(&plugin, &embed).await > 0);
+}
+
 // ─── PR #6847 review round 1 (PR6847-SOL-1..5) ───────────────────────────
 
 /// A JSON chat document nested past `serde_json`'s depth limit.

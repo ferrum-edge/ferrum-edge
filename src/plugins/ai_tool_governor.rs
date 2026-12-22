@@ -132,6 +132,7 @@ use crate::fips::approved::Sha256;
 use crate::util::json_dup_keys;
 use crate::util::unknown_keys::reject_unknown_keys;
 
+use super::utils::ai_message_shapes::for_each_request_document;
 use super::utils::ai_providers::{detect_response_provider, detect_sse_provider};
 use super::utils::ai_usage_stream::is_aws_event_stream_content_type;
 use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
@@ -7859,17 +7860,27 @@ impl RequestToolDefinitionExtract {
 /// capabilities an operator wants in the `tools` policy map, and refusing them
 /// outright would reject legitimate traffic. Only an entry that yields no name
 /// under ANY of these rules is ungovernable.
+///
+/// A batch envelope (Anthropic Message Batches, Gemini `batchGenerateContent`)
+/// carries many complete requests, so the definitions of every entry are read.
 fn extract_request_tool_definitions(json: &Value) -> RequestToolDefinitionExtract {
     let mut extract = RequestToolDefinitionExtract {
         names: Vec::new(),
         ungovernable: false,
     };
-    collect_tool_definition_container(json.get("tools"), &mut extract);
+    for_each_request_document(json, &mut |request| {
+        collect_request_tool_definitions(request, &mut extract);
+    });
+    extract
+}
+
+fn collect_request_tool_definitions(json: &Value, extract: &mut RequestToolDefinitionExtract) {
+    collect_tool_definition_container(json.get("tools"), extract);
     // Bedrock Converse nests the same definitions under `toolConfig`.
     let bedrock = json
         .get("toolConfig")
         .and_then(|config| config.get("tools"));
-    collect_tool_definition_container(bedrock, &mut extract);
+    collect_tool_definition_container(bedrock, extract);
     match json.get("functions") {
         None | Some(Value::Null) => {}
         Some(Value::Array(functions)) => {
@@ -7881,7 +7892,6 @@ fn extract_request_tool_definitions(json: &Value) -> RequestToolDefinitionExtrac
         // disallowed definition.
         Some(_) => extract.ungovernable = true,
     }
-    extract
 }
 
 /// Walk one `tools[]`-shaped container, preserving the absent / empty /

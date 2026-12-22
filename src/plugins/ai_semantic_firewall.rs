@@ -18,6 +18,10 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 use url::{Host, Url};
 
+use super::utils::ai_message_shapes::{
+    ContextKind, ContextValue, for_each_gemini_content, is_context_block, is_request_batch,
+    one_or_many, request_batches, visit_cohere_tools, visit_context_block, visit_rag_document,
+};
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
@@ -93,8 +97,10 @@ pub(crate) const DEFAULT_REQUEST_JSON_PATHS: &[&str] = &[
     "$.content",
     // Google Vertex legacy `predict`.
     "$.instances[*].prompt",
-    // Anthropic Message Batches: each entry's `params` is a complete Messages
-    // request, re-scanned once with the configured paths (one level only).
+    // Batch envelopes: each entry holds a complete request (Anthropic Message
+    // Batches `requests[].params`, Gemini `batchGenerateContent`
+    // `batch.input_config.requests.requests[].request`), re-scanned once with
+    // the configured paths (one level only).
     "$.requests[*].params",
 ];
 
@@ -4155,14 +4161,15 @@ fn extract_request_segments(json: &Value, extraction: &ExtractionConfig) -> Vec<
     dedupe_segments(segments)
 }
 
-/// Anthropic Message Batches (`POST /v1/messages/batches`): every entry's
-/// `params` object is a complete Messages request, so the configured request
-/// paths are re-run over it with a `$.requests[i].params` prefix.
+/// Batch envelopes (Anthropic Message Batches, Gemini `batchGenerateContent`):
+/// every entry holds a complete provider request, so the configured request
+/// paths are re-run over it with a prefix naming the entry, such as
+/// `$.requests[i].params`.
 ///
-/// Bounded to ONE level — `$.requests[*].params` is skipped inside the nested
-/// pass, so a batch nested in a batch is not expanded again. Total work stays
-/// linear in the body size (already capped by `MAX_INSPECTION_BODY_BYTES`)
-/// times the fixed path count, the same order as the top-level pass.
+/// Bounded to ONE level: a batch nested in a batch entry is not expanded again.
+/// Total work stays linear in the body size (already capped by
+/// `MAX_INSPECTION_BODY_BYTES`) times the fixed path count, the same order as
+/// the top-level pass.
 fn extract_batch_request_params(
     json: &Value,
     extraction: &ExtractionConfig,
@@ -4173,25 +4180,21 @@ fn extract_batch_request_params(
     if !paths.iter().any(|path| path == BATCH_PATH) {
         return;
     }
-    let Some(requests) = json.get("requests").and_then(Value::as_array) else {
-        return;
-    };
-    for (index, entry) in requests.iter().enumerate() {
-        let Some(params) = entry.get("params").filter(|params| params.is_object()) else {
-            continue;
-        };
-        let prefix = format!("$.requests[{index}].params");
-        for path in paths {
-            if path == BATCH_PATH {
+    for batch in request_batches(json) {
+        for (index, request) in batch.requests().enumerate() {
+            let Some(request) = request else {
                 continue;
+            };
+            let prefix = batch.request_path(index);
+            for path in paths {
+                extract_known_path(
+                    request,
+                    Direction::Request,
+                    path,
+                    Some(prefix.as_str()),
+                    segments,
+                );
             }
-            extract_known_path(
-                params,
-                Direction::Request,
-                path,
-                Some(prefix.as_str()),
-                segments,
-            );
         }
     }
 }
@@ -7166,15 +7169,21 @@ fn extract_known_path(
             prefix,
             segments,
         ),
-        "$.tool_results[*].content" => extract_array_field(
-            json.get("tool_results"),
-            direction,
-            SegmentKind::ToolResult,
-            "content",
-            "$.tool_results",
-            prefix,
-            segments,
-        ),
+        "$.tool_results[*].content" => {
+            extract_array_field(
+                json.get("tool_results"),
+                direction,
+                SegmentKind::ToolResult,
+                "content",
+                "$.tool_results",
+                prefix,
+                segments,
+            );
+            // Cohere v1 `/chat`: the same array, with each call beside its
+            // `outputs`.
+            let base_path = prefixed_json_path(prefix, "$".to_string());
+            extract_cohere_tools(json, direction, None, &base_path, segments);
+        }
         // Anthropic Messages / Bedrock Converse top-level system prompt. A
         // string is taken as-is; an array of content blocks is read for each
         // block's `text` by `extract_text_value`.
@@ -7251,7 +7260,7 @@ fn extract_known_path(
             segments,
         ),
         // Handled by `extract_batch_request_params`, which needs the configured
-        // path list to re-scan each entry's `params`.
+        // path list to re-scan each entry's request.
         "$.requests[*].params" => {}
         "$.choices[*].message.content" => {
             if let Some(choices) = json.get("choices").and_then(Value::as_array) {
@@ -7625,32 +7634,69 @@ fn extract_known_path(
     }
 }
 
-/// Google Gemini / Vertex request turns: `contents[].parts[].text`, the
-/// provider's equivalent of `messages[].content`.
+/// Google Gemini / Vertex request turns: `contents[].parts[]`, the provider's
+/// equivalent of `messages[].content`, and the `content` of an embedding
+/// request or of each `batchEmbedContents` entry.
 fn extract_gemini_contents(
     json: &Value,
     direction: Direction,
     prefix: Option<&str>,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(contents) = json.get("contents").and_then(Value::as_array) else {
-        return;
-    };
-    for (content_index, content) in contents.iter().enumerate() {
+    for_each_gemini_content(json, &mut |content_path, content| {
         let role = content.get("role").and_then(Value::as_str);
         let kind = match role {
             Some("model") => SegmentKind::AssistantMessage,
             Some("user") => SegmentKind::UserPrompt,
             _ => SegmentKind::GenericText,
         };
-        extract_parts_text(
+        extract_gemini_prompt_parts(
             content.get("parts"),
             direction,
             kind,
             role,
-            &prefixed_json_path(prefix, format!("$.contents[{content_index}].parts")),
+            &prefixed_json_path(prefix, format!("${content_path}.parts")),
             segments,
         );
+    });
+}
+
+/// Push everything each request part hands the model: its `text`, the tool
+/// result or code it carries, and the `name` and `args` of a `functionCall` the
+/// client replays in its history. Both ProtoJSON spellings of the call are
+/// read, because either reaches the model.
+fn extract_gemini_prompt_parts(
+    parts: Option<&Value>,
+    direction: Direction,
+    kind: SegmentKind,
+    role: Option<&str>,
+    base_path: &str,
+    segments: &mut Vec<TextSegment>,
+) {
+    extract_parts_text(parts, direction, kind, role, base_path, segments);
+    for (part_index, part) in one_or_many(parts).iter().enumerate() {
+        if is_context_block(part) {
+            let part_path = format!("{base_path}[{part_index}]");
+            extract_context_block(part, direction, role, Some(&part_path), segments);
+        }
+        for key in ["functionCall", "function_call"] {
+            let Some(call) = part.get(key) else {
+                continue;
+            };
+            for (field, field_kind) in [
+                ("name", SegmentKind::ToolCall),
+                ("args", SegmentKind::ToolArguments),
+            ] {
+                extract_text_value(
+                    call.get(field),
+                    direction,
+                    field_kind,
+                    role.map(str::to_string),
+                    Some(format!("{base_path}[{part_index}].{key}.{field}")),
+                    segments,
+                );
+            }
+        }
     }
 }
 
@@ -7807,10 +7853,7 @@ fn extract_parts_text(
     base_path: &str,
     segments: &mut Vec<TextSegment>,
 ) {
-    let Some(parts) = parts.and_then(Value::as_array) else {
-        return;
-    };
-    for (part_index, part) in parts.iter().enumerate() {
+    for (part_index, part) in one_or_many(parts).iter().enumerate() {
         let Some(text) = part.get("text").and_then(Value::as_str) else {
             continue;
         };
@@ -7859,20 +7902,14 @@ fn extract_content_block_text(
                 text,
                 segments,
             );
-        } else if let Some(tool_result) = block.get("toolResult") {
-            extract_tool_result_content(
-                tool_result.get("content"),
+        } else if block.get("toolResult").is_some()
+            || block.get("type").and_then(Value::as_str) == Some("tool_result")
+        {
+            extract_context_block(
+                block,
                 direction,
-                role.map(str::to_string),
-                Some(format!("{}.toolResult.content", block_path())),
-                segments,
-            );
-        } else if block.get("type").and_then(Value::as_str) == Some("tool_result") {
-            extract_tool_result_content(
-                block.get("content"),
-                direction,
-                role.map(str::to_string),
-                Some(format!("{}.content", block_path())),
+                role,
+                Some(block_path().as_str()),
                 segments,
             );
         } else if let Some(guard_content) = block.get("guardContent") {
@@ -8275,62 +8312,20 @@ fn extract_array_prose_field(
     }
 }
 
-/// Cohere document-map member holding the citation identifier. It is
-/// bookkeeping for citation retrieval rather than prompt prose, so it is not
-/// inspected.
-const DOCUMENT_ID_MEMBER: &str = "id";
-
-/// Cohere document-map member naming the document members the provider keeps
-/// out of the model-visible rendering. Neither the control list nor the members
-/// it names reach the model, so neither is inspected.
-const DOCUMENT_EXCLUDES_MEMBER: &str = "_excludes";
-
-/// Parse a document's exclusion control once before visiting its members. This
-/// keeps processing linear when both collections are attacker-controlled.
-fn document_excluded_members(excludes: Option<&Value>) -> HashSet<&str> {
-    match excludes {
-        Some(Value::Array(items)) => items.iter().filter_map(Value::as_str).collect(),
-        // Tolerate the single-value spelling of the same control.
-        Some(Value::String(excluded)) => HashSet::from([excluded.as_str()]),
-        _ => HashSet::new(),
-    }
-}
-
-/// Whether a Cohere document-map member is bookkeeping the provider keeps out
-/// of what the model reads: the citation [`DOCUMENT_ID_MEMBER`], the
-/// [`DOCUMENT_EXCLUDES_MEMBER`] control itself, or a member that control names.
-fn document_member_is_hidden(member: &str, excluded_members: &HashSet<&str>) -> bool {
-    if member == DOCUMENT_ID_MEMBER || member == DOCUMENT_EXCLUDES_MEMBER {
-        return true;
-    }
-    excluded_members.contains(member)
-}
-
-/// Cohere v1 `documents[]` RAG entries, read MEMBER-WISE rather than through a
-/// single recognized `text` member.
+/// Cohere `documents[]` RAG entries, read MEMBER-WISE (see
+/// [`visit_rag_document`]) rather than through a single recognized `text`
+/// member: the provider serializes every eligible member into the prompt, so
+/// inspecting only `text` would leave `title`, `snippet`, `url`, and every
+/// operator-chosen key uninspected while the model still sees them. The members
+/// the provider keeps out of that rendering are skipped.
 ///
-/// A Cohere v1 document is an arbitrary string-to-string map and the provider
-/// serializes its eligible members into the prompt the model reads, so
-/// inspecting only `text` leaves `title`, `snippet`, `url`, and every
-/// operator-chosen key uninspected while the model still sees them — and
-/// yields nothing at all for a document with no recognized member, which then
-/// looked like an uninspectable body rather than a poisoned one. Mirrors the
-/// member-wise reading the sibling `ai_request_guard` counts and the
-/// `ai_prompt_shield` scan (issue #4792); [`DOCUMENT_ID_MEMBER`] and
-/// [`DOCUMENT_EXCLUDES_MEMBER`] (plus every member the latter names) are
-/// skipped because the provider keeps them out of the model-visible rendering.
-///
-/// Every value is read through [`extract_prose_value`], so an OBJECT member
-/// yields no segment: `documents` is an ordinary word in unrelated JSON, and
-/// stringifying an arbitrary business object into one segment would ship it to
-/// the embedding provider. A body whose only `documents` content is objects is
-/// then treated as uninspectable and routed through
-/// `fail_on_uninspectable_body`, which is the fail-closed direction. A `type`
-/// member is NOT a discriminator here: in a Cohere v1 document it is an
-/// ordinary model-visible key, so a document carrying one is still read
-/// member-wise (otherwise adding `"type"` would hide every other member).
-///
-/// Bounded like every other extractor here: one level per member, no recursion.
+/// A nested value (the Cohere v2 `data` map) is read only when the body is a
+/// chat request, one with `messages`. Elsewhere `documents` is an ordinary word
+/// in unrelated JSON, and stringifying an arbitrary business object into one
+/// segment would ship it to the embedding provider. There an OBJECT member
+/// yields no segment, and a body whose only `documents` content is objects is
+/// treated as uninspectable and routed through `fail_on_uninspectable_body`,
+/// which is the fail-closed direction.
 fn extract_cohere_documents(
     json: &Value,
     direction: Direction,
@@ -8340,34 +8335,49 @@ fn extract_cohere_documents(
     let Some(documents) = json.get("documents").and_then(Value::as_array) else {
         return;
     };
+    let is_chat_request = json.get("messages").is_some_and(Value::is_array);
     for (index, document) in documents.iter().enumerate() {
-        let document_path = || prefixed_json_path(prefix, format!("$.documents[{index}]"));
-        let Some(object) = document.as_object() else {
-            extract_prose_value(
-                Some(document),
-                direction,
-                SegmentKind::Document,
-                None,
-                Some(document_path()),
-                segments,
-            );
-            continue;
-        };
-        let excluded_members = document_excluded_members(object.get(DOCUMENT_EXCLUDES_MEMBER));
-        for (member, value) in object {
-            if document_member_is_hidden(member, &excluded_members) {
-                continue;
-            }
-            extract_prose_value(
+        let document_path = prefixed_json_path(prefix, format!("$.documents[{index}]"));
+        visit_rag_document(document, &mut |kind, member_path, value| match value {
+            ContextValue::Json(value) if !is_chat_request => extract_prose_value(
                 Some(value),
                 direction,
-                SegmentKind::Document,
+                context_segment_kind(kind),
                 None,
-                Some(format!("{}.{member}", document_path())),
+                Some(format!("{document_path}{member_path}")),
                 segments,
-            );
-        }
+            ),
+            value => push_segment(
+                direction,
+                context_segment_kind(kind),
+                None,
+                Some(format!("{document_path}{member_path}")),
+                &value.text(),
+                segments,
+            ),
+        });
     }
+}
+
+/// The tool exchange of a Cohere v1 body or `chat_history[]` turn (see
+/// [`visit_cohere_tools`]).
+fn extract_cohere_tools(
+    turn: &Value,
+    direction: Direction,
+    role: Option<&str>,
+    base_path: &str,
+    segments: &mut Vec<TextSegment>,
+) {
+    visit_cohere_tools(turn, &mut |kind, path, value| {
+        push_segment(
+            direction,
+            context_segment_kind(kind),
+            role.map(str::to_string),
+            Some(format!("{base_path}{path}")),
+            &value.text(),
+            segments,
+        );
+    });
 }
 
 /// Cohere v1 `/chat` history: `chat_history[].message`, attributed from the
@@ -8402,6 +8412,8 @@ fn extract_cohere_chat_history(
             )),
             segments,
         );
+        let turn_path = prefixed_json_path(prefix, format!("$.chat_history[{index}]"));
+        extract_cohere_tools(turn, direction, role, &turn_path, segments);
     }
 }
 
@@ -8430,47 +8442,42 @@ fn extract_assistants_thread_message(
     );
 }
 
-/// The text payload of a tool-result block — Anthropic
-/// `{"type": "tool_result", "content": …}` and Bedrock Converse
-/// `{"toolResult": {"content": [...]}}`.
+/// Push the document, search-result, and tool text of one content block, Gemini
+/// part, or Responses API input item (see [`visit_context_block`]). Returns
+/// whether `block` is one of those shapes.
 ///
-/// Attributed [`SegmentKind::ToolResult`] so the `indirect_prompt_injection`
-/// built-in (which applies to `RagContext`, `Document`, and `ToolResult`) fires
-/// on it: an Anthropic tool result rides inside a `role: "user"` message and
-/// would otherwise be scored as the user's own prompt.
+/// Each text is attributed by what it is, not by the message around it, so the
+/// `indirect_prompt_injection` built-in (which applies to `RagContext`,
+/// `Document`, and `ToolResult`) fires on it: an Anthropic tool result rides
+/// inside a `role: "user"` message and would otherwise be scored as the user's
+/// own prompt.
 ///
-/// Bounded to ONE level and never recursive: a string is taken as-is, and an
-/// array contributes each element's own string or `text` field, so a nested
-/// tool-result chain cannot drive unbounded work.
-fn extract_tool_result_content(
-    content: Option<&Value>,
+/// A tool's own JSON becomes ONE segment of its decoded text, so a large result
+/// costs one inspected segment rather than one per member.
+fn extract_context_block(
+    block: &Value,
     direction: Direction,
-    role: Option<String>,
-    json_path: Option<String>,
+    role: Option<&str>,
+    base_path: Option<&str>,
     segments: &mut Vec<TextSegment>,
-) {
-    let kind = SegmentKind::ToolResult;
-    match content {
-        Some(Value::String(text)) => {
-            push_segment(direction, kind, role, json_path, text, segments);
-        }
-        Some(Value::Array(items)) => {
-            for (index, item) in items.iter().enumerate() {
-                let child_path = json_path.as_ref().map(|path| format!("{path}[{index}]"));
-                match item {
-                    Value::String(text) => {
-                        push_segment(direction, kind, role.clone(), child_path, text, segments)
-                    }
-                    Value::Object(object) => {
-                        if let Some(text) = object.get("text").and_then(Value::as_str) {
-                            push_segment(direction, kind, role.clone(), child_path, text, segments);
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        _ => {}
+) -> bool {
+    visit_context_block(block, &mut |kind, path, value| {
+        push_segment(
+            direction,
+            context_segment_kind(kind),
+            role.map(str::to_string),
+            base_path.map(|base| format!("{base}{path}")),
+            &value.text(),
+            segments,
+        );
+    })
+}
+
+fn context_segment_kind(kind: ContextKind) -> SegmentKind {
+    match kind {
+        ContextKind::Document => SegmentKind::Document,
+        ContextKind::ToolResult => SegmentKind::ToolResult,
+        ContextKind::ToolArguments => SegmentKind::ToolArguments,
     }
 }
 
@@ -8562,6 +8569,36 @@ fn extract_text_value(
                             }
                             continue;
                         }
+                        if extract_context_block(
+                            item,
+                            direction,
+                            role.as_deref(),
+                            child_path.as_deref(),
+                            segments,
+                        ) {
+                            // The function name of a replayed Responses API
+                            // call, and a stray `text`, which must not hide the
+                            // block's own prose.
+                            let is_call =
+                                block_type.is_some_and(|block_type| block_type.ends_with("_call"));
+                            for (field, field_kind, read) in [
+                                ("name", SegmentKind::ToolCall, is_call),
+                                ("text", kind, true),
+                            ] {
+                                if !read {
+                                    continue;
+                                }
+                                extract_text_value(
+                                    object.get(field),
+                                    direction,
+                                    field_kind,
+                                    role.clone(),
+                                    child_path.as_ref().map(|path| format!("{path}.{field}")),
+                                    segments,
+                                );
+                            }
+                            continue;
+                        }
                         let direct_text = object.get("text").or_else(|| {
                             if block_type == Some("input_text") {
                                 object.get("content")
@@ -8576,28 +8613,6 @@ fn extract_text_value(
                                 kind,
                                 role.clone(),
                                 child_path,
-                                segments,
-                            );
-                        } else if block_type == Some("tool_result") {
-                            // Anthropic tool results ride inside a `role: "user"`
-                            // message, so without this override they are scored as
-                            // the user's own prompt and `indirect_prompt_injection`
-                            // (ToolResult/RagContext/Document) never fires on them.
-                            extract_tool_result_content(
-                                object.get("content"),
-                                direction,
-                                role.clone(),
-                                child_path.map(|path| format!("{path}.content")),
-                                segments,
-                            );
-                        } else if let Some(tool_result) = object.get("toolResult") {
-                            // Bedrock Converse tool result: a distinct block key
-                            // rather than a `type` discriminator.
-                            extract_tool_result_content(
-                                tool_result.get("content"),
-                                direction,
-                                role.clone(),
-                                child_path.map(|path| format!("{path}.toolResult.content")),
                                 segments,
                             );
                         } else if let Some(guard_content) = object.get("guardContent") {
@@ -9292,14 +9307,10 @@ fn looks_like_governed_request_json(json: &Value) -> bool {
     if MARKERS.iter().any(|key| object.contains_key(*key)) {
         return true;
     }
-    // Anthropic Message Batches. Shape-qualified rather than a bare `requests`
-    // key: an entry carrying `params` is the batch envelope, while a plain
+    // Batch envelopes. Shape-qualified rather than a bare `requests` key: an
+    // entry carrying a request object makes the batch, while a plain
     // `{"requests": [...]}` list in unrelated JSON is not an AI body.
-    let Some(entries) = object.get("requests").and_then(Value::as_array) else {
-        return false;
-    };
-    let is_batch_entry = |entry: &Value| entry.get("params").is_some_and(Value::is_object);
-    entries.iter().any(is_batch_entry)
+    is_request_batch(json)
 }
 
 /// Response-direction counterpart to [`looks_like_governed_request_json`].

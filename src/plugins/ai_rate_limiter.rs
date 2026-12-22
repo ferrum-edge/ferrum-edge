@@ -43,6 +43,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 use tracing::{debug, warn};
 
+use super::utils::ai_message_shapes::{
+    RequestBatch, for_each_request_document, is_request_batch, one_or_many, request_batches,
+};
 use super::utils::ai_providers::{
     AiProvider, IntegerControl, detect_response_provider, extract_response_usage,
     parse_ai_provider, parse_integer_control,
@@ -95,6 +98,9 @@ fn mark_limiter_refusal(ctx: &mut RequestContext, rejection: PluginResult) -> Pl
 
 const CAPACITY_REJECT_BODY: &str = r#"{"error":"AI token rate limit exceeded","details":"Rate-limit state capacity exceeded (max 100000 keys)"}"#;
 const UNKNOWN_MODEL_REJECT_BODY: &str = r#"{"error":"AI request model unavailable","details":"model_limits requires an uncompressed, parseable request body so the requested model's token budget can be enforced"}"#;
+const MIXED_MODEL_BATCH_REJECT_BODY: &str = r#"{"error":"AI batch spans several model budgets","details":"model_limits requires every request of a batch to use models of one token budget; send one batch per budget"}"#;
+/// Value of the [`meta::AI_REQUEST`] marker for a batch envelope.
+const AI_REQUEST_BATCH_MARKER: &str = "batch";
 
 /// Base names of every per-request reservation-lifecycle metadata entry this
 /// plugin owns. Each is turned into an INSTANCE-SCOPED `ctx.metadata` key by
@@ -162,6 +168,7 @@ mod meta {
     /// This instance classified the request as an AI call. Gate for the
     /// `on_unmetered_response` policy AND for response-body/stream inspection:
     /// a non-AI response is never buffered, inspected, charged, or rejected.
+    /// The value is [`super::AI_REQUEST_BATCH_MARKER`] for a batch envelope.
     pub const AI_REQUEST: &str = "ai_ratelimit_request";
     /// Marks an AI candidate whose body could not be inspected, so no safe
     /// pre-request estimate exists: a still-compressed JSON request, a body
@@ -908,6 +915,17 @@ impl AiRateLimiter {
         }
     }
 
+    /// Refusal for a batch whose requests belong to different `model_limits`
+    /// budgets. One reservation is charged to one window, so admitting it would
+    /// charge some of its requests to the wrong budget.
+    fn reject_mixed_model_batch(&self) -> PluginResult {
+        PluginResult::Reject {
+            status_code: 400,
+            body: MIXED_MODEL_BATCH_REJECT_BODY.to_string(),
+            headers: HashMap::new(),
+        }
+    }
+
     fn check_budget_op(&self, limit: u64) -> AiRateLimitOp {
         if limit == self.token_limit {
             AiRateLimitOp::CheckBudget
@@ -1395,6 +1413,22 @@ impl AiRateLimiter {
         ctx.metadata.contains_key(&self.keys.ai_request)
     }
 
+    fn mark_ai_request(&self, ctx: &mut RequestContext, batch: bool) {
+        let marker = if batch {
+            AI_REQUEST_BATCH_MARKER
+        } else {
+            "true"
+        };
+        ctx.metadata
+            .insert(self.keys.ai_request.clone(), marker.to_string());
+    }
+
+    fn request_was_batch(&self, ctx: &RequestContext) -> bool {
+        ctx.metadata
+            .get(&self.keys.ai_request)
+            .is_some_and(|marker| marker == AI_REQUEST_BATCH_MARKER)
+    }
+
     fn request_was_compressed_ai_candidate(&self, ctx: &RequestContext) -> bool {
         ctx.metadata.contains_key(&self.keys.compressed_ai_request)
     }
@@ -1561,9 +1595,13 @@ impl AiRateLimiter {
         if !json_looks_like_ai_request(json, self.cohere_native_request(ctx)) {
             return RequestClass::NonAi;
         }
+        let Ok(budget_model) = self.matched_budget_model(json) else {
+            return RequestClass::MixedModelBatch;
+        };
         RequestClass::Ai {
             estimate: self.estimate_request_tokens_from_json(json),
-            budget_model: self.matched_budget_model(json),
+            budget_model,
+            batch: is_request_batch(json),
         }
     }
 
@@ -1578,17 +1616,49 @@ impl AiRateLimiter {
     }
 
     /// The request's `model` when a `model_limits` entry names it exactly.
-    fn matched_budget_model(&self, json: &Value) -> Option<String> {
+    ///
+    /// A batch is charged to one window, so the requests in it must all resolve
+    /// to the same budget: one listed model, or none.
+    fn matched_budget_model(&self, json: &Value) -> Result<Option<String>, MixedModelBatch> {
         if self.model_limits.is_empty() {
-            return None;
+            return Ok(None);
         }
-        json.get("model")
-            .and_then(Value::as_str)
-            .filter(|model| self.model_limits.contains_key(*model))
-            .map(str::to_string)
+        let mut models = request_batches(json)
+            .flat_map(RequestBatch::requests)
+            .flatten()
+            .map(|request| self.listed_model(request));
+        let Some(budget_model) = models.next() else {
+            return Ok(self.listed_model(json).map(str::to_string));
+        };
+        // A `model` beside the batch must agree with the requests in it.
+        let envelope_model = json.get("model").map(|_| self.listed_model(json));
+        if models
+            .chain(envelope_model)
+            .any(|model| model != budget_model)
+        {
+            return Err(MixedModelBatch);
+        }
+        Ok(budget_model.map(str::to_string))
     }
 
+    fn listed_model<'a>(&self, request: &'a Value) -> Option<&'a str> {
+        request
+            .get("model")
+            .and_then(Value::as_str)
+            .filter(|model| self.model_limits.contains_key(*model))
+    }
+
+    /// Pre-dispatch estimate of a request body: one request, or the sum over
+    /// every request of a batch.
     fn estimate_request_tokens_from_json(&self, json: &Value) -> u64 {
+        let mut estimate = 0_u64;
+        for_each_request_document(json, &mut |request| {
+            estimate = estimate.saturating_add(self.estimate_request_document_tokens(request));
+        });
+        estimate
+    }
+
+    fn estimate_request_document_tokens(&self, json: &Value) -> u64 {
         let mut prompt_tokens = estimate_prompt_tokens(json);
         if self.media_token_estimate > 0 {
             prompt_tokens = prompt_tokens
@@ -1627,8 +1697,11 @@ impl AiRateLimiter {
     /// is attributed to its own budget window, an estimate that exceeds that
     /// window's ceiling is refused with the non-retryable `400`, and only then
     /// is the window checked. A body that turns out not to be an AI call never
-    /// consults the budget, as in `before_proxy`. Nothing is reserved. A plaintext that still cannot be read is refused, since no
-    /// model budget can be established for it (`PR6847-SOL-2`).
+    /// consults the budget, as in `before_proxy`. Nothing is reserved, except
+    /// for a batch: no response ever reports its usage, so its estimate is the
+    /// only charge it can have. A plaintext that still cannot be read is
+    /// refused, since no model budget can be established for it
+    /// (`PR6847-SOL-2`).
     async fn classify_deferred_final_body(
         &self,
         ctx: &mut RequestContext,
@@ -1661,15 +1734,17 @@ impl AiRateLimiter {
         } else {
             RequestClass::Uninspectable
         };
-        let (matched_model, estimate) = match class {
+        let (matched_model, estimate, batch) = match class {
             RequestClass::Ai {
                 budget_model,
                 estimate,
-            } => (Some(budget_model), estimate),
+                batch,
+            } => (Some(budget_model), estimate, batch),
+            RequestClass::MixedModelBatch => return self.reject_mixed_model_batch(),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
             }
-            RequestClass::Uninspectable => (None, 0),
+            RequestClass::Uninspectable => (None, 0, false),
             // Not an AI call after all: like out-of-scope traffic in
             // `before_proxy`, it never consults the token budget
             // (`ai_rate_limiter-MUSE-4`).
@@ -1689,8 +1764,8 @@ impl AiRateLimiter {
                 }
             }
         }
-        // The decoded body's estimate is first visible here. Nothing is
-        // reserved for it (see above), but an estimate larger than the final
+        // The decoded body's estimate is first visible here. Only a batch
+        // reserves it (see above), but an estimate larger than the final
         // effective ceiling can never be admitted, so it gets the same
         // non-retryable `400` as an uncompressed call, before any budget is
         // consulted (issue #7568). `before_proxy` consulted none for this
@@ -1700,14 +1775,17 @@ impl AiRateLimiter {
             return mark_limiter_refusal(ctx, rejection);
         }
         let key = self.budget_key(ctx);
-        match self.admit(key, limit, 0).await {
-            Ok(outcome) => self.store_metadata(ctx, &outcome),
+        let reserved_tokens = if batch { estimate } else { 0 };
+        let outcome = match self.admit(key, limit, reserved_tokens).await {
+            Ok(outcome) => outcome,
             Err(rejection) => return mark_limiter_refusal(ctx, rejection),
+        };
+        self.mark_ai_request(ctx, batch);
+        if !batch {
+            ctx.metadata
+                .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
         }
-        ctx.metadata
-            .insert(self.keys.ai_request.clone(), "true".to_string());
-        ctx.metadata
-            .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
+        self.record_admission(ctx, &outcome, reserved_tokens);
         PluginResult::Continue
     }
 
@@ -1756,16 +1834,18 @@ impl AiRateLimiter {
         let content_type = headers.get("content-type").map(String::as_str);
         let json_label = !content_type.is_some_and(is_framed_grpc_content_type)
             && content_type.is_some_and(is_json_content_type);
-        let (estimate, budget_model, uninspectable) =
+        let (estimate, budget_model, batch, uninspectable) =
             match self.classify_body_bytes(ctx, body, json_label) {
                 RequestClass::Ai {
                     estimate,
                     budget_model,
-                } => (estimate, budget_model, false),
+                    batch,
+                } => (estimate, budget_model, batch, false),
+                RequestClass::MixedModelBatch => return self.reject_mixed_model_batch(),
                 RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                     return self.reject_unknown_model(false);
                 }
-                RequestClass::Uninspectable => (0, None, true),
+                RequestClass::Uninspectable => (0, None, false, true),
                 RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
             };
         if let Some(model) = budget_model {
@@ -1777,8 +1857,7 @@ impl AiRateLimiter {
             Ok(outcome) => outcome,
             Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
-        ctx.metadata
-            .insert(self.keys.ai_request.clone(), "true".to_string());
+        self.mark_ai_request(ctx, batch);
         if uninspectable {
             ctx.metadata
                 .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
@@ -1812,7 +1891,9 @@ impl AiRateLimiter {
         if !json_looks_like_ai_request(&json, self.cohere_native_request(ctx)) {
             return PluginResult::Continue;
         }
-        let final_model = self.matched_budget_model(&json);
+        let Ok(final_model) = self.matched_budget_model(&json) else {
+            return self.reject_mixed_model_batch();
+        };
         if final_model.as_deref() == self.budget_model(ctx) {
             return PluginResult::Continue;
         }
@@ -2013,7 +2094,17 @@ impl AiRateLimiter {
             return PluginResult::Continue;
         }
 
-        match self.on_unmetered_response {
+        // The answer to a batch creation never carries usage: the provider has
+        // only accepted the batch, and runs and bills it later. The reservation
+        // is the only charge it can have, so it is kept under every setting:
+        // `warn` would make each batch free, and `reject` would hide a batch
+        // that still runs.
+        let action = if reserved_tokens > 0 && self.request_was_batch(ctx) {
+            OnUnmeteredResponse::ChargeEstimate
+        } else {
+            self.on_unmetered_response
+        };
+        match action {
             OnUnmeteredResponse::ChargeEstimate => {
                 ctx.metadata.insert(
                     self.keys.unmetered_action.clone(),
@@ -2443,7 +2534,8 @@ const VERTEX_PREDICT_INSTANCE_FIELDS: &[&str] = &["prompt", "messages", "content
 /// Embedding and predict surfaces of supported providers are recognized by
 /// their own shapes (`ai_rate_limiter-MUSE-5`): Gemini `embedContent`'s
 /// `content.parts`, Gemini `batchEmbedContents`' `requests[].content.parts`,
-/// and Vertex `predict`'s `instances[]` model-input fields.
+/// and Vertex `predict`'s `instances[]` model-input fields. So is a batch
+/// envelope of complete requests (see [`is_request_batch`]).
 /// A JSON object matching none of these is treated as non-AI traffic and left
 /// out of the token-budget / unmetered-response path.
 fn json_looks_like_ai_request(json: &Value, cohere_native: bool) -> bool {
@@ -2466,7 +2558,7 @@ fn json_looks_like_ai_request(json: &Value, cohere_native: bool) -> bool {
     {
         return true;
     }
-    if is_gemini_content(obj.get("content")) {
+    if is_gemini_content(obj.get("content")) || is_request_batch(json) {
         return true;
     }
     if obj
@@ -2493,11 +2585,12 @@ fn json_looks_like_ai_request(json: &Value, cohere_native: bool) -> bool {
         })
 }
 
-/// A Gemini `Content` object: `{"parts": [...]}`.
+/// A Gemini `Content` object: `{"parts": [...]}`, or a bare part object for a
+/// list of one.
 fn is_gemini_content(value: Option<&Value>) -> bool {
     value
         .and_then(|content| content.get("parts"))
-        .is_some_and(Value::is_array)
+        .is_some_and(|parts| parts.is_array() || parts.is_object())
 }
 
 /// Whether `path` is Cohere's v1 chat endpoint (`.../v1/chat`).
@@ -2616,14 +2709,21 @@ fn budget_overrides_fingerprint(overrides: &HashMap<String, u64>) -> String {
     encoded
 }
 
+/// The requests of a batch belong to different `model_limits` budgets.
+struct MixedModelBatch;
+
 /// How one instance classified a request for its token budget.
 enum RequestClass {
     /// A parsed LLM request: its pre-dispatch estimate and, when a
     /// `model_limits` entry names its model, the model whose budget it charges.
+    /// `batch` marks an envelope of many requests.
     Ai {
         estimate: u64,
         budget_model: Option<String>,
+        batch: bool,
     },
+    /// A batch whose requests belong to different `model_limits` budgets.
+    MixedModelBatch,
     /// A request that may be an AI call but cannot be inspected (still
     /// compressed, unparseable, or non-UTF-8 JSON). Budget-checked with no
     /// estimate and subject to the fail-closed unmetered handling.
@@ -2714,15 +2814,12 @@ fn count_media_parts(json: &Value) -> u64 {
         ("input", ContentFamily::ResponsesInput),
         ("contents", ContentFamily::GeminiContents),
     ] {
-        let Some(messages) = root.get(field).and_then(Value::as_array) else {
-            continue;
-        };
-        for message in messages.iter().filter_map(Value::as_object) {
+        for message in one_or_many(root.get(field)) {
             for container in ["content", "parts"] {
-                let Some(parts) = message.get(container).and_then(Value::as_array) else {
-                    continue;
-                };
-                for part in parts.iter().filter_map(Value::as_object) {
+                for part in one_or_many(message.get(container))
+                    .iter()
+                    .filter_map(Value::as_object)
+                {
                     if is_media_content_part(family, part) {
                         count = count.saturating_add(1);
                     }
@@ -3171,9 +3268,16 @@ fn prompt_json_character_count(value: &Value, ctx: PromptWalkCtx) -> u64 {
         }
         Value::Object(values) => match ctx.location {
             PromptLocation::ContentPart { family } => count_content_part_object(family, values),
+            // Gemini accepts a bare object where the schema has a list of one.
+            PromptLocation::ContentArray {
+                family: family @ ContentFamily::GeminiContents,
+            } => count_content_part_object(family, values),
             _ => {
                 let member_ctx = match ctx.location {
                     PromptLocation::Root => PromptWalkCtx::at(PromptLocation::RootObject),
+                    PromptLocation::ProviderMessages {
+                        family: family @ ContentFamily::GeminiContents,
+                    } => PromptWalkCtx::at(PromptLocation::MessageObject { family }),
                     other => PromptWalkCtx::at(other),
                 };
                 values.iter().fold(0_u64, |acc, (key, value)| {
@@ -3632,12 +3736,16 @@ impl Plugin for AiRateLimiter {
         if !self.model_limits.is_empty() && matches!(class, RequestClass::Uninspectable) {
             return self.reject_unknown_model(still_compressed);
         }
-        let budget_model = match &class {
-            RequestClass::Ai { budget_model, .. } => budget_model.clone(),
-            RequestClass::Uninspectable | RequestClass::Deferred | RequestClass::NonAi => None,
-        };
-        if let Some(model) = budget_model {
-            ctx.metadata.insert(self.keys.budget_model.clone(), model);
+        if matches!(class, RequestClass::MixedModelBatch) {
+            return self.reject_mixed_model_batch();
+        }
+        if let RequestClass::Ai {
+            budget_model: Some(model),
+            ..
+        } = &class
+        {
+            ctx.metadata
+                .insert(self.keys.budget_model.clone(), model.clone());
         }
         // The deferred decode fallback has no estimate and no model yet, so
         // any budget answer here could only come from the wrong window or
@@ -3674,16 +3782,14 @@ impl Plugin for AiRateLimiter {
         //   - Estimated AI: mark from the parsed body.
         match class {
             // Returned above, before any budget access.
-            RequestClass::Deferred => {}
+            RequestClass::Deferred | RequestClass::MixedModelBatch | RequestClass::NonAi => {}
             RequestClass::Uninspectable => {
-                ctx.metadata
-                    .insert(self.keys.ai_request.clone(), "true".to_string());
+                self.mark_ai_request(ctx, false);
                 ctx.metadata
                     .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
             }
-            RequestClass::Ai { .. } => {
-                ctx.metadata
-                    .insert(self.keys.ai_request.clone(), "true".to_string());
+            RequestClass::Ai { batch, .. } => {
+                self.mark_ai_request(ctx, batch);
                 // With model budgets, the final request-body hook must be able
                 // to tell whether a transform changed the body (and so,
                 // possibly, the model) after this admission (`PR6847-SOL-3`).
@@ -3691,7 +3797,6 @@ impl Plugin for AiRateLimiter {
                     self.record_classified_body_digest(ctx);
                 }
             }
-            RequestClass::NonAi => {}
         }
 
         self.record_admission(ctx, &outcome, reserved_tokens);

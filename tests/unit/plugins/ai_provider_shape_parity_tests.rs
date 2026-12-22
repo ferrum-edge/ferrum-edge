@@ -24,7 +24,10 @@
 //! legacy `instances[].prompt` — closed after them. Issue #5431 closed the last
 //! pair the other way round: `ai_request_guard` learned Converse
 //! `toolUse.input` and member-wise Cohere `documents[]` first, and its two
-//! siblings followed.
+//! siblings followed. Attached documents, search results, structured tool
+//! results, replayed tool items, and batch envelopes are now described once in
+//! `plugins::utils::ai_message_shapes`, which all three read; their rows are in
+//! [`context_shapes`].
 //!
 //! Out of scope here: `ai_tool_governor` (governs tool-call and tool-definition
 //! shapes, not prompt text — its provider parity is covered by its own tests
@@ -73,8 +76,372 @@ struct ProviderShape {
     request_guard: Coverage,
 }
 
-fn provider_shapes() -> Vec<ProviderShape> {
+/// A shape every plugin reads.
+fn read_by_all(name: &'static str, body: Value) -> ProviderShape {
+    ProviderShape {
+        name,
+        body,
+        semantic_firewall: Coverage::Extracts,
+        prompt_shield: Coverage::Extracts,
+        request_guard: Coverage::Extracts,
+    }
+}
+
+fn user_block(block: Value) -> Value {
+    json!({"messages": [{"role": "user", "content": [block]}]})
+}
+
+fn responses_item(item: Value) -> Value {
+    json!({"input": [item]})
+}
+
+/// Shapes whose text sits below a message's own prose: attached documents,
+/// search results, tool results, tool history, and batch envelopes.
+///
+/// Every string beside [`MARKER`] is short enough to stay under
+/// [`PROMPT_CHARACTER_CAP`] (see `context_shapes_pass_without_the_marker`).
+fn context_shapes() -> Vec<ProviderShape> {
+    let text_source = json!({"type": "text", "media_type": "text/plain", "data": MARKER});
     vec![
+        // A block's own `text` does not hide what it carries beside it.
+        read_by_all(
+            "bedrock toolResult beside a text",
+            user_block(json!({
+                "text": "see below",
+                "toolResult": {"toolUseId": "tooluse_1", "content": [{"text": MARKER}]}
+            })),
+        ),
+        read_by_all(
+            "gemini functionResponse beside a text",
+            json!({"contents": [{"role": "user", "parts": [{
+                "text": "see below",
+                "functionResponse": {"name": "lookup", "response": {"result": MARKER}}
+            }]}]}),
+        ),
+        // Anthropic documents.
+        read_by_all(
+            "anthropic document block, text source",
+            user_block(json!({"type": "document", "source": text_source})),
+        ),
+        read_by_all(
+            "anthropic document block, content source",
+            user_block(json!({
+                "type": "document",
+                "source": {"type": "content", "content": [{"type": "text", "text": MARKER}]}
+            })),
+        ),
+        read_by_all(
+            "anthropic document block, title beside a url source",
+            user_block(json!({
+                "type": "document",
+                "title": MARKER,
+                "source": {"type": "url", "url": "https://example.com/report.pdf"}
+            })),
+        ),
+        read_by_all(
+            "anthropic document block, context beside a file source",
+            user_block(json!({
+                "type": "document",
+                "context": MARKER,
+                "source": {"type": "file", "file_id": "file_011CNha8iCJcU1wXNR6q4V8w"}
+            })),
+        ),
+        // Anthropic search results and tool results.
+        read_by_all(
+            "anthropic search_result block",
+            user_block(json!({
+                "type": "search_result",
+                "source": "kb",
+                "title": "faq",
+                "content": [{"type": "text", "text": MARKER}]
+            })),
+        ),
+        read_by_all(
+            "anthropic tool_result with a document",
+            user_block(json!({
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [{"type": "document", "source": text_source}]
+            })),
+        ),
+        read_by_all(
+            "anthropic tool_result with a search_result",
+            user_block(json!({
+                "type": "tool_result",
+                "tool_use_id": "toolu_1",
+                "content": [{
+                    "type": "search_result",
+                    "source": "kb",
+                    "title": "faq",
+                    "content": [{"type": "text", "text": MARKER}]
+                }]
+            })),
+        ),
+        read_by_all(
+            "anthropic mcp_tool_result block",
+            user_block(json!({
+                "type": "mcp_tool_result",
+                "tool_use_id": "mcptoolu_1",
+                "is_error": false,
+                "content": [{"type": "text", "text": MARKER}]
+            })),
+        ),
+        read_by_all(
+            "anthropic web_fetch_tool_result block",
+            user_block(json!({
+                "type": "web_fetch_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "web_fetch_result",
+                    "url": "kb",
+                    "content": {"type": "document", "source": text_source}
+                }
+            })),
+        ),
+        read_by_all(
+            "anthropic code_execution_tool_result block",
+            user_block(json!({
+                "type": "code_execution_tool_result",
+                "tool_use_id": "srvtoolu_1",
+                "content": {
+                    "type": "code_execution_result",
+                    "stdout": MARKER,
+                    "stderr": "",
+                    "return_code": 0,
+                    "content": []
+                }
+            })),
+        ),
+        // Bedrock Converse.
+        read_by_all(
+            "bedrock converse document, text source",
+            user_block(json!({
+                "document": {"format": "txt", "name": "notes", "source": {"text": MARKER}}
+            })),
+        ),
+        read_by_all(
+            "bedrock converse document, content source",
+            user_block(json!({
+                "document": {"name": "notes", "source": {"content": [{"text": MARKER}]}}
+            })),
+        ),
+        read_by_all(
+            "bedrock converse searchResult",
+            user_block(json!({
+                "searchResult": {"source": "kb", "title": "faq", "content": [{"text": MARKER}]}
+            })),
+        ),
+        read_by_all(
+            "bedrock converse toolResult with json",
+            user_block(json!({
+                "toolResult": {
+                    "toolUseId": "tooluse_1",
+                    "content": [{"json": {"rows": [{"note": MARKER}]}}]
+                }
+            })),
+        ),
+        read_by_all(
+            "bedrock converse toolResult with a document",
+            user_block(json!({
+                "toolResult": {
+                    "toolUseId": "tooluse_1",
+                    "content": [{"document": {"name": "notes", "source": {"text": MARKER}}}]
+                }
+            })),
+        ),
+        // Cohere v2.
+        read_by_all(
+            "cohere v2 documents[].data",
+            json!({
+                "messages": [{"role": "user", "content": "hi"}],
+                "documents": [{"id": "doc-1", "data": {"snippet": MARKER}}]
+            }),
+        ),
+        read_by_all(
+            "cohere v2 tool message with a document",
+            json!({"messages": [{
+                "role": "tool",
+                "tool_call_id": "call_1",
+                "content": [{"type": "document", "document": {"id": "1", "data": {"note": MARKER}}}]
+            }]}),
+        ),
+        // Cohere v1.
+        read_by_all(
+            "cohere v1 tool_results[].outputs",
+            json!({
+                "message": "hi",
+                "tool_results": [{
+                    "call": {"name": "lookup", "parameters": {}},
+                    "outputs": [{"note": MARKER}]
+                }]
+            }),
+        ),
+        read_by_all(
+            "cohere v1 chat_history[].tool_results[].outputs",
+            json!({
+                "message": "hi",
+                "chat_history": [{
+                    "role": "TOOL",
+                    "tool_results": [{
+                        "call": {"name": "lookup", "parameters": {}},
+                        "outputs": [{"note": MARKER}]
+                    }]
+                }]
+            }),
+        ),
+        read_by_all(
+            "cohere v1 chat_history[].tool_calls[].parameters",
+            json!({
+                "message": "hi",
+                "chat_history": [{
+                    "role": "CHATBOT",
+                    "message": "ok",
+                    "tool_calls": [{"name": "lookup", "parameters": {"query": MARKER}}]
+                }]
+            }),
+        ),
+        // Gemini.
+        read_by_all(
+            "gemini functionResponse.response",
+            json!({"contents": [{"role": "user", "parts": [{
+                "functionResponse": {"name": "lookup", "response": {"rows": [{"note": MARKER}]}}
+            }]}]}),
+        ),
+        read_by_all(
+            "gemini function_response.response",
+            json!({"contents": [{"role": "user", "parts": [{
+                "function_response": {"name": "lookup", "response": {"note": MARKER}}
+            }]}]}),
+        ),
+        read_by_all(
+            "gemini functionCall.args",
+            json!({"contents": [{"role": "model", "parts": [{
+                "functionCall": {"name": "lookup", "args": {"query": MARKER}}
+            }]}]}),
+        ),
+        read_by_all(
+            "gemini codeExecutionResult.output",
+            json!({"contents": [{"role": "model", "parts": [{
+                "codeExecutionResult": {"outcome": "OUTCOME_OK", "output": MARKER}
+            }]}]}),
+        ),
+        read_by_all(
+            "gemini executableCode.code",
+            json!({"contents": [{"role": "model", "parts": [{
+                "executableCode": {"language": "PYTHON", "code": MARKER}
+            }]}]}),
+        ),
+        read_by_all(
+            "gemini contents and parts as bare objects",
+            json!({"contents": {"parts": {"text": MARKER}}}),
+        ),
+        read_by_all(
+            "gemini system_instruction.parts as a bare object",
+            json!({
+                "system_instruction": {"parts": {"text": MARKER}},
+                "contents": {"parts": {"text": "hi"}}
+            }),
+        ),
+        read_by_all(
+            "gemini embedContent",
+            json!({"content": {"parts": [{"text": MARKER}]}}),
+        ),
+        read_by_all(
+            "gemini batchEmbedContents",
+            json!({"requests": [
+                {"model": "m", "content": {"parts": [{"text": "hi"}]}},
+                {"model": "m", "content": {"parts": [{"text": MARKER}]}}
+            ]}),
+        ),
+        // OpenAI Responses tool items.
+        read_by_all(
+            "responses function_call arguments",
+            responses_item(json!({
+                "type": "function_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "arguments": json!({"query": MARKER}).to_string()
+            })),
+        ),
+        read_by_all(
+            "responses function_call_output",
+            responses_item(json!({
+                "type": "function_call_output",
+                "call_id": "call_1",
+                "output": MARKER
+            })),
+        ),
+        read_by_all(
+            "responses custom_tool_call input",
+            responses_item(json!({
+                "type": "custom_tool_call",
+                "call_id": "call_1",
+                "name": "lookup",
+                "input": MARKER
+            })),
+        ),
+        read_by_all(
+            "responses mcp_call output",
+            responses_item(json!({
+                "type": "mcp_call",
+                "id": "mcp_1",
+                "server_label": "kb",
+                "name": "lookup",
+                "arguments": "{}",
+                "output": MARKER
+            })),
+        ),
+        read_by_all(
+            "responses shell_call_output",
+            responses_item(json!({
+                "type": "shell_call_output",
+                "call_id": "call_1",
+                "output": [{
+                    "stdout": MARKER,
+                    "stderr": "",
+                    "outcome": {"type": "exit", "exit_code": 0}
+                }]
+            })),
+        ),
+        // Batch envelopes: the marker is only in the second request.
+        read_by_all(
+            "anthropic message batch requests[].params",
+            json!({"requests": [
+                {"custom_id": "a", "params": {
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": "hi"}]
+                }},
+                {"custom_id": "b", "params": {
+                    "max_tokens": 16,
+                    "messages": [{"role": "user", "content": MARKER}]
+                }}
+            ]}),
+        ),
+        read_by_all(
+            "gemini batchGenerateContent inline requests",
+            json!({"batch": {
+                "display_name": "nightly",
+                "input_config": {"requests": {"requests": [
+                    {"request": {"contents": [{"parts": [{"text": "hi"}]}]}},
+                    {"request": {"contents": [{"parts": [{"text": MARKER}]}]}}
+                ]}}
+            }}),
+        ),
+        read_by_all(
+            "gemini batchGenerateContent inline requests, camelCase",
+            json!({"batch": {
+                "displayName": "nightly",
+                "inputConfig": {"requests": {"requests": [
+                    {"request": {"contents": [{"parts": [{"text": "hi"}]}]}},
+                    {"request": {"contents": [{"parts": [{"text": MARKER}]}]}}
+                ]}}
+            }}),
+        ),
+    ]
+}
+
+fn provider_shapes() -> Vec<ProviderShape> {
+    let mut shapes = vec![
         ProviderShape {
             name: "gemini contents[].parts[].text",
             body: json!({
@@ -255,7 +622,9 @@ fn provider_shapes() -> Vec<ProviderShape> {
             prompt_shield: Coverage::Extracts,
             request_guard: Coverage::Extracts,
         },
-    ]
+    ];
+    shapes.extend(context_shapes());
+    shapes
 }
 
 fn post_ctx(body: &Value) -> ferrum_edge::plugins::RequestContext {
@@ -367,6 +736,56 @@ async fn every_enforcing_request_plugin_matches_its_recorded_provider_shape_cove
     }
 }
 
+/// The shield must rewrite what it detects: a value it reports but forwards is
+/// worse than one it never saw.
+#[tokio::test]
+async fn prompt_shield_redacts_every_shape_it_reads() {
+    let plugin = AiPromptShield::new(&json!({
+        "action": "redact",
+        "patterns": [],
+        "custom_patterns": [{"name": "parity_marker", "regex": "ACCT-\\d{8}"}]
+    }))
+    .expect("ai_prompt_shield config is valid");
+    let headers = HashMap::from([(":method".to_string(), "POST".to_string())]);
+    for shape in provider_shapes() {
+        let body = serde_json::to_vec(&shape.body).unwrap();
+        let redacted = plugin
+            .transform_request_body(&body, Some("application/json"), &headers)
+            .await
+            .unwrap_or_else(|| panic!("`{}` was read but not rewritten", shape.name));
+        let redacted = String::from_utf8(redacted).unwrap();
+        assert!(
+            !redacted.contains("ACCT-90210001"),
+            "`{}` was forwarded unredacted: {redacted}",
+            shape.name
+        );
+        assert!(
+            redacted.contains("[REDACTED:parity_marker]"),
+            "`{}` has no redaction placeholder: {redacted}",
+            shape.name
+        );
+    }
+}
+
+/// Positive rows above must be caught for the marker and nothing else.
+#[tokio::test]
+async fn context_shapes_pass_without_the_marker() {
+    for shape in context_shapes() {
+        let body = shape.body.to_string().replace(MARKER, "ok");
+        let body: Value = serde_json::from_str(&body).unwrap();
+        for (plugin, result) in [
+            ("ai_prompt_shield", prompt_shield_result(&body).await),
+            ("ai_request_guard", request_guard_result(&body).await),
+        ] {
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "{plugin} must pass `{}` without the marker, got {result:?}",
+                shape.name
+            );
+        }
+    }
+}
+
 #[test]
 fn every_request_plugin_covers_every_shape_in_the_table() {
     // GHSA-8gc3-h5c8-jjxx left `ai_semantic_firewall` provider-blind, and
@@ -376,7 +795,8 @@ fn every_request_plugin_covers_every_shape_in_the_table() {
     // review round added to this table. `ai_request_guard` carried it on
     // Converse `toolResult` and Vertex `instances[].prompt`, and the firewall
     // and the shield carried it on Converse `toolUse.input` and member-wise
-    // Cohere `documents[]` until #5431. All of them are closed.
+    // Cohere `documents[]` until #5431. All of them are closed, and the shapes
+    // that nest text below a message now come from one shared description.
     //
     // Every column is asserted all-`Extracts` directly rather than only
     // per-row, so a regression cannot be papered over by re-recording a cell

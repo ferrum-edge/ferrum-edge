@@ -1236,6 +1236,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a duplicate `response_error`. The response side now records
   `skip_reason=no_match` when the request side already reported it.
 
+- **The AI request plugins read the same documents, tool results, and batches.**
+  `ai_prompt_shield`, `ai_semantic_firewall`, and `ai_request_guard` each knew
+  their own list of request shapes. They now share one: Anthropic document and
+  search-result blocks and server-side tool results, Bedrock Converse documents,
+  search results, and structured tool results, Gemini function responses and
+  code parts, Cohere v2 documents and v1 tool results, and the tool items of the
+  OpenAI Responses API. The shield reads and redacts tool arguments at any
+  depth. Anthropic Message Batches and Gemini `batchGenerateContent` bodies are
+  now read request by request by the shield, by the tool-definition policy of
+  `ai_tool_governor`, and by `ai_transcript_audit`. `ai_rate_limiter` reserves
+  the sum of a batch, keeps it charged once the provider accepts the batch, and
+  refuses a batch that mixes `model_limits` budgets. See the upgrade guide.
+
 - **Security: a Gateway API listener whose certificate cannot be loaded no
   longer freezes the data plane.** A data plane used to refuse a whole configuration
   snapshot when any one HTTPS or TLS-terminate listener certificate could not

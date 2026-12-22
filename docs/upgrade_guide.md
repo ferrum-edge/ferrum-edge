@@ -588,6 +588,32 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### AI request plugins read attached documents, tool results, and batches
+
+**Behavior change.** `ai_prompt_shield`, `ai_semantic_firewall`, and
+`ai_request_guard` now share one description of provider requests (see
+[Attached and tool text](plugins.md#attached-and-tool-text)), so a rule applies
+to text it did not see before, and more requests can be refused or redacted.
+
+- Text in attached documents, search results, structured tool results, and
+  replayed tool calls counts toward `max_prompt_characters`, is scanned by the
+  shield, and is scored by the firewall as a document or a tool result.
+- The firewall sends each of those texts to the embedding provider. If the
+  provider refuses a long document, `on_error` decides.
+- The shield scans every request of a batch, and `ai_tool_governor` checks the
+  tool definitions of every request of a batch. One match refuses the batch.
+- `ai_rate_limiter` reserves the sum of all requests in a batch. The reservation
+  stays charged when the provider accepts the batch, under every
+  `on_unmetered_response` setting. A batch whose sum exceeds the limit is refused
+  with `400`, and so is one whose requests belong to different `model_limits`
+  budgets.
+
+**What to do.** If clients send batches through a route with `ai_rate_limiter`,
+check that `token_limit` is larger than the largest batch, and split batches by
+model budget. To see what the shield or the firewall now matches before it
+refuses anything, use `action: warn` in the shield or `mode: dry_run` in the
+firewall first.
+
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
 **Behaviour change.** A request field whose name is a non-exact spelling of a

@@ -11510,6 +11510,39 @@ async fn bedrock_request_tool_definitions_are_governed() {
 }
 
 #[tokio::test]
+async fn batch_request_tool_definitions_are_governed() {
+    let plugin = make(definition_config());
+    let anthropic = |name: &str| {
+        json!({"requests": [
+            {"custom_id": "a", "params": {"messages": [], "tools": [{"name": "get_weather"}]}},
+            {"custom_id": "b", "params": {"messages": [], "tools": [{"name": name}]}}
+        ]})
+    };
+    let gemini = |name: &str| {
+        json!({"batch": {"input_config": {"requests": {"requests": [
+            {"request": {"tools": [{"functionDeclarations": [{"name": "get_weather"}]}]}},
+            {"request": {"tools": [{"functionDeclarations": [{"name": name}]}]}}
+        ]}}}})
+    };
+    for batch in [&anthropic as &dyn Fn(&str) -> Value, &gemini] {
+        assert_reject(
+            govern_request_definitions(&plugin, batch("kubectl.apply")).await,
+            Some(403),
+        );
+        assert_continue(govern_request_definitions(&plugin, batch("get_weather")).await);
+    }
+
+    // One entry whose tool cannot be named makes the batch uninspectable.
+    let unnameable = json!({"requests": [
+        {"custom_id": "a", "params": {"tools": [{"description": "mystery tool"}]}}
+    ]});
+    assert_reject(
+        govern_request_definitions(&plugin, unnameable).await,
+        Some(502),
+    );
+}
+
+#[tokio::test]
 async fn unnameable_tool_definition_fails_closed_in_enforce() {
     let plugin = make(definition_config());
     // No `function.name`, no bare `name`, no declarations, no `type`: policy is

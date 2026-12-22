@@ -871,6 +871,47 @@ async fn ai_request_sets_candidate_metadata() {
 }
 
 #[tokio::test]
+async fn a_batch_of_ai_requests_is_a_candidate() {
+    let plugin = AiTranscriptAudit::new(
+        &config_with_sink("https://audit.example.com/x", json!({})),
+        loopback_http_client(),
+    )
+    .unwrap();
+    let request = json!({"messages": [{"role": "user", "content": "SSN 123-45-6789"}]});
+    for (body, candidate) in [
+        (
+            json!({"requests": [{"custom_id": "a", "params": request}]}),
+            "true",
+        ),
+        (
+            json!({"batch": {"input_config": {"requests": {"requests": [{"request": request}]}}}}),
+            "true",
+        ),
+        // An unrelated list of the same name is not a batch.
+        (json!({"requests": [{"id": 1}]}), "false"),
+    ] {
+        let mut ctx = make_ctx();
+        plugin
+            .on_final_request_body_with_context(
+                &mut ctx,
+                &json_headers(),
+                body.to_string().as_bytes(),
+            )
+            .await;
+        assert_eq!(
+            ctx.metadata
+                .get("ai_transcript_audit.candidate")
+                .map(String::as_str),
+            Some(candidate),
+            "{body}"
+        );
+        for value in ctx.metadata.values() {
+            assert!(!value.contains("123-45-6789"), "{value}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn non_ai_json_is_not_a_candidate() {
     let plugin = AiTranscriptAudit::new(
         &config_with_sink("https://audit.example.com/x", json!({})),

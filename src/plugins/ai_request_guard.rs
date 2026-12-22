@@ -118,6 +118,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use tracing::{debug, error};
 
+use super::utils::ai_message_shapes::{
+    body_is_request_document, for_each_gemini_content, for_each_request_document_mut,
+    is_context_block, one_or_many, request_batches, visit_cohere_tools, visit_context_block,
+    visit_rag_document,
+};
 use super::utils::ai_providers::{IntegerControl, parse_integer_control};
 use super::utils::body_transform::is_json_content_type;
 use super::utils::json_escape::escape_json_string;
@@ -201,11 +206,6 @@ const CONFIG_FIELDS: &[&str] = &[
 /// key contains a redacted substring, so both reach transaction logs intact.
 const ACTION_METADATA_KEY: &str = "ai_request_guard.action";
 const REASON_METADATA_KEY: &str = "ai_request_guard.reason";
-
-/// Anthropic Message Batches envelope: `{"requests": [{"custom_id", "params"}]}`,
-/// where each `params` object is a complete Messages request.
-const BATCH_REQUESTS_FIELD: &str = "requests";
-const BATCH_PARAMS_FIELD: &str = "params";
 
 /// True when `content-type` is a native gRPC media type (`application/grpc`,
 /// optionally with a `+subtype`/`;param`/OWS suffix), excluding
@@ -796,7 +796,7 @@ impl AiRequestGuard {
     /// body is validated as one request. `path_models` are the models the
     /// request path selects (see [`path_model_candidates`]).
     fn validate(&self, json: &Value, path_models: &[String]) -> Result<(), PolicyRejection> {
-        for_each_request_document(json, |request| self.validate_request(request, path_models))
+        check_request_documents(json, |request| self.validate_request(request, path_models))
     }
 
     /// True when any configured policy reads generation controls, so Gemini
@@ -1120,7 +1120,7 @@ impl AiRequestGuard {
         path_models: &[String],
     ) -> Result<(), PolicyRejection> {
         self.validate(json, path_models)?;
-        for_each_request_document(json, |request| self.validate_final_caps(request))
+        check_request_documents(json, |request| self.validate_final_caps(request))
     }
 
     fn validate_final_caps(&self, json: &Value) -> Result<(), PolicyRejection> {
@@ -1153,7 +1153,7 @@ impl AiRequestGuard {
     /// reporting which of the two changed anything.
     fn apply_token_mutations(&self, json: &mut Value) -> TokenMutation {
         let mut mutation = TokenMutation::default();
-        for_each_request_document_mut(json, |request| {
+        for_each_request_document_mut(json, &mut |request| {
             if let Some(limit) = self.max_tokens_limit
                 && self.enforce_max_tokens == MaxTokensAction::Clamp
             {
@@ -1585,78 +1585,33 @@ fn is_supplied_metadata_value(value: Option<&Value>) -> bool {
     }
 }
 
-/// The request's `requests[]` entries when the body is an Anthropic Message
-/// Batches envelope: a top-level `requests` array in which at least one entry
-/// carries `params`. Any other body is one request.
-fn batch_request_entries(json: &Value) -> Option<&[Value]> {
-    let entries = json.get(BATCH_REQUESTS_FIELD)?.as_array()?;
-    entries
-        .iter()
-        .any(|entry| entry.get(BATCH_PARAMS_FIELD).is_some())
-        .then_some(entries.as_slice())
-}
-
-/// True when a batch envelope carries top-level members besides `requests`. A
-/// canonical envelope has none; when present, the top level is also evaluated
-/// as a request so a request field cannot sit beside the batch unevaluated.
-fn batch_envelope_has_extra_members(json: &Value) -> bool {
-    json.as_object().is_some_and(|object| object.len() > 1)
-}
-
-/// Run `check` over every request document: each batch entry's `params` (plus
-/// the envelope itself when it carries other members), or the body itself. A
-/// batch entry without a `params` object fails closed rather than being
-/// skipped.
-fn for_each_request_document(
+/// Run `check` over every request document of the body (see
+/// [`for_each_request_document_mut`], its mutable counterpart, which leaves a
+/// batch entry without a request object untouched). Such an entry fails closed
+/// here rather than being skipped.
+fn check_request_documents(
     json: &Value,
     mut check: impl FnMut(&Value) -> Result<(), PolicyRejection>,
 ) -> Result<(), PolicyRejection> {
-    let Some(entries) = batch_request_entries(json) else {
-        return check(json);
-    };
-    if batch_envelope_has_extra_members(json) {
+    if body_is_request_document(json) {
         check(json)?;
     }
-    for entry in entries {
-        let Some(params) = entry
-            .get(BATCH_PARAMS_FIELD)
-            .filter(|params| params.is_object())
-        else {
-            return Err(PolicyRejection::new(
-                "invalid_batch_entry",
-                "Invalid batch request entry",
-                "Every Message Batches 'requests[]' entry must carry a 'params' object",
-            ));
-        };
-        check(params)?;
-    }
-    Ok(())
-}
-
-/// Mutable counterpart of [`for_each_request_document`] for clamp/default
-/// rewrites. Entries without a `params` object are left untouched; validation
-/// rejects them.
-fn for_each_request_document_mut(json: &mut Value, mut apply: impl FnMut(&mut Value)) {
-    if batch_request_entries(json).is_none() {
-        apply(json);
-        return;
-    }
-    if batch_envelope_has_extra_members(json) {
-        apply(json);
-    }
-    if let Some(entries) = json
-        .get_mut(BATCH_REQUESTS_FIELD)
-        .and_then(Value::as_array_mut)
-    {
-        for entry in entries {
-            if let Some(params) = entry
-                .get_mut(BATCH_PARAMS_FIELD)
-                .filter(|params| params.is_object())
-            {
-                apply(params);
-            }
+    for batch in request_batches(json) {
+        for request in batch.requests() {
+            let Some(request) = request else {
+                return Err(PolicyRejection::new(
+                    "invalid_batch_entry",
+                    "Invalid batch request entry",
+                    format!(
+                        "Every batch request entry must carry a '{}' object",
+                        batch.request_member()
+                    ),
+                ));
+            };
+            check(request)?;
         }
     }
+    Ok(())
 }
 
 /// Models selected by the request path, for providers that carry the model in
@@ -2294,23 +2249,23 @@ fn count_prompt_characters(json: &Value) -> u64 {
         }
     }
 
-    if let Some(contents) = json.get("contents") {
-        count_text_value(Some(contents), &mut total);
-    }
+    // Gemini turns, and the content of its embedding requests.
+    for_each_gemini_content(json, &mut |_, content| {
+        count_text_value(Some(content), &mut total);
+    });
     if let Some(chat_history) = json.get("chat_history") {
         count_text_value(Some(chat_history), &mut total);
+        for turn in chat_history.as_array().into_iter().flatten() {
+            count_cohere_tools(turn, &mut total);
+        }
     }
+    count_cohere_tools(json, &mut total);
 
     for field in TOP_LEVEL_PROMPT_FIELDS {
         count_text_value(json.get(field), &mut total);
     }
 
-    // Cohere v1 `documents` entries are provider document *maps* whose eligible
-    // string members are all serialized into the model-visible prompt, so they
-    // are read member-wise rather than through the single-member content
-    // selector that `count_text_value` applies to nested content objects (see
-    // [`count_document_value`]).
-    count_document_value(json.get("documents"), &mut total);
+    count_documents(json.get("documents"), &mut total);
 
     for field in ["retrieved_context", "tool_results", "toolResults"] {
         count_text_value(json.get(field), &mut total);
@@ -2363,51 +2318,26 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
             }
         }
         Value::Object(obj) => {
-            if let Some(part_type) = obj.get("type").and_then(Value::as_str) {
-                if is_text_content_part_type(part_type) {
-                    count_text_value(obj.get("text").or_else(|| obj.get("content")), total);
-                    return;
-                }
-                // Responses API tool-result items carry model-visible text in
-                // `output` (e.g. `{"type": "function_call_output", "output":
-                // "..."}`). These are typed non-text parts as far as the content
-                // matchers are concerned, so count `output` explicitly before the
-                // non-text bailout — otherwise a large tool result re-fed to the
-                // model dodges `max_prompt_characters` entirely.
-                if part_type == "function_call_output"
-                    && let Some(output) = obj.get("output")
-                {
-                    count_text_value(Some(output), total);
-                    return;
-                }
-                // Anthropic text documents keep model-visible prose under
-                // `source.data`. Count it before the typed non-text bailout;
-                // binary/base64 image and PDF sources remain excluded.
-                if part_type == "document"
-                    && let Some(source) = obj.get("source")
-                    && source_is_text_document(source)
-                {
-                    count_text_value(source.get("data"), total);
-                    return;
-                }
-                if is_typed_non_text_content_part(obj) {
-                    return;
-                }
+            if let Some(part_type) = obj.get("type").and_then(Value::as_str)
+                && is_text_content_part_type(part_type)
+            {
+                count_text_value(obj.get("text").or_else(|| obj.get("content")), total);
+                return;
+            }
+            // Documents, search results, and tool results re-fed to the model
+            // are often the largest text in the turn. They keep it below the
+            // block, so they are counted before the typed non-text bailout.
+            // Binary document sources and media parts are not counted.
+            if count_context_block(value, total) {
+                return;
+            }
+            if is_typed_non_text_content_part(obj) {
+                return;
             }
             if let Some(parts) = obj.get("parts") {
                 count_text_value(Some(parts), total);
             } else if let Some(content) = obj.get("content") {
                 count_text_value(Some(content), total);
-            } else if let Some(tool_result) = obj.get("toolResult") {
-                // Amazon Bedrock Converse tool results:
-                // `messages[].content[].toolResult.content[].text`. The block
-                // carries no `type` and no `content` of its own, so without
-                // this arm a tool result re-fed to the model — often the
-                // largest text in the turn — counted zero characters and
-                // dodged `max_prompt_characters` entirely. Scoped to
-                // `content`: the sibling `toolUseId`/`status` fields are
-                // plumbing, not model-visible prose.
-                count_text_value(tool_result.get("content"), total);
             } else if let Some(guard_content) = obj.get("guardContent") {
                 // Bedrock Converse guarded text, nested
                 // (`{"text": {"text": "..."}}`) or flat
@@ -2423,98 +2353,48 @@ fn count_text_value(value: Option<&Value>, total: &mut u64) {
     }
 }
 
-/// Cohere document-map member holding the citation identifier. It is bookkeeping
-/// for citation retrieval rather than prompt prose, so it is not counted.
-const DOCUMENT_ID_MEMBER: &str = "id";
+/// Counts the document, search-result, and tool text of one content block,
+/// Gemini part, or Responses API item, plus a stray `text` beside it. Returns
+/// whether `block` is one of those shapes (see [`visit_context_block`]).
+fn count_context_block(block: &Value, total: &mut u64) -> bool {
+    let is_context_block = visit_context_block(block, &mut |_, _, value| {
+        value.each_string(&mut |text| add_chars(total, text));
+    });
+    if is_context_block && let Some(text) = block.get("text").and_then(Value::as_str) {
+        add_chars(total, text);
+    }
+    is_context_block
+}
 
-/// Cohere document-map member naming the document members the provider keeps out
-/// of the model-visible rendering. Neither the control list nor the members it
-/// names reach the model, so neither is counted.
-const DOCUMENT_EXCLUDES_MEMBER: &str = "_excludes";
+/// Counts the tool exchange of a Cohere v1 body or history turn.
+fn count_cohere_tools(turn: &Value, total: &mut u64) {
+    visit_cohere_tools(turn, &mut |_, _, value| {
+        value.each_string(&mut |text| add_chars(total, text));
+    });
+}
 
-/// Counts model-visible text in the top-level `documents` RAG array.
-///
-/// Cohere v1 document entries are arbitrary string-to-string maps and the
-/// provider serializes their eligible members into the prompt the model reads,
-/// so every eligible member counts toward `max_prompt_characters`. The generic
-/// content selector in [`count_text_value`] picks at most one recognized
-/// `text`/`content`-like member per object, which leaves a document's other
-/// documented members (`title`, `snippet`, `url`, ...) outside the cap — and
-/// contributes nothing at all for a document whose members are all
-/// operator-chosen keys. Document objects are therefore read member-wise, minus
-/// the two members Cohere itself excludes from the model-visible rendering:
-/// [`DOCUMENT_ID_MEMBER`] and [`DOCUMENT_EXCLUDES_MEMBER`] (plus every member the
-/// latter names, which stays available for citation retrieval only).
-///
-/// Each retained member value is still handed to [`count_text_value`], so a
-/// document that nests provider content shapes keeps that accounting and is
-/// counted exactly once. An entry carrying a `type` discriminator is a content
-/// *part*, not a document map, and is delegated whole to [`count_text_value`] so
-/// non-text multimodal parts and base64 document sources stay excluded from
-/// prose accounting rather than being counted as sibling strings.
+/// Counts model-visible text in the top-level `documents` RAG array: every
+/// eligible member of each entry (see [`visit_rag_document`]), because the
+/// provider serializes all of them into the prompt.
 ///
 /// Member *names* are deliberately not counted: like the JSON-Schema boilerplate
 /// keys excluded from tool definitions, they are structure rather than
 /// operator-supplied prose.
-fn count_document_value(value: Option<&Value>, total: &mut u64) {
-    match value {
-        Some(Value::Array(items)) => {
-            for item in items {
-                count_document_value(Some(item), total);
-            }
-        }
-        Some(Value::Object(obj)) if !obj.contains_key("type") => {
-            let excluded_members = document_excluded_members(obj.get(DOCUMENT_EXCLUDES_MEMBER));
-            for (member, member_value) in obj {
-                let member = member.as_str();
-                if member == DOCUMENT_ID_MEMBER
-                    || member == DOCUMENT_EXCLUDES_MEMBER
-                    || excluded_members.contains(member)
-                {
-                    continue;
-                }
-                count_text_value(Some(member_value), total);
-            }
-        }
-        other => count_text_value(other, total),
-    }
-}
-
-/// Parse a document's exclusion control once before visiting its members. This
-/// keeps processing linear when both collections are attacker-controlled.
-fn document_excluded_members(excludes: Option<&Value>) -> HashSet<&str> {
-    match excludes {
-        Some(Value::Array(excludes)) => excludes.iter().filter_map(Value::as_str).collect(),
-        // Tolerate the single-value spelling of the same control.
-        Some(Value::String(excluded)) => HashSet::from([excluded.as_str()]),
-        _ => HashSet::new(),
+fn count_documents(documents: Option<&Value>, total: &mut u64) {
+    let documents = match documents {
+        Some(Value::Array(documents)) => documents.as_slice(),
+        Some(document) => std::slice::from_ref(document),
+        None => &[],
+    };
+    for document in documents {
+        visit_rag_document(document, &mut |_, _, value| {
+            value.each_string(&mut |text| add_chars(total, text));
+        });
     }
 }
 
 fn is_text_content_part_type(part_type: &str) -> bool {
     matches!(part_type, "text" | "input_text" | "output_text")
-}
-
-fn source_is_text_document(source: &Value) -> bool {
-    let Some(source) = source.as_object() else {
-        return false;
-    };
-    match source.get("type").and_then(Value::as_str) {
-        Some("text") => true,
-        // Some provider adapters omit the redundant `type: text` but retain the
-        // text media type. An explicit non-text type (especially `base64`) wins
-        // so encoded bytes are never counted as prose.
-        None => source
-            .get("media_type")
-            .and_then(Value::as_str)
-            .is_some_and(|media_type| {
-                media_type
-                    .as_bytes()
-                    .get(..5)
-                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"text/"))
-            }),
-        Some(_) => false,
-    }
 }
 
 fn is_typed_non_text_content_part(obj: &serde_json::Map<String, Value>) -> bool {
@@ -2564,14 +2444,14 @@ fn count_tool_definition_text(value: Option<&Value>, total: &mut u64) {
 ///     `type: "tool_use"` carrying an `input` arguments object
 ///   * Bedrock Converse content blocks: `messages[].content[].toolUse.input`,
 ///     the untyped union spelling of the same call
-///   * Gemini: `contents[].parts[]` entries carrying `functionCall.args`, plus
-///     the `functionResponse.response` tool results
+///   * Gemini: `contents[].parts[]` entries carrying `functionCall.args`
+///
+/// Items [`count_context_block`] reads are left out, because their arguments and
+/// results are counted with the text around them.
 fn count_tool_argument_fields(json: &Value, total: &mut u64) {
     for field in ["messages", "input", "contents", "chat_history"] {
-        if let Some(Value::Array(items)) = json.get(field) {
-            for item in items {
-                count_item_tool_arguments(item, total);
-            }
+        for item in one_or_many(json.get(field)) {
+            count_item_tool_arguments(item, total);
         }
     }
 }
@@ -2581,9 +2461,11 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
         return;
     };
 
-    // OpenAI Responses function-call item: the call lives at the array-item
-    // level (`{"type": "function_call", "name": ..., "arguments": "..."}`).
-    if let Some(arguments) = obj.get("arguments") {
+    // A call that lives at the array-item level without the Responses API
+    // `type` (`{"name": ..., "arguments": "..."}`).
+    if let Some(arguments) = obj.get("arguments")
+        && !is_context_block(item)
+    {
         count_argument_value(arguments, total);
     }
 
@@ -2604,8 +2486,9 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
     // `content[]` blocks, but in two different spellings, and each needs its own
     // arm:
     //
-    // * Anthropic Messages uses a typed block (`type: "tool_use"`) whose `input`
-    //   object is the model-emitted arguments.
+    // * Anthropic Messages uses a typed block (`type: "tool_use"`, or
+    //   `server_tool_use` / `mcp_tool_use`) whose `input` object is the
+    //   model-emitted arguments.
     // * The canonical Converse `ContentBlock` union instead carries an untyped
     //   `{"toolUse": {"toolUseId", "name", "input"}}` member, which never matches
     //   the typed arm. `count_text_value` does not reach it either — the block
@@ -2620,8 +2503,10 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
             let Value::Object(block_obj) = block else {
                 continue;
             };
-            if block_obj.get("type").and_then(Value::as_str) == Some("tool_use")
-                && let Some(input) = block_obj.get("input")
+            if matches!(
+                block_obj.get("type").and_then(Value::as_str),
+                Some("tool_use" | "server_tool_use" | "mcp_tool_use")
+            ) && let Some(input) = block_obj.get("input")
             {
                 count_argument_value(input, total);
             }
@@ -2635,27 +2520,15 @@ fn count_item_tool_arguments(item: &Value, total: &mut u64) {
     }
 
     // Gemini: tool calls live in `contents[].parts[]` entries carrying a
-    // `functionCall` object whose `args` is the arguments payload, and tool
-    // results re-fed to the model live in `functionResponse.response` (the
-    // structured result the model reads as context). Both ProtoJSON spellings
-    // of each member are read.
-    if let Some(Value::Array(parts)) = obj.get("parts") {
-        for part in parts {
-            for call_member in ["functionCall", "function_call"] {
-                if let Some(args) = part
-                    .get(call_member)
-                    .and_then(|function_call| function_call.get("args"))
-                {
-                    count_argument_value(args, total);
-                }
-            }
-            for response_member in ["functionResponse", "function_response"] {
-                if let Some(response) = part
-                    .get(response_member)
-                    .and_then(|function_response| function_response.get("response"))
-                {
-                    count_argument_value(response, total);
-                }
+    // `functionCall` object whose `args` is the arguments payload. Both
+    // ProtoJSON spellings are read.
+    for part in one_or_many(obj.get("parts")) {
+        for call_member in ["functionCall", "function_call"] {
+            if let Some(args) = part
+                .get(call_member)
+                .and_then(|function_call| function_call.get("args"))
+            {
+                count_argument_value(args, total);
             }
         }
     }
@@ -3144,7 +3017,7 @@ impl Plugin for AiRequestGuard {
         // before the transform_request_body phase runs.
         let mutation = self.apply_token_mutations(&mut json);
         let unchanged_validated_digest = if !mutation.modified()
-            && for_each_request_document(&json, |request| self.validate_final_caps(request)).is_ok()
+            && check_request_documents(&json, |request| self.validate_final_caps(request)).is_ok()
         {
             Some(request_guard_body_digest(&ctx.path, body.as_bytes()))
         } else {
