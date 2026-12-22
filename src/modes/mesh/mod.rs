@@ -23692,7 +23692,7 @@ async fn arm_mesh_runtime_startup(
     // (Namespace/WorkloadSelector) mesh policies the same enforcement on raw
     // TCP streams that the HTTP/HBONE path already gets. Injected here, after
     // `with_node_waypoint_identity_resolver` populated the field on
-    // `proxy_state`, and BEFORE `initial_reconcile_stream_listeners()` below so
+    // `proxy_state`, and BEFORE the first stream-listener reconcile below so
     // listeners binding on startup observe it. `None` (and thus a no-op) in
     // every non-NodeWaypoint topology. UDP/DTLS listeners consume the resolver
     // only through the source-attribution index installed just above (issue
