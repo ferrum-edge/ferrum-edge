@@ -1311,6 +1311,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   token (a `viewer` gets `403`), as the role table already said. The docs now
   state the role; behaviour is unchanged.
 
+- **BREAKING: `FERRUM_FIPS_MODE=enforce` refuses a PostgreSQL or MySQL config
+  store that logs in with a password (issue #8110).** The SQL drivers compute
+  SCRAM, MD5, `mysql_native_password` and `caching_sha2_password` outside the
+  validated module, but such a store was admitted. Startup and `validate` now
+  require every configured store URL (primary, failover, read replica) to have
+  a client certificate and key and no password from any source the driver reads:
+  the URL, and for PostgreSQL `PGPASSWORD` and the password file.
+  `FERRUM_DB_TYPE` must also be exactly `postgres` or `mysql` and match the URL.
+  SQLite and `FERRUM_FIPS_MODE=off` are unchanged. See `docs/fips.md` and
+  `docs/upgrade_guide.md`.
+
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
   integer. ClickHouse 26.8 changed `input_format_read_datetime_number_as_raw_value`
