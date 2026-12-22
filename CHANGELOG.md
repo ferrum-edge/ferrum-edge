@@ -851,6 +851,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   with `PUT /api-specs/{id}`. See
   [docs/upgrade_guide.md](docs/upgrade_guide.md#backend-path-with-a-query-fragment-or-whitespace-is-refused-7678).
 
+- **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
+  WebSocket upgrades.** Both plugins run on HTTP and gRPC only, and an upgrade
+  reached the backend without them. The gateway now answers `403`
+  (`route_protocol_admission`), as it already does for the other policies that
+  cannot run on a protocol. Serve WebSocket traffic from a separate route. See
+  the
+  [upgrade guide](docs/upgrade_guide.md#websocket-upgrades-are-refused-on-routes-with-a-serverless-function-or-ai-request-guard).
+
 - **Diagnostic reference records keep sub-millisecond timestamps (#7619).**
   `GET` diagnostic-reference lookups now serialize `created_at` and
   `expires_at` with full RFC 3339 precision (`AutoSi`: 3, 6 or 9 fractional
