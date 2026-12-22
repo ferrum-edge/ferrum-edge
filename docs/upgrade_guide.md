@@ -999,6 +999,30 @@ SSRF/scheme validation` instead of a repeated poll failure).
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
 
+### eBPF capture keeps the outbound capture port for the proxy
+
+**Breaking for an application that listens on the outbound capture port** (the
+port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR`, default `15001`) in a pod enrolled by
+the node-agent with `captureMode: ebpf`. Its TCP `bind()` to that port, on any
+address, now fails with `EPERM` ("Operation not permitted"). Before, it succeeded
+or failed depending on whether the proxy already had the port. This extends the
+rule that injected sidecars with `iptables` capture follow (#8115) to eBPF
+capture.
+
+**Action.** Before upgrading, look for containers in enrolled pods that listen on
+the port, and move them to another one, or change the capture port on the
+node-agent and the proxy together. Do not run an application container as
+`FERRUM_MESH_PROXY_UID` (default `1337`). If a pod sets
+`net.ipv4.ip_local_port_range` to a range that contains the capture port, add the
+port to the pod's `net.ipv4.ip_local_reserved_ports`.
+
+Running pods get the rule when the upgraded node-agent enrolls them again. An
+application that already listens on the port keeps it until the pod is recreated;
+in NodeWaypoint, alert on
+`ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` staying above zero to
+find such pods. See "The outbound capture port belongs to the proxy" in
+`docs/mesh.md`.
+
 ### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
 
 Not breaking. Three changes for data planes that serve Kubernetes Gateway API

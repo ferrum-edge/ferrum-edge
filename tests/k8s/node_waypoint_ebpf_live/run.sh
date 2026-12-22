@@ -102,6 +102,7 @@ REQUIRED_LIVE_ASSERTIONS=(
   node_waypoint.ebpf.ingress_topology_route_drift
   node_waypoint.ebpf.bpf_attached
   node_waypoint.ebpf.registry_ready
+  node_waypoint.ebpf.capture_port_reserved
   node_waypoint.mesh_slice.accepted
   node_waypoint.ipv4.service_allow_same_node
   node_waypoint.ipv4.service_allow_cross_node
@@ -1817,7 +1818,7 @@ collect_bpf_evidence() {
       cat "$tmp"
       cp "$tmp" "$out"
       if [[ "$status" -eq 0 ]] &&
-        grep -Eq 'ferrum_(connect4|connect6|getpeername4|getpeername6|sock_ops)|FERRUM_(ORIG_DST|WORKLOAD_IDENTITY|CAPTURE_CONFIG)' "$out"; then
+        grep -Eq 'ferrum_(bind4|bind6|connect4|connect6|getpeername4|getpeername6|sock_ops)|FERRUM_(ORIG_DST|WORKLOAD_IDENTITY|CAPTURE_CONFIG)' "$out"; then
         ok=true
         break
       fi
@@ -2751,6 +2752,60 @@ wait_for_node_waypoint_ipv6_ready_markers() {
     "" \
     "node-waypoint-ready6-missing.txt"
   exit 1
+}
+
+# The proxy already listens on the capture port of every enrolled pod, so an
+# enrolled pod that could still bind it would report EADDRINUSE, not EPERM.
+run_capture_port_bind_check() {
+  log "checking that an enrolled pod cannot bind the outbound capture port"
+  local out="$RESULTS_DIR/capture-port-bind.txt"
+  local outcome=pass
+  local families=(4)
+  if [[ "$REQUIRE_DUAL_STACK" == "true" ]]; then
+    families+=(6)
+  fi
+  mkdir -p "$RESULTS_DIR"
+  if ! kubectl -n "$WORKLOAD_NS" exec deploy/dst-a -- python3 -c '
+import errno
+import socket
+import sys
+
+FAMILIES = {
+    "4": (socket.AF_INET, ("127.0.0.1", "0.0.0.0")),
+    "6": (socket.AF_INET6, ("::1", "::")),
+}
+unexpected = 0
+for name in sys.argv[1:]:
+    family, hosts = FAMILIES[name]
+    for host in hosts:
+        for port, expected in ((15001, errno.EPERM), (16001, 0)):
+            with socket.socket(family, socket.SOCK_STREAM) as sock:
+                try:
+                    sock.bind((host, port))
+                    result = 0
+                except OSError as error:
+                    result = error.errno
+            unexpected += result != expected
+            print(f"bind {host} port {port}: errno {result}, expected {expected}")
+sys.exit(1 if unexpected else 0)
+' "${families[@]}" >"$out" 2>&1; then
+    outcome=fail
+  fi
+  cat "$out"
+  record_live_assertion \
+    node_waypoint.ebpf.capture_port_reserved \
+    "$outcome" \
+    dst-a \
+    "" \
+    "enrolled-pod-bind-to-capture-port" \
+    "" \
+    "" \
+    "capture-port-bind.txt"
+  if [[ "$outcome" != "pass" ]]; then
+    echo "an enrolled pod must get EPERM for the capture port and only for that port" >&2
+    collect_traffic_failure_diagnostics
+    exit 1
+  fi
 }
 
 try_wait_for_node_waypoint_marker_removed() {
@@ -6306,6 +6361,7 @@ prepare_dtls_client_image
 apply_workloads
 wait_for_node_waypoint_ready_markers
 wait_for_ambient_mesh_slice
+run_capture_port_bind_check
 run_traffic_checks
 run_node_waypoint_udp_datapath_checks
 run_node_waypoint_udp_same_port_demux_checks
