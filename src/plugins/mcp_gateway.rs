@@ -766,7 +766,9 @@ impl McpUpstreamHeaders {
     fn apply_to_map(&self, headers: &mut HashMap<String, String>) {
         for (name, value) in self.0.iter() {
             let intact = {
-                let mut spellings = headers.keys().filter(|key| key.eq_ignore_ascii_case(name));
+                let mut spellings = headers.keys().filter(|key| {
+                    crate::proxy::headers::field_names_equivalent_for_backends(key, name)
+                });
                 matches!(
                     (spellings.next(), spellings.next()),
                     (Some(key), None) if key == name
@@ -1750,8 +1752,8 @@ impl McpGateway {
         // so a configured header may not set either of them.
         for server in servers.values() {
             if server.headers.names().any(|name| {
-                name.eq_ignore_ascii_case(&sessions.downstream_session_header)
-                    || name.eq_ignore_ascii_case(&sessions.upstream_session_header)
+                bridge_header_names_match(name, &sessions.downstream_session_header)
+                    || bridge_header_names_match(name, &sessions.upstream_session_header)
             }) {
                 return Err(format!(
                     "mcp_gateway: server {:?} `headers` may not set an MCP session header (`sessions.downstream_session_header` / `sessions.upstream_session_header`)",
@@ -8712,13 +8714,19 @@ enum ResponseRewriteOutcome {
 /// to the tool-selected upstream: [`MCP_CLIENT_CREDENTIAL_HEADERS`] and every
 /// name in the route's credential-header registry (which also lists the
 /// configured `servers.*.headers` names, so a client copy cannot survive).
-/// Case-insensitive, allocation-free, and never logs a value.
+/// Matched the way a CGI-style backend reads a field name (ASCII
+/// case-insensitive, `_` read as `-`), allocation-free, and never logs a value.
 fn strip_client_credential_headers(ctx: &RequestContext, headers: &mut HashMap<String, String>) {
+    use crate::proxy::headers::field_names_equivalent_for_backends;
+
+    let route_credentials = ctx.request_headers_requiring_redaction();
     headers.retain(|name, _| {
         !(MCP_CLIENT_CREDENTIAL_HEADERS
             .iter()
-            .any(|credential| name.eq_ignore_ascii_case(credential))
-            || ctx.request_header_requires_redaction(name))
+            .any(|credential| field_names_equivalent_for_backends(name, credential))
+            || route_credentials
+                .iter()
+                .any(|credential| field_names_equivalent_for_backends(name, credential)))
     });
 }
 
@@ -10896,11 +10904,12 @@ fn header_value<'a>(headers: &'a HashMap<String, String>, name: &str) -> Option<
         .map(String::as_str)
 }
 
-/// Remove every header entry whose name matches `name` case-insensitively.
-/// Header map keys are not guaranteed to be lowercased (see `header_value`'s
-/// fallback), so match by `eq_ignore_ascii_case` rather than a single lookup.
+/// Remove every request-header entry an upstream would read as `name`: header
+/// map keys are not guaranteed to be lowercased (see `header_value`'s
+/// fallback), and a CGI-style upstream reads `_` as `-`, so a single lookup
+/// would leave a client's `X_Upstream_Key` beside the gateway's value.
 fn remove_header(headers: &mut HashMap<String, String>, name: &str) {
-    headers.retain(|key, _| !key.eq_ignore_ascii_case(name));
+    crate::proxy::headers::remove_backend_equivalent_request_headers(headers, name);
 }
 
 fn optional_object<'a>(
@@ -11778,7 +11787,8 @@ fn parse_servers(
 /// the process environment at load through the shared plugin-secret
 /// namespace; any other `${...}` reference is refused before anything is read.
 /// The final value must be a valid HTTP header value. Names must be valid
-/// HTTP header names, unique case-insensitively, and none of the
+/// HTTP header names, unique case-insensitively with `_` read as `-` (a
+/// CGI-style upstream reads both spellings as one field), and none of the
 /// gateway-owned request headers (see [`MCP_SERVER_HEADER_RESERVED`]).
 /// Diagnostics never echo a configured name or value.
 fn parse_server_headers(
@@ -11812,9 +11822,11 @@ fn parse_server_headers(
                 "mcp_gateway: server {server_id:?} `headers` may not set a gateway-owned request header (hop-by-hop, framing, content negotiation, `mcp-protocol-version`, `last-event-id`, `host`, forwarding, hop-count, or `x-consumer-*` assertion headers)"
             ));
         }
-        if resolved.iter().any(|(existing, _)| existing == &lower) {
+        if resolved.iter().any(|(existing, _)| {
+            crate::proxy::headers::field_names_equivalent_for_backends(existing, &lower)
+        }) {
             return Err(format!(
-                "mcp_gateway: server {server_id:?} `headers` names one header more than once (names are case-insensitive)"
+                "mcp_gateway: server {server_id:?} `headers` names one header more than once (names are case-insensitive, with `_` read as `-`)"
             ));
         }
         let Some(raw) = value.as_str() else {

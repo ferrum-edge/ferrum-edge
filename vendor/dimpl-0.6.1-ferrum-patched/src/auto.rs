@@ -502,8 +502,9 @@ fn server_hello_version_inner(packet: &[u8]) -> Option<DetectedVersion> {
         if ext_type == 0x002B {
             // ServerHello supported_versions: just 2 bytes (selected_version)
             if ext_len >= 2 {
-                let version = u16::from_be_bytes([body[pos], body[pos + 1]]);
-                if version == 0xFEFC {
+                // The declared length can run past the end of the extensions.
+                let selected_version = body.get(pos..ext_end)?.get(..2)?;
+                if selected_version == [0xFE, 0xFC] {
                     return Some(DetectedVersion::Dtls13);
                 }
             }

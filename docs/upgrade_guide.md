@@ -132,6 +132,35 @@ becomes one series per remote service account the caller reached.
 a cross-cluster Sidecar deny now counts once even when one Prometheus scrapes
 both clusters.
 
+### Validators refuse a body in an encoding they cannot read
+
+**Breaking for clients that declare another charset.** `openapi_validator` and
+`body_validator` read bodies as UTF-8 and forward the original bytes. They now
+refuse a request (`400`) or response (`502`) that declares an encoding with a
+different reading, in the `Content-Type` `charset`, an XML declaration, a
+multipart part, or a form's `_charset_` field. These forms were accepted and are
+now refused:
+
+- `charset=` UTF-16, UTF-7, ISO-2022, EBCDIC, Shift_JIS, or a label the gateway
+  does not know;
+- `charset=ISO-8859-1` (or another ASCII-compatible charset) when the body holds
+  non-ASCII text that happens to be valid UTF-8, or `%80` to `%FF` in a form;
+- an XML declaration such as `encoding="UTF-16"` on a document sent as UTF-8.
+  .NET code that writes XML through a `StringWriter` produces this; set the
+  writer's encoding to UTF-8;
+- `charset*=`, or two `charset` parameters of which one is not accepted.
+
+No `charset`, `charset=utf-8`, and ASCII bodies labelled `ISO-8859-1`,
+`US-ASCII` or `windows-1252` work as before.
+
+`waf` records `FE-ENCODING-001` for an encoding it cannot read in the same
+places, not only in `Content-Type`. The rule still monitors by default. If it is
+set to `enforce`, expect it to block XML documents and multipart parts that
+declare one.
+
+**How to check.** Run the validators with `enforcement_mode: log_only`, and
+`FE-ENCODING-001` in `monitor`, before enforcing.
+
 ### Backend path with a query, fragment or whitespace is refused (#7678)
 
 **Breaking.** A proxy `backend_path` or an upstream target `path` that
@@ -314,6 +343,29 @@ To keep passing bodies the plugins cannot inspect, set
 `fail_on_uninspectable_body: false` on the plugin (the request is then not
 inspected).
 
+### `ai_transcript_audit` hashes the decoded text of a compressed response
+
+**Behavior change.** `response_hash` and `response_hash_bytes` of a response
+under `Content-Encoding: gzip`, `br` or `zstd` now cover the decoded text, for
+buffered and streamed responses. They used to cover the compressed bytes, so
+the same answer had one digest per coding, and the excerpt and the MCP outcome
+of a compressed answer were unusable. Uncompressed responses keep their
+digests.
+
+Records can carry new values:
+
+- `response_hash_scope`: `coded` or `coded_partial` when the response could not
+  be decoded; the digest then covers the compressed bytes.
+- `response_body_omitted_reason`: `undecodable_content_encoding`,
+  `decoded_size_limit` or `decode_capacity`.
+- `mcp.calls[].result`: `undecodable`. It counts as an error for
+  `sampling.always_capture_on_error`, as does an MCP error inside a compressed
+  answer, so routes that compress MCP answers can emit more records.
+
+**What to do.** Teach collectors that validate these fields the new values. If
+one recomputes `response_hash` from a stored compressed response, decompress it
+first unless the scope starts with `coded`.
+
 ### `graphql` accepts only a UTF-8 JSON body
 
 **Behavior change.** On a route with the `graphql` plugin, these `POST` requests
@@ -336,6 +388,16 @@ the request, so a rule that adds one of these query parameters or rewrites
 **What to do.** Send the whole GraphQL request in the body with
 `Content-Type: application/json`. Other URL parameters, such as `?op=GetUser`,
 are unaffected.
+
+### `request_transformer` body rules refuse a JSON body they cannot read
+
+**Change.** An instance with `target: "body"` rules used to forward a body unchanged when it could not parse it. It now answers `400` when the body's `Content-Type` is JSON or absent and the body has a `Content-Encoding` other than `identity`, declares a charset other than UTF-8, or does not parse as one UTF-8 JSON document. Bytes with no `Content-Type` that are not JSON-shaped, bodies with a declared non-JSON type, empty bodies and genuine gRPC frames are still forwarded. Instances with only header or query rules are not affected.
+
+Request body rules now also apply to the labels `text/json` and `application/x-json`. Such a body used to be forwarded unchanged.
+
+A request is also refused when its JSON has a member that differs from the path of a `remove`, `update` or `rename` rule only in letter case, such as `Role` with a rule for `role`. The rule used to leave that member in place.
+
+**Action.** If clients send compressed JSON to such a route, add `compression` with `decompress_request: true` to the same proxy, so the body is decoded before the rules run. Clients that send UTF-16 or UTF-32 JSON must send UTF-8. If clients spell a member in more than one way, add a rule for each spelling.
 
 ### ACME auto-renew is refused on a build without the `acme` feature (#7705)
 
@@ -725,6 +787,49 @@ A steady rate means tunnels are reaching the maximum.
 setting also bounds every other authenticated stream, so raising it lengthens
 those as well. There is no setting that leaves HBONE tunnels unbounded.
 
+### Underscore spellings of `Content-Type` and `Content-Encoding` are no longer forwarded
+
+**Behaviour change.** A client request field named `content_type` or
+`content_encoding`, in any case, is now removed on every frontend (HTTP/1.1,
+HTTP/2, HTTP/3, WebSocket and gRPC) before the first plugin runs. CGI-style
+backends (Rack, WSGI, PHP-FPM) can read these names as `Content-Type` and
+`Content-Encoding`, while the gateway and its plugins read only the hyphenated
+names, so the two could describe one request body differently. The value is not moved to the hyphenated field: a request that sent
+only `content_type` now reaches plugins and the backend with no content type.
+
+**Who is affected.** Only a client that sends one of these two underscore names
+and a backend that reads it. `Content-Type` and `Content-Encoding`, including
+repeated `Content-Encoding` lines, and all other underscore fields
+(`X_Request_Id`, `content_digest`) are forwarded as before. Headers that an
+operator's own rules add to the backend request are not changed.
+
+**How to fix:** send `Content-Type` and `Content-Encoding`. There is no setting
+that restores the old behaviour.
+
+### Any `Early-Data` field marks an HTTP/1.1 or HTTP/2 request as early data
+
+**Behaviour change, only with `FERRUM_TLS_EARLY_DATA_METHODS` set.** On HTTP/1.1
+and HTTP/2 the gateway learns about 0-RTT from the `Early-Data` field an
+upstream proxy or CDN adds. It used to recognize only a first field line whose
+value was exactly `1`. Now the presence of the field decides: `Early-Data: 0`, an
+empty value, a comma-joined list, repeated lines and the spelling `early_data`
+all mean early data. `1` is the only valid value, and RFC 8470 section 5.1 has a
+server read several instances or an invalid one as `1`. Such a request with a
+method outside the list is answered `425 Too Early`; an admitted one reaches the
+backend with exactly one `Early-Data: 1`.
+
+A `Connection` header that lists `Early-Data` no longer removes the field,
+whether or not the setting is on. Without the setting, the field is otherwise
+forwarded as the client sent it, as before.
+
+**Who is affected.** A client or upstream proxy that sends `Early-Data: 0` to
+say that a request is *not* early data. RFC 8470 has no such form: a request
+that is not early data carries no `Early-Data` field.
+
+**How to fix:** make the upstream omit the field on requests that did not arrive
+in early data, or add the method to `FERRUM_TLS_EARLY_DATA_METHODS` if it is
+safe to replay.
+
 ### Underscore spellings of hop-by-hop request headers are no longer forwarded (#8053)
 
 **Behaviour change.** A request field whose name is a non-exact spelling of a
@@ -759,6 +864,39 @@ or removed. Ordinary underscore fields (`X_Request_Id`) are unaffected.
 upstream header that uses one of these names to an application-specific name.
 If an application genuinely needs one of these values, send it under an
 application-specific name.
+
+### Underscore spellings are matched in request trailers and credential strips
+
+**Behaviour change.** The comparison described in the previous section (any
+ASCII case, `_` read as `-`) now also covers:
+
+- **Request trailers.** Every name the trailer boundary refuses is refused in
+  those spellings (for example `x_api_key`, `content_type` and `grpc_*`). A
+  native trailer is dropped; a gRPC-Web request whose trailer frame carries one
+  is refused, as it already was for the hyphenated name. Other application
+  trailers are unaffected.
+- **Credential headers a plugin removes from the backend request.** `key_auth`
+  and `jwt_auth` with `hide_credentials`, `jwks_auth` and
+  `oauth2_introspection` with `forward_original_token: false`, the credential
+  strip of `mcp_gateway` and the route credentials `request_mirror` withholds.
+  `X_Api_Key` is now removed together with `X-API-Key`.
+- **Gateway-owned request headers.** `x-ratelimit-identity` (`rate_limiting`)
+  and `x-grpc-web` (`grpc_web` translation).
+
+An HTTP/1.1 or HTTP/2 request accepted as early data
+(`FERRUM_TLS_EARLY_DATA_METHODS`) reaches the backend with exactly one
+`Early-Data: 1` on every route, whichever spellings it arrived with.
+
+**Configuration that is now refused.** `mcp_gateway` `servers.*.headers`
+refuses two names that differ only in `_` versus `-` (`x-key` and `x_key`), and
+a session header name in either spelling (`mcp_session_id`).
+
+**Who is affected.** Only a client or backend that relied on one of these
+underscore spellings, or an `mcp_gateway` server that configures such a pair.
+
+**How to fix:** for traffic, nothing to configure. Send an application value
+under an application-specific name, and keep one spelling per `mcp_gateway`
+upstream header.
 
 ### Buffered gRPC-Web responses log the backend's `grpc-message` (#8099)
 
@@ -831,6 +969,36 @@ set `FERRUM_ADMIN_ALLOWED_CIDRS`. If a sidecar reports port 15020 in use, move
 the application container that binds it to another port. Re-create injected pods
 to apply the new capture rules.
 
+### AI token budgets cover more stream forms and unreported output
+
+**Behavior change.** `ai_rate_limiter` and `ai_token_metrics` now read token
+usage from Gemini's `streamGenerateContent` without `alt=sse` (one JSON array of
+stream frames), Ollama's native responses and `application/x-ndjson` streams, and
+Cohere v1 streams. `ai_rate_limiter` also charges for output that no usage report
+covers.
+
+**Who is affected.**
+
+- Routes to those providers. Calls that used to be charged the pre-request
+  estimate, or refused under `on_unmetered_response: reject`, are now charged the
+  tokens the provider reports. `application/stream+json` responses are no longer
+  collected for these plugins; they are read as they stream.
+- `count_mode: completion_tokens` and `total_tokens` under `charge_estimate` (the
+  default) or `reject`. When a response ends without a usage report for the
+  output it delivered, the charge is now the larger of the previous charge and an
+  estimate of that output. In `completion_tokens` mode a request without an
+  output cap reserves nothing, so such a response used to cost nothing.
+- `charge_estimate` in `completion_tokens` mode, when the upstream content-codes
+  a model stream or 4,096 streams are already being read. The stream cannot be
+  read, so a request that reserved nothing now gets a `502` before the response
+  headers are sent.
+
+**What to do.** For exact counts, have OpenAI-compatible clients send
+`stream_options.include_usage: true`. To avoid the `502`, send an output cap
+(`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
+upstream from compressing streams. `on_unmetered_response: warn` still charges
+reported usage only.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`
@@ -896,6 +1064,28 @@ The chart also checks `ferrumNamespace` against the gateway's own namespace rule
 (#8095). A value outside it now fails `helm upgrade`; before, it was rendered and
 the pod refused to start.
 
+### CONNECT-UDP routes stay inside their upstream subset and port lane
+
+**Breaking.** With `FERRUM_HTTP3_CONNECT_UDP_ENABLED=true`, a CONNECT-UDP
+request on an upstream-backed route now reaches only the targets that ordinary
+requests on the route are balanced over:
+
+- A route with `upstream_subset` admits only the targets of that subset. While
+  the subset has no healthy member, it admits none.
+- A route whose first pick is governed by a port override (`port_overrides` for
+  its `backend_port`) admits only the targets on that port.
+
+**What 1.1.1 did.** Admission considered the upstream's whole target list.
+
+**Who is affected.** Clients that open tunnels to a target outside the route's
+subset or port lane. They now get `403`, logged with the reason
+`connect_udp_target_not_allowed`. Routes without a subset or such an override
+do not change. After a reload that moves a target out of the subset, or pins the
+route to another one, open tunnels to that target end.
+
+**How to fix.** Label the target into the route's subset, or give the clients a
+route on the subset that holds it.
+
 ### Conflicting Kubernetes routes are refused instead of published (#8052)
 
 **Breaking.** The Kubernetes controller now refuses route objects whose
@@ -938,6 +1128,12 @@ errors containing `Kubernetes configuration rejected for namespace`.
 **How to fix.** Give the newer resource a distinct host, path or port, merge
 the two resources, or give each rule of a multi-rule TCPRoute its own
 TCPRoute and listener.
+
+### `a2a_gateway` checks the final JSON-RPC body on rewritten routes
+
+**Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
+
+**Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 
@@ -995,6 +1191,26 @@ a ClusterIP Service (or split large endpoint sets across Services/routes so
 each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
+
+### Idle pooled HTTP/2 connections are pinged
+
+HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
+now also runs on idle pooled backend connections, so a peer that disappeared is
+detected before a request is sent to it. Each idle connection costs one PING and
+one acknowledgement per interval until it is evicted.
+
+**Who is affected.** Deployments with a very large number of idle backend
+connections, and backends that close a connection for receiving PINGs while no
+stream is open. Some gRPC servers do this with `ENHANCE_YOUR_CALM`
+(`too_many_pings`), but with the default 90 s idle timeout the gateway evicts
+the connection before it reaches their usual limit.
+
+**What to do.** Usually nothing. If you raised the pool idle timeout for such a
+backend, raise `pool_http2_keep_alive_interval_seconds` on its proxies as well,
+or permit keep-alive without calls on the server. An interval of `0`
+(`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS=0`) never pings an idle
+connection. See
+[connection_pooling.md](connection_pooling.md#http2-keep-alive-application-layer).
 
 ## Upgrading to 1.1.1
 

@@ -49,6 +49,10 @@ use crate::util::unknown_keys::reject_unknown_keys;
 use super::charged_decode::{ChargedDecodeError, decode_one_chain_coding};
 use super::utils::auth_flow::constant_time_eq;
 use super::utils::content_encoding::parse_content_codings_including_zstd;
+use super::utils::declared_encoding::{
+    FORM_CHARSET_FIELD, UNSUPPORTED_CHARSET_DETAIL, UNSUPPORTED_XML_ENCODING_DETAIL,
+    content_type_reads_as_utf8, form_charset_reads_as_utf8, xml_declaration_reads_as_utf8,
+};
 use super::utils::principal;
 use super::utils::sse::{is_text_event_stream_media_type, original_response_is_event_stream};
 use super::utils::synthetic_response::{
@@ -3794,6 +3798,14 @@ fn body_to_schema_instance(
         Some(base) => std::borrow::Cow::Owned(base.to_ascii_lowercase()),
         None => std::borrow::Cow::Borrowed(""),
     };
+    // Everything below reads text as UTF-8. Bytes that are not UTF-8 are either
+    // refused there or judged as opaque bytes, so the declared charset matters
+    // only for bytes that are, and for the part headers of a multipart body.
+    if !content_type_reads_as_utf8(content_type.unwrap_or(""), decoded)
+        && (media_type == "multipart/form-data" || std::str::from_utf8(decoded).is_ok())
+    {
+        return Err(UNSUPPORTED_CHARSET_DETAIL.to_string());
+    }
     if is_json_media_type(media_type.as_ref()) {
         // Screen for duplicate object member names BEFORE the schema sees a
         // `serde_json`-collapsed view of the document (advisory
@@ -3857,6 +3869,11 @@ fn xml_body_to_value(
         },
     )
     .map_err(|error| format!("Invalid XML body: {}", xml_error_category(&error)))?;
+    // The parser ignores the encoding the document names for itself, and the
+    // backend's may not.
+    if !xml_declaration_reads_as_utf8(body) {
+        return Err(UNSUPPORTED_XML_ENCODING_DETAIL.to_string());
+    }
     let root = doc.root_element();
     let expected_root = xml_name(schema, None);
     let expected_namespace = xml_namespace(schema);
@@ -4311,6 +4328,15 @@ fn form_urlencoded_to_value(
         let Some((key, value)) = url::form_urlencoded::parse(pair.as_bytes()).next() else {
             continue;
         };
+        if key == FORM_CHARSET_FIELD
+            && !form_charset_reads_as_utf8(
+                &value,
+                "application/x-www-form-urlencoded",
+                body.as_bytes(),
+            )
+        {
+            return Err(UNSUPPORTED_CHARSET_DETAIL.to_string());
+        }
         let key = key.into_owned();
         fields
             .entry(key.clone())
@@ -4433,6 +4459,22 @@ struct MultipartPart {
     body: Vec<u8>,
 }
 
+/// Whether the text the schema sees for `part` is the text the part declares.
+///
+/// A part names its charset in its own `Content-Type`, and a `_charset_` field
+/// names the one of every other field. A part that is not UTF-8 is never judged
+/// as text: a file part is opaque bytes, and any other part is refused.
+fn multipart_part_reads_as_utf8(part: &MultipartPart, form: &[u8]) -> bool {
+    let Ok(text) = std::str::from_utf8(&part.body) else {
+        return true;
+    };
+    part.content_type
+        .as_deref()
+        .is_none_or(|content_type| content_type_reads_as_utf8(content_type, &part.body))
+        && (part.name != FORM_CHARSET_FIELD
+            || form_charset_reads_as_utf8(text, "multipart/form-data", form))
+}
+
 fn multipart_to_value(
     body: &[u8],
     boundary: &str,
@@ -4443,6 +4485,9 @@ fn multipart_to_value(
     let parts = parse_multipart_parts(body, boundary)?;
     let mut grouped: HashMap<String, Vec<MultipartPart>> = HashMap::new();
     for part in parts {
+        if !multipart_part_reads_as_utf8(&part, body) {
+            return Err(UNSUPPORTED_CHARSET_DETAIL.to_string());
+        }
         grouped.entry(part.name.clone()).or_default().push(part);
     }
     multipart_parts_to_schema_object(grouped, schema, encoding, conversion)
