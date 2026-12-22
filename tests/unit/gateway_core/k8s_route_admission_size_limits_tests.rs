@@ -50,7 +50,7 @@ use tokio::sync::broadcast;
 
 const MCS_CONTROLLER: &str = "mcs-controller.example.io";
 
-fn multi_ns_options(pod_discovery: bool) -> K8sTranslationOptions {
+pub(super) fn multi_ns_options(pod_discovery: bool) -> K8sTranslationOptions {
     K8sTranslationOptions::new(
         "infra".to_string(),
         TrustDomain::new("cluster.local").expect("test trust domain"),
@@ -64,7 +64,7 @@ fn multi_ns_options(pod_discovery: bool) -> K8sTranslationOptions {
     .with_pod_discovery_enabled(pod_discovery)
 }
 
-fn object(
+pub(super) fn object(
     api_version: &str,
     kind: &str,
     namespace: &str,
@@ -90,7 +90,7 @@ fn object(
     }
 }
 
-fn gateway_class() -> K8sObject {
+pub(super) fn gateway_class() -> K8sObject {
     object(
         "gateway.networking.k8s.io/v1",
         "GatewayClass",
@@ -101,7 +101,7 @@ fn gateway_class() -> K8sObject {
     )
 }
 
-fn shared_gateway(namespace: &str, name: &str, hostname: Option<&str>) -> K8sObject {
+pub(super) fn shared_gateway(namespace: &str, name: &str, hostname: Option<&str>) -> K8sObject {
     let mut listener = json!({
         "name": "http",
         "protocol": "HTTP",
@@ -126,7 +126,7 @@ fn shared_gateway(namespace: &str, name: &str, hostname: Option<&str>) -> K8sObj
     )
 }
 
-fn service_object(
+pub(super) fn service_object(
     namespace: &str,
     name: &str,
     cluster_ip: Option<&str>,
@@ -158,7 +158,7 @@ fn service_object(
     )
 }
 
-fn pod_object(namespace: &str, name: &str, ip: &str) -> K8sObject {
+pub(super) fn pod_object(namespace: &str, name: &str, ip: &str) -> K8sObject {
     let mut pod = object(
         "v1",
         "Pod",
@@ -176,7 +176,7 @@ fn pod_object(namespace: &str, name: &str, ip: &str) -> K8sObject {
     pod
 }
 
-fn service_endpoint_slice(
+pub(super) fn service_endpoint_slice(
     namespace: &str,
     slice_name: &str,
     service_name: &str,
@@ -258,7 +258,7 @@ fn make_ips(subnet_octet: u8, count: usize) -> Vec<String> {
         .collect()
 }
 
-fn http_route_to_gateway(
+pub(super) fn http_route_to_gateway(
     namespace: &str,
     name: &str,
     created: &str,
@@ -310,7 +310,12 @@ fn http_route_to_service(
     )
 }
 
-fn virtual_service(namespace: &str, name: &str, created: &str, spec: Value) -> K8sObject {
+pub(super) fn virtual_service(
+    namespace: &str,
+    name: &str,
+    created: &str,
+    spec: Value,
+) -> K8sObject {
     object(
         "networking.istio.io/v1beta1",
         "VirtualService",
@@ -362,7 +367,7 @@ fn padded_http_route_rules(
     Value::Array(rules)
 }
 
-fn assert_data_plane_valid(config: &GatewayConfig) {
+pub(super) fn assert_data_plane_valid(config: &GatewayConfig) {
     let mut normalized = config.clone();
     normalized.normalize_fields();
     normalized.resolve_upstream_tls();
@@ -2444,7 +2449,7 @@ fn merged_dispatch_batch_refuses_many_distinct_overflowing_routes() {
     }
 }
 
-fn single_header_http_route_rules(
+pub(super) fn single_header_http_route_rules(
     backend_service: &str,
     header_name: &str,
     header_value: &str,
@@ -2956,7 +2961,7 @@ fn served_route_table(config: &GatewayConfig) -> BTreeSet<(String, String)> {
 /// Translate with batched refusals and assert that the outcome is the one
 /// refusing a single route per pass reaches. Returns the refused route names
 /// and the number of passes.
-fn assert_batched_matches_one_at_a_time(
+pub(super) fn assert_batched_matches_one_at_a_time(
     objects: &[K8sObject],
 ) -> (K8sTranslation, BTreeSet<String>, usize) {
     let opts = multi_ns_options(false);
