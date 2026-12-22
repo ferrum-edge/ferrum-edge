@@ -132,6 +132,8 @@ pub struct Record {
     // Box is here to reduce the size of the Record struct
     // to be passed in register instead of using memmove.
     parsed: Box<ParsedRecord>,
+    /// Whether the content was decrypted, i.e. authenticated, by this engine.
+    decrypted: bool,
 }
 
 impl Record {
@@ -143,7 +145,7 @@ impl Record {
         cs: Option<Dtls12CipherSuite>,
     ) -> Result<Option<Record>, Error> {
         // ONLY COPY: UDP packet slice -> pooled buffer
-        let mut buffer = Buf::new();
+        let mut buffer = decrypt.pop_buffer();
         buffer.extend_from_slice(record_slice);
         let parsed = match ParsedRecord::parse(&buffer, cs, 0) {
             Ok(p) => p,
@@ -154,31 +156,55 @@ impl Record {
                 return Ok(None);
             }
         };
-        let parsed = Box::new(parsed);
-        let record = Record { buffer, parsed };
+        let mut parsed = Box::new(parsed);
+        let sequence = parsed.record.sequence;
+
+        if sequence.epoch == 0 {
+            return Ok(Some(Record {
+                buffer,
+                parsed,
+                decrypted: false,
+            }));
+        }
+
+        // Renegotiation is not supported, so epoch 1 is the only protected epoch.
+        if sequence.epoch > 1 {
+            trace!("Discarding record: unsupported epoch {}", sequence.epoch);
+            return Ok(None);
+        }
 
         // It is not enough to only look at the epoch, since to be able to decrypt the entire
         // preceeding set of flights sets up the cryptographic context. In a situation with
         // packet loss, we can end up seeing epoch 1 records before we can decrypt them.
-        let is_epoch_0 = record.record().sequence.epoch == 0;
-        if is_epoch_0 || !decrypt.is_peer_encryption_enabled() {
-            return Ok(Some(record));
+        if !decrypt.is_peer_encryption_enabled() {
+            // The fragment is still ciphertext. Keep it opaque until it can be
+            // decrypted, whatever its bytes happen to look like.
+            parsed.handshakes.clear();
+            return Ok(Some(Record {
+                buffer,
+                parsed,
+                decrypted: false,
+            }));
         }
 
         // We need to decrypt the record and redo the parsing.
-        let dtls = record.record();
-        let sequence = dtls.sequence;
+        let dtls = &parsed.record;
+        let content_type = dtls.content_type;
 
         // Anti-replay check (read-only, does not update window)
         if !decrypt.replay_check(sequence) {
             return Ok(None);
         }
 
-        // Get a reference to the buffer
-        let (aad, nonce) = decrypt.decryption_aad_and_nonce(dtls, &record.buffer);
+        // A protected fragment always holds the explicit nonce and the AEAD tag.
+        if (dtls.length as usize) < decrypt.min_protected_fragment_len() {
+            trace!("Discarding record: shorter than its record protection");
+            return Ok(None);
+        }
 
-        // Extract the buffer for decryption
-        let mut buffer = record.buffer;
+        // Get a reference to the buffer
+        let (aad, nonce) = decrypt.decryption_aad_and_nonce(dtls, &buffer);
+
         let explicit_nonce_len = decrypt.explicit_nonce_len();
 
         // Local shorthand for where the encrypted ciphertext starts
@@ -193,7 +219,14 @@ impl Record {
             let mut buffer = TmpBuf::new(ciphertext);
 
             // This decrypts in place.
-            decrypt.decrypt_data(&mut buffer, aad, nonce)?;
+            if let Err(e) = decrypt.decrypt_data(&mut buffer, aad, nonce) {
+                if !decrypt.can_discard_bad_protected_record() {
+                    return Err(e);
+                }
+
+                trace!("Discarding record: decrypt failed: {}", e);
+                return Ok(None);
+            }
 
             buffer.len()
         };
@@ -203,14 +236,27 @@ impl Record {
         // MAC verification succeeds."
         decrypt.replay_update(sequence);
 
+        // The record is now authenticated. Tell the handler so it can act on a
+        // confirmed-genuine record (e.g. mark the peer past its handshake).
+        decrypt.note_decrypted_record(content_type);
+
         // Update the length of the record.
         buffer[11] = (new_len >> 8) as u8;
         buffer[12] = new_len as u8;
 
-        let parsed = ParsedRecord::parse(&buffer, cs, explicit_nonce_len)?;
-        let parsed = Box::new(parsed);
+        let parsed = match ParsedRecord::parse(&buffer, cs, explicit_nonce_len) {
+            Ok(p) => Box::new(p),
+            Err(e) => {
+                trace!("Discarding record: parse after decrypt failed: {}", e);
+                return Ok(None);
+            }
+        };
 
-        Ok(Some(Record { buffer, parsed }))
+        Ok(Some(Record {
+            buffer,
+            parsed,
+            decrypted: true,
+        }))
     }
 
     pub fn record(&self) -> &DTLSRecord {
@@ -223,6 +269,11 @@ impl Record {
 
     pub fn first_handshake(&self) -> Option<&Handshake> {
         self.parsed.handshakes.first()
+    }
+
+    /// Whether the content was decrypted, i.e. authenticated, by this engine.
+    pub fn is_decrypted(&self) -> bool {
+        self.decrypted
     }
 
     pub fn is_handled(&self) -> bool {
@@ -286,18 +337,30 @@ impl ParsedRecord {
 /// to decrypt records, classify control records, and queue only the records that
 /// should survive into `Incoming`.
 pub trait RecordHandler {
+    /// Take a buffer from the pool that consumed records return their buffer to.
+    fn pop_buffer(&mut self) -> Buf;
     fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error>;
     fn is_peer_encryption_enabled(&self) -> bool;
     fn replay_check(&self, seq: Sequence) -> bool;
     fn replay_update(&mut self, seq: Sequence);
     fn decryption_aad_and_nonce(&self, dtls: &DTLSRecord, buf: &[u8]) -> (Aad, Nonce);
     fn explicit_nonce_len(&self) -> usize;
+    /// Shortest fragment the negotiated suite can protect (explicit nonce and tag).
+    fn min_protected_fragment_len(&self) -> usize;
     fn decrypt_data(
         &mut self,
         ciphertext: &mut TmpBuf,
         aad: Aad,
         nonce: Nonce,
     ) -> Result<(), Error>;
+
+    /// Whether a record that fails to decrypt is discarded instead of reported.
+    fn can_discard_bad_protected_record(&self) -> bool {
+        false
+    }
+
+    /// Called once a record has been successfully decrypted, i.e. authenticated.
+    fn note_decrypted_record(&mut self, _content_type: ContentType) {}
 }
 
 fn parse_handshakes(
@@ -381,6 +444,10 @@ mod tests {
     }
 
     impl RecordHandler for TestHandler {
+        fn pop_buffer(&mut self) -> Buf {
+            Buf::new()
+        }
+
         fn classify_record(&mut self, record: Record) -> Result<Option<Record>, Error> {
             self.classify_calls += 1;
             if record.record().content_type == ContentType::Alert {
@@ -408,6 +475,10 @@ mod tests {
 
         fn explicit_nonce_len(&self) -> usize {
             panic!("explicit_nonce_len should not be called for plaintext tests");
+        }
+
+        fn min_protected_fragment_len(&self) -> usize {
+            panic!("min_protected_fragment_len should not be called for plaintext tests");
         }
 
         fn decrypt_data(

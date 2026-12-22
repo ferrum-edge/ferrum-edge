@@ -23,7 +23,8 @@
 //! Step-vocabulary audit: every `H3Step` variant is exercised in this file.
 //! The connection-phase test covers `RejectHandshake`, `DropInitialPacket`,
 //! and explicit `AcceptHandshake`; the mid-body fault matrix covers
-//! `SendStreamReset` and `SendGoaway` before the declared body completes.
+//! `SendStreamReset` and `SendGoaway` before the declared body completes;
+//! `TerminateStream` and `StopRequestBody` end one request without a fault.
 
 #![allow(clippy::bool_assert_comparison)]
 
@@ -2982,7 +2983,18 @@ async fn raw_h2c_request(
     method: &str,
     extra_headers: &[(&str, &str)],
 ) -> Result<RawH2Response, Box<dyn std::error::Error + Send + Sync>> {
-    use http_body_util::{BodyExt, Empty};
+    raw_h2c_request_with_body(url, method, extra_headers, Bytes::new()).await
+}
+
+/// [`raw_h2c_request`] with a request body. The response is read as soon as its
+/// head arrives, whether or not the whole body has been sent.
+async fn raw_h2c_request_with_body(
+    url: &str,
+    method: &str,
+    extra_headers: &[(&str, &str)],
+    request_body: Bytes,
+) -> Result<RawH2Response, Box<dyn std::error::Error + Send + Sync>> {
+    use http_body_util::{BodyExt, Full};
     use hyper::client::conn::http2;
     use hyper_util::rt::{TokioExecutor, TokioIo};
 
@@ -3002,7 +3014,7 @@ async fn raw_h2c_request(
     for (k, v) in extra_headers {
         builder = builder.header(*k, *v);
     }
-    let req = builder.body(Empty::<bytes::Bytes>::new())?;
+    let req = builder.body(Full::new(request_body))?;
     let resp = tokio::time::timeout(Duration::from_secs(15), sender.send_request(req)).await??;
 
     let status = resp.status().as_u16();
@@ -6760,5 +6772,305 @@ async fn h3_grpc_backend_http_5xx_carries_backend_error_on_native_and_bridge() {
             );
         }
         drop((harness, probe, h2, h3));
+    }
+}
+
+// ────────────────────────────────────────────────────────────────────────────
+// A native HTTP/3 backend that ends one request's stream without a fault: it
+// refuses the request unprocessed, or answers before it has read the upload.
+// Neither says that HTTP/3 does not work for the backend, so the capability
+// stays `supported` although a TCP fallback is proven.
+// ────────────────────────────────────────────────────────────────────────────
+
+/// A gateway with both frontends in front of one backend: native HTTP/3 that
+/// runs `h3_steps` on its one pooled connection, and an HTTP/2 fallback that
+/// answers `fallback`.
+async fn spawn_h3_backend_with_proven_tcp_fallback(
+    ca_name: &str,
+    h3_steps: Vec<H3Step>,
+    retry: Option<Value>,
+) -> (GatewayHarness, u16, ScriptedH3Backend, ScriptedH2Backend) {
+    let ca = TestCa::new(ca_name).expect("ca");
+    let (cert, key) = ca.valid().expect("leaf");
+    let (tcp, udp) = reserve_colocated_tcp_udp().await.expect("backend ports");
+    let backend_port = tcp.port;
+    let h2 = spawn_h2_bridge_backend(tcp.into_listener(), &cert, &key, b"fallback");
+    let h3 = ScriptedH3Backend::builder(udp.into_socket(), H3TlsConfig::new(cert, key))
+        .steps(h3_steps)
+        .spawn()
+        .expect("h3 backend");
+    let mut config: Value =
+        serde_yaml::from_str(&file_mode_yaml_for_h3(backend_port)).expect("fixture config");
+    if let Some(retry) = retry {
+        config["proxies"][0]["retry"] = retry;
+    }
+    let (harness, _, https_port) = spawn_h3_harness_with_explicit_https_port_config_and_env(
+        to_file_mode_yaml(&config),
+        true,
+        None,
+        &[("FERRUM_HTTP3_CONNECTIONS_PER_BACKEND", "1")],
+    )
+    .await;
+    let entry = wait_for_h3_class(&harness, "supported", Duration::from_secs(15))
+        .await
+        .expect("capability probe")
+        .expect("native H3 must be selected");
+    assert_eq!(
+        entry["plain_http"]["h2_tls"].as_str(),
+        Some("supported"),
+        "the TCP fallback must be proven, or no failure could downgrade HTTP/3: {entry:#?}"
+    );
+    (harness, https_port, h3, h2)
+}
+
+/// Send one complete request through the `h2` (cleartext) or `h3` frontend.
+async fn request_through(
+    frontend: &str,
+    harness: &GatewayHarness,
+    https_port: u16,
+    method: http::Method,
+    path: &str,
+    body: &'static [u8],
+) -> (u16, String) {
+    if frontend == "h2" {
+        let response = raw_h2c_request_with_body(
+            &harness.proxy_url(path),
+            method.as_str(),
+            &[],
+            Bytes::from_static(body),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{frontend} {path}: {error}"));
+        return (
+            response.status,
+            String::from_utf8_lossy(&response.body).into_owned(),
+        );
+    }
+    let response = Http3Client::insecure()
+        .expect("h3 client")
+        .get_with_options(
+            &format!("https://127.0.0.1:{https_port}{path}"),
+            GetOptions::default()
+                .method(method)
+                .header("content-length", body.len().to_string())
+                .body(Bytes::from_static(body)),
+        )
+        .await
+        .unwrap_or_else(|error| panic!("{frontend} {path}: {error}"));
+    (response.status.as_u16(), response.body_text())
+}
+
+async fn assert_h3_still_supported(harness: &GatewayHarness, context: &str) {
+    let entry = fetch_capability_entry(harness)
+        .await
+        .expect("capability lookup")
+        .expect("capability entry");
+    assert_eq!(
+        entry["plain_http"]["h3"].as_str(),
+        Some("supported"),
+        "{context} must not downgrade the backend's HTTP/3 capability: {entry:#?}\n\
+         --- gateway logs ---\n{}",
+        harness.captured_combined().unwrap_or_default()
+    );
+}
+
+/// `H3_REQUEST_REJECTED` proves the backend did not process the request (RFC
+/// 9114 §4.1.1), so the connect-failure retry policy sends it again, a `POST`
+/// included, on the same connection. A request rejected on every attempt fails
+/// on its own and leaves the backend on HTTP/3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_rejected_request_is_replayed_without_a_capability_downgrade() {
+    const H3_REQUEST_REJECTED: u64 = 0x10b;
+    const PAYLOAD: &[u8] = b"replayed-request-body";
+
+    for frontend in ["h2", "h3"] {
+        let (harness, https_port, h3, _h2) = spawn_h3_backend_with_proven_tcp_fallback(
+            "h3-request-rejected",
+            vec![
+                H3Step::AcceptStream,
+                H3Step::TerminateStream(H3_REQUEST_REJECTED),
+                H3Step::AcceptStream,
+                H3Step::ReadRequestData,
+                H3Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "text/plain".into()),
+                ]),
+                H3Step::RespondData(Bytes::from_static(b"replayed")),
+                H3Step::RespondTrailers(vec![]),
+                H3Step::AcceptStream,
+                H3Step::TerminateStream(H3_REQUEST_REJECTED),
+                H3Step::AcceptStream,
+                H3Step::TerminateStream(H3_REQUEST_REJECTED),
+                H3Step::StallFor(Duration::from_secs(30)),
+            ],
+            // Only the connect-failure rule can replay a POST here.
+            Some(json!({
+                "max_retries": 1,
+                "retryable_status_codes": [],
+                "retryable_methods": ["GET"],
+                "retry_on_connect_failure": true
+            })),
+        )
+        .await;
+        let connections = h3.accepted_handshakes();
+
+        let (status, body) = request_through(
+            frontend,
+            &harness,
+            https_port,
+            http::Method::POST,
+            "/api/rejected-once",
+            PAYLOAD,
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (200, "replayed"),
+            "{frontend}: the rejected request must be sent again over HTTP/3; gateway logs:\n{}",
+            harness.captured_combined().unwrap_or_default()
+        );
+        let requests = h3.received_requests().await;
+        assert_eq!(requests.len(), 2, "{frontend}: {requests:?}");
+        assert_eq!(requests[1].method, "POST");
+        assert_eq!(
+            requests[1].body, PAYLOAD,
+            "{frontend}: the retry must replay the retained request body"
+        );
+
+        let (status, _) = request_through(
+            frontend,
+            &harness,
+            https_port,
+            http::Method::POST,
+            "/api/rejected-twice",
+            PAYLOAD,
+        )
+        .await;
+        assert_eq!(
+            status, 502,
+            "{frontend}: a request rejected on every attempt fails"
+        );
+        assert_eq!(h3.received_requests().await.len(), 4, "{frontend}");
+        assert_h3_still_supported(&harness, "a rejected request").await;
+        assert_eq!(
+            h3.accepted_handshakes(),
+            connections,
+            "{frontend}: a rejected request must leave the pooled connection in place"
+        );
+        assert!(
+            h3.step_errors().await.is_empty(),
+            "{frontend}: {:?}",
+            h3.step_errors().await
+        );
+    }
+}
+
+/// A backend may answer before it has read the whole request and then stop the
+/// upload with `H3_NO_ERROR` (RFC 9114 §4.1). The client gets that response, and
+/// the next request still goes to the backend over HTTP/3.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_early_response_to_an_unfinished_upload_is_delivered_without_a_downgrade() {
+    const H3_NO_ERROR: u64 = 0x100;
+    // More than the scripted backend's flow-control window, so the upload
+    // cannot end before the backend stops it.
+    const UPLOAD_BYTES: usize = 4 * 1024 * 1024;
+
+    for frontend in ["h2", "h3"] {
+        let (harness, https_port, h3, _h2) = spawn_h3_backend_with_proven_tcp_fallback(
+            "h3-early-response",
+            vec![
+                H3Step::AcceptStream,
+                H3Step::RespondHeaders(vec![
+                    (":status", "413".into()),
+                    ("content-type", "text/plain".into()),
+                ]),
+                H3Step::RespondData(Bytes::from_static(b"too large")),
+                H3Step::StopRequestBody(H3_NO_ERROR),
+                H3Step::RespondTrailers(vec![]),
+                H3Step::AcceptStream,
+                H3Step::RespondHeaders(vec![
+                    (":status", "200".into()),
+                    ("content-type", "text/plain".into()),
+                ]),
+                H3Step::RespondData(Bytes::from_static(b"next")),
+                H3Step::RespondTrailers(vec![]),
+                H3Step::StallFor(Duration::from_secs(30)),
+            ],
+            None,
+        )
+        .await;
+
+        let (status, body) = if frontend == "h2" {
+            let response = raw_h2c_request_with_body(
+                &harness.proxy_url("/api/upload"),
+                "POST",
+                &[],
+                Bytes::from(vec![b'u'; UPLOAD_BYTES]),
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{frontend} upload: {error}"));
+            assert_eq!(response.body_error, None, "{frontend}");
+            (response.status, response.body)
+        } else {
+            let mut upload = Http3Client::insecure()
+                .expect("h3 client")
+                .open_request_stream_with_content_type(
+                    &format!("https://127.0.0.1:{https_port}/api/upload"),
+                    "application/octet-stream",
+                    &[],
+                )
+                .await
+                .expect("open upload");
+            // An upload with no end of its own: the gateway must end it.
+            let chunk = Bytes::from(vec![b'u'; 64 * 1024]);
+            let stopped = tokio::time::timeout(Duration::from_secs(20), async {
+                loop {
+                    if let Err(error) = upload.send_raw_data(chunk.clone()).await {
+                        break error.to_string();
+                    }
+                }
+            })
+            .await
+            .expect("the gateway must stop the client's upload");
+            assert!(
+                stopped.contains("H3_NO_ERROR"),
+                "the client must learn that its request was answered, not failed: {stopped}"
+            );
+            let (status, _) = upload.recv_response().await.expect("early response");
+            let (body, _) = upload
+                .recv_body_and_trailers()
+                .await
+                .expect("early response body");
+            (status.as_u16(), body.to_vec())
+        };
+        assert_eq!(
+            (status, body.as_slice()),
+            (413, b"too large".as_slice()),
+            "{frontend}: the backend's early response must reach the client; gateway logs:\n{}",
+            harness.captured_combined().unwrap_or_default()
+        );
+
+        let (status, body) = request_through(
+            frontend,
+            &harness,
+            https_port,
+            http::Method::GET,
+            "/api/next",
+            b"",
+        )
+        .await;
+        assert_eq!(
+            (status, body.as_str()),
+            (200, "next"),
+            "{frontend}: the next request must still use HTTP/3"
+        );
+        assert_h3_still_supported(&harness, "an early response").await;
+        assert!(
+            h3.step_errors().await.is_empty(),
+            "{frontend}: {:?}",
+            h3.step_errors().await
+        );
     }
 }

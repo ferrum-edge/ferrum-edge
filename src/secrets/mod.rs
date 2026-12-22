@@ -453,6 +453,18 @@ pub(crate) fn redact_log_record(record: &mut Vec<u8>, source: LogRecordSource) {
     }
 }
 
+/// Length of `text` without a resolved value it ends in the middle of.
+///
+/// `text` is the escaped body of a JSON string that is being cut short. Both
+/// redaction passes match a resolved value as a whole, so its beginning, left
+/// at the end of a cut string, would pass them.
+pub(crate) fn len_without_partial_secret(text: &[u8]) -> usize {
+    if !REDACTION_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
+        return text.len();
+    }
+    redaction_plan().map_or(text.len(), |plan| plan.len_without_partial_candidate(text))
+}
+
 /// Template for the record emitted in place of one that cannot be structurally
 /// sanitized.
 ///
@@ -1155,6 +1167,24 @@ impl RedactionPlan {
                     .iter()
                     .any(|candidate| bytes[index..].starts_with(candidate.as_bytes()))
         })
+    }
+
+    /// Where a trailing incomplete candidate starts in `text`, or its length.
+    fn len_without_partial_candidate(&self, text: &[u8]) -> usize {
+        // Candidates are ordered longest-first.
+        let longest = self.candidates.first().map_or(0, String::len);
+        let first_start = (text.len() + 1).saturating_sub(longest);
+        (first_start..text.len())
+            .find(|&start| {
+                let tail = &text[start..];
+                self.first_bytes[text[start] as usize]
+                    && self
+                        .candidates
+                        .iter()
+                        .take_while(|candidate| candidate.len() > tail.len())
+                        .any(|candidate| candidate.as_bytes().starts_with(tail))
+            })
+            .unwrap_or(text.len())
     }
 
     /// Parse one serialized log record, redact its values, and reserialize.
