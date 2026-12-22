@@ -108,7 +108,7 @@ fn controller_withholds_skipped_resource_values_and_retains_status_errors() {
 
 #[test]
 fn controller_fault_delay_warning_retains_the_fixed_cap() {
-    let resource = object(
+    let mut resource = object(
         "VirtualService",
         json!({
             "hosts": ["example.com"],
@@ -118,6 +118,9 @@ fn controller_fault_delay_warning_retains_the_fixed_cap() {
             }]
         }),
     );
+    // The ids of a route embed its name, so the route is only translated when
+    // an id accepts every character of the name.
+    resource.metadata.name = "UNREGISTERED_name".to_string();
     let ((translation, errors), logs) = diagnostic_logs::capture_logs(|| {
         translate_with_skip_retries(&[resource], options(), &ControllerMetrics::default())
             .expect("oversized delay must clamp")

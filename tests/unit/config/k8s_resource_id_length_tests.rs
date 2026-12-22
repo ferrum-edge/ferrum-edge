@@ -211,7 +211,9 @@ fn l4_gateway(namespace: &str) -> K8sObject {
     )
 }
 
-/// A TCPRoute or UDPRoute with two weighted backends on listener `section`.
+/// A TCPRoute or UDPRoute with two weighted backends on listener `section`. A
+/// TCPRoute dials the first one directly; a UDPRoute balances over both, so
+/// only a UDPRoute has an upstream.
 fn l4_route(kind: &str, namespace: &str, name: &str, section: &str) -> K8sObject {
     object(
         kind,
@@ -466,7 +468,7 @@ fn every_id_of_a_long_named_l4_route_fits() {
     let ports: BTreeSet<Option<u16>> = config.proxies.iter().map(|p| p.listen_port).collect();
     assert_eq!(ports, BTreeSet::from([Some(9000), Some(9053)]));
     let (proxies, upstreams) = (proxy_ids(&config), upstream_ids(&config));
-    assert_eq!((proxies.len(), upstreams.len()), (2, 2));
+    assert_eq!((proxies.len(), upstreams.len()), (2, 1));
     assert!(
         proxies
             .iter()
@@ -478,6 +480,32 @@ fn every_id_of_a_long_named_l4_route_fits() {
             .iter()
             .all(|id| id.starts_with(&format!("gwapi-l4-upstream-{namespace}-v"))),
         "{upstreams:?}"
+    );
+    assert_ids_accepted(&config);
+}
+
+#[test]
+fn short_named_l4_routes_of_two_kinds_keep_their_exact_ids() {
+    let (config, refused) = translate(&[
+        gateway_class(),
+        l4_gateway("team-a"),
+        l4_route("TCPRoute", "team-a", "dns", "tcp"),
+        l4_route("UDPRoute", "team-a", "dns", "udp"),
+    ]);
+    assert_eq!(refused, HashMap::new());
+    assert_eq!(
+        proxy_ids(&config),
+        BTreeSet::from(
+            [
+                "gwapi-l4-team-a-dns-tcproute-0",
+                "gwapi-l4-team-a-dns-udproute-0",
+            ]
+            .map(str::to_string)
+        )
+    );
+    assert_eq!(
+        upstream_ids(&config),
+        BTreeSet::from(["gwapi-l4-upstream-team-a-dns-udproute-0".to_string()])
     );
     assert_ids_accepted(&config);
 }
@@ -509,6 +537,10 @@ fn an_invalid_generated_id_refuses_only_the_object_that_owns_it() {
         ),
         (
             l4_route("TCPRoute", "team-a", BAD, "tcp"),
+            "Proxy ID: ID \"gwapi-l4-team-a-bad name-tcproute-0\" is invalid",
+        ),
+        (
+            l4_route("UDPRoute", "team-a", BAD, "udp"),
             "an upstream generated from this route has an invalid id",
         ),
     ] {
