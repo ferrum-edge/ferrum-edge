@@ -96,7 +96,9 @@ per-datagram recoverable original address, and there is no UDP equivalent of
   TPROXY rules and routing go in together or not at all, never the silent
   half-state), and (b) the load-bearing routing **ADD** commands are **not**
   `|| true` (a failed add aborts the script). Only the delete-before-add stays
-  best-effort. **Idempotent setup:** `ip rule add` appends, so the rule is assigned
+  best-effort. The Ambient producers skip the IPv6 half in a network namespace
+  that has no IPv6 address at all, not even `::1`: the kernel refuses the IPv6
+  route there, and no IPv6 datagram can leave. **Idempotent setup:** `ip rule add` appends, so the rule is assigned
   the explicit priority (`100`) and is delete-by-priority **before** add (and the
   route is delete-before-add), so a re-run of the setup script (an init-container
   restart, or an Ambient per-pod producer retry before cleanup) never stacks a

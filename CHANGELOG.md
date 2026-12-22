@@ -1255,6 +1255,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Releases already spooling at the mount root should keep that path or migrate
   while stopped, as documented in the chart README.
 
+- **Ambient captures outbound IPv6 by default.** The node agent and Ambient UDP
+  capture used `0.0.0.0/0` when no include range was set, so in `local_pod` mode a
+  dual-stack pod's IPv6 connections were not captured. The default is now
+  `0.0.0.0/0,::/0` (also in the chart), and the Ambient proxy listens on `[::1]`
+  next to `127.0.0.1`. An IPv4 peer dialled through an IPv6 socket follows the
+  IPv4 ranges, and loopback connections are never captured. An explicit IPv4-only
+  list keeps its meaning, and the node agent warns for each enrolled pod with an
+  IPv6 address. **Breaking** for dual-stack and IPv6-only pods; see the upgrade
+  guide.
+
 - **Mesh: `meshConfig.outboundTrafficPolicy` in the root-namespace `istio`
   ConfigMap is now enforced (#7808).** The ConfigMap parser read only
   `extensionProviders` and `defaultProviders`, so a mesh-wide

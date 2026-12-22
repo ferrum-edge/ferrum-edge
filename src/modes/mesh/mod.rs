@@ -260,8 +260,8 @@ pub struct MeshListener {
     ///
     /// Only ever `true` for a wildcard TCP capture listener: those must serve
     /// whichever address families the installed `iptables` / `ip6tables`
-    /// REDIRECT rules divert at them, and a family with rules but no listener is
-    /// an `ECONNREFUSED` black hole. Always `false` for a specific-address
+    /// REDIRECT rules (or, in Ambient, the connect hooks) divert at them, and a
+    /// family with rules but no listener is an `ECONNREFUSED` black hole. Always `false` for a specific-address
     /// (loopback) bind, where each family gets its own listener instead — a
     /// dual-stack socket only receives v4-mapped traffic on the WILDCARD.
     pub dual_stack: bool,
@@ -1211,20 +1211,13 @@ impl MeshRuntimeConfig {
                 listeners
             }
             MeshTopology::Ambient => {
-                let mut listeners = vec![
-                    MeshListener {
-                        direction: MeshTrafficDirection::Outbound,
-                        kind: MeshListenerKind::PlaintextCapture,
-                        addr: self.outbound_listen_addr,
-                        dual_stack: false,
-                    },
-                    MeshListener {
-                        direction: MeshTrafficDirection::Inbound,
-                        kind: MeshListenerKind::HboneTermination,
-                        addr: self.hbone_listen_addr,
-                        dual_stack: false,
-                    },
-                ];
+                let mut listeners = self.ambient_outbound_capture_listeners();
+                listeners.push(MeshListener {
+                    direction: MeshTrafficDirection::Inbound,
+                    kind: MeshListenerKind::HboneTermination,
+                    addr: self.hbone_listen_addr,
+                    dual_stack: false,
+                });
                 listeners.extend(self.udp_capture_listener());
                 listeners
             }
@@ -1246,6 +1239,30 @@ impl MeshRuntimeConfig {
                 dual_stack: false,
             }],
         }
+    }
+
+    /// The Ambient outbound capture listeners: one address set that serves both
+    /// address families.
+    ///
+    /// The connect hooks hand a captured connection to the loopback address of
+    /// its own family, `127.0.0.1` for IPv4 and `::1` for IPv6, so an IPv4
+    /// listener alone refuses every captured IPv6 connection. The capture ranges
+    /// belong to the node-agent, a separate process, so the plan does not depend
+    /// on them.
+    ///
+    /// A specific address stays as configured: the hooks never send a connection
+    /// to one, in either family, so there is no other half to add.
+    fn ambient_outbound_capture_listeners(&self) -> Vec<MeshListener> {
+        sidecar_capture_listener_addrs(self.outbound_listen_addr, true)
+            .unwrap_or_else(|_| vec![(self.outbound_listen_addr, false)])
+            .into_iter()
+            .map(|(addr, dual_stack)| MeshListener {
+                direction: MeshTrafficDirection::Outbound,
+                kind: MeshListenerKind::PlaintextCapture,
+                addr,
+                dual_stack,
+            })
+            .collect()
     }
 
     /// Whether this Sidecar must serve IPv6 CAPTURED TCP, i.e. whether
@@ -24287,8 +24304,10 @@ async fn arm_mesh_runtime_startup(
         local_source_recovery,
     ));
 
+    let listeners =
+        without_unavailable_ipv6_loopback(runtime.listener_plan(), ipv6_loopback_available);
     info!(
-        listeners = runtime.listener_plan().len(),
+        listeners = listeners.len(),
         inbound_mtls_mode = %sanitize_startup_scalar(format!("{inbound_mtls_mode:?}")),
         "Mesh listener plan prepared"
     );
@@ -24298,7 +24317,7 @@ async fn arm_mesh_runtime_startup(
     // admin bind cannot be hidden by the unconditional readiness store below.
     let mut startup_signals = admin_startup_signals;
     let mesh_topology = runtime.topology;
-    for listener in runtime.listener_plan() {
+    for listener in listeners {
         // Termination listeners resolve their `ServerConfig` per connection
         // from the live PeerAuthentication policy. Every other planned kind is
         // a plaintext capture listener and terminates no TLS: the captured
@@ -29481,6 +29500,60 @@ fn sidecar_capture_listener_addrs(
          FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs)",
         if ip.is_ipv4() { "IPv4" } else { "IPv6" }
     ))
+}
+
+/// Drop the `[::1]` half of a loopback capture pair in a network namespace that
+/// has no IPv6 loopback address.
+///
+/// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
+/// downgrade. IPv6 capture is planned without knowing whether the pod has IPv6,
+/// and an IPv4-only pod must still start. Only a `[::1]` listener whose `127.0.0.1`
+/// twin is planned on the same port is dropped, so an address the operator set
+/// to `[::1]` alone still fails startup when it cannot be bound. No traffic
+/// escapes capture through the missing listener: without `::1` a redirected
+/// IPv6 connection cannot be delivered, so it fails instead of leaving the pod.
+///
+/// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
+pub fn without_unavailable_ipv6_loopback(
+    mut listeners: Vec<MeshListener>,
+    ipv6_loopback_available: impl FnOnce() -> bool,
+) -> Vec<MeshListener> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    let ipv4_loopback: Vec<(MeshTrafficDirection, MeshListenerKind, u16)> = listeners
+        .iter()
+        .filter(|listener| listener.addr.ip() == IpAddr::V4(Ipv4Addr::LOCALHOST))
+        .map(|listener| (listener.direction, listener.kind, listener.addr.port()))
+        .collect();
+    let is_paired_ipv6_loopback = |listener: &MeshListener| {
+        listener.addr.ip() == IpAddr::V6(Ipv6Addr::LOCALHOST)
+            && ipv4_loopback.contains(&(listener.direction, listener.kind, listener.addr.port()))
+    };
+    if !listeners.iter().any(is_paired_ipv6_loopback) || ipv6_loopback_available() {
+        return listeners;
+    }
+    listeners.retain(|listener| {
+        if !is_paired_ipv6_loopback(listener) {
+            return true;
+        }
+        warn!(
+            direction = ?listener.direction,
+            addr = %sanitize_startup_scalar(listener.addr),
+            "This network namespace has no IPv6 loopback address; mesh capture listens on the \
+             IPv4 loopback address alone"
+        );
+        false
+    });
+    listeners
+}
+
+/// Whether `::1` can be bound here. Only "this namespace has no IPv6" counts as
+/// unavailable; any other error is left for the listener's own bind to report.
+fn ipv6_loopback_available() -> bool {
+    match std::net::TcpListener::bind((std::net::Ipv6Addr::LOCALHOST, 0)) {
+        Ok(_) => true,
+        Err(e) => !crate::socket_opts::is_ipv6_unavailable_io_error(&e),
+    }
 }
 
 fn parse_socket_addr(key: &str, raw: &str) -> Result<SocketAddr, String> {
@@ -40861,12 +40934,14 @@ mod tests {
                     MeshRuntimeConfig::from_env_config(&env).expect("mesh runtime config");
                 let plan = runtime.listener_plan();
 
-                assert_eq!(plan.len(), 2);
-                assert!(plan.iter().any(|listener| {
-                    listener.direction == MeshTrafficDirection::Outbound
-                        && listener.kind == MeshListenerKind::PlaintextCapture
-                        && listener.addr.port() == 15001
-                }));
+                assert_eq!(plan.len(), 3);
+                for loopback in ["127.0.0.1:15001", "[::1]:15001"] {
+                    assert!(plan.iter().any(|listener| {
+                        listener.direction == MeshTrafficDirection::Outbound
+                            && listener.kind == MeshListenerKind::PlaintextCapture
+                            && listener.addr.to_string() == loopback
+                    }));
+                }
                 assert!(plan.iter().any(|listener| {
                     listener.direction == MeshTrafficDirection::Inbound
                         && listener.kind == MeshListenerKind::HboneTermination

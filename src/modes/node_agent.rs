@@ -592,6 +592,8 @@ impl NodeAgentConfig {
                     .to_string(),
             );
         }
+        // NodeWaypoint captures IPv6 even when an explicit list names IPv4 ranges
+        // only. The default list already covers both families.
         if node_waypoint_in_netns
             && !capture_config
                 .include_cidrs
@@ -610,8 +612,8 @@ impl NodeAgentConfig {
         // is a generic per-pod map; publishing it does NOT change eBPF/redirect
         // behavior — that stays gated on `node_waypoint_in_netns` via the capture
         // contract, so a plain Ambient (LocalPod) deployment gets the registry for
-        // the UDP producer WITHOUT the NodeWaypoint `::/0` include / connect4-deferral
-        // posture. The UDP gate is `udp_capture_enabled && topology == ambient`,
+        // the UDP producer WITHOUT the NodeWaypoint forced `::/0` include /
+        // connect4-deferral posture. The UDP gate is `udp_capture_enabled && topology == ambient`,
         // but is NOT anded with `outbound_capture_enabled`: the producer binds its own
         // `FERRUM_MESH_CAPTURE_UDP_PORT` inside each pod netns and does not use the
         // TCP `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` listener at all, so a port-0
@@ -1143,6 +1145,43 @@ fn cidr_is_ipv6(cidr: &str) -> bool {
     addr.parse::<std::net::IpAddr>()
         .map(|ip| ip.is_ipv6())
         .unwrap_or(false)
+}
+
+/// Warn when a pod has an IPv6 address and the configured capture ranges name
+/// IPv4 only.
+///
+/// An explicit range list replaces the default for both address families, so a
+/// list written for an IPv4 cluster leaves every IPv6 connection of a dual-stack
+/// pod outside the mesh. Nothing else reports that: the pod enrolls and its IPv4
+/// traffic is captured. An IPv6 range in either list says the operator decided
+/// about IPv6. A pod with an `includeOutboundPorts` policy is captured by port,
+/// not by range.
+fn warn_if_pod_ipv6_outside_capture_ranges(config: &NodeAgentConfig, state: &PodAttachmentState) {
+    let Some(pod_ip6) = state.pod_ip6 else {
+        return;
+    };
+    let capture = &config.capture_config;
+    if !capture.outbound_capture_enabled
+        || state.include_ports_policy.is_some()
+        || capture.include_cidrs.is_empty()
+        || capture
+            .include_cidrs
+            .iter()
+            .chain(&capture.exclude_cidrs)
+            .any(|cidr| cidr_is_ipv6(cidr))
+    {
+        return;
+    }
+    warn!(
+        pod_uid = %crate::startup::sanitize_k8s_identifier(&state.pod_uid),
+        pod_name = %crate::startup::sanitize_k8s_identifier(&state.pod_name),
+        namespace = %crate::startup::sanitize_k8s_identifier(&state.namespace),
+        pod_ip6 = %crate::startup::sanitize_k8s_identifier(pod_ip6),
+        "This pod has an IPv6 address, but FERRUM_MESH_CAPTURE_INCLUDE_CIDRS names IPv4 ranges \
+         only: its outbound IPv6 connections are not captured. Add an IPv6 range such as ::/0 to \
+         capture them, or name one in FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS to leave them out on \
+         purpose"
+    );
 }
 
 fn node_agent_node_source_ips_from_env() -> Result<NodeSourceIps, String> {
@@ -7752,9 +7791,13 @@ fn handle_pod_added_inner(
             let pod_ip_reconcile = reconcile_existing_pod_ip(
                 backend, config, metrics, &state_key, pod_uid, pod_ip, &mut state,
             );
+            let had_pod_ip6 = state.pod_ip6.is_some();
             let pod_ip6_reconcile = reconcile_existing_pod_ip6(
                 backend, config, metrics, &state_key, pod_uid, pod_ip6, &mut state,
             );
+            if !had_pod_ip6 {
+                warn_if_pod_ipv6_outside_capture_ranges(config, &state);
+            }
             // Runs AFTER both pod-IP reconcilers so it works against the pod's
             // current addresses: an event that changes the pod IP *and* narrows
             // `containerPorts` moves the old scope with the address first, then
@@ -8314,6 +8357,7 @@ fn handle_pod_added_inner(
                 workload_identity_cgroups = state.workload_identity_cgroup_ids.len(),
                 "Pod enrolled for eBPF capture"
             );
+            warn_if_pod_ipv6_outside_capture_ranges(config, &state);
         } else {
             cleanup_partial_pod_enrollment(backend, pod_states, metrics, pod_uid, &state);
             remember_failed_pod_enrollment_with_merged_cleanup_state(
@@ -11147,6 +11191,10 @@ mod node_identity_scope_tests;
 mod host_network_skip_tests;
 
 #[cfg(test)]
+#[path = "../../tests/unit/gateway_core/node_agent_ipv6_capture_range_tests.rs"]
+mod ipv6_capture_range_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::capture::{CaptureMode, Ip6TablesMode};
@@ -11440,11 +11488,11 @@ mod tests {
     }
 
     #[test]
-    fn from_env_config_captures_ipv6_only_in_node_waypoint_mode() {
+    fn from_env_config_adds_ipv6_to_an_explicit_list_only_in_node_waypoint_mode() {
         // NodeWaypoint in-netns capture binds both pod-loopback families, so the
         // node-agent must include IPv6 destinations (connect6 redirects them to
-        // `[::1]`). Other proxy modes leave the normal IPv4-only default include
-        // shape alone.
+        // `[::1]`) even when the operator lists IPv4 ranges only. In the other
+        // proxy mode an explicit list keeps its meaning.
         let waypoint = EnvConfig {
             node_agent_proxy_mode: NodeAgentProxyMode::NodeWaypoint,
             ..EnvConfig::default()
@@ -11470,17 +11518,19 @@ mod tests {
             node_agent_proxy_mode: NodeAgentProxyMode::LocalPod,
             ..EnvConfig::default()
         };
-        with_env_vars(&[("FERRUM_NODE_AGENT_NODE_NAME", "node-b")], || {
-            let config = NodeAgentConfig::from_env_config(&local_pod)
-                .expect("node-agent config should parse");
-            assert!(
-                !config
+        let explicit_ipv4 = [
+            ("FERRUM_NODE_AGENT_NODE_NAME", "node-b"),
+            ("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS", "10.0.0.0/8"),
+        ];
+        with_env_vars(&explicit_ipv4, || {
+            let include_cidrs = |env: &EnvConfig| {
+                NodeAgentConfig::from_env_config(env)
+                    .expect("node-agent config should parse")
                     .capture_config
                     .include_cidrs
-                    .iter()
-                    .any(|cidr| cidr == "::/0"),
-                "non-NodeWaypoint modes preserve the normal IPv4-only default include"
-            );
+            };
+            assert_eq!(include_cidrs(&local_pod), ["10.0.0.0/8"]);
+            assert_eq!(include_cidrs(&waypoint), ["10.0.0.0/8", "::/0"]);
         });
     }
 
@@ -11489,7 +11539,7 @@ mod tests {
         // #2013: a plain Ambient (LocalPod) node-agent with UDP capture enabled
         // must publish the per-pod registry so the mesh proxy's per-pod-netns UDP
         // producer can discover enrolled pods — WITHOUT taking on the NodeWaypoint
-        // `::/0` include / connect4-deferral posture (which stays gated on
+        // forced `::/0` include / connect4-deferral posture (which stays gated on
         // `node_waypoint_in_netns`).
         let local_pod = EnvConfig {
             node_agent_proxy_mode: NodeAgentProxyMode::LocalPod,
@@ -11500,6 +11550,7 @@ mod tests {
                 ("FERRUM_NODE_AGENT_NODE_NAME", "node-udp"),
                 ("FERRUM_MESH_CAPTURE_UDP_ENABLED", "true"),
                 ("FERRUM_MESH_TOPOLOGY", "ambient"),
+                ("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS", "10.0.0.0/8"),
             ],
             || {
                 let config = NodeAgentConfig::from_env_config(&local_pod)

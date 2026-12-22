@@ -187,7 +187,7 @@ pub static FERRUM_CIDR_EXCLUDE6: LpmTrie<CidrKey6, u8> = LpmTrie::with_max_entri
 #[map]
 pub static FERRUM_CIDR_INCLUDE4: LpmTrie<CidrKey4, u8> = LpmTrie::with_max_entries(1024, 0);
 
-/// IPv6 CIDRs to include for outbound capture.
+/// IPv6 CIDRs to include for outbound capture (default ::/0 = all).
 #[map]
 pub static FERRUM_CIDR_INCLUDE6: LpmTrie<CidrKey6, u8> = LpmTrie::with_max_entries(1024, 0);
 
