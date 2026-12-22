@@ -2474,7 +2474,7 @@ Non-string JSON values (numbers, booleans, objects, arrays) in the config are us
 
 ### Content-Type Awareness
 
-Body transformation only applies to JSON bodies (detected by `Content-Type` containing `application/json` or `+json`). A body whose `Content-Type` is present and non-JSON is passed through unchanged.
+Body transformation only applies to JSON bodies (detected by `Content-Type` containing `application/json` or `+json`). A body whose `Content-Type` is present and non-JSON is passed through unchanged. `request_transformer` also treats the request labels `text/json` and `application/x-json` as JSON. It refuses a JSON request body it cannot read (a content coding other than `identity`, a charset other than UTF-8, or bytes that are not one JSON document) with `400`; see [`request_transformer`](plugins.md#request_transformer).
 
 An **absent** `Content-Type` is treated as JSON, and the representation gate's claim predicate matches that exactly. The two must agree: if the gate declined untyped responses while the transform still tried to parse them, an untyped `gzip`, `206`, or malformed body would skip inspection, fail to parse inside the transform, and be forwarded with the protected field intact — the same `None`-conflation bypass the gate exists to close. The consequence is deliberate and fail-closed: with a body policy configured, an untyped response that is not parseable JSON is rejected rather than forwarded.
 

@@ -380,6 +380,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   were current when the dial began, and log a sampled warning when a fresh
   connection is already past its deadline.
 
+- **`ai_transcript_audit` reads compressed responses.** The response excerpt,
+  the outcome of an MCP call and `response_hash` were taken from the response
+  as sent, so an answer under `Content-Encoding` had no usable excerpt, no MCP
+  outcome, and a digest that depended on the coding. Buffered and streamed
+  `gzip`, `br` and `zstd` responses are now decoded first, within
+  `limits.max_redaction_scan_bytes`, and only when a record will be emitted or
+  an MCP outcome can still cause one. An MCP error inside a compressed answer
+  now counts for `always_capture_on_error`. A response that cannot be decoded
+  names its reason (`undecodable_content_encoding`, `decoded_size_limit` or
+  `decode_capacity`), its MCP calls report `result: undecodable`, which counts
+  as an error, and its digest covers the coded bytes under
+  `response_hash_scope: coded` or `coded_partial`. See the upgrade guide.
+
 - **Buffered gRPC-Web responses log the `grpc_status` and `grpc_message` of the
   same trailer frame (#8099).** The status was read from the final trailer
   frame, but a message recorded earlier could stay beside it. Both now come
@@ -844,6 +857,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   address stays the inner CONNECT authority, the NodeWaypoint's SPIFFE ID is pinned, and the
   original client is asserted as the source. There is no direct-dial fallback, and the
   direct-pod guard is unchanged. `connect-udp` tunnels take the same path (#8087).
+
+- **Failed frontend DTLS handshakes share their warnings.** A DTLS listener wrote
+  one `WARN` record per session whose opening datagram it could not use, whose first
+  reply it could not send, or whose client certificate it refused. Each of these is
+  now written at most once per second and listener, with `failures` (the listener's
+  total) and `suppressed` (the records withheld since the last one). The messages
+  are unchanged.
 
 - **ACME order for a directory name that resolves to a private address now reports the egress policy** (#7706): the public-only ACME connector refused the connection, but hyper wrapped the refusal as `client error (Connect)`, so the order request answered an opaque `502` that looked like an unreachable CA. The connector's refusal is now recognised anywhere in the error's source chain and answered as the existing `400` egress-policy error, with fixed wording that names neither the host nor the address. `docs/admin_api.md` now states that ACME CAs on private or reserved addresses are not supported.
 
@@ -1346,6 +1366,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   precedence the destination uses for itself. Captured TCP egress gets the same
   values once its target is selected.
 
+- **Editing one upstream keeps the discovered targets of the others (#8179).**
+  A reload that changed, added or removed an upstream kept the balancers of all
+  other upstreams, but reset their service-discovery targets to the authored
+  ones everywhere else. Until discovery next reported a change, the reload
+  cleared the circuit-breaker, passive-health and active-probe state of
+  discovered targets that still got traffic and stopped probing them,
+  CONNECT-UDP refused them and closed their open tunnels, and
+  `ferrum_upstream_targets` did not count them. A later edit of such an
+  upstream could also drop them from its balancer. Every reload now leaves the
+  target set of an upstream it does not change exactly as discovery last
+  published it.
+
 - **An unconditional `POST /restore` no longer publishes routes without their
   plugins.** Proxies were committed before their plugin configs and
   proxy↔plugin associations, in separate transactions, so a database-mode
@@ -1362,6 +1394,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   proxy-group plugin configs before proxies. That narrows the window but does
   not close it; a route's proxy-scoped plugins can still trail it. Pass the flag only while no live node polls the
   database, as `docs/admin_backup_restore.md` describes.
+
+- **`request_transformer` body rules apply to every JSON body or refuse it.** A
+  JSON body the rules cannot read (a `Content-Encoding` other than `identity`,
+  a charset other than UTF-8, or bytes that are not one UTF-8 JSON document) is
+  now refused with `400` instead of being forwarded without the configured
+  changes. The request labels `text/json` and `application/x-json` count as
+  JSON. Add `compression` with `decompress_request: true` to accept
+  compressed uploads. A member that differs from the path of a `remove`,
+  `update` or `rename` rule only in letter case is refused too, unless a rule
+  names that spelling. See `docs/upgrade_guide.md`.
 
 - **One non-numeric MongoDB `config_changes.sequence` no longer fails every
   Admin write with `503 sequence_unavailable` (#7727).** BSON sorts a string
@@ -1566,6 +1608,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   reference. See the upgrade guide (Gateway API Listener Certificates Fail Per
   Listener).
 
+- **Body inspection honours the encoding a body declares.**
+  `openapi_validator` and `body_validator` read every body as UTF-8 and ignored
+  a different `charset` in `Content-Type` or `encoding` in an XML declaration,
+  so they could judge other text than the backend decodes. They now refuse a
+  declared encoding that does not read the same as UTF-8, on requests and
+  responses, also in a multipart part or a form's `_charset_` field. An
+  ASCII-compatible charset such as `ISO-8859-1` stays accepted for ASCII text.
+  `waf` records `FE-ENCODING-001` for an encoding it cannot read in all of these
+  places, where it looked only at `Content-Type` before, and recognizes more
+  spellings and EBCDIC code pages. See the
+  [upgrade guide](docs/upgrade_guide.md#validators-refuse-a-body-in-an-encoding-they-cannot-read).
+
 - **Interim `1xx` responses from HTTP/3 backends are no longer taken as
   the final response (#7828).** A `103 Early Hints`, `100 Continue` or
   `102 Processing` from a native HTTP/3 backend became the client's response:
@@ -1745,6 +1799,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   it unset.
 
 - **Node-agent: the hostNetwork enrollment-skip `WARN` is logged once per pod.** It repeated on every watch event and every relist, and fired for hostNetwork system pods that never opted in. It is now a single `WARN` per opted-in pod (`ferrum.io/mesh` / `ferrum.io/inject`) until the pod is deleted; repeats and pods that never opted in log at `debug!`. (#7818)
+
+- **TLSRoutes that different data planes serve no longer compete for one SNI
+  hostname.** Gateway API `TLSRoute` conflicts were decided per listen port
+  over the whole cluster, so two Gateways in different namespaces that used the
+  same port and hostname left only one of the two routes programmed, although
+  each namespace has its own data plane. Conflicts are now decided per listen
+  port of a serving namespace. Routes that one data plane serves, through a
+  Gateway or a ListenerSet of another namespace, are still arbitrated: the more
+  specific listener hostname wins, then the older route.
 
 - **`ferrum-mesh` chart keeps every metrics Service when observability scrapes
   the control plane or east-west gateway (#7638).** The `---` before the
@@ -2101,6 +2164,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   probes must match it. The built-in `HEALTHCHECK` does not see a file passed
   to `run -s`; select the settings file with `FERRUM_CONF_PATH` so the probe
   uses the gateway's admin port. See `docs/upgrade_guide.md`.
+
+- **Applications in an enrolled pod can no longer take the outbound capture port
+  (eBPF capture).** The node-agent redirects a pod's outbound TCP to a port
+  inside the pod, `15001` by default. An application that bound the port first
+  kept the proxy's listener from opening there. The node-agent now also attaches
+  `bind4` and `bind6` hooks that refuse a TCP bind to that port with `EPERM`,
+  before the redirect becomes active and also while the proxy or the node-agent
+  restarts. This extends the rule of #8115 to eBPF capture. The gauge
+  `ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` shows pods in which
+  another socket already holds the port. **Breaking** for an application that
+  listens on the capture port in an enrolled pod. See the upgrade guide.
 
 - **Node-agent: the admin listener's loopback warning is logged.** With `FERRUM_NODE_AGENT_ADMIN_ENABLED=true` and neither `FERRUM_ADMIN_ALLOWED_CIDRS` nor `FERRUM_ADMIN_BIND_ADDRESS`, the listener stayed on loopback without the documented `warn!` naming the two opt-ins, because the warning only fired when a non-loopback bind was pinned back. It now fires for every bind with neither opt-in. (#7785)
 
