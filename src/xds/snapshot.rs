@@ -1,4 +1,5 @@
 use dashmap::DashMap;
+use dashmap::mapref::entry::Entry;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -44,7 +45,8 @@ impl XdsResource {
 
 /// Full xDS snapshot for one node ID. Node ID is a security boundary:
 /// snapshots are never shared across nodes even when their resources happen
-/// to be byte-identical.
+/// to be byte-identical. Streams of one node share one only when they declared
+/// the same capabilities, workload identity, and waypoint name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct XdsSnapshot {
     pub node_id: String,
@@ -121,13 +123,24 @@ impl XdsSnapshot {
     }
 }
 
-/// Lock-free per-node snapshot cache for ADS.
+/// Snapshot cache shared by the ADS streams.
+///
+/// Each entry is keyed by everything that shapes a snapshot except the config
+/// itself: the node state key plus the capabilities, workload identity, and
+/// waypoint name the stream declared (issue #8088). Streams with the same key
+/// share one `Arc<XdsSnapshot>`; streams of one node that declared different
+/// ones never see each other's. The config fingerprint stored with the entry
+/// decides whether it is current, so a config change needs no explicit
+/// invalidation.
 #[derive(Default)]
 pub struct XdsSnapshotCache {
     // ADS is gated by FERRUM_XDS_ENABLED and Phase B keeps node cardinality low.
     // Use DashMap's default sharding here; revisit with util::sharding when
     // mesh node counts become hot-path scale in later phases.
     snapshots: DashMap<String, CachedXdsSnapshot>,
+    /// Number of live streams using each key. The entry is evicted when the
+    /// last of them ends or moves to another key.
+    active_keys: DashMap<String, usize>,
 }
 
 struct CachedXdsSnapshot {
@@ -139,6 +152,40 @@ impl XdsSnapshotCache {
     pub fn new() -> Self {
         Self {
             snapshots: DashMap::new(),
+            active_keys: DashMap::new(),
+        }
+    }
+
+    /// Count one more live stream on `cache_key`. Call before the stream reads
+    /// or inserts a snapshot under that key, and pair with one
+    /// [`Self::release_key`].
+    pub fn retain_key(&self, cache_key: &str) {
+        match self.active_keys.entry(cache_key.to_string()) {
+            Entry::Occupied(mut entry) => *entry.get_mut() += 1,
+            Entry::Vacant(entry) => {
+                entry.insert(1);
+            }
+        }
+    }
+
+    /// Count one live stream less on `cache_key`, and evict its snapshot when
+    /// that was the last one. Returns `true` when it was.
+    ///
+    /// The eviction runs under the key's `active_keys` lock, so a successor
+    /// that retains the same key concurrently waits for it and can never have
+    /// the snapshot it inserts afterwards removed by its predecessor.
+    pub fn release_key(&self, cache_key: &str) -> bool {
+        match self.active_keys.entry(cache_key.to_string()) {
+            Entry::Occupied(mut entry) if *entry.get() > 1 => {
+                *entry.get_mut() -= 1;
+                false
+            }
+            Entry::Occupied(entry) => {
+                self.snapshots.remove(cache_key);
+                entry.remove();
+                true
+            }
+            Entry::Vacant(_) => false,
         }
     }
 

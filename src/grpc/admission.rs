@@ -123,8 +123,8 @@ pub const DEFAULT_CP_GRPC_MAX_STREAMS_PER_PRINCIPAL: usize = 2048;
 /// establishes). Deliberately unchanged by the issue #4531 resizing: this one
 /// is per node state key, not per fleet.
 pub const DEFAULT_CP_GRPC_MAX_STREAMS_PER_NODE: usize = 4;
-/// Default ceiling on distinct active node state keys. Bounds the node-scoped
-/// maps (snapshot cache, nonce tracker, workload identity, waypoint, scoping).
+/// Default ceiling on distinct active node state keys. ADS snapshots and nonces
+/// belong to streams (issue #8088), so the stream budgets bound them instead.
 ///
 /// A node state key exists only while at least one admitted stream holds it
 /// (registered on that stream's first request, removed when its last stream
@@ -133,13 +133,12 @@ pub const DEFAULT_CP_GRPC_MAX_STREAMS_PER_NODE: usize = 4;
 /// [`DEFAULT_CP_GRPC_MAX_TOTAL_STREAMS`] / `FERRUM_XDS_MAX_TOTAL_STREAMS`, or when
 /// the total-stream budget is unbounded (`0`). At the shipped defaults
 /// (`16384` > `8192`) it is a defense-in-depth ceiling that the total-stream
-/// budget reaches first — deliberately, so tightening the node map bound is an
+/// budget reaches first — deliberately, so tightening the node bound is an
 /// explicit operator choice rather than a surprise refusal on a large fleet.
 ///
 /// The unit here is also one node state key per DP **or per mesh workload**.
-/// Because the total-stream budget saturates first, the node-scoped maps hold
-/// at most `DEFAULT_CP_GRPC_MAX_TOTAL_STREAMS` entries in practice, so raising
-/// this ceiling does not raise the resident node-map footprint on its own.
+/// Because the total-stream budget saturates first, raising this ceiling does
+/// not raise the resident footprint on its own.
 pub const DEFAULT_CP_GRPC_MAX_ACTIVE_NODES: usize = 16384;
 /// Default maximum `Node.id` length in UTF-8 bytes. 253 is the DNS name
 /// ceiling, which covers every hostname / pod-identity shape Ferrum's own DP
@@ -155,9 +154,9 @@ pub const DEFAULT_XDS_FIRST_REQUEST_TIMEOUT_SECS: u64 = 30;
 ///
 /// Deliberately not truncated. A principal key is a security boundary — it
 /// keys the per-principal stream quota and, through [`node_state_key`], the
-/// mutable snapshot / nonce / workload-identity / waypoint / scoping state —
-/// so a client that could find two subjects sharing a key could alias another
-/// principal's mutable state and drain its quota. A 64-bit truncation is a
+/// per-node quota and the shared ADS snapshot cache — so a client that could
+/// find two subjects sharing a key could alias another principal's cached
+/// snapshot and drain its quota. A 64-bit truncation is a
 /// tractable collision target (~2^32 work by the birthday bound) for an
 /// attacker who freely chooses its own JWT `sub`; the full 256-bit digest is
 /// not.
