@@ -128,6 +128,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   declares both gRPC and WebSocket support, naming the plugin, omitted
   protocols, and how to opt in without changing which plugins run.
 
+- **The HTTP/3 to HTTP/2 gRPC bridge ends a failed call like the native HTTP/3
+  relay (#8104).** When the client's `SETTINGS_MAX_FIELD_SECTION_SIZE` made the
+  gateway refuse to send the response trailers, the bridge ended the stream
+  with a clean FIN and no `grpc-status`; it now resets it. A malformed request
+  body or trailer section refused after the response headers is now logged with
+  `grpc_status` `INVALID_ARGUMENT` instead of `UNKNOWN`.
+
 - **Kubernetes mesh: a refused `targetRefs` AuthorizationPolicy no longer
   cuts off every sidecar in its namespace (#7863).** Its fail-closed marker
   used to cover the policy's whole namespace (the whole mesh from the Istio
