@@ -13,7 +13,8 @@
 //!   passthrough route on one port (also when one is projected into the
 //!   other's namespace by a public `exportTo`);
 //! - two TCPRoutes attached to one TCP Gateway listener (from the Gateway's
-//!   namespace or from another namespace the listener admits);
+//!   namespace or from another namespace the listener admits), and later two
+//!   on one port of two Gateways (issue #8085);
 //! - one TCPRoute with two rules on a Gateway listener;
 //! - a VirtualService `tls[]` route and a TCPRoute on one port.
 //!
@@ -663,6 +664,196 @@ fn newer_tcproute_on_a_shared_listener_is_conflicted_and_opens_nothing() {
             Some("True".to_string())
         );
     }
+}
+
+/// `(sectionName, status, reason, message)` of one condition per parentRef.
+fn parent_conditions(
+    updates: &[GatewayApiStatusUpdate],
+    kind: &str,
+    name: &str,
+    condition: &str,
+) -> Vec<(String, String, String, String)> {
+    let update = updates
+        .iter()
+        .find(|update| update.kind == kind && update.name == name)
+        .unwrap_or_else(|| panic!("expected status for {kind} {name}: {updates:?}"));
+    let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
+    let mut found: Vec<(String, String, String, String)> = update.status["parents"]
+        .as_array()
+        .expect("route parents")
+        .iter()
+        .map(|parent| {
+            let entry = parent["conditions"]
+                .as_array()
+                .expect("parent conditions")
+                .iter()
+                .find(|entry| entry["type"] == condition)
+                .unwrap_or_else(|| panic!("missing {condition} in {parent}"));
+            (
+                text(&parent["parentRef"]["sectionName"]),
+                text(&entry["status"]),
+                text(&entry["reason"]),
+                text(&entry["message"]),
+            )
+        })
+        .collect();
+    found.sort();
+    found
+}
+
+fn tcp_listener(name: &str, port: u16) -> Value {
+    json!({
+        "name": name,
+        "port": port,
+        "protocol": "TCP",
+        "allowedRoutes": {
+            "kinds": [{"kind": "TCPRoute"}],
+            "namespaces": {"from": "All"}
+        }
+    })
+}
+
+/// Issue #8085: two Gateways of one serving namespace declare a TCP listener on
+/// port 9000. The newer route loses that port and nothing else.
+#[test]
+fn newer_tcproute_loses_only_the_port_another_gateway_listener_shares() {
+    let gateway = |name: &str, listeners: Value| {
+        let mut gateway = tcp_gateway(9000);
+        gateway.metadata.name = name.to_string();
+        gateway.spec["listeners"] = listeners;
+        gateway
+    };
+    let attached = |name: &str, created: &str, backend: &str, parents: Value| {
+        let mut route = tcp_route("infra", name, created, single_rule(backend));
+        route.spec["parentRefs"] = parents;
+        route
+    };
+    let older = attached(
+        "tcp-a",
+        "2026-01-01T00:00:00Z",
+        "pg-a",
+        json!([{"name": "first", "namespace": "infra", "sectionName": "db"}]),
+    );
+    let newer = attached(
+        "tcp-b",
+        "2026-02-01T00:00:00Z",
+        "pg-b",
+        json!([
+            {"name": "second", "namespace": "infra", "sectionName": "db"},
+            {"name": "second", "namespace": "infra", "sectionName": "own"}
+        ]),
+    );
+    let mut objects = vec![
+        gateway_class(),
+        gateway("first", json!([tcp_listener("db", 9000)])),
+        gateway(
+            "second",
+            json!([tcp_listener("db", 9000), tcp_listener("own", 9001)]),
+        ),
+        older,
+        newer,
+    ];
+
+    for reversed in [false, true] {
+        if reversed {
+            objects.reverse();
+        }
+        let (translation, skipped) = translate(&objects);
+        assert!(skipped.is_empty(), "no route is refused: {skipped:?}");
+        assert_data_plane_accepts(&translation.config);
+        let mut served: Vec<(Option<u16>, bool)> = translation
+            .config
+            .proxies
+            .iter()
+            .map(|proxy| (proxy.listen_port, proxy.backend_host.starts_with("pg-b")))
+            .collect();
+        served.sort();
+        assert_eq!(
+            served,
+            vec![(Some(9000), false), (Some(9001), true)],
+            "{:?}",
+            translation.config.proxies
+        );
+        let conflicts: Vec<(&str, &str, Option<u16>)> = translation
+            .route_conflicts
+            .iter()
+            .map(|conflict| {
+                (
+                    conflict.loser.name.as_str(),
+                    conflict.winner.name.as_str(),
+                    conflict.key.listen_port,
+                )
+            })
+            .collect();
+        assert_eq!(conflicts, vec![("tcp-b", "tcp-a", Some(9000))]);
+
+        let updates =
+            plan_gateway_api_status_updates(&objects, options(), &translation.route_conflicts);
+        let statuses = |condition: &str| -> Vec<(String, String, String)> {
+            parent_conditions(&updates, "TCPRoute", "tcp-b", condition)
+                .into_iter()
+                .map(|(section, status, reason, _)| (section, status, reason))
+                .collect()
+        };
+        let expected = |values: [(&str, &str, &str); 2]| {
+            values
+                .map(|(section, status, reason)| {
+                    (section.to_string(), status.to_string(), reason.to_string())
+                })
+                .to_vec()
+        };
+        assert_eq!(
+            statuses("Accepted"),
+            expected([("db", "True", "Accepted"), ("own", "True", "Accepted")])
+        );
+        assert_eq!(
+            statuses("Programmed"),
+            expected([("db", "False", "Conflicted"), ("own", "True", "Programmed")])
+        );
+        let conflicted = parent_conditions(&updates, "TCPRoute", "tcp-b", "Conflicted");
+        assert_eq!(conflicted[0].1, "True", "{conflicted:?}");
+        assert!(
+            conflicted[0].3.contains("TCP port 9000") && conflicted[0].3.contains("infra/tcp-a"),
+            "the message names the port and the winner: {conflicted:?}"
+        );
+        assert_eq!(conflicted[1].1, "False", "{conflicted:?}");
+    }
+}
+
+/// The port is only contended within one serving namespace: each namespace is
+/// its own data plane.
+#[test]
+fn tcproutes_on_one_port_of_two_serving_namespaces_both_publish() {
+    let mut other_gateway = tcp_gateway(9000);
+    other_gateway.metadata.namespace = "team-b".to_string();
+    let mut other_route = tcp_route(
+        "team-b",
+        "tcp-b",
+        "2026-02-01T00:00:00Z",
+        single_rule("pg-b"),
+    );
+    other_route.spec["parentRefs"][0]["namespace"] = json!("team-b");
+    let objects = vec![
+        gateway_class(),
+        tcp_gateway(9000),
+        other_gateway,
+        tcp_route(
+            "infra",
+            "tcp-a",
+            "2026-01-01T00:00:00Z",
+            single_rule("pg-a"),
+        ),
+        other_route,
+    ];
+    let (translation, skipped) = translate(&objects);
+    assert!(skipped.is_empty(), "{skipped:?}");
+    assert!(
+        translation.route_conflicts.is_empty(),
+        "{:?}",
+        translation.route_conflicts
+    );
+    assert_data_plane_accepts(&translation.config);
+    assert_eq!(translation.config.proxies.len(), 2);
 }
 
 #[test]

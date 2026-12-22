@@ -2873,3 +2873,624 @@ fn merged_dispatch_frozen_budget_matches_one_at_a_time_when_unblocked_twin_evict
     assert_data_plane_valid(&batched_t.config);
     assert_data_plane_valid(&naive_t.config);
 }
+
+/// Translation passes a snapshot may take when size admission is the only
+/// reason to refuse a route: five rounds of refusals and one clean pass.
+const MAX_SIZE_ADMISSION_PASSES: usize = 6;
+
+/// A Gateway with one HTTP listener per `(name, port, hostname)`.
+fn gateway_with_listeners(listeners: &[(&str, u16, &str)]) -> K8sObject {
+    let listeners: Vec<Value> = listeners
+        .iter()
+        .map(|(name, port, hostname)| {
+            json!({
+                "name": name,
+                "protocol": "HTTP",
+                "port": port,
+                "hostname": hostname,
+                "allowedRoutes": { "namespaces": { "from": "All" } }
+            })
+        })
+        .collect();
+    object(
+        "gateway.networking.k8s.io/v1",
+        "Gateway",
+        "infra",
+        "shared-gw",
+        "2026-01-01T00:00:00Z",
+        json!({ "gatewayClassName": "ferrum", "listeners": listeners }),
+    )
+}
+
+/// A `team-a` route attached to named listeners of `shared-gw`. `age` is the
+/// creation order.
+fn route_on_listeners(
+    kind: &str,
+    name: &str,
+    age: usize,
+    listeners: &[&str],
+    hostnames: &[&str],
+    rules: Value,
+) -> K8sObject {
+    let parents: Vec<Value> = listeners
+        .iter()
+        .map(|listener| {
+            json!({
+                "group": "gateway.networking.k8s.io",
+                "kind": "Gateway",
+                "namespace": "infra",
+                "name": "shared-gw",
+                "sectionName": listener
+            })
+        })
+        .collect();
+    object(
+        "gateway.networking.k8s.io/v1",
+        kind,
+        "team-a",
+        name,
+        &format!("2026-01-01T{:02}:{:02}:00Z", 1 + age / 60, age % 60),
+        json!({ "parentRefs": parents, "hostnames": hostnames, "rules": rules }),
+    )
+}
+
+/// One rule with a header value of `bytes` bytes, unique to `tag`.
+fn sized_rules(tag: &str, bytes: usize) -> Value {
+    single_header_http_route_rules("svc-a", &format!("x-{tag}"), &"v".repeat(bytes))
+}
+
+fn header_grpc_rules(tag: &str) -> Value {
+    json!([{
+        "matches": [{ "headers": [{ "type": "Exact", "name": format!("x-{tag}"), "value": "1" }] }],
+        "backendRefs": [{ "name": "svc-a", "port": 8080 }]
+    }])
+}
+
+fn served_route_table(config: &GatewayConfig) -> BTreeSet<(String, String)> {
+    config
+        .proxies
+        .iter()
+        .map(|proxy| (proxy.namespace.clone(), proxy.id.clone()))
+        .collect()
+}
+
+/// Translate with batched refusals and assert that the outcome is the one
+/// refusing a single route per pass reaches. Returns the refused route names
+/// and the number of passes.
+fn assert_batched_matches_one_at_a_time(
+    objects: &[K8sObject],
+) -> (K8sTranslation, BTreeSet<String>, usize) {
+    let opts = multi_ns_options(false);
+    let (batched, skipped, passes) =
+        translate_k8s_objects_collecting_skips_with_pass_count(objects, opts.clone())
+            .expect("batched snapshot ok");
+    assert_data_plane_valid(&batched.config);
+    let (reference, reference_skipped) = translate_one_at_a_time(objects, opts);
+    let skipped: BTreeSet<K8sResourceKey> = skipped.into_keys().collect();
+    assert_eq!(skipped, reference_skipped);
+    assert_eq!(
+        served_route_table(&batched.config),
+        served_route_table(&reference.config)
+    );
+    assert_eq!(batched.route_conflicts, reference.route_conflicts);
+    assert_eq!(
+        batched.refused_route_attachments,
+        reference.refused_route_attachments
+    );
+    assert_eq!(
+        batched.transport_refused_route_attachments,
+        reference.transport_refused_route_attachments
+    );
+    let names = skipped.into_iter().map(|key| key.name).collect();
+    (batched, names, passes)
+}
+
+/// Issue #8103: refusing `owner-2` gives `grpc-x` back its claim on the
+/// wildcard listener, which makes `app.example.com` on port 8080 ambiguous and
+/// withdraws the claims of the SIBLING listener. `owner-3` no longer overflows
+/// there, so it must not be refused, and keeps serving port 9091.
+#[test]
+fn merged_dispatch_waits_when_a_refusal_changes_a_sibling_listener() {
+    let objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[
+            ("app", 8080, "app.example.com"),
+            ("wild", 8080, "*.example.com"),
+            ("other", 9090, "other.example.com"),
+            ("own", 9091, "app.example.com"),
+        ]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        route_on_listeners(
+            "HTTPRoute",
+            "owner-0",
+            0,
+            &["other"],
+            &["other.example.com"],
+            sized_rules("owner-0", 600_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "owner-1",
+            1,
+            &["app"],
+            &["app.example.com"],
+            sized_rules("owner-1", 600_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "owner-2",
+            2,
+            &["other", "wild"],
+            &["other.example.com"],
+            sized_rules("owner-2", 500_000),
+        ),
+        route_on_listeners(
+            "GRPCRoute",
+            "grpc-x",
+            3,
+            &["wild"],
+            &["other.example.com", "app.example.com"],
+            header_grpc_rules("grpc-x"),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "owner-3",
+            4,
+            &["app", "own"],
+            &["app.example.com"],
+            sized_rules("owner-3", 500_000),
+        ),
+    ];
+    let (translation, refused, _) = assert_batched_matches_one_at_a_time(&objects);
+    assert_eq!(refused, BTreeSet::from(["owner-2".to_string()]));
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.listen_port == Some(9091)),
+        "owner-3 keeps the listener nothing else claims: {:?}",
+        translation.config.proxies
+    );
+}
+
+/// `twin` fits today, but comes back on port 8080 when `first` is refused and
+/// is then refused itself. Its claim on port 9090 had beaten `grpc-g`, which
+/// takes that listener from `large` and `last`. So `last` must not be refused
+/// for the size of port 9090, and keeps serving port 9191.
+#[test]
+fn merged_dispatch_waits_for_the_claims_of_a_route_that_may_be_refused_later() {
+    let duplicate = json!({
+        "matches": [{
+            "path": { "type": "PathPrefix", "value": "/" },
+            "headers": [{ "type": "Exact", "name": "x-dup", "value": "d".repeat(500_000) }]
+        }],
+        "backendRefs": [{ "name": "svc-a", "port": 8080 }]
+    });
+    let objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[
+            ("app", 8080, "app.example.com"),
+            ("shared", 9090, "app.example.com"),
+            ("own", 9191, "app.example.com"),
+        ]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        route_on_listeners(
+            "HTTPRoute",
+            "base",
+            0,
+            &["app"],
+            &["app.example.com"],
+            sized_rules("base", 600_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "first",
+            1,
+            &["app"],
+            &["app.example.com"],
+            json!([duplicate]),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "twin",
+            2,
+            &["app", "shared"],
+            &["app.example.com"],
+            json!([duplicate]),
+        ),
+        route_on_listeners(
+            "GRPCRoute",
+            "grpc-g",
+            3,
+            &["shared"],
+            &["app.example.com"],
+            header_grpc_rules("grpc-g"),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "large",
+            4,
+            &["shared"],
+            &["app.example.com"],
+            sized_rules("large", 540_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "last",
+            5,
+            &["shared", "own"],
+            &["app.example.com"],
+            sized_rules("last", 520_000),
+        ),
+    ];
+    let (translation, refused, _) = assert_batched_matches_one_at_a_time(&objects);
+    assert_eq!(
+        refused,
+        BTreeSet::from(["first".to_string(), "twin".to_string()])
+    );
+    assert!(
+        translation
+            .config
+            .proxies
+            .iter()
+            .any(|proxy| proxy.listen_port == Some(9191)),
+        "{:?}",
+        translation.config.proxies
+    );
+}
+
+/// The proxy is based on a route that forwards nowhere, and one route is
+/// refused on it because it dials its backend over TLS. Neither changes when
+/// the newer small routes are refused, so one pass refuses them all.
+#[test]
+fn merged_dispatch_refuses_many_routes_beside_a_transport_refusal_in_one_pass() {
+    let mut blackhole = sized_rules("base", 1_040_000);
+    blackhole[0]["backendRefs"][0]["weight"] = json!(0);
+    let mut over_tls = sized_rules("over-tls", 100);
+    over_tls[0]["backendRefs"][0]["name"] = json!("svc-tls");
+    let mut objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[("app", 8080, "app.example.com")]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        service_object("team-a", "svc-tls", Some("10.96.1.11"), true, 8080),
+        object(
+            "gateway.networking.k8s.io/v1",
+            "BackendTLSPolicy",
+            "team-a",
+            "svc-tls",
+            "2026-01-01T00:00:00Z",
+            json!({
+                "targetRefs": [{ "group": "", "kind": "Service", "name": "svc-tls" }],
+                "validation": {
+                    "hostname": "backend.example.com",
+                    "wellKnownCACertificates": "System"
+                }
+            }),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "base",
+            0,
+            &["app"],
+            &["app.example.com"],
+            blackhole,
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "over-tls",
+            1,
+            &["app"],
+            &["app.example.com"],
+            over_tls,
+        ),
+    ];
+    let small_routes = 24usize;
+    for index in 0..small_routes {
+        let name = format!("small-{index:02}");
+        objects.push(route_on_listeners(
+            "HTTPRoute",
+            &name,
+            2 + index,
+            &["app"],
+            &["app.example.com"],
+            sized_rules(&name, 10_000),
+        ));
+    }
+    let (translation, refused, passes) = assert_batched_matches_one_at_a_time(&objects);
+    assert!(
+        !translation.transport_refused_route_attachments.is_empty(),
+        "the setup must refuse one claim for its transport"
+    );
+    assert_eq!(refused.len(), small_routes);
+    assert_eq!(passes, 2, "one pass refuses them all, one is clean");
+}
+
+/// Every small route also claims a slot that stays refused, because another
+/// listener claims it too. The slot is refused with or without any of them, so
+/// one pass refuses them all.
+#[test]
+fn merged_dispatch_refuses_many_routes_sharing_an_ambiguous_slot_in_one_pass() {
+    let mut objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[
+            ("wild", 8080, "*.example.com"),
+            ("nested", 8080, "*.app.example.com"),
+        ]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        route_on_listeners(
+            "HTTPRoute",
+            "base",
+            0,
+            &["wild"],
+            &["*.example.com"],
+            sized_rules("base", 1_040_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "nested",
+            1,
+            &["nested"],
+            &["x.app.example.com"],
+            sized_rules("nested", 100),
+        ),
+    ];
+    let small_routes = 24usize;
+    for index in 0..small_routes {
+        let name = format!("small-{index:02}");
+        objects.push(route_on_listeners(
+            "HTTPRoute",
+            &name,
+            2 + index,
+            &["wild"],
+            &["*.example.com", "x.app.example.com"],
+            sized_rules(&name, 10_000),
+        ));
+    }
+    let single_pass = translate_k8s_objects_collecting_skips(
+        // Small enough that nothing is refused by size.
+        &objects
+            .iter()
+            .filter(|object| object.metadata.name != "base")
+            .cloned()
+            .collect::<Vec<_>>(),
+        multi_ns_options(false),
+    )
+    .expect("snapshot ok")
+    .0;
+    assert!(
+        !single_pass.refused_route_attachments.is_empty(),
+        "the setup must make the slot ambiguous"
+    );
+
+    let (translation, refused, passes) = assert_batched_matches_one_at_a_time(&objects);
+    assert_eq!(refused.len(), small_routes);
+    assert_eq!(passes, 2, "one pass refuses them all, one is clean");
+    assert!(
+        translation.refused_route_attachments.is_empty(),
+        "the slot is served again without the small routes: {:?}",
+        translation.refused_route_attachments
+    );
+}
+
+/// Routes with one identical match: each keeps the next newer one off the
+/// proxy, so refusing one uncovers exactly one more. However long the chain,
+/// the number of passes is bounded, the older routes keep serving, and the
+/// published configuration is one a data plane accepts.
+#[test]
+fn merged_dispatch_pass_count_is_bounded_for_a_chain_of_identical_routes() {
+    for depth in [12usize, 30] {
+        let mut objects = vec![
+            gateway_class(),
+            gateway_with_listeners(&[
+                ("app", 8080, "app.example.com"),
+                ("own", 9091, "app.example.com"),
+            ]),
+            service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+            route_on_listeners(
+                "HTTPRoute",
+                "base",
+                0,
+                &["app"],
+                &["app.example.com"],
+                sized_rules("base", 600_000),
+            ),
+        ];
+        for index in 0..depth {
+            objects.push(route_on_listeners(
+                "HTTPRoute",
+                &format!("twin-{index:02}"),
+                1 + index,
+                &["app"],
+                &["app.example.com"],
+                sized_rules("twin", 500_000),
+            ));
+        }
+        objects.push(route_on_listeners(
+            "HTTPRoute",
+            "bystander",
+            1 + depth,
+            &["own"],
+            &["app.example.com"],
+            sized_rules("bystander", 100),
+        ));
+
+        let opts = multi_ns_options(false);
+        let (translation, skipped, passes) =
+            translate_k8s_objects_collecting_skips_with_pass_count(&objects, opts.clone())
+                .expect("snapshot ok");
+        assert_eq!(passes, MAX_SIZE_ADMISSION_PASSES, "depth {depth}");
+        assert_data_plane_valid(&translation.config);
+        let refused: BTreeSet<String> = skipped.into_keys().map(|key| key.name).collect();
+        let expected: BTreeSet<String> = (0..MAX_SIZE_ADMISSION_PASSES - 1)
+            .map(|index| format!("twin-{index:02}"))
+            .collect();
+        assert_eq!(
+            refused, expected,
+            "depth {depth}: the oldest twins, in order"
+        );
+
+        // The rest are not served either, and say why.
+        let served: HashSet<&str> = translation
+            .materialized_route_parents
+            .iter()
+            .map(|parent| parent.route.name.as_str())
+            .collect();
+        assert_eq!(served, HashSet::from(["base", "bystander"]));
+        for index in MAX_SIZE_ADMISSION_PASSES - 1..depth {
+            let name = format!("twin-{index:02}");
+            assert!(
+                translation
+                    .route_conflicts
+                    .iter()
+                    .any(|conflict| conflict.loser.name == name),
+                "{name} must be reported as conflicted"
+            );
+        }
+        assert!(
+            translation
+                .warnings
+                .iter()
+                .any(|warning| warning.contains("stay withdrawn until")),
+            "{:?}",
+            translation.warnings
+        );
+        let updates = plan_gateway_api_status_updates(&objects, opts, &translation.route_conflicts);
+        assert_eq!(
+            parent_condition(
+                find_gwapi_status(&updates, "HTTPRoute", "team-a", "base"),
+                "Programmed",
+            )
+            .0,
+            "True"
+        );
+
+        // Deterministic: the object order does not matter.
+        objects.reverse();
+        let (reversed, reversed_skipped, reversed_passes) =
+            translate_k8s_objects_collecting_skips_with_pass_count(
+                &objects,
+                multi_ns_options(false),
+            )
+            .expect("snapshot ok");
+        assert_eq!(reversed_passes, passes);
+        assert_eq!(
+            reversed_skipped
+                .into_keys()
+                .map(|key| key.name)
+                .collect::<BTreeSet<String>>(),
+            expected
+        );
+        assert_data_plane_valid(&reversed.config);
+    }
+}
+
+/// The last twin the bounded rounds refuse also made a slot ambiguous. The
+/// claim it kept off is not served in the same translation, because nothing
+/// checked what serving it would change, and its status says so.
+#[test]
+fn a_claim_uncovered_by_the_final_size_refusal_stays_withdrawn() {
+    let last_refused = MAX_SIZE_ADMISSION_PASSES - 2;
+    let mut objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[
+            ("chain", 9090, "app.example.com"),
+            ("wild", 8080, "*.example.com"),
+            ("app", 8080, "app.example.com"),
+        ]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        route_on_listeners(
+            "HTTPRoute",
+            "base",
+            0,
+            &["chain"],
+            &["app.example.com"],
+            sized_rules("base", 600_000),
+        ),
+        route_on_listeners(
+            "HTTPRoute",
+            "uncovered",
+            50,
+            &["app"],
+            &["app.example.com"],
+            sized_rules("uncovered", 100),
+        ),
+    ];
+    for index in 0..8usize {
+        let listeners: &[&str] = if index == last_refused {
+            &["chain", "wild"]
+        } else {
+            &["chain"]
+        };
+        objects.push(route_on_listeners(
+            "HTTPRoute",
+            &format!("twin-{index:02}"),
+            1 + index,
+            listeners,
+            &["app.example.com"],
+            sized_rules("twin", 500_000),
+        ));
+    }
+    let (translation, skipped, passes) =
+        translate_k8s_objects_collecting_skips_with_pass_count(&objects, multi_ns_options(false))
+            .expect("snapshot ok");
+    assert_eq!(passes, MAX_SIZE_ADMISSION_PASSES);
+    assert_eq!(skipped.len(), MAX_SIZE_ADMISSION_PASSES - 1);
+    assert_data_plane_valid(&translation.config);
+    assert!(
+        translation
+            .refused_route_attachments
+            .iter()
+            .any(|attachment| attachment.route.name == "uncovered"),
+        "{:?}",
+        translation.refused_route_attachments
+    );
+    assert!(
+        translation
+            .warnings
+            .iter()
+            .any(|warning| warning.contains("stays withdrawn")),
+        "{:?}",
+        translation.warnings
+    );
+}
+
+/// Routes that cannot be translated at all are collected in one pass, whatever
+/// their number, and the healthy route beside them is unaffected.
+#[test]
+fn many_untranslatable_routes_are_refused_in_one_pass() {
+    let mut objects = vec![
+        gateway_class(),
+        gateway_with_listeners(&[("app", 8080, "app.example.com")]),
+        service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
+        route_on_listeners(
+            "HTTPRoute",
+            "healthy",
+            0,
+            &["app"],
+            &["app.example.com"],
+            sized_rules("healthy", 100),
+        ),
+    ];
+    let invalid_routes = 30usize;
+    for index in 0..invalid_routes {
+        let kind = if index % 2 == 0 {
+            "HTTPRoute"
+        } else {
+            "GRPCRoute"
+        };
+        objects.push(route_on_listeners(
+            kind,
+            &format!("invalid-{index:02}"),
+            1 + index,
+            &["app"],
+            &["app.example.com"],
+            json!([{ "notARuleField": true }]),
+        ));
+    }
+    let (translation, refused, passes) = assert_batched_matches_one_at_a_time(&objects);
+    assert_eq!(passes, 2);
+    assert_eq!(refused.len(), invalid_routes);
+    assert!(!refused.contains("healthy"));
+    assert_eq!(translation.config.proxies.len(), 1);
+}

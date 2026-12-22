@@ -29837,35 +29837,42 @@ pub(crate) fn clear_replaced_response_grpc_status<MS: std::hash::BuildHasher>(
     metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
 }
 
-/// Record the gRPC status the FINAL rejection carries, after every reject-path
-/// hook has run, so logs and metrics follow what the client receives. A
-/// gRPC-Web body's final trailer frame is authoritative over a `grpc-status`
-/// header (the gRPC-Web writer strips that header); otherwise a trailers-only
-/// `grpc-status` header names it. A rejection that names neither keeps
-/// whatever the reject-path hooks recorded (none, unless a gateway terminal
-/// replaced it).
+/// Record the gRPC status and message the FINAL rejection carries, after every
+/// reject-path hook has run, so logs and metrics follow what the client
+/// receives. Both values come from one source (#8099).
+///
+/// A non-empty gRPC-Web body carries its terminal in its final trailer frame
+/// and the gRPC-Web writer strips `grpc-status` / `grpc-message` headers, so
+/// the frame is the only source: a frame the gateway cannot read is recorded as
+/// unreadable, and a body without one records no status. The headers are never
+/// a fallback there. Any other rejection is trailers-only, and its headers
+/// name the status and message. A rejection that names neither keeps whatever
+/// the reject-path hooks recorded (none, unless a gateway terminal replaced
+/// it).
 pub(crate) fn record_final_rejection_grpc_status<MS: std::hash::BuildHasher>(
     metadata: &mut HashMap<String, String, MS>,
     response_headers: &HashMap<String, String>,
     body: &[u8],
 ) {
-    let already_recorded = |metadata: &HashMap<String, String, MS>, grpc_status: u32| {
-        metadata
-            .get("grpc_status")
-            .is_some_and(|recorded| recorded.parse::<u32>().ok() == Some(grpc_status))
-    };
-    if let Some(grpc_status) =
-        crate::plugins::grpc_web::grpc_web_body_trailer_status(response_headers, body)
-            .and_then(crate::plugins::grpc_web::PassthroughGrpcStatus::status)
-    {
-        // A terminal that already recorded this status (with its message)
-        // keeps its record.
-        if !already_recorded(metadata, grpc_status) {
-            insert_grpc_error_metadata(metadata, grpc_status, "");
+    let terminal_is_body_framed = !body.is_empty()
+        && response_headers
+            .get("content-type")
+            .is_some_and(|content_type| {
+                crate::plugins::grpc_web::is_grpc_web_content_type(content_type)
+            });
+    if terminal_is_body_framed {
+        clear_replaced_response_grpc_status(metadata);
+        match crate::plugins::grpc_web::grpc_web_body_trailer_terminal(response_headers, body) {
+            Some(Ok(terminal)) => terminal.record(metadata),
+            Some(Err(reason)) => {
+                metadata.insert(
+                    grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY.to_string(),
+                    reason.as_str().to_string(),
+                );
+            }
+            None => {}
         }
-    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers)
-        && !already_recorded(metadata, grpc_status)
-    {
+    } else if let Some(grpc_status) = grpc_proxy::grpc_status_from_headers(response_headers) {
         insert_grpc_error_metadata(
             metadata,
             grpc_status,
@@ -32764,6 +32771,7 @@ pub(crate) fn insert_grpc_error_metadata<MS: std::hash::BuildHasher>(
     grpc_status: u32,
     grpc_message: &str,
 ) {
+    metadata.remove(grpc_proxy::GRPC_STATUS_UNREADABLE_METADATA_KEY);
     metadata.insert("grpc_status".to_string(), grpc_status.to_string());
     let grpc_message = sanitize_grpc_message(grpc_message);
     if grpc_message.is_empty() {
@@ -48192,9 +48200,12 @@ async fn handle_proxy_request_inner(
                 // step below can distinguish a hook-contributed value from the
                 // backend's untouched trailer.
                 let original_trailer_set_cookie = response_trailers.get("set-cookie").cloned();
-                // Status of the reframed translated gRPC-Web trailer frame,
-                // recorded over the map-based refresh below (#7811).
-                let mut translated_frame_grpc_status: Option<u32> = None;
+                // Status and message of the reframed translated gRPC-Web
+                // trailer frame, recorded over the map-based refresh below
+                // (#7811, #8099).
+                let mut translated_frame_terminal: Option<
+                    crate::plugins::grpc_web::GrpcWebTerminal,
+                > = None;
                 if !after_proxy_rejected {
                     // Reconcile hook mutations from the merged view back into
                     // the wire trailers: a trailer-originated key now absent
@@ -48256,15 +48267,14 @@ async fn handle_proxy_request_inner(
                         );
                         if let Some((synced_len, true)) = stored {
                             // The body's trailer frame now is exactly the one
-                            // built from these trailers: record its status, not
-                            // the looser map parse, so the log matches the
-                            // client (#7811).
-                            translated_frame_grpc_status = Some(
-                                crate::plugins::grpc_web::translated_trailer_frame_grpc_status(
+                            // built from these trailers: record its status and
+                            // message, not the looser map parse, so the log
+                            // matches the client (#7811, #8099).
+                            translated_frame_terminal =
+                                Some(crate::plugins::grpc_web::translated_trailer_frame_terminal(
                                     &response_trailers,
                                     http_status,
-                                ),
-                            );
+                                ));
                             plugin_response_headers
                                 .insert("content-length".to_string(), synced_len.to_string());
                         } else if stored.is_none() {
@@ -48308,7 +48318,7 @@ async fn handle_proxy_request_inner(
                             &response_body,
                         )
                 {
-                    ctx.metadata.remove("grpc_status");
+                    clear_replaced_response_grpc_status(&mut ctx.metadata);
                     passthrough.record(&mut ctx.metadata);
                     terminal_metadata_is_body_framed = true;
                 }
@@ -48322,9 +48332,8 @@ async fn handle_proxy_request_inner(
                     &response_headers,
                     terminal_metadata_is_body_framed,
                 );
-                if let Some(status) = translated_frame_grpc_status {
-                    ctx.metadata
-                        .insert("grpc_status".to_string(), status.to_string());
+                if let Some(emitted) = translated_frame_terminal {
+                    emitted.record(&mut ctx.metadata);
                 }
                 if response_body.is_empty() {
                     // True Trailers-Only encoding: no DATA frame, grpc-status
@@ -63466,13 +63475,10 @@ pub(crate) fn reconcile_mesh_translated_grpc_web_body(
     );
     if let Some((synced_len, true)) = stored {
         // The body's trailer frame now is exactly the one built from these
-        // trailers: record its status for logs and metrics, as the direct
-        // gRPC and H3 bridge buffered reframes do (#7811, #8060).
-        ctx.metadata.insert(
-            "grpc_status".to_string(),
-            crate::plugins::grpc_web::translated_trailer_frame_grpc_status(&trailers, http_status)
-                .to_string(),
-        );
+        // trailers: record its status and message for logs and metrics, as the
+        // direct gRPC and H3 bridge buffered reframes do (#7811, #8060, #8099).
+        crate::plugins::grpc_web::translated_trailer_frame_terminal(&trailers, http_status)
+            .record(&mut ctx.metadata);
         response_headers.insert("content-length".to_string(), synced_len.to_string());
         // Mirror H1/H2/H3: after body-framing trailers, retire
         // trailer-only application metadata from initial headers while
@@ -64588,7 +64594,10 @@ impl UnpumpedUploadWaitAdapter for body::CountingIncoming {
 /// frame. A dispatcher whose response-header bound fires reads that through
 /// [`upload_pump::client_upload_stalled_at_header_bound`], exactly as it reads
 /// a pump's evidence, so a client that stalls its own upload is never charged
-/// to the backend. `None`, at no cost, for a body that has already ended.
+/// to the backend. The wait also takes custody of the client body, so the
+/// dispatcher's [`upload_pump::UnpumpedUploadRelease`] can drop it whatever the
+/// transport is doing (issue #8096). `None`, at no cost, for a body that has
+/// already ended.
 fn attach_unpumped_upload_wait<B: UnpumpedUploadWaitAdapter>(
     body: B,
 ) -> (B, Option<Arc<upload_pump::UnpumpedUploadWait>>) {
@@ -71199,11 +71208,6 @@ async fn proxy_to_backend_http2(
             // headers: HTTP/2 is full duplex, and `body_completion_rx` is
             // deliberately None here. Summaries wait on `latch` instead.
             let latch = Arc::new(body::DirectH2BytesLatch::new());
-            if http_body::Body::is_end_stream(&body) {
-                // Nothing to forward, so nothing the release guard may
-                // release (issue #8062).
-                latch.upload_wait().record_end();
-            }
             *passthrough_request_bytes = Some(Arc::clone(&latch));
             passthrough_upload_latch = Some(Arc::clone(&latch));
             // `backend_write_timeout_ms` with no pump: hyper's HTTP/2 pipe
@@ -71214,9 +71218,21 @@ async fn proxy_to_backend_http2(
                     Duration::from_millis(proxy.backend_write_timeout_ms),
                 ));
             }
+            let unpolled_body = if http_body::Body::is_end_stream(&body) {
+                // Nothing to forward, so nothing the release guard may
+                // release (issue #8062).
+                latch.upload_wait().record_end();
+                Some(body)
+            } else {
+                // Until hyper's pipe first polls it, the body waits where the
+                // release guard can drop it: a backend with no stream capacity
+                // leaves this request queued and unpolled (issue #8096).
+                latch.upload_wait().hold_client_body(body);
+                None
+            };
             (
                 body::DirectH2RequestBody::Passthrough {
-                    inner: body,
+                    inner: unpolled_body,
                     cancel: Some(cancel_rx),
                     seen: 0,
                     observed: Arc::clone(ctx_bytes_sent_observed),
@@ -71433,8 +71449,10 @@ async fn proxy_to_backend_http2(
         );
     }
     // Every exit below that is not the backend's own response records the
-    // released upload (issue #8062). The cancel channel already resets it;
-    // the guard makes the HTTP/1.1 frontend close the connection.
+    // released upload (issue #8062). The cancel channel already resets one
+    // that hyper's pipe is forwarding; the guard drops one still queued for a
+    // backend stream (issue #8096) and makes the HTTP/1.1 frontend close the
+    // connection.
     let mut unpumped_upload_release = upload_pump::UnpumpedUploadRelease::arm_direct_h2(
         unpumped_upload_wait.as_ref(),
         passthrough_upload_latch.as_ref(),
@@ -72285,7 +72303,8 @@ fn build_http3_backend_headers(
     }
 
     if let Some(content_length) = ctx.content_length
-        && let Ok(content_length) = content_length.parse()
+        && let Ok(content_length) =
+            crate::util::http_headers::header_value_from_text(content_length)
     {
         http3_headers.push((hyper::header::CONTENT_LENGTH, content_length));
     }
@@ -72304,12 +72323,10 @@ fn build_http3_backend_headers(
     } else {
         "http"
     };
-    if let Ok(v) = proto.parse() {
-        http3_headers.push((
-            hyper::header::HeaderName::from_static("x-forwarded-proto"),
-            v,
-        ));
-    }
+    http3_headers.push((
+        hyper::header::HeaderName::from_static("x-forwarded-proto"),
+        hyper::header::HeaderValue::from_static(proto),
+    ));
     if let Some(host) = original_host_header
         && let Ok(v) = crate::util::http_headers::header_value_from_text(host)
     {
