@@ -357,8 +357,7 @@ fn vs_cors_policy_credentialed_unprovable_regex_refuses_the_virtual_service() {
             }
         }]
     }))], options())
-    .err()
-    .expect("the VirtualService must be refused")
+    .expect_err("the VirtualService must be refused")
     .to_string();
     assert!(error.contains("VirtualService"), "{error}");
     assert!(error.contains("effectively universal"), "{error}");
