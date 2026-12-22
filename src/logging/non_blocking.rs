@@ -18,6 +18,7 @@ use crossbeam_queue::ArrayQueue;
 use serde::Serialize;
 use tracing_subscriber::fmt::MakeWriter;
 
+use super::bounded_record::{MIN_SHORTENED_RECORD_BYTES, shorten_json_record};
 use crate::secrets::LogRecordSource;
 
 const FAILURE_NOTICE_INTERVAL: Duration = Duration::from_secs(60);
@@ -451,19 +452,33 @@ impl NonBlockingSink {
             Ok(record) => record,
             Err(outcome) => return Ok(outcome),
         };
-        if let Err(error) = serde_json::to_writer(&mut record, value) {
-            if record.oversized {
-                record.discard_oversized();
-                return Ok(EnqueueResult::RecordTooLarge);
-            }
+        if let Err(error) = serde_json::to_writer(&mut record, value)
+            && !record.oversized
+        {
             return Err(error);
         }
         let _ = record.write_all(b"\n");
-        if record.oversized {
-            record.discard_oversized();
-            return Ok(EnqueueResult::RecordTooLarge);
+        if record.redact_within_limit() {
+            return Ok(record.enqueue());
         }
-        Ok(record.submit())
+
+        // An access record describes a request that was served, and its length
+        // follows that request, so it is shortened rather than dropped. The
+        // later, smaller limits are for a record that redaction grew: the
+        // placeholder can be many times longer than the value it replaces.
+        let line_limit = self.state.options.max_record_bytes.saturating_sub(1);
+        for divisor in [1, 8, 64] {
+            let limit = (line_limit / divisor).max(MIN_SHORTENED_RECORD_BYTES);
+            let Some(line) = shorten_json_record(value, limit)? else {
+                continue;
+            };
+            record.replace_with_line(line);
+            if record.redact_within_limit() {
+                return Ok(record.enqueue());
+            }
+        }
+        record.discard_oversized();
+        Ok(EnqueueResult::RecordTooLarge)
     }
 
     /// Enqueue pre-serialized bytes from an unidentified producer.
@@ -580,13 +595,33 @@ impl RecordWriter {
         }
     }
 
+    fn replace_with_line(&mut self, line: Vec<u8>) {
+        self.bytes = line;
+        self.bytes.push(b'\n');
+        self.oversized = false;
+    }
+
     fn submit(&mut self) -> EnqueueResult {
         if !self.reserved {
             return EnqueueResult::Saturated;
         }
-        if self.oversized {
+        if !self.redact_within_limit() {
+            // Substitution can grow a record past the admission bound. Drop it
+            // through the existing oversized path (counted in
+            // `oversized_dropped`) rather than enqueueing a payload the byte
+            // reservation did not cover: losing one diagnostic is acceptable,
+            // breaking the reservation invariant or printing the secret is not.
             self.discard_oversized();
             return EnqueueResult::RecordTooLarge;
+        }
+        self.enqueue()
+    }
+
+    /// Redact the finished record. `false` when it is larger than the sink
+    /// accepts, before or after redaction; it must not be enqueued then.
+    fn redact_within_limit(&mut self) -> bool {
+        if self.oversized {
+            return false;
         }
 
         // Emission boundary for externally resolved secret values. This is the
@@ -611,16 +646,12 @@ impl RecordWriter {
         // `log_schema` can hand an access record, and the bytes alone cannot
         // tell those apart.
         crate::secrets::redact_log_record(&mut self.bytes, self.source);
-        if self.bytes.len() > self.sink.state.options.max_record_bytes {
-            // Substitution can grow a record past the admission bound. Drop it
-            // through the existing oversized path (counted in
-            // `oversized_dropped`) rather than enqueueing a payload the byte
-            // reservation did not cover: losing one diagnostic is acceptable,
-            // breaking the reservation invariant or printing the secret is not.
-            self.discard_oversized();
-            return EnqueueResult::RecordTooLarge;
-        }
+        self.bytes.len() <= self.sink.state.options.max_record_bytes
+    }
 
+    /// Queue the finished record. The caller has checked its reservation, and
+    /// its size and content through [`Self::redact_within_limit`].
+    fn enqueue(&mut self) -> EnqueueResult {
         // Vec growth can retain substantially more capacity than its length.
         // Convert to an exact-sized allocation before enqueueing so the byte
         // reservation remains a hard bound on retained queue payloads.

@@ -754,6 +754,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Before removing Ferrum from a node, un-mesh its workloads while the
   node-agent runs; see `docs/upgrade_guide.md`.
 
+- **Access records over the size limit are shortened instead of dropped.** A
+  served request whose path, `User-Agent` or metadata made its record larger
+  than `FERRUM_LOG_MAX_RECORD_BYTES` (`stdout_logging`) or `max_entry_bytes`
+  (`http_logging`, `tcp_logging`, `udp_logging`, `ws_logging`,
+  `kafka_logging`, `loki_logging`) left no log line. The record is now written
+  with long strings cut and, if needed, metadata entries left out; identity,
+  route, status and timing are kept, and the new `truncated_fields` list names
+  the fields that were cut. `udp_logging` applies the same to a record longer
+  than one datagram of its transport, and `kafka_logging` cuts a partition key
+  over a quarter of `max_entry_bytes`. Records within the limit are unchanged.
 - **The logged gRPC-Web status is the one the client receives (#7811).** The
   gRPC-Web translation recorded the first backend `grpc-status` value that
   parsed after trimming, while the trailer frame forwards only values that pass
