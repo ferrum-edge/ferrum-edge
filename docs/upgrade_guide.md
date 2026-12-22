@@ -629,6 +629,43 @@ certificate if nothing uses it. See
 The same check covers the new opt-in group: a list with only `X25519MLKEM768`
 is refused where DTLS is in use.
 
+### FIPS mode refuses password login to PostgreSQL and MySQL (#8110)
+
+**Breaking with `FERRUM_FIPS_MODE=enforce`.** The PostgreSQL and MySQL drivers
+compute password authentication outside the validated module. 1.1.1 admitted
+such a config store; now startup and `ferrum-edge validate` refuse it.
+
+**Who is affected.** A deployment that sets `FERRUM_FIPS_MODE=enforce` and has a
+PostgreSQL or MySQL URL in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+`FERRUM_DB_READ_REPLICA_URL`, when any of these is true:
+
+- the URL has a password, or for PostgreSQL the driver finds one in `PGPASSWORD`
+  or in the password file (`PGPASSFILE`, or `.pgpass` in the home directory);
+- the gateway has no client certificate and key for that URL; or
+- `FERRUM_DB_TYPE` is not exactly `postgres` or `mysql` (`POSTGRES`, for
+  example), or does not match the scheme of the URL.
+
+SQLite, MongoDB (refused as before) and deployments with FIPS mode `off` are not
+affected.
+
+**How to fix, before upgrading.** 1.1.1 already supports certificate login, so
+switch first and upgrade afterwards:
+
+1. On every database server, primary, failover and replica, let the gateway's
+   role log in with a client certificate and no password. For PostgreSQL that is
+   the `cert` method in `pg_hba.conf`; for MySQL an account with an empty
+   password and a `REQUIRE` clause. The statements, and what an empty MySQL
+   password means, are in
+   [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password).
+2. Set `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH`, or
+   the certificate parameters of each URL if `FERRUM_DB_TLS_MODE` is unset.
+3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
+   `FERRUM_DB_URL` changes the destination that spooled audit records are bound
+   to, so let the audit spool drain before the restart.
+4. Run the new binary's `ferrum-edge validate` with the production settings, in
+   the gateway's own environment, so that it sees the same environment variables
+   and password file.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -1033,6 +1070,53 @@ covers.
 (`max_tokens`, or `default_max_tokens` in `ai_request_guard`), or stop the
 upstream from compressing streams. `on_unmetered_response: warn` still charges
 reported usage only.
+
+### Injected sidecars capture IPv6 by default
+
+**Breaking for dual-stack and IPv6-only pods.** With `iptables` capture the
+injector rendered IPv6 rules only when a capture include or exclude range was
+IPv6. Now it always does:
+
+- Inbound IPv6 TCP, and UDP when UDP capture is on, is captured like IPv4,
+  whatever the outbound ranges say. A `STRICT` pod refuses plaintext on its IPv6
+  address too, and `mesh_authz` applies there.
+- With no include range configured, outbound IPv6 is captured as well
+  (`0.0.0.0/0` and `::/0`). An explicit IPv4-only list still leaves outbound
+  IPv6 alone.
+- `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address. If the pod has one and the rules cannot be installed,
+  the init container fails and says why. Ambient per-pod UDP capture applies the
+  same test when one of its ranges is IPv6.
+- `FERRUM_MESH_IP6TABLES_ENABLED=true` now needs working `ip6tables` for every
+  iptables-captured pod, not only for those with an IPv6 range.
+
+Pods and nodes without IPv6 keep starting under the default `auto`.
+
+**Who is affected.**
+
+- Clients that reach an injected pod in plaintext over IPv6: under `STRICT` they
+  are refused, and under `PERMISSIVE` the pod's authorization policies now apply
+  to them.
+- Injected pods that call out over IPv6: the sidecar now applies its outbound
+  policy, so `outboundTrafficPolicy: REGISTRY_ONLY` refuses destinations outside
+  the registry.
+- Clusters that give pods IPv6 addresses on nodes whose kernel has no IPv6 `nat`
+  table: injected pods stay in init until it is available.
+- Hand-rolled sidecars that set `FERRUM_MESH_CAPTURE_MODE=iptables`: they now
+  serve captured IPv6 without an IPv6 range. If
+  `FERRUM_MESH_INBOUND_LISTEN_ADDR` or `FERRUM_MESH_OUTBOUND_LISTEN_ADDR` is a
+  specific address (neither a wildcard nor loopback), or
+  `FERRUM_MESH_CAPTURE_IPV6_ENABLED=false` is set, startup fails until you change
+  it or opt out. The rules you install yourself are not changed: add the
+  `ip6tables` half.
+
+**Operator action:** re-create injected pods to apply the new rules. To keep only
+outbound IPv6 uncaptured, set `FERRUM_MESH_CAPTURE_INCLUDE_CIDRS=0.0.0.0/0` on the
+injector. To opt out of IPv6 capture entirely, set
+`FERRUM_MESH_IP6TABLES_ENABLED=false` on the injector (and on hand-rolled
+sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
+authorization, so do this only where pods have no routable IPv6 address or
+another control covers it.
 
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 

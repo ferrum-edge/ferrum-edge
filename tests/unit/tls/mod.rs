@@ -13,6 +13,7 @@ mod fips_hybrid_key_exchange_tests;
 mod fips_key_admission_tests;
 mod fips_kx_group_order_tests;
 mod fips_policy_tests;
+mod fips_sql_client_auth_tests;
 mod frontend_live_reload_arming_tests;
 mod frontend_trust_binding_tests;
 mod inbound_session_resumption_tests;

@@ -806,6 +806,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   naming the refused provider is still rejected (deny-all), now with the
   entry's own reason (#7864).
 
+- **Injected sidecars capture IPv6 by default.** The injector rendered
+  `ip6tables` rules only when a capture include or exclude range was IPv6, so
+  with the default ranges a dual-stack pod was captured on IPv4 alone. Inbound
+  capture is now the same in both address families and no longer depends on the
+  outbound ranges, and the default outbound range is `0.0.0.0/0` plus `::/0`; an
+  explicit IPv4-only list still leaves outbound IPv6 alone.
+  `FERRUM_MESH_IP6TABLES_ENABLED=auto` skips the IPv6 rules only in a pod without
+  a routable IPv6 address, and otherwise fails the init container when they
+  cannot be installed. A sidecar with `FERRUM_MESH_CAPTURE_MODE=iptables` plans
+  listeners for both families. **Breaking** for dual-stack and IPv6-only pods;
+  `FERRUM_MESH_IP6TABLES_ENABLED=false` opts out. See the upgrade guide.
+
 - **ServiceWaypoint: stream-family CONNECTs now reach NodeWaypoint-enrolled pods (#7780).** The
   L4 byte-stream relay dialed the CONNECT authority directly, and the node-agent's direct-pod
   guard drops non-relay traffic to an enrolled pod, so the client got `504`
@@ -1113,6 +1125,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
 
+- **`waf` form-decodes the `_charset_` field before it reads the charset.**
+  `FE-ENCODING-001` compared the field name and the charset label of a form as
+  raw bytes. Both are now decoded as a server decodes them. In a multipart form
+  the field is also recognized when another part header follows
+  `Content-Disposition`. A field whose name only ends in `_charset_`, and a
+  value that holds more than a label, are no longer recorded.
+
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,
   east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,
@@ -1239,6 +1258,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admitted under the old class after the retirement; only the documented
   client outcome changed.
 
+- **Long VirtualService, TCPRoute, TLSRoute and UDPRoute names get bounded
+  ids.** The translator joined a route's namespace and name into the ids of the
+  proxies, upstreams and plugin configs it generates without checking their
+  length, so a long name could give an id above the 254-character limit. Such an
+  id now keeps its readable start and ends in a digest of the full identity, and
+  names that differ only in the part that was cut keep separate ids. The
+  per-destination upstreams a mesh data plane derives from a weighted split
+  follow the same rule. An id that fits is unchanged, with one exception: a
+  VirtualService `http[]` proxy id of 235 to 254 characters changes once on
+  upgrade, because it now leaves room for the ids of its plugin configs. The
+  per-object check also covers ids: an object with an invalid generated id
+  reports it in its own status.
+
 - **A request has one `Content-Type` and one `Content-Encoding` spelling, for
   plugins and backends alike.** CGI-style backends (Rack, WSGI, PHP-FPM) can
   read `content_encoding` and `Content-Encoding` as the same field, while the
@@ -1310,6 +1342,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   authentication", but the route has always required an `operator` or `admin`
   token (a `viewer` gets `403`), as the role table already said. The docs now
   state the role; behaviour is unchanged.
+
+- **BREAKING: `FERRUM_FIPS_MODE=enforce` refuses a PostgreSQL or MySQL config
+  store that logs in with a password (issue #8110).** The SQL drivers compute
+  SCRAM, MD5, `mysql_native_password` and `caching_sha2_password` outside the
+  validated module, but such a store was admitted. Startup and `validate` now
+  require every configured store URL (primary, failover, read replica) to have
+  a client certificate and key and no password from any source the driver reads:
+  the URL, and for PostgreSQL `PGPASSWORD` and the password file.
+  `FERRUM_DB_TYPE` must also be exactly `postgres` or `mysql` and match the URL.
+  SQLite and `FERRUM_FIPS_MODE=off` are unchanged. See `docs/fips.md` and
+  `docs/upgrade_guide.md`.
 
 - **`api_chargeback_sink` charge rows land in ClickHouse 26.8 and later
   (#7643).** `received_at` was serialized as a bare epoch-nanosecond JSON
