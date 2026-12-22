@@ -502,6 +502,32 @@ Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
 
+### AI output limits read Ollama and other native cap fields
+
+**Behavior change.** `ai_request_guard` and `ai_rate_limiter` now share one list
+of output-cap fields. It adds Ollama's `options.num_predict`, llama.cpp's
+`n_predict`, `max_gen_len` (Llama on Bedrock), `inferenceConfig.max_new_tokens`,
+and the Vertex `predict` field `parameters.maxOutputTokens`.
+
+**Who is affected.**
+
+- `max_tokens_limit`: a request above the limit in one of these fields is now
+  refused or clamped. That includes an Ollama request that sends `num_predict: 0`
+  or a negative number, which Ollama reads as "no limit".
+- `default_max_tokens`: Ollama requests now receive `options.num_predict`. A body
+  that matches several provider shapes receives the default in the field of each.
+- `max_tokens_limit: 0` or `default_max_tokens: 0` in front of Ollama: zero means
+  "no limit" there, so a request that would need it is refused.
+- `temperature_range`: the range now also covers `options.temperature`,
+  `parameters.temperature`, and `textGenerationConfig.temperature`.
+- `ai_rate_limiter`: these caps are reserved before the request is sent, so a
+  request whose cap does not fit the remaining budget now gets the `429` up front.
+
+**What to do.** If the client path of an Ollama route does not end in `/api/chat`
+or `/api/generate`, set `supported_schema: ollama` in `ai_request_guard`, so that
+requests without an `options` object receive the default cap too. Raise
+`max_tokens_limit` where clients rely on a larger or unlimited `num_predict`.
+
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
 **Breaking.** When an enabled `response_transformer` instance that has body

@@ -474,6 +474,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   workloads of admitted services, as the slice does, and the dry-run preview
   shows the narrowing enforcement would apply.
 
+- **AI output limits apply to Ollama and to more native cap fields.**
+  `ai_request_guard` and `ai_rate_limiter` each had their own list of the fields
+  that carry an output-token cap. They now share one, and it also names Ollama
+  `options.num_predict`, llama.cpp `n_predict`, Llama on Bedrock `max_gen_len`,
+  Nova `inferenceConfig.max_new_tokens`, and Vertex `predict`
+  `parameters.maxOutputTokens`. A number that the backend reads as "no limit"
+  (Ollama: zero or negative) is above every `max_tokens_limit`.
+  `default_max_tokens` fills `options.num_predict` for Ollama requests, and the
+  field of every provider whose shape the body matches. The new
+  `supported_schema: ollama` binds a route to Ollama's native API, and
+  `temperature_range` also covers the Ollama, TGI, and Titan settings. See the
+  upgrade guide.
+
 - **File-mode validation no longer summarizes a host-only route overlap as
   duplicate listen paths (#7737).** Two host-only proxies whose hosts overlap
   (`api.test` and `*.test`) were correctly rejected, but the final error read

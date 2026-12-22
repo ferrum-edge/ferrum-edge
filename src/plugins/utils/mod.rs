@@ -5,6 +5,7 @@
 
 pub mod ai_message_shapes;
 pub mod ai_model_glob;
+pub mod ai_output_caps;
 pub mod ai_pii;
 pub mod ai_providers;
 pub mod ai_translation;

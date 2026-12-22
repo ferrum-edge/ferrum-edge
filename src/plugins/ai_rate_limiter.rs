@@ -46,9 +46,10 @@ use tracing::{debug, warn};
 use super::utils::ai_message_shapes::{
     RequestBatch, for_each_request_document, is_request_batch, one_or_many, request_batches,
 };
-use super::utils::ai_providers::{
-    AiProvider, AiTokenUsage, IntegerControl, parse_ai_provider, parse_integer_control,
+use super::utils::ai_output_caps::{
+    OutputCap, output_cap_container, output_cap_field, requested_output_tokens,
 };
+use super::utils::ai_providers::{AiProvider, AiTokenUsage, parse_ai_provider};
 use super::utils::ai_usage_stream::{
     UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, extract_collected_usage,
     text_estimate_units,
@@ -1689,7 +1690,7 @@ impl AiRateLimiter {
             prompt_tokens = prompt_tokens
                 .saturating_add(count_media_parts(json).saturating_mul(self.media_token_estimate));
         }
-        let completion_tokens = requested_completion_tokens(json);
+        let completion_tokens = requested_output_tokens(json);
         match self.count_mode.as_str() {
             "prompt_tokens" => prompt_tokens,
             "completion_tokens" => completion_tokens,
@@ -1702,7 +1703,14 @@ impl AiRateLimiter {
         match self.count_mode.as_str() {
             "prompt_tokens" => estimate,
             "completion_tokens" => 0,
-            _ => estimate.saturating_sub(requested_completion_tokens(json)),
+            _ => {
+                let mut completion_tokens = 0_u64;
+                for_each_request_document(json, &mut |request| {
+                    completion_tokens =
+                        completion_tokens.saturating_add(requested_output_tokens(request));
+                });
+                estimate.saturating_sub(completion_tokens)
+            }
         }
     }
 
@@ -2479,105 +2487,6 @@ impl AiRateLimiter {
     }
 }
 
-/// Top-level output-cap field spellings read by [`requested_completion_tokens`]
-/// and excluded from the prompt walk only at the JSON root object.
-const TOP_LEVEL_TOKEN_CAP_FIELDS: &[&str] = &[
-    "max_tokens",
-    "max_completion_tokens",
-    "max_output_tokens",
-    "max_tokens_to_sample",
-    "max_new_tokens",
-    "maxOutputTokens",
-    "maxTokens",
-];
-
-/// Named provider containers whose immediate numeric child is an output cap.
-/// Only the root-level `(container, field)` pairs listed here match
-/// [`requested_completion_tokens`]; the same spellings deeper in tool schemas
-/// or content are billed prompt material. Gemini's container and field are
-/// each accepted in both ProtoJSON spellings (lowerCamelCase JSON name and
-/// snake_case proto name), exactly as `ai_request_guard` reads them.
-const NESTED_TOKEN_CAP_FIELDS: &[(&str, &str)] = &[
-    ("generationConfig", "maxOutputTokens"),
-    ("generationConfig", "max_output_tokens"),
-    ("generation_config", "maxOutputTokens"),
-    ("generation_config", "max_output_tokens"),
-    ("inferenceConfig", "maxTokens"),
-    ("inference_config", "max_tokens"),
-    ("textGenerationConfig", "maxTokenCount"),
-    ("parameters", "max_new_tokens"),
-];
-
-fn is_top_level_token_cap_field(key: &str) -> bool {
-    TOP_LEVEL_TOKEN_CAP_FIELDS.contains(&key)
-}
-
-/// The listed container name when `container` names a cap container.
-fn token_cap_container(container: &str) -> Option<&'static str> {
-    NESTED_TOKEN_CAP_FIELDS
-        .iter()
-        .find_map(|(name, _)| (*name == container).then_some(*name))
-}
-
-fn is_nested_token_cap_field(container: &str, key: &str) -> bool {
-    NESTED_TOKEN_CAP_FIELDS
-        .iter()
-        .any(|(name, field)| *name == container && *field == key)
-}
-
-/// Output-token cap requested by the client, across OpenAI and provider-native
-/// request shapes. Sizes the `completion_tokens` portion of the pre-dispatch
-/// reservation. Returns the max across every recognized field (only one is
-/// normally present, so `max` is a safe union) or 0 when none is set.
-///
-/// Top-level: OpenAI `max_tokens` / `max_completion_tokens`, OpenAI Responses
-/// `max_output_tokens`, legacy Anthropic `max_tokens_to_sample`, TGI/HuggingFace
-/// `max_new_tokens`, and the rarer top-level provider forms `maxOutputTokens` /
-/// `maxTokens`. Nested provider containers: Gemini/Vertex
-/// `generationConfig.maxOutputTokens` (and its other ProtoJSON spellings), AWS
-/// Bedrock Converse `inferenceConfig.maxTokens`, Amazon Titan
-/// `textGenerationConfig.maxTokenCount`, and TGI `parameters.max_new_tokens`.
-/// Without the nested forms a native Gemini, Bedrock, or Titan request reserves
-/// 0 in `completion_tokens` mode, so a burst of capped completions can
-/// oversubscribe the budget until post-response reconciliation. Every cap
-/// location `ai_request_guard` evaluates is read here too (this list adds the
-/// snake_case `inference_config.max_tokens`), and values are read through the
-/// guard's own integer parser, so a cap the guard evaluates is always reserved.
-/// Field lists and the acceptance contract are shared with prompt-walk
-/// exclusion via [`TOP_LEVEL_TOKEN_CAP_FIELDS`] / [`NESTED_TOKEN_CAP_FIELDS`] and
-/// [`token_cap_u64`].
-fn requested_completion_tokens(json: &Value) -> u64 {
-    let top_level = TOP_LEVEL_TOKEN_CAP_FIELDS
-        .iter()
-        .filter_map(|field| json.get(*field).and_then(token_cap_u64))
-        .max()
-        .unwrap_or(0);
-
-    let nested = NESTED_TOKEN_CAP_FIELDS
-        .iter()
-        .filter_map(|(container, field)| {
-            json.get(*container)
-                .and_then(|nested| nested.get(*field))
-                .and_then(token_cap_u64)
-        })
-        .max()
-        .unwrap_or(0);
-
-    top_level.max(nested)
-}
-
-/// Output-cap values accepted by [`requested_completion_tokens`]: the same
-/// reading `ai_request_guard` applies ([`parse_integer_control`]), so JSON
-/// integers, integral floats and exponents (`8192.0`, `1e5`), and quoted
-/// spellings of those are caps. Negative, fractional, non-finite, and
-/// non-numeric values are not recognized controls.
-fn token_cap_u64(value: &Value) -> Option<u64> {
-    match parse_integer_control(Some(value)) {
-        IntegerControl::Value(value) => Some(value),
-        IntegerControl::Absent | IntegerControl::Invalid => None,
-    }
-}
-
 /// Strong, LLM-idiomatic top-level fields — each marks an AI request on its own.
 /// These (chat message arrays, Gemini `contents`, Cohere `chat_history`, TGI/Titan
 /// inputs, the legacy completions `prompt`) do not appear in ordinary non-LLM JSON,
@@ -2930,11 +2839,10 @@ fn is_media_content_part(family: ContentFamily, part: &serde_json::Map<String, V
 /// Exclusions are **path/context aware**, not name- or shape-only at arbitrary
 /// depth:
 /// - Numeric output caps are excluded only at the exact paths read by
-///   [`requested_completion_tokens`] (root-level cap fields and the documented
-///   named provider containers) and only when the value is a cap accepted by
-///   that helper ([`token_cap_u64`]). Nested schema/content numbers with the
-///   same spelling, and negative/fractional numbers at cap paths, count
-///   fail-closed.
+///   [`requested_output_tokens`] (root-level cap fields and the documented
+///   named provider containers) and only when the value is a number of tokens
+///   there. Nested schema/content numbers with the same spelling, and
+///   negative/fractional numbers at cap paths, count fail-closed.
 /// - Multimodal binary URL/base64/file payloads are excluded only as **leaves**
 ///   inside a recognized provider content-part family **and** part `type` (OpenAI
 ///   Chat `messages` + `image_url`/`input_audio`/`file`, Responses `input` +
@@ -3004,7 +2912,8 @@ enum PromptLocation {
     RootObject,
     /// Immediate members of a root-level provider cap container
     /// (`generationConfig`, `parameters`, …). Only the cap fields
-    /// [`NESTED_TOKEN_CAP_FIELDS`] lists for `container` are excluded here.
+    /// `ai_output_caps::OUTPUT_CAP_FIELDS` lists for `container` are excluded
+    /// here.
     RootCapContainer { container: &'static str },
     /// Root-level `messages` / `contents` / `input` / `chat_history` value.
     ProviderMessages { family: ContentFamily },
@@ -3038,17 +2947,16 @@ const BINARY_SOURCE_TYPES: &[&str] = &["base64", "url", "file"];
 const MIN_BASE64_PAYLOAD_LEN: usize = 48;
 
 /// Whether this object member is an output-cap control at a path also read by
-/// [`requested_completion_tokens`]. Uses the same [`token_cap_u64`] acceptance
-/// contract so negative/fractional numbers count fail-closed.
+/// [`requested_output_tokens`]. Uses the same field list and the same reading
+/// of the value, so negative/fractional numbers count fail-closed.
 fn is_excluded_token_cap_member(ctx: PromptWalkCtx, key: &str, value: &Value) -> bool {
-    if token_cap_u64(value).is_none() {
-        return false;
-    }
-    match ctx.location {
-        PromptLocation::RootObject => is_top_level_token_cap_field(key),
-        PromptLocation::RootCapContainer { container } => is_nested_token_cap_field(container, key),
-        _ => false,
-    }
+    let container = match ctx.location {
+        PromptLocation::RootObject => None,
+        PromptLocation::RootCapContainer { container } => Some(container),
+        _ => return false,
+    };
+    output_cap_field(container, key)
+        .is_some_and(|cap| matches!(cap.parse(Some(value)), Ok(OutputCap::Tokens(_))))
 }
 
 fn is_remote_fetch_url(value: &str) -> bool {
@@ -3115,7 +3023,7 @@ fn json_number_literal_character_count(n: &serde_json::Number) -> u64 {
 fn child_context_for_member(ctx: PromptWalkCtx, key: &str) -> PromptWalkCtx {
     match ctx.location {
         PromptLocation::RootObject => {
-            if let Some(container) = token_cap_container(key) {
+            if let Some(container) = output_cap_container(key) {
                 return PromptWalkCtx::at(PromptLocation::RootCapContainer { container });
             }
             let family = match key {
@@ -3354,7 +3262,7 @@ fn prompt_json_character_count(value: &Value, ctx: PromptWalkCtx) -> u64 {
                     other => PromptWalkCtx::at(other),
                 };
                 values.iter().fold(0_u64, |acc, (key, value)| {
-                    // Exact-path unsigned caps (parity with requested_completion_tokens).
+                    // Exact-path unsigned caps (parity with requested_output_tokens).
                     if is_excluded_token_cap_member(member_ctx, key, value) {
                         return acc;
                     }
@@ -3746,11 +3654,12 @@ impl Plugin for AiRateLimiter {
         //
         // 1. Estimate of 0 => no pre-reservation. With `count_mode:
         //    "completion_tokens"` the estimate comes solely from
-        //    `requested_completion_tokens` (max_tokens / max_completion_tokens
-        //    / max_output_tokens). A client that omits all of those makes the
-        //    estimate 0, so this falls back to the legacy `CheckBudget` path
-        //    (no pre-reservation) and the request is only charged after the
-        //    fact via reconciliation. A caller can therefore dodge
+        //    `requested_output_tokens` (max_tokens / max_completion_tokens /
+        //    max_output_tokens and the provider-native fields). A client that
+        //    omits all of those, or asks for no limit, makes the estimate 0, so
+        //    this falls back to the legacy `CheckBudget` path (no
+        //    pre-reservation) and the request is only charged after the fact
+        //    via reconciliation. A caller can therefore dodge
         //    pre-reservation in that mode by omitting the max_* fields. This is
         //    documented under `count_mode` / `on_unmetered_response` in
         //    docs/plugins.md; tightening it (a minimum-reservation floor) is a

@@ -5706,6 +5706,7 @@ fn review_config_additions_agree_with_the_published_component() {
     for config in [
         json!({"max_choices": 4}),
         json!({"supported_schema": "bedrock_converse", "default_max_tokens": 256}),
+        json!({"supported_schema": "ollama", "default_max_tokens": 256}),
     ] {
         assert!(AiRequestGuard::new(&config).is_ok(), "{config}");
         assert!(validator.is_valid(&config), "{config}");

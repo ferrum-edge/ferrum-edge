@@ -3047,7 +3047,7 @@ async fn completion_count_mode_estimates_from_max_tokens_only() {
 
 #[tokio::test]
 async fn completion_count_mode_uses_max_output_tokens_field() {
-    // `requested_completion_tokens` takes the max across max_tokens /
+    // `requested_output_tokens` takes the max across max_tokens /
     // max_completion_tokens / max_output_tokens. A request using only
     // max_output_tokens must still produce a non-zero reservation.
     let plugin = AiRateLimiter::new(
@@ -4787,7 +4787,7 @@ async fn prompt_estimate_counts_malformed_anthropic_source_payload_leaves() {
 
 #[tokio::test]
 async fn prompt_estimate_counts_non_u64_token_caps_at_exact_paths() {
-    // Exclusion shares requested_completion_tokens' as_u64 contract: negative and
+    // Exclusion shares the reading of `requested_output_tokens`: negative and
     // fractional numbers at exact cap paths are not recognized controls and must
     // count fail-closed (name + literal). Unsigned caps remain excluded.
     let short = prompt_tokens_reserved(json!({

@@ -40771,9 +40771,11 @@ components:
             integral floats, exponents, or quoted integers are evaluated (and
             clamped) by value; a present cap that is not a non-negative integer
             (negative, fractional, boolean, unparseable string, ...) is rejected
-            with HTTP 400 in both reject and clamp modes. Unsigned 64-bit
-            integer; `0` is accepted and refuses any request that asks for a
-            positive number of tokens. When `default_max_tokens` is also set it
+            with HTTP 400 in both reject and clamp modes. A value the backend
+            reads as "no limit" (zero or negative Ollama `options.num_predict`,
+            negative llama.cpp `n_predict`) is above every limit. Unsigned
+            64-bit integer; `0` is accepted and refuses any request that asks
+            for a positive number of tokens. When `default_max_tokens` is also set it
             must not exceed this value — a construction-time relationship JSON
             Schema cannot express (see the component description).
         enforce_max_tokens:
@@ -40786,7 +40788,7 @@ components:
           format: uint64
           minimum: 0
           maximum: 18446744073709551615
-          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens (created when absent) and no top-level cap
+          description: Unsigned 64-bit integer (`0` accepted), and must be <= max_tokens_limit when that limit is also configured — a construction-time relationship JSON Schema cannot express (see the component description). Inject a default output-token limit if no supported token field is present (a JSON null cap counts as absent and is replaced); top-level-shaped bodies keep a family-correct top-level fallback (max_output_tokens for Responses, else max_tokens) so a spoofed provider marker or stray cross-provider alias cannot uncap them, while unambiguously provider-native bodies receive only their native cap (including TGI parameters.max_new_tokens). A body that matches several provider shapes receives the native cap of each. An Ollama request (an options object, or a path that ends in /api/chat or /api/generate) receives options.num_predict beside the top-level cap. A value the backend reads as "no limit" (zero or negative options.num_predict, negative n_predict) is replaced like an absent cap. With supported_schema bedrock_converse every body receives inferenceConfig.maxTokens, and with ollama options.num_predict (created when absent), and no top-level cap
         max_choices:
           type: integer
           format: uint64
@@ -40804,9 +40806,9 @@ components:
             every request. Unsigned 64-bit integer.
         supported_schema:
           type: string
-          enum: [chat_completions, responses, provider_native, bedrock_converse, auto]
+          enum: [chat_completions, responses, provider_native, bedrock_converse, ollama, auto]
           default: auto
-          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent)
+          description: Request schema family accepted when strict_schema is true. bedrock_converse also binds default_max_tokens injection to Amazon Bedrock Converse (inferenceConfig.maxTokens, created when the optional inferenceConfig is absent). ollama admits the bodies of Ollama's native /api/chat and /api/generate and binds the injection to options.num_predict in the same way
         strict_schema:
           type: boolean
           default: false
@@ -40854,7 +40856,7 @@ components:
             format: double
           minItems: 2
           maxItems: 2
-          description: "Allowed [min, max] range for top-level temperature plus Gemini generationConfig.temperature / generation_config.temperature and Bedrock inferenceConfig.temperature; conflicting aliases are rejected. Both bounds must be finite and temperature_range[0] must be <= temperature_range[1] — a construction-time relationship JSON Schema cannot express (see the component description)"
+          description: "Allowed [min, max] range for top-level temperature plus Gemini generationConfig.temperature / generation_config.temperature, Bedrock inferenceConfig.temperature, Titan textGenerationConfig.temperature, TGI and Vertex parameters.temperature, and Ollama options.temperature; conflicting aliases are rejected. Both bounds must be finite and temperature_range[0] must be <= temperature_range[1] — a construction-time relationship JSON Schema cannot express (see the component description)"
         block_system_prompts:
           type: boolean
           default: false
