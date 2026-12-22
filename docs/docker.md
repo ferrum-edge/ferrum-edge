@@ -383,7 +383,7 @@ docker-compose --profile cp-dp up
 **Port Mappings**:
 - **Control Plane**:
   - Admin API: bound to loopback inside the container and **not published** by default (see the admin-exposure note at the top of `docker-compose.yml` to enable host access)
-  - gRPC: localhost:50051
+  - gRPC: localhost:50051 (published on host loopback only, because the demo runs it in plaintext; the data planes use the compose network)
 
 - **Data Plane 1**: HTTP http://localhost:8002
 - **Data Plane 2**: HTTP http://localhost:8003
