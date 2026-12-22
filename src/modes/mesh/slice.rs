@@ -9191,7 +9191,7 @@ pub(crate) fn workload_is_local(
 
 /// The identity half of [`workload_is_local`]: same SPIFFE id, same cluster,
 /// and not a remote-provenance record. Labels are checked separately.
-fn workload_has_local_identity(
+pub(crate) fn workload_has_local_identity(
     workload: &Workload,
     local_spiffe: &str,
     local_cluster: Option<&str>,

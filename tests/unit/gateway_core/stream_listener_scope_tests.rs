@@ -37,6 +37,46 @@ async fn start_beside_a_held_port(
     panic!("no free port for the second listener");
 }
 
+/// The listener of a mesh route binds the address recorded for its port, and a
+/// dedicated `Sidecar` `ingress[]` bind on the same port wins.
+#[tokio::test]
+async fn a_mesh_route_listener_binds_the_recorded_address() {
+    let loopback: IpAddr = "127.0.0.1".parse().expect("ip");
+    let dedicated: IpAddr = "::1".parse().expect("ip");
+    let mut mesh = MeshConfig::default();
+    mesh.virtual_service_l4_binds.insert(5432, loopback);
+    assert_eq!(mesh.stream_bind_override(5432), Some(loopback));
+    assert_eq!(mesh.stream_bind_override(5433), None);
+    mesh.sidecar_ingress_bind_overrides.insert(5432, dedicated);
+    assert_eq!(mesh.stream_bind_override(5432), Some(dedicated));
+
+    let Some(other) = distinct_loopback_bind().await else {
+        return;
+    };
+    let (manager, _config, _port) = start_manager_with_config_arc_on_fresh_tcp_port(|port| {
+        let mut mesh = MeshConfig::default();
+        mesh.virtual_service_l4_binds.insert(port, other);
+        GatewayConfig {
+            proxies: vec![create_stream_proxy(
+                VS_L4_PROXY_ID,
+                BackendScheme::Tcp,
+                port,
+            )],
+            mesh: Some(Box::new(mesh)),
+            ..empty_config()
+        }
+    })
+    .await;
+    let binds: Vec<IpAddr> = manager
+        .active_binds()
+        .await
+        .into_iter()
+        .map(|(_, bind)| bind)
+        .collect();
+    assert_eq!(binds, vec![other]);
+    manager.shutdown_all().await;
+}
+
 #[tokio::test]
 async fn a_route_for_another_gateway_opens_no_listener() {
     let blocker = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

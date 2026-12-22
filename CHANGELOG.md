@@ -1584,15 +1584,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Such a route is now applied only in the VirtualService's own namespace, or in
   the namespace of the gateway it names, and never displaces that namespace's
   own routes. A route on a port of the data plane, of the sidecar's own
-  workload, or of another listener is left out, logged and counted in the new
-  gauge `ferrum_mesh_stream_listeners_unopened`, while everything else applies.
+  workload, or of another listener, and one no listener can serve, is left out,
+  logged and counted in the new gauge `ferrum_mesh_stream_listeners_unopened`,
+  while everything else applies.
+  The injector states the workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because a pod is published only once it is Ready.
+  A Sidecar binds the listener of a `mesh` route to `127.0.0.1`.
   The same now holds for a TCP ServiceEntry on an egress gateway, a stream
   `Sidecar` `ingress[]` bind on a reserved port, a NodeWaypoint DTLS Service this
   node has no certificate or client CA for, and a socket that cannot be opened,
   which is retried without withdrawing readiness. A route for a gateway other
   than `FERRUM_STREAM_GATEWAY_REF` no longer opens a listener that refuses every
-  connection. **Breaking** for `tcp[]`/`tls[]` routes that served another
-  namespace: see the
+  connection, and no longer takes the port from an HTTP Gateway listener.
+  **Breaking** for `tcp[]`/`tls[]` routes that served another namespace, and for
+  clients that reached a sidecar's route listener at a pod IP: see the
   [upgrade guide](docs/upgrade_guide.md#tcp-and-tls-virtualservice-routes-apply-in-their-own-namespace).
 
 - **DestinationRule `h2UpgradePolicy: DO_NOT_UPGRADE` now applies when the same

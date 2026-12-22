@@ -443,6 +443,16 @@ now applies:
 A route to a destination in another namespace is unaffected; what matters is
 where the clients are. `http[]` routes are unaffected.
 
+A Sidecar now binds the listener of a `mesh` route to `127.0.0.1` instead of
+`FERRUM_STREAM_PROXY_BIND_ADDRESS`, because it serves the application in its own
+pod:
+
+- an application that dials its own pod IP, or another pod that dials this
+  listener, no longer reaches it. Dial `127.0.0.1:<port>` from the application;
+- `sourceSubnets` on such a route is matched against `127.0.0.1`.
+
+A process bound to a named gateway keeps the configured bind address.
+
 A stream route that cannot be served no longer affects the rest of a mesh data
 plane. These routes are left out one by one, where 1.1.1 refused the complete
 configuration or did not start:
@@ -451,10 +461,16 @@ configuration or did not start:
   `8443`, `9000` and `9443` unless you moved `FERRUM_PROXY_HTTP_PORT`,
   `FERRUM_PROXY_HTTPS_PORT`, `FERRUM_ADMIN_HTTP_PORT` or
   `FERRUM_ADMIN_HTTPS_PORT`;
-- a VirtualService route on a port of the sidecar's own workload, on that
-  workload's sidecar only. A `mysql:3306` route keeps working from every other
-  pod of the namespace and no longer competes with mysql for its port;
-- a VirtualService route on a port another listener of the data plane serves;
+- a `mesh` VirtualService route on a port of the sidecar's own workload, on that
+  workload's sidecar only. The other sidecars of the namespace still open a route
+  on `3306` for their applications, and it no longer competes with mysql for its
+  port. The injector now tells the sidecar its workload's ports in the new
+  `FERRUM_MESH_WORKLOAD_PORTS`, because the mesh configuration describes a pod
+  only once it is Ready;
+- a VirtualService route on a port another listener of the data plane serves,
+  a `tcp[]` route beside a `tls[]` route on one port included;
+- a VirtualService route no listener can serve, such as one that an older
+  control plane published with an id over the length limit;
 - a NodeWaypoint DTLS Service while the node has no DTLS certificate, or while
   its PeerAuthentication is `STRICT` and the node has no DTLS client CA. A
   listener that was running for it stops;
@@ -469,8 +485,9 @@ A route whose `gateways` do not include the process's
 now opens none, in every mode.
 
 **Who is affected.** Clusters with a VirtualService that has `tcp[]` or `tls[]`
-routes and clients in another namespace, and monitoring that relied on a mesh
-pod being unready while a stream port could not be opened.
+routes and clients in another namespace, or clients that reach a sidecar's route
+listener at a pod IP; sidecars that the injector does not manage; and monitoring
+that relied on a mesh pod being unready while a stream port could not be opened.
 
 **How to check.** Before the upgrade, list VirtualServices with `spec.tcp` or
 `spec.tls` and look for clients in other namespaces. After it,
@@ -480,9 +497,13 @@ pod being unready while a stream port could not be opened.
 plane opens no listener for; each is named in its log.
 
 **How to fix.** Create the VirtualService in each namespace whose workloads use
-the route. Declare your workloads' `containerPort`s, so that their sidecars know
-which ports are theirs. Move a route that is refused with `own_port` to another
-port.
+the route. Declare your workloads' `containerPort`s and restart injected
+workloads, so that their sidecars know which ports are theirs. Set
+`FERRUM_MESH_WORKLOAD_PORTS` yourself on a sidecar the injector does not manage
+(`none` when its workload serves no port). Move a route that is refused with
+`own_port` to another port. Where several workloads share a service account, or
+a client needs a route before it is Ready, see
+[which ports are the workload's own](mesh.md#l4-routing-spectcp--spectls).
 
 **Upgrade order.** Where a route applies is decided by the control plane, so
 that part changes when the control plane is upgraded. Leaving out a route that

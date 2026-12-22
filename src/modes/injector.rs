@@ -3,7 +3,7 @@
 //! The serving path is a narrow AdmissionReview webhook. It only produces JSON
 //! patches; all mesh runtime work remains in `FERRUM_MODE=mesh`.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -38,6 +38,9 @@ use crate::modes::mesh::app_probe::{
     APP_PROBE_PORT_ENV, APP_PROBES_ENV, AppProbeGrpc, AppProbeHeader, AppProbeHttpGet,
     AppProbeScheme, AppProbeSpec, AppProbeTcpSocket, DEFAULT_APP_PROBE_PORT,
     DEFAULT_PROBE_TIMEOUT_SECONDS, app_probe_key, app_probe_path, validate_probe_container_name,
+};
+use crate::modes::mesh::workload_ports::{
+    WORKLOAD_PORTS_ENV, format_workload_ports, parse_workload_ports,
 };
 use crate::tls::{self, TlsPolicy};
 use crate::util::body_limit::is_length_limit_error;
@@ -2122,6 +2125,7 @@ fn sidecar_env(
         json!({"name": "FERRUM_MESH_TOPOLOGY", "value": "sidecar"}),
         json!({"name": "FERRUM_MESH_CAPTURE_MODE", "value": format!("{:?}", config.capture_mode).to_ascii_lowercase()}),
         json!({"name": "FERRUM_MESH_WORKLOAD_SPIFFE_ID", "value": workload_spiffe_id(config, pod, namespace)}),
+        json!({"name": WORKLOAD_PORTS_ENV, "value": workload_ports_env_value(pod, app_probes)}),
     ];
     // Identity source (issue #7860). The SPIFFE ID above is only the identity
     // the sidecar must hold; without an identity source mesh startup refuses to
@@ -2726,22 +2730,63 @@ fn app_probe_rewrite_for_pod(pod: &Value) -> Result<AppProbeRewrite, String> {
 /// unparseable value yields an empty map, which leaves those probes untouched
 /// rather than silently pointing them somewhere else.
 fn recorded_app_probes(pod: &Value) -> BTreeMap<String, AppProbeSpec> {
-    let Some(sidecar) = named_container(pod, "/spec/initContainers", SIDECAR_CONTAINER_NAME) else {
-        return BTreeMap::new();
-    };
-    let Some(env) = sidecar.get("env").and_then(Value::as_array) else {
-        return BTreeMap::new();
-    };
-    for entry in env {
-        if entry.get("name").and_then(Value::as_str) != Some(APP_PROBES_ENV) {
-            continue;
-        }
-        let Some(raw) = entry.get("value").and_then(Value::as_str) else {
-            return BTreeMap::new();
-        };
-        return crate::modes::mesh::app_probe::parse_app_probes(raw).unwrap_or_default();
+    recorded_sidecar_env(pod, APP_PROBES_ENV)
+        .and_then(|raw| crate::modes::mesh::app_probe::parse_app_probes(raw).ok())
+        .unwrap_or_default()
+}
+
+/// The literal value of `name` on an already-injected pod's sidecar.
+fn recorded_sidecar_env<'a>(pod: &'a Value, name: &str) -> Option<&'a str> {
+    named_container(pod, "/spec/initContainers", SIDECAR_CONTAINER_NAME)?
+        .get("env")
+        .and_then(Value::as_array)?
+        .iter()
+        .find(|entry| entry.get("name").and_then(Value::as_str) == Some(name))?
+        .get("value")
+        .and_then(Value::as_str)
+}
+
+/// The ports the application serves, for [`WORKLOAD_PORTS_ENV`].
+///
+/// They are the container ports the control plane reads for the pod's workload
+/// record (application containers and native sidecars), plus the original port
+/// of every probe this webhook rewrote, which the application serves whether or
+/// not it declares it.
+///
+/// A value already recorded on this pod is kept, so a webhook reinvocation
+/// computes the same sidecar container even if another webhook added a
+/// container in between.
+fn workload_ports_env_value(pod: &Value, app_probes: &BTreeMap<String, AppProbeSpec>) -> String {
+    if let Ok(Some(recorded)) = parse_workload_ports(recorded_sidecar_env(pod, WORKLOAD_PORTS_ENV))
+    {
+        return format_workload_ports(&recorded);
     }
-    BTreeMap::new()
+    let containers = |pointer: &str| {
+        pod.pointer(pointer)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+    };
+    let native_sidecars = containers("/spec/initContainers").filter(|container| {
+        container.get("restartPolicy").and_then(Value::as_str) == Some("Always")
+            && !matches!(
+                container_display_name(container),
+                SIDECAR_CONTAINER_NAME | INIT_CONTAINER_NAME
+            )
+    });
+    let mut ports: BTreeSet<u16> = containers("/spec/containers")
+        .chain(native_sidecars)
+        .filter_map(|container| container.get("ports").and_then(Value::as_array))
+        .flatten()
+        .filter_map(|port| port.get("containerPort").and_then(json_value_port_number))
+        .collect();
+    for probe in app_probes.values() {
+        ports.extend(probe.http_get.as_ref().map(|handler| handler.port));
+        ports.extend(probe.tcp_socket.as_ref().map(|handler| handler.port));
+        ports.extend(probe.grpc.as_ref().map(|handler| handler.port));
+    }
+    ports.remove(&0);
+    format_workload_ports(&ports)
 }
 
 /// Whether this probe already carries the shape this webhook emits.

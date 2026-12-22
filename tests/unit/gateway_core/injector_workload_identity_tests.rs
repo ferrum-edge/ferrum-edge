@@ -529,3 +529,55 @@ fn a_socket_path_beyond_the_unix_limit_fails_startup() {
         107
     );
 }
+
+fn stated_workload_ports(pod: &Value) -> &str {
+    env_entry(sidecar(pod), "FERRUM_MESH_WORKLOAD_PORTS")
+        .and_then(|entry| entry.get("value"))
+        .and_then(Value::as_str)
+        .expect("the sidecar is told the workload's ports")
+}
+
+/// The control plane publishes a pod once it is Ready, so a starting sidecar
+/// learns its own workload's ports from the injector.
+#[test]
+fn the_sidecar_is_told_which_ports_its_workload_serves() {
+    let config = parse(&[]).expect("config");
+
+    let undeclared = pod();
+    let injected = apply(&undeclared, &patch_ops(&admit(&config, &undeclared)));
+    assert_eq!(stated_workload_ports(&injected), "none");
+
+    let mut declared = pod();
+    declared["spec"]["containers"] = json!([
+        {
+            "name": "app",
+            "image": "app:test",
+            "ports": [{"containerPort": 8080, "name": "http"}],
+            // Probed but not declared: the application serves it all the same.
+            "readinessProbe": {"tcpSocket": {"port": 9090}}
+        },
+        {"name": "admin", "image": "admin:test", "ports": [{"containerPort": 7000}]}
+    ]);
+    declared["spec"]["initContainers"] = json!([
+        {
+            "name": "log-shipper",
+            "image": "log:test",
+            "restartPolicy": "Always",
+            "ports": [{"containerPort": 2020}]
+        },
+        // An ordinary init container has exited before the application starts.
+        {"name": "migrate", "image": "migrate:test", "ports": [{"containerPort": 6000}]}
+    ]);
+    let injected = apply(&declared, &patch_ops(&admit(&config, &declared)));
+    assert_eq!(stated_workload_ports(&injected), "2020,7000,8080,9090");
+
+    // A webhook reinvocation computes the same sidecar, even when another
+    // webhook added a container in between.
+    let mut changed = injected.clone();
+    changed["spec"]["containers"]
+        .as_array_mut()
+        .expect("containers")
+        .push(json!({"name": "late", "image": "late:test", "ports": [{"containerPort": 5000}]}));
+    let reinvoked = apply(&changed, &patch_ops(&admit(&config, &changed)));
+    assert_eq!(stated_workload_ports(&reinvoked), "2020,7000,8080,9090");
+}

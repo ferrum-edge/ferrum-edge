@@ -71,6 +71,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         stock_xds_allow_plaintext: false,
         stock_xds_limits: Default::default(),
         topology: MeshTopology::Sidecar,
+        stream_gateway_ref: Some("mesh".into()),
         inbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         outbound_listen_addr: "127.0.0.1:0".parse().expect("addr"),
         hbone_listen_addr: "127.0.0.1:0".parse().expect("addr"),
@@ -94,6 +95,7 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
         unix_socket_allowed_roots: Vec::new(),
         unix_socket_allowed_uids: Vec::new(),
         workload_labels: HashMap::new(),
+        workload_ports: None,
         dns_enabled: false,
         dns_listen_addr: "127.0.0.1:15053".parse().expect("addr"),
         dns_upstream_addr: "127.0.0.53:53".parse().expect("addr"),
@@ -120,6 +122,8 @@ pub fn default_mesh_runtime() -> MeshRuntimeConfig {
 pub fn runtime_for_topology(topology: MeshTopology) -> MeshRuntimeConfig {
     MeshRuntimeConfig {
         topology,
+        // As `EnvConfig::stream_gateway_ref`: only a Sidecar is bound implicitly.
+        stream_gateway_ref: (topology == MeshTopology::Sidecar).then(|| "mesh".into()),
         ..default_mesh_runtime()
     }
 }

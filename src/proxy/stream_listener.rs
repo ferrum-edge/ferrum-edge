@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, error, info, warn};
+use tracing::{error, info, warn};
 
 use crate::backend_conn_limit::{BackendConnectionLimiter, SharedBackendConnectionLimiter};
 use crate::circuit_breaker::CircuitBreakerCache;
@@ -19,7 +19,9 @@ use crate::config::types::{BackendScheme, GatewayConfig, Proxy};
 use crate::dns::DnsCache;
 use crate::health_check::HealthChecker;
 use crate::modes::mesh::node_waypoint::NodeWaypointIdentityResolver;
-use crate::proxy::stream_match::is_istio_vs_l4_proxy_id;
+use crate::proxy::stream_match::{
+    OtherGatewayRouteLog, is_istio_vs_l4_proxy_id, stream_route_applies_to_gateway,
+};
 use crate::request_epoch::RequestEpochStore;
 use crate::tls::TlsPolicy;
 use crate::tls::source::{CertSource, MaterialKind, load_material};
@@ -1495,6 +1497,8 @@ pub struct StreamListenerManager {
     /// Immutable trusted gateway binding parsed during EnvConfig admission.
     /// Cloned into TCP listener/accept state as an `Arc` pointer only.
     stream_gateway_ref: Option<Arc<str>>,
+    /// Reports the routes `opens_listener_for` leaves out.
+    other_gateway_route_log: OtherGatewayRouteLog,
     /// Node-waypoint identity resolver shared with `ProxyState`. Present only
     /// in `NodeWaypoint` topology; `None` everywhere else. When set, each
     /// spawned **TCP** stream accept loop resolves the accepted connection's
@@ -1782,6 +1786,7 @@ impl StreamListenerManager {
             backend_tls_reload_epoch: Arc::new(AtomicU64::new(0)),
             mesh_outbound_enforcement,
             stream_gateway_ref,
+            other_gateway_route_log: OtherGatewayRouteLog::new(),
             node_waypoint_identity_resolver: arc_swap::ArcSwap::new(Arc::new(None)),
             node_waypoint_udp_source_index: arc_swap::ArcSwap::new(Arc::new(None)),
             node_waypoint_udp_steering: arc_swap::ArcSwap::new(Arc::new(None)),
@@ -1829,9 +1834,7 @@ impl StreamListenerManager {
     /// that does apply here.
     fn opens_listener_for(&self, proxy: &Proxy) -> bool {
         proxy.dispatch_kind.is_stream()
-            && proxy.stream_match.as_ref().is_none_or(|criteria| {
-                criteria.applies_to_gateway(self.stream_gateway_ref.as_deref())
-            })
+            && stream_route_applies_to_gateway(proxy, self.stream_gateway_ref.as_deref())
     }
 
     /// Publish `FERRUM_STREAM_SNI_PLAINTEXT_FALLBACK`.
@@ -2693,6 +2696,7 @@ impl StreamListenerManager {
         // one tenant's listener and attach the survivor's runtime state to the
         // wrong namespace (issue #3094).
         let mut desired = std::collections::HashMap::new();
+        let mut other_gateway_routes: Vec<(&str, &str)> = Vec::new();
         for (declaration_order, proxy) in current_config.proxies.iter().enumerate() {
             if !proxy.dispatch_kind.is_stream() {
                 continue;
@@ -2701,13 +2705,7 @@ impl StreamListenerManager {
                 continue;
             };
             if !self.opens_listener_for(proxy) {
-                debug!(
-                    namespace = %proxy.namespace,
-                    proxy_id = %proxy.id,
-                    port,
-                    "Not opening a stream listener: the route's gateways do not include this \
-                     process's FERRUM_STREAM_GATEWAY_REF binding"
-                );
+                other_gateway_routes.push((proxy.namespace.as_str(), proxy.id.as_str()));
                 continue;
             }
             let prepares_backend_tls = proxy.dispatch_kind
@@ -2767,6 +2765,8 @@ impl StreamListenerManager {
                 },
             );
         }
+        self.other_gateway_route_log
+            .report(&mut other_gateway_routes);
         // `OwnedMutexGuard` is never used: this ordinary Tokio `MutexGuard` is
         // acquired only after every source await and prepared-config build.
         let listeners = self.listeners.lock().await;
@@ -4574,12 +4574,13 @@ impl StreamListenerManager {
     }
 
     /// Resolve the OS bind address for `port` from the reconcile generation's
-    /// config (dedicated Sidecar ingress override or the manager default).
+    /// config: a dedicated Sidecar ingress bind, the loopback bind of a Sidecar's
+    /// VirtualService L4 route, or the manager default.
     fn resolve_bind_addr(&self, config: &GatewayConfig, port: u16) -> IpAddr {
         config
             .mesh
             .as_ref()
-            .and_then(|mesh| mesh.sidecar_ingress_bind_override(port))
+            .and_then(|mesh| mesh.stream_bind_override(port))
             .unwrap_or(self.bind_addr)
     }
 

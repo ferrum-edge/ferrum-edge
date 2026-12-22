@@ -80,12 +80,14 @@ Ferrum accepts exactly one enabled, process-global `prometheus_metrics` plugin. 
 | `reason` | Meaning | What to do |
 |----------|---------|------------|
 | `own_port` | The route asks for a port this data plane listens on or reserves (proxy, admin, mesh capture, DNS, east-west). | Move the route to another port, or move the gateway's own port. |
-| `workload_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port the sidecar's own application uses. | Nothing, when the route is meant for clients: they still open it. Otherwise pick another port. |
+| `workload_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port the sidecar's own application uses. | Nothing, when the route is meant for clients: their sidecars still open it. Otherwise pick another port. When the application does not use the port, see [which ports are the workload's own](mesh.md#l4-routing-spectcp--spectls). |
 | `shared_port` | A VirtualService `tcp[]`/`tls[]` route asks for a port another source already serves here. | Keep one of the two. |
+| `mixed_kinds` | A `tcp[]` and a `tls[]` route ask for one port, and the other kind came first. | Move one of them to another port. Upgrade the control plane if it is older than the data plane: a current one refuses the second VirtualService. |
+| `invalid_route` | No stream listener can serve the VirtualService `tcp[]`/`tls[]` route as it was published: its id, port, TLS settings or match are not valid. | Upgrade the control plane if it is older than the data plane, or fix the slice source. |
 | `dtls_unservable` | A NodeWaypoint DTLS Service needs a server identity, client CA or authentication mode this node does not have. | Set `FERRUM_DTLS_CERT_PATH` / `FERRUM_DTLS_KEY_PATH` or `FERRUM_DTLS_CLIENT_CA_CERT_PATH`, or change the Service's PeerAuthentication. |
 | `bind_failed` | The listener could not start: something else holds the port, the process may not bind it, or its backend TLS configuration is invalid. It is retried in the background. | Free the port, grant the capability or fix the TLS configuration. `/overload` lists the listener under `stream_listeners.bind_failures`. |
 
-The first four are logged as `Not opening a stream listener for this route`, with the route, port and reason, each time a generation is prepared. A UDP or DTLS Service that a NodeWaypoint skips before it becomes a route (for example because its port is taken) is logged as `Skipping NodeWaypoint UDP/DTLS listener` and not counted here.
+All but `bind_failed` are logged as `Not opening a stream listener for this route`, with the route, port and reason, each time a generation is prepared. A UDP or DTLS Service that a NodeWaypoint skips before it becomes a route (for example because its port is taken) is logged as `Skipping NodeWaypoint UDP/DTLS listener` and not counted here.
 
 **Suggested alert:** `ferrum_mesh_stream_listeners_unopened{reason!="workload_port"} > 0` for 10m.
 

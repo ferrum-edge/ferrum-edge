@@ -1,7 +1,10 @@
 //! Mesh listener direction/port validation (PR #5595). The request direction
 //! gate is the security boundary; startup also refuses ambiguous TCP scopes.
 
+use std::collections::BTreeSet;
+
 use ferrum_edge::config::{EnvConfig, OperatingMode};
+use ferrum_edge::modes::mesh::workload_ports::{format_workload_ports, parse_workload_ports};
 use ferrum_edge::modes::mesh::{MeshListenerKind, MeshRuntimeConfig, MeshTrafficDirection};
 
 use crate::unit::env_lock::EnvGuard;
@@ -136,4 +139,62 @@ fn mesh_direction_port_validation_covers_validate_and_direct_serving() {
         gate < resources,
         "direct serving must validate before acquiring resources"
     );
+}
+
+/// Unset means "not stated", which is different from "serves none", and a value
+/// that cannot be read stops startup and `validate` instead of counting as
+/// either.
+#[test]
+fn mesh_runtime_reads_the_stated_workload_ports() {
+    const KEY: &str = "FERRUM_MESH_WORKLOAD_PORTS";
+    let env = EnvGuard::new(&[KEY]);
+    env.unset(KEY);
+    let unset = MeshRuntimeConfig::from_env_config(&mesh_env_config()).expect("unset");
+    assert_eq!(unset.workload_ports, None);
+    assert_eq!(unset.stream_gateway_ref, None, "as in the env config");
+
+    for (raw, expected) in [
+        ("", None),
+        ("  ", None),
+        ("none", Some(vec![])),
+        ("None", Some(vec![])),
+        ("8080", Some(vec![8080])),
+        (" 9090, 8080 ,8080", Some(vec![8080, 9090])),
+        ("65535", Some(vec![65535])),
+    ] {
+        env.set(KEY, raw);
+        let runtime = MeshRuntimeConfig::from_env_config(&EnvConfig {
+            stream_gateway_ref: Some("infra/edge".into()),
+            ..mesh_env_config()
+        })
+        .expect("a readable list");
+        let expected = expected.map(|ports| ports.into_iter().collect::<BTreeSet<u16>>());
+        assert_eq!(runtime.workload_ports, expected, "{raw:?}");
+        assert_eq!(runtime.stream_gateway_ref.as_deref(), Some("infra/edge"));
+        if let Some(ports) = expected {
+            assert_eq!(
+                parse_workload_ports(Some(&format_workload_ports(&ports))),
+                Ok(Some(ports)),
+                "{raw:?} survives formatting"
+            );
+        }
+    }
+
+    for raw in [
+        "0",
+        "65536",
+        "http",
+        "8080,",
+        "8080,none",
+        "8080 9090",
+        "-1",
+    ] {
+        env.set(KEY, raw);
+        let error = MeshRuntimeConfig::from_env_config(&mesh_env_config())
+            .expect_err("an unreadable list must fail startup and validate");
+        assert!(
+            error.starts_with("FERRUM_MESH_WORKLOAD_PORTS: invalid entry"),
+            "{raw:?}: {error}"
+        );
+    }
 }
