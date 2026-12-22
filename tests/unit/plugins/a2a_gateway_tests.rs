@@ -8496,3 +8496,197 @@ async fn version_header_removal_on_an_unchanged_batch_is_refused_only_when_class
     let responses = body.as_array().expect("a batch refusal is a batch");
     assert_eq!(responses.len(), 2);
 }
+
+fn assert_grpc_refused(result: PluginResult, case: &str) {
+    assert!(
+        matches!(
+            result,
+            PluginResult::Reject {
+                status_code: 403,
+                ..
+            }
+        ),
+        "{case}: {result:?}"
+    );
+}
+
+/// A gRPC method is the last two path segments, so a listen prefix in front of
+/// them selects the same policy entry as the bare method path.
+#[tokio::test]
+async fn grpc_method_policy_ignores_a_listen_prefix() {
+    let default_deny = plugin(json!({
+        "endpoint": {"path": "/agents/a2a"},
+        "policy": {"default_action": "deny", "methods": {"message/send": {"action": "allow"}}}
+    }));
+    let one_deny = plugin(json!({
+        "endpoint": {"path": "/agents/a2a"},
+        "policy": {"methods": {"tasks/cancel": {"action": "deny"}}}
+    }));
+    let grouped = plugin(json!({
+        "endpoint": {"path": "/agents/a2a"},
+        "policy": {"methods": {
+            "tasks/cancel": {"action": "allow", "allowed_groups": ["operators"]}
+        }}
+    }));
+    for prefix in ["", "/agents", "/agents/v2"] {
+        for (plugin, name) in [
+            (&default_deny, "default deny"),
+            (&one_deny, "method deny"),
+            (&grouped, "group grant"),
+        ] {
+            let case = format!("{name} {prefix:?}");
+            let (mut ctx, mut headers) = grpc_ctx("CancelTask", "application/grpc");
+            ctx.path = format!("{prefix}/a2a.v1.A2AService/CancelTask");
+            let result = plugin.before_proxy(&mut ctx, &mut headers).await;
+            assert_grpc_refused(result, &case);
+            assert_eq!(
+                ctx.metadata.get("a2a.method").map(String::as_str),
+                Some("tasks/cancel"),
+                "{case}"
+            );
+
+            let (mut ctx, mut headers) = grpc_ctx("SendMessage", "application/grpc");
+            ctx.path = format!("{prefix}/a2a.v1.A2AService/SendMessage");
+            assert!(
+                matches!(
+                    plugin.before_proxy(&mut ctx, &mut headers).await,
+                    PluginResult::Continue
+                ),
+                "{case}: an allowed method passes"
+            );
+        }
+
+        // An unknown method, and a request that is not native gRPC, of a
+        // configured service stay in policy scope behind a prefix too.
+        for (rpc, content_type) in [
+            ("FutureCall", "application/grpc"),
+            ("CancelTask", "application/grpc-web+proto"),
+        ] {
+            let (mut ctx, mut headers) = grpc_ctx(rpc, content_type);
+            ctx.path = format!("{prefix}/a2a.v1.A2AService/{rpc}");
+            let result = default_deny.before_proxy(&mut ctx, &mut headers).await;
+            assert_grpc_refused(result, &format!("{prefix:?} {rpc} {content_type}"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn grpc_agent_card_behind_a_listen_prefix_is_claimed_for_rewriting() {
+    let plugin = plugin(json!({"endpoint": {"path": "/agents/a2a"}}));
+    let (mut ctx, mut headers) = grpc_ctx("GetAgentCard", "application/grpc");
+    ctx.path = "/agents/a2a.v1.A2AService/GetAgentCard".to_string();
+    assert!(matches!(
+        plugin.before_proxy(&mut ctx, &mut headers).await,
+        PluginResult::Continue
+    ));
+    assert!(plugin.should_buffer_response_body(&ctx));
+}
+
+/// The policy is decided again on the path the backend receives, whatever the
+/// client path named.
+#[tokio::test]
+async fn grpc_method_policy_is_decided_again_on_the_backend_path() {
+    let plugin = plugin(json!({
+        "discovery": {"rewrite_agent_card_urls": false},
+        "policy": {"methods": {"tasks/cancel": {"action": "deny"}}}
+    }));
+    assert!(plugin.requires_backend_path_resolution());
+
+    for client_path in ["/a2a.v1.A2AService/GetTask", "/tasks/CancelTask"] {
+        let (mut ctx, mut headers) = grpc_ctx("GetTask", "application/grpc");
+        ctx.path = client_path.to_string();
+        ferrum_edge::_test_support::mark_native_grpc_request_for_test(&mut ctx);
+        assert!(matches!(
+            plugin.before_proxy(&mut ctx, &mut headers).await,
+            PluginResult::Continue
+        ));
+        let result = plugin
+            .on_backend_path_resolved(&mut ctx, "/base/a2a.v1.A2AService/CancelTask")
+            .await;
+        assert_grpc_refused(result, client_path);
+        assert_eq!(
+            ctx.metadata.get("a2a.policy_decision").map(String::as_str),
+            Some("deny")
+        );
+
+        // An unknown method of the service cannot be shown to be allowed.
+        let result = plugin
+            .on_backend_path_resolved(&mut ctx, "/a2a.v1.A2AService/FutureCall")
+            .await;
+        assert_grpc_refused(result, client_path);
+    }
+
+    // A request that is not gRPC is judged by a known method name only.
+    let (mut ctx, _) = jsonrpc_ctx(json!({}));
+    let result = plugin
+        .on_backend_path_resolved(&mut ctx, "/a2a.v1.A2AService/CancelTask")
+        .await;
+    assert_grpc_refused(result, "JSON over the service path");
+    for path in [
+        "/a2a",
+        "/a2a.v1.A2AService/other",
+        "/other.v1.Service/CancelTask",
+    ] {
+        assert!(
+            matches!(
+                plugin.on_backend_path_resolved(&mut ctx, path).await,
+                PluginResult::Continue
+            ),
+            "{path}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn an_allowed_backend_grpc_method_refreshes_the_observed_method() {
+    let plugin = plugin(json!({
+        "policy": {"methods": {"tasks/cancel": {"action": "deny"}}}
+    }));
+    let mut ctx = detect_grpc_agent_card(&plugin, "GetTask").await;
+    ferrum_edge::_test_support::mark_native_grpc_request_for_test(&mut ctx);
+    assert!(matches!(
+        plugin
+            .on_backend_path_resolved(&mut ctx, "/a2a.v1.A2AService/SendMessage")
+            .await,
+        PluginResult::Continue
+    ));
+    assert_eq!(
+        ctx.metadata.get("a2a.method").map(String::as_str),
+        Some("message/send")
+    );
+}
+
+/// Agent Card response handling is set up from the client path, so a backend
+/// path that turns the call into, or out of, an Agent Card call is refused.
+#[tokio::test]
+async fn a_backend_path_that_changes_agent_card_handling_is_refused() {
+    let plugin = plugin(json!({}));
+    assert!(plugin.requires_backend_path_resolution());
+    for (arrival, backend, refused) in [
+        ("GetAgentCard", "GetAgentCard", false),
+        ("GetTask", "ListTasks", false),
+        ("GetTask", "GetAgentCard", true),
+        ("GetAgentCard", "GetTask", true),
+        ("Unknown", "GetAgentCard", true),
+    ] {
+        let mut ctx = detect_grpc_agent_card(&plugin, arrival).await;
+        ferrum_edge::_test_support::mark_native_grpc_request_for_test(&mut ctx);
+        let result = plugin
+            .on_backend_path_resolved(&mut ctx, &format!("/a2a.v1.A2AService/{backend}"))
+            .await;
+        let case = format!("{arrival} -> {backend}");
+        if refused {
+            assert_grpc_refused(result, &case);
+            assert_eq!(
+                ctx.metadata.get("a2a.error").map(String::as_str),
+                Some("operation_class_changed"),
+                "{case}"
+            );
+        } else {
+            assert!(matches!(result, PluginResult::Continue), "{case}");
+        }
+    }
+
+    let transparent = self::plugin(json!({"discovery": {"rewrite_agent_card_urls": false}}));
+    assert!(!transparent.requires_backend_path_resolution());
+}
