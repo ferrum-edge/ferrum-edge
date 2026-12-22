@@ -26,7 +26,9 @@ Ferrum Edge uses one database TLS env family for every database backend that has
 
 When `FERRUM_DB_TLS_MODE` is unset, Ferrum does not add or force database TLS settings. For production network databases, set `FERRUM_DB_TLS_MODE=verify-full` and provide the CA bundle needed to validate the database server certificate.
 
-Under enforced FIPS mode (`FERRUM_FIPS_MODE=enforce`), a PostgreSQL or MySQL config database may not be reached over an unauthenticated connection. An explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` refuses startup, because none of those modes validate the server certificate chain; only `verify-ca` and `verify-full` are admitted. When `FERRUM_DB_TLS_MODE` is unset, each configured `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` entry, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca` or `sslmode=verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA` or `ssl-mode=VERIFY_IDENTITY` for MySQL) — absent or weaker URL parameters are refused the same way. See [FIPS mode](fips.md) for the full admission boundary.
+For PostgreSQL and MySQL, [How the drivers read the URL](#how-the-drivers-read-the-url) lists what a URL may contain and what startup refuses.
+
+Under enforced FIPS mode (`FERRUM_FIPS_MODE=enforce`), a PostgreSQL or MySQL config database may not be reached over an unauthenticated connection. An explicitly configured `FERRUM_DB_TLS_MODE` of `disable`, `allow`, `prefer`, or `require` refuses startup, because none of those modes validate the server certificate chain; only `verify-ca` and `verify-full` are admitted. When `FERRUM_DB_TLS_MODE` is unset, each configured `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` entry, and `FERRUM_DB_READ_REPLICA_URL` must itself select a verifying mode (`sslmode=verify-ca` or `sslmode=verify-full` for PostgreSQL; `ssl-mode=VERIFY_CA` or `ssl-mode=VERIFY_IDENTITY` for MySQL) — absent or weaker URL parameters are refused the same way. What counts is the mode the driver reads from the URL; a mode from `PGSSLMODE` does not. See [FIPS mode](fips.md) for the full admission boundary.
 
 Enforced FIPS mode also decides how the gateway logs in to PostgreSQL and MySQL: every configured URL needs a client certificate and key and must have no password from any source, including `PGPASSWORD` and `.pgpass`. The docker examples on this page use passwords, so they do not apply there. [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password) lists the rules and the server setup.
 
@@ -36,7 +38,7 @@ Startup validation rules:
 - `FERRUM_DB_TLS_CA_CERT_PATH` requires `verify-ca` or `verify-full`.
 - For PostgreSQL and MySQL mTLS, `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH` must be set together. For MongoDB, `FERRUM_DB_TLS_CLIENT_CERT_PATH` may point to an already-combined client cert+key PEM when `FERRUM_DB_TLS_CLIENT_KEY_PATH` is omitted. A client key without a client certificate is always rejected.
 
-For PostgreSQL and MySQL, Ferrum appends TLS query parameters to `FERRUM_DB_URL`, `FERRUM_DB_READ_REPLICA_URL`, and each URL in `FERRUM_DB_FAILOVER_URLS`. For MongoDB, Ferrum configures the MongoDB driver `TlsOptions`; MongoDB URI TLS options can also be used directly.
+For PostgreSQL and MySQL, Ferrum appends TLS query parameters to `FERRUM_DB_URL`, `FERRUM_DB_READ_REPLICA_URL`, and each URL in `FERRUM_DB_FAILOVER_URLS`. Startup and `ferrum-edge validate` then check that the driver opens each of them with exactly the configured mode, and refuse the configuration otherwise. For MongoDB, Ferrum configures the MongoDB driver `TlsOptions`; MongoDB URI TLS options can also be used directly.
 
 `FERRUM_DB_TLS_MODE` supports the following backend-specific values:
 
@@ -71,6 +73,47 @@ admin-read replica connections. MongoDB's supported modes remain `disable`,
 `require`, and `verify-full`; it does not support `verify-ca`.
 
 SQLite is an embedded, file-based database. Because there is no network connection to secure, `FERRUM_DB_TLS_MODE=disable` is accepted as a no-op, while certificate paths and every other TLS mode are rejected when `FERRUM_DB_TYPE=sqlite`.
+
+### How the drivers read the URL
+
+The PostgreSQL and MySQL drivers match query parameter names exactly, and the
+last value of a parameter wins. They read these TLS parameters:
+
+| Sets | PostgreSQL | MySQL |
+|------|------------|-------|
+| TLS mode | `sslmode`, `ssl-mode` | `ssl-mode`, `sslmode` |
+| CA certificate | `sslrootcert`, `ssl-root-cert`, `ssl-ca` | `ssl-ca`, `sslca` |
+| Client certificate | `sslcert`, `ssl-cert` | `ssl-cert`, `sslcert` |
+| Client key | `sslkey`, `ssl-key` | `ssl-key`, `sslkey` |
+
+A driver skips a name it does not know. For a TLS parameter that would leave the
+connection without the setting the URL asks for, so startup and
+`ferrum-edge validate` refuse a PostgreSQL or MySQL URL in these cases, for the
+primary, failover and read replica URLs alike:
+
+- It has a TLS parameter that the driver does not read, such as `SSLMode`,
+  `ssl_mode`, `ssl=true` or `sslcrl`. The message names the parameter and the
+  spelling to use.
+- It has a `#`. The driver ignores the `#` and everything after it, query
+  parameters included. Write a `#` that belongs to a value as `%23`.
+- `FERRUM_DB_TLS_MODE` is set and the driver would not open the URL with that
+  mode. That is the case when `FERRUM_DB_TYPE` is not exactly the type the URL
+  scheme stands for (`postgres` for `postgres://` and `postgresql://`, `mysql`
+  for `mysql://` and `mariadb://`), or when the driver cannot read the URL, for
+  example because of `sslmode=verify_full`.
+
+Other parameters that the PostgreSQL driver does not know, such as
+`connect_timeout` or `channel_binding`, have no effect. Startup logs a warning
+with the setting and the parameters. A name that is not a known PostgreSQL
+parameter is given by its position, because an unescaped `&` in a password also
+starts a new parameter.
+
+These messages never contain a value. The PostgreSQL driver has two warnings of
+its own that do: one prints an unknown parameter with its value, the other a
+malformed line of the password file. The gateway drops both at every log level.
+If a login fails although the password file (`PGPASSFILE`, or `.pgpass` in the
+home directory) has an entry for it, check that the entry has five fields
+separated by `:`.
 
 ### Rustls CryptoProvider and Key-Exchange Order
 
@@ -799,7 +842,7 @@ PostgreSQL requires the server key file to have `chmod 600` and be owned by the 
 
 ### Connection works without TLS env vars
 
-If the database URL already contains TLS parameters (for example, `?sslmode=verify-full`), avoid also setting `FERRUM_DB_TLS_MODE` for that connection. For SQL backends (PostgreSQL/MySQL) the gateway logs a startup warning when it detects both sources — env-derived parameters are appended to the URL and duplicate driver options can conflict. For MongoDB the two sources are mutually exclusive: setting `FERRUM_DB_TLS_MODE` alongside a URI that carries TLS options (a `tls`/`ssl` query parameter or the `mongodb+srv://` implicit-TLS scheme) is a hard startup error, so configure MongoDB TLS in exactly one place.
+If the database URL already contains TLS parameters (for example, `?sslmode=verify-full`), avoid also setting `FERRUM_DB_TLS_MODE` for that connection. For SQL backends (PostgreSQL/MySQL) the gateway logs a startup warning when it detects both sources: the `FERRUM_DB_TLS_*` parameters are appended to the URL, and where both set the same thing the driver uses the last value, which is Ferrum's. For MongoDB the two sources are mutually exclusive: setting `FERRUM_DB_TLS_MODE` alongside a URI that carries TLS options (a `tls`/`ssl` query parameter or the `mongodb+srv://` implicit-TLS scheme) is a hard startup error, so configure MongoDB TLS in exactly one place.
 
 Under enforced FIPS mode, URL-owned TLS is the supported alternative when `FERRUM_DB_TLS_MODE` is unset: every PostgreSQL/MySQL primary, failover, and read-replica URL must carry a verifying mode (`sslmode=verify-ca` / `sslmode=verify-full`, or MySQL `ssl-mode=VERIFY_CA` / `ssl-mode=VERIFY_IDENTITY`). A plain `postgres://…` / `mysql://…` URL, or one with a weaker mode such as `sslmode=require`, is refused at FIPS admission. Each URL must then also carry its own client certificate and key (`sslcert` and `sslkey`, or MySQL `ssl-cert` and `ssl-key`) and no password.
 
@@ -809,10 +852,12 @@ Under enforced FIPS mode, URL-owned TLS is the supported alternative when `FERRU
 
 When using `FERRUM_DB_FAILOVER_URLS` or `FERRUM_DB_READ_REPLICA_URL`, the same
 `FERRUM_DB_TLS_MODE` and certificate path settings apply to all SQL database connections. With `FERRUM_DB_TLS_LIVE_RELOAD_ENABLED=true`, primary and admin-read replica SQL pools are reconnected after watched database TLS source bytes change.
-If your failover or replica databases require different TLS parameters, embed them
-directly in the URL query string:
+Where a URL sets the same thing, `FERRUM_DB_TLS_*` wins. If your failover or
+replica databases require different TLS parameters, leave `FERRUM_DB_TLS_MODE`
+unset and put the parameters of every database, the primary included, in its URL:
 
 ```
+FERRUM_DB_URL=postgres://primary:5432/ferrum?sslmode=verify-full&sslrootcert=/certs/ca.pem
 FERRUM_DB_FAILOVER_URLS=postgres://standby1:5432/ferrum?sslmode=verify-full&sslrootcert=/certs/ca.pem,postgres://standby2:5432/ferrum?sslmode=require
 ```
 

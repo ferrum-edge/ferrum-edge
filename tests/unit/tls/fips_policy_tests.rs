@@ -440,9 +440,7 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
     // to FERRUM_DB_TLS_MODE; verifying URL parameters must keep working under
     // enforced FIPS when the env var is unset. The client certificate each URL
     // also needs is the subject of `fips_sql_client_auth_tests`.
-    let env = EnvGuard::new(&["PGPASSWORD", "PGPASSFILE"]);
-    env.unset("PGPASSWORD");
-    env.unset("PGPASSFILE");
+    let _env = no_postgres_env();
     for (db_type, db_url) in [
         (
             "postgres",
@@ -456,14 +454,15 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
             "mysql",
             "mysql://user@db.example/ferrum?ssl-mode=VERIFY_IDENTITY",
         ),
-        ("mysql", "mysql://db.example/ferrum?ssl_mode=VERIFY_CA"),
+        // The other name each driver reads, and the last of several values.
+        ("mysql", "mysql://db.example/ferrum?sslmode=VERIFY_CA"),
         (
             "postgres",
-            "postgres://db.example/ferrum?SSLMode=verify-full",
+            "postgres://db.example/ferrum?ssl-mode=verify-full",
         ),
         (
-            "mysql",
-            "mysql://db.example/ferrum?SSL-Mode=VERIFY_IDENTITY",
+            "postgres",
+            "postgres://db.example/ferrum?sslmode=require&sslmode=verify-full",
         ),
     ] {
         let env_config = EnvConfig {
@@ -477,6 +476,78 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
         policy::check_env_config_enforced(&env_config)
             .expect("URL-owned verifying TLS is admitted when mode is unset");
     }
+}
+
+/// Hold the environment lock with nothing the PostgreSQL driver would read.
+fn no_postgres_env() -> EnvGuard {
+    let keys = ["PGPASSWORD", "PGPASSFILE", "PGSSLMODE"];
+    let env = EnvGuard::new(&keys);
+    for key in keys {
+        env.unset(key);
+    }
+    env
+}
+
+#[test]
+fn env_policy_reads_the_url_tls_mode_as_the_driver_does() {
+    // Each URL looks as if it verified the server. The driver would open it in
+    // another mode, so none of them is admitted.
+    let env = no_postgres_env();
+    let refusal = |db_type: &str, query: &str| {
+        let env_config = EnvConfig {
+            db_type: Some(db_type.to_string()),
+            db_tls_mode: None,
+            db_url: Some(format!(
+                "{db_type}://db.example/ferrum?ssl-cert=/certs/client.crt\
+                 &ssl-key=/certs/client.key{query}"
+            )),
+            ..EnvConfig::default()
+        };
+        let err = policy::check_env_config_enforced(&env_config)
+            .expect_err(&format!("{db_type} {query} is refused"));
+        assert!(err.starts_with("FERRUM_DB_URL "), "{err}");
+        assert!(!err.contains("db.example"), "{err}");
+        err
+    };
+
+    for (db_type, query, spelling) in [
+        ("postgres", "&SSLMode=verify-full", "Use `sslmode`"),
+        ("postgres", "&ssl_mode=verify-full", "Use `sslmode`"),
+        ("mysql", "&ssl_mode=VERIFY_CA", "Use `ssl-mode`"),
+        ("mysql", "&SSL-Mode=VERIFY_IDENTITY", "Use `ssl-mode`"),
+    ] {
+        let err = refusal(db_type, query);
+        assert!(err.contains(spelling), "{query}: {err}");
+    }
+
+    for (db_type, query, parameter) in [
+        (
+            "postgres",
+            "&sslmode=verify-full&ssl-mode=require",
+            "`ssl-mode`",
+        ),
+        (
+            "mysql",
+            "&ssl-mode=VERIFY_IDENTITY&sslmode=PREFERRED",
+            "`sslmode`",
+        ),
+    ] {
+        let err = refusal(db_type, query);
+        assert!(
+            err.contains(&format!(
+                "query parameter {parameter} does not authenticate"
+            )),
+            "{query}: {err}"
+        );
+    }
+
+    let err = refusal("postgres", "#&sslmode=verify-full");
+    assert!(err.contains("contains a `#`"), "{err}");
+
+    // The mode has to be in the gateway's own configuration.
+    env.set("PGSSLMODE", "verify-full");
+    let err = refusal("postgres", "");
+    assert!(err.contains("does not set `sslmode`"), "{err}");
 }
 
 #[test]
@@ -532,7 +603,7 @@ fn env_policy_holds_failover_and_replica_urls_to_the_same_sql_tls_standard() {
             "mysql://standby.example/ferrum?ssl-mode=VERIFY_CA",
         )],
         db_read_replica_url: Some(with_client_certificate(
-            "mysql://replica.example/ferrum?ssl_mode=VERIFY_IDENTITY",
+            "mysql://replica.example/ferrum?ssl-mode=VERIFY_IDENTITY",
         )),
         ..EnvConfig::default()
     };

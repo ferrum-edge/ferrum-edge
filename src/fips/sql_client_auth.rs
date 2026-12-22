@@ -27,56 +27,7 @@ use sqlx::ConnectOptions;
 use sqlx::mysql::MySqlConnectOptions;
 use sqlx::postgres::PgConnectOptions;
 
-/// The SQLx driver that opens a network SQL config store.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SqlDriver {
-    Postgres,
-    MySql,
-}
-
-impl SqlDriver {
-    /// The driver SQLx's `Any` pool picks for `url`. It goes by the URL scheme
-    /// alone and never sees `FERRUM_DB_TYPE`.
-    pub fn for_url(url: &str) -> Option<Self> {
-        match url::Url::parse(url).ok()?.scheme() {
-            "postgres" | "postgresql" => Some(Self::Postgres),
-            "mysql" | "mariadb" => Some(Self::MySql),
-            _ => None,
-        }
-    }
-
-    /// The driver a `FERRUM_DB_TYPE` value stands for. Exact, like every other
-    /// reader of that setting.
-    fn for_db_type(db_type: &str) -> Option<Self> {
-        match db_type {
-            "postgres" => Some(Self::Postgres),
-            "mysql" => Some(Self::MySql),
-            _ => None,
-        }
-    }
-
-    fn db_type(self) -> &'static str {
-        match self {
-            Self::Postgres => "postgres",
-            Self::MySql => "mysql",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Postgres => "PostgreSQL",
-            Self::MySql => "MySQL",
-        }
-    }
-
-    /// The URL parameters that carry the client certificate and key.
-    fn client_identity_params(self) -> &'static str {
-        match self {
-            Self::Postgres => "`sslcert` and `sslkey`",
-            Self::MySql => "`ssl-cert` and `ssl-key`",
-        }
-    }
-}
+use crate::config::sql_store_url::{SqlDriver, TlsParameter, UnreadableUrl, without_driver_logs};
 
 /// Where a driver takes its password from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -101,11 +52,6 @@ impl PasswordSource {
     }
 }
 
-/// The driver could not read the URL. Carries no detail on purpose: the parse
-/// error can quote a value from the URL.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UnreadableUrl;
-
 /// Which source, if any, gives `driver` a non-empty password for `url`.
 ///
 /// The driver itself answers: the URL is parsed into its own connect options,
@@ -125,28 +71,22 @@ pub fn password_source(
     const USER: &str = "ferrum";
     const HOST: &str = "localhost";
 
-    // While parsing, the PostgreSQL driver logs unknown URL parameters with
-    // their values and malformed password-file lines in full. This is a check,
-    // not a connection, so it stays silent.
-    let resolved = tracing::dispatcher::with_default(
-        &tracing::Dispatch::none(),
-        || -> Result<url::Url, UnreadableUrl> {
-            Ok(match driver {
-                SqlDriver::Postgres => url
-                    .parse::<PgConnectOptions>()
-                    .map_err(|_| UnreadableUrl)?
-                    .username(USER)
-                    .host(HOST)
-                    .to_url_lossy(),
-                SqlDriver::MySql => url
-                    .parse::<MySqlConnectOptions>()
-                    .map_err(|_| UnreadableUrl)?
-                    .username(USER)
-                    .host(HOST)
-                    .to_url_lossy(),
-            })
-        },
-    )?;
+    let resolved = without_driver_logs(|| -> Result<url::Url, UnreadableUrl> {
+        Ok(match driver {
+            SqlDriver::Postgres => url
+                .parse::<PgConnectOptions>()
+                .map_err(|_| UnreadableUrl)?
+                .username(USER)
+                .host(HOST)
+                .to_url_lossy(),
+            SqlDriver::MySql => url
+                .parse::<MySqlConnectOptions>()
+                .map_err(|_| UnreadableUrl)?
+                .username(USER)
+                .host(HOST)
+                .to_url_lossy(),
+        })
+    })?;
     if resolved.password().unwrap_or_default().is_empty() {
         return Ok(None);
     }
@@ -178,26 +118,8 @@ pub fn password_source(
 /// included; `setting` is the environment variable it came from. Diagnostics
 /// name the setting and the password source, never a value from either.
 pub(super) fn check_store_url(setting: &str, url: &str, db_type: &str) -> Result<(), String> {
-    let driver = match (SqlDriver::for_db_type(db_type), SqlDriver::for_url(url)) {
-        // SQLite, or a URL no network driver opens.
-        (None, None) => return Ok(()),
-        (Some(expected), Some(driver)) if expected == driver => driver,
-        (_, Some(driver)) => {
-            return Err(format!(
-                "{setting} is opened by the {} driver, which its URL scheme selects, so \
-                 FERRUM_DB_TYPE must be `{}` while FIPS mode is enforced.",
-                driver.name(),
-                driver.db_type()
-            ));
-        }
-        (Some(expected), None) => {
-            return Err(format!(
-                "{setting} is not a {} URL. FERRUM_DB_TYPE={} needs one while FIPS mode is \
-                 enforced.",
-                expected.name(),
-                expected.db_type()
-            ));
-        }
+    let Some(driver) = SqlDriver::for_store(setting, url, db_type)? else {
+        return Ok(());
     };
 
     let password = password_source(driver, url).map_err(|UnreadableUrl| {
@@ -214,8 +136,9 @@ pub(super) fn check_store_url(setting: &str, url: &str, db_type: &str) -> Result
     if !crate::config::db_tls_snapshot::has_client_identity(url, db_type) {
         problems.push(format!(
             "it has no client certificate and key (FERRUM_DB_TLS_CLIENT_CERT_PATH and \
-             FERRUM_DB_TLS_CLIENT_KEY_PATH, or {} in the URL)",
-            driver.client_identity_params()
+             FERRUM_DB_TLS_CLIENT_KEY_PATH, or `{}` and `{}` in the URL)",
+            driver.tls_parameter_name(TlsParameter::ClientCert),
+            driver.tls_parameter_name(TlsParameter::ClientKey)
         ));
     }
     if problems.is_empty() {

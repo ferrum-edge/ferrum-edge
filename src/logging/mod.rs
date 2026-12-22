@@ -105,6 +105,25 @@ pub const CREDENTIAL_DUMPING_LOG_TARGETS: &[(&str, tracing::Level)] = &[
     ("tungstenite::protocol", tracing::Level::TRACE),
 ];
 
+/// Single dependency log events that print a credential, each identified by its
+/// target and the field that carries it. Like the targets above, the gateway
+/// never emits them, whatever level is requested. Their siblings stay.
+///
+/// Both come from the PostgreSQL driver, which parses the config-store URL again
+/// for every new connection, so they would repeat for as long as the gateway
+/// runs:
+///
+/// - `sqlx_postgres::options::parse`, field `value`: a URL query parameter the
+///   driver does not know, with its value. An unescaped `&` in a password makes
+///   the rest of it such a parameter. Startup names these parameters instead
+///   ([`crate::config::sql_store_url::skipped_parameters`]).
+/// - `sqlx_postgres::options::pgpass`, field `line`: a malformed line of the
+///   password file, in full.
+pub const CREDENTIAL_DUMPING_LOG_EVENTS: &[(&str, &str)] = &[
+    ("sqlx_postgres::options::parse", "value"),
+    ("sqlx_postgres::options::pgpass", "line"),
+];
+
 /// Whether `target` is `module` or one of its submodules.
 fn log_target_within(target: &str, module: &str) -> bool {
     target
@@ -113,7 +132,8 @@ fn log_target_within(target: &str, module: &str) -> bool {
 }
 
 /// Whether a record with this metadata belongs to a
-/// [`CREDENTIAL_DUMPING_LOG_TARGETS`] target at or below its drop level.
+/// [`CREDENTIAL_DUMPING_LOG_TARGETS`] target at or below its drop level, or is
+/// one of the [`CREDENTIAL_DUMPING_LOG_EVENTS`].
 /// `log`-crate records bridged into `tracing` carry the emitting module path
 /// as their target, so they match the same way as native events.
 pub fn is_credential_dumping_log_record(metadata: &tracing::Metadata<'_>) -> bool {
@@ -121,6 +141,9 @@ pub fn is_credential_dumping_log_record(metadata: &tracing::Metadata<'_>) -> boo
         .iter()
         .any(|(module, from_level)| {
             log_target_within(metadata.target(), module) && *metadata.level() >= *from_level
+        })
+        || CREDENTIAL_DUMPING_LOG_EVENTS.iter().any(|(target, field)| {
+            metadata.target() == *target && metadata.fields().field(field).is_some()
         })
 }
 

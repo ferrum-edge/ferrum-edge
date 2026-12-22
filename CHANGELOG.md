@@ -1925,6 +1925,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   healthy two-target upstream showed 200%; it now divides unhealthy by the
   positive total.
 
+- **`FERRUM_DB_TLS_MODE` now holds for every PostgreSQL and MySQL URL, or startup
+  is refused.** Ferrum read and wrote the TLS parameters of a config-store URL by
+  its own rules, which were not always the driver's. Now the driver's own parser
+  decides, for the primary, failover and read replica URLs and in every mode that
+  opens them, `migrate` included. **This refuses configurations that used to
+  start**, at startup and in `ferrum-edge validate`: a URL with a `#`, with a TLS
+  query parameter the driver does not read (`SSLMode`, `ssl_mode`, `ssl=true`), or,
+  while `FERRUM_DB_TLS_MODE` is set, with a scheme that does not match
+  `FERRUM_DB_TYPE` or a value the driver cannot read. With
+  `FERRUM_FIPS_MODE=enforce` the check of the server uses the same parser. Startup
+  also names the parameters the PostgreSQL driver ignores, without their values,
+  and the gateway no longer logs the driver's own warnings about such a parameter
+  or a malformed password-file line, because they print the value. See the
+  [upgrade guide](docs/upgrade_guide.md#postgresql-and-mysql-urls-with-ineffective-tls-parameters-are-refused).
+
 - **BREAKING: a route with `serverless_function` or `ai_request_guard` refuses
   WebSocket upgrades (issue #8149).** Both plugins run on HTTP and gRPC only, and an upgrade
   reached the backend without them. The gateway now answers `403`
