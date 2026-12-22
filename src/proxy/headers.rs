@@ -297,6 +297,21 @@ pub fn field_names_equivalent_for_backends(a: &str, b: &str) -> bool {
         .all(|(x, y)| fold_field_name_byte(x) == fold_field_name_byte(y))
 }
 
+/// Remove every entry of an outbound request map a backend would read as
+/// `name` ([`field_names_equivalent_for_backends`]).
+///
+/// For a field the gateway withholds from the backend (a credential location
+/// under `hide_credentials`) or writes itself: removing only the exact name
+/// would leave a client's `X_Api_Key` in place of the removed `X-API-Key`.
+/// One pass that compares name lengths first; allocates nothing.
+#[inline]
+pub fn remove_backend_equivalent_request_headers(
+    headers: &mut std::collections::HashMap<String, String>,
+    name: &str,
+) {
+    headers.retain(|header, _| !field_names_equivalent_for_backends(header, name));
+}
+
 #[inline]
 fn fold_field_name_byte(byte: u8) -> u8 {
     match byte {
@@ -334,25 +349,58 @@ pub fn is_early_data_request_header(name: &str) -> bool {
 /// `Connection: early-data` nomination cannot remove the gateway's value.
 /// Scans the field names once; collects only when a client copy is present.
 pub fn own_h3_early_data_request_header(headers: &mut http::HeaderMap, is_early_data: bool) {
-    if headers
-        .keys()
-        .any(|name| is_early_data_request_header(name.as_str()))
-    {
-        let client_copies: Vec<http::header::HeaderName> = headers
-            .keys()
-            .filter(|name| is_early_data_request_header(name.as_str()))
-            .cloned()
-            .collect();
-        for name in client_copies {
-            headers.remove(name);
-        }
-    }
+    remove_early_data_request_headers(headers);
     if is_early_data {
-        headers.insert(
-            http::header::HeaderName::from_static("early-data"),
-            http::HeaderValue::from_static("1"),
-        );
+        insert_early_data_request_header(headers);
     }
+}
+
+/// Classifies an HTTP/1.1 or HTTP/2 request as 0-RTT early data from the
+/// `Early-Data` field an upstream proxy relayed, and normalizes the field to
+/// exactly one `early-data: 1`. Returns whether the request is early data.
+///
+/// The field has one valid value, `1`, and RFC 8470 section 5.1 requires a
+/// server to treat several instances, or an invalid one, as a single instance
+/// with that value. So the presence of any spelling
+/// ([`is_early_data_request_header`]) decides, never the value: `0`, an empty
+/// value, `1, 0`, repeated lines and `early_data` all mean early data. The
+/// field says the request may have been replayed, and only its absence says
+/// otherwise.
+///
+/// Runs at ingress, only while `FERRUM_TLS_EARLY_DATA_METHODS` is set, before
+/// the block is stored on the request context: the method gate, plugins, the
+/// passthrough lane, retries and secondary requests then all read the one
+/// normalized field. Call it after
+/// [`confine_connection_nominated_request_headers`]. A request without the
+/// field pays one scan of the name lengths and is not changed.
+pub fn own_upstream_early_data_request_header(headers: &mut http::HeaderMap) -> bool {
+    let is_early_data = remove_early_data_request_headers(headers);
+    if is_early_data {
+        insert_early_data_request_header(headers);
+    }
+    is_early_data
+}
+
+/// Removes every spelling and every value of `Early-Data`, and returns whether
+/// there was one. Allocates only when there was.
+fn remove_early_data_request_headers(headers: &mut http::HeaderMap) -> bool {
+    let copies: Vec<http::header::HeaderName> = headers
+        .keys()
+        .filter(|name| is_early_data_request_header(name.as_str()))
+        .cloned()
+        .collect();
+    let found = !copies.is_empty();
+    for name in copies {
+        headers.remove(name);
+    }
+    found
+}
+
+fn insert_early_data_request_header(headers: &mut http::HeaderMap) {
+    headers.insert(
+        http::header::HeaderName::from_static("early-data"),
+        http::HeaderValue::from_static("1"),
+    );
 }
 
 /// Re-asserts the RFC 8470 marker on an outbound request map after plugins
@@ -387,6 +435,60 @@ pub fn reassert_early_data_request_header_in_map(
         headers.retain(|name, _| !is_early_data_request_header(name));
     }
     headers.insert("early-data".to_string(), "1".to_string());
+}
+
+define_header_name_set! {
+    /// Closed set of lowercase request fields that say how the request body is
+    /// typed and encoded. Every body plugin, the shared decode gate and the
+    /// gRPC classification read them by these exact names.
+    pub const REQUEST_REPRESENTATION_HEADER_NAMES;
+    /// Returns `true` for any spelling of a request representation field that a
+    /// backend can read as it: ASCII case-insensitive, with `_` read as `-`
+    /// ([`field_names_equivalent_for_backends`]).
+    pub fn is_request_representation_header;
+    backend_folded ["content-encoding", "content-type"]
+}
+
+/// Returns `true` for an alternate spelling of a request representation field,
+/// such as `content_type`: a backend may read it as the field, the gateway does
+/// not. The canonical name itself, in any case, is not an alias.
+/// Allocation-free.
+#[inline]
+pub fn is_request_representation_header_alias(name: &str) -> bool {
+    is_request_representation_header(name)
+        && !REQUEST_REPRESENTATION_HEADER_NAMES
+            .iter()
+            .any(|canonical| name.eq_ignore_ascii_case(canonical))
+}
+
+/// Removes the alternate spellings of `Content-Type` and `Content-Encoding`
+/// ([`is_request_representation_header_alias`]) from a client request block, so
+/// the gateway and the backend describe the request body by the same fields.
+///
+/// Runs at ingress on every frontend, after
+/// [`confine_connection_nominated_request_headers`] and before the block is
+/// stored on the request context, so plugins, route matching, the passthrough
+/// lane, WebSocket handshakes, retries and secondary requests never see an
+/// alternate spelling. The canonical fields stay exactly as the client sent
+/// them, repeated `Content-Encoding` lines included, and every other field with
+/// an underscore in its name is forwarded unchanged.
+///
+/// A request without one, the ordinary case, pays a length test per field name
+/// and allocates nothing.
+pub fn drop_request_representation_header_aliases(headers: &mut http::HeaderMap) {
+    // Collecting no names allocates nothing.
+    let aliases: Vec<http::header::HeaderName> = headers
+        .keys()
+        .filter(|name| is_request_representation_header_alias(name.as_str()))
+        .cloned()
+        .collect();
+    for name in aliases {
+        tracing::debug!(
+            header = name.as_str(),
+            "Dropped an alternate spelling of a request representation header"
+        );
+        headers.remove(name);
+    }
 }
 
 /// Returns `true` for a request header name a plugin-owned gateway assertion
@@ -892,6 +994,11 @@ fn is_retained_connection_option(token: &str) -> bool {
 /// ([`crate::proxy::hop_limit`]): the frontend has already replaced the
 /// client's value with the forwarded count, and a nomination that removed it
 /// would reset the count the next gateway hop reads.
+///
+/// `Early-Data`, in any spelling, is an upstream proxy's statement that the
+/// request may be a replay. RFC 8470 section 5.1 forbids listing it in
+/// `Connection` and forbids an intermediary to remove it, so a relayed client
+/// nomination cannot take it away before the 0-RTT method gate reads it.
 #[inline]
 fn is_ingress_protected_nominated_field(name: &str, real_ip_header: Option<&str>) -> bool {
     matches!(
@@ -906,7 +1013,8 @@ fn is_ingress_protected_nominated_field(name: &str, real_ip_header: Option<&str>
             | "x-forwarded-proto"
             | "x-real-ip"
             | crate::proxy::hop_limit::PROXY_HOPS_HEADER
-    ) || real_ip_header == Some(name)
+    ) || is_early_data_request_header(name)
+        || real_ip_header == Some(name)
 }
 
 /// Resolve a client request's RFC 9110 §7.6.1 `Connection` nominations at
@@ -926,9 +1034,10 @@ fn is_ingress_protected_nominated_field(name: &str, real_ip_header: Option<&str>
 /// gateway's routing and framing, and the forwarding fields (including
 /// `real_ip_header`, the configured `FERRUM_REAL_IP_HEADER`) keep theirs for
 /// trusted-proxy client-IP resolution; retained hop-by-hop names keep theirs
-/// for protocol handling such as the WebSocket upgrade. A nominated
-/// `Authorization` is removed like any other client field, so an auth plugin
-/// then sees no credential and refuses the request.
+/// for protocol handling such as the WebSocket upgrade, and `Early-Data` keeps
+/// its value for the 0-RTT method gate. A nominated `Authorization` is removed
+/// like any other client field, so an auth plugin then sees no credential and
+/// refuses the request.
 ///
 /// Hot path: returns after one lookup when `Connection` is absent (always on
 /// HTTP/2, where the field is malformed) and after an allocation-free scan
@@ -1106,6 +1215,34 @@ pub fn strip_backend_request_headers_for_grpc(headers: &mut http::HeaderMap) {
     headers.insert(http::header::TE, http::HeaderValue::from_static("trailers"));
 }
 
+define_header_name_set! {
+    /// Closed set of lowercase names refused in a request trailer section on
+    /// top of the names the initial header block already strips. Applied by
+    /// `is_forbidden_backend_request_trailer_name`; the const is the shared
+    /// inventory for docs/tests.
+    pub const REQUEST_TRAILER_ONLY_STRIP_HEADER_NAMES;
+    /// Returns `true` for the fixed fields that are legitimate only in the
+    /// initial header block: client credentials the gateway authenticated
+    /// there, routing and representation metadata, and the `via` chain.
+    ///
+    /// Folded like [`is_backend_request_strip_header`] (ASCII
+    /// case-insensitive, `_` read as `-`): a CGI-style backend reads an
+    /// `x_api_key` trailer as the same variable as `x-api-key`.
+    fn is_initial_section_only_request_field;
+    backend_folded [
+        "authorization",
+        "content-encoding",
+        "content-type",
+        "cookie",
+        "host",
+        "proxy-authenticate",
+        "user-agent",
+        "via",
+        "x-api-key",
+        "x-grpc-web",
+    ]
+}
+
 /// Returns `true` for request-trailer names that may not cross a backend trust
 /// boundary.
 ///
@@ -1117,23 +1254,22 @@ pub fn strip_backend_request_headers_for_grpc(headers: &mut http::HeaderMap) {
 /// boundary has no route-level `add_forwarded_header` context and failing
 /// closed prevents protocol-path-dependent identity shape.
 ///
-/// Gateway assertions are matched with [`is_gateway_assertion_header`], the
-/// SAME folded predicate the initial header block uses, so the underscore
-/// spellings a CGI-style backend folds onto the gateway's own value
-/// (`x_geo_country`, `x_geo-country`, `x-geo_country`, `x_consumer_username`)
-/// cannot ride a trailer block past the scrub the header path applies.
+/// Every arm matches the way a CGI-style backend reads a field name (ASCII
+/// case-insensitive, `_` read as `-`, [`field_names_equivalent_for_backends`]),
+/// the same folding the initial header block uses, so no underscore spelling
+/// of a refused name (`x_geo_country`, `x_consumer_username`, `x_api_key`,
+/// `grpc_timeout`) rides a trailer block past the scrub the header path
+/// applies. A lowercase hyphenated application trailer costs the length and
+/// prefix compares only; nothing allocates.
 #[inline]
 pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
     is_backend_request_strip_header(name)
         || is_proxy_owned_forwarding_header(name, true)
-        // Folded like the forwarding family above, so `x_real_ip` cannot ride
-        // a trailer block either.
         || field_names_equivalent_for_backends(name, "x-real-ip")
-        || name.starts_with("grpc-")
+        || has_backend_folded_prefix(name, b"grpc-")
         || is_gateway_assertion_header(name)
-        // Folded like the other gateway-owned prefixes: a CGI-style backend
-        // reads `x_ferrum_peer_spiffe_id` as the gateway's
-        // `x-ferrum-peer-spiffe-id` (`spiffe_identity` `forward_identity`).
+        // Covers `spiffe_identity` `forward_identity`'s
+        // `x-ferrum-peer-spiffe-id` among the other gateway-owned names.
         || has_backend_folded_prefix(name, b"x-ferrum-")
         || is_path_param_assertion_header(name)
         // `via` and `early-data` are deliberately asymmetric with the header
@@ -1153,23 +1289,8 @@ pub(crate) fn is_forbidden_backend_request_trailer_name(name: &str) -> bool {
         // So this is not header/trailer parity — the header path deliberately
         // keeps `via`. Do not "fix" the inconsistency by adding `via` to
         // `is_backend_request_strip_header`.
-        //
-        // `early-data` is matched under the backend folding, so `early_data`
-        // cannot ride a trailer either (issue #8053).
         || is_early_data_request_header(name)
-        || matches!(
-            name,
-            "via"
-                | "proxy-authenticate"
-                | "content-type"
-                | "content-encoding"
-                | "host"
-                | "user-agent"
-                | "x-grpc-web"
-                | "authorization"
-                | "cookie"
-                | "x-api-key"
-        )
+        || is_initial_section_only_request_field(name)
 }
 
 /// Sanitize client request trailers before forwarding them to a backend.
@@ -1237,24 +1358,24 @@ pub(crate) fn strip_configured_credential_request_trailers(
 /// gateway-owned: `x-consumer-username` / `x-consumer-custom-id` are injected
 /// only after a principal is resolved, and no other name beneath the prefix is
 /// ever trusted from a client. `x-geo-country` is likewise emitted only after a
-/// successful GeoIP lookup. `HeaderMap::remove` clears every value for a name,
-/// and `HeaderMap` names are already lowercase, so any client-supplied casing
-/// or duplication is dropped.
+/// successful GeoIP lookup. Both are matched with
+/// [`is_gateway_assertion_header`], so every spelling a backend reads as the
+/// gateway's assertion is dropped, and `HeaderMap::remove` clears every value
+/// for a name.
 ///
 /// Linear in the number of distinct names: matching names are collected in one
 /// pass and then removed. The common no-assertion request does one prefix
-/// compare per distinct name and allocates nothing (collecting an empty
-/// iterator does not allocate).
+/// compare and two length compares per distinct name and allocates nothing
+/// (collecting an empty iterator does not allocate).
 fn strip_reserved_gateway_assertion_headers(headers: &mut http::HeaderMap) {
     let forged: Vec<http::HeaderName> = headers
         .keys()
-        .filter(|name| is_consumer_assertion_header(name.as_str()))
+        .filter(|name| is_gateway_assertion_header(name.as_str()))
         .cloned()
         .collect();
     for name in forged {
         headers.remove(name);
     }
-    headers.remove("x-geo-country");
 }
 
 /// Whether the materialized single-value view still represents the exact raw

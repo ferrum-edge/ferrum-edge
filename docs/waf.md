@@ -289,6 +289,15 @@ matching request and response bodies, the WAF also scans **decoded variants**:
   and after the round before it: the last round turns every `+` into a space,
   so a double-encoded `%252B` is scanned both as `+` (an application that
   decodes twice) and as a space
+- the text an XML parser joins, for request bodies: comments and processing
+  instructions are removed and each CDATA section is replaced by its content,
+  so a value written in several pieces is matched as the one value the
+  application receives. The join is taken from the body, from each UTF-16 /
+  UTF-32 reading and from each decoded variant, and is decoded in turn, so a
+  character reference next to a CDATA section is resolved too. Element tags stay
+  in place: text on either side of a child element is not joined. A body that
+  holds none of these constructs is not scanned again. The pass does not depend
+  on `Content-Type` and does not require the document to be well formed
 
 So a `<script>` written as `\u003cscript\u003e`, `&lt;script&gt;`,
 `%3Cscript%3E`, or `%u003cscript%u003e` in a body is still caught by the
@@ -374,13 +383,27 @@ The full WHATWG UTF-16LE label set is recognized, not just `utf-16le` /
 `csunicode` all transcode. `unicodefffe` remains UTF-16BE.
 
 A body that declares a charset the WAF cannot transcode at all records
-**FE-ENCODING-001** instead of being scanned as ASCII cover text. These
+**FE-ENCODING-001** instead of being scanned as ASCII cover text. The
+declaration counts wherever a backend may take it from:
+
+- a `charset` parameter of `Content-Type`: any of several, including the
+  RFC 2231 form `charset*`;
+- the `encoding` of an XML declaration, for the whole body or a document inside
+  it, whatever the media type is. A declaration at the start of the body that
+  cannot be read, or that names UTF-16 or UTF-32 in 8-bit text and then
+  continues in wide characters, is recorded too;
+- a `Content-Type` line inside a multipart body (with `inspect_multipart` on);
+- a form's `_charset_` field.
+
+These
 encodings can represent ASCII payloads in bytes that no rule matches — UTF-7
 writes `<script>` as `+ADw-script+AD4-`. The flagged families are UTF-7
-(`utf-7`, `unicode-1-1-utf-7`, `csunicode11utf7`), the ISO-2022 escape-shift
-encodings (`iso-2022-jp`, `iso-2022-kr`, `iso-2022-cn`, `csiso2022jp`,
-`csiso2022kr`), `hz-gb-2312`, and EBCDIC (`ibm037`, `cp037`, `ibm500`,
-`cp500`, `ibm1047`, `cp1047`, `ebcdic-cp-us`). The list is explicit, so
+(`utf-7`, `utf7`, `unicode-1-1-utf-7`, `csunicode11utf7`), the ISO-2022
+escape-shift encodings (`iso-2022-jp`, `iso-2022-kr`, `iso-2022-cn`,
+`csiso2022jp`, `csiso2022kr`, and their variants), `hz-gb-2312`, EBCDIC
+(`ebcdic-*` and the IBM EBCDIC code pages, such as `ibm037`, `cp500`,
+`ibm1047` and `ibm01140`), SCSU, BOCU-1, and `unicode_escape`. Case and
+punctuation in a label are ignored. The families are explicit, so
 single-byte ASCII-superset charsets (`iso-8859-1`, `windows-1252`,
 Shift_JIS, GBK, Big5) are unaffected. FE-ENCODING-001 is opt-in-enforce, so
 this reports by default and blocks only when the rule is set to `enforce`;
@@ -663,7 +686,7 @@ and `rule_overrides`. Categories:
 | `xss` | FE-XSS-001..005 plus `-B`/`-Q`/`-C` body/query/cookie mirrors, FE-XSS-006-{Q,B} | script-tag and script-URL cover query, body, and cookie values. The script-URL rule (002) tolerates the ASCII tab/LF/CR that browsers delete inside a URL (`java&#x09;script:`, `jav%0Aascript:`) and covers `vbscript:`; a real space (`java script:`) is prose, not a scheme. 006 flags active-content elements (`<svg`, `<iframe`, `<object`, `<embed`, `<base`, `<meta`, `<math>`, frames) at level 1 in query values and level 2 in bodies, where rich-text APIs carry markup. |
 | `path_traversal` | FE-PATHTRAV-001..003, FE-PATHTRAV-001-{B,C} | FE-PATHTRAV-001..003 (FullUrl) also scan percent-decoded query values (including `%2f`); 001-B covers request bodies and 001-C cookie values. Category labels do not select scan targets. |
 | `lfi` / `rfi` | FE-LFI-001(+ -B), FE-RFI-001 (L2) | FE-LFI-001 (FullUrl) also inspects canonical query values; 001-B covers bodies. The `lfi` label itself does not. |
-| `ssrf` | FE-SSRF-001(+ -Q), FE-SSRF-002(+ -Q), FE-SSRF-003-{Q,B} (L2) | metadata/private-IP and dangerous schemes; **level 1** across body and decoded query values (not the raw whole URI). Same dotted-IPv4 / cloud-metadata / `file|gopher|dict|jar|ldap://` claims as the body rules. Metadata endpoints are the IMDS address `169.254.169.254`, the AWS ECS credential endpoint `169.254.170.2`, the AWS IPv6 IMDS `fd00:ec2::254`, Alibaba Cloud's `100.100.100.200`, and `metadata.google.internal`. FE-SSRF-003 is **level 2** and needs a URL scheme in front, because development tooling legitimately passes `http://localhost:…` around. It covers `localhost` and `localhost.`, `0`, `0.0.0.0`, short dotted loopback (`127.1`, `127.0.1`), mixed dotted hex/octal (`0x7f.1`), and bracketed IPv6 (`[::1]`, `[::ffff:127.0.0.1]`, `[fe80::…]`). A host written as a single decimal, hex, or octal integer (`2130706433`, `0x7f000001`, `017700000001`) matches whatever address it encodes, loopback or not: legitimate URLs do not spell hosts that way, and the encoded address is exactly what the dotted-quad rules cannot see. |
+| `ssrf` | FE-SSRF-001(+ -Q), FE-SSRF-002(+ -Q), FE-SSRF-003-{Q,B} (L2) | metadata/private-IP and dangerous schemes; **level 1** across body and decoded query values (not the raw whole URI). Same dotted-IPv4 / cloud-metadata / `file|gopher|dict|jar|ldap://` claims as the body rules. Metadata endpoints are the IMDS address `169.254.169.254`, the AWS ECS and EKS credential endpoints `169.254.170.2` and `169.254.170.23`, Scaleway's `169.254.42.42`, the [metadata hosts outside link-local](configuration.md#backend-egress--ssrf-protection), `metadata.google.internal`, and `metadata.goog`. FE-SSRF-003 is **level 2** and needs a URL scheme in front, because development tooling legitimately passes `http://localhost:…` around. It covers `localhost` and `localhost.`, `0`, `0.0.0.0`, short dotted loopback (`127.1`, `127.0.1`), mixed dotted hex/octal (`0x7f.1`), and bracketed IPv6 (`[::1]`, `[::ffff:127.0.0.1]`, `[fe80::…]`). A host written as a single decimal, hex, or octal integer (`2130706433`, `0x7f000001`, `017700000001`) matches whatever address it encodes, loopback or not: legitimate URLs do not spell hosts that way, and the encoded address is exactly what the dotted-quad rules cannot see. |
 | `xxe` | FE-XXE-001 | external-entity markers; does not trip on `<!DOCTYPE html>` |
 | `deserialization` | FE-DESER-001..005 | Java (base64 `rO0AB` or hex `aced0005`) / .NET BinaryFormatter / PHP serialized markers; unsafe YAML type tags (004: PyYAML `!!python/object/apply`, SnakeYAML CVE-2022-1471 gadgets, Psych `!ruby/object`); and polymorphic JSON type discriminators naming a gadget namespace (005: Fastjson/Jackson `@type`/`@class` in `com.sun.`, `java.net.`, `org.apache.`, …, and Json.NET `$type` in `System.Windows.Data.ObjectDataProvider`, …). 005 also matches the Fastjson autoType bypass spellings (`"Lcom.sun…;"`, `"LLcom…;;"`, `"[com.sun…"`) and Jackson's `WRAPPER_ARRAY` form, `["com.sun…", {…}]`, which has no discriminator key. Spring is matched only by its gadget packages (`org.springframework.aop.`, `beans.`, `context.`, `jndi.`, `transaction.`, `expression.`, `jdbc.`, `jms.`, `jmx.`, `remoting.`, `scripting.`, `web.context.support.`), so Spring Session / Spring Security JSON — `"@class":"org.springframework.security…"`, `WRAPPER_ARRAY` `["org.springframework.security…",{…}]`, `["java.util.ArrayList",[…]]`, `["java.lang.Long",1]` — stays clean. The `WRAPPER_ARRAY` form also counts with a string argument (double-quoted and possibly holding a `'`, or single-quoted and possibly holding a `"`) when the array is exactly `[class, string]` and the first element ends in a capitalised class name — the CVE-2017-17485 payload `["org.springframework.context.support.FileSystemXmlApplicationContext","http://…/spel.xml"]` — outside the `java.*` and .NET namespaces, so a pair of package names, a longer class list, a Maven coordinate, and a JDK value type such as `["java.net.URL","https://…"]` stay clean. JSON-LD `"@type": "Product"` and application-owned type names stay clean. |
 | `header_anomaly` | FE-HEADER-001..003 | control chars, method-override, header-borne injection (L2). 002 fires only when `X-HTTP-Method-Override` names a different method than the request; an override that restates the request method is not a hit. |

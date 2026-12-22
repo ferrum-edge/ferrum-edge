@@ -1235,20 +1235,6 @@ pub mod _test_support {
         crate::proxy::validate_mesh_route_dispatch_upstream_references(config)
     }
 
-    /// Release an xDS node permit through the production last-stream cleanup
-    /// fence. The closure runs while same-key registration is excluded, which
-    /// lets external tests prove a departing generation cannot delete its
-    /// successor's node-scoped state.
-    pub fn release_xds_node_with_cleanup_for_test<F>(
-        permit: &mut crate::xds::admission::XdsStreamPermit,
-        cleanup: F,
-    ) -> bool
-    where
-        F: FnOnce(),
-    {
-        permit.release_node_with_cleanup(cleanup)
-    }
-
     pub type TestSemaphorePermit = tokio::sync::OwnedSemaphorePermit;
 
     /// Hold the process-wide external CP-token read slot so tests can prove a
@@ -16004,6 +15990,15 @@ pub mod _test_support {
         }
     }
 
+    /// The error class of a native-H3 request whose stream the backend ended
+    /// with `code` before the response head, and whether that class is evidence
+    /// against the backend's cached HTTP/3 capability.
+    pub fn h3_stream_termination_for_test(code: u64) -> (crate::retry::ErrorClass, bool) {
+        let class =
+            crate::http3::client::h3_stream_termination_error_class(h3::error::Code::from(code));
+        (class, crate::proxy::is_h3_transport_error_class(class))
+    }
+
     /// The slice size each buffered native-H3 `send_data` write is bounded at
     /// (issue #4055).
     pub fn h3_buffered_send_chunk_bytes() -> usize {
@@ -17153,11 +17148,6 @@ pub mod _test_support {
         crate::plugins::udp_logging::max_deliverable_entry_bytes(max_datagram_bytes)
     }
 
-    /// Process-wide count of records rejected alone by the datagram gate.
-    pub fn udp_logging_local_record_drops_for_test() -> u64 {
-        crate::plugins::udp_logging::local_record_drops_for_test()
-    }
-
     /// Lost-record total for injected split-batch retry sequences.
     ///
     /// Each inner slice is one attempt. Labels: `"reject"` (deterministic
@@ -17258,6 +17248,12 @@ pub mod _test_support {
 
     pub fn dtls_packet_error_is_droppable_for_test(error: &dimpl::Error) -> bool {
         crate::dtls::dtls_packet_error_is_droppable_for_test(error)
+    }
+
+    /// The per-session DTLS output buffer for one pair of
+    /// `FERRUM_DTLS_MAX_PLAINTEXT_BYTES` / `FERRUM_DTLS_RECORD_OVERHEAD_BYTES`.
+    pub fn dtls_output_buf_size_for_test(max_plaintext: usize, record_overhead: usize) -> usize {
+        crate::dtls::output_buf_size_for_test(max_plaintext, record_overhead)
     }
 
     /// External regression coverage for issue #2959 (DTLS demux identity-aware
@@ -17492,6 +17488,15 @@ pub mod _test_support {
             attempts_from_one_source,
         )
         .await
+    }
+
+    /// External coverage for the frontend DTLS opening-packet diagnostic: every
+    /// failure is counted while the warning is rate-limited. See
+    /// [`crate::dtls::dtls_unusable_client_hello_failures_for_test`].
+    pub async fn dtls_unusable_client_hello_failures_for_test(
+        sessions: u16,
+    ) -> Result<u64, String> {
+        crate::dtls::dtls_unusable_client_hello_failures_for_test(sessions).await
     }
 
     /// Observe Ferrum-managed DTLS loader key DER after zeroization and before
@@ -19740,7 +19745,7 @@ pub mod _test_support {
             eager.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager, name);
         }
         if let Some(u) = username {
             eager.insert("x-consumer-username".to_string(), u.to_string());
@@ -19857,7 +19862,7 @@ pub mod _test_support {
             eager_map.insert("host".to_string(), authority.to_string());
         }
         for name in stripped_headers {
-            eager_map.remove(*name);
+            crate::proxy::headers::remove_backend_equivalent_request_headers(&mut eager_map, name);
         }
         if let Some(u) = username {
             eager_map.insert("x-consumer-username".to_string(), u.to_string());

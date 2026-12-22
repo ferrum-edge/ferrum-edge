@@ -805,6 +805,44 @@ fn wrr_counter_shard() -> usize {
 type SelectionCounterShards = [CachePadded<AtomicU64>; WRR_COUNTER_SHARDS];
 type CandidatePoolIndices<'a> = (Option<&'a [usize]>, Option<&'a [usize]>);
 
+/// Healthy members of one candidate pool, as target indices.
+enum HealthyPool<'a> {
+    /// Upstreams of at most [`MAX_BITSET_TARGETS`] targets.
+    Bitset(HealthBitset),
+    /// Larger upstreams the bitset cannot represent.
+    Indices(Vec<(usize, &'a Arc<UpstreamTarget>)>),
+}
+
+impl HealthyPool<'_> {
+    #[inline]
+    fn contains(&self, idx: usize) -> bool {
+        match self {
+            Self::Bitset(healthy) => healthy.contains(idx),
+            Self::Indices(healthy) => healthy.iter().any(|(i, _)| *i == idx),
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Bitset(healthy) => healthy.is_empty(),
+            Self::Indices(healthy) => healthy.is_empty(),
+        }
+    }
+}
+
+/// Where a client-named `host:port` stands in a route's candidate pool. See
+/// [`LoadBalancer::resolve_named_target`].
+pub(crate) enum NamedTarget {
+    /// No member of the pool has this endpoint.
+    NotInPool,
+    /// A member has this endpoint, but none is currently eligible: it is
+    /// unhealthy, or in a standby RFC 2782 SRV priority tier.
+    NotEligible,
+    /// The first eligible member with this endpoint.
+    Eligible(Arc<UpstreamTarget>),
+}
+
 /// Odd multiplicative stride (golden-ratio fraction of 2^64) giving each
 /// selection-counter shard a distinct starting phase at construction.
 ///
@@ -1693,6 +1731,10 @@ pub struct TargetSelection {
 
 /// All load-balancer state swapped as a single unit so readers never see
 /// new balancer entries paired with a stale upstream index (or vice versa).
+///
+/// Every published snapshot holds the same targets for an upstream in both
+/// maps. An index entry's `targets` is therefore the live set, discovered
+/// targets included, and not the authored list in `GatewayConfig.upstreams`.
 pub struct LoadBalancerCacheInner {
     balancers: HashMap<String, Arc<LoadBalancer>>,
     /// O(1) upstream lookup by ID (avoids linear scan of config.upstreams).
@@ -1925,6 +1967,15 @@ impl LoadBalancerCache {
     /// - Unchanged upstreams keep their exact same `Arc<LoadBalancer>`, preserving
     ///   round-robin counters, WRR schedules, active connection counts, latency
     ///   EWMAs, and hash rings
+    ///
+    /// The upstream index follows the balancers. An added or modified entry is
+    /// the value its new balancer was built from. Every other entry takes its
+    /// fields from `full_new_config` and its targets from the balancer that
+    /// stays installed, because `full_new_config` lists only authored targets.
+    ///
+    /// `current` must be the snapshot the result replaces, read and replaced
+    /// under one lock: a target set published in between would be rolled back.
+    /// `RequestEpochStore` does this for config and discovery publications.
     pub(crate) fn build_delta_inner(
         current: &LoadBalancerCacheInner,
         full_new_config: &GatewayConfig,
@@ -1952,6 +2003,13 @@ impl LoadBalancerCache {
         // Surviving targets inherit their live runtime state from the balancer
         // currently published under the same key (a removed upstream was
         // dropped from `new_balancers` above, so it has nothing to inherit).
+        //
+        // The explicit added/modified values are authoritative for this staged
+        // LB epoch: config publication may preserve a newer live
+        // service-discovery target set there while `full_new_config` retains
+        // the operator-authored static targets. Index the value the balancer
+        // was built from.
+        let mut new_upstreams = HashMap::with_capacity(full_new_config.upstreams.len());
         for upstream in added.iter().chain(modified.iter()) {
             let key = crate::config::db_backend::namespaced_runtime_key(
                 &upstream.namespace,
@@ -1959,28 +2017,34 @@ impl LoadBalancerCache {
             );
             let previous = new_balancers.get(&key).map(Arc::as_ref);
             let balancer = Self::build_balancer(&key, upstream, previous);
-            new_balancers.insert(key, balancer);
+            new_balancers.insert(key.clone(), balancer);
+            new_upstreams.insert(key, Arc::new(upstream.clone()));
         }
 
-        // Upstream index is cheap to rebuild (just Arc<Upstream> clones).
-        // The explicit added/modified values are authoritative for this staged
-        // LB epoch: config publication may preserve a newer live
-        // service-discovery target set there while `full_new_config` retains
-        // the operator-authored static targets. Overlay them so the balancer
-        // and its upstream index cannot disagree inside one request epoch.
-        let mut new_upstream_idx = Self::build_upstream_index(full_new_config);
-        for upstream in added.iter().chain(modified.iter()) {
+        // Every other upstream keeps its balancer, so its index entry keeps
+        // that balancer's targets, including an installed empty set.
+        for upstream in &full_new_config.upstreams {
             let key = crate::config::db_backend::namespaced_runtime_key(
                 &upstream.namespace,
                 &upstream.id,
             );
-            new_upstream_idx.insert(key, Arc::new(upstream.clone()));
+            let std::collections::hash_map::Entry::Vacant(slot) = new_upstreams.entry(key) else {
+                continue;
+            };
+            let mut carried = upstream.clone();
+            if let Some(balancer) = new_balancers.get(slot.key()) {
+                let live = balancer.targets.iter().map(|target| &**target);
+                if !live.clone().eq(&carried.targets) {
+                    carried.targets = live.cloned().collect();
+                }
+            }
+            slot.insert(Arc::new(carried));
         }
 
         // Single atomic swap
         Arc::new(LoadBalancerCacheInner {
             balancers: new_balancers,
-            upstreams: new_upstream_idx,
+            upstreams: new_upstreams,
         })
     }
 
@@ -2154,27 +2218,6 @@ impl LoadBalancerCache {
         upstream_id: &str,
     ) -> Option<Arc<Upstream>> {
         snapshot.upstream(namespace, upstream_id).cloned()
-    }
-
-    /// Check whether a client-named target belongs to the currently reachable
-    /// RFC 2782 SRV priority tier without advancing any load-balancer cursor.
-    ///
-    /// An absent balancer is treated as eligible so CONNECT-UDP falls through
-    /// to membership screening. Balancers are published alongside their
-    /// upstreams; a missing balancer must not refuse a destination the
-    /// upstream index still lists.
-    pub fn is_srv_priority_eligible_from(
-        snapshot: &LoadBalancerCacheInner,
-        namespace: &str,
-        upstream_id: &str,
-        host: &str,
-        port: u16,
-        health: Option<&HealthContext<'_>>,
-    ) -> bool {
-        snapshot
-            .balancer(namespace, upstream_id)
-            .map(|balancer| balancer.is_srv_priority_eligible(host, port, health))
-            .unwrap_or(true)
     }
 
     /// Select a target from a pre-loaded snapshot.
@@ -4861,32 +4904,6 @@ impl LoadBalancer {
             .unwrap_or(SRV_PRIORITY_NONE)
     }
 
-    /// Membership-only counterpart to selection for protocols whose client
-    /// names the destination. An empty healthy set preserves selection's
-    /// all-unhealthy degraded fallback.
-    fn is_srv_priority_eligible(
-        &self,
-        host: &str,
-        port: u16,
-        health: Option<&HealthContext<'_>>,
-    ) -> bool {
-        if self.targets.len() <= MAX_BITSET_TARGETS {
-            let healthy = self.compute_health_bitset(health);
-            return healthy.is_empty()
-                || self.targets.iter().enumerate().any(|(idx, target)| {
-                    healthy.contains(idx)
-                        && target.port == port
-                        && target.host.eq_ignore_ascii_case(host)
-                });
-        }
-
-        let healthy = self.healthy_targets_vec(health);
-        healthy.is_empty()
-            || healthy
-                .iter()
-                .any(|(_, target)| target.port == port && target.host.eq_ignore_ascii_case(host))
-    }
-
     /// Resolve the active-eligibility snapshot for the generation the shared
     /// active map currently publishes, recomputing it only when that
     /// generation moved since the last selection on this balancer.
@@ -7502,7 +7519,7 @@ impl LoadBalancer {
         Some((subset_indices, port_indices))
     }
 
-    /// Is `idx` currently healthy *within* the given candidate pool?
+    /// The currently healthy members of the given candidate pool.
     ///
     /// Health (active + passive) is computed over the SAME pool the
     /// load-balanced path would select from, so the passive
@@ -7512,15 +7529,14 @@ impl LoadBalancer {
     /// ejections OUTSIDE the pool dilute the cap and wrongly readmit (or keep
     /// ejected) the matched target, contrary to the outlier policy. The Vec path
     /// covers the rare >128-target pool the bitset can't represent.
-    fn index_healthy_in_pool(
+    fn healthy_in_pool(
         &self,
-        idx: usize,
         port: Option<u16>,
         subset_name: Option<&str>,
         subset_indices: Option<&[usize]>,
         port_indices: Option<&[usize]>,
         health: Option<&HealthContext<'_>>,
-    ) -> bool {
+    ) -> HealthyPool<'_> {
         let port_state = port.and_then(|p| self.port_overrides.get(&p));
         let locality_lb = port_state
             .and_then(|ps| ps.locality_lb.as_ref())
@@ -7534,7 +7550,7 @@ impl LoadBalancer {
         if self.targets.len() > MAX_BITSET_TARGETS {
             // >128 targets: cap and priority-aware panic floor against the
             // candidate-pool index set with the effective lane's locality.
-            match (subset_indices, port_indices) {
+            HealthyPool::Indices(match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_intersection_vec(s, p);
                     self.healthy_targets_vec_for_indices_with_locality(
@@ -7543,8 +7559,6 @@ impl LoadBalancer {
                         locality_lb,
                         failover_enabled,
                     )
-                    .iter()
-                    .any(|(i, _)| *i == idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
                     .healthy_targets_vec_for_indices_with_locality(
@@ -7552,18 +7566,13 @@ impl LoadBalancer {
                         indices,
                         locality_lb,
                         failover_enabled,
-                    )
-                    .iter()
-                    .any(|(i, _)| *i == idx),
-                (None, None) => self
-                    .healthy_targets_vec(health)
-                    .iter()
-                    .any(|(i, _)| *i == idx),
-            }
+                    ),
+                (None, None) => self.healthy_targets_vec(health),
+            })
         } else {
             // ≤128 targets: cap and priority-aware panic floor against the
             // candidate-pool bitset/mask (alloc-free stack `u128`s).
-            match (subset_indices, port_indices) {
+            HealthyPool::Bitset(match (subset_indices, port_indices) {
                 (Some(s), Some(p)) => {
                     let intersection = self.subset_port_mask(s, p);
                     self.compute_health_bitset_for_mask_with_locality(
@@ -7572,7 +7581,6 @@ impl LoadBalancer {
                         locality_lb,
                         failover_enabled,
                     )
-                    .contains(idx)
                 }
                 (Some(indices), None) | (None, Some(indices)) => self
                     .compute_health_bitset_for_indices_with_locality(
@@ -7580,11 +7588,85 @@ impl LoadBalancer {
                         indices,
                         locality_lb,
                         failover_enabled,
-                    )
-                    .contains(idx),
-                (None, None) => self.compute_health_bitset(health).contains(idx),
-            }
+                    ),
+                (None, None) => self.compute_health_bitset(health),
+            })
         }
+    }
+
+    /// Every configured target whose endpoint is `host:port`, in config order
+    /// and regardless of the pool a route is confined to. One endpoint can be
+    /// listed more than once (different subsets, weights, localities, or
+    /// policy lanes).
+    pub(crate) fn targets_named<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> impl Iterator<Item = (usize, &'a Arc<UpstreamTarget>)> + 'a {
+        self.targets.iter().enumerate().filter(move |(_, target)| {
+            target.port == port && target.host.eq_ignore_ascii_case(host)
+        })
+    }
+
+    /// Resolve a CLIENT-NAMED `host:port` inside the `(port lane, subset)`
+    /// candidate pool ordinary selection on the same route draws from.
+    ///
+    /// This is the membership counterpart of the `select*` family for
+    /// protocols whose client names the destination (RFC 9298 CONNECT-UDP): no
+    /// cursor advances and nothing is balanced, but a target no selection on
+    /// the route could return is never reported as a member. The pool comes
+    /// from [`Self::candidate_pool_indices`], so subset membership is the
+    /// precomputed index and an unknown or empty subset has no members.
+    ///
+    /// `health: Some` additionally applies the health and RFC 2782 SRV-tier
+    /// eligibility of that same pool, including its all-unhealthy behavior: an
+    /// upstream-wide or port-lane pool degrades to every member, while a subset
+    /// with no healthy member yields none. `health: None` answers membership
+    /// alone.
+    ///
+    /// Locality preference is not applied, exactly as in [`Self::select_sticky`]
+    /// and [`Self::select_passthrough`].
+    pub(crate) fn resolve_named_target(
+        &self,
+        host: &str,
+        port: u16,
+        policy_port: Option<u16>,
+        subset_name: Option<&str>,
+        health: Option<&HealthContext<'_>>,
+    ) -> NamedTarget {
+        let Some((subset_indices, port_indices)) =
+            self.candidate_pool_indices(policy_port, subset_name)
+        else {
+            return NamedTarget::NotInPool;
+        };
+        let mut members = self
+            .targets_named(host, port)
+            .filter(|(idx, _)| {
+                port_indices.is_none_or(|p| p.contains(idx))
+                    && subset_indices.is_none_or(|s| s.contains(idx))
+            })
+            .peekable();
+        let Some(&(_, first_member)) = members.peek() else {
+            return NamedTarget::NotInPool;
+        };
+        if health.is_none() {
+            return NamedTarget::Eligible(Arc::clone(first_member));
+        }
+        let healthy = self.healthy_in_pool(
+            policy_port,
+            subset_name,
+            subset_indices,
+            port_indices,
+            health,
+        );
+        if healthy.is_empty() && subset_name.is_none() {
+            return NamedTarget::Eligible(Arc::clone(first_member));
+        }
+        members
+            .find(|(idx, _)| healthy.contains(*idx))
+            .map_or(NamedTarget::NotEligible, |(_, target)| {
+                NamedTarget::Eligible(Arc::clone(target))
+            })
     }
 
     /// Gateway API session persistence: resolve an opaque sticky-session token
@@ -7639,7 +7721,9 @@ impl LoadBalancer {
         {
             return None;
         }
-        if !self.index_healthy_in_pool(idx, port, subset_name, subset_indices, port_indices, health)
+        if !self
+            .healthy_in_pool(port, subset_name, subset_indices, port_indices, health)
+            .contains(idx)
         {
             return None;
         }
@@ -7786,16 +7870,12 @@ impl LoadBalancer {
         })?;
 
         // Respect active + passive health: never dial an ejected orig-dst
-        // target. See `index_healthy_in_pool` for why the cap is sized against
+        // target. See `healthy_in_pool` for why the cap is sized against
         // the candidate pool rather than the whole upstream.
-        if !self.index_healthy_in_pool(
-            matched_idx,
-            port,
-            subset_name,
-            subset_indices,
-            port_indices,
-            health,
-        ) {
+        if !self
+            .healthy_in_pool(port, subset_name, subset_indices, port_indices, health)
+            .contains(matched_idx)
+        {
             return None;
         }
 
