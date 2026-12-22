@@ -5220,9 +5220,11 @@ fn write_mesh_parity_leaf(
 }
 
 /// Issue #7766: `validate` must refuse the mesh configurations `run` refuses
-/// before serving — bad gateway SVID file material, host-netns UDP capture
-/// without UDP capture, and a DestinationRule `ISTIO_MUTUAL` the CA backend
-/// cannot serve — instead of printing `Validation passed.`.
+/// before serving — bad gateway SVID file material, and host-netns UDP capture
+/// without UDP capture — instead of printing `Validation passed.`. It also runs
+/// the slice preparation `run` applies, so it reports a DestinationRule
+/// `ISTIO_MUTUAL` the CA backend cannot serve, which fails only that
+/// destination closed.
 #[ignore]
 #[tokio::test]
 async fn functional_cli_mesh_validate_refuses_what_run_refuses() {
@@ -5313,12 +5315,21 @@ async fn functional_cli_mesh_validate_refuses_what_run_refuses() {
         .env("FERRUM_MESH_TOPOLOGY", "ambient")
         .env("FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED", "true");
 
+    // The slice applies without the destination this node has no identity for,
+    // so `run` serves. The warning comes from the slice preparation alone.
     let mut istio_mutual = base(&dr_path);
     istio_mutual
         .env("FERRUM_MESH_TOPOLOGY", "egress_gateway")
         .env("FERRUM_MESH_CA_BACKEND", "internal")
         .env("FERRUM_MESH_CA_BOOTSTRAP_DEV", "true")
         .env("FERRUM_MESH_EGRESS_LISTEN_ADDR", "127.0.0.1:15090");
+    let (ok, combined) = run_validate(istio_mutual);
+    assert!(ok, "one refused destination must validate: {combined}");
+    assert!(
+        combined.contains("DestinationRule trafficPolicy.tls cannot be applied on this node"),
+        "validate must report the destination the preparation refuses: {combined}"
+    );
+    assert!(combined.contains("Validation passed."), "{combined}");
 
     for (case, command, expected) in [
         (
@@ -5340,11 +5351,6 @@ async fn functional_cli_mesh_validate_refuses_what_run_refuses() {
             "host-netns UDP capture without UDP capture",
             host_netns,
             "requires FERRUM_MESH_CAPTURE_UDP_ENABLED=true",
-        ),
-        (
-            "ISTIO_MUTUAL with a CA backend",
-            istio_mutual,
-            "generic backend TLS cannot present dynamic runtime SVID",
         ),
     ] {
         let (ok, combined) = run_validate(command);

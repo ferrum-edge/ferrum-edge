@@ -53,6 +53,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   request translation, and the WAF under an enforcing body policy, answer
   with the gateway's capacity terminal (`503`, gRPC `RESOURCE_EXHAUSTED`);
   a WAF policy that only observes records `waf.body_uninspected=grpc_decode_capacity`.
+- **One invalid mesh object no longer holds back every other object.** A mesh
+  data plane validates its slice as one unit, so a translated Istio object that
+  failed those checks (for example a ServiceEntry with `endpoints[]` under a
+  `resolution` that cannot use them) made every data plane that could see it
+  refuse all of its updates. The Kubernetes translator now runs the data
+  plane's checks on each object and refuses only the one that fails, with the
+  reason in its `FerrumAccepted=False` condition. On the data plane,
+  `trafficPolicy.tls` a node cannot apply now fails closed for that
+  destination, port or subset alone, a `ServiceEntry` port that collides with a
+  gateway listener is skipped alone, and a `jwksUri` the node's egress policy
+  denies leaves only its issuer without a trusted key. See the
+  [upgrade guide](docs/upgrade_guide.md).
+- **`ServiceEntry` `resolution: DNS` with `endpoints[]` is supported, as in
+  Istio.** The declared addresses (DNS names, resolved at dial time, or IPs)
+  are dialed instead of the ServiceEntry host, for HTTP, TCP and UDP egress.
+
 - **DTLS sessions keep going when a record cannot be used.** A record that is
   malformed, repeated, plaintext after the handshake, or larger than the session's
   output buffer is now dropped, and only decrypted application data is relayed.
@@ -788,8 +804,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   gateway SVID file bundle `run` cannot load (expired or CA leaf, key that does
   not match the leaf), for `FERRUM_MESH_CAPTURE_UDP_HOST_NETNS_ENABLED=true`
   without UDP capture, and for a localized mesh document whose runtime
-  preparation fails (such as a DestinationRule `ISTIO_MUTUAL` with
-  `FERRUM_MESH_CA_BACKEND`). It now runs the same SVID loader (in every
+  preparation fails. It now runs the same SVID loader (in every
   proxy-serving mode), UDP capture parser and slice preparation as `run`,
   without binding anything. **Upgrade note:** `validate` now exits `1` where
   it used to pass for these configurations, including a pipeline that runs

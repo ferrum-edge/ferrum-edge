@@ -691,6 +691,15 @@ impl JwksKeyStore {
 
     /// Create a non-refreshing key store from inline JWKS JSON.
     pub fn from_inline_jwks(jwks_json: &str) -> Result<Self, String> {
+        Self::from_inline_jwks_with_client(jwks_json, PluginHttpClient::default())
+    }
+
+    /// [`Self::from_inline_jwks`] holding the caller's client, which an inline
+    /// store never uses, instead of building one of its own.
+    pub(crate) fn from_inline_jwks_with_client(
+        jwks_json: &str,
+        http_client: PluginHttpClient,
+    ) -> Result<Self, String> {
         let jwks: JwksResponse = serde_json::from_str(jwks_json)
             .map_err(|_| "inline JWKS parse failed: invalid JWKS JSON".to_string())?;
         let keys = Self::parse_jwks_response(&jwks)?;
@@ -708,7 +717,7 @@ impl JwksKeyStore {
                 max_stale: Duration::MAX,
             })),
             jwks_uri: "inline".to_string(),
-            http_client: PluginHttpClient::default(),
+            http_client,
             fetch_lock: Arc::new(Mutex::new(())),
             refreshable: false,
             refresh_completions: Arc::new(AtomicU64::new(0)),

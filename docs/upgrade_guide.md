@@ -1438,6 +1438,43 @@ each upstream has at most 1000 targets), or split large merged rule sets across
 distinct hostnames or listen paths so each proxy's `mesh_route_dispatch` config
 stays within 1 MiB.
 
+### Invalid mesh objects are refused one by one
+
+A mesh data plane refuses its whole slice when one object in it fails
+validation. The Kubernetes translator now applies those checks per object, so
+an object that used to be reported `FerrumAccepted=True` while data planes
+refused everything delivered with it is now `FerrumAccepted=False` with the
+reason, and every other object keeps updating. A refused AuthorizationPolicy,
+PeerAuthentication, RequestAuthentication or Sidecar is published as its
+fail-closed marker, as before.
+
+**What changed.**
+
+- `ServiceEntry`: a blank endpoint address, or `endpoints[]` under
+  `resolution: NONE` (the default when `resolution` is omitted), refuses that
+  ServiceEntry. `endpoints[]` under `resolution: DNS` is now supported: the
+  gateway dials the declared addresses and no longer resolves the host.
+- `AuthorizationPolicy` patterns that are not valid globs,
+  `RequestAuthentication` keys or URLs that `jwks_auth` cannot load, `Sidecar`
+  egress hosts that are not `namespace/host` patterns, and a `VirtualService`
+  whose derived route ids exceed 254 characters refuse that object.
+- `DestinationRule` `trafficPolicy.tls` that a node cannot apply (for example
+  `ISTIO_MUTUAL` on a node without a file-based SVID) used to refuse the slice.
+  The slice now applies, and only the destination, port or subset the setting
+  covers fails closed.
+- A `RequestAuthentication` whose `jwksUri` names an address the node's backend
+  egress policy denies used to refuse the slice. The slice now applies, and
+  every token of that issuer is rejected.
+
+**How to check.** Look for `FerrumAccepted=False` on Istio objects after the
+control plane is upgraded, for `ferrum_backend_tls_refusals_total{surface="slice_apply"}`,
+and for data-plane warnings that name a refused `trafficPolicy.tls` or a denied
+`jwksUri`.
+
+**How to fix.** Correct the field the condition names. For `ISTIO_MUTUAL` on an
+external destination, use `MUTUAL` with an explicit client certificate or give
+the node a file-based SVID.
+
 ### Idle pooled HTTP/2 connections are pinged
 
 HTTP/2 keep-alive (`FERRUM_POOL_HTTP2_KEEP_ALIVE_INTERVAL_SECONDS`, default 30 s)
