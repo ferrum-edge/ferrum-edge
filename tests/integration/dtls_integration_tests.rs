@@ -2284,3 +2284,106 @@ async fn test_frontend_dtls_refused_client_certificates_share_a_warning() {
     server.close().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
 }
+
+/// A datagram over the plaintext limit is refused on its own, and the sessions of a
+/// listener share one warning per second about them.
+#[tokio::test]
+async fn test_frontend_dtls_oversized_datagrams_share_a_warning() {
+    const SESSIONS: usize = 12;
+    const DATAGRAMS_PER_SESSION: usize = 5;
+
+    let logs = CapturedLogs::default();
+    let writer = logs.clone();
+    let subscriber = tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing::Level::WARN)
+        .with_writer(move || writer.clone())
+        .finish();
+    crate::diagnostic_test_interest::ensure_interest_floor();
+    // The test runtime has one thread, so this covers the session drivers too.
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let _ = rustls::crypto::CryptoProvider::install_default(crate::ring_provider::provider());
+    let server = Arc::new(
+        bind_dtls(
+            "127.0.0.1:0".parse().expect("server bind address"),
+            ferrum_edge::dtls::FrontendDtlsConfig {
+                dimpl_config: Arc::new(
+                    dimpl::Config::builder()
+                        .require_client_certificate(false)
+                        .build()
+                        .expect("build frontend DTLS config"),
+                ),
+                certificate: dimpl::certificate::generate_self_signed_certificate()
+                    .expect("generate server cert")
+                    .into(),
+                client_cert_verifier: None,
+                client_trust: None,
+            },
+        )
+        .await
+        .expect("bind DTLS server"),
+    );
+    let server_addr = server.local_addr();
+    let server_runner = server.clone();
+    let run_task = tokio::spawn(async move { server_runner.run().await });
+
+    let maximum = ferrum_edge::dtls::max_plaintext_bytes();
+    let oversized = vec![0u8; maximum + 1];
+    let mut client_addrs = Vec::new();
+    let since = Instant::now();
+    for _ in 0..SESSIONS {
+        let client = crate::scaffolding::clients::dtls::DtlsClient::connect(server_addr)
+            .await
+            .expect("DTLS handshake");
+        let (session, client_addr) = tokio::time::timeout(Duration::from_secs(10), server.accept())
+            .await
+            .expect("accept timeout")
+            .expect("accept DTLS session");
+        client_addrs.push(client_addr);
+        for _ in 0..DATAGRAMS_PER_SESSION {
+            let error = session
+                .send(&oversized)
+                .await
+                .expect_err("a datagram over the limit must be refused");
+            assert!(error.to_string().contains("max_plaintext"), "{error}");
+        }
+
+        session
+            .send(b"within the limit")
+            .await
+            .expect("the session must stay usable");
+        let received = client
+            .recv_datagram_with_timeout(Duration::from_secs(10))
+            .await
+            .expect("receive the datagram within the limit");
+        assert_eq!(received, b"within the limit");
+        client.close().await;
+    }
+
+    let captured = String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned();
+    let warnings: Vec<&str> = captured
+        .lines()
+        .filter(|line| line.contains("DTLS dropping oversized datagram"))
+        .collect();
+    let first = warnings
+        .first()
+        .expect("the first oversized datagram must be reported");
+    for field in [
+        format!("({} bytes, max {maximum})", maximum + 1),
+        format!("client={}", client_addrs[0]),
+        "drops=1 suppressed=0".to_string(),
+    ] {
+        assert!(first.contains(&field), "{field}: {first}");
+    }
+    // One for each second that began, and one for the partial second before it.
+    let limit = since.elapsed().as_secs() as usize + 2;
+    assert!(
+        warnings.len() <= limit,
+        "expected at most {limit} warnings, got {}:\n{captured}",
+        warnings.len()
+    );
+
+    server.close().await;
+    let _ = tokio::time::timeout(Duration::from_secs(5), run_task).await;
+}

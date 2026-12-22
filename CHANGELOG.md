@@ -1147,6 +1147,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   or pins the route to another one. See the
   [upgrade guide](docs/upgrade_guide.md#connect-udp-routes-stay-inside-their-upstream-subset-and-port-lane).
 
+- **Oversized DTLS datagrams share one warning per second.** `DTLS dropping
+  oversized datagram` was written once for every datagram for a client that was
+  over `FERRUM_DTLS_MAX_PLAINTEXT_BYTES`. A listener now writes it at most once per
+  second, with `drops` (the listener's total) and `suppressed` (the records
+  withheld since the last one). The message, with the size and the maximum, is
+  unchanged.
+
 - **Kubernetes EndpointSlice discovery now trusts the in-cluster API server's
   cluster CA (#7612).** The Kubernetes provider used the shared plugin HTTP
   client, whose trust store holds only the platform roots (or the operator's
