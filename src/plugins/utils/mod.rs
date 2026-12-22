@@ -51,6 +51,7 @@ pub mod rate_limit;
 pub mod redis_rate_limiter;
 pub mod replay_authority;
 pub mod replay_partition;
+pub(crate) mod resource_uri;
 pub mod response_body;
 pub mod route_header_transform;
 pub mod runtime_bool_gate;

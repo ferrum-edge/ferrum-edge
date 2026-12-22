@@ -1060,6 +1060,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   generated proxies, so their reqwest clients do not load the backend CA
   bundle for a backend that never speaks TLS.
 
+- **`mcp_gateway` resource denies hold for every spelling of a resource.** A
+  `policy.resources` deny and a deny default were compared with the literal
+  upstream URI of a `resources/read`. They are now compared with the resource it
+  names: percent-encoding, scheme and authority case, dot and empty path
+  segments, and a fragment no longer matter. With a deny default, an allowed
+  template now covers only the resources below it, so a value such as
+  `../private/x` is refused. An allowed read is still forwarded unchanged.
+
 - **Gateway API: a route whose generated listen path the data plane refuses no
   longer stops configuration for the whole Gateway.** An HTTPRoute or GRPCRoute
   that translates to a listen path longer than 500 bytes, a non-canonical path,
