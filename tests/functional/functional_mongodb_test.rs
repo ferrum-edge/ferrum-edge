@@ -10,8 +10,8 @@
 //! - Health endpoint reports MongoDB connectivity
 //! - Plugin-config `expected_proxy_ids` precondition, over HTTP and directly
 //!   against `MongoStore` (standalone + replica set)
-//! - Index use of the admission uniqueness checks, read back from the server's
-//!   profiler
+//! - Index use of the admission uniqueness checks and batched incremental
+//!   loads, read back from the server's profiler
 //!
 //! Prerequisites:
 //!   1. MongoDB running on localhost:27017 (plaintext test)
@@ -4805,4 +4805,192 @@ async fn available_replica_set() -> Option<(String, String)> {
         ),
     )
     .then_some((url, replica_set))
+}
+
+/// Write `count` plugin configs named `p0000`, `p0001`, ... straight to the
+/// database, each with `padding` bytes in its config, plus one `upsert` change
+/// row per id. Ids listed in `missing` get only the change row. Returns the
+/// change-log sequence to poll from.
+async fn seed_changed_plugin_configs(
+    store: &ferrum_edge::config::mongo_store::MongoStore,
+    observer: &MongoDatabase,
+    count: usize,
+    padding: usize,
+    missing: &[usize],
+) -> u64 {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+    use ferrum_edge::config::types::PluginConfig;
+
+    let template: PluginConfig = serde_json::from_value(expected_ids_plugin(
+        "template",
+        "global",
+        "https://a.example",
+    ))
+    .expect("plugin fixture");
+    store
+        .create_plugin_config(&template)
+        .await
+        .expect("create template");
+    let plugin_configs = observer.collection::<Document>("plugin_configs");
+    let template = plugin_configs
+        .find_one(doc! { "id": "template" })
+        .await
+        .expect("read template")
+        .expect("template document");
+    let cursor = store
+        .latest_change_sequence("ferrum")
+        .await
+        .expect("change watermark");
+
+    let padding = "x".repeat(padding);
+    let mut documents = Vec::new();
+    let mut changes = Vec::new();
+    for n in 0..count {
+        let id = format!("p{n:04}");
+        // Descending, so the ascending result order cannot come from the
+        // order of the change rows.
+        let sequence = cursor as i64 + (count - n) as i64;
+        changes.push(doc! {
+            "sequence": sequence,
+            "namespace": "ferrum",
+            "resource_type": "plugin_config",
+            "resource_id": &id,
+            "operation": "upsert",
+        });
+        if missing.contains(&n) {
+            continue;
+        }
+        let mut document = template.clone();
+        document.insert("_id", format!("ferrum:{id}"));
+        document.insert("id", &id);
+        document
+            .get_document_mut("config")
+            .expect("plugin config object")
+            .extend(doc! { "marker": &id, "padding": &padding });
+        documents.push(document);
+    }
+    for chunk in documents.chunks(500) {
+        plugin_configs
+            .insert_many(chunk)
+            .await
+            .expect("seed plugin configs");
+    }
+    observer
+        .collection::<Document>("config_changes")
+        .insert_many(changes)
+        .await
+        .expect("seed change rows");
+    cursor
+}
+
+/// The delta holds every existing document once, in id order and with its own
+/// content, and reports every id without a document as removed.
+fn assert_plugin_config_delta(
+    delta: &ferrum_edge::config::db_backend::IncrementalResult,
+    count: usize,
+    padding: usize,
+    missing: &[usize],
+) {
+    let loaded: Vec<&str> = delta
+        .added_or_modified_plugin_configs
+        .iter()
+        .map(|plugin| plugin.id.as_str())
+        .collect();
+    let expected: Vec<String> = (0..count)
+        .filter(|n| !missing.contains(n))
+        .map(|n| format!("p{n:04}"))
+        .collect();
+    assert_eq!(loaded, expected);
+    for plugin in &delta.added_or_modified_plugin_configs {
+        assert_eq!(plugin.config["marker"], json!(plugin.id));
+        assert_eq!(
+            plugin.config["padding"].as_str().map(str::len),
+            Some(padding)
+        );
+    }
+    let removed: BTreeSet<&str> = delta
+        .removed_plugin_config_ids
+        .iter()
+        .map(|removed| removed.id.as_str())
+        .collect();
+    let absent: Vec<String> = missing.iter().map(|n| format!("p{n:04}")).collect();
+    assert_eq!(removed, absent.iter().map(String::as_str).collect());
+}
+
+/// Every recorded read was a `find` whose cursor the server closed with its
+/// first reply: AWS DocumentDB rejects a `getMore` inside a transaction
+/// (issue #7486).
+fn assert_single_reply_finds(entries: &[Document]) {
+    for entry in entries {
+        assert_eq!(entry.get_str("op").ok(), Some("query"), "{entry}");
+        assert!(
+            entry.get("cursorid").is_none(),
+            "a point-load left a cursor open"
+        );
+    }
+}
+
+/// An incremental poll reads changed documents in chunks, not one query per
+/// id, and still tells a deleted document from a loaded one.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_batches_point_loads() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    // The first and last id, and both sides of the first chunk boundary.
+    let missing = [0, 250, 499, 500, 1_199];
+    let cursor = seed_changed_plugin_configs(&store, &observer, 1_200, 0, &missing).await;
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 1_200, 0, &missing);
+    assert_single_reply_finds(&reads);
+    // Three chunks of at most 500 ids, plus one lookup per missing id.
+    assert_eq!(reads.len(), 3 + missing.len());
+    observer.drop().await.expect("drop per-run database");
+}
+
+/// Changed documents that together exceed MongoDB's 16 MiB reply limit all
+/// load, although their chunk is cut short and no `getMore` may follow.
+#[tokio::test]
+#[ignore]
+async fn test_mongodb_incremental_load_exceeds_one_reply() {
+    use ferrum_edge::config::db_backend::DatabaseBackend;
+
+    let Some((url, replica_set)) = available_replica_set().await else {
+        return;
+    };
+    let (store, observer) = expected_ids_mongo_store(&url, Some(&replica_set)).await;
+    const PADDING: usize = 4 * 1024 * 1024;
+    let missing = [2];
+    let cursor = seed_changed_plugin_configs(&store, &observer, 8, PADDING, &missing).await;
+
+    start_profiling(&observer).await;
+    let delta = store
+        .load_incremental_config("ferrum", cursor)
+        .await
+        .expect("incremental load");
+    let reads = stop_profiling(&observer, "plugin_configs").await;
+
+    assert_plugin_config_delta(&delta, 8, PADDING, &missing);
+    assert_single_reply_finds(&reads);
+    let batched = reads
+        .iter()
+        .map(|entry| profiled_count(entry, "nreturned"))
+        .max()
+        .expect("a recorded read");
+    assert!(
+        (2..7).contains(&batched),
+        "the chunk must be cut short by the reply limit, got {batched} of 7 documents"
+    );
+    observer.drop().await.expect("drop per-run database");
 }

@@ -156,6 +156,11 @@ mod inner {
     /// within one server response batch (avoiding `getMore` cursors inside
     /// transactions, which AWS DocumentDB does not support).
     const MONGO_INCREMENTAL_CHANGES_PAGE_SIZE: usize = 500;
+    /// Changed resources read per `find` in `load_change_ids_in_session`. A
+    /// reply holds at most 16 MiB, so a full chunk fits while its documents
+    /// average under 32 KiB. Ids past that cut-off cost one extra `find_one`
+    /// each, so a larger chunk of large documents gains nothing.
+    const MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE: usize = 500;
     const MONGO_MIGRATION_LOCK_ID: &str = "global";
     const MONGO_MIGRATION_LEASE_DURATION: Duration = Duration::from_secs(120);
     const MONGO_MIGRATION_LEASE_DURATION_MILLIS: i64 =
@@ -5859,18 +5864,41 @@ mod inner {
                 return Ok(Vec::new());
             }
             let mut docs = Vec::with_capacity(ids.len());
-            // Fetch each changed resource with `find_one` (`limit: 1`,
-            // `singleBatch: true` in the MongoDB driver) so even multi-megabyte
-            // plugin/config documents can never spill across a 16 MiB response
-            // batch and trigger a transactional `getMore` cursor (which AWS
-            // DocumentDB rejects inside transactions).
-            for id in ids {
-                if let Some(doc) = collection
-                    .find_one(doc! { "namespace": namespace, "_id": id.as_str() })
+            for chunk in ids.chunks(MONGO_INCREMENTAL_POINT_LOAD_CHUNK_SIZE) {
+                // AWS DocumentDB rejects `getMore` inside transactions (issue
+                // #7486), so this must never leave a cursor open. The driver
+                // sends a negative limit as `singleBatch: true`: the server
+                // closes the cursor after one reply, even when the 16 MiB
+                // reply limit cut that reply short. The explicit batch size
+                // replaces the server's default first batch of 101 documents.
+                let batch_len = u32::try_from(chunk.len())?;
+                let mut cursor = collection
+                    .find(doc! { "namespace": namespace, "_id": { "$in": chunk } })
+                    .limit(-i64::from(batch_len))
+                    .batch_size(batch_len)
                     .session(&mut *session)
-                    .await?
-                {
-                    docs.push(doc);
+                    .await?;
+                let mut batch = HashMap::with_capacity(chunk.len());
+                while cursor.advance(&mut *session).await? {
+                    let doc = cursor.deserialize_current()?;
+                    batch.insert(doc.get_str("_id")?.to_string(), doc);
+                }
+                drop(cursor);
+                for id in chunk {
+                    // An id missing from the reply was either cut off by the
+                    // reply limit or has no document. Only a read of that one
+                    // id can tell, and callers treat an absent document as a
+                    // removal.
+                    let doc = match batch.remove(id) {
+                        Some(doc) => Some(doc),
+                        None => {
+                            collection
+                                .find_one(doc! { "namespace": namespace, "_id": id.as_str() })
+                                .session(&mut *session)
+                                .await?
+                        }
+                    };
+                    docs.extend(doc);
                 }
             }
             Ok(docs)

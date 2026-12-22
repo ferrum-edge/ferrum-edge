@@ -3113,9 +3113,10 @@ fn mongo_query_index_and_transaction_correctness_invariants() {
     let point_load = mongo_method("load_change_ids_in_session(");
     assert!(
         point_load.contains(".find_one(")
-            && point_load.contains(".session(")
-            && !point_load.contains("cursor.advance"),
-        "load_change_ids_in_session must use single-document find_one inside the session so multi-MiB documents never open a transactional getMore cursor"
+            && point_load.contains(".limit(-i64::from(batch_len))")
+            && point_load.contains(".batch_size(batch_len)")
+            && point_load.matches(".session(").count() == 2,
+        "load_change_ids_in_session must read each chunk as one single-batch find (negative limit) and re-read ids missing from the reply with find_one, so multi-MiB documents never open a transactional getMore cursor"
     );
 
     // 10. mutate_deployment only classifies commit-phase errors as uncertain.

@@ -16,6 +16,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
     checks did not use their indexes and read every document of that kind in
     the namespace, so each write became slower as the namespace grew. They now
     read at most one document. No index changes, and no migration is needed.
+  - On a replica set, an incremental poll read changed resources one at a time.
+    It now reads up to 500 per query, in the same snapshot.
 
 ## [1.2.1] - 2026-12-23
 
