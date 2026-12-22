@@ -2,6 +2,8 @@
 //! generic HTTP handler (issue #8114): native gRPC, WebSocket upgrades, and
 //! every request received over HTTP/3. Each test drives a real gateway against
 //! a real SPIFFE peer and reads the rendered `ferrum_mesh_requests_total`.
+//! The gateway runs inside the test, so each test has a stack as large as the
+//! gateway's own threads have.
 
 use super::*;
 
@@ -407,8 +409,14 @@ fn assert_all_name(series: &[String], principal: &str) {
     }
 }
 
-#[tokio::test]
-async fn native_grpc_over_hbone_names_the_pinned_destination() {
+#[test]
+fn native_grpc_over_hbone_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        native_grpc_over_hbone_names_the_pinned_destination_inner,
+    );
+}
+
+async fn native_grpc_over_hbone_names_the_pinned_destination_inner() {
     let files = mesh_identities_on_disk();
     let peer_id = files.identities.peer_id.as_str();
     let (app, _observed) = start_h2c_grpc_app(
@@ -432,8 +440,14 @@ async fn native_grpc_over_hbone_names_the_pinned_destination() {
 
 /// An upgrade the destination accepts and one it refuses: the refusal is the
 /// denial an operator reads from the caller's side.
-#[tokio::test]
-async fn websocket_upgrades_name_the_pinned_destination() {
+#[test]
+fn websocket_upgrades_name_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        websocket_upgrades_name_the_pinned_destination_inner,
+    );
+}
+
+async fn websocket_upgrades_name_the_pinned_destination_inner() {
     let files = mesh_identities_on_disk();
     let peer_id = files.identities.peer_id.as_str();
 
@@ -465,8 +479,14 @@ async fn websocket_upgrades_name_the_pinned_destination() {
     assert_all_name(&refused.series_for(1).await, peer_id);
 }
 
-#[tokio::test]
-async fn http3_requests_name_the_pinned_destination() {
+#[test]
+fn http3_requests_name_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        http3_requests_name_the_pinned_destination_inner,
+    );
+}
+
+async fn http3_requests_name_the_pinned_destination_inner() {
     let files = mesh_identities_on_disk();
     let peer_id = files.identities.peer_id.as_str();
     let (peer, _connections) =
@@ -485,8 +505,14 @@ async fn http3_requests_name_the_pinned_destination() {
 
 /// A route without `retry` streams the upload and one with it buffers: two
 /// dispatch functions behind the same frontend.
-#[tokio::test]
-async fn grpc_over_http3_names_the_pinned_destination() {
+#[test]
+fn grpc_over_http3_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        grpc_over_http3_names_the_pinned_destination_inner,
+    );
+}
+
+async fn grpc_over_http3_names_the_pinned_destination_inner() {
     let files = mesh_identities_on_disk();
     let peer_id = files.identities.peer_id.as_str();
     for (service, retry) in [
@@ -513,8 +539,14 @@ async fn grpc_over_http3_names_the_pinned_destination() {
     }
 }
 
-#[tokio::test]
-async fn websocket_over_http3_names_the_pinned_destination() {
+#[test]
+fn websocket_over_http3_names_the_pinned_destination() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        websocket_over_http3_names_the_pinned_destination_inner,
+    );
+}
+
+async fn websocket_over_http3_names_the_pinned_destination_inner() {
     let files = mesh_identities_on_disk();
     let peer_id = files.identities.peer_id.as_str();
 
@@ -549,8 +581,14 @@ async fn websocket_over_http3_names_the_pinned_destination() {
 /// One target answers 403 as a verified peer, the other presents an identity
 /// its pin refuses. The sample names the attempt that was served: the peer when
 /// its 403 is the answer, nobody when the retry's dial failed after it.
-#[tokio::test]
-async fn a_retry_never_names_the_earlier_attempts_peer() {
+#[test]
+fn a_retry_never_names_the_earlier_attempts_peer() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_retry_never_names_the_earlier_attempts_peer_inner,
+    );
+}
+
+async fn a_retry_never_names_the_earlier_attempts_peer_inner() {
     let files = mesh_identities_on_disk();
     let (answering, _answered) =
         start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
@@ -596,8 +634,14 @@ async fn a_retry_never_names_the_earlier_attempts_peer() {
 
 /// A peer whose certificate the pin refuses was never verified, so no frontend
 /// names it, nor the identity the target declares.
-#[tokio::test]
-async fn a_refused_peer_is_named_by_no_frontend() {
+#[test]
+fn a_refused_peer_is_named_by_no_frontend() {
+    crate::common::run_in_process_gateway_current_thread_test(
+        a_refused_peer_is_named_by_no_frontend_inner,
+    );
+}
+
+async fn a_refused_peer_is_named_by_no_frontend_inner() {
     let files = mesh_identities_on_disk();
     let (peer, _connections) =
         start_mesh_mtls_denying_server(Arc::clone(&files.identities.server_slot)).await;
