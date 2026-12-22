@@ -752,6 +752,23 @@ where
     }
 }
 
+/// Make sure a PostgreSQL or MySQL pool will find Ferrum's pinned rustls
+/// provider as the process default before it dials.
+///
+/// Vendored `sqlx-core` (patch 003, issue #8098) builds its TLS connector from
+/// `CryptoProvider::get_default()`. The binary installs that provider at
+/// bootstrap; this covers library consumers and tests that never ran it, which
+/// would otherwise connect with the driver's own unpinned fallback. While FIPS
+/// mode is enforced it also refuses a non-FIPS process default. A no-op for
+/// SQLite, which has no TLS.
+pub(crate) fn ensure_sql_tls_crypto_provider(db_type: &str) -> Result<(), sqlx::Error> {
+    if matches!(db_type, "postgres" | "mysql") {
+        crate::fips::ensure_internal_client_crypto_provider()
+            .map_err(|err| sqlx::Error::Tls(Box::new(err)))?;
+    }
+    Ok(())
+}
+
 /// Connect an `AnyPool` under [`await_pool_connect_with_timeout`].
 ///
 /// Snapshot TLS paths before connecting so a rejected rotation cannot change
@@ -766,6 +783,7 @@ pub(crate) async fn connect_any_pool_with_timeout(
     db_type: &str,
     connect_timeout_seconds: u64,
 ) -> Result<AnyPool, sqlx::Error> {
+    ensure_sql_tls_crypto_provider(db_type)?;
     await_pool_connect_with_timeout(
         effective_pool_connect_timeout_seconds(db_type, connect_timeout_seconds),
         async {
@@ -2130,6 +2148,7 @@ impl DatabaseStore {
         failover_urls: &[String],
         pool_config: DbPoolConfig,
     ) -> Result<Self, anyhow::Error> {
+        ensure_sql_tls_crypto_provider(db_type)?;
         sqlx::any::install_default_drivers();
 
         // `connect_lazy` does not attempt a connection — the pool is ready to

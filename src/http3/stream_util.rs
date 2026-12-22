@@ -755,7 +755,7 @@ pub(crate) fn classify_h3_request_read_error(
             ConnectionError::Remote { 0: incoming, .. } => {
                 classify_connection_error_incoming(incoming)
             }
-            ConnectionError::Timeout { .. } => H3RequestReadFailure::GatewayTerminated,
+            ConnectionError::Timeout => H3RequestReadFailure::GatewayTerminated,
             ConnectionError::Local {
                 error: LocalError::Application { code, .. },
                 ..

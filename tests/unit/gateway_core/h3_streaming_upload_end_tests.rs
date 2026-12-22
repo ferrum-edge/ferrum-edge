@@ -94,11 +94,10 @@ fn every_peer_reset_and_peer_close_is_a_client_abort() {
          client abort"
     );
     assert!(
-        helper.contains(
-            "ConnectionError::Timeout { .. } => H3RequestReadFailure::GatewayTerminated,"
-        ) && incoming.contains(
-            "ConnectionErrorIncoming::Timeout | ConnectionErrorIncoming::InternalError(_) => {"
-        ),
+        helper.contains("ConnectionError::Timeout => H3RequestReadFailure::GatewayTerminated,")
+            && incoming.contains(
+                "ConnectionErrorIncoming::Timeout | ConnectionErrorIncoming::InternalError(_) => {"
+            ),
         "an idle-timeout expiry is local and unproven, never a client abort"
     );
     assert!(

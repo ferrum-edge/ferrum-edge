@@ -2,7 +2,7 @@
 
 Part of the [Plugin Reference](../plugins.md).
 
-**Priority:** 2993 · **Phases:** `before_proxy`, `on_final_request_body`, `after_proxy`, `normalize_response_body`, `on_response_body`, `transform_response_body`, `on_final_response_body`, `response_stream_inspector`, `on_response_stream_terminated` · **Protocols:** HTTP, gRPC · **Failure policy:** `FailClosed`
+**Priority:** 2993 · **Phases:** `before_proxy`, `on_backend_path_resolved`, `on_final_request_body`, `after_proxy`, `normalize_response_body`, `on_response_body`, `transform_response_body`, `on_final_response_body`, `response_stream_inspector`, `on_response_stream_terminated` · **Protocols:** HTTP, gRPC · **Failure policy:** `FailClosed`
 
 Transparent Agent-to-Agent gateway for standardized A2A traffic over HTTP/HTTPS JSON-RPC, HTTP+JSON/REST, and gRPC/grpcs. The plugin detects A2A operations, applies optional method allow/deny policy, rewrites HTTP and unary gRPC Agent Card endpoint URLs to the Ferrum gateway, preserves SSE and gRPC streaming pass-through, and emits `a2a.*` metadata for existing Ferrum authz, logging, tracing, chargeback, and alert plugins.
 
@@ -92,9 +92,23 @@ run after the arrival-time classification, so the policy is re-decided in the
 final request-body phase over the exact representation that will be dispatched.
 A method a later transformer substituted is refused there, with the same
 response shape the arrival-time refusal uses. REST and gRPC carry the operation
-in the request path and are unaffected. An observability-only configuration — no
-`deny` anywhere — takes no enforcement decision and does not claim the finalized
-representation.
+in the request path and are unaffected by body transforms. An
+observability-only configuration — no `deny` anywhere — takes no enforcement
+decision and does not claim the finalized representation.
+
+**gRPC methods are decided on the path the backend receives.** The A2A method of
+a gRPC request is the last two path segments (`/<service>/<method>`), so a
+listen prefix in front of them, stripped or not, selects the same policy entry.
+After routing, the policy is decided once more on the backend path built from
+`strip_listen_path`, route rewrites, `backend_path` and the selected target's
+path; a method that is denied there is refused before dispatch, even when the
+client path named another method. With `discovery.rewrite_agent_card_urls`
+enabled, a call that is an Agent Card call on only one of the two paths is
+refused with `PERMISSION_DENIED` (`a2a.error: operation_class_changed`), because
+the card's response handling is chosen from the client path. Because the path is
+part of this decision, a retry moves to another upstream target only when that
+target keeps the same backend path. An instance without a deny-capable policy
+and without gRPC Agent Card rewriting does not take part in this step.
 
 The arrival-time classification also decided how the response is handled —
 whether it is buffered, whether it is an Agent Card to rewrite (and whether a
@@ -127,6 +141,10 @@ a JSON media type and, when it was present at arrival, the version header; a
 header-only change to either re-runs the full check where classification is
 required (a metadata-only instance keeps the plain byte-identity shortcut). An instance with no deny rule, no
 card rewriting, and no metadata skips the final-body hook entirely.
+
+The final phase matches `endpoint.path` against the path the client addressed,
+so a route that rewrites the path for the backend keeps this check. A request
+that a route rewrites onto `endpoint.path` is checked there too.
 
 **Per-consumer method grants.** An `allow` entry in `policy.methods` may carry
 `allowed_groups` and/or `denied_groups`, matched against the request's

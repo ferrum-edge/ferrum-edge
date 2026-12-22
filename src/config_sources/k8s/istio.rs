@@ -6734,6 +6734,7 @@ fn route_backends(
         .flatten()
         .collect();
     let preserve_single_destination = routes.len() == 1;
+    let binds_mesh = virtual_service_binds_mesh(object);
     let mut skipped_zero = 0usize;
     for route in routes {
         let weight = route_weight(object, route)?;
@@ -6787,6 +6788,20 @@ fn route_backends(
                      {MAX_TARGETS_PER_UPSTREAM} targets per upstream are allowed"
                 ),
             ));
+        }
+        // Only a mesh-bound VirtualService needs a grant to leave its
+        // namespace; its gateway leg dials the same Service (issue #7499).
+        if binds_mesh
+            && let Some(service) =
+                virtual_service_cross_namespace_service(acc, host, &object.metadata.namespace)
+        {
+            acc.record_granted_backends(
+                object,
+                super::backend_ref::BackendKind::Service,
+                &service.namespace,
+                &service.name,
+                [(host, port)],
+            );
         }
         backends.push(RouteBackend {
             host: host.to_string(),

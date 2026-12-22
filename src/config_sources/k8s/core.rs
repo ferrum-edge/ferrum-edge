@@ -1,5 +1,5 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::net::{IpAddr, Ipv4Addr};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2027,17 +2027,13 @@ fn embedded_ipv4(ip: IpAddr) -> Option<Ipv4Addr> {
     Some(Ipv4Addr::new(a, b, c, d))
 }
 
-/// Alibaba Cloud's instance metadata service.
-const ALIBABA_METADATA_IPV4: Ipv4Addr = Ipv4Addr::new(100, 100, 100, 200);
-/// Azure's WireServer (instance configuration and health).
-const AZURE_WIRESERVER_IPV4: Ipv4Addr = Ipv4Addr::new(168, 63, 129, 16);
-/// AWS's IPv6 instance metadata service.
-const AWS_METADATA_IPV6: Ipv6Addr = Ipv6Addr::new(0xfd00, 0xec2, 0, 0, 0, 0, 0, 0x254);
-
 /// Addresses that are never a Service backend, whoever claims them: loopback
 /// reaches the gateway itself, link-local and the cloud metadata addresses
 /// reach node and instance services, and the rest are not unicast hosts.
 fn ip_is_never_a_backend(ip: IpAddr) -> bool {
+    if crate::config::is_cloud_metadata_host(&ip) {
+        return true;
+    }
     match ip {
         IpAddr::V4(ip) => {
             ip.is_loopback()
@@ -2045,15 +2041,12 @@ fn ip_is_never_a_backend(ip: IpAddr) -> bool {
                 || ip.is_link_local()
                 || ip.is_multicast()
                 || ip.is_broadcast()
-                || ip == ALIBABA_METADATA_IPV4
-                || ip == AZURE_WIRESERVER_IPV4
         }
         IpAddr::V6(ip) => {
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()
                 || ip.is_multicast()
-                || ip == AWS_METADATA_IPV6
         }
     }
 }

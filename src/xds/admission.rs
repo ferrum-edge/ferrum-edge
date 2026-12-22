@@ -1,10 +1,9 @@
 //! xDS compatibility facade over the shared CP gRPC admission controller.
 //!
 //! The layered accounting lives in [`crate::grpc::admission`]. This facade
-//! retains the xDS public names, ADS-only active gauges, and ADS node-state
-//! cleanup semantics while production shares the underlying total,
-//! namespace, principal, node, and node-cardinality budgets with native
-//! ConfigSync and MeshSubscribe streams.
+//! retains the xDS public names and ADS-only active gauges while production
+//! shares the underlying total, namespace, principal, node, and
+//! node-cardinality budgets with native ConfigSync and MeshSubscribe streams.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -118,17 +117,13 @@ impl XdsAdmissionController {
         }
     }
 
-    fn unregister_xds_node_with_cleanup<F>(&self, node_key: &str, cleanup: F) -> bool
-    where
-        F: FnOnce(),
-    {
+    fn unregister_xds_node(&self, node_key: &str) -> bool {
         match self.xds_nodes.entry(node_key.to_string()) {
             Entry::Occupied(mut entry) if *entry.get() > 1 => {
                 *entry.get_mut() -= 1;
                 false
             }
             Entry::Occupied(entry) => {
-                cleanup();
                 entry.remove();
                 crate::plugins::mesh::prometheus_helpers::adjust_xds_active_node_ids(-1);
                 true
@@ -159,19 +154,10 @@ impl XdsStreamPermit {
     }
 
     pub fn release_node(&mut self) -> bool {
-        self.release_node_with_cleanup(|| {})
-    }
-
-    pub(crate) fn release_node_with_cleanup<F>(&mut self, cleanup: F) -> bool
-    where
-        F: FnOnce(),
-    {
         let Some(node_key) = self.node_key.take() else {
             return false;
         };
-        let last = self
-            .controller
-            .unregister_xds_node_with_cleanup(&node_key, cleanup);
+        let last = self.controller.unregister_xds_node(&node_key);
         let _ = self.permit.release_node();
         last
     }

@@ -33,7 +33,9 @@ which would compile three SQL drivers, a bundled SQLite C library, and a
 proc-macro crate to run the TLS unit tests below. `cargo test --doc` and the
 `migrate` tests on the vendored copy are therefore not supported.
 
-`src/net/tls/tls_rustls.rs` carries two changes.
+`src/net/tls/tls_rustls.rs` carries two changes for this patch (and
+[patch 003](../003-process-default-crypto-provider/README.md) also modifies the
+same file so `connector()` prefers `CryptoProvider::get_default()`).
 
 **1. A configured root CA is exclusive.** Upstream seeds the trust store with
 the bundled WebPKI (or native) anchors from `import_root_certs()` and then
@@ -117,7 +119,11 @@ hostname check waived that authenticates no particular server.
 Retire when a compatible upstream SQLx release treats a configured root CA as
 exclusive, builds the verify-ca verifier with the selected crypto provider (or
 otherwise cannot panic on a dual-provider build), and passes the same
-handshake controls. Then remove the `[patch.crates-io]` entries (root
+handshake controls. SQLx `main` does both since
+[transact-rs/sqlx#4553](https://github.com/transact-rs/sqlx/pull/4553) (merged
+2026-12-17, in no release as of 2026-12-21), so re-check this patch against the
+first release that contains it. Once [patch 003](../003-process-default-crypto-provider/README.md)
+is also retired, remove the `[patch.crates-io]` entries (root
 `Cargo.toml`, `fuzz/Cargo.toml` and `tests/performance/mesh/Cargo.toml`) and
 update the three lockfiles while the vendor copy still exists; then remove the
 vendor copy, the inventory row in `docs/dependency-policy.md`, and the entry in
