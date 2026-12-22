@@ -97,6 +97,7 @@ fn ai_provider_label(value: &str) -> Option<&'static str> {
         "mistral" => Some("mistral"),
         "bedrock" | "aws_bedrock" => Some("bedrock"),
         "tgi" => Some("tgi"),
+        "ollama" => Some("ollama"),
         _ => None,
     }
 }

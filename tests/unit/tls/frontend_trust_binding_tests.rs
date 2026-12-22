@@ -1128,92 +1128,45 @@ fn assert_source_order(source: &str, needles: &[&str], message: &str) {
     }
 }
 
-/// Suppressing resumption is required wherever a later handshake must reach
-/// the client-certificate verifier, because a resumed session does not re-run
-/// it:
-///
-/// - a listener bound to a client-trust scope can publish a withdrawal;
-/// - a verifier that enforces CRLs must check each CRL's `nextUpdate` on every
-///   handshake, even on a static listener (issue #6538).
-///
-/// A static mTLS listener without CRLs can neither publish a generation nor
-/// see an enforced CRL expire, so it keeps the resumption it had before issue
-/// #3857. Suppression must cover TLS 1.2 RFC 5077 tickets too, not only TLS 1.3
-/// tickets and the stateful cache.
+/// A resumed session does not re-run the client-certificate verifier, so every
+/// listener that installs one must refuse to resume: a static listener, one
+/// that enforces CRLs, and one bound to a client-trust scope. Suppression must
+/// cover TLS 1.2 RFC 5077 tickets too, not only TLS 1.3 tickets and the stateful
+/// cache.
 #[test]
-fn resumption_is_suppressed_for_scope_bound_or_crl_enforcing_mtls_listeners() {
+fn resumption_is_suppressed_on_every_mtls_listener() {
     let dir = tempfile::tempdir().expect("tempdir");
     let pki = build_pki();
     let crls = parse_crls(&pki.crl_pem(&[UNRELATED_SERIAL], 1));
     let no_crls: CrlList = std::sync::Arc::new(Vec::new());
 
-    let assert_resumption = |config: &rustls::ServerConfig, enabled: bool, why: &str| {
-        assert_eq!(
-            config.send_tls13_tickets > 0,
-            enabled,
-            "TLS 1.3 tickets: {why}"
+    for (label, crls, scope) in [
+        ("resumption-static", &no_crls, None),
+        ("resumption-crl", &crls, None),
+        (
+            "resumption-bound",
+            &no_crls,
+            Some(ClientTrustScope::ProxyFrontend),
+        ),
+    ] {
+        let candidate = load_accepted_frontend_parts(
+            dir.path(),
+            label,
+            &pki.server_cert_pem,
+            &pki.server_key_pem,
+            &pki.ca_pem,
+            crls,
+            scope,
+        )
+        .expect("mTLS candidate");
+        let config = candidate.config.as_ref();
+        assert_eq!(config.send_tls13_tickets, 0, "{label}: TLS 1.3 tickets");
+        assert!(!config.ticketer.enabled(), "{label}: TLS 1.2 tickets");
+        assert!(
+            !config.session_storage.can_cache(),
+            "{label}: stateful session cache"
         );
-        assert_eq!(config.ticketer.enabled(), enabled, "TLS 1.2 tickets: {why}");
-        assert_eq!(
-            config.session_storage.can_cache(),
-            enabled,
-            "stateful session cache: {why}"
-        );
-    };
-
-    let unbound_static = load_accepted_frontend_parts(
-        dir.path(),
-        "resumption-unbound-static",
-        &pki.server_cert_pem,
-        &pki.server_key_pem,
-        &pki.ca_pem,
-        &no_crls,
-        None,
-    )
-    .expect("unbound mTLS candidate without CRLs");
-    assert_resumption(
-        unbound_static.config.as_ref(),
-        true,
-        "a static mTLS listener without CRLs keeps resumption: nothing it enforces can change",
-    );
-    assert!(!unbound_static.client_trust.crls_enforced);
-
-    let unbound_crl = load_accepted_frontend_parts(
-        dir.path(),
-        "resumption-unbound-crl",
-        &pki.server_cert_pem,
-        &pki.server_key_pem,
-        &pki.ca_pem,
-        &crls,
-        None,
-    )
-    .expect("unbound mTLS candidate with CRLs");
-    assert_resumption(
-        unbound_crl.config.as_ref(),
-        false,
-        "a CRL-enforcing listener must not let a resumed session skip the CRL expiry check",
-    );
-    assert!(
-        unbound_crl.client_trust.crls_enforced,
-        "the adopting HTTP/3 family must learn that this verifier enforces CRLs"
-    );
-
-    let bound = load_accepted_frontend_parts(
-        dir.path(),
-        "resumption-bound",
-        &pki.server_cert_pem,
-        &pki.server_key_pem,
-        &pki.ca_pem,
-        &no_crls,
-        Some(ClientTrustScope::ProxyFrontend),
-    )
-    .expect("scope-bound mTLS candidate");
-    assert_resumption(
-        bound.config.as_ref(),
-        false,
-        "a listener that can publish a withdrawal must not resume sessions that skip \
-         client-certificate verification",
-    );
+    }
 }
 
 /// A listener with no client-CA source installs no verifier, so a globally
@@ -1966,7 +1919,6 @@ fn trust_only_candidate(ca_path: &str, crls: &CrlList) -> AcceptedClientTrust {
     AcceptedClientTrust {
         verifier: Some(candidate.verifier),
         material: candidate.material,
-        crls_enforced: candidate.crls_enforced,
     }
 }
 

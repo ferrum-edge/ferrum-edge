@@ -17,8 +17,10 @@ use std::sync::Arc;
 
 use ferrum_edge::config::EnvConfig;
 use ferrum_edge::fips;
+use ferrum_edge::tls::client_sessions::SessionReuse;
 use ferrum_edge::tls::{
-    TlsPolicy, backend_client_config_builder, load_tls_config_with_client_auth,
+    TlsPolicy, backend_client_config_builder, build_server_verifier_with_crls,
+    load_tls_config_with_client_auth,
 };
 use rcgen::{CertificateParams, KeyPair};
 use rustls::crypto::{CryptoProvider, SupportedKxGroup};
@@ -149,9 +151,10 @@ impl Identity {
     /// The gateway's own backend client configuration. `None` is the path of
     /// every client built straight from the base provider.
     fn gateway_client(&self, policy: Option<&TlsPolicy>) -> ClientConfig {
+        let verifier = build_server_verifier_with_crls(self.roots(), &[]).expect("server verifier");
         backend_client_config_builder(policy)
             .expect("gateway client builder")
-            .with_root_certificates(self.roots())
+            .with_server_verifier(verifier, SessionReuse::for_crls(&[]))
             .with_no_client_auth()
     }
 

@@ -6,12 +6,16 @@
 
 use std::net::IpAddr;
 
-use tracing::warn;
-
 use crate::config::conf_file::resolve_ferrum_var;
 use crate::startup::quoted_config_value;
 
 pub const DEFAULT_PROXY_UID: u32 = 1337;
+
+/// The outbound capture range the injector uses when neither the injector env
+/// nor the pod's `includeOutboundIPRanges` names one: everything, in both
+/// address families. An explicit list replaces it.
+pub const DEFAULT_SIDECAR_INCLUDE_CIDRS: [&str; 2] = ["0.0.0.0/0", "::/0"];
+
 pub(crate) const XTABLES_LOCK_WAIT_SECONDS: u8 = 5;
 
 /// Default UDP TPROXY listener port (Stage 3 consumer). Distinct from the TCP
@@ -801,10 +805,16 @@ impl CaptureMode {
     }
 }
 
+/// `FERRUM_MESH_IP6TABLES_ENABLED`: whether capture setup installs the IPv6 rules.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Ip6TablesMode {
+    /// Install them. A network namespace with no routable IPv6 address may go
+    /// without when `ip6tables` or its kernel table is missing; any other fails
+    /// setup.
     Auto,
+    /// Fail setup, before any IPv4 rule, when `ip6tables` or its table is missing.
     Required,
+    /// Operator opt-out: IPv6 traffic is not captured in either direction.
     Disabled,
 }
 
@@ -946,6 +956,11 @@ impl CaptureConfig {
 
     /// Build an `Explicit`-mode capture config with the implicit `0.0.0.0/0`
     /// include CIDR default.
+    ///
+    /// The default here is IPv4-only. The injector, whose Sidecar serves both
+    /// families, replaces it with [`DEFAULT_SIDECAR_INCLUDE_CIDRS`]; the node
+    /// agent and Ambient read [`CaptureConfig::from_env`], whose default covers
+    /// both families too. Inbound Sidecar capture never depends on this list.
     ///
     /// `include_cidrs_explicit` is set to `false` here because the included
     /// `0.0.0.0/0` is the implicit catch-all default, not an operator-supplied
@@ -1154,13 +1169,12 @@ pub fn udp_capture_settings_from_env() -> Result<UdpCaptureSettings, String> {
 /// in this network namespace (issue #4271).
 ///
 /// This is the runtime half of a producer/consumer pair. The rule PRODUCER is
-/// the injector's init container, which emits `ip6tables` REDIRECTs when
-/// `FERRUM_MESH_IP6TABLES_ENABLED` is not `disabled` AND at least one
-/// include/exclude CIDR is IPv6 — exactly [`IptablesPlan::for_config`]'s v6
-/// gate. The CONSUMER is the sidecar's TCP capture listener plan, which must
-/// bind a socket able to accept the family those rules divert, or the captured
-/// IPv6 connections land on a port with no listener and are black-holed with
-/// `ECONNREFUSED`.
+/// the injector's init container, which emits `ip6tables` REDIRECTs for every
+/// iptables-captured pod unless `FERRUM_MESH_IP6TABLES_ENABLED` is `false` —
+/// exactly [`IptablesPlan::for_config`]'s v6 gate. The CONSUMER is the
+/// sidecar's TCP capture listener plan, which must bind a socket able to accept
+/// the family those rules divert, or the captured IPv6 connections land on a
+/// port with no listener and are black-holed with `ECONNREFUSED`.
 ///
 /// Resolution order:
 ///
@@ -1170,9 +1184,12 @@ pub fn udp_capture_settings_from_env() -> Result<UdpCaptureSettings, String> {
 ///    explicit `false` is rejected when the local rule inputs independently
 ///    require IPv6; accepting that contradiction would recreate the silent
 ///    listener/rule-family black hole this signal exists to prevent.
-/// 2. Otherwise the same derivation applied to whatever capture scope env this
-///    process can see, so a hand-rolled (non-injector) sidecar that carries the
-///    capture CIDRs still plans the right listeners.
+/// 2. Otherwise the same derivation applied to whatever capture env this
+///    process can see, so a hand-rolled (non-injector) sidecar plans the right
+///    listeners. IPv6 is served when `FERRUM_MESH_IP6TABLES_ENABLED` is not
+///    `false` and either `FERRUM_MESH_CAPTURE_MODE` is `iptables` or a capture
+///    CIDR is IPv6. The CIDR half covers a hand-rolled sidecar that installs its
+///    own rules without naming a capture mode.
 ///
 /// Errors are the ordinary malformed-env errors of the underlying parsers; the
 /// serving path turns them into a startup failure rather than guessing.
@@ -1187,9 +1204,9 @@ pub fn capture_ipv6_enabled_from_env() -> Result<bool, String> {
         if capture_ipv6_derived_from_env()? {
             return Err(
                 "FERRUM_MESH_CAPTURE_IPV6_ENABLED=false contradicts the configured IPv6 capture \
-                 rule inputs: FERRUM_MESH_IP6TABLES_ENABLED is not false and an include/exclude \
-                 CIDR is IPv6. Disable the IPv6 rule producer with \
-                 FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs) instead of \
+                 rule inputs: FERRUM_MESH_IP6TABLES_ENABLED is not false and either \
+                 FERRUM_MESH_CAPTURE_MODE is iptables or an include/exclude CIDR is IPv6. Disable \
+                 the IPv6 rule producer with FERRUM_MESH_IP6TABLES_ENABLED=false instead of \
                  leaving ip6tables REDIRECTs without a listener"
                     .to_string(),
             );
@@ -1206,6 +1223,9 @@ fn capture_ipv6_derived_from_env() -> Result<bool, String> {
     if ip6tables_mode == Ip6TablesMode::Disabled {
         return Ok(false);
     }
+    let capture_mode = CaptureMode::parse(
+        &resolve_ferrum_var("FERRUM_MESH_CAPTURE_MODE").unwrap_or_else(|| "explicit".to_string()),
+    )?;
     let include_cidrs = parse_cidr_env(
         &resolve_ferrum_var("FERRUM_MESH_CAPTURE_INCLUDE_CIDRS").unwrap_or_default(),
     );
@@ -1220,10 +1240,11 @@ fn capture_ipv6_derived_from_env() -> Result<bool, String> {
         validate_cidr_list(&exclude_cidrs)
             .map_err(|e| format!("FERRUM_MESH_CAPTURE_EXCLUDE_CIDRS: {e}"))?;
     }
-    Ok(include_cidrs
-        .iter()
-        .chain(exclude_cidrs.iter())
-        .any(|cidr| cidr_family(cidr) == Some(CidrFamily::V6)))
+    Ok(capture_mode == CaptureMode::Iptables
+        || include_cidrs
+            .iter()
+            .chain(exclude_cidrs.iter())
+            .any(|cidr| cidr_family(cidr) == Some(CidrFamily::V6)))
 }
 
 /// Validate a host-side interface name before it is interpolated into an
@@ -1579,27 +1600,23 @@ pub struct IptablesPlan {
 }
 
 impl IptablesPlan {
-    /// Reject an invalid proxy UID before rendering either address family's rules.
+    /// Render the Sidecar capture rules for both address families.
+    ///
+    /// Inbound capture is protocol-wide in EVERY family, whatever the outbound
+    /// CIDR lists say: they scope outbound capture only, and a pod that owns an
+    /// IPv6 address accepts inbound connections on it whether or not an operator
+    /// listed an IPv6 range. The IPv6 half is therefore left out only by the
+    /// explicit `FERRUM_MESH_IP6TABLES_ENABLED=false` opt-out; whether the pod
+    /// has IPv6 at all is decided inside the pod by [`Self::script`].
+    ///
+    /// Rejects an invalid proxy UID before rendering either family's rules.
     pub fn for_config(config: &CaptureConfig) -> Result<Self, String> {
         config.validate_proxy_uid()?;
-        // IPv4 always emits chains because inbound capture is protocol-wide for
-        // an active address family, even when only IPv6 outbound CIDRs exist.
-        let v4_commands = commands_for_family("iptables", config, CidrFamily::V4, true);
-        let v6_enabled = config.ip6tables_mode != Ip6TablesMode::Disabled;
-        let v6_has_cidrs = config
-            .include_cidrs
-            .iter()
-            .chain(config.exclude_cidrs.iter())
-            .any(|cidr| cidr_family(cidr) == Some(CidrFamily::V6));
-        let v6_commands = if v6_enabled && v6_has_cidrs {
-            commands_for_family("ip6tables", config, CidrFamily::V6, false)
-        } else if v6_has_cidrs {
-            warn!(
-                "Skipping IPv6 mesh capture rules because FERRUM_MESH_IP6TABLES_ENABLED is disabled"
-            );
+        let v4_commands = commands_for_family("iptables", config, CidrFamily::V4);
+        let v6_commands = if config.ip6tables_mode == Ip6TablesMode::Disabled {
             Vec::new()
         } else {
-            Vec::new()
+            commands_for_family("ip6tables", config, CidrFamily::V6)
         };
 
         Ok(Self {
@@ -1620,8 +1637,10 @@ impl IptablesPlan {
     /// themselves are generated by the SAME `udp_tproxy_commands_for_family`
     /// the injector uses, so producer and injector never diverge.
     ///
-    /// Family gating mirrors [`Self::for_config`]: IPv4 always, IPv6 only when
-    /// `ip6tables` is enabled AND a v6 CIDR is configured. The whole plan is
+    /// These rules are OUTBOUND-only, so the family gate is the outbound CIDR
+    /// scope: IPv4 always, IPv6 only when `ip6tables` is enabled AND a v6 CIDR is
+    /// configured. [`Self::for_config`] has no CIDR gate because it also captures
+    /// inbound, which the CIDR lists do not scope. The whole plan is
     /// empty when `udp_capture_enabled` is `false` or `host_netns` is `true`
     /// (the latter via `udp_tproxy_commands_for_family`'s host-netns
     /// suppression, preserving the "no host-netns UDP rules" invariant even
@@ -2149,12 +2168,7 @@ fn cidr_family(cidr: &str) -> Option<CidrFamily> {
         })
 }
 
-fn commands_for_family(
-    binary: &str,
-    config: &CaptureConfig,
-    family: CidrFamily,
-    emit_inbound_regardless: bool,
-) -> Vec<String> {
+fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily) -> Vec<String> {
     let include_cidrs: Vec<&str> = config
         .include_cidrs
         .iter()
@@ -2167,11 +2181,6 @@ fn commands_for_family(
         .filter(|cidr| cidr_family(cidr) == Some(family))
         .map(String::as_str)
         .collect();
-    // Inbound capture is protocol-wide for an active address family; IPv4
-    // therefore keeps inbound chains even when only IPv6 outbound CIDRs exist.
-    if !emit_inbound_regardless && include_cidrs.is_empty() && exclude_cidrs.is_empty() {
-        return Vec::new();
-    }
 
     let mut commands = Vec::new();
     commands.push(idempotent_new_chain(binary, "nat", "FERRUM_MESH_INBOUND"));
@@ -2252,7 +2261,13 @@ fn commands_for_family(
                     .include_cidrs
                     .iter()
                     .any(|cidr| cidr_family(cidr).is_some_and(|cidr_family| cidr_family != family));
-                if config.include_cidrs_explicit || !has_include_cidrs_for_other_family {
+                // An explicit list naming only the other family: IPv4 fails
+                // closed with a catch-all, while IPv6 stays outside outbound
+                // capture (the list means "these IPv4 ranges") unless an IPv6
+                // exclude says the operator scoped that family too.
+                let explicit_list_covers_family = config.include_cidrs_explicit
+                    && (family == CidrFamily::V4 || !exclude_cidrs.is_empty());
+                if explicit_list_covers_family || !has_include_cidrs_for_other_family {
                     commands.push(idempotent_append(
                         binary,
                         "nat",
@@ -2309,9 +2324,9 @@ fn commands_for_family(
             &format!("-p tcp --dport {port} -j RETURN"),
         ));
     }
-    // CIDR include/exclude settings scope outbound capture only. Once this
-    // address family is active, inbound capture stays protocol-wide so replies
-    // and server-initiated inbound connections are consistently redirected.
+    // CIDR include/exclude settings scope outbound capture only. Inbound capture
+    // is protocol-wide in both address families, so no peer reaches the
+    // application around mesh mTLS and authorization by choosing a family.
     commands.push(idempotent_append(
         binary,
         "nat",
@@ -3086,17 +3101,99 @@ fn ip_delete_best_effort(cmd: &str) -> String {
     format!("{cmd} 2>/dev/null || true")
 }
 
+/// The kernel's IPv6 address table for the current network namespace. The file
+/// is absent when the kernel has no IPv6 stack and empty when the namespace has
+/// no IPv6 address.
+pub const IPV6_ADDRESS_TABLE_PATH: &str = "/proc/net/if_inet6";
+
+/// Always present in a readable `/proc/net`, so its absence tells "no IPv6
+/// stack" apart from "this namespace's network state cannot be read".
+const NETWORK_DEVICE_TABLE_PATH: &str = "/proc/net/dev";
+
+/// Render the `auto`-mode IPv6 half of a capture SETUP script.
+///
+/// `auto` may leave the IPv6 rules out only when the network namespace has no
+/// usable IPv6. A namespace with a routable (non-loopback, non-link-local) IPv6
+/// address carries IPv6 traffic, so a missing `ip6tables` or kernel table must
+/// stop the script instead of leaving that traffic uncaptured. IPv4-only pods
+/// and kernels keep starting: they have no such address. Link-local is not
+/// enough to fail on, because the kernel assigns one to every interface of an
+/// IPv4-only pod whose image or node simply lacks `ip6tables`.
+///
+/// The rules are still attempted whenever the tooling is present, so a
+/// link-local peer, or an address assigned after this script ran, is captured.
+///
+/// `skip_failed_rules_without_ipv6` also applies the same decision to a FAILING
+/// rule command: with IPv6 disabled by sysctl the `ip6tables` table exists but
+/// `ip -6 route add` is refused. The one-shot init container needs that; the
+/// Ambient producer retries, so a failing command stays fatal there.
+///
+/// NOTE: the rule commands run in a subshell whose status is read afterwards.
+/// They must never become an `if`/`||` operand: the shell ignores `set -e` for
+/// every command inside one, even after an inner `set -e`.
+fn ip6tables_auto_setup_script(
+    v6_commands: &[String],
+    table: &str,
+    subject: &str,
+    skip_failed_rules_without_ipv6: bool,
+) -> String {
+    let install = if skip_failed_rules_without_ipv6 {
+        format!(
+            "  set +e\n\
+             \x20 (\n\
+             \x20   set -e\n\
+             \x20   {}\n\
+             \x20 )\n\
+             \x20 ferrum_ipv6_status=$?\n\
+             \x20 set -e\n\
+             \x20 if [ \"$ferrum_ipv6_status\" -ne 0 ]; then\n\
+             \x20   ferrum_ipv6_gap=\"ip6tables rule setup failed with status $ferrum_ipv6_status\"\n\
+             \x20 fi",
+            v6_commands.join("\n").replace('\n', "\n    ")
+        )
+    } else {
+        format!("  {}", v6_commands.join("\n").replace('\n', "\n  "))
+    };
+    format!(
+        "ferrum_ipv6_state=\"\"\n\
+         if [ -e {IPV6_ADDRESS_TABLE_PATH} ]; then\n\
+         \x20 while read -r ferrum_address ferrum_ifindex ferrum_prefix ferrum_scope ferrum_rest; do\n\
+         \x20   case \"$ferrum_scope\" in\n\
+         \x20     10 | 20) ;;\n\
+         \x20     *) ferrum_ipv6_state=\"has a routable IPv6 address\" ;;\n\
+         \x20   esac\n\
+         \x20 done <{IPV6_ADDRESS_TABLE_PATH}\n\
+         elif [ ! -r {NETWORK_DEVICE_TABLE_PATH} ]; then\n\
+         \x20 ferrum_ipv6_state=\"does not expose its IPv6 addresses under /proc/net\"\n\
+         fi\n\
+         ferrum_ipv6_gap=\"\"\n\
+         if ! command -v ip6tables >/dev/null 2>&1; then\n\
+         \x20 ferrum_ipv6_gap=\"ip6tables not found\"\n\
+         elif ! ip6tables -t {table} -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1; then\n\
+         \x20 ferrum_ipv6_gap=\"ip6tables {table} table unavailable\"\n\
+         else\n\
+         {install}\n\
+         fi\n\
+         if [ -n \"$ferrum_ipv6_gap\" ]; then\n\
+         \x20 if [ -n \"$ferrum_ipv6_state\" ]; then\n\
+         \x20   echo \"$ferrum_ipv6_gap, and this network namespace $ferrum_ipv6_state: refusing to continue without {subject}. Provide ip6tables with the {table} table, or set FERRUM_MESH_IP6TABLES_ENABLED=false to leave IPv6 traffic outside the mesh\" >&2\n\
+         \x20   exit 1\n\
+         \x20 fi\n\
+         \x20 echo \"$ferrum_ipv6_gap; skipping {subject} rules because this network namespace has no routable IPv6 address\"\n\
+         fi"
+    )
+}
+
+/// `is_setup` is `false` for the test-only teardown rendering, which must stay
+/// best-effort: no `true`-mode preflight and no `auto`-mode refusal.
 fn iptables_script(
     v4_commands: &[String],
     v6_commands: &[String],
     ip6tables_mode: Ip6TablesMode,
-    emit_required_mode_preflight: bool,
+    is_setup: bool,
 ) -> String {
     let mut chunks = Vec::new();
-    if emit_required_mode_preflight
-        && !v6_commands.is_empty()
-        && ip6tables_mode == Ip6TablesMode::Required
-    {
+    if is_setup && !v6_commands.is_empty() && ip6tables_mode == Ip6TablesMode::Required {
         chunks.push(format!(
             "command -v ip6tables >/dev/null 2>&1 || {{ echo \"ip6tables is required for IPv6 mesh capture\" >&2; exit 1; }}\n\
              ip6tables -t nat -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1 || {{ echo \"ip6tables nat table is required for IPv6 mesh capture\" >&2; exit 1; }}"
@@ -3108,9 +3205,15 @@ fn iptables_script(
     if !v6_commands.is_empty() {
         let v6_script = v6_commands.join("\n");
         match ip6tables_mode {
-            Ip6TablesMode::Auto => chunks.push(format!(
-                "if command -v ip6tables >/dev/null 2>&1; then\n  if ip6tables -t nat -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1; then\n    {}\n  else\n    echo \"ip6tables nat table unavailable; skipping IPv6 mesh capture rules\"\n  fi\nelse\n  echo \"ip6tables not found; skipping IPv6 mesh capture rules\"\nfi",
-                v6_script.replace('\n', "\n    ")
+            Ip6TablesMode::Auto if is_setup => chunks.push(ip6tables_auto_setup_script(
+                v6_commands,
+                "nat",
+                "IPv6 mesh capture",
+                true,
+            )),
+            Ip6TablesMode::Auto => chunks.push(ip6tables_probe_guard(
+                &v6_script.replace('\n', "\n    "),
+                "nat",
             )),
             Ip6TablesMode::Required => chunks.push(v6_script),
             Ip6TablesMode::Disabled => {
@@ -3154,13 +3257,14 @@ fn udp_iptables_script(
         chunks.push(v4_commands.join("\n"));
     }
     if !v6_commands.is_empty() {
-        let v6_script = v6_commands.join("\n");
         match ip6tables_mode {
-            Ip6TablesMode::Auto => chunks.push(format!(
-                "if command -v ip6tables >/dev/null 2>&1; then\n  if ip6tables -t mangle -w {XTABLES_LOCK_WAIT_SECONDS} -L >/dev/null 2>&1; then\n    {}\n  else\n    echo \"ip6tables mangle table unavailable; skipping IPv6 mesh UDP capture rules\"\n  fi\nelse\n  echo \"ip6tables not found; skipping IPv6 mesh UDP capture rules\"\nfi",
-                v6_script.replace('\n', "\n    ")
+            Ip6TablesMode::Auto => chunks.push(ip6tables_auto_setup_script(
+                v6_commands,
+                "mangle",
+                "IPv6 mesh UDP capture",
+                false,
             )),
-            Ip6TablesMode::Required => chunks.push(v6_script),
+            Ip6TablesMode::Required => chunks.push(v6_commands.join("\n")),
             Ip6TablesMode::Disabled => {
                 debug_assert!(
                     v6_commands.is_empty(),

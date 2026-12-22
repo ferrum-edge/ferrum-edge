@@ -20,6 +20,7 @@ mod acme_final_publication_tests;
 #[cfg(test)]
 mod acme_renewal_resume_tests;
 pub mod backend;
+pub mod client_sessions;
 pub mod client_trust;
 pub mod crl_policy;
 pub mod events;
@@ -1221,11 +1222,6 @@ pub struct AcceptedClientTrust {
     /// Semantic client-CA / CRL identity of exactly the material `verifier` was
     /// built from.
     pub material: client_trust::ClientTrustMaterial,
-    /// Whether `verifier` enforces a nonempty CRL set. A second family that
-    /// adopts the verifier (the HTTP/3 endpoint) must then disable session
-    /// resumption too, so every handshake reaches the CRL expiry check
-    /// (issue #6538). Always `false` when `verifier` is `None`.
-    pub crls_enforced: bool,
 }
 
 impl std::fmt::Debug for AcceptedClientTrust {
@@ -1511,7 +1507,6 @@ pub(crate) fn finish_frontend_server_config_capturing_trust(
         *out = Some(AcceptedClientTrust {
             verifier: client_cert_verifier.clone(),
             material,
-            crls_enforced: client_auth_enforced && !crls.is_empty(),
         });
     }
 
@@ -1559,7 +1554,8 @@ pub(crate) fn finish_frontend_server_config_capturing_trust(
         crate::tls::acme::TLS_ALPN01_PROTOCOL.to_vec(),
     ];
 
-    // Enable TLS session resumption for reduced handshake latency on reconnections.
+    // Enable TLS session resumption for reduced handshake latency on reconnections
+    // (turned off again below when this listener verifies client certificates).
     // Stateless tickets (TLS 1.3): server encrypts session state into the ticket,
     // no server-side storage needed. Tickets rotate keys every 6 hours automatically.
     // Stateful cache (TLS 1.2 fallback): configurable LRU for session ID resumption.
@@ -1583,23 +1579,9 @@ pub(crate) fn finish_frontend_server_config_capturing_trust(
     // always set 0 here. Proxy-specific call sites apply early_data_max_size
     // via Arc::get_mut() after this returns — see modes/*.rs.
     config.max_early_data_size = 0;
-    // Resumed TLS 1.2/1.3 handshakes do not re-run client-certificate
-    // verification, so resumption is disabled whenever a later handshake must
-    // reach the verifier:
-    //
-    // - the verifier enforces a nonempty CRL set (issue #6538). Its
-    //   `nextUpdate` check runs only on a full handshake, so without this a
-    //   client admitted before a CRL expired could keep resuming afterwards,
-    //   including on a static listener without live reload.
-    // - the listener is bound to a client-trust scope (`handshake_scope` is set
-    //   only under `FERRUM_FRONTEND_TLS_LIVE_RELOAD_ENABLED`), so an accepted
-    //   client-CA or CRL withdrawal can land mid-life and the next handshake
-    //   must meet the accepted verifier, not a session from the withdrawn
-    //   generation.
-    //
-    // A static mTLS listener without CRLs keeps normal resumption: nothing it
-    // enforces can change or expire while the process runs.
-    if client_auth_enforced && (handshake_scope.is_some() || !crls.is_empty()) {
+    // A listener that verifies client certificates never resumes sessions, with
+    // or without CRLs and live reload; see `disable_server_session_resumption`.
+    if client_auth_enforced {
         disable_server_session_resumption(&mut config);
     }
 
@@ -2107,7 +2089,6 @@ pub(crate) fn load_mesh_tls_config_with_identity_and_client_ca_bytes(
         .with_protocol_versions(&tls_policy.protocol_versions)
         .map_err(|e| anyhow::anyhow!("Failed to set TLS protocol versions: {}", e))?;
 
-    let mut spiffe_verifier_installed = false;
     let mut config = match client_auth {
         MeshClientAuth::Required | MeshClientAuth::Optional => {
             // When a SPIFFE verifier is supplied (gateway SVID bundle is
@@ -2139,7 +2120,6 @@ pub(crate) fn load_mesh_tls_config_with_identity_and_client_ca_bytes(
                          a listener that would not require the client certificate"
                     ));
                 }
-                spiffe_verifier_installed = true;
                 info!(
                     mesh_client_auth = ?client_auth,
                     "Mesh TLS configuration loaded with SPIFFE trust-domain-validating \
@@ -2222,16 +2202,13 @@ pub(crate) fn load_mesh_tls_config_with_identity_and_client_ca_bytes(
         rustls::server::ServerSessionMemoryCache::new(tls_policy.session_cache_size);
     config.max_early_data_size = 0;
 
-    // Resumption skips the client-certificate verifier (issue #6538). Disable
-    // it whenever a later handshake must reach that verifier:
-    // - the SPIFFE verifier reads the enforced CRL records and the peer trust
-    //   bundles live on every handshake (issue #5574), so a published
-    //   revocation or trust withdrawal must apply to the peer's next
-    //   handshake, not only to its next full one;
-    // - the operator-CA verifier enforces a nonempty CRL set, whose
-    //   `nextUpdate` check runs only on a full handshake.
-    let operator_ca_crls_enforced = client_auth != MeshClientAuth::None && !crls.is_empty();
-    if spiffe_verifier_installed || operator_ca_crls_enforced {
+    // Both verifiers this function can install must run on every handshake, so
+    // the listener never resumes sessions; see
+    // `disable_server_session_resumption`. The SPIFFE verifier also reads the
+    // enforced CRL records and the peer trust bundles live (issue #5574), so a
+    // published revocation or trust withdrawal applies to the peer's next
+    // handshake.
+    if client_auth != MeshClientAuth::None {
         disable_server_session_resumption(&mut config);
     }
 
@@ -2279,44 +2256,6 @@ pub fn enable_early_data(_config: &mut Arc<ServerConfig>, tls_policy: &TlsPolicy
     }
 }
 
-/// Configure outbound resumption for the CRLs actually enforced by the verifier.
-///
-/// Resumed TLS 1.2/1.3 handshakes skip certificate reverification, so a ticket
-/// could outlive a CRL's `nextUpdate`. Disable resumption for a nonempty enforced
-/// set; each new connection must reach the verifier's expiration check. This
-/// also costs full handshakes for uncovered issuers sharing the config, whose
-/// chains are unknown until the handshake. Established connections are intact.
-///
-/// Pass an empty slice when verification is disabled. Without enforced CRLs,
-/// retain `FERRUM_TLS_SESSION_CACHE_SIZE` (4096 when no policy is set).
-pub fn apply_client_session_resumption(
-    config: &mut rustls::ClientConfig,
-    tls_policy: Option<&TlsPolicy>,
-    enforced_crls: &[CertificateRevocationListDer<'static>],
-) {
-    if !enforced_crls.is_empty() {
-        apply_crl_enforced_client_resumption(config, enforced_crls);
-        return;
-    }
-    let cache_size = tls_policy.map(|p| p.session_cache_size).unwrap_or(4096);
-    config.resumption = rustls::client::Resumption::in_memory_sessions(cache_size);
-}
-
-/// Disable outbound resumption when the verifier enforces a nonempty CRL set.
-///
-/// The one resumption policy every cached CRL-enforcing `ClientConfig` shares
-/// (backend builder, health probes, rustls logging sinks, LDAP, SMTP). With no
-/// enforced CRLs, the config's existing resumption setting is left untouched.
-/// Pass an empty slice when verification is disabled.
-pub fn apply_crl_enforced_client_resumption(
-    config: &mut rustls::ClientConfig,
-    enforced_crls: &[CertificateRevocationListDer<'static>],
-) {
-    if !enforced_crls.is_empty() {
-        config.resumption = rustls::client::Resumption::disabled();
-    }
-}
-
 /// A ticketer that never issues a ticket and never decrypts one.
 ///
 /// rustls keeps its own equivalent private. Setting `send_tls13_tickets` to 0
@@ -2346,34 +2285,24 @@ impl rustls::server::ProducesTickets for NoSessionTickets {
 
 /// Disable every inbound session-resumption mechanism on `config`.
 ///
-/// A resumed TLS 1.2 or TLS 1.3 handshake restores the client certificate
-/// chain from the session and never calls the client-certificate verifier.
-/// This turns off all three ways a client could skip it: TLS 1.3 tickets
-/// (stateless or stateful), TLS 1.2 RFC 5077 tickets, and the TLS 1.2
-/// session-ID cache. Established connections are unaffected.
+/// Every `ServerConfig` that installs a client-certificate verifier must call
+/// this. A resumed TLS 1.2 or TLS 1.3 handshake restores the client certificate
+/// chain from the session and never calls the verifier, so it would skip
+/// everything the verifier decides at connection time:
+///
+/// - the validity period of the client certificate and its intermediates, which
+///   can end on any listener, however static its configuration is;
+/// - each enforced CRL's `nextUpdate` (issue #6538);
+/// - a client-CA or CRL withdrawal published by live reload (issue #3857).
+///
+/// This turns off all three ways to resume: TLS 1.3 tickets (stateless or
+/// stateful), TLS 1.2 RFC 5077 tickets, and the TLS 1.2 session-ID cache.
+/// Established connections are unaffected; every new connection is a full
+/// handshake.
 pub fn disable_server_session_resumption(config: &mut ServerConfig) {
     config.send_tls13_tickets = 0;
     config.ticketer = Arc::new(NoSessionTickets);
     config.session_storage = Arc::new(rustls::server::NoServerSessionStorage {});
-}
-
-/// Inbound twin of [`apply_crl_enforced_client_resumption`] (issue #6538).
-///
-/// When the installed client-certificate verifier enforces a nonempty CRL
-/// set, every new connection must reach the verifier, whose
-/// `enforce_revocation_expiration()` check refuses a chain once its
-/// authoritative CRL passes `nextUpdate`. A resumed session skips that check,
-/// so a client admitted before `nextUpdate` could otherwise keep reconnecting
-/// afterwards. This holds whether or not frontend live reload is enabled.
-/// Pass an empty slice when no verifier is installed or no CRL is enforced;
-/// the config's existing resumption settings are then left untouched.
-pub fn apply_crl_enforced_server_resumption(
-    config: &mut ServerConfig,
-    enforced_crls: &[CertificateRevocationListDer<'static>],
-) {
-    if !enforced_crls.is_empty() {
-        disable_server_session_resumption(config);
-    }
 }
 
 /// Validate that the backend TLS policy can be converted into a QUIC-capable
@@ -2401,8 +2330,7 @@ pub fn validate_backend_tls_policy_for_quic(policy: &TlsPolicy) -> Result<(), an
     }
 
     let config = backend_client_config_builder(Some(policy))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(NoVerifier))
+        .without_server_verification()
         .with_no_client_auth();
 
     quinn::crypto::rustls::QuicClientConfig::try_from(config)
@@ -2410,38 +2338,49 @@ pub fn validate_backend_tls_policy_for_quic(policy: &TlsPolicy) -> Result<(), an
         .map_err(|e| anyhow::anyhow!("Failed to create QUIC client config: {}", e))
 }
 
-/// Build a rustls `ClientConfig` builder for backend/outbound connections
-/// using the TLS policy's cipher suites, key exchange groups, and protocol versions.
+/// Build a client config builder for backend/outbound connections using the TLS
+/// policy's cipher suites, key exchange groups, and protocol versions.
 ///
 /// This ensures outbound connections enforce the same TLS settings (cipher suites,
-/// min/max protocol versions, key exchange groups) as inbound listeners.
+/// min/max protocol versions, key exchange groups) as inbound listeners. The
+/// policy also sizes the session cache (`FERRUM_TLS_SESSION_CACHE_SIZE`); see
+/// [`client_sessions`] for how long a session may be reused.
 ///
-/// With no `TlsPolicy` this is rustls's `ClientConfig` builder with the provider
-/// named explicitly: the seam's provider and rustls's safe default protocol
-/// versions. Ferrum-owned clients that take the build defaults (log sinks,
-/// health probes) call it that way instead of the provider-less builder, which
-/// reads rustls's process-default provider and, when none is installed, the one
-/// its crate features name. The ordinary build links both of rustls's
+/// With no `TlsPolicy` the builder names the seam's provider and rustls's safe
+/// default protocol versions explicitly. A provider-less rustls builder reads
+/// rustls's process-default provider and, when none is installed, the one its
+/// crate features name. The ordinary build links both of rustls's
 /// providers (see `fips::aead_backend`), so that fallback is ambiguous there
 /// and the provider-less call panics. Naming the provider keeps these
 /// constructors independent of process-global state; it is the same provider
 /// bootstrap installs as the process default.
 pub fn backend_client_config_builder(
     tls_policy: Option<&TlsPolicy>,
-) -> Result<rustls::ConfigBuilder<rustls::ClientConfig, rustls::WantsVerifier>, anyhow::Error> {
+) -> Result<client_sessions::OutboundClientConfigBuilder, anyhow::Error> {
     match tls_policy {
-        Some(policy) => rustls::ClientConfig::builder_with_provider(policy.crypto_provider.clone())
-            .with_protocol_versions(&policy.protocol_versions)
-            .map_err(|e| anyhow::anyhow!("Failed to set TLS protocol versions for backend: {}", e)),
-        None => {
-            // Use the build-selected provider explicitly so this works even
-            // when no global CryptoProvider is installed (e.g., in unit tests).
-            let provider = Arc::new(crate::fips::base_crypto_provider());
-            rustls::ClientConfig::builder_with_provider(provider)
-                .with_safe_default_protocol_versions()
-                .map_err(|e| anyhow::anyhow!("Failed to set default TLS protocol versions: {}", e))
-        }
+        Some(policy) => client_sessions::OutboundClientConfigBuilder::new(
+            policy.crypto_provider.clone(),
+            &policy.protocol_versions,
+        )
+        .map(|builder| builder.with_session_cache_size(policy.session_cache_size))
+        .map_err(|e| anyhow::anyhow!("Failed to set TLS protocol versions for backend: {}", e)),
+        None => auxiliary_client_config_builder()
+            .map(|builder| {
+                builder.with_session_cache_size(client_sessions::DEFAULT_BACKEND_SESSION_CACHE_SIZE)
+            })
+            .map_err(|e| anyhow::anyhow!("Failed to set default TLS protocol versions: {}", e)),
     }
+}
+
+/// [`backend_client_config_builder`] for the gateway's own clients that take the
+/// build defaults and talk to a few servers: log sinks, LDAP, SMTP, plugin HTTP.
+/// It differs only in keeping a smaller session cache.
+pub fn auxiliary_client_config_builder()
+-> Result<client_sessions::OutboundClientConfigBuilder, rustls::Error> {
+    // Use the build-selected provider explicitly so this works even when no
+    // global CryptoProvider is installed (e.g., in unit tests).
+    let provider = Arc::new(crate::fips::base_crypto_provider());
+    client_sessions::OutboundClientConfigBuilder::new(provider, rustls::DEFAULT_VERSIONS)
 }
 
 /// Build a `WebPkiServerVerifier` with optional CRL checking.
@@ -2540,8 +2479,6 @@ pub struct ClientCertVerifierCandidate {
     pub verifier: Arc<dyn rustls::server::danger::ClientCertVerifier>,
     /// Semantic identity of the same anchors and CRLs.
     pub material: client_trust::ClientTrustMaterial,
-    /// Whether the verifier enforces a nonempty CRL set (issue #6538).
-    pub crls_enforced: bool,
 }
 
 /// [`build_client_cert_verifier`] that also returns the trust identity of the
@@ -2581,11 +2518,7 @@ pub fn build_client_cert_verifier_candidate(
     let verifier = verifier_builder
         .build()
         .map_err(|e| anyhow::anyhow!("Failed to build client certificate verifier: {}", e))?;
-    Ok(ClientCertVerifierCandidate {
-        verifier,
-        material,
-        crls_enforced: !crls.is_empty(),
-    })
+    Ok(ClientCertVerifierCandidate { verifier, material })
 }
 
 /// Check X.509 certificate expiration for a PEM certificate file.

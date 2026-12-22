@@ -676,6 +676,16 @@ pub const fn is_tcp_stream_connect(sock_type: u32) -> bool {
     sock_type == SOCK_STREAM
 }
 
+/// True when a `bind()` in an enrolled pod asks for the port the connect hooks
+/// send captured connections to. Ports are in host byte order.
+///
+/// Only a stream socket can receive those connections; UDP has its own port
+/// space. Port 0 (let the kernel choose) never equals a capture port.
+#[inline(always)]
+pub const fn bind_claims_capture_port(sock_type: u32, port: u16, capture_port: u32) -> bool {
+    sock_type == SOCK_STREAM && port as u32 == capture_port
+}
+
 /// Inbound HBONE port carried in the capture config for sidecarless topologies.
 pub const INBOUND_HBONE_PORT: u16 = 15008;
 
@@ -1465,6 +1475,19 @@ mod tests {
         assert!(is_tcp_stream_connect(SOCK_STREAM));
         assert!(!is_tcp_stream_connect(SOCK_DGRAM));
         assert!(!is_tcp_stream_connect(0));
+    }
+
+    #[test]
+    fn bind_claims_only_the_configured_tcp_capture_port() {
+        let capture = OUTBOUND_CAPTURE_PORT as u32;
+        assert!(bind_claims_capture_port(SOCK_STREAM, 15001, capture));
+        assert!(!bind_claims_capture_port(SOCK_DGRAM, 15001, capture));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 15002, capture));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 0, capture));
+
+        // The port follows the configuration, not the default.
+        assert!(bind_claims_capture_port(SOCK_STREAM, 16001, 16001));
+        assert!(!bind_claims_capture_port(SOCK_STREAM, 15001, 16001));
     }
 
     #[test]

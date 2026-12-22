@@ -1539,3 +1539,196 @@ async fn h3_grpc_gateway_backend_failure_logs_the_sent_status() {
         );
     }
 }
+
+/// The real binary runs `ai_request_guard` on native gRPC routes without
+/// breaking them: a framed call and a server-first bidirectional call both
+/// complete, and a body that is not gRPC framing is refused before a byte of it
+/// reaches the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore]
+async fn h3_grpc_ai_request_guard_admits_framed_and_server_first_and_refuses_unframed() {
+    let ca = TestCa::new("h3-grpc-guard-be").expect("ca");
+    let (be_cert, be_key) = ca.valid().expect("backend leaf");
+    let response_head = || {
+        H2Step::RespondHeaders(vec![
+            (":status", "200".into()),
+            ("content-type", "application/grpc".into()),
+        ])
+    };
+    let greeting = || H2Step::RespondData {
+        data: Bytes::from(grpc_frame(b"server-hello")),
+        end_stream: false,
+    };
+    let status_ok = || H2Step::RespondTrailers(vec![("grpc-status", "0".into())]);
+
+    // One backend, and so one connection and one script, per route.
+    let mut backends = Vec::new();
+    let mut proxies = Vec::new();
+    for (route, steps) in [
+        (
+            "framed",
+            vec![
+                H2Step::ExpectHeaders(MatchHeaders::any()),
+                H2Step::DrainRequestBody,
+                response_head(),
+                greeting(),
+                status_ok(),
+            ],
+        ),
+        (
+            "server-first",
+            vec![
+                H2Step::ExpectHeaders(MatchHeaders::any()),
+                response_head(),
+                greeting(),
+                H2Step::DrainRequestBody,
+                status_ok(),
+            ],
+        ),
+        (
+            "unframed",
+            vec![
+                H2Step::ExpectHeaders(MatchHeaders::any()),
+                response_head(),
+                greeting(),
+                H2Step::ExpectRequestReset(Duration::from_secs(10)),
+            ],
+        ),
+    ] {
+        let listener = TcpListener::bind_test("127.0.0.1:0")
+            .await
+            .expect("bind backend");
+        let port = listener.local_addr().unwrap().port();
+        backends.push(
+            ScriptedH2Backend::builder_tls(listener, &be_cert, &be_key)
+                .expect("backend tls")
+                .steps(steps)
+                .spawn()
+                .expect("spawn backend"),
+        );
+        proxies.push(json!({
+            "id": format!("h3-grpc-guard-{route}"),
+            "listen_path": format!("/{route}"),
+            "backend_scheme": "https",
+            "backend_host": "127.0.0.1",
+            "backend_port": port,
+            "strip_listen_path": true,
+            "backend_connect_timeout_ms": 2000,
+            "backend_read_timeout_ms": 15000,
+            "backend_write_timeout_ms": 15000,
+            "backend_tls_verify_server_cert": false,
+        }));
+    }
+    let config = json!({
+        "version": "1",
+        "proxies": proxies,
+        "consumers": [],
+        "upstreams": [],
+        "plugin_configs": [
+            {
+                "id": "h3-grpc-guard",
+                "plugin_name": "ai_request_guard",
+                "scope": "global",
+                "enabled": true,
+                "config": { "blocked_models": ["evil"] },
+            },
+            {
+                "id": "h3-grpc-guard-log",
+                "plugin_name": "stdout_logging",
+                "scope": "global",
+                "enabled": true,
+                "config": {},
+            },
+        ],
+    });
+    let yaml = serde_yaml::to_string(&config).expect("yaml serialize");
+    let (harness, https_port) = spawn_h3_grpc_gateway_with_yaml(yaml, &[]).await;
+    let client = Http3Client::insecure().expect("h3 client");
+    let url = |route: &str| format!("https://127.0.0.1:{https_port}/{route}/echo.Echo/Bidi");
+    let greeting_frame = grpc_frame(b"server-hello");
+
+    // A framed request, half-closed before the reply.
+    let mut framed = open_grpc_stream_with_retry(&client, &url("framed")).await;
+    framed.send_message(b"hello").await.expect("send message");
+    framed.finish().await.expect("finish");
+    let (status, _) = framed.recv_response().await.expect("framed response");
+    assert_eq!(status.as_u16(), 200);
+    let (body, trailers) = framed
+        .recv_body_and_trailers()
+        .await
+        .expect("framed body and trailers");
+    assert_eq!(body.as_ref(), greeting_frame.as_slice());
+    assert_eq!(
+        trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        backends[0].received_streams().await[0].body,
+        grpc_frame(b"hello")
+    );
+
+    // The server speaks first, so the client sends nothing until it is greeted.
+    let mut server_first = open_grpc_stream_with_retry(&client, &url("server-first")).await;
+    let (status, _) = server_first
+        .recv_response()
+        .await
+        .expect("the guard must not hold a server-first call for its first byte");
+    assert_eq!(status.as_u16(), 200);
+    server_first
+        .send_message(b"client-reply")
+        .await
+        .expect("send reply");
+    server_first.finish().await.expect("finish");
+    let (body, trailers) = server_first
+        .recv_body_and_trailers()
+        .await
+        .expect("server-first body and trailers");
+    assert_eq!(body.as_ref(), greeting_frame.as_slice());
+    assert_eq!(
+        trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+        Some("0")
+    );
+    assert_eq!(
+        backends[1].received_streams().await[0].body,
+        grpc_frame(b"client-reply")
+    );
+
+    // A bare JSON body after the greeting is refused, not relayed.
+    let mut unframed = open_grpc_stream_with_retry(&client, &url("unframed")).await;
+    let (status, _) = unframed.recv_response().await.expect("unframed response");
+    assert_eq!(status.as_u16(), 200);
+    unframed
+        .send_raw_data(r#"{"model":"evil"}"#)
+        .await
+        .expect("send unframed body");
+    // The refusal may already have stopped the upload.
+    let _ = unframed.finish().await;
+    match unframed.recv_body_and_trailers().await {
+        Ok((_, trailers)) => assert_eq!(
+            trailers.get("grpc-status").and_then(|v| v.to_str().ok()),
+            Some("3"),
+            "an unframed body must never end in success"
+        ),
+        Err(error) => {
+            let error = error.to_string();
+            assert!(!error.contains("timed out"), "{error}");
+        }
+    }
+    let entry = wait_for_transaction_entry(&harness, "h3-grpc-guard-unframed").await;
+    assert_eq!(
+        entry
+            .pointer("/metadata/grpc_status")
+            .and_then(serde_json::Value::as_str),
+        Some("3"),
+        "{entry}"
+    );
+    // Zero is omitted from the record.
+    assert_eq!(
+        entry
+            .get("bytes_sent")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or(0),
+        0,
+        "no unframed byte may reach the backend: {entry}"
+    );
+}

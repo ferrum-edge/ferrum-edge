@@ -2292,9 +2292,10 @@ fn prepare_normalized_gateway_config_for_mesh(
             _ => Vec::new(),
         };
         // A NodeWaypoint-enrolled backing pod is reachable only through its
-        // node's NodeWaypoint, so the ServiceWaypoint byte-stream relay tunnels
-        // to it over HBONE instead of dialing the pod (issue #7780). Built from
-        // the same backing set as the relay inventory; never admits anything.
+        // node's NodeWaypoint, so the ServiceWaypoint relays (byte stream, issue
+        // #7780; datagram, issue #8087) tunnel to it over HBONE instead of
+        // dialing the pod. Built from the same backing set as the relay
+        // inventory; never admits anything.
         let inbound_relay_node_waypoint_hops =
             crate::modes::mesh::config::inbound_relay_node_waypoint_hops_from_workloads(
                 service_waypoint_backing.iter().copied(),
@@ -9107,8 +9108,16 @@ fn weighted_split_dispatch_plugin_id(proxy_id: &str) -> String {
 
 /// The residual upstream holding external host `index` of a leg-dispatched
 /// split (issue #7387). A clash with any existing id refuses the split.
+///
+/// A split id can already use up the resource id limit; its residuals then get
+/// a digest-bound id, which starts like the split's own.
 fn weighted_split_external_upstream_id(split_id: &str, index: usize) -> String {
-    format!("{split_id}-external-{index}")
+    let id = format!("{split_id}-external-{index}");
+    if id.len() <= crate::config::types::MAX_ID_LENGTH {
+        return id;
+    }
+    let identity = format!("{}|{split_id}|external|{index}", split_id.len());
+    crate::config::types::digest_bound_resource_id(id, &identity, 0)
 }
 
 /// The legs of a weighted split dispatched leg by leg (issue #7387): each
@@ -29463,6 +29472,9 @@ pub mod initial_config_wait_test_seams {
 /// Port `0` (ephemeral, used by in-process tests and to disable a listener)
 /// keeps the configured address alone: two ephemeral binds would land on two
 /// unrelated ports, which no redirect rule can name.
+///
+/// A pod without IPv6 cannot bind the `[::1]` half; the serving path drops it
+/// there, see [`without_unavailable_ipv6_loopback`].
 fn sidecar_capture_listener_addrs(
     configured: SocketAddr,
     ipv6_capture: bool,
@@ -29497,7 +29509,7 @@ fn sidecar_capture_listener_addrs(
          configured capture address \"{configured}\" is a specific {} literal, so captured IPv6 \
          connections would be refused with ECONNREFUSED. Use a wildcard (0.0.0.0 / ::) or a \
          loopback address, or disable the IPv6 rule producer with \
-         FERRUM_MESH_IP6TABLES_ENABLED=false (or remove the IPv6 CIDRs)",
+         FERRUM_MESH_IP6TABLES_ENABLED=false",
         if ip.is_ipv4() { "IPv4" } else { "IPv6" }
     ))
 }
@@ -29506,12 +29518,13 @@ fn sidecar_capture_listener_addrs(
 /// has no IPv6 loopback address.
 ///
 /// This is the loopback counterpart of the wildcard bind's `[::]` to `0.0.0.0`
-/// downgrade. IPv6 capture is planned without knowing whether the pod has IPv6,
-/// and an IPv4-only pod must still start. Only a `[::1]` listener whose `127.0.0.1`
-/// twin is planned on the same port is dropped, so an address the operator set
-/// to `[::1]` alone still fails startup when it cannot be bound. No traffic
-/// escapes capture through the missing listener: without `::1` a redirected
-/// IPv6 connection cannot be delivered, so it fails instead of leaving the pod.
+/// downgrade. IPv6 capture is planned for every iptables-captured pod and for
+/// every Ambient proxy, and an IPv4-only pod must still start. Only a `[::1]`
+/// listener whose `127.0.0.1` twin is planned on the same port is dropped, so an
+/// address the operator set to `[::1]` alone still fails startup when it cannot
+/// be bound. No traffic escapes capture through the missing listener: without
+/// `::1` a redirected IPv6 connection cannot be delivered, so it fails instead of
+/// leaving the pod.
 ///
 /// `ipv6_loopback_available` runs at most once, and only when a pair is planned.
 pub fn without_unavailable_ipv6_loopback(

@@ -23,12 +23,13 @@ use ferrum_edge::dns::{DnsCache, DnsConfig};
 use ferrum_edge::plugins::RequestContext;
 use ferrum_edge::proxy::ProxyState;
 use ferrum_edge::proxy::headers::{
-    BACKEND_REQUEST_STRIP_HEADER_NAMES, SecondaryRequestHostPolicy,
-    WEBSOCKET_HANDSHAKE_STRIP_HEADER_NAMES, filter_secondary_request_headers,
-    is_backend_request_strip_header, is_early_data_request_header,
-    is_websocket_backend_request_strip_header, is_websocket_handshake_strip_header,
-    merge_proxy_headers_and_strip_for_grpc, own_h3_early_data_request_header,
-    reassert_early_data_request_header_in_map, strip_backend_request_headers,
+    BACKEND_REQUEST_STRIP_HEADER_NAMES, REQUEST_TRAILER_ONLY_STRIP_HEADER_NAMES,
+    SecondaryRequestHostPolicy, WEBSOCKET_HANDSHAKE_STRIP_HEADER_NAMES,
+    filter_secondary_request_headers, is_backend_request_strip_header,
+    is_early_data_request_header, is_websocket_backend_request_strip_header,
+    is_websocket_handshake_strip_header, merge_proxy_headers_and_strip_for_grpc,
+    own_h3_early_data_request_header, reassert_early_data_request_header_in_map,
+    remove_backend_equivalent_request_headers, strip_backend_request_headers,
 };
 
 /// Every non-exact spelling a folding backend reads as `name`: all `-` as `_`,
@@ -367,6 +368,85 @@ fn request_trailer_boundary_removes_underscore_spellings() {
     );
     let names: Vec<String> = out.into_iter().map(|(name, _)| name).collect();
     assert_eq!(names, vec!["x_request_id".to_string()]);
+}
+
+/// Every name the trailer boundary refuses is refused in the spellings a
+/// folding backend reads as that name: the header-section-only fields, the
+/// `grpc-` call parameters, and the shared header strip set.
+#[test]
+fn request_trailer_boundary_matches_every_folded_spelling_of_every_member() {
+    let grpc_call_parameters = [
+        "grpc-timeout",
+        "grpc-encoding",
+        "grpc-accept-encoding",
+        "grpc-status",
+    ];
+    let refused = REQUEST_TRAILER_ONLY_STRIP_HEADER_NAMES
+        .iter()
+        .chain(BACKEND_REQUEST_STRIP_HEADER_NAMES)
+        .chain(&grpc_call_parameters);
+    for &name in refused {
+        let mut spellings = folded_spellings(name);
+        spellings.push(name.to_string());
+        for spelling in spellings {
+            let out = sanitized_backend_request_trailers_for_route(
+                &[(spelling.as_str(), "client"), ("x_request_id", "keep-me")],
+                &[],
+            );
+            assert_eq!(
+                out,
+                vec![("x_request_id".to_string(), "keep-me".to_string())],
+                "trailer `{spelling}` is `{name}` to a folding backend"
+            );
+        }
+    }
+}
+
+/// Application trailers that only resemble a refused name keep passing.
+#[test]
+fn request_trailer_folding_does_not_widen_past_the_inventory() {
+    let kept = [
+        ("content_types", "1"),
+        ("x_content_type", "1"),
+        ("content_digest", "1"),
+        ("x_api_keys", "1"),
+        ("api_key", "1"),
+        ("x_user_agent", "1"),
+        ("x_grpc_webs", "1"),
+        ("grpcstatus", "1"),
+        ("x_grpc_meta", "1"),
+        ("grpc", "1"),
+        ("x-checksum-sha256", "1"),
+        ("server_timing", "1"),
+    ];
+    let mut out = sanitized_backend_request_trailers_for_route(&kept, &[]);
+    out.sort();
+    let mut expected: Vec<(String, String)> = kept
+        .iter()
+        .map(|(name, value)| (name.to_string(), value.to_string()))
+        .collect();
+    expected.sort();
+    assert_eq!(out, expected);
+}
+
+#[test]
+fn backend_equivalent_removal_takes_every_spelling_and_nothing_else() {
+    let mut headers: HashMap<String, String> = [
+        "x-api-key",
+        "X-Api-Key",
+        "x_api_key",
+        "X_API-KEY",
+        "x-api-keys",
+        "xapikey",
+        "x.api.key",
+    ]
+    .into_iter()
+    .map(|name| (name.to_string(), "v".to_string()))
+    .collect();
+    remove_backend_equivalent_request_headers(&mut headers, "X-API-Key");
+    let mut names: Vec<&str> = headers.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(names, vec!["x-api-keys", "x.api.key", "xapikey"]);
 }
 
 #[test]
