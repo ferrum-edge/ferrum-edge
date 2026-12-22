@@ -11,10 +11,10 @@ use ferrum_edge::_test_support::{
 };
 use ferrum_edge::plugins::utils::ai_providers::AiProvider;
 use ferrum_edge::plugins::utils::ai_usage_stream::{
-    MAX_EVENT_STREAM_MESSAGE_BYTES, MAX_SSE_EVENT_BYTES, UsageStreamExtractor, UsageStreamFormat,
-    is_aws_event_stream_content_type,
+    MAX_EVENT_STREAM_MESSAGE_BYTES, MAX_SSE_EVENT_BYTES, UsageAccumulator, UsageStreamExtractor,
+    UsageStreamFormat, extract_collected_usage, is_aws_event_stream_content_type,
 };
-use serde_json::json;
+use serde_json::{Value, json};
 
 // ─── helpers ────────────────────────────────────────────────────────────
 
@@ -1840,6 +1840,509 @@ fn untyped_cache_only_updates_reach_the_anthropic_fold() {
     extractor.push(&malformed);
     extractor.finish();
     assert!(!extractor.usage().is_complete_for_mode("total_tokens"));
+}
+
+// ─── JSON record streams and JSON arrays ────────────────────────────────
+
+const COUNT_MODES: [&str; 3] = ["prompt_tokens", "completion_tokens", "total_tokens"];
+
+fn sse_values(events: &[Value]) -> Vec<u8> {
+    let events: Vec<String> = events.iter().map(Value::to_string).collect();
+    sse(&events.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+fn json_records(records: &[Value]) -> Vec<u8> {
+    records
+        .iter()
+        .map(|record| format!("{record}\n"))
+        .collect::<String>()
+        .into_bytes()
+}
+
+fn collected(format: UsageStreamFormat, body: &[u8]) -> UsageAccumulator {
+    extract_collected_usage(format, body, None)
+}
+
+#[test]
+fn stream_formats_follow_the_media_type() {
+    for (content_type, expected) in [
+        ("text/event-stream", Some(UsageStreamFormat::Sse)),
+        (
+            "text/event-stream; charset=utf-8",
+            Some(UsageStreamFormat::Sse),
+        ),
+        (
+            "application/vnd.amazon.eventstream",
+            Some(UsageStreamFormat::AwsEventStream),
+        ),
+        ("application/x-ndjson", Some(UsageStreamFormat::JsonRecords)),
+        (
+            "Application/X-NDJSON; charset=utf-8",
+            Some(UsageStreamFormat::JsonRecords),
+        ),
+        ("application/ndjson", Some(UsageStreamFormat::JsonRecords)),
+        ("application/jsonl", Some(UsageStreamFormat::JsonRecords)),
+        ("application/x-jsonl", Some(UsageStreamFormat::JsonRecords)),
+        (
+            "application/jsonlines",
+            Some(UsageStreamFormat::JsonRecords),
+        ),
+        (
+            "application/x-jsonlines",
+            Some(UsageStreamFormat::JsonRecords),
+        ),
+        (
+            "application/stream+json",
+            Some(UsageStreamFormat::JsonRecords),
+        ),
+        ("application/json", None),
+        ("application/problem+json", None),
+        ("text/plain", None),
+        ("", None),
+    ] {
+        assert_eq!(
+            UsageStreamFormat::from_content_type(content_type),
+            expected,
+            "{content_type:?}"
+        );
+    }
+}
+
+/// Gemini sends the same frames as SSE events or, without `alt=sse`, as the
+/// elements of one JSON array.
+#[test]
+fn a_gemini_array_counts_like_the_same_frames_over_sse() {
+    let frames = [
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "hel"}]}}],
+            "usageMetadata": {"promptTokenCount": 12, "totalTokenCount": 12}
+        }),
+        json!({
+            "candidates": [{"content": {"parts": [{"text": "lo"}]}}],
+            "usageMetadata": {
+                "promptTokenCount": 12, "candidatesTokenCount": 3, "totalTokenCount": 15
+            }
+        }),
+        json!({
+            "candidates": [{"finishReason": "STOP"}],
+            "usageMetadata": {
+                "promptTokenCount": 12, "candidatesTokenCount": 9,
+                "thoughtsTokenCount": 4, "totalTokenCount": 25
+            },
+            "modelVersion": "gemini-test"
+        }),
+    ];
+    let over_sse = collected(UsageStreamFormat::Sse, &sse_values(&frames));
+    let mut array = UsageAccumulator::default();
+    assert!(array.apply_json_array(&frames, None));
+    assert_eq!(array, over_sse);
+    assert_eq!(
+        COUNT_MODES.map(|mode| array.total_for_mode(mode)),
+        [Some(12), Some(13), Some(25)]
+    );
+    assert_eq!(array.token_usage().provider, Some(AiProvider::Google));
+    assert_eq!(array.token_usage().model.as_deref(), Some("gemini-test"));
+
+    // A configured provider does not hide the format the backend sent.
+    let mut configured = UsageAccumulator::default();
+    assert!(configured.apply_json_array(&frames, Some(AiProvider::OpenAi)));
+    assert_eq!(configured.total_for_mode("total_tokens"), Some(25));
+}
+
+#[test]
+fn only_a_stream_array_folds_its_elements() {
+    // One response in an array, as TGI's `/` route answers.
+    let mut single = UsageAccumulator::default();
+    let document = json!({
+        "generated_text": "ok",
+        "details": {"generated_tokens": 7, "prefill": [{"id": 1}, {"id": 2}]}
+    });
+    assert!(!single.apply_json_array(&[document], None));
+    assert_eq!(single.total_for_mode("total_tokens"), Some(9));
+
+    // Independent results: one report must not stand for all of them.
+    let result = |tokens: u64| {
+        json!({
+            "choices": [{"message": {"content": "12345678"}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": tokens, "total_tokens": tokens + 1}
+        })
+    };
+    let mut several = UsageAccumulator::default();
+    assert!(!several.apply_json_array(&[result(5), result(6)], None));
+    assert!(!several.observed());
+    assert_eq!(several.estimate_for_mode("completion_tokens", 0), Some(4));
+
+    let mut empty = UsageAccumulator::default();
+    assert!(!empty.apply_json_array(&[], None));
+    assert_eq!(empty, UsageAccumulator::default());
+}
+
+#[test]
+fn ollama_usage_is_read_from_the_final_record_at_every_chunk_split() {
+    let records = [
+        json!({
+            "model": "llama-test", "message": {"role": "assistant", "content": "hé"},
+            "done": false
+        }),
+        json!({
+            "model": "llama-test", "message": {"role": "assistant", "content": ""},
+            "done": true, "done_reason": "stop", "total_duration": 9_000_000,
+            "prompt_eval_count": 26, "eval_count": 17
+        }),
+    ];
+    let lines = json_records(&records);
+    let mut unterminated = lines.clone();
+    unterminated.pop();
+    let crlf = String::from_utf8(lines.clone())
+        .unwrap()
+        .replace('\n', "\r\n")
+        .into_bytes();
+    let mut with_bom = b"\xEF\xBB\xBF".to_vec();
+    with_bom.extend_from_slice(&json_records(&records[1..]));
+
+    for body in [lines, unterminated, crlf, with_bom] {
+        for split in 0..=body.len() {
+            let (head, tail) = body.split_at(split);
+            for (mode, expected) in COUNT_MODES.into_iter().zip([26, 17, 43]) {
+                assert_eq!(
+                    extract(UsageStreamFormat::JsonRecords, &[head, tail], mode),
+                    Some(expected),
+                    "{mode} split at {split}"
+                );
+            }
+        }
+    }
+
+    let usage = collected(UsageStreamFormat::JsonRecords, &json_records(&records)).token_usage();
+    assert_eq!(usage.provider, Some(AiProvider::Ollama));
+    assert_eq!(usage.model.as_deref(), Some("llama-test"));
+}
+
+#[test]
+fn an_omitted_ollama_counter_is_unknown_except_for_an_embedding() {
+    let mut generation = UsageAccumulator::default();
+    generation.apply_document(&json!({"response": "hello", "eval_count": 5}), None);
+    assert_eq!(generation.total_for_mode("completion_tokens"), Some(5));
+    assert_eq!(generation.total_for_mode("prompt_tokens"), None);
+    assert!(!generation.is_complete_for_mode("total_tokens"));
+
+    let mut embedding = UsageAccumulator::default();
+    embedding.apply_document(
+        &json!({"embeddings": [[0.1, 0.2]], "prompt_eval_count": 8}),
+        None,
+    );
+    assert_eq!(
+        COUNT_MODES.map(|mode| embedding.total_for_mode(mode)),
+        [Some(8), Some(0), Some(8)]
+    );
+}
+
+#[test]
+fn cohere_v1_stream_end_reports_the_whole_stream() {
+    let events = [
+        json!({"event_type": "stream-start", "generation_id": "g"}),
+        json!({"event_type": "text-generation", "text": "hello"}),
+        json!({
+            "event_type": "stream-end", "finish_reason": "COMPLETE",
+            "response": {
+                "text": "hello",
+                "meta": {
+                    "billed_units": {"input_tokens": 5, "output_tokens": 6},
+                    "tokens": {"input_tokens": 70, "output_tokens": 6}
+                }
+            }
+        }),
+    ];
+    for (format, body) in [
+        (UsageStreamFormat::Sse, sse_values(&events)),
+        (UsageStreamFormat::JsonRecords, json_records(&events)),
+    ] {
+        let usage = collected(format, &body);
+        assert_eq!(
+            COUNT_MODES.map(|mode| usage.total_for_mode(mode)),
+            [Some(70), Some(6), Some(76)],
+            "{format:?}"
+        );
+        assert_eq!(usage.token_usage().provider, Some(AiProvider::Cohere));
+        assert_eq!(usage.estimate_for_mode("completion_tokens", 0), None);
+    }
+}
+
+#[test]
+fn record_framing_is_bounded_and_recovers_after_an_oversized_record() {
+    let usage = json!({"done": true, "prompt_eval_count": 2, "eval_count": 3});
+    let mut extractor = UsageStreamExtractor::new(UsageStreamFormat::JsonRecords, None);
+    // 8 MiB without a line break.
+    for _ in 0..(8 * 1024) {
+        extractor.push(&[b'x'; 1024]);
+        assert!(extractor.retained_bytes() <= MAX_SSE_EVENT_BYTES);
+    }
+    extractor.push(b"\n");
+    // A whole record above the cap in one chunk is not parsed either.
+    extractor.push(&json_records(&[json!({
+        "response": "y".repeat(MAX_SSE_EVENT_BYTES), "eval_count": 999
+    })]));
+    assert!(!extractor.usage().observed());
+    extractor.push(&json_records(&[usage]));
+    assert_eq!(extractor.usage().total_for_mode("total_tokens"), Some(5));
+    extractor.finish();
+    assert_eq!(extractor.retained_bytes(), 0);
+}
+
+#[test]
+fn malformed_and_joined_records_keep_every_readable_count() {
+    let first = json!({"response": "a", "done": false});
+    let last = json!({"done": true, "prompt_eval_count": 2, "eval_count": 3});
+    for body in [
+        format!("{first}{last}\n"),
+        format!("{first} {last}"),
+        format!("{{broken\n\n{last}\n"),
+        format!("{last}\n{{\"eval_count\": 9"),
+        format!("{last}\n\"text\"\n[1]\nnull\n"),
+    ] {
+        assert_eq!(
+            collected(UsageStreamFormat::JsonRecords, body.as_bytes())
+                .total_for_mode("total_tokens"),
+            Some(5),
+            "{body}"
+        );
+    }
+}
+
+// ─── Delivered output without a usage report ────────────────────────────
+
+/// Every dialect delivers eight ASCII characters of output, two tokens at the
+/// estimate rate. Names, ids, and restatements around them are not output.
+#[test]
+fn delivered_output_is_estimated_in_every_dialect() {
+    let sse_dialects = [
+        (
+            "openai chat",
+            vec![
+                json!({"object": "chat.completion.chunk", "model": "a-long-model-name",
+                    "choices": [{"delta": {"role": "assistant", "content": "1234"},
+                        "logprobs": {"content": [{"token": "1234"}]}}]}),
+                json!({"choices": [{"delta": {"tool_calls": [{"id": "call_1", "function":
+                    {"name": "lookup", "arguments": "5678"}}]}}]}),
+            ],
+        ),
+        (
+            "openai-compatible reasoning",
+            vec![json!({"choices": [{"delta":
+                {"reasoning": "1234", "reasoning_content": "1234", "content": "5678"}}]})],
+        ),
+        (
+            "openai completions",
+            vec![json!({"choices": [{"text": "12345678"}]})],
+        ),
+        (
+            "openai responses",
+            vec![
+                json!({"type": "response.output_text.delta", "delta": "1234"}),
+                json!({"type": "response.output_text.done", "text": "1234"}),
+                json!({"type": "response.function_call_arguments.delta", "delta": "5678"}),
+                json!({"type": "response.audio.delta", "delta": "QUJDRA=="}),
+                json!({"type": "response.completed", "response": {"output": [
+                    {"type": "message", "content": [{"type": "output_text", "text": "1234"}]},
+                    {"type": "function_call", "arguments": "5678"}]}}),
+            ],
+        ),
+        (
+            "anthropic",
+            vec![
+                json!({"type": "content_block_start", "content_block":
+                    {"type": "tool_use", "name": "lookup", "input": {}}}),
+                json!({"type": "content_block_delta", "delta":
+                    {"type": "text_delta", "text": "12"}}),
+                json!({"type": "content_block_delta", "delta":
+                    {"type": "thinking_delta", "thinking": "34"}}),
+                json!({"type": "content_block_delta", "delta":
+                    {"type": "input_json_delta", "partial_json": "5678"}}),
+                json!({"type": "content_block_delta", "delta":
+                    {"type": "signature_delta", "signature": "c2lnbmF0dXJl"}}),
+            ],
+        ),
+        (
+            "gemini",
+            vec![
+                json!({"candidates": [{"content": {"role": "model", "parts": [
+                {"text": "1234"},
+                {"functionCall": {"name": "lookup", "args": {"a": "567"}}},
+                {"inlineData": {"mimeType": "image/png", "data": "QUJDRA=="}}]}}]}),
+            ],
+        ),
+        (
+            "cohere v2",
+            vec![
+                json!({"type": "content-delta", "delta": {"message": {"content":
+                    {"text": "1234"}}}}),
+                json!({"type": "tool-call-delta", "delta": {"message": {"tool_calls":
+                    {"function": {"arguments": "5678"}}}}}),
+                json!({"type": "citation-start", "delta": {"message": {"citations":
+                    {"text": "1234", "sources": [{"document": {"text": "source"}}]}}}}),
+            ],
+        ),
+        (
+            "tgi",
+            vec![
+                json!({"token": {"id": 1, "text": "1234", "logprob": -0.1},
+                    "generated_text": null, "details": null}),
+                json!({"token": {"id": 2, "text": "5678", "logprob": -0.1},
+                    "generated_text": "12345678", "details": null}),
+            ],
+        ),
+    ];
+    let record_dialects = [
+        (
+            "ollama chat",
+            vec![json!({"model": "llama-test", "done": false, "message": {
+                "role": "assistant", "content": "12", "thinking": "34",
+                "tool_calls": [{"function": {"name": "lookup", "arguments": {"a": "567"}}}]}})],
+        ),
+        (
+            "ollama generate",
+            vec![json!({"response": "12345678", "done": false})],
+        ),
+        (
+            "cohere v1",
+            vec![
+                json!({"event_type": "text-generation", "text": "1234"}),
+                json!({"event_type": "tool-calls-chunk", "tool_call_delta":
+                    {"index": 0, "parameters": "5678"}}),
+            ],
+        ),
+        ("wide script", vec![json!({"response": "\u{4f60}\u{597d}"})]),
+    ];
+    let bedrock_dialects = [
+        (
+            "bedrock converse",
+            event_stream_message(
+                b"",
+                json!({"contentBlockIndex": 0, "delta": {"text": "12345678"}, "p": "abcdef"})
+                    .to_string()
+                    .as_bytes(),
+            ),
+        ),
+        (
+            "bedrock invoke",
+            bedrock_invoke_chunk(json!({"outputText": "12345678", "index": 0})),
+        ),
+    ];
+
+    let bodies =
+        sse_dialects
+            .iter()
+            .map(|(name, events)| (*name, UsageStreamFormat::Sse, sse_values(events)))
+            .chain(record_dialects.iter().map(|(name, records)| {
+                (*name, UsageStreamFormat::JsonRecords, json_records(records))
+            }))
+            .chain(
+                bedrock_dialects
+                    .iter()
+                    .map(|(name, body)| (*name, UsageStreamFormat::AwsEventStream, body.clone())),
+            );
+    for (name, format, body) in bodies {
+        let usage = collected(format, &body);
+        assert!(!usage.observed(), "{name} reports no usage");
+        assert_eq!(
+            usage.estimate_for_mode("completion_tokens", 100),
+            Some(2),
+            "{name}"
+        );
+        assert_eq!(
+            usage.estimate_for_mode("total_tokens", 100),
+            Some(102),
+            "{name}: the prompt estimate stands in for the missing count"
+        );
+        assert_eq!(usage.estimate_for_mode("prompt_tokens", 100), None);
+    }
+}
+
+#[test]
+fn complete_documents_are_estimated_like_their_streams() {
+    for (name, document) in [
+        (
+            "openai chat",
+            json!({"choices": [{"message": {"role": "assistant", "content": "12345678"}}]}),
+        ),
+        (
+            "openai responses",
+            json!({"object": "response", "instructions": "be brief", "output": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "1234"}]},
+                {"type": "message", "content": [{"type": "output_text", "text": "5678"}]}]}),
+        ),
+        (
+            "anthropic",
+            json!({"content": [{"type": "text", "text": "1234"},
+                {"type": "tool_use", "name": "lookup", "input": {"a": "567"}}]}),
+        ),
+        (
+            "bedrock converse",
+            json!({"output": {"message": {"content": [{"text": "1234"},
+                {"reasoningContent": {"reasoningText": {"text": "5678"}}}]}}}),
+        ),
+        ("titan", json!({"results": [{"outputText": "12345678"}]})),
+        ("tgi", json!({"generated_text": "12345678"})),
+        ("embedding", json!({"data": [{"embedding": [0.1, 0.2]}]})),
+    ] {
+        let mut usage = UsageAccumulator::default();
+        usage.apply_document(&document, None);
+        let expected = (name != "embedding").then_some(2);
+        assert_eq!(
+            usage.estimate_for_mode("completion_tokens", 0),
+            expected,
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_usage_report_covers_only_the_output_delivered_before_it() {
+    let text = json!({"choices": [{"delta": {"content": "12345678"}}]});
+    let report = json!({
+        "choices": [],
+        "usage": {"prompt_tokens": 30, "completion_tokens": 20, "total_tokens": 50}
+    });
+
+    let covered = collected(
+        UsageStreamFormat::Sse,
+        &sse_values(&[text.clone(), report.clone()]),
+    );
+    for mode in COUNT_MODES {
+        assert_eq!(covered.estimate_for_mode(mode, 100), None, "{mode}");
+    }
+
+    // More output after a cumulative report whose successor never arrived.
+    let cut = collected(UsageStreamFormat::Sse, &sse_values(&[report, text.clone()]));
+    assert_eq!(cut.estimate_for_mode("completion_tokens", 100), Some(22));
+    assert_eq!(cut.estimate_for_mode("total_tokens", 100), Some(52));
+
+    // A report of the prompt alone leaves the output uncovered.
+    let prompt_only = collected(
+        UsageStreamFormat::Sse,
+        &sse_values(&[
+            json!({"type": "message_start", "message":
+                {"usage": {"input_tokens": 30, "output_tokens": 1}}}),
+            json!({"type": "content_block_delta", "delta":
+                {"type": "text_delta", "text": "12345678"}}),
+        ]),
+    );
+    assert_eq!(
+        prompt_only.estimate_for_mode("completion_tokens", 100),
+        Some(2)
+    );
+    assert_eq!(prompt_only.estimate_for_mode("total_tokens", 100), Some(32));
+
+    // A total already includes the output it does not break out.
+    let total_only = collected(
+        UsageStreamFormat::Sse,
+        &sse_values(&[text, json!({"usage": {"total_tokens": 50}})]),
+    );
+    assert_eq!(total_only.estimate_for_mode("total_tokens", 100), None);
+    assert_eq!(
+        total_only.estimate_for_mode("completion_tokens", 100),
+        Some(2)
+    );
 }
 
 // ─── Observer fields: provider family and bounded model ─────────────────

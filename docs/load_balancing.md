@@ -42,7 +42,7 @@ Load balancers are rebuilt atomically on configuration changes (file reload via 
 
 ### Runtime State Across Rebuilds
 
-An upstream whose configuration did not change keeps its balancer instance, and with it every counter. An upstream that is rebuilt gets a new balancer. That happens when service discovery publishes a changed target set, when the upstream is modified, or on a full rebuild. The new balancer still keeps the **live per-target state** of every target that survives the change:
+An upstream whose configuration did not change keeps its balancer instance, and with it every counter and the targets that service discovery last published for it, whatever else the reload changes. An upstream that is rebuilt gets a new balancer. That happens when service discovery publishes a changed target set, when the upstream is modified, or on a full rebuild. The new balancer still keeps the **live per-target state** of every target that survives the change:
 
 - the active-connection count (`least_connections`, and the per-target connection metrics),
 - the latency EWMA and its sample count (`least_latency`).
@@ -163,6 +163,8 @@ Upstreams can define named `subsets` for Istio DestinationRule-style routing. A 
 Subset matching is exact label matching: a target belongs to a subset when its `tags` contain every key/value pair from the subset's `labels`. Subsets can optionally override the parent upstream's load-balancing algorithm with `traffic_policy.load_balancer_algorithm`, and subset-scoped consistent hashing can set `traffic_policy.hash_on` using the same `ip`, `header:<name>`, or `cookie:<name>` syntax as upstream-level `hash_on`. Subset picks never use the parent upstream's weighted round-robin state or consistent-hash ring. A subset-only pick, or a port-plus-subset pick that inherits the subset's consistent hashing, uses the subset's ring; when a `port_overrides` entry explicitly sets consistent hashing, a port-plus-subset pick uses the port's ring instead, filtered to the subset's eligible members. Sibling subsets can still share WRR state through a port override: on a port whose `port_overrides` entry explicitly sets weighted round robin, every subset's port pick uses the port's WRR state, so two subsets whose eligible targets match advance the same counters (see the sharing rules under [Weighted Round Robin](#weighted-round-robin)).
 
 If the selected subset has no healthy targets, selection fails **within** the subset: the load balancer stays in the configured subset and returns no target, and the parent upstream is not consulted or substituted. Unknown subset names never silently fall through to the full upstream. A passive ejection does not necessarily eliminate a member — an effective ejection cap can keep a passively-marked member eligible inside the subset.
+
+The subset also bounds [CONNECT-UDP](http3.md#routing-policy-and-destination-admission) tunnels, where the client names the target: a route with `upstream_subset` admits only targets of that subset.
 
 ```yaml
 proxies:

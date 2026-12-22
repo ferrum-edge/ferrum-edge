@@ -396,12 +396,13 @@ const JSON_POLYMORPHIC_GADGET: &str = r#"(?i)(?:["'](?:@type|\$type|@class|__typ
 /// Cloud-metadata endpoints and dotted IPv4 private/loopback/link-local forms
 /// claimed by `FE-SSRF-001` / `FE-SSRF-001-Q`. Body and query share this
 /// pattern so coverage stays in lockstep. Beyond the AWS/GCP/Azure/OCI IMDS
-/// address `169.254.169.254` it names the AWS ECS task-credential endpoint
-/// (`169.254.170.2`), the AWS IPv6 IMDS (`fd00:ec2::254`), and Alibaba Cloud's
-/// `100.100.100.200`. Alternative textual IP forms (decimal, hex, octal,
+/// address `169.254.169.254` it names the AWS ECS and EKS credential endpoints
+/// (`169.254.170.2`, `169.254.170.23`), Scaleway's `169.254.42.42`, and the
+/// hosts outside link-local that `config::is_cloud_metadata_host` lists.
+/// Alternative textual IP forms (decimal, hex, octal,
 /// `[::1]`) and `localhost` are claimed at paranoia level 2 by
 /// `FE-SSRF-003`.
-const SSRF_METADATA_OR_PRIVATE_IP: &str = r"(?i)(?:169\.254\.169\.254|169\.254\.170\.2\b|fd00:ec2::254|100\.100\.100\.200\b|metadata\.google\.internal|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})";
+const SSRF_METADATA_OR_PRIVATE_IP: &str = r"(?i)(?:169\.254\.169\.254|169\.254\.170\.23?\b|169\.254\.42\.42\b|fd00:ec2::254|fd00:ec2::23\b|fd20:ce::254\b|fd00:c1::a9fe:a9fe\b|fd00:42::42\b|fd00:a9fe:a9fe::1\b|100\.100\.100\.200\b|\b168\.63\.129\.16\b|metadata\.google\.internal|\bmetadata\.goog\b|127\.\d{1,3}\.\d{1,3}\.\d{1,3}|10\.\d{1,3}\.\d{1,3}\.\d{1,3}|192\.168\.\d{1,3}\.\d{1,3}|172\.(?:1[6-9]|2\d|3[01])\.\d{1,3}\.\d{1,3})";
 
 /// Dangerous schemes claimed by `FE-SSRF-002` / `FE-SSRF-002-Q`. Word-bounded
 /// so tokens like `profile://` are not substring matches.

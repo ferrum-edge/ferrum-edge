@@ -358,6 +358,7 @@ use super::utils::auth_attempt::AuthenticationAttempt;
 use super::utils::auth_flow;
 use super::utils::auth_flow::constant_time_eq;
 use super::utils::cert_hash::sha256_hex_lower;
+use super::utils::declared_encoding::{XmlDeclarationError, read_xml_declaration};
 use super::utils::http_client::PluginHttpClient;
 use super::utils::plugin_secret_env::resolve_plugin_secret_env;
 use super::utils::redis_rate_limiter::{
@@ -8922,79 +8923,25 @@ fn validate_xml_declaration_encoding(
     xml: &str,
     resolved: SoapXmlEncoding,
 ) -> Result<(), SoapBodyDecodeError> {
-    let trimmed = xml.trim_start_matches(['\u{feff}', ' ', '\t', '\r', '\n']);
-    let bytes = trimmed.as_bytes();
-    if !bytes.starts_with(b"<?xml") || !bytes.get(5).is_some_and(|byte| byte.is_ascii_whitespace())
-    {
-        return Ok(());
-    }
-    let Some(end) = trimmed.find("?>") else {
-        return Err(SoapBodyDecodeError::MalformedEncoding);
-    };
-    let decl = &trimmed[..end + 2];
-    let Some(label) = extract_xml_decl_encoding(decl)? else {
+    let declaration = read_xml_declaration(xml.as_bytes()).map_err(|error| match error {
+        XmlDeclarationError::Malformed => SoapBodyDecodeError::MalformedEncoding,
+        XmlDeclarationError::AmbiguousEncoding => SoapBodyDecodeError::ConflictingCharset,
+    })?;
+    let Some(label) = declaration.and_then(|declaration| declaration.encoding) else {
         return Ok(());
     };
-    if resolved.accepts_xml_decl_label(&label) {
+    if resolved.accepts_xml_decl_label(label) {
         Ok(())
-    } else if matches_utf8_label(&label)
-        || matches_utf16le_label(&label)
-        || matches_utf16be_label(&label)
-        || matches_utf16_unspecified_label(&label)
+    } else if matches_utf8_label(label)
+        || matches_utf16le_label(label)
+        || matches_utf16be_label(label)
+        || matches_utf16_unspecified_label(label)
     {
         Err(SoapBodyDecodeError::ConflictingCharset)
     } else {
         // Unknown declaration encodings (e.g. iso-8859-1) are unsupported.
         Err(SoapBodyDecodeError::UnsupportedCharset)
     }
-}
-
-fn extract_xml_decl_encoding(decl: &str) -> Result<Option<String>, SoapBodyDecodeError> {
-    let Some(mut rest) = decl.strip_prefix("<?xml") else {
-        return Err(SoapBodyDecodeError::MalformedEncoding);
-    };
-    rest = rest
-        .strip_suffix("?>")
-        .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-
-    let mut encoding = None;
-    while !rest.trim_start().is_empty() {
-        rest = rest.trim_start();
-        let name_len = rest
-            .bytes()
-            .take_while(|byte| {
-                byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b':' | b'-' | b'.')
-            })
-            .count();
-        if name_len == 0 {
-            return Err(SoapBodyDecodeError::MalformedEncoding);
-        }
-        let (name, after_name) = rest.split_at(name_len);
-        rest = after_name.trim_start();
-        rest = rest
-            .strip_prefix('=')
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?
-            .trim_start();
-        let quote = rest
-            .chars()
-            .next()
-            .filter(|quote| matches!(quote, '"' | '\''))
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        rest = &rest[quote.len_utf8()..];
-        let end = rest
-            .find(quote)
-            .ok_or(SoapBodyDecodeError::MalformedEncoding)?;
-        let value = &rest[..end];
-        rest = &rest[end + quote.len_utf8()..];
-
-        if name.eq_ignore_ascii_case("encoding") {
-            if encoding.is_some() || value.trim().is_empty() {
-                return Err(SoapBodyDecodeError::ConflictingCharset);
-            }
-            encoding = Some(value.trim().to_string());
-        }
-    }
-    Ok(encoding)
 }
 
 // Reached only via the lib target's `_test_support` shim (external unit tests).

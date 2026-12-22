@@ -55,13 +55,13 @@ use std::time::Instant;
 use tracing::{debug, warn};
 
 use super::utils::ai_providers::{
-    AiProvider, IntegerControl, detect_response_provider, extract_response_usage,
-    parse_ai_provider, parse_integer_control,
+    AiProvider, AiTokenUsage, IntegerControl, parse_ai_provider, parse_integer_control,
 };
 use super::utils::ai_usage_stream::{
-    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, is_aws_event_stream_content_type,
+    UsageAccumulator, UsageStreamExtractor, UsageStreamFormat, extract_collected_usage,
+    text_estimate_units,
 };
-use super::utils::body_transform::{is_event_stream_content_type, is_json_content_type};
+use super::utils::body_transform::is_json_content_type;
 use super::utils::content_encoding::{DecodeLimits, parse_content_codings};
 use super::utils::json_sniff;
 use super::utils::rate_limit::{
@@ -128,6 +128,10 @@ mod meta {
     /// Estimate this instance reserved before dispatch. Absent when the
     /// estimate was 0 (no pre-reservation was taken).
     pub const RESERVED_TOKENS: &str = "ai_ratelimit_reserved_tokens";
+    /// The part of that estimate that stands for the prompt; the rest is the
+    /// requested output cap. Stands in for a prompt count the provider did not
+    /// report when the output has to be estimated from what was delivered.
+    pub const RESERVED_PROMPT_TOKENS: &str = "ai_ratelimit_reserved_prompt_tokens";
     /// Local-window reservation id, so reconciliation releases the exact entry
     /// this instance created under concurrent, out-of-order completions.
     pub const RESERVATION_ID: &str = "ai_ratelimit_reservation_id";
@@ -271,6 +275,7 @@ static INSTANCE_ID_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// load-bearing.
 struct InstanceKeys {
     reserved_tokens: String,
+    reserved_prompt_tokens: String,
     reservation_id: String,
     reserved_window_index: String,
     actual_tokens: String,
@@ -297,6 +302,7 @@ impl InstanceKeys {
         let scoped = |base: &str| format!("{base}#{instance_id}");
         Self {
             reserved_tokens: scoped(meta::RESERVED_TOKENS),
+            reserved_prompt_tokens: scoped(meta::RESERVED_PROMPT_TOKENS),
             reservation_id: scoped(meta::RESERVATION_ID),
             reserved_window_index: scoped(meta::RESERVED_WINDOW_INDEX),
             actual_tokens: scoped(meta::ACTUAL_TOKENS),
@@ -581,7 +587,7 @@ impl AiRateLimiter {
                 Some(parsed) => Some(parsed),
                 None => {
                     return Err(format!(
-                        "ai_rate_limiter: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, or `tgi`)",
+                        "ai_rate_limiter: unknown `provider` value {:?} (expected `auto`, `openai`, `anthropic`, `google`, `cohere`, `mistral`, `bedrock`, `tgi`, or `ollama`)",
                         provider
                     ));
                 }
@@ -1330,6 +1336,23 @@ impl AiRateLimiter {
         self.store_metadata(ctx, outcome);
     }
 
+    /// Record which part of an admitted estimate stands for the prompt.
+    fn record_prompt_estimate(&self, ctx: &mut RequestContext, prompt_estimate: u64) {
+        if prompt_estimate > 0 {
+            ctx.metadata.insert(
+                self.keys.reserved_prompt_tokens.clone(),
+                prompt_estimate.to_string(),
+            );
+        }
+    }
+
+    fn reserved_prompt_tokens(&self, ctx: &RequestContext) -> u64 {
+        ctx.metadata
+            .get(&self.keys.reserved_prompt_tokens)
+            .and_then(|value| value.parse::<u64>().ok())
+            .unwrap_or(0)
+    }
+
     async fn adjust_usage(
         &self,
         key: String,
@@ -1603,8 +1626,10 @@ impl AiRateLimiter {
         if !json_looks_like_ai_request(json, self.cohere_native_request(ctx)) {
             return RequestClass::NonAi;
         }
+        let estimate = self.estimate_request_tokens_from_json(json);
         RequestClass::Ai {
-            estimate: self.estimate_request_tokens_from_json(json),
+            estimate,
+            prompt_estimate: self.prompt_estimate(json, estimate),
             budget_model: self.matched_budget_model(json),
         }
     }
@@ -1641,6 +1666,15 @@ impl AiRateLimiter {
             "prompt_tokens" => prompt_tokens,
             "completion_tokens" => completion_tokens,
             _ => prompt_tokens.saturating_add(completion_tokens),
+        }
+    }
+
+    /// The part of `estimate` that stands for the prompt in this `count_mode`.
+    fn prompt_estimate(&self, json: &Value, estimate: u64) -> u64 {
+        match self.count_mode.as_str() {
+            "prompt_tokens" => estimate,
+            "completion_tokens" => 0,
+            _ => estimate.saturating_sub(requested_completion_tokens(json)),
         }
     }
 
@@ -1707,6 +1741,7 @@ impl AiRateLimiter {
             RequestClass::Ai {
                 budget_model,
                 estimate,
+                ..
             } => (Some(budget_model), estimate),
             RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                 return self.reject_unknown_model(has_non_identity_content_encoding(headers));
@@ -1806,16 +1841,17 @@ impl AiRateLimiter {
             return self.reattribute_final_model(ctx, content_type, body).await;
         }
 
-        let (estimate, budget_model, uninspectable) =
+        let (estimate, prompt_estimate, budget_model, uninspectable) =
             match self.classify_body_bytes(ctx, body, content_type) {
                 RequestClass::Ai {
                     estimate,
+                    prompt_estimate,
                     budget_model,
-                } => (estimate, budget_model, false),
+                } => (estimate, prompt_estimate, budget_model, false),
                 RequestClass::Uninspectable if !self.model_limits.is_empty() => {
                     return self.reject_unknown_model(false);
                 }
-                RequestClass::Uninspectable => (0, None, true),
+                RequestClass::Uninspectable => (0, 0, None, true),
                 RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
             };
         if let Some(model) = budget_model {
@@ -1834,6 +1870,7 @@ impl AiRateLimiter {
                 .insert(self.keys.compressed_ai_request.clone(), "true".to_string());
         }
         self.record_admission(ctx, &outcome, estimate);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -1858,11 +1895,13 @@ impl AiRateLimiter {
         content_type: Option<&str>,
         body: &[u8],
     ) -> PluginResult {
-        let (estimate, final_model) = match self.classify_body_bytes(ctx, body, content_type) {
+        let class = self.classify_body_bytes(ctx, body, content_type);
+        let (estimate, prompt_estimate, final_model) = match class {
             RequestClass::Ai {
                 estimate,
+                prompt_estimate,
                 budget_model,
-            } => (estimate, budget_model),
+            } => (estimate, prompt_estimate, budget_model),
             RequestClass::Uninspectable => return self.reject_unknown_model(false),
             RequestClass::Deferred | RequestClass::NonAi => return PluginResult::Continue,
         };
@@ -1887,6 +1926,7 @@ impl AiRateLimiter {
                 .await;
         }
         ctx.metadata.remove(&self.keys.reserved_tokens);
+        ctx.metadata.remove(&self.keys.reserved_prompt_tokens);
         ctx.metadata.remove(&self.keys.reservation_id);
         ctx.metadata.remove(&self.keys.reserved_window_index);
         // The telemetry staged by `before_proxy` describes the abandoned
@@ -1912,6 +1952,7 @@ impl AiRateLimiter {
             Err(rejection) => return mark_limiter_refusal(ctx, rejection),
         };
         self.record_admission(ctx, &outcome, estimate);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -2226,60 +2267,105 @@ impl AiRateLimiter {
         }
     }
 
-    fn extract_token_count(&self, ctx: &RequestContext, body: &[u8]) -> Option<u64> {
-        let json: Value = serde_json::from_slice(body).ok()?;
-        let provider = match self.configured_provider {
-            Some(provider) => Some(provider),
-            None => detect_response_provider(&json),
-        };
-        if let Some(provider) = provider {
-            let usage = extract_response_usage(&json, provider);
-            let tokens = self.reconciliation_tokens(
-                ctx,
-                usage.total_for_mode(&self.count_mode),
-                usage.is_complete_for_mode(&self.count_mode),
-            );
-            if tokens.is_some() {
-                return tokens;
+    /// Usage of a collected response body.
+    ///
+    /// A body in a stream framing goes through the SAME extractor the streaming
+    /// inspector runs, so a provider event is interpreted identically whether
+    /// the response was streamed past the gateway or collected first. An event
+    /// stream only gets here when another plugin pinned it onto the buffered
+    /// path. A JSON body is one document or one array of stream frames, and one
+    /// that is neither is read as newline-delimited records.
+    fn collected_usage(
+        &self,
+        stream_format: Option<UsageStreamFormat>,
+        body: &[u8],
+    ) -> UsageAccumulator {
+        if let Some(format) = stream_format {
+            return extract_collected_usage(format, body, self.configured_provider);
+        }
+        let mut usage = UsageAccumulator::default();
+        match serde_json::from_slice::<Value>(body) {
+            Ok(Value::Array(items)) => {
+                usage.apply_json_array(&items, self.configured_provider);
+            }
+            Ok(document) => {
+                usage.apply_document(&document, self.configured_provider);
+                if !usage.observed()
+                    && matches!(self.configured_provider, None | Some(AiProvider::Cohere))
+                    && let Some(input_tokens) = cohere_embed_billed_input_tokens(&document)
+                {
+                    // An embedding generates no output, so its billed input is
+                    // the complete count in every mode.
+                    usage.record(&AiTokenUsage {
+                        prompt_tokens: Some(input_tokens),
+                        completion_tokens: Some(0),
+                        total_tokens: Some(input_tokens),
+                        provider: Some(AiProvider::Cohere),
+                        ..AiTokenUsage::default()
+                    });
+                }
+            }
+            Err(_) => {
+                return extract_collected_usage(
+                    UsageStreamFormat::JsonRecords,
+                    body,
+                    self.configured_provider,
+                );
             }
         }
-        if matches!(self.configured_provider, None | Some(AiProvider::Cohere))
-            && let Some(input_tokens) = cohere_embed_billed_input_tokens(&json)
-        {
-            // An embedding generates no output, so its billed input is the
-            // complete count in every mode.
-            let tokens = match self.count_mode.as_str() {
-                "completion_tokens" => 0,
-                _ => input_tokens,
-            };
-            return self.reconciliation_tokens(ctx, Some(tokens), true);
-        }
-        None
+        usage
     }
 
-    /// Buffered-SSE usage extraction.
-    ///
-    /// Runs the SAME [`UsageStreamExtractor`] the streaming inspector uses, so
-    /// a provider event is interpreted identically whether the response was
-    /// streamed past the gateway or collected first. Sharing the extractor —
-    /// rather than repeating a per-line loop here — is what keeps the two
-    /// halves from disagreeing about event assembly: an SSE event may carry
-    /// several `data:` fields whose values the standard joins with newlines
-    /// before dispatch, and parsing each field on its own silently discarded a
-    /// legal usage document split across two of them
-    /// (`GHSA-pqjf-4jcj-34rp`). Only reachable when some other plugin pinned an
-    /// event stream onto the buffered path; this limiter no longer does
-    /// (GHSA-q2r2-6r7h-f69x).
-    fn extract_token_count_from_sse(&self, ctx: &RequestContext, body: &[u8]) -> Option<u64> {
-        let mut extractor =
-            UsageStreamExtractor::new(UsageStreamFormat::Sse, self.configured_provider);
-        extractor.push(body);
-        extractor.finish();
+    /// The charge the provider's own counters support, before any estimate.
+    fn reported_tokens(&self, ctx: &RequestContext, usage: &UsageAccumulator) -> Option<u64> {
         self.reconciliation_tokens(
             ctx,
-            extractor.usage().total_for_mode(&self.count_mode),
-            extractor.usage().is_complete_for_mode(&self.count_mode),
+            usage.total_for_mode(&self.count_mode),
+            usage.is_complete_for_mode(&self.count_mode),
         )
+    }
+
+    /// Raise a charge to cover output the provider delivered but no usage
+    /// report counted: a stream the client left before its terminal event, or a
+    /// response that carries usage only on request.
+    ///
+    /// The reservation alone does not cover it: it holds an output share only
+    /// when the request set an output cap, so in `completion_tokens` mode it can
+    /// be nothing at all. `None` still means "apply `on_unmetered_response`",
+    /// which keeps a reservation that already covers the delivered output.
+    /// `warn` charges reported usage only.
+    fn cover_unreported_output(
+        &self,
+        ctx: &mut RequestContext,
+        charge: Option<u64>,
+        usage: &UsageAccumulator,
+        detail: &str,
+    ) -> Option<u64> {
+        if self.on_unmetered_response == OnUnmeteredResponse::Warn || !self.request_was_ai_call(ctx)
+        {
+            return charge;
+        }
+        let already_charged = charge.unwrap_or_else(|| self.reserved_tokens(ctx));
+        let Some(estimate) = usage
+            .estimate_for_mode(&self.count_mode, self.reserved_prompt_tokens(ctx))
+            .filter(|estimate| *estimate > already_charged)
+        else {
+            return charge;
+        };
+        ctx.metadata.insert(
+            self.keys.unmetered_action.clone(),
+            self.on_unmetered_response.as_str().to_string(),
+        );
+        warn_sampled!(
+            limiter_instance = self.instance_id,
+            provider = %self.provider,
+            count_mode = %self.count_mode,
+            reserved_tokens = self.reserved_tokens(ctx),
+            estimated_tokens = estimate,
+            detail = %detail,
+            "ai_rate_limiter: response delivered output its token usage does not cover; charging an estimate of the delivered output"
+        );
+        Some(estimate)
     }
 
     /// Whether the buffered `on_unmetered_response` path would answer a
@@ -2663,10 +2749,12 @@ fn budget_overrides_fingerprint(overrides: &HashMap<String, u64>) -> String {
 
 /// How one instance classified a request for its token budget.
 enum RequestClass {
-    /// A parsed LLM request: its pre-dispatch estimate and, when a
-    /// `model_limits` entry names its model, the model whose budget it charges.
+    /// A parsed LLM request: its pre-dispatch estimate, the part of it that
+    /// stands for the prompt, and, when a `model_limits` entry names its model,
+    /// the model whose budget it charges.
     Ai {
         estimate: u64,
+        prompt_estimate: u64,
         budget_model: Option<String>,
     },
     /// A request that may be an AI call but cannot be inspected (still
@@ -2715,31 +2803,17 @@ fn is_framed_grpc_content_type(content_type: &str) -> bool {
         || crate::plugins::grpc_web::is_grpc_web_content_type(content_type)
 }
 
-fn estimate_prompt_tokens(json: &Value) -> u64 {
-    prompt_character_count(json).div_ceil(4)
+/// Whether a response of this media type is one JSON document, whose usage can
+/// only be read from the collected body. A JSON record stream is not, although
+/// `application/stream+json` carries the `+json` suffix.
+fn is_usage_document_content_type(content_type: &str) -> bool {
+    is_json_content_type(content_type)
+        && !is_framed_grpc_content_type(content_type)
+        && UsageStreamFormat::from_content_type(content_type).is_none()
 }
 
-/// Estimate units (quarter tokens) for one billed string.
-///
-/// `chars / 4` is only conservative for ASCII prose. Current BPE tokenizers
-/// spend roughly one token per CJK, kana, Hangul, Indic, or emoji scalar and
-/// one per two Cyrillic/Greek/Arabic/Hebrew scalars, so a `chars / 4` estimate
-/// under-reserved those prompts three- to eight-fold
-/// (`ai_rate_limiter-MUSE-6`). Weighting each scalar by its UTF-8 width — one
-/// unit for ASCII, two for a two-byte scalar, a full token (four units) for a
-/// three- or four-byte scalar — keeps ASCII exactly as before and errs high,
-/// never low, for everything else.
-fn text_estimate_units(text: &str) -> u64 {
-    if text.is_ascii() {
-        return text.len() as u64;
-    }
-    text.chars().fold(0_u64, |units, scalar| {
-        units.saturating_add(match scalar.len_utf8() {
-            1 => 1,
-            2 => 2,
-            _ => 4,
-        })
-    })
+fn estimate_prompt_tokens(json: &Value) -> u64 {
+    prompt_character_count(json).div_ceil(4)
 }
 
 /// Recognized image / audio / file content parts in the request, the same
@@ -3457,8 +3531,9 @@ impl Plugin for AiRateLimiter {
     ///
     /// Everything else is released to the streaming path and resolved without a
     /// buffer:
-    ///   * event streams (SSE) and AWS Bedrock event-stream framing are metered
-    ///     incrementally by [`Self::response_stream_inspector`];
+    ///   * event streams (SSE), AWS Bedrock event-stream framing, and JSON record
+    ///     streams are metered incrementally by
+    ///     [`Self::response_stream_inspector`];
     ///   * a non-2xx response only needs its reservation released, which is a
     ///     status-only decision `after_proxy` already made;
     ///   * framed gRPC-Web and other non-JSON media carry no usage document this
@@ -3479,9 +3554,7 @@ impl Plugin for AiRateLimiter {
         if !(200..300).contains(&response_status) {
             return false;
         }
-        content_type.is_some_and(|content_type| {
-            is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
-        })
+        content_type.is_some_and(is_usage_document_content_type)
     }
 
     /// A retry-eligible response may still be released to the streaming path.
@@ -3535,8 +3608,7 @@ impl Plugin for AiRateLimiter {
         response_headers
             .get("content-type")
             .is_some_and(|content_type| {
-                is_event_stream_content_type(content_type)
-                    || is_aws_event_stream_content_type(content_type)
+                UsageStreamFormat::from_content_type(content_type).is_some()
             })
     }
 
@@ -3718,9 +3790,13 @@ impl Plugin for AiRateLimiter {
             );
             return PluginResult::Continue;
         }
-        let reserved_tokens = match &class {
-            RequestClass::Ai { estimate, .. } => *estimate,
-            _ => 0,
+        let (reserved_tokens, prompt_estimate) = match &class {
+            RequestClass::Ai {
+                estimate,
+                prompt_estimate,
+                ..
+            } => (*estimate, *prompt_estimate),
+            _ => (0, 0),
         };
         let key = self.budget_key(ctx);
         let limit = self.effective_limit(ctx);
@@ -3760,6 +3836,7 @@ impl Plugin for AiRateLimiter {
         }
 
         self.record_admission(ctx, &outcome, reserved_tokens);
+        self.record_prompt_estimate(ctx, prompt_estimate);
         PluginResult::Continue
     }
 
@@ -3912,9 +3989,9 @@ impl Plugin for AiRateLimiter {
         // headers are committed. Streams backed by a non-zero reservation keep
         // their incremental, bounded accounting path.
         let response_content_type = response_headers.get("content-type").map(String::as_str);
-        let response_will_stream = !response_content_type.is_some_and(|content_type| {
-            is_json_content_type(content_type) && !is_framed_grpc_content_type(content_type)
-        });
+        let response_will_stream =
+            !response_content_type.is_some_and(is_usage_document_content_type);
+        let stream_format = response_content_type.and_then(UsageStreamFormat::from_content_type);
         // Last hook that sees the response header map before a streamed body
         // commits. The stream-inspector factory is handed only the content
         // TYPE, and the incremental parsers understand SSE / AWS event-stream
@@ -3926,12 +4003,23 @@ impl Plugin for AiRateLimiter {
             ctx.metadata
                 .insert(self.keys.encoded_stream.clone(), "true".to_string());
         }
+        // `charge_estimate` needs something to charge. A usage-less stream is
+        // normally charged for the output it delivered, but a model stream that
+        // is content-coded, or that starts while every accounting slot is taken,
+        // is never read, so without a reservation it would cost nothing.
+        let stream_cannot_be_charged = self.unmetered_policy_would_reject(ctx)
+            || (self.on_unmetered_response == OnUnmeteredResponse::ChargeEstimate
+                && stream_format.is_some()
+                && (ctx
+                    .metadata
+                    .contains_key(crate::proxy::ORIGIN_ENCODED_RESPONSE_METADATA_KEY)
+                    || StreamAccountingPermit::exhausted()));
         if !in_rejection_context
             && (200..300).contains(&response_status)
             && response_will_stream
             && self.request_was_ai_call(ctx)
             && self.reserved_tokens(ctx) == 0
-            && self.unmetered_policy_would_reject(ctx)
+            && stream_cannot_be_charged
         {
             ctx.metadata.insert(
                 self.keys.unmetered_action.clone(),
@@ -4012,11 +4100,12 @@ impl Plugin for AiRateLimiter {
     /// (GHSA-rxj9-f483-g53f): Gemini SSE `usageMetadata`, AWS Bedrock
     /// `application/vnd.amazon.eventstream` framing, and TGI
     /// `details.generated_tokens`, alongside the existing OpenAI, Anthropic, and
-    /// Cohere signals.
+    /// Cohere signals. [`UsageStreamFormat::from_content_type`] lists the
+    /// framings.
     ///
     /// Bytes are forwarded unchanged and never held, so SSE delivery latency is
     /// unaffected. Retention per stream is one bounded parser carry plus a
-    /// four-scalar accumulator, and the process-wide inspector count is capped
+    /// small fixed-size accumulator, and the process-wide inspector count is capped
     /// by [`MAX_CONCURRENT_STREAM_ACCOUNTING`]; over that cap no inspector is
     /// attached and the response resolves through `on_unmetered_response`,
     /// which is fail-closed by default.
@@ -4045,14 +4134,7 @@ impl Plugin for AiRateLimiter {
         if is_framed_grpc_content_type(content_type) {
             return None;
         }
-        let format = if is_event_stream_content_type(content_type) {
-            UsageStreamFormat::Sse
-        } else if is_aws_event_stream_content_type(content_type) {
-            UsageStreamFormat::AwsEventStream
-        } else {
-            return None;
-        };
-
+        let format = UsageStreamFormat::from_content_type(content_type)?;
         let handoff = ctx.response_stream_handoff()?;
         let Some(permit) = StreamAccountingPermit::acquire() else {
             // Aggregate accounting state is saturated. Forward the stream
@@ -4115,19 +4197,20 @@ impl Plugin for AiRateLimiter {
                     Err(poisoned) => poisoned.into_inner().clone(),
                 };
                 if usage.observed() {
+                    let detail = "stream_usage";
+                    let reported = self.reported_tokens(ctx, &usage);
                     (
-                        self.reconciliation_tokens(
-                            ctx,
-                            usage.total_for_mode(&self.count_mode),
-                            usage.is_complete_for_mode(&self.count_mode),
-                        ),
-                        "stream_usage",
+                        self.cover_unreported_output(ctx, reported, &usage, detail),
+                        detail,
                     )
                 } else {
-                    (
-                        self.read_tokens_from_metadata(&ctx.metadata),
-                        "stream_without_usage",
-                    )
+                    let detail = "stream_without_usage";
+                    // Usage a co-located plugin published is the provider's own
+                    // count, so it needs no estimate beside it.
+                    let tokens = self
+                        .read_tokens_from_metadata(&ctx.metadata)
+                        .or_else(|| self.cover_unreported_output(ctx, None, &usage, detail));
+                    (tokens, detail)
                 }
             }
             // No inspector ran: a non-meterable streamed representation, or the
@@ -4242,7 +4325,8 @@ impl Plugin for AiRateLimiter {
 
         let metadata_tokens = self.read_tokens_from_metadata(&ctx.metadata);
         let mut unmetered_detail = "metadata_without_usage";
-        let tokens = metadata_tokens.or_else(|| {
+        let mut collected_usage = None;
+        let mut tokens = metadata_tokens.or_else(|| {
             if body.is_empty() {
                 unmetered_detail = "empty_body";
                 return None;
@@ -4261,13 +4345,12 @@ impl Plugin for AiRateLimiter {
                 return None;
             }
 
-            let is_sse = is_event_stream_content_type(content_type);
-            // A Bedrock event stream normally reaches the incremental
-            // inspector; it can still land here when an unrelated plugin pins
-            // the response onto the buffered path. Decode it with the same
-            // bounded framing parser so both paths charge identically.
-            let is_aws_event_stream = is_aws_event_stream_content_type(content_type);
-            if !is_sse && !is_aws_event_stream && !is_json_content_type(content_type) {
+            // A model stream normally reaches the incremental inspector; it can
+            // still land here when an unrelated plugin pins the response onto
+            // the buffered path. Decode it with the same bounded framing parser
+            // so both paths charge identically.
+            let stream_format = UsageStreamFormat::from_content_type(content_type);
+            if stream_format.is_none() && !is_json_content_type(content_type) {
                 unmetered_detail = "unsupported_content_type";
                 return None;
             }
@@ -4289,31 +4372,24 @@ impl Plugin for AiRateLimiter {
                     return None;
                 }
             };
-            let inspected: &[u8] = &decoded;
-
-            if is_sse {
-                unmetered_detail = "sse_without_usage";
-                return self.extract_token_count_from_sse(ctx, inspected);
-            }
-
-            if is_aws_event_stream {
-                unmetered_detail = "event_stream_without_usage";
-                let mut extractor = UsageStreamExtractor::new(
-                    UsageStreamFormat::AwsEventStream,
-                    self.configured_provider,
-                );
-                extractor.push(inspected);
-                extractor.finish();
-                return self.reconciliation_tokens(
-                    ctx,
-                    extractor.usage().total_for_mode(&self.count_mode),
-                    extractor.usage().is_complete_for_mode(&self.count_mode),
-                );
-            }
-
-            unmetered_detail = "json_without_usage";
-            self.extract_token_count(ctx, inspected)
+            unmetered_detail = match stream_format {
+                Some(UsageStreamFormat::Sse) => "sse_without_usage",
+                Some(UsageStreamFormat::AwsEventStream) => "event_stream_without_usage",
+                Some(UsageStreamFormat::JsonRecords) => "json_records_without_usage",
+                None => "json_without_usage",
+            };
+            let usage = self.collected_usage(stream_format, &decoded);
+            let reported = self.reported_tokens(ctx, &usage);
+            collected_usage = Some(usage);
+            reported
         });
+        // A response that reported no usage at all can still be refused here,
+        // so an estimate must not stand in for the refusal the policy asks for.
+        if let Some(usage) = &collected_usage
+            && (tokens.is_some() || !self.unmetered_policy_would_reject(ctx))
+        {
+            tokens = self.cover_unreported_output(ctx, tokens, usage, unmetered_detail);
+        }
 
         let result = self
             .reconcile_usage(ctx, response_status, tokens, unmetered_detail)
@@ -4362,10 +4438,14 @@ impl StreamAccountingPermit {
         }
     }
 
-    /// Live inspector count. Test/diagnostic accessor.
-    #[allow(dead_code)] // used only by tests/
+    /// Live inspector count.
     fn active() -> usize {
         ACTIVE_STREAM_ACCOUNTING.load(Ordering::Relaxed)
+    }
+
+    /// Whether a stream starting now would get no slot.
+    fn exhausted() -> bool {
+        Self::active() >= MAX_CONCURRENT_STREAM_ACCOUNTING
     }
 }
 

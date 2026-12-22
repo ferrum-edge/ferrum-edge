@@ -1495,7 +1495,11 @@ impl Plugin for RateLimiting {
                 return verdict;
             }
         }
-        remove_rate_limit_identity_header(headers);
+        // The backend must not read a client copy in any spelling.
+        crate::proxy::headers::remove_backend_equivalent_request_headers(
+            headers,
+            RATE_LIMIT_IDENTITY_HEADER,
+        );
         if !self.expose_headers {
             return PluginResult::Continue;
         }

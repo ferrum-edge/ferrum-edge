@@ -965,29 +965,21 @@ impl Dtls {
             unreachable!()
         };
         let (hybrid, config, certificate, now) = cp.into_parts();
-        match version {
+        // Stored before anything can fail, so that an error never leaves this
+        // instance without an inner state.
+        self.inner = Some(match version {
+            // Client12 starts in AwaitHelloVerifyRequest and processes the cookie.
             auto::DetectedVersion::Dtls12 => {
-                let mut client12 = Client12::new_from_hybrid(hybrid, config, certificate, now)?;
-                // Feed the HVR to Client12 — it enters
-                // AwaitHelloVerifyRequest and processes the cookie.
-                if let Err(e) = client12.handle_packet(packet) {
-                    self.inner = Some(Inner::Client12(client12));
-                    return Err(e);
-                }
-                self.inner = Some(Inner::Client12(client12));
-                Ok(())
+                Inner::Client12(Client12::new_from_hybrid(hybrid, config, certificate, now))
             }
             auto::DetectedVersion::Dtls13 => {
-                let mut client13 = Client13::new_from_hybrid(hybrid, config, certificate, now)?;
-                if let Err(e) = client13.handle_packet(packet) {
-                    self.inner = Some(Inner::Client13(client13));
-                    return Err(e);
-                }
-                self.inner = Some(Inner::Client13(client13));
-                Ok(())
+                Inner::Client13(Client13::new_from_hybrid(hybrid, config, certificate, now))
             }
             auto::DetectedVersion::Unknown => unreachable!(),
-        }
+        });
+
+        self.handle_timeout(now)?;
+        self.handle_packet(packet)
     }
 
     /// Fall back from DTLS 1.3 auto-sense to a DTLS 1.2 server, replaying
@@ -1010,14 +1002,16 @@ impl Dtls {
         let use_psk =
             config.psk().is_some() && buffered.iter().any(|p| client_hello_wants_psk(p, &config));
 
-        let mut server12 = if use_psk {
+        let server12 = if use_psk {
             Server12::new_psk(config, now)
         } else {
             Server12::new(config, cert, now)
         };
-        server12.handle_timeout(now)?;
 
+        // Stored before anything can fail, so that an error never leaves this
+        // instance without an inner state.
         self.inner = Some(Inner::Server12(server12));
+        self.handle_timeout(now)?;
 
         for p in &buffered {
             self.handle_packet(p)?;

@@ -1900,12 +1900,14 @@ vs_certless_rejected() {
   code="${out#*$'\t'}"
   code="${code%%$'\t'*}"
   # Accepted TLS-layer refusals: 35 (handshake failure), 56 (receive failure:
-  # the TLS 1.3 certificate_required alert or a reset on the first read), 52
-  # (the server closed the TLS session without an HTTP reply) and 16 (the
-  # alert surfaced through the HTTP/2 layer). Connect failures (7) and
-  # timeouts (28) do not count: they would not prove the listener refused a
+  # the TLS 1.3 certificate_required alert or a reset on the first read), 55
+  # (send failure: with TLS 1.3 the client finishes its handshake before the
+  # server checks the certificate, so the reset can arrive while curl writes
+  # the request), 52 (the server closed the TLS session without an HTTP reply)
+  # and 16 (the alert surfaced through the HTTP/2 layer). Connect failures (7)
+  # and timeouts (28) do not count: they would not prove the listener refused a
   # certificate-less peer.
-  [[ "$code" == "000" && ( "$rc" == "16" || "$rc" == "35" || "$rc" == "52" || "$rc" == "56" ) ]]
+  [[ "$code" == "000" && ( "$rc" == "16" || "$rc" == "35" || "$rc" == "52" || "$rc" == "55" || "$rc" == "56" ) ]]
 }
 
 # Retry a captured vs-client request (optional extra header) until curl
