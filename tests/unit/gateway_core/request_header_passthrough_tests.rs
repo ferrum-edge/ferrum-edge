@@ -233,6 +233,14 @@ fn blocks_the_eager_path_reshapes_stay_materialized() {
             block(&[("x-ferrum-hops", b"1"), ("x_Ferrum_Hops", b"0")]),
         ),
         (
+            "underscore early-data spelling next to the canonical one",
+            block(&[("early-data", b"1"), ("early_data", b"0")]),
+        ),
+        (
+            "underscore early-data spelling alone",
+            block(&[("early_data", b"1")]),
+        ),
+        (
             "duplicate grpc-timeout lines stay materialized",
             block(&[
                 ("content-type", b"application/grpc"),
@@ -379,6 +387,80 @@ fn overlay_strips_credentials_and_injects_gateway_assertions_identically() {
     assert_eq!(
         probe.view_map.get("x-geo-country").map(String::as_str),
         Some("US")
+    );
+}
+
+/// `hide_credentials` hides the credential header in every spelling a backend
+/// reads as it, on the lane exactly as on the materialized path.
+#[test]
+fn overlay_strips_backend_equivalent_credential_spellings_identically() {
+    let raw = block(&[
+        ("host", b"api.example.com"),
+        ("x-api-key", b"super-secret-key"),
+        ("x_api_key", b"copy"),
+        ("x-api_key", b"copy"),
+        ("x_api_keys", b"kept"),
+    ]);
+    let overlay = request_header_passthrough_overlay_probe_for_test(
+        raw.clone(),
+        None,
+        Some(1),
+        &["x-api-key"],
+        Some("alice"),
+        None,
+        None,
+        None,
+        &["x_api_key", "x-api_key", "X_Api_Key", "x_api_keys"],
+    )
+    .expect("credential aliases do not decline the lane");
+    assert_equivalent(&overlay);
+    let mut names: Vec<&str> = overlay.view_map.keys().map(String::as_str).collect();
+    names.sort_unstable();
+    assert_eq!(
+        names,
+        vec!["host", "x-consumer-username", "x-ferrum-hops", "x_api_keys"]
+    );
+
+    let trusted_proxies = ferrum_edge::proxy::client_ip::TrustedProxies::none();
+    let (eager, passthrough) = direct_grpc_passthrough_headers_parity_for_test(
+        raw,
+        None,
+        Some(1),
+        &["x-api-key"],
+        Some("alice"),
+        None,
+        None,
+        None,
+        "127.0.0.1",
+        "127.0.0.1",
+        &trusted_proxies,
+        false,
+        false,
+    )
+    .expect("credential aliases do not decline the native gRPC lane");
+    assert_eq!(passthrough, eager);
+    assert!(
+        passthrough
+            .iter()
+            .all(|(name, _)| !matches!(name.as_str(), "x-api-key" | "x_api_key" | "x-api_key")),
+        "{passthrough:?}"
+    );
+}
+
+/// The single canonical `Early-Data` a 0-RTT-terminating upstream sends does
+/// not cost a request the lane.
+#[test]
+fn lone_canonical_early_data_keeps_the_lane() {
+    let probe = probe(
+        block(&[("host", b"api.example.com"), ("early-data", b"1")]),
+        None,
+        Some(1),
+    )
+    .expect("a lone early-data field is eligible");
+    assert_equivalent(&probe);
+    assert_eq!(
+        probe.view_map.get("early-data").map(String::as_str),
+        Some("1")
     );
 }
 
