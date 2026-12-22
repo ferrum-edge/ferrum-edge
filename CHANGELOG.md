@@ -1742,6 +1742,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   default configuration. Each new mTLS connection is a full handshake.
   Listeners without client certificates keep resuming. See the
   [upgrade guide](docs/upgrade_guide.md#mtls-listeners-do-a-full-handshake-on-every-connection).
+- **Trust-domain aliases apply only between equivalent trust domains.**
+  `FERRUM_MESH_TRUST_DOMAIN_ALIASES` was compared with the trust domain of the
+  identity in HBONE baggage only, so the aliases also applied to peers from
+  federated trust domains that are not listed. The aliases and the data plane's
+  own trust domain now form one set, and an assertor may assert an identity of
+  another trust domain only when both are in it. `mesh_authz` and
+  `workload_metrics` take the local trust domain from the new
+  `local_trust_domain` key, which mesh injection sets. See the
+  [upgrade guide](docs/upgrade_guide.md).
+
 - Kubernetes mesh: a VirtualService `http[]` route that names a
   DestinationRule subset (`route[].destination.subset`) is now reported in
   `status.ferrum.translation.deferred_fields` and logged at translation.

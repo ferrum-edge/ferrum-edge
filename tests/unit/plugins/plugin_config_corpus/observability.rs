@@ -211,7 +211,8 @@ pub(super) fn contract(name: &str) -> Option<PluginConfigContract> {
                     "ztunnel",
                     {"assertor": "waypoint", "scope": "same_namespace"}
                 ],
-                "trust_domain_aliases": ["cluster.local"],
+                "local_trust_domain": "cluster.local",
+                "trust_domain_aliases": ["old.cluster.local"],
                 "sampling_percentage": 10.0,
                 "custom_tags": {"team": "payments"},
                 "custom_header_tags": {"region": "x-region"},
@@ -285,7 +286,8 @@ pub(super) fn contract(name: &str) -> Option<PluginConfigContract> {
                         "waypoint",
                         {"assertor": "ztunnel", "scope": "same_namespace"}
                     ],
-                    "trust_domain_aliases": ["cluster.local"]
+                    "local_trust_domain": "cluster.local",
+                    "trust_domain_aliases": ["old.cluster.local"]
                 }]
             }),
         ])

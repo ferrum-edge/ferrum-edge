@@ -20,6 +20,7 @@ pub(super) fn contract(name: &str) -> Option<PluginConfigContract> {
             json!({
                 "namespace": "default",
                 "labels": {"app": "api"},
+                "local_trust_domain": "cluster.local",
                 "trust_domain_aliases": ["old.example.com"],
                 "trusted_hbone_assertors": [{
                     "assertor": "spiffe://cluster.local/ns/istio-system/sa/ztunnel",
