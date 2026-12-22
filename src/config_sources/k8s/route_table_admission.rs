@@ -25,13 +25,13 @@
 //! `Accepted=False` on a Gateway API route. A newer object never displaces an
 //! older one's routes.
 //!
-//! Several Gateway API routes can merge into one proxy, which carries the id of
-//! only one of them. It is judged for every route it serves, at the place of
-//! the oldest one, so a proxy that has to go takes all of its routes with it in
-//! one pass instead of passing to the next route in each one. A proxy that is
-//! invalid in itself is different: its fields come from one route, so only that
-//! route is refused, together with the merged routes whose own proxy would have
-//! been invalid too.
+//! Several Gateway API routes can merge into one proxy, which carries the id and
+//! the fields of only one of them. Where such a proxy is invalid in itself, that
+//! route is refused together with the merged routes whose own proxy would have
+//! been invalid too, instead of one of them in each pass. A conflict never gets
+//! here with a merged proxy: one that overlaps another proxy on a host and path
+//! is withdrawn before
+//! ([`super::gateway_api::refuse_overlapping_route_table_proxies`]).
 //!
 //! Performance: every namespace is normalized and validated once up front.
 //! Healthy namespaces finish in that single pass. Failing namespaces compute
@@ -183,14 +183,13 @@ pub(super) fn dot_ancestors(host: &str) -> impl Iterator<Item = &str> {
 type MergedRoutes =
     HashMap<NamespacedResourceId, HashMap<K8sResourceKey, DispatchProxyContribution>>;
 
-/// One route-owning object and the indices of the normalized proxies that
-/// serve it in each failing namespace.
+/// One route-owning object and the indices of the normalized proxies it
+/// materialized in each failing namespace, with the invalid ones it merged into.
 struct OwnedRoutes<'a> {
     object: &'a K8sObject,
     created: Option<UtcTimestamp>,
     proxies: BTreeMap<&'a str, Vec<usize>>,
-    /// Why a claim that merged into one of `proxies` is invalid in itself, where
-    /// that proxy is invalid as well.
+    /// Why a claim that merged into one of `proxies` is invalid in itself.
     merged_claim_error: Option<&'a str>,
 }
 
@@ -1061,17 +1060,6 @@ struct FailingNamespace {
     index: NamespaceAdmissionIndex,
 }
 
-impl FailingNamespace {
-    /// The proxies among `indices` that no older route already keeps.
-    fn undecided(&self, indices: &[usize]) -> Vec<usize> {
-        indices
-            .iter()
-            .copied()
-            .filter(|&idx| !self.admitted_mask[idx])
-            .collect()
-    }
-}
-
 struct AdmissionOutcome {
     refusals: Vec<ObjectRefusal>,
     unresolvable_namespaces: Vec<String>,
@@ -1192,24 +1180,17 @@ fn run_incremental_admission(
                 continue;
             };
             owned_entries.push((object, proxy_idx, None));
+            if single_errors[proxy_idx].is_none() {
+                continue;
+            }
             let merged = namespaced_resource_key(&proxy.namespace, &proxy.id)
                 .and_then(|key| merged_routes.get(&key));
             for (route, contribution) in merged.into_iter().flatten() {
-                if route == owner_key {
-                    continue;
-                }
-                let claim_error = contribution.field_error.as_deref();
-                // An invalid proxy has that from the claims that are invalid in
-                // themselves; the other routes keep their place on it.
-                if single_errors[proxy_idx].is_some() && claim_error.is_none() {
-                    continue;
-                }
-                if let Some(&object) = objects_by_key.get(route) {
-                    owned_entries.push((
-                        object,
-                        proxy_idx,
-                        claim_error.filter(|_| single_errors[proxy_idx].is_some()),
-                    ));
+                if route != owner_key
+                    && let Some(claim_error) = contribution.field_error.as_deref()
+                    && let Some(&object) = objects_by_key.get(route)
+                {
+                    owned_entries.push((object, proxy_idx, Some(claim_error)));
                 }
             }
         }
@@ -1273,22 +1254,20 @@ fn run_incremental_admission(
             .iter()
             .find_map(|(namespace, proxy_indices)| {
                 let state = failing.get(namespace)?;
-                let proxy_indices = state.undecided(proxy_indices);
                 state
                     .index
-                    .check_batch(&proxy_indices, &state.proxies, &state.single_errors)
+                    .check_batch(proxy_indices, &state.proxies, &state.single_errors)
                     .err()
-                    .map(|rejection| (*namespace, proxy_indices, state, rejection))
+                    .map(|rejection| (*namespace, proxy_indices.as_slice(), state, rejection))
             });
         let Some((namespace, proxy_indices, state, rejection)) = failed else {
             for (namespace, proxy_indices) in &candidate.proxies {
                 if let Some(state) = failing.get_mut(namespace) {
-                    let proxy_indices = state.undecided(proxy_indices);
-                    for &idx in &proxy_indices {
+                    for &idx in proxy_indices {
                         state.admitted_mask[idx] = true;
                     }
                     state.index.admit_batch(
-                        &proxy_indices,
+                        proxy_indices,
                         &state.proxies,
                         ConflictOwner::Owner(owner_idx),
                     );
@@ -1301,7 +1280,7 @@ fn run_incremental_admission(
             NamespaceRejection::OwnFailure => match candidate.merged_claim_error {
                 Some(error) => format!("its routes fail the data plane's checks ({error})"),
                 None => own_failure_reason(
-                    &proxy_indices,
+                    proxy_indices,
                     &state.proxies,
                     &state.single_errors,
                     &state.mesh,

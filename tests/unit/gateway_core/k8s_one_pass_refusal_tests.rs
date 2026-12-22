@@ -339,14 +339,14 @@ fn many_pods_without_a_valid_identity_are_refused_in_one_pass() {
     );
 }
 
-/// The routes merge into one proxy, which carries the id of only one of them.
-/// It has to go for all of them at once, not pass from one to the next.
+/// The routes merge into one proxy, which carries the id of only one of them. It
+/// is withdrawn for all of them at once, and no pass is spent on a refusal.
 #[test]
-fn every_route_of_a_merged_proxy_that_loses_to_an_older_route_is_refused_in_one_pass() {
+fn a_merged_proxy_that_overlaps_a_virtual_service_costs_no_pass() {
     let merged = 20usize;
     let mut objects = vec![
         service_object("team-a", "svc-a", Some("10.96.1.10"), true, 8080),
-        path_virtual_service("older", "app", &[&["/"]]),
+        path_virtual_service("kept", "app", &[&["/"]]),
         parentless_http_route("other", CREATED, "other.example.com", "x-other"),
     ];
     for index in 0..merged {
@@ -360,12 +360,11 @@ fn every_route_of_a_merged_proxy_that_loses_to_an_older_route_is_refused_in_one_
 
     let (translation, refused, passes) = assert_batched_matches_one_at_a_time(&objects);
 
-    assert_eq!(passes, ONE_REFUSING_PASS);
-    assert_eq!(refused.len(), merged, "{refused:?}");
-    assert!(refused.iter().all(|name| name.starts_with("merged-")));
+    assert_eq!(passes, 1);
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(
         route_proxies(&translation.config, "app.example.com"),
-        ["istio-vs-team-a-older-0"]
+        ["istio-vs-team-a-kept-0"]
     );
     assert_eq!(
         route_proxies(&translation.config, "other.example.com").len(),
@@ -373,10 +372,10 @@ fn every_route_of_a_merged_proxy_that_loses_to_an_older_route_is_refused_in_one_
     );
 }
 
-/// The proxy carries the id of the newer route, but it also serves a route that
-/// is older than the VirtualService, and that one keeps its place.
+/// The VirtualService keeps the host and path although one of the routes that
+/// merged into the withdrawn proxy is older.
 #[test]
-fn a_merged_proxy_keeps_the_place_of_its_oldest_route() {
+fn a_virtual_service_is_kept_over_an_older_merged_route() {
     let mut virtual_service = path_virtual_service("between", "app", &[&["/"]]);
     virtual_service.metadata.creation_timestamp = Some("2026-01-02T00:00:00Z".to_string());
     let objects = [
@@ -393,11 +392,11 @@ fn a_merged_proxy_keeps_the_place_of_its_oldest_route() {
 
     let (translation, refused, passes) = assert_batched_matches_one_at_a_time(&objects);
 
-    assert_eq!(passes, ONE_REFUSING_PASS);
-    assert_eq!(refused, names(["between"]));
+    assert_eq!(passes, 1);
+    assert!(refused.is_empty(), "{refused:?}");
     assert_eq!(
-        route_proxies(&translation.config, "app.example.com").len(),
-        1
+        route_proxies(&translation.config, "app.example.com"),
+        ["istio-vs-team-a-between-0"]
     );
 }
 

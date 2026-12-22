@@ -611,12 +611,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   resource. Every kind of refusal is now collected in one pass, the number of
   passes per reconcile has one fixed limit for all of them, and the status
   writers report the published translation instead of translating the snapshot
-  again. When several Gateway API routes share one proxy that has to go, all of
-  them are refused together, and the proxy keeps the place of the oldest one
-  against an Istio `VirtualService`. Translation and status planning run on the
-  blocking thread pool, so the Admin API, health probes and configuration
-  streams stay responsive during a large reconcile. A translation that reaches
-  its limit keeps the last published configuration and counts in the new
+  again. Invalid Gateway API routes that share one proxy are refused together.
+  Translation and status planning run on the blocking thread pool, so the Admin
+  API, health probes and configuration streams stay responsive during a large
+  reconcile. A translation that reaches its limit keeps the last published
+  configuration and counts in the new
   `ferrum_k8s_controller_translations_abandoned_total` metric. See
   [Refused objects and translation passes](docs/mesh.md#refused-objects-and-translation-passes).
 - **Redis configuration errors name the plugin that was configured (#7665).**
