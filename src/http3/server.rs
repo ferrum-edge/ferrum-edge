@@ -9382,7 +9382,12 @@ async fn handle_h3_request(
                     record_request(&state, 413);
                     return Ok(());
                 }
-                if e.is_request_header_section_too_large() {
+                // The client had not finished its upload at the response-header
+                // bound: its own timeout, `408`, like every other
+                // streamed-upload dispatcher.
+                let client_upload_stalled = e.client_request_fault()
+                    == Some(crate::http3::client::H3ClientRequestFault::UploadStalled);
+                if client_upload_stalled || e.is_request_header_section_too_large() {
                     debug!("Backend request refused (HTTP/3 streaming body): {}", e);
                 } else {
                     error!("Backend request failed (HTTP/3 streaming body): {}", e);
@@ -9433,7 +9438,8 @@ async fn handle_h3_request(
                 }
                 // A malformed client request body or trailer block is a bad CLIENT
                 // request, not backend unavailability — surface 400 so the client
-                // does not retry it as a server outage. Read timeouts surface as
+                // does not retry it as a server outage; an upload the client did
+                // not finish in time is its 408. Read timeouts surface as
                 // 504 Backend timeout (matching the direct-H2 / HBONE read-timeout
                 // arms); everything else keeps the generic 502.
                 let (reject_status, reject_body) = h3_malformed_client_request_status_body(&e)
@@ -9483,6 +9489,11 @@ async fn handle_h3_request(
                         Err(_) => false,
                     }
                 };
+                if client_upload_stalled {
+                    // The rest of the upload has nowhere to go: a complete
+                    // response, then `STOP_SENDING(H3_NO_ERROR)` (RFC 9114 §4.1).
+                    crate::http3::stream_util::halt_request_body(&mut stream);
+                }
                 crate::proxy::backend_dispatch::record_backend_outcome_no_conn_end(
                     &state,
                     &proxy,
@@ -13649,7 +13660,11 @@ fn h3_stream_result_connection_error(
 
 /// Classify an h3/quinn error into an `ErrorClass` for retry and CB recording.
 fn classify_h3_error(e: &crate::http3::client::H3PoolError) -> crate::retry::ErrorClass {
-    if e.authorization_expiry().is_some() || e.client_deadline_expired() {
+    if e.authorization_expiry().is_some()
+        || e.client_deadline_expired()
+        || e.client_request_fault()
+            == Some(crate::http3::client::H3ClientRequestFault::UploadStalled)
+    {
         return crate::retry::ErrorClass::ClientDisconnect;
     }
     // Request header or trailer section exceeded the backend's advertised
@@ -13781,8 +13796,9 @@ fn is_h3_client_request_body_disconnect(e: &crate::http3::client::H3PoolError) -
     e.client_request_fault().is_some()
 }
 
-/// Client-visible status and body for a refused (malformed) client upload on
-/// a native-H3 dispatch, or `None` for every other failure.
+/// Client-visible status and body for a client upload a native-H3 dispatch
+/// refused (malformed, or not finished in time), or `None` for every other
+/// failure.
 fn h3_malformed_client_request_status_body(
     e: &crate::http3::client::H3PoolError,
 ) -> Option<(StatusCode, &'static str)> {
@@ -13794,6 +13810,10 @@ fn h3_malformed_client_request_status_body(
         Some(crate::http3::client::H3ClientRequestFault::MalformedBody) => Some((
             StatusCode::BAD_REQUEST,
             crate::proxy::client_abort::MALFORMED_UPLOAD_HTTP_BODY,
+        )),
+        Some(crate::http3::client::H3ClientRequestFault::UploadStalled) => Some((
+            StatusCode::REQUEST_TIMEOUT,
+            r#"{"error":"Request body read timed out"}"#,
         )),
         Some(
             crate::http3::client::H3ClientRequestFault::Abort(_)
@@ -16309,6 +16329,7 @@ where
         Some(
             crate::http3::client::H3ClientRequestFault::Abort(_)
             | crate::http3::client::H3ClientRequestFault::GatewayTerminated
+            | crate::http3::client::H3ClientRequestFault::UploadStalled
             | crate::http3::client::H3ClientRequestFault::BodyTooLarge,
         )
         | None => None,
@@ -16320,8 +16341,10 @@ where
     // upload) are neutral for backend health: the backend is not at fault.
     // Both arrive as `read_timeout` (DEADLINE_EXCEEDED on the wire) but must
     // NOT poison CB / passive health / adaptive concurrency.
-    let is_client_side_neutral_timeout =
-        e.client_deadline_expired() || err_msg.contains("client request upload stalled");
+    let is_client_side_neutral_timeout = e.client_deadline_expired()
+        || e.client_request_fault()
+            == Some(crate::http3::client::H3ClientRequestFault::UploadStalled)
+        || err_msg.contains("client request upload stalled");
     // The gateway could not build the backend TLS client configuration: an
     // internal gateway fault, not an unavailable backend (#6773). INTERNAL on
     // the wire, as on the HTTP/1.1-HTTP/2 and cross-protocol builders, and

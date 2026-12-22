@@ -418,7 +418,8 @@ request's HEADERS frame is being written, and cancelling then would end the
 stream after a truncated frame, which the backend treats as a connection
 error for every request on it. So the write is allowed to finish. The
 response-head wait then starts its own `backend_read_timeout_ms` bound, so a
-request can wait up to twice the read timeout in total.
+request can wait up to twice the read timeout in total, or three times with a
+[streamed upload](#streamed-upload-bound) in between.
 
 The pool does not yet steer requests away from a connection that is out of
 stream credit. Size the per-backend connection count against the backend's
@@ -673,6 +674,10 @@ so neither is covered by the length check.
 ## Buffering policy
 
 Mirrors the H1/H2 proxy path's plugin-driven decision (see `ClientRequestBody::{Streaming, Buffered}` in `src/proxy/mod.rs`): stream the request body by default, buffer only when a plugin explicitly demands the body pre-`before_proxy` or when the caller pre-buffered it upstream.
+
+<a id="streamed-upload-bound"></a>
+
+A streamed upload to a native HTTP/3 backend, from a client on any protocol, must finish within `backend_read_timeout_ms` of the backend stream opening (`0` = unbounded). The bound is absolute, so frames that trickle in do not extend it. When it expires while the gateway waits for the client's next frame, the client gets `408` `{"error":"Request body read timed out"}` with the health-neutral `client_disconnect` class; when a frame is still being written to the backend, or the client is still sending, the answer is the `504` backend timeout. Either way the backend request stream is reset with `H3_REQUEST_CANCELLED`, the pooled QUIC connection stays, and the target's HTTP/3 capability is not downgraded. The attribution rules shared with the other backend protocols are in [configuration.md](configuration.md#file-mode-configuration-format), under the `backend_read_timeout_ms` header wait.
 
 Every buffered upload drain — including bodies required before `authenticate`, `authorize`, or `before_proxy` — is bounded by the earliest of the proxy's `backend_read_timeout_ms` whole-upload operator bound and any configured client RPC absolute deadline (`grpc-timeout`); `0` explicitly disables the operator timeout while a present RPC deadline still caps the drain. The drain future owns the accumulating buffer, so timeout, deadline, disconnect, or size-limit cancellation drops partial upload bytes instead of retaining them across rejection work. On cancel, the gateway writes the protocol-appropriate rejection (Plain `408` / gRPC trailers-only `DEADLINE_EXCEEDED`) first. Already-selected post-cancel terminal writes are not re-raced against the expired absolute deadline (that would cancel on the first `Pending` poll before HEADERS are visible); instead they use the shared fixed post-deadline grace (`H3_POST_DEADLINE_TERMINAL_WRITE_GRACE`, 1s) so a ready peer can observe the rejection while a flow-control-blocked client cannot retain the request task indefinitely. After that bounded write settles, the full-stream path emits canonical `STOP_SENDING(H3_NO_ERROR)` even when the drain was cancelled mid-`recv_data`; the vendored h3-quinn transport keeps the receive stream reachable in that state. Grace expiry first aborts/resets the response send half and then halts the request direction, so neither half can retain the task. Split-stream paths leave the halt to their receive-owning upload pump. When an absolute RPC deadline expires during any buffered upload phase, the result follows the ordinary finalized rejection lifecycle before that bounded write: immediately-ready rejection decorators and committed observers see the canonical result, gRPC-Web translation preserves their synchronous headers (including CORS), and rejection logging plus permit/probe accounting complete. A hook still pending at expiry continues with later eligible cleanup hooks on owned state under a detached bound and cannot retain the terminal write. Plain HTTP operator timeouts return `408`, while gRPC request timeouts complete with trailers-only `DEADLINE_EXCEEDED`, matching the H1/H2 paths.
 

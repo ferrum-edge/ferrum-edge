@@ -72684,6 +72684,21 @@ async fn proxy_to_backend_http3(
                                 },
                                 None,
                             )
+                        } else if client_fault
+                            == Some(crate::http3::client::H3ClientRequestFault::UploadStalled)
+                        {
+                            // The response-header bound expired while the pool
+                            // waited for the client's next upload frame: the
+                            // same neutral `408` as on every other
+                            // streamed-upload dispatcher.
+                            (
+                                client_upload_stall_backend_response(
+                                    &proxy.id,
+                                    "http3",
+                                    resolved_ip,
+                                ),
+                                None,
+                            )
                         } else if let Some(fault) = client_fault {
                             // The H1/H2 client's own upload failed. Only typed
                             // proof the client left is a client-closed request
@@ -72700,8 +72715,10 @@ async fn proxy_to_backend_http3(
                                 }
                                 // Never produced for an H1/H2 upload: the
                                 // gateway-closed terminal belongs to the H3
-                                // frontend, and the oversize arm is above.
+                                // frontend, and the oversize and stall arms
+                                // are above.
                                 crate::http3::client::H3ClientRequestFault::GatewayTerminated
+                                | crate::http3::client::H3ClientRequestFault::UploadStalled
                                 | crate::http3::client::H3ClientRequestFault::BodyTooLarge => {
                                     upload_pump::PreHeaderSendTermination::Transport
                                 }
