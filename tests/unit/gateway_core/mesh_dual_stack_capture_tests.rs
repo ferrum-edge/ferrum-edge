@@ -695,6 +695,83 @@ fn appended_rules<'a>(commands: &'a [String], chain: &str) -> Vec<&'a str> {
         .collect()
 }
 
+/// Issue #8115: while the sidecar restarts, another container of the pod can
+/// bind the sidecar's ports, but it must not get a connection there.
+#[test]
+fn only_the_proxy_uid_accepts_connections_on_the_sidecar_ports() {
+    const CHAIN: &str = "FERRUM_MESH_PORT_OWNER";
+    let mut config = iptables_config();
+    config.proxy_uid = Some(4242);
+    config.udp_capture_enabled = true;
+    // The application's own port, and sidecar ports left out of capture in one
+    // address family each.
+    config.exclude_inbound_ports = vec![8443];
+    config.exclude_inbound_tcp_ports_v4 = vec![9000];
+    config.exclude_inbound_tcp_ports_v6 = vec![15020];
+
+    let plan = IptablesPlan::for_config(&config).unwrap();
+    for (binary, commands, own) in [
+        ("iptables", &plan.v4_commands, 9000),
+        ("ip6tables", &plan.v6_commands, 15020),
+    ] {
+        assert_eq!(
+            appended_rules(commands, CHAIN),
+            [
+                // Dialed only from inside the pod: a SYN-ACK without a socket
+                // (a SYN cookie) is dropped too.
+                "-p tcp --sport 15001 -m owner ! --uid-owner 4242 -j DROP".to_string(),
+                "-p tcp --sport 15006 -m owner --socket-exists ! --uid-owner 4242 -j DROP"
+                    .to_string(),
+                format!("-p tcp --sport {own} -m owner --socket-exists ! --uid-owner 4242 -j DROP"),
+            ],
+            "{binary}: {commands:#?}"
+        );
+
+        // Only the packet that accepts a connection enters the chain, so a
+        // client whose source port is one of these numbers is not affected.
+        let position = |rule: &str| {
+            let rule = format!("{binary} {rule}");
+            commands
+                .iter()
+                .position(|command| command.ends_with(&rule))
+                .unwrap_or_else(|| panic!("no `{rule}`: {commands:#?}"))
+        };
+        let jump = position(&format!(
+            "-t filter -w 5 -I OUTPUT 1 -p tcp --tcp-flags SYN,ACK SYN,ACK -j {CHAIN}"
+        ));
+        for capture in [
+            "-t nat -w 5 -A PREROUTING -p tcp -j FERRUM_MESH_INBOUND",
+            "-t nat -w 5 -A OUTPUT -p tcp -j FERRUM_MESH_OUTBOUND",
+        ] {
+            assert!(
+                jump < position(capture),
+                "{binary}: capture must not start before the owner rules: {commands:#?}"
+            );
+        }
+        assert_eq!(
+            commands
+                .iter()
+                .filter(|command| command.contains(&format!("-j {CHAIN}")))
+                .count(),
+            1,
+            "{commands:#?}"
+        );
+    }
+
+    // Nothing to compare the owner with, and a namespace where these port
+    // numbers do not belong to one pod's sidecar.
+    let mut unknown_uid = config.clone();
+    unknown_uid.proxy_uid = None;
+    let mut host = config.clone();
+    host.host_netns = true;
+    for config in [unknown_uid, host] {
+        let script = IptablesPlan::for_config(&config).unwrap().script();
+        assert!(!script.contains(CHAIN), "{script}");
+    }
+    let ambient = IptablesPlan::udp_setup_script(&config).unwrap();
+    assert!(!ambient.contains(CHAIN), "{ambient}");
+}
+
 #[test]
 fn inbound_capture_is_the_same_in_both_families_whatever_the_outbound_ranges_say() {
     for (include, explicit, exclude) in [

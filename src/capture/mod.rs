@@ -124,6 +124,14 @@ pub(crate) const TPROXY_ROUTE_RULE_PRIORITY: u32 = 100;
 const UDP_FAIL_CLOSED_CHAIN_A: &str = "FERRUM_UDP_FAIL_CLOSED_A";
 const UDP_FAIL_CLOSED_CHAIN_B: &str = "FERRUM_UDP_FAIL_CLOSED_B";
 
+/// `filter` chain that ties the sidecar's own TCP ports to the proxy UID. See
+/// [`sidecar_port_owner_commands`].
+const SIDECAR_PORT_OWNER_CHAIN: &str = "FERRUM_MESH_PORT_OWNER";
+
+/// The `filter OUTPUT` jump into [`SIDECAR_PORT_OWNER_CHAIN`]: SYN-ACK only.
+const SIDECAR_PORT_OWNER_JUMP: &str =
+    "-p tcp --tcp-flags SYN,ACK SYN,ACK -j FERRUM_MESH_PORT_OWNER";
+
 /// The single `mangle PREROUTING` chain holding the HOST-network UDP capture
 /// rules (issue #3288). Deliberately distinct from the pod-netns chain names
 /// (`FERRUM_MESH_UDP_OUTBOUND` / `_INBOUND` / `_OUTPUT_MARK` / `_REINJECT`) so
@@ -2326,6 +2334,8 @@ fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily)
         "FERRUM_MESH_INBOUND",
         &format!("-p tcp -j REDIRECT --to-ports {}", config.inbound_port),
     ));
+    // Before the jumps below, so capture never starts without it.
+    commands.extend(sidecar_port_owner_commands(binary, config, own_tcp_ports));
     commands.push(idempotent_append(
         binary,
         "nat",
@@ -2349,6 +2359,80 @@ fn commands_for_family(binary: &str, config: &CaptureConfig, family: CidrFamily)
             true,
         ));
     }
+    commands
+}
+
+/// Rules that let only the proxy UID accept TCP connections on the sidecar's own
+/// ports (issue #8115).
+///
+/// All containers of a pod share the network namespace, so while the sidecar
+/// restarts another container can bind a port that the `nat` rules redirect to,
+/// or one that they leave out of capture for the sidecar. netfilter cannot match
+/// the owner of a RECEIVING socket, so these rules drop the packet with which
+/// such a socket would accept a connection. The handshake never completes, and
+/// the socket receives no data.
+///
+/// Only SYN-ACK packets are judged:
+/// - An application connection that happens to use one of these numbers as its
+///   source port, or dials a remote port with the same number, never sends a
+///   SYN-ACK from it. The rules therefore need no conntrack state to tell a
+///   reply from a new connection.
+/// - The kernel sends some later packets (RST, `TIME_WAIT` ACKs, the last data
+///   of a closed connection) without an owning socket. An owner rule on those
+///   would also hit the proxy's own connections.
+///
+/// `OUTPUT` still sees the listener's real port as the source port. For a
+/// redirected connection, from inside or outside the pod, the kernel restores
+/// the original address only in `POSTROUTING`.
+///
+/// A SYN cookie SYN-ACK carries no socket either. Only the pod itself dials the
+/// outbound port, so there a SYN-ACK without an owner is dropped as well. Remote
+/// peers reach the other ports, and SYN cookies are what keeps a SYN flood from
+/// shutting them out of the sidecar, so there the rule judges only a SYN-ACK
+/// that has a socket (`--socket-exists`).
+///
+/// The UDP capture port needs no rule: TPROXY delivers only to a transparent
+/// socket, which takes `CAP_NET_ADMIN` or `CAP_NET_RAW` to open.
+///
+/// Empty without a proxy UID to compare with, and in the host namespace, where
+/// these port numbers do not belong to one pod's sidecar.
+fn sidecar_port_owner_commands(
+    binary: &str,
+    config: &CaptureConfig,
+    own_tcp_ports: &[u16],
+) -> Vec<String> {
+    let Some(uid) = config.proxy_uid else {
+        return Vec::new();
+    };
+    if config.host_netns {
+        return Vec::new();
+    }
+    let mut commands = vec![
+        idempotent_new_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+        idempotent_append(
+            binary,
+            "filter",
+            SIDECAR_PORT_OWNER_CHAIN,
+            &format!(
+                "-p tcp --sport {} -m owner ! --uid-owner {uid} -j DROP",
+                config.outbound_port
+            ),
+        ),
+    ];
+    for port in std::iter::once(&config.inbound_port).chain(own_tcp_ports) {
+        commands.push(idempotent_append(
+            binary,
+            "filter",
+            SIDECAR_PORT_OWNER_CHAIN,
+            &format!("-p tcp --sport {port} -m owner --socket-exists ! --uid-owner {uid} -j DROP"),
+        ));
+    }
+    commands.push(idempotent_insert_first(
+        binary,
+        "filter",
+        "OUTPUT",
+        SIDECAR_PORT_OWNER_JUMP,
+    ));
     commands
 }
 
@@ -3342,12 +3426,17 @@ fn cleanup_commands_for(binary: &str) -> CleanupCommands {
     }
 }
 
-/// [`cleanup_commands_for`] plus, when the install emitted UDP rules, the UDP
-/// TPROXY teardown. Gated so a non-UDP install never touches routing state it
-/// never created (codex r1).
+/// [`cleanup_commands_for`] plus the pod-only port owner chain and, when the
+/// install emitted UDP rules, the UDP TPROXY teardown. Gated so a non-UDP
+/// install never touches routing state it never created.
 #[cfg(test)]
 fn with_udp_teardown(binary: &str, udp_capture_enabled: bool) -> CleanupCommands {
     let mut combined = cleanup_commands_for(binary);
+    combined.iptables.extend([
+        idempotent_delete(binary, "filter", "OUTPUT", SIDECAR_PORT_OWNER_JUMP),
+        flush_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+        delete_chain(binary, "filter", SIDECAR_PORT_OWNER_CHAIN),
+    ]);
     if udp_capture_enabled {
         let udp = udp_teardown_for(binary);
         combined.iptables.extend(udp.iptables);

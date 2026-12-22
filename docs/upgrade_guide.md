@@ -817,6 +817,30 @@ sidecars): IPv6 traffic then reaches and leaves the pod without mesh mTLS or
 authorization, so do this only where pods have no routable IPv6 address or
 another control covers it.
 
+### Only the sidecar accepts connections on its ports (#8115)
+
+With `iptables` capture, the init container now also installs `filter` rules, in
+both address families, that let only the proxy UID (`FERRUM_MESH_PROXY_UID`,
+default `1337`) accept TCP connections on the sidecar's ports: `15001`, `15006`,
+`15020` when application probes are rewritten, and `9000` when the metrics scrape
+is on. Before, another container of the pod could take one of these ports while
+the sidecar restarted, and receive the redirected connections.
+
+**Who is affected.**
+
+- A pod with an application container that listens on one of these ports:
+  connections to it time out.
+- A pod that sets the sysctl `net.ipv4.tcp_syncookies=2`: captured outbound TCP
+  connections time out. The default `1` works.
+- Nodes whose kernel has no iptables `filter` table or no `owner` match in it:
+  the init container fails, as it does for the `nat` rules.
+
+**Operator action:** move application listeners to other ports, do not run
+application containers as the proxy UID, and re-create injected pods to apply the
+new rules. If you write the capture rules of a sidecar yourself, see
+[Port and IP-Range Capture Overrides](mesh.md#port-and-ip-range-capture-overrides)
+for the rules to add.
+
 ### Mesh federation and remote-discovery URLs: wider SSRF screen (#8055)
 
 **Breaking (narrow).** A mesh `multi_cluster.remote_clusters[]`

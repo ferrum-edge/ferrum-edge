@@ -1026,6 +1026,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `backend_read_timeout_ms` (or set `0`) on routes that carry such idle
   server or bidirectional streams.
 
+- **Another container can no longer take over a sidecar's ports while the sidecar
+  restarts (#8115).** The containers of an injected pod share one network
+  namespace, so a process that bound `15006` or `15001` while the sidecar was
+  down received the redirected connections. The capture init container now adds
+  `iptables` and `ip6tables` rules that let only `FERRUM_MESH_PROXY_UID` accept
+  connections on `15001`, `15006`, and the probe (`15020`) and metrics (`9000`)
+  ports when they are left out of inbound capture. **Breaking** for a pod whose
+  application listens on one of these ports. See the upgrade guide.
+
 - **Undirected mesh stream connections name the real source (#7830).** A
   stream accepted with no mesh direction (EgressGateway stream egress,
   east-west passthrough, NodeWaypoint UDP) reported the gateway's own workload,

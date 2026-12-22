@@ -4578,6 +4578,20 @@ A dual-stack accept reports an IPv4 connection's local address as the IPv4-mappe
 
 **Loopback / pod-self RETURN (issue [#4276](https://github.com/ferrum-edge/ferrum-edge/issues/4276)).** `nat FERRUM_MESH_OUTBOUND` leads with `-m addrtype --dst-type LOCAL -j RETURN`, emitted for both `iptables` and `ip6tables` and ahead of every REDIRECT in the chain. Setup deletes any prior copy and inserts the rule at position 1, so this ordering remains true when a surviving chain is reconciled rather than only when it is created fresh. `nat OUTPUT` is traversed by locally generated packets, so without it the shipped catch-all `-p tcp -d 0.0.0.0/0 -j REDIRECT --to-ports 15001` hairpins every intra-pod `127.0.0.1` connection — the universal multi-container pattern (`app` dialing a local `postgres`/`redis`) — into the mesh outbound proxy, where it matches no mesh route and is denied outright under `outboundTrafficPolicy: REGISTRY_ONLY`. In the pod netns the `LOCAL` address type covers both loopback and the pod's own IP in one family-agnostic rule; this is the same discriminator the UDP sibling chain uses (`-m addrtype ! --dst-type LOCAL` for its complementary egress scope) and it is gated on pod-netns rendering for the same reason, since pod IPs are FORWARDED rather than `LOCAL` in the host namespace.
 
+**Only the sidecar accepts connections on its ports (issue [#8115](https://github.com/ferrum-edge/ferrum-edge/issues/8115)).** All containers of a pod share the network namespace, so while the sidecar restarts another container could bind `15006` or `15001` and receive the redirected connections. The init container therefore installs the `filter` chain `FERRUM_MESH_PORT_OWNER`, reached from `OUTPUT` for SYN-ACK packets only, with `iptables` and `ip6tables`. It drops a SYN-ACK that a process with a UID other than `FERRUM_MESH_PROXY_UID` sends from a sidecar port. The connection is never established: clients time out until the sidecar has its port back. The IPv4 rules are:
+
+```bash
+iptables -t filter -N FERRUM_MESH_PORT_OWNER
+iptables -t filter -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15001 -m owner ! --uid-owner 1337 -j DROP
+iptables -t filter -A FERRUM_MESH_PORT_OWNER -p tcp --sport 15006 -m owner --socket-exists ! --uid-owner 1337 -j DROP
+iptables -t filter -I OUTPUT 1 -p tcp --tcp-flags SYN,ACK SYN,ACK -j FERRUM_MESH_PORT_OWNER
+```
+
+- **Ports.** `15001`, `15006`, and the sidecar ports that inbound capture leaves out: `15020` when application probes are rewritten, and `9000` when the metrics scrape is on, each only in the address families it is left out in. Do not listen on them in an application container. A connection from the application that uses one of these numbers as its source port, or dials one on another host, is not affected.
+- **UID.** The rules know the sidecar by its UID only. Do not run an application container as `FERRUM_MESH_PROXY_UID`, or let one switch to it: it would count as the sidecar here, and its outbound traffic is already exempt from capture.
+- **SYN cookies.** When a listener's backlog overflows, the kernel answers with SYN cookies, and those packets have no owner. On `15001`, which only the pod itself dials, they are dropped. On the other ports they pass, so a SYN flood cannot turn the rules into an outage. A pod that sets `net.ipv4.tcp_syncookies=2` (a cookie for every connection) loses captured outbound TCP; keep the default `1`.
+- **UDP.** The UDP capture port has no such rule. TPROXY delivers only to a transparent socket, which an unprivileged container cannot open.
+
 ### SPIFFE ID Derivation
 
 The injector derives the workload SPIFFE ID from the pod's service account:
