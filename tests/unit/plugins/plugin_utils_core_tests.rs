@@ -3332,8 +3332,7 @@ fn extended_reassembler_folds_legacy_function_calls_and_cohere_v2_events() {
         json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE"}}),
     ];
 
-    // The default reassembler leaves both shapes to its callers
-    // (`ai_response_guard` keeps its own legacy function_call accumulators).
+    // The default reassembler leaves both shapes to its callers.
     let mut default = SseReassembler::new();
     for frame in &frames {
         default.push_frame(frame);

@@ -950,9 +950,8 @@ pub struct SseReassembler {
     provider_uninspectable: bool,
     /// Opt-in for the shapes
     /// [`with_extended_provider_shapes`](Self::with_extended_provider_shapes)
-    /// adds. Off by default so a caller
-    /// that keeps its own side accumulators for them (`ai_response_guard`
-    /// tracks legacy `function_call` itself) does not read them twice.
+    /// adds. Off by default so a caller that keeps its own side accumulators
+    /// for them does not read them twice.
     extended_provider_shapes: bool,
     /// `choice_index -> legacy Chat Completions function_call name + arguments`.
     function_calls: Vec<(usize, ToolCallAccumulator)>,
@@ -1669,9 +1668,12 @@ impl SseReassembler {
             return;
         };
         for (positional, choice) in choices.iter().enumerate() {
+            // Backends that serialize every optional member send an explicit
+            // `null` in each delta that carries no call.
             let Some(function_call) = choice
                 .get("delta")
                 .and_then(|delta| delta.get("function_call"))
+                .filter(|function_call| !function_call.is_null())
             else {
                 continue;
             };
@@ -2139,8 +2141,19 @@ impl SseReassembler {
             let Some(delta) = choice.get("delta") else {
                 continue;
             };
-            if let Some(content) = delta.get("content").and_then(Value::as_str) {
-                self.content_mut(choice_index).push_str(content);
+            match delta.get("content") {
+                Some(Value::String(content)) => {
+                    self.content_mut(choice_index).push_str(content);
+                }
+                // A delta may stream typed parts instead of a bare string
+                // (Mistral reasoning models); its `text` parts are the answer.
+                Some(Value::Array(parts)) => {
+                    let part_texts = parts.iter().filter_map(|part| part.get("text"));
+                    for text in part_texts.filter_map(Value::as_str) {
+                        self.content_mut(choice_index).push_str(text);
+                    }
+                }
+                _ => {}
             }
             if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
                 for (tc_positional, tool_call) in tool_calls.iter().enumerate() {

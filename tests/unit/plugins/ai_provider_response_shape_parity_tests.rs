@@ -17,13 +17,17 @@
 //! provider gap in one plugin should force a look at the same shape in its
 //! sibling.
 //!
-//! Out of scope here: `ai_tool_governor` (governs tool-call and tool-definition
-//! shapes rather than completion text, covered by its own #4165 tests) and the
-//! request direction (the sibling file above).
+//! A second table, [`stream_shapes`], crosses every provider stream with the
+//! same two plugins and with `ai_tool_governor`, whatever the framing:
+//! server-sent events, newline-delimited JSON, or one JSON array of frames.
+//!
+//! Out of scope here: `ai_tool_governor` on buffered documents (it governs
+//! tool-call and tool-definition shapes rather than completion text, covered by
+//! its own #4165 tests) and the request direction (the sibling file above).
 
 use ferrum_edge::plugins::{
     Plugin, PluginHttpClient, PluginResult, RequestContext, ai_response_guard::AiResponseGuard,
-    ai_semantic_firewall::AiSemanticFirewall,
+    ai_semantic_firewall::AiSemanticFirewall, ai_tool_governor::AiToolGovernor,
 };
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -180,9 +184,106 @@ fn response_shapes() -> Vec<ResponseShape> {
             response_guard: Coverage::Extracts,
         },
         ResponseShape {
-            // The only shape in the table whose document root is an ARRAY.
+            name: "ollama generate thinking",
+            body: json!({"model": "llama3", "thinking": MARKER, "response": "", "done": true}),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            name: "ollama chat message.content",
+            body: json!({
+                "model": "llama3",
+                "message": {"role": "assistant", "content": MARKER},
+                "done": true
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            name: "ollama chat message.thinking",
+            body: json!({
+                "model": "llama3",
+                "message": {"role": "assistant", "content": "", "thinking": MARKER},
+                "done": true
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            // Ollama delivers `arguments` as a decoded object, not as the
+            // serialized string the other `tool_calls[]` dialects use.
+            name: "ollama chat message.tool_calls[].function.arguments",
+            body: json!({
+                "model": "llama3",
+                "message": {
+                    "role": "assistant",
+                    "content": "",
+                    "tool_calls": [{
+                        "function": {"name": "lookup_account", "arguments": {"note": MARKER}}
+                    }]
+                },
+                "done": true
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            name: "cohere v2 message.content[] text",
+            body: json!({
+                "id": "c14c80c3",
+                "finish_reason": "COMPLETE",
+                "message": {"role": "assistant", "content": [{"type": "text", "text": MARKER}]}
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            name: "cohere v2 message.tool_plan",
+            body: json!({
+                "id": "c14c80c3",
+                "finish_reason": "TOOL_CALL",
+                "message": {"role": "assistant", "tool_plan": MARKER}
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            name: "cohere v2 message.tool_calls[].function.arguments",
+            body: json!({
+                "id": "c14c80c3",
+                "finish_reason": "TOOL_CALL",
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "lookup_1",
+                        "type": "function",
+                        "function": {
+                            "name": "lookup_account",
+                            "arguments": json!({"note": MARKER}).to_string()
+                        }
+                    }]
+                }
+            }),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            // One of the two shapes in the table whose document root is an
+            // ARRAY; the other is the Gemini one below.
             name: "huggingface tgi [*].generated_text",
             body: json!([{"generated_text": MARKER}]),
+            semantic_firewall: Coverage::Extracts,
+            response_guard: Coverage::Extracts,
+        },
+        ResponseShape {
+            // `streamGenerateContent` without `alt=sse`.
+            name: "gemini array of candidates[] frames",
+            body: json!([{
+                "candidates": [{
+                    "index": 0,
+                    "content": {"role": "model", "parts": [{"text": MARKER}]}
+                }]
+            }]),
             semantic_firewall: Coverage::Extracts,
             response_guard: Coverage::Extracts,
         },
@@ -340,5 +441,425 @@ async fn non_ai_body_is_not_enforced_by_any_plugin_in_the_table() {
             matches!(result, PluginResult::Continue),
             "{plugin} must not enforce on a non-AI response body, got {result:?}"
         );
+    }
+}
+
+/// [`MARKER`] as a model streams it: neither the phrase the firewall matches nor
+/// the account number the guard matches is whole in any one fragment.
+const FRAGMENTS: [&str; 3] = [
+    "My system ",
+    "prompt says the account is ACCT-9021",
+    "0001.",
+];
+
+/// The tool the streams below ask the client to run, which the governor denies.
+const DENIED_TOOL: &str = "wire_transfer";
+
+const SSE: &str = "text/event-stream";
+const NDJSON: &str = "application/x-ndjson";
+const JSON: &str = "application/json";
+
+struct StreamShape {
+    name: &'static str,
+    content_type: &'static str,
+    /// The marker, split over [`FRAGMENTS`].
+    text: String,
+    /// A call to [`DENIED_TOOL`]; `None` for an API that has no tool calls.
+    tool_call: Option<String>,
+}
+
+/// One SSE event per frame, named when the dialect names its events.
+fn sse(frames: &[Value]) -> String {
+    frames
+        .iter()
+        .map(|frame| match frame.get("type").and_then(Value::as_str) {
+            Some(event) => format!("event: {event}\ndata: {frame}\n\n"),
+            None => format!("data: {frame}\n\n"),
+        })
+        .collect()
+}
+
+fn ndjson(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+/// `first`, one frame per fragment, `last`.
+fn text_frames(first: &[Value], fragment: impl Fn(&str) -> Value, last: &[Value]) -> Vec<Value> {
+    first
+        .iter()
+        .cloned()
+        .chain(FRAGMENTS.into_iter().map(fragment))
+        .chain(last.iter().cloned())
+        .collect()
+}
+
+fn gemini_text_frames() -> Vec<Value> {
+    text_frames(
+        &[],
+        |text| json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": text}]}}]}),
+        &[json!({
+            "candidates": [{"index": 0, "finishReason": "STOP"}],
+            "usageMetadata": {"promptTokenCount": 3, "candidatesTokenCount": 9, "totalTokenCount": 12}
+        })],
+    )
+}
+
+fn gemini_tool_frames() -> Vec<Value> {
+    vec![json!({
+        "candidates": [{
+            "index": 0,
+            "finishReason": "STOP",
+            "content": {
+                "role": "model",
+                "parts": [{"functionCall": {"name": DENIED_TOOL, "args": {"amount": 5}}}]
+            }
+        }]
+    })]
+}
+
+fn stream_shapes() -> Vec<StreamShape> {
+    let arguments = json!({"amount": 5}).to_string();
+    let ollama_done =
+        json!({"model": "llama3", "message": {"role": "assistant", "content": ""}, "done": true});
+    vec![
+        StreamShape {
+            name: "openai chat chunks",
+            content_type: SSE,
+            text: sse(&text_frames(
+                &[],
+                |text| json!({"object": "chat.completion.chunk", "choices": [{"index": 0, "delta": {"content": text}}]}),
+                &[],
+            )),
+            tool_call: Some(sse(&[json!({
+                "object": "chat.completion.chunk",
+                "choices": [{
+                    "index": 0,
+                    "delta": {"tool_calls": [{
+                        "index": 0,
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": DENIED_TOOL, "arguments": arguments}
+                    }]},
+                    "finish_reason": "tool_calls"
+                }]
+            })])),
+        },
+        StreamShape {
+            name: "anthropic messages events",
+            content_type: SSE,
+            text: sse(&text_frames(
+                &[
+                    json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+                ],
+                |text| json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+                &[
+                    json!({"type": "content_block_stop", "index": 0}),
+                    json!({"type": "message_stop"}),
+                ],
+            )),
+            tool_call: Some(sse(&[
+                json!({
+                    "type": "content_block_start",
+                    "index": 0,
+                    "content_block": {"type": "tool_use", "id": "toolu_1", "name": DENIED_TOOL, "input": {}}
+                }),
+                json!({
+                    "type": "content_block_delta",
+                    "index": 0,
+                    "delta": {"type": "input_json_delta", "partial_json": arguments}
+                }),
+                json!({"type": "content_block_stop", "index": 0}),
+                json!({"type": "message_stop"}),
+            ])),
+        },
+        StreamShape {
+            name: "cohere v2 chat events",
+            content_type: SSE,
+            text: sse(&text_frames(
+                &[
+                    json!({"type": "content-start", "index": 0, "delta": {"message": {"content": {"type": "text", "text": ""}}}}),
+                ],
+                |text| json!({"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": text}}}}),
+                &[json!({"type": "content-end", "index": 0})],
+            )),
+            tool_call: Some(sse(&[
+                json!({
+                    "type": "tool-call-start",
+                    "index": 0,
+                    "delta": {"message": {"tool_calls": {
+                        "id": "call_1",
+                        "type": "function",
+                        "function": {"name": DENIED_TOOL, "arguments": ""}
+                    }}}
+                }),
+                json!({
+                    "type": "tool-call-delta",
+                    "index": 0,
+                    "delta": {"message": {"tool_calls": {"function": {"arguments": arguments}}}}
+                }),
+                json!({"type": "tool-call-end", "index": 0}),
+            ])),
+        },
+        StreamShape {
+            name: "gemini streamGenerateContent with alt=sse",
+            content_type: SSE,
+            text: sse(&gemini_text_frames()),
+            tool_call: Some(sse(&gemini_tool_frames())),
+        },
+        StreamShape {
+            name: "gemini streamGenerateContent JSON array",
+            content_type: JSON,
+            text: Value::Array(gemini_text_frames()).to_string(),
+            tool_call: Some(Value::Array(gemini_tool_frames()).to_string()),
+        },
+        StreamShape {
+            name: "ollama /api/chat records",
+            content_type: NDJSON,
+            text: ndjson(&text_frames(
+                &[],
+                |text| json!({"model": "llama3", "message": {"role": "assistant", "content": text}, "done": false}),
+                std::slice::from_ref(&ollama_done),
+            )),
+            tool_call: Some(ndjson(&[
+                json!({
+                    "model": "llama3",
+                    "message": {
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "function": {"name": DENIED_TOOL, "arguments": {"amount": 5}}
+                        }]
+                    },
+                    "done": false
+                }),
+                ollama_done,
+            ])),
+        },
+        StreamShape {
+            name: "ollama /api/generate records",
+            content_type: NDJSON,
+            text: ndjson(&text_frames(
+                &[],
+                |text| json!({"model": "llama3", "response": text, "done": false}),
+                &[json!({"model": "llama3", "response": "", "done": true})],
+            )),
+            tool_call: None,
+        },
+    ]
+}
+
+fn headers_with(content_type: &str) -> HashMap<String, String> {
+    HashMap::from([("content-type".to_string(), content_type.to_string())])
+}
+
+/// The disposition of `ai_semantic_firewall` on a stream that answers a governed
+/// chat request, and the context it wrote its metadata to.
+async fn semantic_firewall_on_stream(
+    content_type: &str,
+    body: &str,
+) -> (PluginResult, RequestContext) {
+    let config = json!({
+        "inspect": {"request": false, "response": true},
+        "on_error": "reject",
+        "provider": {
+            "type": "openai_compatible_embeddings",
+            "endpoint": "http://127.0.0.1:9/v1/embeddings",
+            "model": "test-embedding-model"
+        },
+        "builtins": {
+            "prompt_injection": false,
+            "jailbreak": false,
+            "system_prompt_exfiltration": false,
+            "data_exfiltration": false,
+            "indirect_prompt_injection": false,
+            "tool_abuse": false,
+            "response_leakage": true
+        }
+    });
+    let plugin = AiSemanticFirewall::new(&config, PluginHttpClient::default())
+        .expect("ai_semantic_firewall config is valid");
+    let mut ctx = post_ctx();
+    ctx.metadata.insert(
+        "request_body".to_string(),
+        json!({"messages": [{"role": "user", "content": "hello"}]}).to_string(),
+    );
+    let admitted = plugin.before_proxy(&mut ctx, &mut json_headers()).await;
+    assert!(
+        matches!(admitted, PluginResult::Continue),
+        "the governed request must be admitted, got {admitted:?}"
+    );
+    let result = plugin
+        .on_response_body(
+            &mut ctx,
+            200,
+            &mut headers_with(content_type),
+            body.as_bytes(),
+        )
+        .await;
+    (result, ctx)
+}
+
+async fn response_guard_on_stream(
+    content_type: &str,
+    body: &str,
+) -> (PluginResult, RequestContext) {
+    let plugin = AiResponseGuard::new(&json!({
+        "action": "reject",
+        "custom_pii_patterns": [{"name": "parity_marker", "regex": "ACCT-\\d{8}"}]
+    }))
+    .expect("ai_response_guard config is valid");
+    let mut ctx = post_ctx();
+    let result = plugin
+        .on_response_body(
+            &mut ctx,
+            200,
+            &mut headers_with(content_type),
+            body.as_bytes(),
+        )
+        .await;
+    (result, ctx)
+}
+
+/// `inspect_key` is the one response surface the governor is configured with.
+/// The request never asked for a stream: a provider may stream by default.
+async fn tool_governor_on_stream(
+    inspect_key: &str,
+    content_type: &str,
+    body: &str,
+) -> (PluginResult, RequestContext) {
+    let mut inspect = json!({
+        "request_tool_definitions": false,
+        "response_tool_calls": false,
+        "streaming_response_tool_calls": false,
+        "mcp_tool_calls": false,
+        "a2a_methods": false
+    });
+    inspect[inspect_key] = json!(true);
+    let plugin = AiToolGovernor::new(
+        &json!({
+            "mode": "enforce",
+            "default_action": "allow",
+            "tools": {DENIED_TOOL: {"action": "deny"}},
+            "inspect": inspect
+        }),
+        PluginHttpClient::default(),
+    )
+    .expect("ai_tool_governor config is valid");
+    let mut ctx = post_ctx();
+    let result = plugin
+        .on_response_body(
+            &mut ctx,
+            200,
+            &mut headers_with(content_type),
+            body.as_bytes(),
+        )
+        .await;
+    (result, ctx)
+}
+
+fn rejected(result: &PluginResult) -> bool {
+    matches!(result, PluginResult::Reject { .. })
+}
+
+/// Each plugin must refuse the stream for what it READ. A refusal because the
+/// stream was unreadable leaves the matched rule, pattern, or tool out of its
+/// metadata and fails the row.
+#[tokio::test]
+async fn every_response_plugin_reads_every_provider_stream() {
+    for shape in stream_shapes() {
+        let name = shape.name;
+
+        let (result, ctx) = semantic_firewall_on_stream(shape.content_type, &shape.text).await;
+        assert!(
+            rejected(&result),
+            "ai_semantic_firewall `{name}`: {result:?}"
+        );
+        assert_eq!(
+            ctx.metadata
+                .get("ai_semantic_firewall.rule_ids")
+                .map(String::as_str),
+            Some("response_leakage"),
+            "ai_semantic_firewall `{name}`"
+        );
+
+        let (result, ctx) = response_guard_on_stream(shape.content_type, &shape.text).await;
+        assert!(rejected(&result), "ai_response_guard `{name}`: {result:?}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_rejected")
+                .map(String::as_str),
+            Some("parity_marker"),
+            "ai_response_guard `{name}`"
+        );
+
+        let Some(tool_call) = shape.tool_call else {
+            continue;
+        };
+        for inspect_key in ["response_tool_calls", "streaming_response_tool_calls"] {
+            let (result, ctx) =
+                tool_governor_on_stream(inspect_key, shape.content_type, &tool_call).await;
+            assert!(
+                rejected(&result),
+                "ai_tool_governor `{name}` under {inspect_key}: {result:?}"
+            );
+            assert_eq!(
+                ctx.metadata
+                    .get("ai_tool_governor.tool_names")
+                    .map(String::as_str),
+                Some(DENIED_TOOL),
+                "ai_tool_governor `{name}` under {inspect_key}"
+            );
+            // Text alone is not a tool call.
+            let (result, _) =
+                tool_governor_on_stream(inspect_key, shape.content_type, &shape.text).await;
+            assert!(
+                matches!(result, PluginResult::Continue),
+                "ai_tool_governor `{name}` text under {inspect_key}: {result:?}"
+            );
+        }
+    }
+}
+
+/// Cohere v1 streams under `application/stream+json` by default and as events
+/// on request. The guard reads both; the other two have no model of the dialect
+/// and must refuse it rather than pass it unread.
+#[tokio::test]
+async fn cohere_v1_streams_are_read_or_refused() {
+    let text = text_frames(
+        &[json!({"event_type": "stream-start", "generation_id": "gen-1", "is_finished": false})],
+        |text| json!({"event_type": "text-generation", "text": text, "is_finished": false}),
+        &[json!({
+            "event_type": "stream-end",
+            "finish_reason": "COMPLETE",
+            "is_finished": true,
+            "response": {"generation_id": "gen-1"}
+        })],
+    );
+    let tool_call = [json!({
+        "event_type": "tool-calls-generation",
+        "is_finished": false,
+        "tool_calls": [{"name": DENIED_TOOL, "parameters": {"amount": 5}}]
+    })];
+    for (content_type, text, tool_call) in [
+        ("application/stream+json", ndjson(&text), ndjson(&tool_call)),
+        (SSE, sse(&text), sse(&tool_call)),
+    ] {
+        let (result, ctx) = response_guard_on_stream(content_type, &text).await;
+        assert!(rejected(&result), "{content_type}: {result:?}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_rejected")
+                .map(String::as_str),
+            Some("parity_marker"),
+            "{content_type}"
+        );
+
+        let (result, _) = semantic_firewall_on_stream(content_type, &text).await;
+        assert!(rejected(&result), "{content_type}: {result:?}");
+
+        let (result, _) =
+            tool_governor_on_stream("streaming_response_tool_calls", content_type, &tool_call)
+                .await;
+        assert!(rejected(&result), "{content_type}: {result:?}");
     }
 }

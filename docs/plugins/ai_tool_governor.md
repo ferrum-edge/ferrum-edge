@@ -44,8 +44,8 @@ Each is toggled independently under `inspect`; at least one must be enabled.
 | Surface | Default | What it governs |
 | --- | --- | --- |
 | `request_tool_definitions` | `false` | Tool definitions the client exposes to the model, in every provider shape: OpenAI `tools[].function.name` and legacy `functions[].name`, Anthropic `tools[].name`, Google `tools[].functionDeclarations[].name`, Bedrock `toolConfig.tools[].toolSpec.name`. A provider built-in that carries a `type` but no name of its own (`{"type": "code_interpreter"}`) is governed under its `type`. A disallowed definition is rejected/dry-run; an entry no shape can name is ungovernable. |
-| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 `message.tool_calls[]`, Bedrock Converse `output.message.content[].toolUse`. |
-| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
+| `response_tool_calls` | `true` | Buffered response tool calls in every provider shape: OpenAI `choices[].message.tool_calls[]` and legacy `choices[].message.function_call`, OpenAI Responses `output[]` items of `type: "function_call"`, Anthropic `content[]` blocks of `type: "tool_use"`, Google `candidates[].content.parts[].functionCall`, Cohere v2 and Ollama `/api/chat` `message.tool_calls[]` (Ollama `arguments` is an object), Bedrock Converse `output.message.content[].toolUse`. |
+| `streaming_response_tool_calls` | `false` | SSE tool-call deltas, reassembled across frames, in **these five** provider shapes — a narrower set than the buffered row above: OpenAI Chat Completions `choices[].delta.tool_calls` and legacy `choices[].delta.function_call`, OpenAI Responses `response.output_item.added` (a `function_call` item) plus `response.function_call_arguments.delta` (see [Streaming behavior](#streaming-behavior) for the restatement checks), Anthropic `content_block_start` (`content_block.type: "tool_use"`) plus `content_block_delta` (`delta.type: "input_json_delta"`), Cohere v2 `tool-call-start` / `tool-call-delta`, Google `candidates[].content.parts[].functionCall`. Bedrock's binary event stream is **not** accumulated (see [Limitations](#limitations-mvp)). Streams that are not SSE are covered as well: see [Streams that are not SSE](#streams-that-are-not-sse). Batch boundaries are OpenAI `finish_reason`, Google `finishReason`, Anthropic `message_delta` (`delta.stop_reason`) / `message_stop`, Cohere `message-end`, and OpenAI Responses `response.completed` / `response.incomplete` / `response.failed`. |
 | `mcp_tool_calls` | `false` | MCP JSON-RPC `tools/call` request bodies (`params.name` + `params.arguments`), including calls inside JSON-RPC **batch arrays**. Omitted `params.arguments` normalizes to `{}` before evaluation (MCP zero-argument calls); provider response `function.arguments` omissions are not normalized. |
 | `a2a_methods` | `false` | A2A JSON-RPC method names (governed against the `tools` map), including batch arrays. |
 
@@ -128,16 +128,48 @@ Each is toggled independently under `inspect`; at least one must be enabled.
     text with a `:` separator in the first line). The SSE spec ignores unknown
     field names and providers open streams with lines like `ping: 1`, so these
     are parsed normally.
-  - *JSON-shaped* — an SSE fallback, or a Chat Completions JSON body a transform
-    relabeled `text/event-stream`. Held in full and governed at end-of-stream
-    like a buffered JSON body: a denied call is never forwarded, an allowed body
-    is released unchanged.
+  - *JSON-shaped* — an SSE fallback, a Chat Completions JSON body a transform
+    relabeled `text/event-stream`, or one of the
+    [streams that are not SSE](#streams-that-are-not-sse). Held in full and
+    governed at end-of-stream like a buffered body of the same form: a denied
+    call is never forwarded, an allowed body is released unchanged.
   - *Opaque* — neither SSE- nor JSON-shaped (gzip magic, control bytes, or a
     complete first line with no `:`). Held in full, cut at end-of-stream in
     enforce mode, released unchanged in dry-run.
   - *Unresolved at end-of-stream* — bytes that are not valid UTF-8 get the
     opaque treatment; a colon-less printable UTF-8 fragment, which provably
     contains no `data:` frame, is released unchanged.
+
+### Streams that are not SSE
+
+Two providers stream without server-sent events, and the body is governed as the
+stream it is:
+
+- **A sequence of JSON documents** — newline-delimited JSON
+  (`application/x-ndjson` and its other labels, Cohere v1
+  `application/stream+json`), or any body in which a second JSON document follows
+  the first, whatever its label. The Ollama API streams this way **by default**,
+  so the request carries no `"stream": true`.
+- **One JSON array of frames** — Gemini `streamGenerateContent` without
+  `alt=sse`.
+
+Either `response_tool_calls` or `streaming_response_tool_calls` governs both
+forms, whether or not the request asked for a stream; an ordinary single JSON
+document stays outside a streaming-only configuration. Every record or frame is
+read in the shapes of both rows of the inspection table, and the calls of the
+whole stream are evaluated before any byte is delivered:
+
+- Permitted: the original bytes are delivered unchanged.
+- Denied, or matched by `redact_args` (a stream cannot be rewritten in place):
+  `enforce` refuses the response, or cuts the stream when the live inspector
+  holds it.
+- Not readable to its end — a record cut short, bytes between records that are
+  not JSON, or a body labelled as a record stream that is not one: uninspectable
+  (`502` in `enforce`), because a client may act on the records around the part
+  that could not be read. A record with duplicate member names is ambiguous, as
+  any JSON document is.
+- A record with a tool call in a shape the plugin does not read, such as Cohere
+  v1 `tool-calls-generation`, follows `unknown_shape_action`.
 
 ### Response buffering on governed requests
 
@@ -788,16 +820,20 @@ so disabling metadata/hash observability cannot be bypassed by lifecycle state.
   inspected, size-checked, or rewritten by this plugin.
 - A JSON-labelled **response** body that is malformed JSON is forwarded (no
   parser reads a tool call out of it) — rejecting every unparseable JSON
-  response on a shared proxy would break unrelated routes. Oversized responses,
-  and well-formed JSON beyond the inspection parser's nesting/numeric limits,
-  fail closed.
+  response on a shared proxy would break unrelated routes. A body that holds at
+  least one complete JSON object beside the malformed part is a
+  [record stream](#streams-that-are-not-sse) that cannot be read to its end and
+  fails closed, as do oversized responses and well-formed JSON beyond the
+  inspection parser's nesting/numeric limits.
 - **Provider scope is explicit, not universal.** Buffered tool calls and
   definitions are read in the OpenAI (Chat Completions and Responses),
-  Anthropic Messages, Google Gemini, Cohere v2, and Amazon Bedrock Converse
-  shapes. **Streaming SSE accumulation is narrower than the buffered set** — it
+  Anthropic Messages, Google Gemini, Cohere v2, Ollama `/api/chat`, and Amazon
+  Bedrock Converse shapes. **Streaming SSE accumulation is narrower than the buffered set** — it
   covers exactly the five dialects in the `streaming_response_tool_calls` row
   of the inspection table (OpenAI Chat Completions, OpenAI Responses,
-  Anthropic, Cohere v2, Google); see the Bedrock bullet below. A dialect
+  Anthropic, Cohere v2, Google); see the Bedrock bullet below. The records of a
+  [stream that is not SSE](#streams-that-are-not-sse) are read in both sets. A
+  dialect
   outside that set is not silently allowed: if the payload carries a tool-call
   marker the plugin cannot resolve into a call, `unknown_shape_action` (default
   `deny`) fails closed and the fixed `unrecognized_tool_call_shape` observation

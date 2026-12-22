@@ -1,0 +1,570 @@
+//! `ai_response_guard` over the provider response shapes the shared module
+//! `plugins::utils::ai_response_shapes` describes: whole documents, server-sent
+//! events, newline-delimited JSON, and one JSON array of stream frames.
+//!
+//! What detection reads, redaction must rewrite or the response must be
+//! refused. Every test here checks the disposition the client sees, so a field
+//! that is detected but delivered unchanged fails.
+
+use ferrum_edge::plugins::ai_response_guard::AiResponseGuard;
+use ferrum_edge::plugins::{Plugin, PluginResult, RequestContext};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+
+const SSN: &str = "123-45-6789";
+/// [`SSN`] in two fragments, neither of which matches.
+const HALVES: [&str; 2] = ["ssn 123-", "45-6789"];
+
+const JSON: &str = "application/json";
+const NDJSON: &str = "application/x-ndjson";
+const SSE: &str = "text/event-stream";
+
+/// Run the inspection and, when it lets the response through, the redaction
+/// producer on the same request.
+///
+/// `Ok` is the body the client receives, `Err` the recorded refusal reason.
+async fn deliver(config: Value, content_type: &str, body: &str) -> Result<String, String> {
+    let (result, _) = deliver_with_context(config, content_type, body).await;
+    result
+}
+
+async fn deliver_with_context(
+    config: Value,
+    content_type: &str,
+    body: &str,
+) -> (Result<String, String>, RequestContext) {
+    let plugin = AiResponseGuard::new(&config).expect("ai_response_guard config is valid");
+    let mut ctx = RequestContext::new(
+        "127.0.0.1".to_string(),
+        "POST".to_string(),
+        "/chat".to_string(),
+    );
+    ctx.headers
+        .insert("content-type".to_string(), JSON.to_string());
+    let mut headers = HashMap::from([("content-type".to_string(), content_type.to_string())]);
+    let inspected = plugin
+        .on_response_body(&mut ctx, 200, &mut headers, body.as_bytes())
+        .await;
+    if let PluginResult::Reject { status_code, .. } = inspected {
+        assert_eq!(status_code, 502);
+        let reason = ctx
+            .metadata
+            .get("ai_response_guard_rejected")
+            .cloned()
+            .expect("a refusal records its reason");
+        return (Err(reason), ctx);
+    }
+    assert!(
+        matches!(inspected, PluginResult::Continue),
+        "unexpected disposition {inspected:?}"
+    );
+    let rewritten = plugin
+        .transform_response_body_with_context(
+            &mut ctx,
+            body.as_bytes(),
+            Some(content_type),
+            &headers,
+        )
+        .await;
+    let delivered = match rewritten {
+        Some(bytes) => String::from_utf8(bytes).expect("a rewritten body is UTF-8"),
+        None => body.to_string(),
+    };
+    (Ok(delivered), ctx)
+}
+
+fn guard(action: &str) -> Value {
+    json!({"pii_patterns": ["ssn"], "action": action})
+}
+
+fn sse(frames: &[Value]) -> String {
+    frames
+        .iter()
+        .map(|frame| match frame.get("type").and_then(Value::as_str) {
+            Some(event) => format!("event: {event}\ndata: {frame}\n\n"),
+            None => format!("data: {frame}\n\n"),
+        })
+        .collect()
+}
+
+fn ndjson(records: &[Value]) -> String {
+    records.iter().map(|record| format!("{record}\n")).collect()
+}
+
+fn gemini_frame(text: &str) -> Value {
+    json!({"candidates": [{"index": 0, "content": {"role": "model", "parts": [{"text": text}]}}]})
+}
+
+fn ollama_chat(text: &str) -> Value {
+    json!({"model": "llama3", "message": {"role": "assistant", "content": text}, "done": false})
+}
+
+// ─── Whole documents ─────────────────────────────────────────────────
+
+fn documents() -> Vec<(&'static str, Value)> {
+    let secret = format!("ssn {SSN}");
+    let arguments = json!({"note": secret}).to_string();
+    vec![
+        (
+            "choices[].message.audio.transcript",
+            json!({"choices": [{"message": {"role": "assistant", "content": null, "audio": {"id": "a", "transcript": secret}}}]}),
+        ),
+        (
+            "message.content string (ollama chat)",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": secret}, "done": true}),
+        ),
+        (
+            "message.thinking (ollama chat)",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": "ok", "thinking": secret}, "done": true}),
+        ),
+        (
+            "message.tool_calls[].function.arguments object (ollama chat)",
+            json!({"model": "llama3", "message": {"role": "assistant", "content": "", "tool_calls": [
+                {"function": {"name": "lookup", "arguments": {"note": secret}}}
+            ]}, "done": true}),
+        ),
+        (
+            "thinking (ollama generate)",
+            json!({"model": "llama3", "thinking": secret, "response": "ok", "done": true}),
+        ),
+        (
+            "message.content[] text (cohere v2)",
+            json!({"id": "c", "message": {"role": "assistant", "content": [{"type": "text", "text": secret}]}}),
+        ),
+        (
+            "message.content[] thinking (cohere v2)",
+            json!({"id": "c", "message": {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": secret},
+                {"type": "text", "text": "ok"}
+            ]}}),
+        ),
+        (
+            "message.tool_plan (cohere v2)",
+            json!({"id": "c", "message": {"role": "assistant", "tool_plan": secret}}),
+        ),
+        (
+            "message.tool_calls[].function.arguments string (cohere v2)",
+            json!({"id": "c", "message": {"role": "assistant", "tool_calls": [
+                {"id": "1", "type": "function", "function": {"name": "lookup", "arguments": arguments}}
+            ]}}),
+        ),
+        (
+            "message.citations[].sources (cohere v2)",
+            json!({"id": "c", "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "citations": [{"start": 0, "end": 2, "text": "ok", "sources": [
+                    {"type": "tool", "id": "t", "tool_output": {"note": secret}}
+                ]}]
+            }}),
+        ),
+        (
+            "tool_calls[].parameters (cohere v1)",
+            json!({"generation_id": "g", "text": "ok", "tool_calls": [
+                {"name": "lookup", "parameters": {"note": secret}}
+            ]}),
+        ),
+        (
+            "generation (bedrock llama)",
+            json!({"generation": secret, "stop_reason": "stop"}),
+        ),
+        (
+            "outputs[].text (bedrock mistral)",
+            json!({"outputs": [{"text": secret, "stop_reason": "stop"}]}),
+        ),
+        (
+            "generations[].text (bedrock cohere)",
+            json!({"generations": [{"id": "g", "text": secret}]}),
+        ),
+        (
+            "generated_text at the root (huggingface tgi)",
+            json!({"generated_text": secret}),
+        ),
+        (
+            "array of candidates[] frames (gemini)",
+            json!([gemini_frame("ok "), gemini_frame(&secret)]),
+        ),
+        (
+            "array of candidates[] frames, functionCall.args (gemini)",
+            json!([{"candidates": [{"index": 0, "content": {"role": "model", "parts": [
+                {"functionCall": {"name": "lookup", "args": {"note": secret}}}
+            ]}}]}]),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn every_document_field_is_detected_and_redacted() {
+    for (label, document) in documents() {
+        let body = document.to_string();
+        assert_eq!(
+            deliver(guard("reject"), JSON, &body).await,
+            Err("pii:ssn".to_string()),
+            "{label}"
+        );
+
+        let delivered = deliver(guard("redact"), JSON, &body)
+            .await
+            .unwrap_or_else(|reason| panic!("{label}: refused with {reason}"));
+        assert!(!delivered.contains(SSN), "{label}: {delivered}");
+        assert!(
+            delivered.contains("[REDACTED:pii:ssn]"),
+            "{label}: {delivered}"
+        );
+        serde_json::from_str::<Value>(&delivered)
+            .unwrap_or_else(|error| panic!("{label}: {error} in {delivered}"));
+    }
+}
+
+// ─── Values split across records or frames ───────────────────────────
+
+/// Streams whose [`SSN`] is whole only in the text a client assembles.
+fn split_streams() -> Vec<(&'static str, &'static str, String)> {
+    let [head, tail] = HALVES;
+    vec![
+        (
+            "ollama /api/chat",
+            NDJSON,
+            ndjson(&[ollama_chat(head), ollama_chat(tail)]),
+        ),
+        (
+            "ollama /api/chat thinking",
+            NDJSON,
+            ndjson(&[
+                json!({"message": {"role": "assistant", "content": "", "thinking": head}, "done": false}),
+                json!({"message": {"role": "assistant", "content": "", "thinking": tail}, "done": true}),
+            ]),
+        ),
+        (
+            "ollama /api/generate",
+            NDJSON,
+            ndjson(&[
+                json!({"response": head, "done": false}),
+                json!({"response": tail, "done": true}),
+            ]),
+        ),
+        (
+            "gemini JSON array",
+            JSON,
+            json!([gemini_frame(head), gemini_frame(tail)]).to_string(),
+        ),
+        (
+            "cohere v1 records",
+            "application/stream+json",
+            ndjson(&[
+                json!({"event_type": "stream-start", "generation_id": "g"}),
+                json!({"event_type": "text-generation", "text": head}),
+                json!({"event_type": "text-generation", "text": tail}),
+            ]),
+        ),
+        (
+            "cohere v1 tool parameters",
+            "application/stream+json",
+            ndjson(&[
+                json!({"event_type": "tool-calls-chunk", "tool_call_delta": {
+                    "index": 0, "name": "lookup", "parameters": format!("{{\"note\": \"{head}")
+                }}),
+                json!({"event_type": "tool-calls-chunk", "tool_call_delta": {
+                    "index": 0, "parameters": format!("{tail}\"}}")
+                }}),
+            ]),
+        ),
+        (
+            "cohere v1 events",
+            SSE,
+            sse(&[
+                json!({"event_type": "text-generation", "text": head}),
+                json!({"event_type": "text-generation", "text": tail}),
+            ]),
+        ),
+        (
+            "cohere v2 events",
+            SSE,
+            sse(&[
+                json!({"type": "content-start", "index": 0, "delta": {"message": {"content": {"type": "text", "text": ""}}}}),
+                json!({"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": head}}}}),
+                json!({"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": tail}}}}),
+            ]),
+        ),
+        (
+            "openai chat transcript",
+            SSE,
+            sse(&[
+                json!({"choices": [{"index": 0, "delta": {"audio": {"transcript": head}}}]}),
+                json!({"choices": [{"index": 0, "delta": {"audio": {"transcript": tail}}}]}),
+            ]),
+        ),
+    ]
+}
+
+#[tokio::test]
+async fn a_value_split_across_a_stream_is_detected_and_never_delivered() {
+    for (label, content_type, body) in split_streams() {
+        for action in ["reject", "redact"] {
+            // No single frame holds the value, so there is nothing to rewrite
+            // in place and `redact` refuses the stream.
+            assert_eq!(
+                deliver(guard(action), content_type, &body).await,
+                Err("pii:ssn".to_string()),
+                "{label} under {action}"
+            );
+        }
+
+        let (delivered, ctx) = deliver_with_context(guard("warn"), content_type, &body).await;
+        assert_eq!(delivered, Ok(body), "{label} under warn");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_detected")
+                .map(String::as_str),
+            Some("pii:ssn"),
+            "{label} under warn"
+        );
+    }
+}
+
+// ─── JSON record streams ─────────────────────────────────────────────
+
+#[tokio::test]
+async fn a_clean_record_stream_is_delivered_unchanged() {
+    let body = ndjson(&[
+        ollama_chat("Hello "),
+        ollama_chat("there."),
+        json!({"message": {"role": "assistant", "content": ""}, "done": true, "eval_count": 4}),
+    ]);
+    for action in ["reject", "redact", "warn"] {
+        for scan_fields in ["content", "all"] {
+            let mut config = guard(action);
+            config["scan_fields"] = json!(scan_fields);
+            for content_type in [NDJSON, "application/jsonl; charset=utf-8"] {
+                assert_eq!(
+                    deliver(config.clone(), content_type, &body).await,
+                    Ok(body.clone()),
+                    "{action}/{scan_fields}/{content_type}"
+                );
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn scan_all_redacts_a_value_that_lies_inside_one_record() {
+    let body = ndjson(&[ollama_chat(&format!("ssn {SSN}")), ollama_chat("bye")]);
+    let mut config = guard("redact");
+    config["scan_fields"] = json!("all");
+    let delivered = deliver(config.clone(), NDJSON, &body)
+        .await
+        .expect("a value inside one record can be rewritten");
+    assert_eq!(
+        delivered,
+        body.replace(SSN, "[REDACTED:pii:ssn]"),
+        "only the value changes"
+    );
+
+    // The raw rewrite cannot reach a value split over two records.
+    let split = ndjson(&HALVES.map(ollama_chat));
+    assert_eq!(
+        deliver(config, NDJSON, &split).await,
+        Err("pii:ssn".to_string())
+    );
+}
+
+#[tokio::test]
+async fn an_unreadable_record_stream_is_reported_or_refused() {
+    let whole = ollama_chat("fine");
+    for (label, body, reason) in [
+        (
+            "the last record is cut short",
+            format!("{whole}\n{{\"message\": {{\"role\": \"assi"),
+            "invalid_json",
+        ),
+        (
+            "a record repeats a member name",
+            format!("{whole}\n{{\"response\": \"one\", \"response\": \"two\"}}\n"),
+            "ambiguous_json_document",
+        ),
+        (
+            "no record is a completion",
+            "{\"level\": \"info\"}\n{\"level\": \"warn\"}\n".to_string(),
+            "unsupported_response_content_type",
+        ),
+        (
+            "a fragment is not text",
+            format!("{whole}\n{{\"message\": {{\"role\": \"assistant\", \"content\": 7}}}}\n"),
+            "uninspectable_stream",
+        ),
+    ] {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), NDJSON, &body).await,
+                Err(reason.to_string()),
+                "{label} under {action}"
+            );
+        }
+        let (delivered, ctx) = deliver_with_context(guard("warn"), NDJSON, &body).await;
+        assert_eq!(delivered, Ok(body), "{label} under warn");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_warning")
+                .map(String::as_str),
+            Some(reason),
+            "{label} under warn"
+        );
+    }
+}
+
+#[tokio::test]
+async fn completion_length_counts_the_assembled_text_of_a_stream() {
+    let config = json!({"max_completion_length": 6, "action": "reject"});
+    let long = [ollama_chat("abcd"), ollama_chat("efgh")];
+    let short = [ollama_chat("abc"), ollama_chat("def")];
+    assert!(
+        deliver(config.clone(), NDJSON, &ndjson(&long))
+            .await
+            .is_err()
+    );
+    assert!(
+        deliver(config.clone(), NDJSON, &ndjson(&short))
+            .await
+            .is_ok()
+    );
+
+    let long = json!([gemini_frame("abcd"), gemini_frame("efgh")]).to_string();
+    let short = json!([gemini_frame("abc"), gemini_frame("def")]).to_string();
+    assert!(deliver(config.clone(), JSON, &long).await.is_err());
+    assert!(deliver(config, JSON, &short).await.is_ok());
+}
+
+// ─── Server-sent events ──────────────────────────────────────────────
+
+/// An event that repeats finished output beside the fragments it was streamed
+/// in is rewritten like the fragments are.
+#[tokio::test]
+async fn output_repeated_whole_by_an_event_is_redacted_with_its_fragments() {
+    let secret = format!("ssn {SSN}");
+    let arguments = json!({"note": secret}).to_string();
+    let message = json!({
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": secret}]
+    });
+    let call = json!({"type": "function_call", "name": "lookup", "arguments": arguments});
+    let streams = [
+        (
+            "openai responses text",
+            sse(&[
+                json!({"type": "response.output_text.delta", "output_index": 0, "content_index": 0, "delta": secret}),
+                json!({"type": "response.output_text.done", "output_index": 0, "content_index": 0, "text": secret}),
+                json!({"type": "response.content_part.done", "output_index": 0, "content_index": 0, "part": {"type": "output_text", "text": secret}}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": message}),
+                json!({"type": "response.completed", "response": {"object": "response", "output": [message]}}),
+            ]),
+        ),
+        (
+            "openai responses function call",
+            sse(&[
+                json!({"type": "response.function_call_arguments.delta", "output_index": 0, "delta": arguments}),
+                json!({"type": "response.function_call_arguments.done", "output_index": 0, "arguments": arguments}),
+                json!({"type": "response.output_item.done", "output_index": 0, "item": call}),
+                json!({"type": "response.completed", "response": {"object": "response", "output": [call]}}),
+            ]),
+        ),
+        (
+            "cohere v1 chat",
+            sse(&[
+                json!({"event_type": "text-generation", "text": secret}),
+                json!({"event_type": "tool-calls-generation", "tool_calls": [{"name": "lookup", "parameters": {"note": secret}}]}),
+                json!({"event_type": "stream-end", "response": {
+                    "text": secret,
+                    "chat_history": [{"role": "CHATBOT", "message": secret}]
+                }}),
+            ]),
+        ),
+        (
+            "cohere v2 chat",
+            sse(&[
+                json!({"type": "tool-plan-delta", "delta": {"message": {"tool_plan": secret}}}),
+                json!({"type": "tool-call-start", "index": 0, "delta": {"message": {"tool_calls": {
+                    "id": "1", "type": "function", "function": {"name": "lookup", "arguments": arguments}
+                }}}}),
+                json!({"type": "content-start", "index": 0, "delta": {"message": {"content": {"type": "text", "text": secret}}}}),
+                json!({"type": "content-delta", "index": 0, "delta": {"message": {"content": {"text": secret}}}}),
+            ]),
+        ),
+        (
+            "openai chat message in a chunk",
+            sse(&[
+                json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": secret}}]}),
+            ]),
+        ),
+    ];
+    for (label, body) in streams {
+        assert_eq!(
+            deliver(guard("reject"), SSE, &body).await,
+            Err("pii:ssn".to_string()),
+            "{label}"
+        );
+        let delivered = deliver(guard("redact"), SSE, &body)
+            .await
+            .unwrap_or_else(|reason| panic!("{label}: refused with {reason}"));
+        assert!(!delivered.contains(SSN), "{label}: {delivered}");
+        assert_eq!(
+            delivered.matches("[REDACTED:pii:ssn]").count(),
+            body.matches(SSN).count(),
+            "{label}: {delivered}"
+        );
+    }
+}
+
+/// Backends that serialize every member of a delta send `function_call: null`
+/// on ordinary text chunks.
+#[tokio::test]
+async fn an_explicit_null_function_call_does_not_make_a_stream_unreadable() {
+    let body = sse(&[
+        json!({"choices": [{"index": 0, "delta": {"content": "Hi", "function_call": null, "tool_calls": null}}]}),
+        json!({"choices": [{"index": 0, "delta": {"content": " there", "function_call": null}}]}),
+    ]);
+    assert_eq!(deliver(guard("reject"), SSE, &body).await, Ok(body.clone()));
+}
+
+// ─── Completions this guard cannot read ──────────────────────────────
+
+#[tokio::test]
+async fn a_completion_whose_text_is_in_an_unknown_shape_is_not_reported_clean() {
+    let unread = json!({"id": "p", "status": "succeeded", "output": ["Hello", " there"]});
+    for (content_type, body) in [
+        (JSON, unread.to_string()),
+        (SSE, sse(std::slice::from_ref(&unread))),
+    ] {
+        for action in ["reject", "redact"] {
+            assert_eq!(
+                deliver(guard(action), content_type, &body).await,
+                Err("unrecognized_completion_shape".to_string()),
+                "{content_type} under {action}"
+            );
+        }
+        let (delivered, ctx) = deliver_with_context(guard("warn"), content_type, &body).await;
+        assert_eq!(delivered, Ok(body), "{content_type}");
+        assert_eq!(
+            ctx.metadata
+                .get("ai_response_guard_warning")
+                .map(String::as_str),
+            Some("unrecognized_completion_shape"),
+            "{content_type}"
+        );
+    }
+
+    // Completions that hold no text at all, and documents that are not
+    // completions, stay out of it.
+    for clean in [
+        json!({"candidates": [{"finishReason": "SAFETY", "index": 0}]}),
+        json!({"choices": [{"index": 0, "message": {"role": "assistant", "content": null}}]}),
+        json!({"message": "not found"}),
+        json!({"items": [{"text": "a note"}]}),
+    ] {
+        let body = clean.to_string();
+        assert_eq!(
+            deliver(guard("reject"), JSON, &body).await,
+            Ok(body.clone())
+        );
+    }
+}

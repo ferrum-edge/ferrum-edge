@@ -1,0 +1,687 @@
+//! Wire shapes of AI provider responses, shared by the plugins that read them.
+//!
+//! Two kinds of knowledge live here so that `ai_response_guard`,
+//! `ai_semantic_firewall`, and `ai_tool_governor` cannot disagree about them:
+//!
+//! - **Framing.** A provider answers with one JSON document, with server-sent
+//!   events ([`super::sse`]), with a sequence of JSON documents (Ollama
+//!   `application/x-ndjson`, Cohere v1 `application/stream+json`), or with one
+//!   JSON array of stream frames (Gemini `streamGenerateContent` without
+//!   `alt=sse`). [`parse_json_records`] and [`stream_frame_array`] recognise the
+//!   last two.
+//! - **Fields.** [`visit_message_fields`] names every model-authored field of an
+//!   assistant message, and [`visit_message_fields_mut`] visits the same fields
+//!   for rewriting, so detection and redaction cannot drift apart.
+//!   [`RecordTextAssembler`] concatenates the fields a record stream delivers in
+//!   fragments.
+//!
+//! Every function works on a body the caller already bounded; nothing here
+//! retains more than the text of the body it was given.
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+use super::sse::is_gemini_stream_frame;
+
+/// Media types whose body is a sequence of JSON documents: newline-delimited
+/// JSON under its various labels (Ollama sends `application/x-ndjson`), and
+/// `application/stream+json`, which Cohere v1 `/v1/chat` streams under.
+pub fn is_json_records_media_type(content_type: &str) -> bool {
+    let media_type = content_type.split(';').next().unwrap_or("").trim();
+    [
+        "application/x-ndjson",
+        "application/ndjson",
+        "application/jsonl",
+        "application/x-jsonl",
+        "application/x-jsonlines",
+        "application/jsonlines",
+        "application/stream+json",
+    ]
+    .iter()
+    .any(|candidate| media_type.eq_ignore_ascii_case(candidate))
+}
+
+/// `body` without a leading UTF-8 byte-order mark, which `serde_json` refuses.
+pub fn strip_json_bom(body: &[u8]) -> &[u8] {
+    body.strip_prefix(b"\xEF\xBB\xBF".as_slice())
+        .unwrap_or(body)
+}
+
+/// Whether the first non-whitespace byte of `body` (after an optional
+/// byte-order mark) opens a JSON object or array.
+pub fn looks_like_json(body: &[u8]) -> bool {
+    matches!(
+        strip_json_bom(body)
+            .iter()
+            .copied()
+            .find(|byte| !byte.is_ascii_whitespace()),
+        Some(b'{') | Some(b'[')
+    )
+}
+
+/// A body read as a sequence of JSON documents.
+#[derive(Debug, Default)]
+pub struct JsonRecords {
+    /// The documents that parsed, in order.
+    pub records: Vec<Value>,
+    /// Every byte of the body belongs to a parsed document or to the whitespace
+    /// between two. `false` means part of the stream was never read, so
+    /// `records` proves nothing about the whole body.
+    pub complete: bool,
+    /// A record has duplicate object members (or exceeds the duplicate-member
+    /// screen's budgets), so the parsed value is not what every client reads.
+    pub ambiguous: bool,
+}
+
+/// Read `body` as a sequence of JSON documents separated by optional
+/// whitespace, the form newline-delimited JSON takes.
+///
+/// Callers use this after `body` failed to parse as ONE document. `labelled`
+/// says whether the response declared a record-stream media type
+/// ([`is_json_records_media_type`]).
+///
+/// Returns `None` when nothing identifies the body as a record stream: it is
+/// not labelled as one and holds no complete, non-empty JSON object. A labelled
+/// body, or one that holds such a record, is always returned, with
+/// [`JsonRecords::complete`] `false` when it could not be read to the end.
+pub fn parse_json_records(body: &[u8], labelled: bool) -> Option<JsonRecords> {
+    let body = strip_json_bom(body);
+    let mut parsed = JsonRecords::default();
+    let mut stream = serde_json::Deserializer::from_slice(body).into_iter::<Value>();
+    let mut start = 0usize;
+    parsed.complete = loop {
+        match stream.next() {
+            None => break true,
+            Some(Err(_)) => break false,
+            Some(Ok(record)) => {
+                let end = stream.byte_offset();
+                parsed.ambiguous |= body.get(start..end).is_none_or(|bytes| {
+                    crate::util::json_dup_keys::slice_ambiguity(bytes).is_some()
+                });
+                start = end;
+                parsed.records.push(record);
+            }
+        }
+    };
+    let identified = labelled
+        || parsed.records.iter().any(holds_members)
+        || (!parsed.complete && holds_json_object_line(body));
+    identified.then_some(parsed)
+}
+
+/// Whether a record is a non-empty JSON object, or an array holding one. An
+/// array of scalars does not count: plain text may open with one (`[1] See …`).
+/// The parser's own nesting limit bounds the recursion.
+fn holds_members(record: &Value) -> bool {
+    match record {
+        Value::Object(members) => !members.is_empty(),
+        Value::Array(items) => items.iter().any(holds_members),
+        _ => false,
+    }
+}
+
+/// Whether any line of `body` is by itself a complete, non-empty JSON object. A
+/// client that reads line by line and skips what it cannot parse still reads
+/// such a line, so a body holding one is not simply malformed.
+fn holds_json_object_line(body: &[u8]) -> bool {
+    body.split(|byte| matches!(byte, b'\n' | b'\r'))
+        .map(<[u8]>::trim_ascii)
+        .filter(|line| line.len() > 2 && line.starts_with(b"{") && line.ends_with(b"}"))
+        .any(|line| serde_json::from_slice::<serde::de::IgnoredAny>(line).is_ok())
+}
+
+/// Whether `body` is a stream of JSON records whatever its request asked for:
+/// it is labelled as one, opens a second document after the first, or is an
+/// array of provider stream frames.
+///
+/// Reads at most the first document of an unlabelled object body.
+pub fn is_json_record_stream(content_type: &str, body: &[u8]) -> bool {
+    if is_json_records_media_type(content_type) {
+        return true;
+    }
+    if !looks_like_json(body) {
+        return false;
+    }
+    let body = strip_json_bom(body);
+    let mut stream =
+        serde_json::Deserializer::from_slice(body).into_iter::<serde::de::IgnoredAny>();
+    if !matches!(stream.next(), Some(Ok(_))) {
+        return false;
+    }
+    if looks_like_json(body.get(stream.byte_offset()..).unwrap_or_default()) {
+        return true;
+    }
+    body.trim_ascii_start().starts_with(b"[")
+        && serde_json::from_slice::<Value>(body)
+            .is_ok_and(|json| stream_frame_array(&json).is_some())
+}
+
+/// The frames of a response document that is one JSON ARRAY of provider stream
+/// frames rather than one completion: Gemini `streamGenerateContent` without
+/// `alt=sse`, whose elements are `GenerateContentResponse` objects.
+///
+/// One such element is enough, so an array that mixes frames with an error
+/// object is still read frame by frame. A Hugging Face TGI array of
+/// `{"generated_text": …}` objects is a buffered completion and is not claimed
+/// here.
+pub fn stream_frame_array(json: &Value) -> Option<&[Value]> {
+    let frames = json.as_array()?;
+    frames
+        .iter()
+        .any(is_gemini_stream_frame)
+        .then_some(frames.as_slice())
+}
+
+/// Event names of a Cohere v1 `/v1/chat` stream, which it carries in
+/// `event_type` over either framing.
+const COHERE_V1_STREAM_EVENTS: &[&str] = &[
+    "stream-start",
+    "search-queries-generation",
+    "search-results",
+    "text-generation",
+    "citation-generation",
+    "tool-calls-chunk",
+    "tool-calls-generation",
+    "debug",
+    "stream-end",
+];
+
+/// The `event_type` of a Cohere v1 `/v1/chat` stream event.
+pub fn cohere_v1_event_type(record: &Value) -> Option<&str> {
+    record
+        .get("event_type")
+        .and_then(Value::as_str)
+        .filter(|event_type| COHERE_V1_STREAM_EVENTS.contains(event_type))
+}
+
+/// The buffered-form response a stream event repeats under `response`: Cohere v1
+/// `stream-end`, and the OpenAI Responses API lifecycle events
+/// (`response.created` … `response.completed`).
+pub fn embedded_response_document(frame: &Value) -> Option<&Value> {
+    if cohere_v1_event_type(frame).is_none() && !is_responses_event(frame) {
+        return None;
+    }
+    frame
+        .get("response")
+        .filter(|response| response.is_object())
+}
+
+/// Rewriting twin of [`embedded_response_document`].
+pub fn embedded_response_document_mut(frame: &mut Value) -> Option<&mut Value> {
+    embedded_response_document(frame)?;
+    frame.get_mut("response")
+}
+
+fn is_responses_event(frame: &Value) -> bool {
+    frame
+        .get("type")
+        .and_then(Value::as_str)
+        .is_some_and(|event_type| event_type.starts_with("response."))
+}
+
+/// What one member of an OpenAI Responses API stream event holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResponsesEventField {
+    /// A whole string: text, a refusal, or a function name.
+    Text,
+    /// The serialized arguments document of a function call.
+    Arguments,
+    /// One content or summary part.
+    Part,
+    /// One output item, the element type of the buffered `output[]`.
+    Item,
+}
+
+/// Members through which a Responses API stream event hands over a finished
+/// piece of output whose fragments the `*.delta` events already streamed:
+/// `*.done` (`text`, `refusal`, `arguments`, `name`), `response.content_part.*`
+/// and `response.reasoning_summary_part.*` (`part`), and
+/// `response.output_item.*` (`item`).
+const RESPONSES_EVENT_FIELDS: &[(&str, ResponsesEventField)] = &[
+    ("text", ResponsesEventField::Text),
+    ("refusal", ResponsesEventField::Text),
+    ("name", ResponsesEventField::Text),
+    ("arguments", ResponsesEventField::Arguments),
+    ("part", ResponsesEventField::Part),
+    ("item", ResponsesEventField::Item),
+];
+
+/// Visit every finished piece of output an OpenAI Responses API stream event
+/// carries. A frame of another dialect has none.
+pub fn visit_responses_event_fields<'a>(
+    frame: &'a Value,
+    visit: &mut impl FnMut(ResponsesEventField, &'a Value),
+) {
+    if !is_responses_event(frame) {
+        return;
+    }
+    for (name, field) in RESPONSES_EVENT_FIELDS {
+        if let Some(value) = frame.get(*name) {
+            visit(*field, value);
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_responses_event_fields`].
+pub fn visit_responses_event_fields_mut(
+    frame: &mut Value,
+    visit: &mut impl FnMut(ResponsesEventField, &mut Value),
+) {
+    if !is_responses_event(frame) {
+        return;
+    }
+    for (name, field) in RESPONSES_EVENT_FIELDS {
+        if let Some(value) = frame.get_mut(*name) {
+            visit(*field, value);
+        }
+    }
+}
+
+/// Whether a response document is a completion in one of the modelled provider
+/// shapes, whatever was or was not read out of it.
+///
+/// Three markers are shape-qualified rather than bare key presence, because the
+/// key alone is common in unrelated JSON and callers REFUSE a document this
+/// recognises when they could not read it:
+///
+/// * `content` must be an array with at least one object element carrying
+///   `text` or `type` — the Anthropic Messages completion shape. A Spring-Data
+///   `Page` (`{"content": [{"id": 1}], "totalPages": 3}`) is not an AI
+///   response.
+/// * `results` must be an array with at least one object element carrying
+///   `outputText` or `completionReason` — the Bedrock Titan completion shape,
+///   rather than every paginated list endpoint that answers `{"results": []}`.
+/// * A top-level ARRAY document counts only when an element carries
+///   `generated_text` — Hugging Face TGI, whose response has no object root —
+///   or `candidates` — Gemini `streamGenerateContent` without `alt=sse`.
+/// * `message` counts only as an object whose `role` is `assistant` — the
+///   Cohere v2 and Ollama chat completion shape, not an error body's
+///   `{"message": "…"}` string.
+pub fn is_model_response_document(json: &Value) -> bool {
+    const MARKERS: &[&str] = &[
+        "choices",
+        "output_text",
+        "output",
+        // Google Gemini / Vertex `generateContent`.
+        "candidates",
+    ];
+    // Hugging Face TGI: a top-level array whose elements carry `generated_text`;
+    // Gemini non-SSE `streamGenerateContent`: an array of `candidates` frames.
+    if json.is_array() {
+        return array_has_object_with_any(Some(json), &["generated_text", "candidates"]);
+    }
+    let Some(object) = json.as_object() else {
+        return false;
+    };
+    if MARKERS.iter().any(|key| object.contains_key(*key))
+        || object.get("type").and_then(Value::as_str) == Some("content_block_delta")
+    {
+        return true;
+    }
+    // Cohere v2 `/v2/chat` and Ollama `/api/chat`: an OBJECT `message` whose
+    // `role` is `assistant`. Shape-qualified because a bare `message` string is
+    // the most common error-body field there is.
+    if object
+        .get("message")
+        .and_then(|message| message.get("role"))
+        .and_then(Value::as_str)
+        == Some("assistant")
+    {
+        return true;
+    }
+    array_has_object_with_any(object.get("content"), &["text", "type"])
+        || array_has_object_with_any(object.get("results"), &["outputText", "completionReason"])
+}
+
+/// Whether `value` is an array holding at least one object that carries any of
+/// `keys`.
+fn array_has_object_with_any(value: Option<&Value>, keys: &[&str]) -> bool {
+    let Some(items) = value.and_then(Value::as_array) else {
+        return false;
+    };
+    let has_key = |item: &Value| keys.iter().any(|key| item.get(*key).is_some());
+    items.iter().any(has_key)
+}
+
+/// Member names that carry model-authored text in the modelled dialects and in
+/// the common ones beside them (`output` holds the completion, whole or as an
+/// array of tokens, in prediction-style APIs). Used only by
+/// [`carries_unread_text`].
+const TEXT_MEMBERS: &[&str] = &[
+    "text",
+    "content",
+    "output",
+    "output_text",
+    "outputText",
+    "generated_text",
+    "transcript",
+    "refusal",
+    "reasoning",
+    "reasoning_content",
+    "thinking",
+    "summary",
+];
+
+/// Whether a completion document a caller read NO text field from still holds
+/// text: a non-empty string (or an array holding one) under a text-bearing
+/// member name.
+///
+/// The backstop for a completion envelope whose inner shape is new to the
+/// caller. A completion that is genuinely empty (a filtered Gemini candidate
+/// with only a `finishReason`, a `content: null` message) holds none and is not
+/// reported.
+pub fn carries_unread_text(json: &Value) -> bool {
+    if !is_model_response_document(json) {
+        return false;
+    }
+    // Iterative: nesting is chosen by the backend.
+    let mut open: Vec<(bool, &Value)> = vec![(false, json)];
+    while let Some((text_member, value)) = open.pop() {
+        match value {
+            Value::String(text) if text_member && !text.is_empty() => return true,
+            Value::Array(items) => open.extend(items.iter().map(|item| (text_member, item))),
+            Value::Object(members) => open.extend(
+                members
+                    .iter()
+                    .map(|(name, member)| (TEXT_MEMBERS.contains(&name.as_str()), member)),
+            ),
+            _ => {}
+        }
+    }
+    false
+}
+
+/// What one model-authored field of an assistant message holds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MessageField {
+    /// `content`: a string, or an array of content blocks.
+    Content,
+    /// A whole string beside `content`: refusal, reasoning, or tool plan.
+    Text,
+    /// The name of a tool the client is asked to run.
+    ToolName,
+    /// The arguments of that tool: a serialized JSON string (OpenAI, Cohere v2)
+    /// or an already decoded document (Ollama).
+    ToolArguments,
+    /// A decoded JSON document returned beside the completion: the tool outputs
+    /// and documents a Cohere v2 citation cites (`citations[].sources`).
+    Document,
+}
+
+/// String members of an assistant message that reach the client beside
+/// `content`: the OpenAI `refusal`, the chat-dialect `reasoning_content`
+/// (DeepSeek, vLLM) and `reasoning` (OpenRouter), the Ollama `thinking`, and the
+/// Cohere v2 `tool_plan`.
+const MESSAGE_TEXT_MEMBERS: &[&str] = &[
+    "refusal",
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "tool_plan",
+];
+
+/// Visit every model-authored field of one assistant message: `content`, the
+/// [`MESSAGE_TEXT_MEMBERS`], the OpenAI audio reply's `audio.transcript`, the
+/// Cohere v2 `citations[].sources`, the legacy `function_call`, and
+/// `tool_calls[].function`.
+///
+/// The same message object appears as `choices[].message` / `choices[].delta`
+/// (OpenAI and compatible) and as the top-level `message` (Cohere v2 `/v2/chat`,
+/// Ollama `/api/chat`).
+pub fn visit_message_fields<'a>(
+    message: &'a Value,
+    visit: &mut impl FnMut(MessageField, &'a Value),
+) {
+    if let Some(content) = message.get("content") {
+        visit(MessageField::Content, content);
+    }
+    for name in MESSAGE_TEXT_MEMBERS {
+        if let Some(text) = message.get(*name) {
+            visit(MessageField::Text, text);
+        }
+    }
+    if let Some(transcript) = message
+        .get("audio")
+        .and_then(|audio| audio.get("transcript"))
+    {
+        visit(MessageField::Text, transcript);
+    }
+    if let Some(citations) = message.get("citations").and_then(Value::as_array) {
+        for sources in citations.iter().filter_map(|cited| cited.get("sources")) {
+            visit(MessageField::Document, sources);
+        }
+    }
+    let mut visit_function = |function: Option<&'a Value>| {
+        let Some(function) = function else {
+            return;
+        };
+        if let Some(name) = function.get("name") {
+            visit(MessageField::ToolName, name);
+        }
+        if let Some(arguments) = function.get("arguments") {
+            visit(MessageField::ToolArguments, arguments);
+        }
+    };
+    visit_function(message.get("function_call"));
+    if let Some(tool_calls) = message.get("tool_calls").and_then(Value::as_array) {
+        for tool_call in tool_calls {
+            visit_function(tool_call.get("function"));
+        }
+    }
+}
+
+/// Rewriting twin of [`visit_message_fields`]: the same fields, in the same
+/// order.
+pub fn visit_message_fields_mut(
+    message: &mut Value,
+    visit: &mut impl FnMut(MessageField, &mut Value),
+) {
+    if let Some(content) = message.get_mut("content") {
+        visit(MessageField::Content, content);
+    }
+    for name in MESSAGE_TEXT_MEMBERS {
+        if let Some(text) = message.get_mut(*name) {
+            visit(MessageField::Text, text);
+        }
+    }
+    if let Some(transcript) = message
+        .get_mut("audio")
+        .and_then(|audio| audio.get_mut("transcript"))
+    {
+        visit(MessageField::Text, transcript);
+    }
+    if let Some(citations) = message.get_mut("citations").and_then(Value::as_array_mut) {
+        for sources in citations
+            .iter_mut()
+            .filter_map(|cited| cited.get_mut("sources"))
+        {
+            visit(MessageField::Document, sources);
+        }
+    }
+    let mut visit_function = |function: Option<&mut Value>| {
+        let Some(function) = function else {
+            return;
+        };
+        if let Some(name) = function.get_mut("name") {
+            visit(MessageField::ToolName, name);
+        }
+        if let Some(arguments) = function.get_mut("arguments") {
+            visit(MessageField::ToolArguments, arguments);
+        }
+    };
+    visit_function(message.get_mut("function_call"));
+    if let Some(tool_calls) = message.get_mut("tool_calls").and_then(Value::as_array_mut) {
+        for tool_call in tool_calls {
+            visit_function(tool_call.get_mut("function"));
+        }
+    }
+}
+
+/// Visit every assistant message of a response document: `choices[].message`,
+/// `choices[].delta`, and an object `message` at the root. A `message` STRING
+/// (the usual error-body field) is not a message.
+pub fn visit_assistant_messages<'a>(json: &'a Value, visit: &mut impl FnMut(&'a Value)) {
+    if let Some(choices) = json.get("choices").and_then(Value::as_array) {
+        for choice in choices {
+            for container in [choice.get("message"), choice.get("delta")]
+                .into_iter()
+                .flatten()
+            {
+                visit(container);
+            }
+        }
+    }
+    if let Some(message) = json.get("message").filter(|message| message.is_object()) {
+        visit(message);
+    }
+}
+
+/// Rewriting twin of [`visit_assistant_messages`].
+pub fn visit_assistant_messages_mut(json: &mut Value, visit: &mut impl FnMut(&mut Value)) {
+    if let Some(choices) = json.get_mut("choices").and_then(Value::as_array_mut) {
+        for choice in choices {
+            for container in ["message", "delta"] {
+                if let Some(message) = choice.get_mut(container) {
+                    visit(message);
+                }
+            }
+        }
+    }
+    if let Some(message) = json
+        .get_mut("message")
+        .filter(|message| message.is_object())
+    {
+        visit(message);
+    }
+}
+
+/// A field that a record stream delivers in fragments, one per record.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum RecordField {
+    /// Ollama `/api/generate` `response`.
+    OllamaResponse,
+    /// Ollama `/api/chat` `message.content`.
+    OllamaMessageContent,
+    /// Ollama `/api/generate` `thinking`.
+    OllamaThinking,
+    /// Ollama `/api/chat` `message.thinking`.
+    OllamaMessageThinking,
+    /// Cohere v1 `text-generation` `text`.
+    CohereText,
+    /// Cohere v1 tool-planning text: `text` of a `tool-calls-generation` or
+    /// `tool-calls-chunk` event, and `tool_call_delta.text`.
+    CohereToolPlan,
+    /// Cohere v1 `tool-calls-chunk` `tool_call_delta.parameters`, a serialized
+    /// JSON document split across records, per tool index.
+    CohereToolParameters(u64),
+}
+
+impl RecordField {
+    /// The response path of the buffered document this field is a part of.
+    pub fn json_path(self) -> &'static str {
+        match self {
+            Self::OllamaResponse => "$.response",
+            Self::OllamaMessageContent => "$.message.content",
+            Self::OllamaThinking => "$.thinking",
+            Self::OllamaMessageThinking => "$.message.thinking",
+            Self::CohereText | Self::CohereToolPlan => "$.text",
+            Self::CohereToolParameters(_) => "$.tool_calls[*].parameters",
+        }
+    }
+
+    /// Whether the assembled text is a serialized tool-argument document.
+    pub fn is_tool_arguments(self) -> bool {
+        matches!(self, Self::CohereToolParameters(_))
+    }
+}
+
+/// Distinct Cohere v1 tool indexes one stream may open. The index is supplied
+/// by the provider; one past the bound marks the stream unread instead of
+/// growing the map.
+const MAX_RECORD_TOOL_INDEXES: usize = 128;
+
+/// Concatenates the fragments of a record stream into the texts a client
+/// assembles from them. A value split across two records is whole only here.
+#[derive(Debug, Default)]
+pub struct RecordTextAssembler {
+    texts: BTreeMap<RecordField, String>,
+    unread: bool,
+}
+
+impl RecordTextAssembler {
+    /// Fold one record of a JSON record stream. A fragment member that is not a
+    /// string leaves the stream unread.
+    pub fn push(&mut self, record: &Value) {
+        self.fold(record, true);
+    }
+
+    /// [`Self::push`] for a frame [`super::sse::SseReassembler`] reads too. A
+    /// frame that names its event in `type` belongs to a dialect that reuses
+    /// these member names for whole objects (the Responses API `response`, the
+    /// Anthropic `message`), so there only a string is a fragment.
+    pub fn push_frame(&mut self, frame: &Value) {
+        let names_event = frame.get("type").is_some_and(Value::is_string);
+        self.fold(frame, !names_event);
+    }
+
+    fn fold(&mut self, record: &Value, strict: bool) {
+        if let Some(event_type) = cohere_v1_event_type(record) {
+            self.fold_cohere_v1_event(event_type, record);
+            return;
+        }
+        self.append(RecordField::OllamaResponse, record.get("response"), strict);
+        self.append(RecordField::OllamaThinking, record.get("thinking"), strict);
+        if let Some(message) = record.get("message").filter(|message| message.is_object()) {
+            let content = message.get("content");
+            self.append(RecordField::OllamaMessageContent, content, strict);
+            let thinking = message.get("thinking");
+            self.append(RecordField::OllamaMessageThinking, thinking, strict);
+        }
+    }
+
+    fn fold_cohere_v1_event(&mut self, event_type: &str, record: &Value) {
+        let text = match event_type {
+            "text-generation" => RecordField::CohereText,
+            _ => RecordField::CohereToolPlan,
+        };
+        self.append(text, record.get("text"), true);
+        let Some(delta) = record
+            .get("tool_call_delta")
+            .filter(|delta| !delta.is_null())
+        else {
+            return;
+        };
+        self.append(RecordField::CohereToolPlan, delta.get("text"), true);
+        let index = delta.get("index").and_then(Value::as_u64).unwrap_or(0);
+        self.append(
+            RecordField::CohereToolParameters(index),
+            delta.get("parameters"),
+            true,
+        );
+    }
+
+    fn append(&mut self, field: RecordField, fragment: Option<&Value>, strict: bool) {
+        match fragment {
+            None | Some(Value::Null) => {}
+            Some(Value::String(fragment)) => {
+                if self.texts.len() >= MAX_RECORD_TOOL_INDEXES && !self.texts.contains_key(&field) {
+                    self.unread = true;
+                    return;
+                }
+                self.texts.entry(field).or_default().push_str(fragment);
+            }
+            Some(_) => self.unread |= strict,
+        }
+    }
+
+    /// Whether every fragment was a string this type could place. `false` means
+    /// the assembled texts do not cover the stream.
+    pub fn complete(&self) -> bool {
+        !self.unread
+    }
+
+    /// The assembled texts, in a deterministic order.
+    pub fn into_texts(self) -> impl Iterator<Item = (RecordField, String)> {
+        self.texts.into_iter()
+    }
+}

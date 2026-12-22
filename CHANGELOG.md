@@ -1011,6 +1011,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   admission now record a decision whenever Redis is unavailable and the local
   limiter decided.
 
+- **The AI response plugins read the same provider responses and streams.**
+  `ai_response_guard`, `ai_semantic_firewall` and `ai_tool_governor` each kept a
+  list of response shapes of their own. The framing and message fields they read
+  now come from one shared module. `ai_response_guard` reads Cohere v2 and Ollama
+  `/api/chat` messages, Cohere v1 tool calls, Bedrock `generation` /
+  `outputs[]` / `generations[]`, newline-delimited JSON, and the JSON array that
+  Gemini `streamGenerateContent` sends without `alt=sse`, including a value split
+  across records or frames, and `redact` rewrites the events that repeat finished
+  output. `ai_tool_governor` governs the tool calls in newline-delimited JSON
+  (Ollama streams it by default) and in that array under either response setting.
+  A stream these plugins cannot read to its end, and a completion whose text is
+  in a shape the guard does not know, is refused or reported instead of passing
+  as clean. See the [upgrade guide](docs/upgrade_guide.md#ai-response-plugins-read-more-provider-shapes-and-streams).
+
 - **HTTP/3 gRPC calls the gateway answers itself after a backend failure are
   logged with the status the client received (#7824).** When the HTTP/3 to
   gRPC bridge answered a refused, timed-out or deadline-expired backend call

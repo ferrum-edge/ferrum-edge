@@ -18,6 +18,11 @@ use std::time::Duration;
 use tokio::sync::OnceCell;
 use url::{Host, Url};
 
+use super::utils::ai_response_shapes::{
+    JsonRecords, RecordTextAssembler, cohere_v1_event_type, is_json_records_media_type,
+    is_model_response_document, looks_like_json, parse_json_records, stream_frame_array,
+    strip_json_bom,
+};
 use super::utils::body_transform::{
     is_event_stream_content_type, is_framed_grpc_content_type, is_json_content_type,
 };
@@ -1540,7 +1545,8 @@ impl AiSemanticFirewall {
             if !was_governed && !armed {
                 return PluginResult::Continue;
             }
-            if ndjson_records_are_ambiguous(body) {
+            let records = parse_json_records(body, true).unwrap_or_default();
+            if records.ambiguous {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_body(
                     ctx,
@@ -1549,7 +1555,7 @@ impl AiSemanticFirewall {
                 );
             }
             let (segments, fully_parsed) =
-                reassemble_ndjson_response_segments(body, &self.engine.extraction);
+                reassemble_ndjson_response_segments(&records, &self.engine.extraction);
             if !fully_parsed || (segments.is_empty() && armed) {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_buffered_stream(ctx);
@@ -1592,9 +1598,7 @@ impl AiSemanticFirewall {
             // Gemini `streamGenerateContent` without `alt=sse` streams a JSON
             // ARRAY of `GenerateContentResponse` frames; fold it exactly like
             // the SSE form instead of reading only the array root.
-            if let Value::Array(frames) = &json
-                && frames.iter().any(is_gemini_stream_frame)
-            {
+            if let Some(frames) = stream_frame_array(&json) {
                 let (segments, fully_inspectable) =
                     reassemble_json_frame_array_segments(frames, &self.engine.extraction);
                 if !fully_inspectable || segments.is_empty() {
@@ -1618,7 +1622,7 @@ impl AiSemanticFirewall {
                 None,
                 &mut segments,
             );
-            if segments.is_empty() && looks_like_governed_response_json(&json) {
+            if segments.is_empty() && is_model_response_document(&json) {
                 self.set_response_hash(ctx, digest.into_hex());
                 return self.engine.handle_uninspectable_body(
                     ctx,
@@ -4256,8 +4260,14 @@ fn reassemble_sse_response_segments(
     // TGI stream carrying a malformed `token` / `generated_text` or
     // alternative-token text outside the reconstructed completion — is
     // uninspectable for the same reason a `data:` payload that will not parse
-    // is: it may hold client-visible text on a path nothing here reads.
-    let fully_inspectable = parsed.fully_parsed && !reassembler.provider_stream_uninspectable();
+    // is: it may hold client-visible text on a path nothing here reads. So is a
+    // Cohere v1 stream, whose events no reassembly path models.
+    let fully_inspectable = parsed.fully_parsed
+        && !reassembler.provider_stream_uninspectable()
+        && !parsed
+            .frames
+            .iter()
+            .any(|frame| cohere_v1_event_type(frame).is_some());
     let mut segments: Vec<TextSegment> = reassembler
         .into_texts()
         .into_iter()
@@ -4339,42 +4349,22 @@ const NDJSON_INCREMENTAL_RESPONSE_PATHS: &[&str] = &[
     "$.message.thinking",
 ];
 
-/// Whether any NDJSON record of `body` is a duplicate-member JSON document.
-/// Records are split exactly as [`reassemble_ndjson_response_segments`] splits
-/// them (`\n`, trimmed, blank lines skipped).
-fn ndjson_records_are_ambiguous(body: &[u8]) -> bool {
-    let Ok(text) = std::str::from_utf8(strip_json_bom(body)) else {
-        return false;
-    };
-    text.split('\n')
-        .map(str::trim)
-        .filter(|line| !line.is_empty())
-        .any(|line| crate::util::json_dup_keys::str_ambiguity(line).is_some())
-}
-
 /// Reassemble a buffered newline-delimited JSON stream (Ollama
 /// `application/x-ndjson`) into response segments.
 ///
 /// The incremental `response` / `message.content` fragments are concatenated
 /// into one coherent text each (scoring single fragments is meaningless and
-/// lets a phrase split across lines evade every rule); every other enabled
-/// response path is extracted per line (Ollama tool calls arrive whole).
-/// Returns the segments plus whether the body was fully inspectable: valid
-/// UTF-8, every non-empty line a JSON document, and every incremental field a
-/// string.
+/// lets a phrase split across records evade every rule); every other enabled
+/// response path is extracted per record (Ollama tool calls arrive whole).
+/// Returns the segments plus whether the body was fully inspectable: every byte
+/// belongs to a JSON document, every incremental field is a string, and no
+/// record is an event of the Cohere v1 dialect, which no response path reads.
 fn reassemble_ndjson_response_segments(
-    body: &[u8],
+    records: &JsonRecords,
     extraction: &ExtractionConfig,
 ) -> (Vec<TextSegment>, bool) {
-    let Ok(text) = std::str::from_utf8(strip_json_bom(body)) else {
-        return (Vec::new(), false);
-    };
-    let mut fully_parsed = true;
-    let mut response_text = String::new();
-    let mut message_text = String::new();
-    let mut thinking_text = String::new();
-    let mut message_thinking_text = String::new();
-    let per_line_extraction = ExtractionConfig {
+    let mut fully_parsed = records.complete;
+    let per_record_extraction = ExtractionConfig {
         request_json_paths: Vec::new(),
         response_json_paths: extraction
             .response_json_paths
@@ -4383,55 +4373,25 @@ fn reassemble_ndjson_response_segments(
             .cloned()
             .collect(),
     };
+    let mut assembler = RecordTextAssembler::default();
     let mut segments = Vec::new();
-    for (index, line) in text.split('\n').enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let Ok(frame) = serde_json::from_str::<Value>(line) else {
-            fully_parsed = false;
-            continue;
-        };
-        for (field, accumulator) in [
-            ("response", &mut response_text),
-            ("thinking", &mut thinking_text),
-        ] {
-            match frame.get(field) {
-                None | Some(Value::Null) => {}
-                Some(Value::String(fragment)) => accumulator.push_str(fragment),
-                Some(_) => fully_parsed = false,
-            }
-        }
-        if let Some(message) = frame.get("message").and_then(Value::as_object) {
-            for (field, accumulator) in [
-                ("content", &mut message_text),
-                ("thinking", &mut message_thinking_text),
-            ] {
-                match message.get(field) {
-                    None | Some(Value::Null) => {}
-                    Some(Value::String(fragment)) => accumulator.push_str(fragment),
-                    Some(_) => fully_parsed = false,
-                }
-            }
-        }
-        if !per_line_extraction.response_json_paths.is_empty() {
+    for (index, record) in records.records.iter().enumerate() {
+        fully_parsed &= cohere_v1_event_type(record).is_none();
+        assembler.push(record);
+        if !per_record_extraction.response_json_paths.is_empty() {
             extract_response_segments_from_json(
-                &frame,
-                &per_line_extraction,
+                record,
+                &per_record_extraction,
                 Some(format!("ndjson[{index}]")),
                 &mut segments,
             );
         }
     }
+    fully_parsed &= assembler.complete();
     // Answer and reasoning stay separate segments: each is model text the
     // caller receives, and neither may hide a phrase inside the other.
-    for (path, reassembled) in [
-        ("$.response", &response_text),
-        ("$.message.content", &message_text),
-        ("$.thinking", &thinking_text),
-        ("$.message.thinking", &message_thinking_text),
-    ] {
+    for (field, text) in assembler.into_texts() {
+        let path = field.json_path();
         if extraction
             .response_json_paths
             .iter()
@@ -4442,7 +4402,7 @@ fn reassemble_ndjson_response_segments(
                 SegmentKind::AssistantMessage,
                 Some("assistant".to_string()),
                 Some(path.to_string()),
-                reassembled,
+                &text,
                 &mut segments,
             );
         }
@@ -4995,6 +4955,12 @@ impl StreamWindowEngine {
                 && !std::str::from_utf8(&raw[parse_from..])
                     .is_ok_and(sse_data_payloads_are_ambiguous)
                 && !self.reassembler.provider_stream_uninspectable()
+                // No reassembly path models a Cohere v1 stream, whose `text`
+                // fragments would otherwise be scored one frame at a time.
+                && !parsed
+                    .frames
+                    .iter()
+                    .any(|frame| cohere_v1_event_type(frame).is_some())
                 // Gemini candidates are independent client-visible streams, but
                 // release() retains one aggregate overlap. Until overlap is
                 // tracked per candidate, fail closed so padding in one candidate
@@ -5642,8 +5608,9 @@ impl StreamWindowEngine {
 /// provider-native protocols — Anthropic Messages events, Gemini
 /// `streamGenerateContent` frames, and Hugging Face TGI `/generate_stream`
 /// frames. Anything else that carries an event `type` — a future provider's
-/// events — or that [`looks_like_governed_response_json`] recognises is content
-/// this build cannot inspect. Role-only chat deltas and keep-alive frames stay
+/// events — or that [`is_model_response_document`] recognises, or that is a
+/// Cohere v1 stream event (which names itself in `event_type`), is content this
+/// build cannot inspect. Role-only chat deltas and keep-alive frames stay
 /// reassembler-shaped and are NOT flagged.
 fn frame_is_unmapped_governed(frame: &Value) -> bool {
     let event_type = frame.get("type").and_then(Value::as_str);
@@ -5671,7 +5638,9 @@ fn frame_is_unmapped_governed(frame: &Value) -> bool {
     {
         return false;
     }
-    event_type.is_some() || looks_like_governed_response_json(frame)
+    event_type.is_some()
+        || is_model_response_document(frame)
+        || cohere_v1_event_type(frame).is_some()
 }
 
 /// Whether `ch` belongs to a script that is counted one token per character
@@ -9123,17 +9092,12 @@ fn request_path_selects_stream(path: &str) -> bool {
 
 /// Newline-delimited JSON stream media types (Ollama streams
 /// `application/x-ndjson`).
+///
+/// Cohere v1's `application/stream+json` is a record stream too, but its events
+/// carry text and tool calls in members no response path names. It keeps the
+/// ordinary JSON path, which refuses it as more than one document.
 fn is_ndjson_stream_content_type(content_type: &str) -> bool {
-    let media_type = content_type.split(';').next().unwrap_or("").trim();
-    [
-        "application/x-ndjson",
-        "application/ndjson",
-        "application/jsonl",
-        "application/x-jsonlines",
-        "application/jsonlines",
-    ]
-    .iter()
-    .any(|candidate| media_type.eq_ignore_ascii_case(candidate))
+    is_json_records_media_type(content_type) && !is_json_content_type(content_type)
 }
 
 /// Amazon Bedrock's binary `application/vnd.amazon.eventstream` framing, which
@@ -9220,22 +9184,6 @@ fn gateway_response_compression_planned(
         && ctx.gateway_response_compression_algorithm().is_some()
 }
 
-fn strip_json_bom(body: &[u8]) -> &[u8] {
-    body.strip_prefix(&[0xef, 0xbb, 0xbf]).unwrap_or(body)
-}
-
-fn looks_like_json(body: &[u8]) -> bool {
-    let body = strip_json_bom(body);
-    let Some(first) = body
-        .iter()
-        .copied()
-        .find(|byte| !byte.is_ascii_whitespace())
-    else {
-        return false;
-    };
-    matches!(first, b'{' | b'[')
-}
-
 /// Whether a request body is an AI body this plugin is meant to govern, even
 /// when the configured extraction paths produced nothing from it.
 ///
@@ -9300,71 +9248,6 @@ fn looks_like_governed_request_json(json: &Value) -> bool {
     };
     let is_batch_entry = |entry: &Value| entry.get("params").is_some_and(Value::is_object);
     entries.iter().any(is_batch_entry)
-}
-
-/// Response-direction counterpart to [`looks_like_governed_request_json`].
-///
-/// Three markers are shape-qualified rather than bare key presence, because the
-/// key alone is common in unrelated JSON and this test decides whether a body
-/// is REFUSED under `fail_on_uninspectable_body`:
-///
-/// * `content` must be an array with at least one object element carrying
-///   `text` or `type` — the Anthropic Messages completion shape. A Spring-Data
-///   `Page` (`{"content": [{"id": 1}], "totalPages": 3}`) is not an AI
-///   response.
-/// * `results` must be an array with at least one object element carrying
-///   `outputText` or `completionReason` — the Bedrock Titan completion shape,
-///   rather than every paginated list endpoint that answers `{"results": []}`.
-/// * A top-level ARRAY document counts only when an element carries
-///   `generated_text` — Hugging Face TGI, whose response has no object root —
-///   or `candidates` — Gemini `streamGenerateContent` without `alt=sse`.
-/// * `message` counts only as an object whose `role` is `assistant` — the
-///   Cohere v2 and Ollama chat completion shape, not an error body's
-///   `{"message": "…"}` string.
-fn looks_like_governed_response_json(json: &Value) -> bool {
-    const MARKERS: &[&str] = &[
-        "choices",
-        "output_text",
-        "output",
-        // Google Gemini / Vertex `generateContent`.
-        "candidates",
-    ];
-    // Hugging Face TGI: a top-level array whose elements carry `generated_text`;
-    // Gemini non-SSE `streamGenerateContent`: an array of `candidates` frames.
-    if json.is_array() {
-        return array_has_object_with_any(Some(json), &["generated_text", "candidates"]);
-    }
-    let Some(object) = json.as_object() else {
-        return false;
-    };
-    if MARKERS.iter().any(|key| object.contains_key(*key))
-        || object.get("type").and_then(Value::as_str) == Some("content_block_delta")
-    {
-        return true;
-    }
-    // Cohere v2 `/v2/chat` and Ollama `/api/chat`: an OBJECT `message` whose
-    // `role` is `assistant`. Shape-qualified because a bare `message` string is
-    // the most common error-body field there is.
-    if object
-        .get("message")
-        .and_then(|message| message.get("role"))
-        .and_then(Value::as_str)
-        == Some("assistant")
-    {
-        return true;
-    }
-    array_has_object_with_any(object.get("content"), &["text", "type"])
-        || array_has_object_with_any(object.get("results"), &["outputText", "completionReason"])
-}
-
-/// Whether `value` is an array holding at least one object that carries any of
-/// `keys`. Used to shape-qualify the generic response markers above.
-fn array_has_object_with_any(value: Option<&Value>, keys: &[&str]) -> bool {
-    let Some(items) = value.and_then(Value::as_array) else {
-        return false;
-    };
-    let has_key = |item: &Value| keys.iter().any(|key| item.get(*key).is_some());
-    items.iter().any(has_key)
 }
 
 fn decompress_within_limit(encoding: &str, data: &[u8]) -> Option<Vec<u8>> {

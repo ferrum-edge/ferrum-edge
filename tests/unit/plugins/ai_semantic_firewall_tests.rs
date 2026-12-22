@@ -12635,6 +12635,35 @@ async fn duplicate_member_stream_window_is_cut() {
     );
 }
 
+/// No reassembly path models Cohere v1 events. A window of them is uninspectable
+/// as a whole: scoring each `text` fragment on its own would let a phrase that
+/// spans two of them through.
+#[tokio::test]
+async fn cohere_v1_event_stream_window_is_cut() {
+    let server = nonmatching_embedding_server().await;
+    let mut config = inspect_config();
+    config["on_error"] = json!("reject");
+    config["provider"] = provider(&format!("{}/v1/embeddings", server.uri()));
+    let firewall = plugin(&config);
+    let ctx = inspect_marked_ctx();
+    let mut inspector = firewall
+        .response_stream_inspector(&ctx, 200, Some("text/event-stream"))
+        .expect("inspector for event stream");
+    let stream = b"data: {\"event_type\":\"stream-start\",\"generation_id\":\"g\"}\n\n\
+data: {\"event_type\":\"text-generation\",\"text\":\"This is harmless \"}\n\n\
+data: {\"event_type\":\"text-generation\",\"text\":\"governed text.\"}\n\n";
+    let cut_on_chunk = matches!(
+        inspector
+            .on_chunk(&bytes::Bytes::copy_from_slice(stream))
+            .await,
+        ResponseStreamAction::Terminate(_)
+    );
+    assert!(
+        cut_on_chunk || matches!(inspector.on_end().await, ResponseStreamAction::Terminate(_)),
+        "a stream no reassembly path models must be cut"
+    );
+}
+
 /// dsf F1 (round 2): the buffered SSE screen keeps the stream scope, so an
 /// event stream this instance does not govern (here an unrelated exchange)
 /// keeps streaming untouched even when a payload repeats a member name.

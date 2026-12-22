@@ -343,6 +343,36 @@ certificates imported without their account. Keep the external renewal in
 place until the acme build has renewed each certificate (see
 [admin_api.md → ACME-Issued Certificates](admin_api.md#acme-issued-certificates)).
 
+### AI response plugins read more provider shapes and streams
+
+**Behavior change.** `ai_response_guard`, `ai_semantic_firewall` and
+`ai_tool_governor` now share one description of provider responses, so
+responses that one of them passed without reading are now inspected, and one it
+cannot read is refused by an enforcing configuration.
+
+- `ai_response_guard` in content mode reads Cohere v2 and Ollama `/api/chat`
+  messages, Ollama `thinking`, Cohere v1 tool calls, Bedrock InvokeModel
+  results, newline-delimited JSON, and the JSON array of frames that Gemini
+  `streamGenerateContent` sends without `alt=sse`. `max_completion_length`
+  counts the assembled text of such a stream. A match in newline-delimited JSON
+  cannot be redacted in content mode and answers `502`.
+- `ai_response_guard` answers `502` under `reject` and `redact` for a completion
+  that holds text in a shape it does not know. The recorded reason is
+  `unrecognized_completion_shape`; `warn` records it and passes the response.
+- `ai_tool_governor` governs newline-delimited JSON and Gemini's JSON array under
+  either `response_tool_calls` or `streaming_response_tool_calls`, whether or not
+  the request asked for a stream. In `enforce`, such a stream that cannot be
+  read to its end answers `502`.
+- `ai_semantic_firewall` treats a Cohere v1 event stream as uninspectable, as it
+  already did the newline-delimited form.
+
+**What to do.** Nothing if your backends answer in these shapes and your rules
+should apply to them. To see what a rule now matches before it refuses anything,
+run `ai_response_guard` with `action: warn` or `ai_tool_governor` with
+`mode: dry_run` and read the plugin's metadata in the transaction log. Scope the
+plugins to AI routes: a governed route that also serves newline-delimited JSON
+of another kind now has that body inspected.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
