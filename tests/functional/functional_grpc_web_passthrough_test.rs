@@ -704,8 +704,10 @@ async fn grpc_declared_request_answered_in_json_is_billed_and_guarded_as_http() 
                 "cache_invalidation_min_age_ms": 0,
                 "cleanup_interval_seconds": 0,
             })),
+            // The document is not a completion, so only a whole-body scan reads it.
             scoped("guard", "guarded", "ai_response_guard", json!({
                 "pii_patterns": ["email"],
+                "scan_fields": "all",
                 "action": "reject",
             })),
             scoped("guard-grpc", "enrolled", "ai_response_guard", json!({
