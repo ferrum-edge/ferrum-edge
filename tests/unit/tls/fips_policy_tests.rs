@@ -19,6 +19,8 @@ use ferrum_edge::fips::policy;
 use ferrum_edge::time_compat::UtcTimestamp;
 use serde_json::json;
 
+use crate::unit::env_lock::EnvGuard;
+
 fn plugin(name: &str, config: serde_json::Value) -> PluginConfig {
     PluginConfig {
         labels: Default::default(),
@@ -436,11 +438,15 @@ fn env_policy_rejects_unset_sql_db_tls_mode_without_verifying_url_params() {
 fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
     // docs/database_tls.md documents URL-owned TLS as a supported alternative
     // to FERRUM_DB_TLS_MODE; verifying URL parameters must keep working under
-    // enforced FIPS when the env var is unset.
+    // enforced FIPS when the env var is unset. The client certificate each URL
+    // also needs is the subject of `fips_sql_client_auth_tests`.
+    let env = EnvGuard::new(&["PGPASSWORD", "PGPASSFILE"]);
+    env.unset("PGPASSWORD");
+    env.unset("PGPASSFILE");
     for (db_type, db_url) in [
         (
             "postgres",
-            "postgres://user:s3cret@db.example/ferrum?sslmode=verify-full",
+            "postgres://user@db.example/ferrum?sslmode=verify-full",
         ),
         (
             "postgres",
@@ -448,22 +454,24 @@ fn env_policy_accepts_unset_sql_db_tls_mode_with_url_owned_verifying_params() {
         ),
         (
             "mysql",
-            "mysql://user:s3cret@db.example/ferrum?ssl-mode=VERIFY_IDENTITY",
+            "mysql://user@db.example/ferrum?ssl-mode=VERIFY_IDENTITY",
         ),
         ("mysql", "mysql://db.example/ferrum?ssl_mode=VERIFY_CA"),
         (
-            "POSTGRES",
+            "postgres",
             "postgres://db.example/ferrum?SSLMode=verify-full",
         ),
         (
-            "MYSQL",
+            "mysql",
             "mysql://db.example/ferrum?SSL-Mode=VERIFY_IDENTITY",
         ),
     ] {
         let env_config = EnvConfig {
             db_type: Some(db_type.to_string()),
             db_tls_mode: None,
-            db_url: Some(db_url.to_string()),
+            db_url: Some(format!(
+                "{db_url}&ssl-cert=/certs/client.crt&ssl-key=/certs/client.key"
+            )),
             ..EnvConfig::default()
         };
         policy::check_env_config_enforced(&env_config)
@@ -512,16 +520,20 @@ fn env_policy_holds_failover_and_replica_urls_to_the_same_sql_tls_standard() {
         "URL material must never leak: {err}"
     );
 
+    let with_client_certificate =
+        |url: &str| format!("{url}&ssl-cert=/certs/client.crt&ssl-key=/certs/client.key");
     let all_verified = EnvConfig {
         db_type: Some("mysql".to_string()),
         db_tls_mode: None,
-        db_url: Some(
-            "mysql://user:s3cret@primary.example/ferrum?ssl-mode=VERIFY_IDENTITY".to_string(),
-        ),
-        db_failover_urls: vec!["mysql://standby.example/ferrum?ssl-mode=VERIFY_CA".to_string()],
-        db_read_replica_url: Some(
-            "mysql://replica.example/ferrum?ssl_mode=VERIFY_IDENTITY".to_string(),
-        ),
+        db_url: Some(with_client_certificate(
+            "mysql://user@primary.example/ferrum?ssl-mode=VERIFY_IDENTITY",
+        )),
+        db_failover_urls: vec![with_client_certificate(
+            "mysql://standby.example/ferrum?ssl-mode=VERIFY_CA",
+        )],
+        db_read_replica_url: Some(with_client_certificate(
+            "mysql://replica.example/ferrum?ssl_mode=VERIFY_IDENTITY",
+        )),
         ..EnvConfig::default()
     };
     policy::check_env_config_enforced(&all_verified)

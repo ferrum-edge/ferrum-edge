@@ -85,7 +85,9 @@ use url::Url;
 use super::utils::auth_flow::constant_time_eq;
 use super::{Plugin, PluginHttpClient, PluginResult, RequestContext};
 use crate::dns::DnsCacheResolver;
-use crate::plugins::utils::http_client::{DedicatedClientAlpn, DedicatedPluginClient};
+use crate::plugins::utils::http_client::{
+    DedicatedClientAlpn, DedicatedPluginClient, DedicatedVerification,
+};
 use crate::proxy::headers::{
     SecondaryRequestHostPolicy, field_names_equivalent_for_backends,
     filter_secondary_request_headers,
@@ -647,7 +649,7 @@ FERRUM_BACKEND_ALLOW_IPS / FERRUM_BACKEND_DENY_CIDRS."
         let gateway_base_url = format!("{}://127.0.0.1:{}", scheme, gateway_port);
 
         let dns_cache = http_client.dns_cache().cloned();
-        let build_load_test_client = move |crl_tls: Option<rustls::ClientConfig>| {
+        let build_load_test_client = move |verified_tls: Option<rustls::ClientConfig>| {
             let mut load_test_builder = reqwest::Client::builder()
                 // Ignore ambient HTTP_PROXY/HTTPS_PROXY/ALL_PROXY/NO_PROXY process
                 // state so self-directed load traffic cannot be relayed off-box by
@@ -673,20 +675,27 @@ FERRUM_BACKEND_ALLOW_IPS / FERRUM_BACKEND_DENY_CIDRS."
             }
             // Verified HTTPS loopback traffic applies the gateway CRLs when
             // they are enforced (issue #6651).
-            if let Some(tls) = crl_tls {
+            if let Some(tls) = verified_tls {
                 load_test_builder = load_test_builder.use_preconfigured_tls(tls);
             }
             load_test_builder
                 .build()
-                .map_err(|_| "load_testing: failed to build HTTP client".to_string())
+                .map_err(|_| "failed to build HTTP client".to_string())
         };
-        let load_test_client = http_client.dedicated_client(
-            gateway_tls && !gateway_tls_no_verify,
-            None,
-            None,
-            DedicatedClientAlpn::Http1Only,
-            build_load_test_client,
-        )?;
+        let verification = if gateway_tls && !gateway_tls_no_verify {
+            DedicatedVerification::Full
+        } else {
+            DedicatedVerification::Disabled
+        };
+        let load_test_client = http_client
+            .dedicated_client(
+                verification,
+                None,
+                None,
+                DedicatedClientAlpn::Http1Only,
+                build_load_test_client,
+            )
+            .map_err(|error| format!("load_testing: {error}"))?;
 
         let allow_plaintext = optional_bool(config, "allow_plaintext")?.unwrap_or(false);
         let gateway_addresses =

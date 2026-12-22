@@ -37959,7 +37959,9 @@ components:
         circuit-breaker, or transport checks can still fail later. In
         `pre_proxy` mode the function response can inject request headers and
         metadata before the backend call. In `terminate` mode the function
-        response is returned directly to the client. Native gRPC terminate
+        response is returned directly to the client. The function is not called
+        for a WebSocket upgrade, so a route that carries the plugin refuses one
+        with 403. Native gRPC terminate
         requires a JSON contract with `grpc_status` plus optional
         `message_base64` (raw protobuf bytes), `grpc_message`,
         `status_details_base64`, and custom `trailers`; the gateway frames an
@@ -40744,7 +40746,8 @@ components:
       additionalProperties: false
       description: >-
         Plugin: ai_request_guard — Validates and constrains AI/LLM API
-        requests. All five numeric limits (`max_tokens_limit`,
+        requests. It does not read WebSocket messages, so a route that carries
+        it refuses a WebSocket upgrade with 403. All five numeric limits (`max_tokens_limit`,
         `default_max_tokens`, `max_choices`, `max_messages`,
         `max_prompt_characters`) are unsigned 64-bit integers: negative, fractional, and above-`uint64`
         values are rejected at plugin construction, and `0` is a valid,
@@ -43184,7 +43187,7 @@ components:
                     enum: [allow, deny]
             resources:
               type: [object, "null"]
-              description: Public resource URI (mcp://{server_id}/...) or public resource-template URI (as resources/templates/list publishes it) to policy. A resource or template whose action is not allow is omitted from resources/list or resources/templates/list. resources/read is decided once the URI resolves to an upstream binding, before any upstream initialize or dispatch, and answers JSON-RPC -32001 when refused; an entry for the exact requested public URI wins, otherwise every catalog binding of the same upstream URI decides and any deny wins (each exact resource with that upstream URI and each matching template), so a denied resource cannot be read through an allowed template under another public spelling and a denied template covers the exact resources it matches (they are not listed either). Configured denies are decided from configuration against the resolved upstream URI (a deny key in mcp://{server_id}/... form is decoded at plugin load, and a template deny key must be a valid public resource-template URI or the configuration is rejected), so a deny holds even when that server's resources or templates have never listed; with a deny default, a template-routed read whose server's resources/list has never succeeded fails closed with -32006. The key set is operator-defined; each entry is a closed object.
+              description: Public resource URI (mcp://{server_id}/...) or public resource-template URI (as resources/templates/list publishes it) to policy. A resource or template whose action is not allow is omitted from resources/list or resources/templates/list. resources/read is decided once the URI resolves to an upstream binding, before any upstream initialize or dispatch, and answers JSON-RPC -32001 when refused; an entry for the exact requested public URI wins, otherwise every catalog binding of the same upstream URI decides and any deny wins (each exact resource with that upstream URI and each matching template), so a denied resource cannot be read through an allowed template under another public spelling and a denied template covers the exact resources it matches (they are not listed either). Configured denies are decided from configuration against the resolved upstream URI (a deny key in mcp://{server_id}/... form is decoded at plugin load, and a template deny key must be a valid public resource-template URI or the configuration is rejected), so a deny holds even when that server's resources or templates have never listed. Denies compare the resource rather than its spelling, so percent-encoding, scheme and authority case, dot and empty path segments, and a fragment do not distinguish resources, and while the policy can deny a resource a URI percent-encoded more than 8 levels deep answers -32001 (a deny key nested that deep is rejected at plugin load). With a deny default, an allowed template covers only the resources below it, so a read whose decoded and resolved URI matches no allowed template or allowed exact resource is refused. Also with a deny default, a template-routed read whose server's resources/list has never succeeded fails closed with -32006. The key set is operator-defined; each entry is a closed object.
               additionalProperties:
                 type: object
                 additionalProperties: false

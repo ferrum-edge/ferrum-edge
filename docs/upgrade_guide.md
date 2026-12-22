@@ -451,6 +451,28 @@ place until the acme build has renewed each certificate (see
 
 **Action.** Check `policy.methods` for gRPC methods that clients reach through a prefixed route: they now need an `allow` under `default_action: deny`. On a proxy where the instance can deny a method or rewrites gRPC Agent Cards (the default), a retry moves to another upstream target only when that target has the same backend path.
 
+### Backend TLS sessions end with the server certificate
+
+**Behaviour change.** A TLS session with a backend is now reused only until the
+certificate chain the gateway accepted for it expires (see
+[Session resumption](backend_mtls.md#session-resumption)). On 1.1.1 a session
+could be resumed after that, and a resumed handshake does not check the
+certificate again.
+
+**Who is affected.** Backends and other TLS servers (health-check targets, log
+sinks, LDAP, SMTP and plugin HTTP endpoints) that keep serving an expired
+certificate while verification is on. New connections to them now fail as soon
+as the certificate expires; before, they could keep working until the sessions
+ran out or the gateway restarted. Established connections are not closed.
+
+**What else changes.** When a server renews its certificate, new connections to
+it do full handshakes from the moment the old certificate expires until the
+gateway rebuilds that client's TLS config (a backend TLS reload, a change of
+the backend's TLS settings, or a restart).
+
+**Operator action:** renew server certificates before they expire. None if they
+already are.
+
 ### Consistent hashing honours target weights (#8058)
 
 **Behaviour change.** `consistent_hashing` now sizes each target's share of
@@ -509,6 +531,23 @@ private. Neighbouring addresses are not affected. The list is in
 
 **How to prepare:** if you need such a backend, add its exact address to
 `FERRUM_BACKEND_ALLOW_CIDRS`, for example `168.63.129.16/32`.
+
+### `mcp_gateway` resource denies cover every spelling of a resource
+
+In `aggregate_router` mode, a `policy.resources` deny, or a deny default, now
+covers every spelling of the resource it names. A `resources/read` is refused
+with `-32001` when its upstream URI names a denied resource after
+percent-decoding, dot-segment resolution, or lowercasing of the scheme and
+authority. Before, only the literal upstream URI was compared.
+
+If two resources of one server differ only in one of these ways and just one of
+them is denied, both are now refused. Add an `allow` entry for the exact public
+URI of the one that must stay readable. A deny key with more than 8 levels of
+nested percent-encoding is rejected at load.
+
+With a deny default, an allowed template no longer allows a value that leads out
+of it: `../private/x` in `file:///srv/public/{path}` is refused. Allow the
+resource it names, or a template that covers it, if clients need it.
 
 ### Configured regular expressions have size limits
 
@@ -610,6 +649,43 @@ certificate if nothing uses it. See
 The same check covers the new opt-in group: a list with only `X25519MLKEM768`
 is refused where DTLS is in use.
 
+### FIPS mode refuses password login to PostgreSQL and MySQL (#8110)
+
+**Breaking with `FERRUM_FIPS_MODE=enforce`.** The PostgreSQL and MySQL drivers
+compute password authentication outside the validated module. 1.1.1 admitted
+such a config store; now startup and `ferrum-edge validate` refuse it.
+
+**Who is affected.** A deployment that sets `FERRUM_FIPS_MODE=enforce` and has a
+PostgreSQL or MySQL URL in `FERRUM_DB_URL`, `FERRUM_DB_FAILOVER_URLS` or
+`FERRUM_DB_READ_REPLICA_URL`, when any of these is true:
+
+- the URL has a password, or for PostgreSQL the driver finds one in `PGPASSWORD`
+  or in the password file (`PGPASSFILE`, or `.pgpass` in the home directory);
+- the gateway has no client certificate and key for that URL; or
+- `FERRUM_DB_TYPE` is not exactly `postgres` or `mysql` (`POSTGRES`, for
+  example), or does not match the scheme of the URL.
+
+SQLite, MongoDB (refused as before) and deployments with FIPS mode `off` are not
+affected.
+
+**How to fix, before upgrading.** 1.1.1 already supports certificate login, so
+switch first and upgrade afterwards:
+
+1. On every database server, primary, failover and replica, let the gateway's
+   role log in with a client certificate and no password. For PostgreSQL that is
+   the `cert` method in `pg_hba.conf`; for MySQL an account with an empty
+   password and a `REQUIRE` clause. The statements, and what an empty MySQL
+   password means, are in
+   [SQL config stores](fips.md#sql-config-stores-client-certificate-no-password).
+2. Set `FERRUM_DB_TLS_CLIENT_CERT_PATH` and `FERRUM_DB_TLS_CLIENT_KEY_PATH`, or
+   the certificate parameters of each URL if `FERRUM_DB_TLS_MODE` is unset.
+3. Remove the password from every URL, and unset `PGPASSWORD`. Changing
+   `FERRUM_DB_URL` changes the destination that spooled audit records are bound
+   to, so let the audit spool drain before the restart.
+4. Run the new binary's `ferrum-edge validate` with the production settings, in
+   the gateway's own environment, so that it sees the same environment variables
+   and password file.
+
 ### A hostless HTTPRoute is served on every listener it attaches to (#7845)
 
 **Behaviour change.** An HTTPRoute or GRPCRoute with no `hostnames` whose
@@ -646,6 +722,22 @@ listeners adds `-host<n>-listener-<digest>` for each one, including the first.
 Dashboards, alerts and log queries that name the old ID (the `proxy_id` metric
 label and log field) need the new one, and per-proxy runtime state such as
 circuit breakers and passive health starts fresh under it.
+
+### WebSocket upgrades are refused on routes with a serverless function or AI request guard
+
+**Breaking for routes that serve WebSocket traffic beside one of these
+plugins (#8149).** `serverless_function` and `ai_request_guard` run on HTTP and gRPC
+only. A WebSocket upgrade on their routes used to reach the backend without
+them. It is now refused before any plugin runs, with `403` and
+`{"error":"Request protocol not permitted on this route"}`, logged with
+`rejection_phase: "route_protocol_admission"`. This applies to every
+configuration of both plugins, and a global instance applies it to every
+HTTP-family route. HTTP and gRPC requests are unaffected.
+
+**What to do.** Serve WebSocket traffic from a separate route that does not
+carry these plugins, and attach a policy that supports WebSocket there (an
+authentication plugin, `opa`, `access_control`). Replace a global instance with
+proxy or proxy-group instances if some routes serve WebSocket.
 
 ### HEAD responses lose Content-Length under response_transformer body rules (#7652)
 
@@ -1019,6 +1111,30 @@ SSRF/scheme validation` instead of a repeated poll failure).
 **How to fix.** Point the URL at the real federation bundle endpoint or remote
 control plane, by hostname or by a unicast address. Loopback stays accepted.
 
+### eBPF capture keeps the outbound capture port for the proxy
+
+**Breaking for an application that listens on the outbound capture port** (the
+port of `FERRUM_MESH_OUTBOUND_LISTEN_ADDR`, default `15001`) in a pod enrolled by
+the node-agent with `captureMode: ebpf`. Its TCP `bind()` to that port, on any
+address, now fails with `EPERM` ("Operation not permitted"). Before, it succeeded
+or failed depending on whether the proxy already had the port. This extends the
+rule that injected sidecars with `iptables` capture follow (#8115) to eBPF
+capture.
+
+**Action.** Before upgrading, look for containers in enrolled pods that listen on
+the port, and move them to another one, or change the capture port on the
+node-agent and the proxy together. Do not run an application container as
+`FERRUM_MESH_PROXY_UID` (default `1337`). If a pod sets
+`net.ipv4.ip_local_port_range` to a range that contains the capture port, add the
+port to the pod's `net.ipv4.ip_local_reserved_ports`.
+
+Running pods get the rule when the upgraded node-agent enrolls them again. An
+application that already listens on the port keeps it until the pod is recreated;
+in NodeWaypoint, alert on
+`ferrum_mesh_node_waypoint_outbound_capture_port_conflicts` staying above zero to
+find such pods. See "The outbound capture port belongs to the proxy" in
+`docs/mesh.md`.
+
 ### Gateway API data planes: Secret RBAC, a withdrawn-listener metric, and retries while disconnected (#8061)
 
 Not breaking. Three changes for data planes that serve Kubernetes Gateway API
@@ -1134,6 +1250,28 @@ TCPRoute and listener.
 **Change.** When a route rewrites the request path, `a2a_gateway` now applies its final request-body check as it does without a rewrite. A request whose method changes after admission, or whose final body can no longer be classified, is refused with the responses described in [`docs/plugins/a2a_gateway.md`](plugins/a2a_gateway.md). The card URL in a rewritten Agent Card now uses the path the client requested.
 
 **Action.** None, unless a body transform on such a route changes the JSON-RPC method on purpose. Allow the resulting method in `policy.methods`.
+
+### Mesh DNS answers a Service's name only from its own namespace
+
+With `FERRUM_MESH_DNS_PROXY_ENABLED=true`, a ServiceEntry host that is a name in
+the cluster domain is answered only when the ServiceEntry is in the namespace
+the name belongs to, or in the mesh root namespace. `payments.bank.svc.cluster.local`
+declared in another namespace is left to the upstream resolver, which answers
+the real Service. This covers Service and pod names, `clusterset.local` names,
+wildcards over them, and `payments.bank` when that Service exists. A wildcard
+over a single label (`*.internal`) declared outside the namespace of that name
+answers only for workloads in the ServiceEntry's own namespace.
+
+An external host declared in several namespaces used to be answered with the
+endpoints of all of them. It is now answered from one namespace: the workload's
+own, then the mesh root namespace, then the one with the oldest entry.
+
+**How to check.** Look for `mesh DNS proxy` in
+`status.ferrum.translation.deferred_fields` of your ServiceEntries. The data
+plane also logs a warning that names the ServiceEntry.
+
+**How to fix.** Declare the ServiceEntry in the namespace the name belongs to,
+or in the mesh root namespace when it should answer for the whole mesh.
 
 ### Per-route admission for oversized Kubernetes route expansions and dispatch configs
 

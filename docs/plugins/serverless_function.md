@@ -9,6 +9,8 @@ Invokes AWS Lambda, Azure Functions, or Google Cloud Functions as middleware in 
 - **`pre_proxy`** (default) — calls the function with request context, injects response headers/metadata into the proxied request, then continues to the backend.
 - **`terminate`** — calls the function and returns its response directly to the client, bypassing backend proxying.
 
+**WebSocket:** the function is not called for a WebSocket upgrade, so a route that carries this plugin refuses one with `403` / `rejection_phase: "route_protocol_admission"` in both modes, whatever `on_error` says. A global instance applies this to every HTTP-family route. Serve WebSocket traffic from a route without the plugin.
+
 ## Provider Configuration
 
 **AWS Lambda** — uses the Lambda Invoke API with SigV4 request signing:

@@ -28,6 +28,9 @@ use url::Url;
 
 use crate::config::types::{BackendScheme, BackendTlsConfig, Consumer};
 use crate::plugins::utils::auth_flow::ExternalIdentityRealm;
+use crate::plugins::utils::resource_uri::{
+    ResourceUriForms, ResourceUriPattern, ResourceUriReadings, canonical_resource_uri,
+};
 use crate::plugins::utils::{mcp_jsonrpc, redacted_endpoint_url_str};
 use crate::util::unknown_keys::reject_unknown_keys;
 
@@ -463,15 +466,16 @@ struct McpPolicy {
     resources: HashMap<String, PolicyAction>,
     /// Every configured exact-resource deny (`policy.resources` key without a
     /// `{...}` expression, in `mcp://{server_id}/...` form) decoded to its
-    /// `(server_id, upstream URI)` identity at load. Reads and lists compare
-    /// it directly against the resolved upstream URI, so a deny never depends
-    /// on that resource having been discovered in this session.
+    /// `(server_id, canonical upstream URI)` identity at load. Reads and lists
+    /// compare it with every form of the resolved upstream URI
+    /// ([`ResourceUriForms`]), so a deny never depends on that resource having
+    /// been discovered in this session, nor on how the client spelled it.
     exact_resource_denies: HashSet<(String, String)>,
     /// Every configured resource-template deny (`policy.resources` key with a
     /// `{...}` expression) compiled at load to `(server_id, upstream URI
-    /// template matcher)`, the same matcher discovered templates use. Like
-    /// exact denies, it decides without the session's template catalog.
-    template_resource_denies: Vec<(String, Arc<Regex>)>,
+    /// template pattern)`. Like exact denies, it decides without the session's
+    /// template catalog and for every form of the upstream URI.
+    template_resource_denies: Vec<(String, ResourceUriPattern)>,
     /// Every ACL group name referenced by a `policy.tools.*.allowed_groups` or
     /// `denied_groups` list, interned at config load to its bit position in an
     /// [`McpGroupSet`]. Empty when no tool entry carries a group condition, in
@@ -503,18 +507,29 @@ impl McpPolicy {
             .unwrap_or(self.default_resource_action)
     }
 
+    /// Whether any resource deny is configured by key.
+    fn has_configured_resource_denies(&self) -> bool {
+        !self.exact_resource_denies.is_empty() || !self.template_resource_denies.is_empty()
+    }
+
+    /// Whether some resource read can be refused at all.
+    fn may_deny_resources(&self) -> bool {
+        self.default_resource_action != PolicyAction::Allow || self.has_configured_resource_denies()
+    }
+
     /// Whether a configured exact or template deny covers this upstream
     /// resource of `server_id`, decided from configuration alone.
-    fn configured_resource_deny(&self, server_id: &str, upstream_uri: &str) -> bool {
+    fn configured_resource_deny(&self, server_id: &str, upstream_uri: &ResourceUriForms) -> bool {
         (!self.exact_resource_denies.is_empty()
-            && self
-                .exact_resource_denies
-                .contains(&(server_id.to_string(), upstream_uri.to_string())))
+            && upstream_uri.iter().any(|form| {
+                self.exact_resource_denies
+                    .contains(&(server_id.to_string(), form.to_string()))
+            }))
             || self
                 .template_resource_denies
                 .iter()
-                .any(|(deny_server, matcher)| {
-                    deny_server == server_id && matcher.is_match(upstream_uri)
+                .any(|(deny_server, pattern)| {
+                    deny_server == server_id && pattern.matches(upstream_uri)
                 })
     }
 
@@ -1107,6 +1122,8 @@ struct PromptCatalogEntry {
 struct ResourceCatalogEntry {
     public_uri: String,
     upstream_uri: String,
+    /// [`canonical_resource_uri`] of `upstream_uri`; `None` when it has none.
+    canonical_upstream_uri: Option<String>,
     server_id: String,
     namespace: String,
     name: Option<String>,
@@ -1126,6 +1143,8 @@ struct ResourceTemplateCatalogEntry {
     annotations: Option<Value>,
     icons: Option<Value>,
     uri_template_regex: Arc<Regex>,
+    /// The template as resource policy compares it; `uri_template_regex` routes.
+    policy_pattern: Option<Arc<ResourceUriPattern>>,
 }
 
 struct RequestRewrite<'a> {
@@ -5027,6 +5046,7 @@ impl McpGateway {
         let public_uri = public_resource_uri(&server.server_id, &upstream_uri);
         Some(ResourceCatalogEntry {
             public_uri,
+            canonical_upstream_uri: canonical_resource_uri(&upstream_uri),
             upstream_uri,
             server_id: server.server_id.clone(),
             namespace: server.namespace.clone(),
@@ -5063,6 +5083,7 @@ impl McpGateway {
                 return None;
             }
         };
+        let policy_pattern = ResourceUriPattern::new(&upstream_uri_template).map(Arc::new);
         Some(ResourceTemplateCatalogEntry {
             public_uri_template: public_resource_template_uri(
                 &server.server_id,
@@ -5089,6 +5110,7 @@ impl McpGateway {
             annotations: item.get("annotations").cloned(),
             icons: item.get("icons").cloned(),
             uri_template_regex,
+            policy_pattern,
         })
     }
 
@@ -6007,6 +6029,16 @@ impl McpGateway {
     /// matching enabled template. A read with no binding falls back to
     /// `policy.default_resource_action`.
     ///
+    /// "The same upstream URI" means the same resource: denies are compared
+    /// with every form of the URI ([`ResourceUriForms`]), because the upstream
+    /// may decode or normalize it before its lookup. A URI with no such form is
+    /// refused while this policy can refuse anything.
+    ///
+    /// With a non-allow default, a read bound only by templates must also stay
+    /// inside them once its URI is decoded and resolved
+    /// ([`Self::allow_covers_resolved_resource`]); otherwise it names a resource
+    /// no entry allows and the default decides.
+    ///
     /// With a non-allow default, an exact resource that was never discovered
     /// would deny a read routed through an allowed template; when this
     /// server's exact-resource list has never succeeded that cannot be ruled
@@ -6021,29 +6053,45 @@ impl McpGateway {
         if let Some(action) = self.policy.resources.get(public_uri) {
             return Some(*action);
         }
-        if self
-            .policy
-            .configured_resource_deny(server_id, upstream_uri)
-        {
+        if !self.policy.may_deny_resources() {
+            return Some(PolicyAction::Allow);
+        }
+        let Some(forms) = ResourceUriForms::of(upstream_uri) else {
+            return Some(PolicyAction::Deny);
+        };
+        if self.policy.configured_resource_deny(server_id, &forms) {
             return Some(PolicyAction::Deny);
         }
         let mut exact_bound = false;
-        for entry in catalog
-            .resources
-            .values()
-            .filter(|entry| entry.server_id == server_id && entry.upstream_uri == upstream_uri)
-        {
-            exact_bound = true;
+        for entry in catalog.resources.values().filter(|entry| {
+            entry.server_id == server_id
+                && (entry.upstream_uri == upstream_uri
+                    || entry
+                        .canonical_upstream_uri
+                        .as_deref()
+                        .is_some_and(|canonical| forms.contains(canonical)))
+        }) {
+            exact_bound |= entry.upstream_uri == upstream_uri;
             let action = self.policy.action_for_resource(&entry.public_uri);
             if action != PolicyAction::Allow {
                 return Some(action);
             }
         }
         let mut template_bound = false;
-        for entry in catalog.resource_templates.values().filter(|entry| {
-            entry.server_id == server_id && entry.uri_template_regex.is_match(upstream_uri)
-        }) {
-            template_bound = true;
+        for entry in catalog.resource_templates.values() {
+            if entry.server_id != server_id {
+                continue;
+            }
+            let routes = entry.uri_template_regex.is_match(upstream_uri);
+            if !routes
+                && !entry
+                    .policy_pattern
+                    .as_deref()
+                    .is_some_and(|pattern| pattern.matches(&forms))
+            {
+                continue;
+            }
+            template_bound |= routes;
             let action = self.policy.action_for_resource(&entry.public_uri_template);
             if action != PolicyAction::Allow {
                 return Some(action);
@@ -6052,15 +6100,47 @@ impl McpGateway {
         if !exact_bound && !template_bound {
             return Some(self.policy.default_resource_action);
         }
-        if !exact_bound
-            && self.policy.default_resource_action != PolicyAction::Allow
-            && !catalog
+        if !exact_bound && self.policy.default_resource_action != PolicyAction::Allow {
+            if !self.allow_covers_resolved_resource(catalog, server_id, upstream_uri) {
+                return Some(self.policy.default_resource_action);
+            }
+            if !catalog
                 .last_good
                 .contains(&(server_id.to_string(), "resources"))
-        {
-            return None;
+            {
+                return None;
+            }
         }
         Some(PolicyAction::Allow)
+    }
+
+    /// Whether an allowed template or an allowed exact resource of `server_id`
+    /// covers every resource `upstream_uri` names once it is decoded and
+    /// resolved ([`ResourceUriReadings`]).
+    fn allow_covers_resolved_resource(
+        &self,
+        catalog: &McpCatalog,
+        server_id: &str,
+        upstream_uri: &str,
+    ) -> bool {
+        let allowed =
+            |public_key: &str| self.policy.action_for_resource(public_key) == PolicyAction::Allow;
+        ResourceUriReadings::of(upstream_uri).is_some_and(|readings| {
+            readings.iter().all(|(reading, form)| {
+                catalog.resource_templates.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry
+                            .policy_pattern
+                            .as_deref()
+                            .is_some_and(|pattern| pattern.covers((reading, form)))
+                        && allowed(&entry.public_uri_template)
+                }) || catalog.resources.values().any(|entry| {
+                    entry.server_id == server_id
+                        && entry.canonical_upstream_uri.as_deref() == Some(form)
+                        && allowed(&entry.public_uri)
+                })
+            })
+        })
     }
 
     /// Whether `resources/list` publishes an exact resource: the decision a
@@ -6071,10 +6151,13 @@ impl McpGateway {
         if let Some(action) = self.policy.resources.get(&entry.public_uri) {
             return *action == PolicyAction::Allow;
         }
-        !self
-            .policy
-            .configured_resource_deny(&entry.server_id, &entry.upstream_uri)
-            && self.policy.default_resource_action == PolicyAction::Allow
+        self.policy.default_resource_action == PolicyAction::Allow
+            && (!self.policy.has_configured_resource_denies()
+                || ResourceUriForms::of(&entry.upstream_uri).is_some_and(|forms| {
+                    !self
+                        .policy
+                        .configured_resource_deny(&entry.server_id, &forms)
+                }))
     }
 
     /// Metadata for a prompt / resource request refused by policy.
@@ -11325,9 +11408,10 @@ fn parse_policy(object: &Map<String, Value>) -> Result<McpPolicy, String> {
 /// deny; one carrying a `{...}` expression is a template deny and must decode
 /// to a valid URI template (the public template URI keeps expressions raw and
 /// percent-encodes the literal parts). A template deny that cannot be compiled
-/// is refused at load: silently ignoring it would leave its resources open. An
-/// exact key in any other form can only ever match that exact requested
-/// spelling, which the per-key lookup already handles.
+/// is refused at load: silently ignoring it would leave its resources open, and
+/// so is a deny whose percent-encoding is nested too deep to compare. An exact
+/// key in any other form can only ever match that exact requested spelling,
+/// which the per-key lookup already handles.
 fn parse_resource_deny_bindings(
     resources: &HashMap<String, PolicyAction>,
 ) -> Result<ResourceDenyBindings, String> {
@@ -11349,18 +11433,22 @@ fn parse_resource_deny_bindings(
             });
         match (decoded, is_template) {
             (Some((server_id, upstream_template)), true) => {
-                let matcher = uri_template_regex(&upstream_template).map_err(|_| {
+                uri_template_regex(&upstream_template).map_err(|_| {
                     "mcp_gateway: `policy.resources` template deny keys must be public resource-template URIs (`mcp://{server_id}/...` with valid `{...}` expressions)".to_string()
                 })?;
-                templates.push((server_id, Arc::new(matcher)));
+                let pattern = ResourceUriPattern::new(&upstream_template)
+                    .ok_or_else(resource_deny_nesting_error)?;
+                templates.push((server_id, pattern));
             }
             (None, true) => {
                 return Err(
                     "mcp_gateway: `policy.resources` template deny keys must be public resource-template URIs (`mcp://{server_id}/...` with valid `{...}` expressions)".to_string(),
                 );
             }
-            (Some(identity), false) => {
-                exact.insert(identity);
+            (Some((server_id, upstream_uri)), false) => {
+                let canonical = canonical_resource_uri(&upstream_uri)
+                    .ok_or_else(resource_deny_nesting_error)?;
+                exact.insert((server_id, canonical));
             }
             (None, false) => {}
         }
@@ -11368,8 +11456,13 @@ fn parse_resource_deny_bindings(
     Ok((exact, templates))
 }
 
-/// Exact `(server_id, upstream URI)` denies and compiled template denies.
-type ResourceDenyBindings = (HashSet<(String, String)>, Vec<(String, Arc<Regex>)>);
+fn resource_deny_nesting_error() -> String {
+    "mcp_gateway: `policy.resources` deny keys must not nest percent-encoding more than 8 levels deep"
+        .to_string()
+}
+
+/// Exact `(server_id, canonical upstream URI)` denies and template denies.
+type ResourceDenyBindings = (HashSet<(String, String)>, Vec<(String, ResourceUriPattern)>);
 
 /// `allow` / `deny` action spelling shared by the prompt and resource
 /// families. `hide_from_discovery` is a tool-only action: a prompt or resource

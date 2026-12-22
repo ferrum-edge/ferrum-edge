@@ -22,7 +22,9 @@ use ferrum_edge::_test_support::{
     run_before_proxy_hooks_for_test,
 };
 use ferrum_edge::config::db_backend::namespaced_runtime_key;
-use ferrum_edge::config::types::{BackendScheme, DispatchKind, GatewayConfig, Proxy, Upstream};
+use ferrum_edge::config::types::{
+    BackendScheme, DispatchKind, GatewayConfig, Proxy, Upstream, validate_resource_id,
+};
 use ferrum_edge::config_sources::k8s::{
     K8sMetadata, K8sObject, K8sTranslationOptions, translate_k8s_objects,
 };
@@ -809,6 +811,47 @@ async fn a_split_mixing_a_destination_rule_leg_and_an_external_leg_is_served() {
         refused > 0 && served > 0,
         "both legs were reached: {refused} refused, {served} served"
     );
+}
+
+/// The split of a long-named VirtualService already uses up the resource id
+/// limit, so the ids of its residual external upstreams are shortened too.
+#[test]
+fn residual_leg_ids_of_a_long_split_id_stay_within_the_limit() {
+    let objects = vec![
+        split_virtual_service(
+            &"s".repeat(253),
+            "reviews.default.svc.cluster.local",
+            &[
+                ("reviews.default.svc.cluster.local", 8080, 50),
+                ("api.example.com", 443, 30),
+                ("billing.example.com", 443, 20),
+            ],
+        ),
+        pool_destination_rule("reviews-dr", "reviews.default.svc.cluster.local", 3, "1s"),
+    ];
+    let (_, prepared) = prepare(&objects, Vec::new());
+    let route = carried_split_route(&prepared);
+    let split_id = route.upstream_id.clone().expect("split id");
+    assert_eq!(split_id.len(), 254);
+
+    let legs = split_legs(&prepared, &route, &split_id);
+    let weights: Vec<u64> = legs.iter().map(|(_, weight)| *weight).collect();
+    assert_eq!(weights, vec![50, 30, 20]);
+    assert_eq!(legs[0].0, REVIEWS_UPSTREAM);
+    for ((leg, _), host) in legs[1..]
+        .iter()
+        .zip(["api.example.com", "billing.example.com"])
+    {
+        assert_eq!(validate_resource_id(leg), Ok(()));
+        assert!(leg.starts_with("istio-vs-upstream-default-sss"), "{leg}");
+        let residual = prepared
+            .upstreams
+            .iter()
+            .find(|upstream| upstream.id == *leg)
+            .expect("the residual external upstream is materialized");
+        assert_eq!(residual.targets.len(), 1);
+        assert_eq!(residual.targets[0].host, host);
+    }
 }
 
 /// A request whose split was never resolved to a leg (route dispatch did not
