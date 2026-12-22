@@ -70,6 +70,35 @@ admin-read replica connections. MongoDB's supported modes remain `disable`,
 
 SQLite is an embedded, file-based database. Because there is no network connection to secure, `FERRUM_DB_TLS_MODE=disable` is accepted as a no-op, while certificate paths and every other TLS mode are rejected when `FERRUM_DB_TYPE=sqlite`.
 
+### Rustls CryptoProvider and Key-Exchange Order
+
+PostgreSQL and MySQL TLS handshakes (`sqlx-core` vendored patch 003) resolve
+their rustls `CryptoProvider` from `CryptoProvider::get_default()`, so they
+inherit Ferrum's bootstrapped provider:
+
+- **Ordinary (`crypto-ring`) builds:** Ferrum's pinned key-exchange group order
+  (`X25519`, `secp256r1`, `secp384r1`) and CPU-selected TLS record-layer cipher
+  suites (`FERRUM_TLS_AEAD_BACKEND`).
+- **`fips` builds:** Ferrum's pinned FIPS key-exchange group order
+  (`secp256r1`, `secp384r1`, `X25519MLKEM768`) over the AWS-LC FIPS module. If
+  an embedding application installed a non-FIPS process-default provider first,
+  a PostgreSQL or MySQL TLS connection fails with an error instead of leaving
+  the module, whatever `FERRUM_FIPS_MODE` says.
+
+**MongoDB driver limitation:** the Rust `mongodb` driver (checked in 3.10.2 and
+3.11.0) accepts no rustls `ClientConfig` or `CryptoProvider` and never reads the
+process default; it calls the `default_provider()` its Cargo feature selects.
+MongoDB TLS handshakes therefore do not follow Ferrum's pinned key-exchange
+group order or `FERRUM_TLS_AEAD_BACKEND`:
+
+- **Ordinary builds:** the driver uses `ring` with rustls's own order, which
+  since rustls 0.23.48 puts `secp384r1` ahead of `X25519`. A server that prefers
+  another group can then add one round trip to each new connection.
+- **`fips` builds:** the driver's TLS uses the AWS-LC FIPS module, never `ring`,
+  but in rustls's own order, with `X25519MLKEM768` first.
+  `FERRUM_FIPS_MODE=enforce` refuses MongoDB config stores outright
+  ([`docs/fips.md`](fips.md)), so this applies only with FIPS mode off.
+
 ## Live Reload
 
 Database and CP modes can opt in to DB TLS live reload:

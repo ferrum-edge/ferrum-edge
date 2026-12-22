@@ -6,7 +6,7 @@
 
 use ferrum_edge::config::env_config::{EnvConfig, OperatingMode};
 use ferrum_edge::modes::startup_security::{
-    StartupSecurityScope, load_startup_security, load_startup_security_with_scope,
+    StartupSecurityScope, load_startup_security, load_startup_security_with_scope, load_tls_policy,
     mesh_inbound_modes_need_client_ca, mesh_inbound_server_identity_configured,
     try_load_frontend_tls, validate_dtls_material, validate_mesh_inbound_client_ca_if_applicable,
 };
@@ -265,11 +265,74 @@ fn expired_dtls_cert_fails_closed() {
     env.dtls_cert_path = Some(cert_path);
     env.dtls_key_path = Some(key_path);
 
-    let err = validate_dtls_material(&env).expect_err("expired DTLS cert must fail");
+    let policy = load_tls_policy(&env).expect("default TLS policy");
+    let err = validate_dtls_material(&env, &policy).expect_err("expired DTLS cert must fail");
     let msg = format!("{err:#}");
     assert!(
         msg.contains("Invalid DTLS frontend cert"),
         "expected DTLS expiry context, got: {msg}"
+    );
+}
+
+fn dtls_env(mode: OperatingMode, dir: &TempDir) -> EnvConfig {
+    let (cert_pem, key_pem) = generate_self_signed_cert();
+    EnvConfig {
+        mode,
+        admin_https_port: 0,
+        dtls_cert_path: Some(write_pem(dir, "dtls.pem", &cert_pem)),
+        dtls_key_path: Some(write_pem(dir, "dtls-key.pem", &key_pem)),
+        ..EnvConfig::default()
+    }
+}
+
+/// The stream listener manager only warns when a DTLS listener cannot be built
+/// from the policy, and leaves it deferred, so both `run` and `validate` have
+/// to refuse the policy here (issue #8097).
+#[test]
+fn a_tls_policy_no_dtls_listener_can_be_built_from_fails_closed() {
+    ensure_crypto_provider();
+    let env_guard = crate::unit::env_lock::EnvGuard::new(&["FERRUM_MESH_TOPOLOGY"]);
+    env_guard.unset("FERRUM_MESH_TOPOLOGY");
+    let dir = TempDir::new().unwrap();
+    let error = |env: &EnvConfig| {
+        let err = load_startup_security(env)
+            .err()
+            .expect("the policy leaves DTLS nothing to negotiate");
+        format!("{err:#}")
+    };
+
+    for mode in [
+        OperatingMode::File,
+        OperatingMode::Database,
+        OperatingMode::Mesh,
+    ] {
+        let mut env = dtls_env(mode, &dir);
+        env.tls_curves = Some("X25519MLKEM768".to_string());
+        let message = error(&env);
+        for expected in [
+            "Invalid TLS policy for DTLS",
+            "FERRUM_TLS_KEY_EXCHANGE_GROUPS",
+            "frontend DTLS listener",
+        ] {
+            assert!(message.contains(expected), "{message}");
+        }
+
+        env.tls_curves = Some("X25519MLKEM768,X25519".to_string());
+        load_startup_security(&env).expect("a classical group remains for DTLS");
+
+        // Without DTLS material there is no DTLS listener to protect.
+        env.tls_curves = Some("X25519MLKEM768".to_string());
+        env.dtls_cert_path = None;
+        env.dtls_key_path = None;
+        load_startup_security(&env).expect("no DTLS listener is configured");
+    }
+
+    let mut env = dtls_env(OperatingMode::File, &dir);
+    env.tls_cipher_suites = Some("ECDHE-RSA-AES128-GCM-SHA256".to_string());
+    let message = error(&env);
+    assert!(
+        message.contains("RSA-authenticated") && message.contains("Invalid TLS policy for DTLS"),
+        "{message}"
     );
 }
 

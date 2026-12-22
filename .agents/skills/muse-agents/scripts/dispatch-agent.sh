@@ -7,6 +7,7 @@ usage() {
     'Usage: dispatch-agent.sh --worktree ABS_PATH --prompt-file ABS_PATH' \
     '                         [--effort low|medium|high|xhigh|max|ultra]' \
     '                         [--name NAME]' \
+    '                         [--allow-agent-config-changes]' \
     '' \
     'Runs the standalone Muse Code `muse` CLI headless (`muse exec`) against' \
     'Muse Wonder Full (muse-wonder-full-1.0). --effort is passed through as' \
@@ -15,6 +16,7 @@ usage() {
 
 model='muse-wonder-full-1.0'
 worktree=''
+allow_config_changes='false'
 prompt_file=''
 effort='high'
 name=''
@@ -61,6 +63,10 @@ while (($#)); do
       name=${2-}
       shift 2
       ;;
+    --allow-agent-config-changes)
+      allow_config_changes='true'
+      shift
+      ;;
     -h|--help)
       usage
       exit 0
@@ -97,6 +103,8 @@ fi
 script_dir=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd -P)
 # shellcheck source=../../_lib/resolve-agent-bin.sh
 . "$script_dir/../../_lib/resolve-agent-bin.sh"
+# shellcheck source=../../_lib/worktree-isolation.sh
+. "$script_dir/../../_lib/worktree-isolation.sh"
 
 muse_bin=$(resolve_agent_bin muse MUSE_BIN \
   "${HOME}/.local/bin/muse" \
@@ -111,6 +119,7 @@ if [[ "$physical_worktree" != "$physical_root" ]]; then
   printf 'Launch path must be the git worktree root: %s\n' "$physical_root" >&2
   exit 2
 fi
+require_unchanged_agent_config "$physical_root" "$allow_config_changes" || exit 2
 
 # Auth: muse reads META_API_KEY from the environment and gives it priority over
 # the stored account login (`muse login`). Never pass the key on argv — it would

@@ -312,6 +312,8 @@ in the primary URL instead of using `FERRUM_DB_FAILOVER_URLS`.
 
 MongoDB TLS can be configured two ways. See [docs/database_tls.md](database_tls.md#mongodb) for full details.
 
+**Driver limitation:** the Rust `mongodb` driver always builds its own rustls crypto provider, so MongoDB TLS connections do not follow Ferrum's pinned key-exchange group order or `FERRUM_TLS_AEAD_BACKEND`, unlike PostgreSQL and MySQL. See [Rustls CryptoProvider and Key-Exchange Order](database_tls.md#rustls-cryptoprovider-and-key-exchange-order).
+
 ### Approach 1: FERRUM_DB_TLS_* Environment Variables (Recommended)
 
 Uses the canonical database TLS env vars. MongoDB supports `disable`, `require`, and `verify-full` here; use URI options for more specialized driver TLS settings.
